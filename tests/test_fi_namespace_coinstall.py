@@ -74,6 +74,32 @@ def _build_alk_wheel(out_dir: pathlib.Path) -> pathlib.Path:
     return whl
 
 
+def _build_real_shaped_futureagi_wheel(out_dir: pathlib.Path) -> pathlib.Path:
+    """Create a realistic futureagi wheel without synthetic test markers."""
+    whl = out_dir / "futureagi-0.9.1-py3-none-any.whl"
+    dist_info = "futureagi-0.9.1.dist-info"
+    files = {
+        "fi/__init__.py": (
+            '__version__ = "0.9.1"\n'
+            "from pkgutil import extend_path\n"
+            "__path__ = extend_path(__path__, __name__)\n"
+            '__all__ = ["__version__", "Client", "datasets", "experiments"]\n'
+        ),
+        "fi/py.typed": "",
+        "fi/platform/__init__.py": "class Client: pass\n",
+        "fi/datasets/__init__.py": "DATASET_MARKER = True\n",
+        f"{dist_info}/METADATA": "Metadata-Version: 2.1\nName: futureagi\nVersion: 0.9.1\n",
+        f"{dist_info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record_lines = [f"{name},," for name in sorted(files)]
+    record_lines.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = "\n".join(record_lines) + "\n"
+    with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return whl
+
+
 class TestFiNamespaceCoinstall(unittest.TestCase):
     def test_src_fi_has_no_futureagi_owned_paths(self) -> None:
         src_fi = REPO_ROOT / "src" / "fi"
@@ -85,24 +111,35 @@ class TestFiNamespaceCoinstall(unittest.TestCase):
                 f"src/fi/{forbidden} collides with futureagi package ownership",
             )
 
-    def test_checker_rejects_overlapping_fi_init(self) -> None:
+    def test_checker_rejects_overlapping_fi_init_and_py_typed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fi-conflict-") as tmp:
             tmp_path = pathlib.Path(tmp)
             bad_alk = tmp_path / "agent_learning_kit-0.0.1-py3-none-any.whl"
             with zipfile.ZipFile(bad_alk, "w") as zf:
                 zf.writestr("fi/__init__.py", "# conflicting init\n")
+                zf.writestr("fi/py.typed", "")
                 zf.writestr("fi/alk/__init__.py", "")
             sdk_whl = coinstall.build_synthetic_futureagi_wheel(tmp_path)
 
             surface_errors = coinstall.check_alk_wheel_surface(bad_alk)
             overlap_errors = coinstall.check_wheel_disjointness(bad_alk, sdk_whl)
             self.assertTrue(any("fi/__init__.py" in err for err in surface_errors))
+            self.assertTrue(any("fi/py.typed" in err for err in surface_errors))
             self.assertTrue(any("fi/__init__.py" in err for err in overlap_errors))
 
     def test_built_wheel_coinstalls_and_uninstalls_cleanly_in_both_orders(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fi-real-wheel-") as tmp:
             alk_wheel = _build_alk_wheel(pathlib.Path(tmp))
             rc = coinstall.main(["--alk-wheel", str(alk_wheel)])
+            self.assertEqual(rc, 0)
+
+    def test_checker_supports_real_style_futureagi_wheel_without_synthetic_marker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fi-real-sdk-shape-") as tmp:
+            tmp_path = pathlib.Path(tmp)
+            alk_wheel = _build_alk_wheel(tmp_path)
+            sdk_wheel = _build_real_shaped_futureagi_wheel(tmp_path)
+            self.assertFalse(coinstall.is_synthetic_futureagi_wheel(sdk_wheel))
+            rc = coinstall.main(["--alk-wheel", str(alk_wheel), "--futureagi-wheel", str(sdk_wheel)])
             self.assertEqual(rc, 0)
 
 

@@ -49,12 +49,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import observability
+from .agent_skills import skill_usage
 from .egress_failure import (
     EGRESS_BLOCKED,
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FailureDomain, HarnessStage
+from .job import FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -571,6 +572,7 @@ class CallOutcome:
     mode: str | None = None
     # A local path the judge can play; the artifacts above are ids the sandbox cannot read back.
     recording: str | None = None
+    skill_usage: dict[str, Any] | None = None
     # The calls came from a trace this harness wrote (the world's `_alk_tool_trace`) and reading
     # it succeeded, so an empty `calls` means the agent made none: the scenario is graded rather
     # than retried as missing evidence.
@@ -770,6 +772,7 @@ class CallSummary:
     recording_artifacts: tuple[str, ...] = ()
     stop_reason: str | None = None
     target_metrics: dict[str, Any] | None = None
+    skill_usage: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
@@ -2591,6 +2594,8 @@ class HostedScheduler:
         judge: JudgeFn | None = None,
         require_tool_workflow: bool = False,
         joint_judge: JointJudgeFn | None = None,
+        skills: tuple[JobSkill, ...] = (),
+        instrumentation: str | None = None,
         worker_processes: dict[str, str] | None = None,
         worker_names: dict[str, str] | None = None,
         benchmark_release_path: str | Path | None = None,
@@ -2604,6 +2609,8 @@ class HostedScheduler:
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
+        self._skills = skills
+        self._instrumentation = instrumentation
         self._simulated_sites = (
             [dict(item) for item in simulated_sites]
             if simulated_sites is not None
@@ -3932,6 +3939,11 @@ class HostedScheduler:
                 call_task.add_done_callback(lambda _done: stopping.cancel())
             try:
                 call_outcome = await self._await_call(call_task)
+                if self._skills:
+                    call_outcome = replace(
+                        call_outcome,
+                        skill_usage=skill_usage(self._skills, self._instrumentation),
+                    )
             except CallCancelled as exc:
                 if exc.partial is not None:
                     context.uploaded_files.extend(exc.partial.uploaded_files)
@@ -4975,6 +4987,7 @@ class HostedScheduler:
             recording_artifacts=outcome.recording_artifacts,
             stop_reason=outcome.stop_reason,
             target_metrics=outcome.target_metrics,
+            skill_usage=outcome.skill_usage,
             duplicate_commits=len(outcome.duplicates),
             mode=outcome.mode,
         )

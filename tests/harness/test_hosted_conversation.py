@@ -1091,6 +1091,110 @@ def test_unavailable_requests_stop_before_platform_stale_window(monkeypatch):
     assert timeouts[-1] < timeouts[0]
 
 
+def test_request_retries_with_full_jitter_backoff(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    sleeps = []
+    calls = [0]
+
+    class Transport:
+        def request(self, *args, **kwargs):
+            calls[0] += 1
+            if calls[0] <= 6:
+                return SimpleNamespace(status_code=503, body={}, headers={})
+            return SimpleNamespace(status_code=200, body={"ok": True}, headers={})
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+        async def sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        client = ConversationClient(
+            _capabilities(), transport=Transport(), rng=lambda: 0.5
+        )
+        return await client._request("GET", client.capabilities.endpoints.commands)
+
+    result = asyncio.run(exercise())
+    assert result == {"ok": True}
+    assert sleeps == [0.125, 0.25, 0.5, 1.0, 2.0, 2.5]
+
+
+def test_request_honors_retry_after_header_and_clamps_to_cap(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    sleeps = []
+    responses = iter(
+        [
+            SimpleNamespace(status_code=429, body={}, headers={"Retry-After": "3"}),
+            SimpleNamespace(status_code=429, body={}, headers={"retry-after": "120"}),
+            SimpleNamespace(status_code=429, body={}, headers={"Retry-After": "-5"}),
+            SimpleNamespace(status_code=429, body={}, headers={"Retry-After": "bad"}),
+            SimpleNamespace(status_code=200, body={"ok": True}, headers={}),
+        ]
+    )
+
+    class Transport:
+        def request(self, *args, **kwargs):
+            return next(responses)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+        async def sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        client = ConversationClient(
+            _capabilities(), transport=Transport(), rng=lambda: 0.5
+        )
+        return await client._request("GET", client.capabilities.endpoints.commands)
+
+    result = asyncio.run(exercise())
+    assert result == {"ok": True}
+    # Attempts 1 & 2 honor Retry-After (3.0 and clamped 5.0);
+    # attempts 3 & 4 ignore invalid/negative Retry-After and fall back to jittered backoff.
+    assert sleeps == [3.0, 5.0, 0.5, 1.0]
+
+
+def test_request_stops_when_retry_after_exceeds_remaining_budget(monkeypatch):
+    from types import SimpleNamespace
+    from fi.alk.harness.hosted_conversation import ConversationTransportError
+
+    clock = [0.0]
+    sleeps = []
+
+    class Transport:
+        def request(self, *args, **kwargs):
+            clock[0] += 58.0
+            return SimpleNamespace(status_code=429, body={}, headers={"Retry-After": "4"})
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+        async def sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        client = ConversationClient(
+            _capabilities(), transport=Transport(), rng=lambda: 0.5
+        )
+        with pytest.raises(ConversationTransportError, match="429"):
+            await client._request("GET", client.capabilities.endpoints.commands)
+
+    asyncio.run(exercise())
+    assert sleeps == []
+
+
 def test_carrying_on_a_build_restates_how_many_scenarios_it_was_asked_for(tmp_path):
     from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
 

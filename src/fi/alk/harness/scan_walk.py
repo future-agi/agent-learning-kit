@@ -28,7 +28,7 @@ import warnings
 from bisect import bisect_left
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Literal
+from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
 
 from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS as _BUILD_IGNORED
 from .credentials import (
@@ -55,6 +55,14 @@ from .framework_detection import (
     _scan_file,
     _visible_tokens,
     _Work,
+)
+from .js_scan import (
+    _JS_FRAMEWORK_ROWS,
+    _collect_imports,
+    _tokenize_js,
+    is_js_test_path,
+    parse_package_json_entries_bytes,
+    scan_js_file,
 )
 from .reading_entry import MaskSecrets
 from .secrets import agent_value_name_reserved, runner_name_reserved
@@ -89,6 +97,9 @@ _MAX_HELD = 1_610_612_736
 # join's time grows with them; files that do neither don't count, so a repository of many
 # small files isn't cut by their number.
 _MAX_JOINED = 40_000
+# Cap non-candidate JS/TS files that carry relative imports so huge frontend trees never
+# starve Python agent discovery.
+_MAX_JS_JOINED = 20_000
 _CONFIG_DEPTH = 3
 _CONFIG_FILES = 256
 _MAX_BYTES = 268_435_456
@@ -201,10 +212,11 @@ _SDK_SETTINGS: frozenset[str] = frozenset(
         "AZURE_OPENAI_API_KEY",
         "AZURE_OPENAI_ENDPOINT",
         "AZURE_OPENAI_AD_TOKEN",
-        # Google GenAI (`google-genai` 2.25.0) and Google auth: installed, grepped.
+        # Google GenAI (`google-genai` 2.25.0), `@ai-sdk/google`, and Google auth.
         # `GOOGLE_GENAI_USE_ENTERPRISE` is the name google-adk prefers to `..._USE_VERTEXAI`.
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "GOOGLE_GENAI_USE_VERTEXAI",
         "GOOGLE_GENAI_USE_ENTERPRISE",
         "GOOGLE_GEMINI_BASE_URL",
@@ -335,7 +347,9 @@ _KEY_ARGUMENTS = (
 # Either flag, in a template or the code, puts google-genai in Vertex AI mode, where it uses the
 # cloud's credentials and no key.
 _VERTEX_FLAGS = frozenset({"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"})
-_GOOGLE_KEYS = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+_GOOGLE_KEYS = frozenset(
+    {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"}
+)
 # The key a framework's SDK reads for itself with its default model.
 _FRAMEWORK_KEYS = {
     "openai_agents": ("OPENAI_API_KEY",),
@@ -664,63 +678,7 @@ _KEY_BEGIN = "-----BEGIN"
 _KEY_END = "-----END"
 _DOUBLE_QUOTE_CLOSE = re.compile(r'(?<!\\)"')
 _BACKTICK_CLOSE = re.compile(r"(?<!\\)`")
-_PROCESS_ENV = re.compile(
-    r"(?<![\w$.])(?:(?:globalThis|global)\.)?process\.env(?:\.([A-Za-z_$][\w$]*)"
-    r"|\[\s*(?:\"([^\"\\\r\n]*)\"|'([^'\\\r\n]*)')\s*\])"
-)
-_SCRIPT_FALLBACK = re.compile(r"\s*(?:\?\?|\|\|)")
-_SCRIPT_ASSERTED = re.compile(r"!(?!=)")
-_SCRIPT_NEGATED = re.compile(r"!\s*\Z")
-_SCRIPT_STOP = (
-    r"\)\s*(?:\{\s*(?:[A-Za-z_$][\w$.]{0,60}\s*\([^;{}]{0,200}\)\s*;\s*)?)?"
-    r"(?:throw\b|process\.exit\s*\()"
-)
-_SCRIPT_THROWS = re.compile(r"[^;{}]{0,400}?" + _SCRIPT_STOP)
-_SCRIPT_DESTRUCTURED = re.compile(
-    r"(?<![\w$])(?:const|let|var)\s*\{([^{}]{1,4000})\}\s*=\s*process\.env(?![\w$.\[?])"
-)
-_SCRIPT_DESTRUCTURED_NAME = re.compile(
-    r"\s*([A-Za-z_$][\w$]*)\s*(?::\s*[A-Za-z_$][\w$]*\s*)?(=)?"
-)
-_SCRIPT_ENV_ALIAS = re.compile(
-    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*(?:process\.env|import\.meta\.env|Bun\.env)(?![\w$.\[?])"
-)
-_SCRIPT_EXTRA_ENV = re.compile(
-    r"(?<![\w$.])(?:import\.meta\.env|Bun\.env)(?:\.([A-Za-z_$][\w$]*)"
-    r"|\[\s*(?:\"([^\"\\\r\n]*)\"|'([^'\\\r\n]*)')\s*\])"
-    r"|(?<![\w$.])Deno\.env\.get\(\s*(?:\"([^\"\\\r\n]*)\"|'([^'\\\r\n]*)')\s*\)"
-)
-_SCRIPT_TERNARY = re.compile(r"\s*\?(?!\?|\.)")
-_SCRIPT_THROW_GUARD = re.compile(
-    r"\bif\s*\(\s*!\s*([A-Za-z_$][\w$]*)(?![\w$])(?:(?!&&)[^;{}]){0,120}" + _SCRIPT_STOP
-)
-_SCRIPT_BRACE = re.compile(r"[{}]")
-_SCRIPT_MISSING_TEST = re.compile(r"\s*={2,3}\s*(?:undefined|null|\"\"|'')(?![\w$])")
-_SCRIPT_PRESENCE_END = re.compile(r"\s*(?:\)|&&|!==?\s*(?:undefined|null)(?![\w$]))")
-_SCRIPT_GUARD_REACH = 600
-_SCRIPT_IF_PRESENCE = re.compile(r"(?:^|[;\n{])\s*(?:else\s+)?if\s*\(\s*!?\s*\Z")
-_SCRIPT_VAR_BIND = re.compile(
-    r"(?<![\w$])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*"
-    r"(?::\s*[A-Za-z_$][\w$]*(?:\s*\|\s*[A-Za-z_$][\w$]*){0,4}\s*)?=\s*\Z"
-)
-_SCRIPT_ZOD_FIELD = re.compile(
-    r"(?m)^[ \t]*([A-Z][A-Z0-9_]{2,})[ \t]*:[ \t]*z(?=\s*\.)[^\n]{0,160}"
-)
-_SCRIPT_ZOD_CHAIN = re.compile(r"\n[ \t]*\.[^\n]{0,160}")
-_SCRIPT_ZOD_CHAIN_LINES = 8
-_SCRIPT_ZOD_OPTIONAL = re.compile(r"\.(?:optional|default|nullish)\s*\(")
-_SCRIPT_ZOD_OBJECT = re.compile(
-    r"(?P<create>(?<![\w$.])createEnv\s*\()"
-    r"|(?:(?<![\w$.])(?P<name>[A-Za-z_$][\w$]*)\s*=\s*)?(?<![\w$.])z\s*\.\s*object\s*\("
-)
-_SCRIPT_ENV_PARSE = r"\.\s*(?:safeParse|parse)\s*\(\s*process\.env(?![\w$.\[])"
-_SCRIPT_PARSED_SCHEMA = re.compile(
-    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*" + _SCRIPT_ENV_PARSE
-)
-_SCRIPT_PARSED_INLINE = re.compile(r"\)\s*" + _SCRIPT_ENV_PARSE)
-_SCRIPT_PARSES_ENV = re.compile(r"\s*" + _SCRIPT_ENV_PARSE)
 _SCRIPT_STRING = r"\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?|`(?:[^`\\]|\\.)*`?"
-_SCRIPT_PAREN = re.compile(_SCRIPT_STRING + r"|[()]")
 _SCRIPT_CODE_SPANS = re.compile(
     "(" + _SCRIPT_STRING + r")|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/)?"
 )
@@ -728,145 +686,16 @@ _SCRIPT_TYPE_IMPORT = re.compile(
     r"\b(?:import|export)\s+type\b[^;'\"`]{0,400}[\"'][^\"'\n]{0,200}[\"']"
 )
 _SCRIPT_NOT_NEWLINE = re.compile(r"[^\n]")
-_SCRIPT_ARGUMENTS_REACH = 2_000
-_SCRIPT_CALLS = 16
-_SCRIPT_ALIASES = 32
-_SCRIPT_SCHEMA_REACH = 20_000
-_SCRIPT_SCHEMAS = 16
-_SCRIPT_IMPORT_SPEC = re.compile(
-    r"""(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)["']([^"'\n]{1,200})["']"""
-)
-_JS_AGENT_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = (
+_JS_AGENT_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = tuple(
     (
-        "langgraph",
-        ("@langchain/langgraph",),
-        re.compile(r"\b(?:StateGraph|MessageGraph|createReactAgent|entrypoint)\b"),
-    ),
-    (
-        "langchain",
-        ("langchain", "@langchain/core"),
+        row.framework,
+        tuple(sorted(row.exact_packages)),
         re.compile(
-            r"\b(?:createReactAgent|createToolCallingAgent|createOpenAIToolsAgent|"
-            r"createStructuredChatAgent|AgentExecutor|createAgent)\b"
+            r"\b(?:" + "|".join(re.escape(b) for b in sorted(row.builders)) + r")\b"
         ),
-    ),
-    (
-        "openai_agents",
-        ("@openai/agents", "@openai/agents-core"),
-        re.compile(
-            r"\b(?:new\s+Agent|Agent\.create|new\s+RealtimeAgent|RealtimeAgent)\b"
-        ),
-    ),
-    (
-        "livekit",
-        ("@livekit/agents",),
-        re.compile(
-            r"\b(?:defineAgent|AgentSession|VoicePipelineAgent|cli\.runApp|llm\.Agent)\b"
-        ),
-    ),
-    (
-        "claude_agent_sdk",
-        ("@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"),
-        re.compile(r"\bquery\s*\(|\bClaudeSDKClient\b"),
-    ),
-    (
-        "google_adk",
-        ("@google/adk",),
-        re.compile(
-            r"\b(?:LlmAgent|SequentialAgent|ParallelAgent|LoopAgent|new\s+Agent)\b"
-        ),
-    ),
-    (
-        "mastra",
-        ("@mastra/core",),
-        re.compile(r"\b(?:new\s+Mastra|new\s+Agent)\b"),
-    ),
-    (
-        "voltagent",
-        ("@voltagent/core",),
-        re.compile(r"\b(?:new\s+VoltAgent|new\s+Agent)\b"),
-    ),
-    (
-        "vercel_ai",
-        ("ai",),
-        re.compile(
-            r"\b(?:new\s+ToolLoopAgent|ToolLoopAgent|experimental_createMCPClient)\b"
-        ),
-    ),
-)
-_JS_VERCEL_STREAM_CALL = re.compile(r"\b(?:streamText|generateText)\s*\(")
-_JS_VERCEL_AGENT_SIGNAL = re.compile(r"\b(?:tools|maxSteps|stopWhen)\s*:")
-_JS_VERCEL_IMPORTS = re.compile(r"\bimport\s*\{([^}]{0,800})\}\s*from\s*[\"']ai[\"']")
-_JS_VERCEL_AGENT_CLASS = re.compile(r"\b(?:Experimental_Agent|Agent)\b")
-_JS_VERCEL_AGENT_NEW = re.compile(r"\bnew\s+(?:Experimental_Agent|Agent)\s*\(")
-_JS_SDK_IMPLIED: tuple[
-    tuple[re.Pattern[str], tuple[str, ...], tuple[str, ...]], ...
-] = (
-    (
-        re.compile(r"\b(?:new\s+OpenAI|new\s+ChatOpenAI|createOpenAI)\s*\("),
-        ("openai", "@langchain/openai", "@ai-sdk/openai", "@openai/agents"),
-        ("OPENAI_API_KEY",),
-    ),
-    (
-        re.compile(r"\b(?:new\s+Anthropic|new\s+ChatAnthropic|createAnthropic)\s*\("),
-        ("@anthropic-ai/sdk", "@langchain/anthropic", "@ai-sdk/anthropic"),
-        ("ANTHROPIC_API_KEY",),
-    ),
-    (
-        re.compile(
-            r"\b(?:new\s+GoogleGenAI|new\s+GoogleGenerativeAI|createGoogleGenerativeAI)\s*\("
-        ),
-        (
-            "@google/genai",
-            "@google/generative-ai",
-            "@ai-sdk/google",
-            "@langchain/google-genai",
-        ),
-        ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    ),
-    (
-        re.compile(r"\b(?:new\s+Groq|createGroq|new\s+ChatGroq)\s*\("),
-        ("groq-sdk", "@ai-sdk/groq", "@langchain/groq"),
-        ("GROQ_API_KEY",),
-    ),
-    (
-        re.compile(r"\b(?:new\s+Mistral|createMistral|new\s+ChatMistralAI)\s*\("),
-        ("@mistralai/mistralai", "@ai-sdk/mistral", "@langchain/mistralai"),
-        ("MISTRAL_API_KEY",),
-    ),
-)
-_JS_AI_SDK_PROVIDER_CALLS: tuple[
-    tuple[str, str, re.Pattern[str], tuple[str, ...]], ...
-] = (
-    ("@ai-sdk/openai", "openai", re.compile(r"\bopenai\s*\("), ("OPENAI_API_KEY",)),
-    (
-        "@ai-sdk/anthropic",
-        "anthropic",
-        re.compile(r"\banthropic\s*\("),
-        ("ANTHROPIC_API_KEY",),
-    ),
-    (
-        "@ai-sdk/google",
-        "google",
-        re.compile(r"\bgoogle\s*\("),
-        ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    ),
-    ("@ai-sdk/groq", "groq", re.compile(r"\bgroq\s*\("), ("GROQ_API_KEY",)),
-    ("@ai-sdk/mistral", "mistral", re.compile(r"\bmistral\s*\("), ("MISTRAL_API_KEY",)),
-)
-_JS_API_KEY_OPTION = re.compile(r"\b(?:apiKey|api_key|vertexai)\s*[:,}]|\.\.\.")
-_JS_PROVIDER_FACTORY = re.compile(
-    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*"
-    r"create(?:OpenAI|Anthropic|GoogleGenerativeAI|Groq|Mistral)\s*\("
-)
-
-
-def _alias_reads(aliases: set[str]) -> re.Pattern[str]:
-    bound = "|".join(re.escape(alias) for alias in sorted(aliases)[:_SCRIPT_ALIASES])
-    return re.compile(
-        rf"(?<![\w$.])(?:{bound})(?:\?\.|\.)([A-Z_][A-Z0-9_]*)(?![\w$])"
-        rf"|(?<![\w$.])(?:{bound})(?:\?\.)?\[\s*(?:\"([A-Z_][A-Z0-9_]*)\"|'([A-Z_][A-Z0-9_]*)')\s*\]"
     )
+    for row in _JS_FRAMEWORK_ROWS
+)
 
 
 @dataclass(frozen=True)
@@ -910,6 +739,8 @@ class WalkResult:
     upload_others: int
     # Of `upload_others`, those inside side folders.
     upload_others_side: int
+    js_unread_files: int = 0
+    js_imports_capped: bool = False
 
 
 @dataclass(frozen=True)
@@ -928,6 +759,30 @@ class _AstSignals:
 
 
 _NO_AST = _AstSignals()
+
+
+_JS_ENTRY_PRIORITY: dict[str, int] = {
+    "main": 0,
+    "agent": 1,
+    "server": 2,
+    "app": 2,
+    "index": 3,
+    "cli": 4,
+}
+_GENERIC_JS_CALLEES = frozenset(
+    {"init", "create", "run", "start", "setup", "build", "get", "load", "make", "main"}
+)
+
+
+@dataclass(frozen=True)
+class _JsFacts:
+    """JS/TS-only lexical metadata kept off Python `_Facts` to preserve Python memory budgets."""
+
+    local_imports: tuple[str, ...] = ()
+    fallback_tools: tuple[str, ...] = ()
+    env_call_sites: tuple[tuple[str, int | str], ...] = ()
+    env_param_reads: tuple[tuple[str, int | str, str, EnvKind, int], ...] = ()
+    candidate_prop_reads: tuple[tuple[str, EnvKind, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -956,6 +811,7 @@ class _Facts:
     only_openai_agents: bool = False
     env_reads: tuple[tuple[str, EnvKind, int], ...] = ()
     key_line: int = 0
+    js: _JsFacts | None = None
     bare_workflows: bool = False
 
 
@@ -965,6 +821,9 @@ class _Owned:
     tools: int
     keys: dict[str, tuple[str, int]]
     reads: dict[str, tuple[EnvKind, str, int]]
+    has_explicit_tools: bool = False
+    fallback_tools: tuple[str, ...] = ()
+    js_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -993,6 +852,7 @@ _SLOT = 8
 _SET = 216
 _ENTRY = 112
 _FACTS = 512
+_JS_FACTS = 256
 _JOIN_SHARE = 768
 # What the join holds for every kept file however it's joined: its place in the sorted list of
 # paths and in one search's set of files seen. Held by
@@ -1083,7 +943,7 @@ def _pyproject_name(data: bytes) -> str | None:
 
 
 def _package_name(data: bytes) -> str:
-    document = json.loads(data.decode("utf-8"))
+    document = json.loads(data.decode("utf-8-sig"))
     name = document.get("name") if isinstance(document, dict) else None
     return name.strip().lower() if isinstance(name, str) else ""
 
@@ -1101,14 +961,57 @@ def _join_share(path: str) -> int:
 def _held_for_join(path: str, facts: _Facts) -> int:
     """What the join will hold for one kept file: its import list, its place in the sorted
     paths and one search's seen set, and, for a file with its own sign, its share."""
-    size = _ENTRY + _tuple(len(facts.imports) + len(facts.graph_refs)) + _JOIN_PER_FILE
+    js_imports = 0
+    js_join = 0
+    if facts.js is not None:
+        js = facts.js
+        js_imports = len(js.local_imports)
+        js_join = _SLOT + _ENTRY
+        if js.env_call_sites:
+            js_join += len(js.env_call_sites) * (_tuple(3) + _SLOT)
+        if js.env_param_reads:
+            js_join += len(js.env_param_reads) * (_tuple(4) + 2 * _ENTRY)
+    size = (
+        _ENTRY
+        + _tuple(len(facts.imports) + len(facts.graph_refs) + js_imports)
+        + _JOIN_PER_FILE
+        + js_join
+    )
     if _sign(path, facts, {}) is not None:
         size += _join_share(path)
     return size
 
 
+def _held_slot(slot: int | str) -> int:
+    if isinstance(slot, str):
+        return _text(slot)
+    return _INT if slot > _SMALL_INT else 0
+
+
+def _held_js_facts(js: _JsFacts) -> int:
+    size = _JS_FACTS
+    for names in (js.local_imports, js.fallback_tools):
+        size += _tuple(len(names)) + sum(_text(name) for name in names)
+    size += _tuple(len(js.env_call_sites))
+    for callee, slot in js.env_call_sites:
+        size += _tuple(2) + _text(callee) + _held_slot(slot)
+    size += _tuple(len(js.env_param_reads))
+    for fn_name, slot, name, _kind, line in js.env_param_reads:
+        size += (
+            _tuple(5)
+            + _text(fn_name)
+            + _held_slot(slot)
+            + _text(name)
+            + (_INT if line > _SMALL_INT else 0)
+        )
+    size += _tuple(len(js.candidate_prop_reads))
+    for name, _kind, line in js.candidate_prop_reads:
+        size += _tuple(3) + _text(name) + (_INT if line > _SMALL_INT else 0)
+    return size
+
+
 def _held_facts(path: str, facts: _Facts) -> int:
-    """At least what keeping one Python file's facts holds, in the walk and in the join after
+    """At least what keeping one source file's facts holds, in the walk and in the join after
     it: the facts and every name in them, the path and its two dict entries (the facts and the
     canonical key), and what the join will hold for it. No name is taken as shared, so it is
     high where Python shares one."""
@@ -1125,13 +1028,19 @@ def _held_facts(path: str, facts: _Facts) -> int:
     for names in (facts.env, facts.tools, facts.keys, facts.graph_refs):
         size += _tuple(len(names)) + sum(_text(name) for name in names)
     size += _tuple(len(facts.env_reads))
-    for name, kind, line in facts.env_reads:
-        size += (
-            _tuple(3)
-            + _text(name)
-            + _text(kind)
-            + (_INT if line > _SMALL_INT else 0)
-        )
+    if path.endswith(_SCRIPT_SUFFIXES):
+        # JS `env_reads` shares the exact `str` objects already charged in `facts.env`
+        # alongside interned `EnvKind` literals, so charge only the tuple and large line ints.
+        for _name, _kind, line in facts.env_reads:
+            size += _tuple(3) + (_INT if line > _SMALL_INT else 0)
+    else:
+        for name, kind, line in facts.env_reads:
+            size += (
+                _tuple(3)
+                + _text(name)
+                + _text(kind)
+                + (_INT if line > _SMALL_INT else 0)
+            )
     if facts.key_line > _SMALL_INT:
         size += _INT
     for pairs in (facts.builds, facts.models, facts.clients):
@@ -1142,6 +1051,8 @@ def _held_facts(path: str, facts: _Facts) -> int:
                 + _text(name)
                 + (_INT if line > _SMALL_INT else 0)
             )
+    if facts.js is not None:
+        size += _held_js_facts(facts.js)
     return size
 
 
@@ -2936,239 +2847,12 @@ def _template_names(data: bytes) -> set[str]:
     return names
 
 
-def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
-    reads: dict[str, tuple[EnvKind, int]] = {}
-    text = _script_code(data.decode("utf-8", errors="ignore"))
-
-    def keep(name: str, kind: EnvKind, line: int) -> None:
-        if (
-            _good_env_name(name)
-            and name not in _OS_ENVIRONMENT
-            and not _is_reserved_env(name)
-            and (name in reads or len(reads) < _NAMES_PER_FILE)
-        ):
-            _keep_read(reads, name, kind, line)
-
-    guards: dict[str, list[int]] = {}
-    guards_found = False
-
-    def thrown_later(var_name: str, after: int) -> bool:
-        nonlocal guards_found
-        if not guards_found:
-            guards_found = True
-            for guard in _SCRIPT_THROW_GUARD.finditer(text):
-                guards.setdefault(guard.group(1), []).append(guard.start())
-        starts = guards.get(var_name, [])
-        at = bisect_left(starts, after)
-        return (
-            at < len(starts)
-            and starts[at] < after + _SCRIPT_GUARD_REACH
-            and _same_block(text, after, starts[at])
-        )
-
-    def direct(reads_of: re.Pattern[str]) -> None:
-        counted = 0
-        line = 1
-        for match in reads_of.finditer(text):
-            line += text.count("\n", counted, match.start())
-            counted = match.start()
-            name = next(group for group in match.groups() if group is not None)
-            kind: EnvKind = "unclear"
-            before = text[max(0, match.start() - 60) : match.start()]
-            if _SCRIPT_NEGATED.search(text, max(0, match.start() - 8), match.start()):
-                stop = _SCRIPT_THROWS.match(text, match.end())
-                if stop is not None and not _either_missing(before, stop.group()):
-                    kind = "required"
-            elif (
-                _SCRIPT_FALLBACK.match(text, match.end())
-                or _SCRIPT_TERNARY.match(text, match.end())
-                or _ternary_branch(before, name)
-            ):
-                kind = "optional"
-            elif _SCRIPT_ASSERTED.match(text, match.end()):
-                kind = "required"
-            elif _SCRIPT_IF_PRESENCE.search(before):
-                if _SCRIPT_MISSING_TEST.match(text, match.end()):
-                    stop = _SCRIPT_THROWS.match(text, match.end())
-                    if stop is not None and not _either_missing(before, stop.group()):
-                        kind = "required"
-                elif _SCRIPT_PRESENCE_END.match(text, match.end()):
-                    kind = "optional"
-            else:
-                var_m = _SCRIPT_VAR_BIND.search(before)
-                if var_m is not None and thrown_later(var_m.group(1), match.end()):
-                    kind = "required"
-            keep(name, kind, line)
-
-    direct(_PROCESS_ENV)
-    if "import.meta.env" in text or "Deno.env" in text or "Bun.env" in text:
-        direct(_SCRIPT_EXTRA_ENV)
-    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {"process"}
-    if aliases:
-        direct(_alias_reads(aliases))
-    counted = 0
-    line = 1
-    for match in _SCRIPT_DESTRUCTURED.finditer(text):
-        start = match.start(1)
-        for item in match.group(1).split(","):
-            found = _SCRIPT_DESTRUCTURED_NAME.match(item)
-            if found is not None:
-                here = start + found.start(1)
-                line += text.count("\n", counted, here)
-                counted = here
-                keep(found.group(1), "optional" if found.group(2) else "unclear", line)
-            start += len(item) + 1
-    if "z." in text and ("process.env" in text or "createEnv" in text):
-        counted = 0
-        line = 1
-        for start, end in _zod_env_spans(text):
-            for match in _SCRIPT_ZOD_FIELD.finditer(text, start, end):
-                line += text.count("\n", counted, match.start())
-                counted = match.start()
-                chain = _zod_chain(text, match)
-                z_kind: EnvKind = (
-                    "optional" if _SCRIPT_ZOD_OPTIONAL.search(chain) else "required"
-                )
-                held = reads.get(match.group(1))
-                if held is not None and held[0] == "unclear":
-                    reads[match.group(1)] = (z_kind, line)
-                else:
-                    keep(match.group(1), z_kind, line)
-    return reads
-
-
-def _same_block(text: str, start: int, end: int) -> bool:
-    depth = 0
-    for brace in _SCRIPT_BRACE.finditer(text, start, end):
-        depth += 1 if brace.group() == "{" else -1
-        if depth < 0:
-            return False
-    return True
-
-
-def _either_missing(before: str, after: str) -> bool:
-    opened = before.rfind("if")
-    return "&&" in after or (opened >= 0 and "&&" in before[opened:])
-
-
-def _closing_paren(text: str, start: int, reach: int = _SCRIPT_SCHEMA_REACH) -> int:
-    depth = 1
-    for paren in _SCRIPT_PAREN.finditer(text, start, start + reach):
-        if paren.group() == "(":
-            depth += 1
-        elif paren.group() == ")":
-            depth -= 1
-            if depth == 0:
-                return paren.start()
-    return -1
-
-
-def _zod_env_spans(text: str) -> list[tuple[int, int]]:
-    parsed = {match.group(1) for match in _SCRIPT_PARSED_SCHEMA.finditer(text)}
-    inline = _SCRIPT_PARSED_INLINE.search(text) is not None
-    spans: list[tuple[int, int]] = []
-    searched = 0
-    for opened in _SCRIPT_ZOD_OBJECT.finditer(text):
-        if searched >= _SCRIPT_SCHEMAS:
-            break
-        name = opened.group("name")
-        known = opened.group("create") is not None or name in parsed
-        if not known and not inline:
-            continue
-        if spans and opened.end() < spans[-1][1]:
-            continue
-        searched += 1
-        end = _closing_paren(text, opened.end())
-        if end < 0:
-            continue
-        if known or _SCRIPT_PARSES_ENV.match(text, end + 1):
-            spans.append((opened.end(), end))
-    return spans
-
-
-def _zod_chain(text: str, field: re.Match[str]) -> str:
-    end = field.end()
-    for _ in range(_SCRIPT_ZOD_CHAIN_LINES):
-        following = _SCRIPT_ZOD_CHAIN.match(text, end)
-        if following is None:
-            break
-        end = following.end()
-    return text[field.start() : end]
-
-
-def _ternary_branch(before: str, name: str) -> bool:
-    head = before.rstrip()
-    if not head.endswith("?") or head.endswith("??"):
-        return False
-    test = head[:-1].rstrip()
-    prior = test[: len(test) - len(name)][-1:]
-    return test.endswith(name) and not (
-        prior.isalnum() or (prior != "" and prior in "_$")
+def _keep_js_env(name: str) -> bool:
+    return (
+        _good_env_name(name)
+        and name not in _OS_ENVIRONMENT
+        and not _is_reserved_env(name)
     )
-
-
-def _script_code(text: str) -> str:
-    def blank(span: re.Match[str]) -> str:
-        if span.group(1) is not None:
-            return span.group()
-        return _SCRIPT_NOT_NEWLINE.sub(" ", span.group())
-
-    code = _SCRIPT_CODE_SPANS.sub(blank, text)
-    return _SCRIPT_TYPE_IMPORT.sub(
-        lambda span: _SCRIPT_NOT_NEWLINE.sub(" ", span.group()), code
-    )
-
-
-def _script_imports(text: str) -> set[str]:
-    return {m.group(1) for m in _SCRIPT_IMPORT_SPEC.finditer(text)}
-
-
-def _imports_any(imports: set[str], packages: Iterable[str]) -> bool:
-    return any(imp == p or imp.startswith(p + "/") for imp in imports for p in packages)
-
-
-def _call_arguments(text: str, start: int) -> str:
-    end = _closing_paren(text, start, _SCRIPT_ARGUMENTS_REACH)
-    return text[start : end if end >= 0 else start + _SCRIPT_ARGUMENTS_REACH]
-
-
-def _passes_key(arguments: str) -> bool:
-    head = arguments.lstrip()
-    if not head:
-        return False
-    return not head.startswith("{") or _JS_API_KEY_OPTION.search(arguments) is not None
-
-
-def _script_implied_keys(text: str, imports: set[str]) -> tuple[set[str], int]:
-    """SDK model keys a JS/TS file reads implicitly: any of its first calls of an SDK's
-    client that passes no key of its own."""
-    keys: set[str] = set()
-    first_line = 0
-    for pattern, pkgs, implied in _JS_SDK_IMPLIED:
-        if not _imports_any(imports, pkgs):
-            continue
-        for at, m in enumerate(pattern.finditer(text)):
-            if at >= _SCRIPT_CALLS:
-                break
-            if not _passes_key(_call_arguments(text, m.end())):
-                keys.update(implied)
-                if not first_line:
-                    first_line = text.count("\n", 0, m.start()) + 1
-                break
-    keyed = {
-        factory.group(1)
-        for at, factory in enumerate(_JS_PROVIDER_FACTORY.finditer(text))
-        if at < _SCRIPT_CALLS and _passes_key(_call_arguments(text, factory.end()))
-    }
-    for pkg, instance, pattern, implied in _JS_AI_SDK_PROVIDER_CALLS:
-        if instance in keyed or not _imports_any(imports, (pkg,)):
-            continue
-        m = pattern.search(text)
-        if m is not None:
-            keys.update(implied)
-            if not first_line:
-                first_line = text.count("\n", 0, m.start()) + 1
-    return keys, first_line
 
 
 _NO_SCRIPT_FACTS = _Facts(
@@ -3185,51 +2869,269 @@ _NO_SCRIPT_FACTS = _Facts(
 )
 
 
-def _script_facts(data: bytes) -> _Facts:
-    """Bounded static facts for a JS/TS file: agent framework builds, env reads, and implied keys."""
+def _has_kept_script_facts(facts: _Facts) -> bool:
+    return bool(
+        facts.builds
+        or facts.invokes
+        or facts.tools
+        or facts.keys
+        or facts.env
+        or facts.js is not None
+    )
+
+
+def _script_facts(data: bytes, path: str = "") -> _Facts:
+    """Single-pass lexical agent, tool, import, env, and implied-key facts for one JS/TS file."""
     if _has_long_line(data):
         raise _Unread()
-    text = _script_code(data.decode("utf-8", errors="ignore"))
-    imports = _script_imports(text)
-    reads = _script_reads(data)
-    builds: list[tuple[str, int]] = []
-    for fw_name, pkgs, builder_re in _JS_AGENT_RULES:
-        if _imports_any(imports, pkgs):
-            m = builder_re.search(text)
-            if m is not None:
-                builds.append((fw_name, text.count("\n", 0, m.start()) + 1))
-    if not any(fw == "vercel_ai" for fw, _ in builds) and _imports_any(
-        imports, ("ai",)
-    ):
-        agent_class = any(
-            _JS_VERCEL_AGENT_CLASS.search(named.group(1))
-            for named in _JS_VERCEL_IMPORTS.finditer(text)
-        )
-        made = _JS_VERCEL_AGENT_NEW.search(text) if agent_class else None
-        m = made or _JS_VERCEL_STREAM_CALL.search(text)
-        if m is not None and (
-            made is not None or agent_class or _JS_VERCEL_AGENT_SIGNAL.search(text)
-        ):
-            builds.append(("vercel_ai", text.count("\n", 0, m.start()) + 1))
-    implied_keys, key_line = _script_implied_keys(text, imports)
-    if builds and not key_line:
-        key_line = builds[0][1]
-    return _Facts(
-        builds=tuple(builds),
-        models=(),
-        found_any=bool(builds),
-        openai_agents=0,
-        provider=bool(implied_keys),
-        clients=(),
-        env=tuple(sorted(reads)),
-        env_reads=tuple(
-            (name, kind, line) for name, (kind, line) in sorted(reads.items())
-        ),
-        key_line=key_line,
-        tools=(),
-        keys=tuple(sorted(implied_keys)),
-        imports=(),
+    parsed = scan_js_file(data, path, work=_Work(_FILE_WORK))
+    env_reads = tuple(
+        (name, kind, line)
+        for name, kind, line in parsed.env_reads
+        if _keep_js_env(name)
     )
+    param_reads = tuple(
+        (fn_name, slot, name, kind, line)
+        for fn_name, slot, name, kind, line in parsed.env_param_reads
+        if _keep_js_env(name)
+    )
+    candidate_props = tuple(
+        (name, kind, line)
+        for name, kind, line in parsed.candidate_prop_reads
+        if _keep_js_env(name)
+    )
+    js_facts = (
+        _JsFacts(
+            local_imports=parsed.local_imports,
+            fallback_tools=parsed.fallback_tools,
+            env_call_sites=parsed.env_call_sites,
+            env_param_reads=param_reads,
+            candidate_prop_reads=candidate_props,
+        )
+        if (
+            parsed.local_imports
+            or parsed.fallback_tools
+            or parsed.env_call_sites
+            or param_reads
+            or candidate_props
+        )
+        else None
+    )
+    if not (
+        parsed.builds
+        or parsed.invokes
+        or parsed.tools
+        or parsed.keys
+        or env_reads
+        or js_facts is not None
+    ):
+        return _NO_SCRIPT_FACTS
+    key_line = parsed.key_line or (parsed.builds[0][1] if parsed.builds else 0)
+    return _Facts(
+        builds=parsed.builds,
+        models=(),
+        found_any=bool(parsed.builds or parsed.invokes or parsed.imports_found),
+        # Scoped npm `@openai/agents` is never shadowed by a local Python `agents/` folder.
+        openai_agents=0,
+        provider=bool(parsed.keys),
+        clients=(),
+        env=tuple(name for name, _, _ in env_reads),
+        tools=parsed.tools,
+        keys=parsed.keys,
+        imports=(),
+        invokes=parsed.invokes,
+        env_reads=env_reads,
+        key_line=key_line,
+        js=js_facts,
+    )
+
+
+def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
+    facts = _script_facts(data)
+    return {name: (kind, line) for name, kind, line in facts.env_reads}
+
+
+def _script_code(text: str) -> str:
+    def blank(span: re.Match[str]) -> str:
+        if span.group(1) is not None:
+            return span.group()
+        return _SCRIPT_NOT_NEWLINE.sub(" ", span.group())
+
+    code = _SCRIPT_CODE_SPANS.sub(blank, text)
+    return _SCRIPT_TYPE_IMPORT.sub(
+        lambda span: _SCRIPT_NOT_NEWLINE.sub(" ", span.group()), code
+    )
+
+
+def _script_imports(text: str) -> set[str]:
+    work = _Work(_FILE_WORK)
+    tokens = _tokenize_js(text, work)
+    _, _, _, package_imports, local_imports = _collect_imports(tokens, work=work)
+    return {spec for spec, _ in package_imports} | set(local_imports)
+
+
+def _script_implied_keys(text: str, imports: set[str]) -> tuple[set[str], int]:
+    """SDK model keys a JS/TS file reads implicitly."""
+    del imports
+    res = scan_js_file(
+        text.encode("utf-8", errors="ignore"),
+        work=_Work(_FILE_WORK),
+        include_env_scopes=False,
+    )
+    return set(res.keys), res.key_line
+
+
+def _resolve_js_import(
+    importer: str, specifier: str, known: dict[str, Any]
+) -> str | None:
+    """Resolve a relative JS/TS import specifier (including TS ESM `.js` -> `.ts`) against ``known``."""
+    folder = posixpath.dirname(importer)
+    joined = posixpath.normpath(_join(folder, specifier))
+    if joined in (".", "..") or joined.startswith(("../", "/")):
+        return None
+    if joined in known:
+        return joined
+    stem = joined
+    for suffix in _SCRIPT_SUFFIXES:
+        if joined.endswith(suffix):
+            stem = joined[: -len(suffix)]
+            break
+    for suffix in _SCRIPT_SUFFIXES:
+        candidate = f"{stem}{suffix}"
+        if candidate in known:
+            return candidate
+    for suffix in _SCRIPT_SUFFIXES:
+        candidate = _join(stem, f"index{suffix}")
+        if candidate in known:
+            return candidate
+    return None
+
+
+def _update_row_read(
+    reads: dict[str, tuple[EnvKind, str, int]],
+    name: str,
+    kind: EnvKind,
+    path: str,
+    line: int,
+) -> None:
+    held = reads.get(name)
+    if held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]:
+        reads[name] = (kind, path, line)
+
+
+def _apply_js_env_and_tools(
+    js_paths: Sequence[str],
+    facts_by_path: dict[str, _Facts],
+    templates: dict[str, str],
+    edges_of: Callable[[str], tuple[str, ...]],
+    reads: dict[str, tuple[EnvKind, str, int]],
+    names: list[str],
+    explicit_tools_count: int,
+    has_explicit_tools: bool,
+    fallback_tools: set[str],
+) -> tuple[list[str], int]:
+    """Bounded JS/TS Layer 2/3 env resolution and explicit-over-fallback tool count.
+
+    Layer 1 (`facts.env` / `facts.env_reads`) is already folded bounded to `ENV_NAMES_KEPT`
+    in `_owned()` / `describe_entry()`. Runs before `_env_names()` truncation so Layer 2/3
+    names participate in ranking and `MODEL_PROVIDER_KEYS` promotion identically on both paths.
+    """
+    if not js_paths:
+        return names, explicit_tools_count
+    owned_js = set(js_paths)
+    defs_by_name: dict[str, dict[str, list[tuple[int | str, str, EnvKind, int]]]] = {}
+    call_sites: list[tuple[str, str, int | str]] = []
+    extra_reads: dict[str, tuple[EnvKind, str, int]] = {}
+    for path in js_paths:
+        facts = facts_by_path.get(path)
+        if facts is None or facts.js is None:
+            continue
+        js = facts.js
+        if js.env_call_sites:
+            for callee, slot in js.env_call_sites:
+                call_sites.append((path, callee, slot))
+        if js.env_param_reads:
+            for fn_name, slot, env_name, kind, line in js.env_param_reads:
+                defs_by_name.setdefault(fn_name, {}).setdefault(path, []).append(
+                    (slot, env_name, kind, line)
+                )
+        # Layer 3: `.env.example` code-vouched non-builtin property/destructured reads.
+        if templates and js.candidate_prop_reads:
+            for env_name, kind, line in js.candidate_prop_reads:
+                if (
+                    env_name in templates
+                    and _keep_js_env(env_name)
+                    and env_name not in _CREDENTIAL_FILE_ENVS
+                ):
+                    _update_row_read(extra_reads, env_name, kind, path, line)
+
+    if call_sites and defs_by_name:
+        reach_cache: dict[str, set[str]] = {}
+
+        def reachable_from(start: str) -> set[str]:
+            cached = reach_cache.get(start)
+            if cached is not None:
+                return cached
+            seen: set[str] = {start}
+            frontier = [start]
+            for _ in range(_IMPORT_DEPTH):
+                nxt: list[str] = []
+                for current in frontier:
+                    for target in edges_of(current):
+                        if target in owned_js and target not in seen:
+                            seen.add(target)
+                            nxt.append(target)
+                frontier = nxt
+                if not frontier:
+                    break
+            seen.discard(start)
+            reach_cache[start] = seen
+            return seen
+
+        # Layer 2: same-file & cross-file call-site `process.env` passing.
+        for caller_path, callee_name, slot in call_sites:
+            defs = defs_by_name.get(callee_name)
+            if not defs:
+                continue
+            if caller_path in defs:
+                target_paths = [caller_path]
+            else:
+                imported_defs = [p for p in reachable_from(caller_path) if p in defs]
+                if imported_defs:
+                    target_paths = sorted(imported_defs)
+                elif len(defs) == 1 or callee_name not in _GENERIC_JS_CALLEES:
+                    target_paths = sorted(defs)
+                else:
+                    target_paths = []
+            for def_path in target_paths:
+                for p_slot, env_name, kind, line in defs[def_path]:
+                    if (
+                        p_slot == slot
+                        and _keep_js_env(env_name)
+                        and env_name not in _CREDENTIAL_FILE_ENVS
+                    ):
+                        _update_row_read(extra_reads, env_name, kind, def_path, line)
+
+    if extra_reads:
+        for env_name, (kind, path, line) in extra_reads.items():
+            _update_row_read(reads, env_name, kind, path, line)
+        merged = sorted({*names, *extra_reads})
+
+        def rank(name: str) -> int:
+            held = reads.get(name)
+            return _read_rank(held[0]) if held is not None else _read_rank("optional")
+
+        names = _kept_by_rank(merged, rank)
+        kept_set = set(names)
+        for name in [n for n in reads if n not in kept_set]:
+            del reads[name]
+
+    final_tools = (
+        explicit_tools_count
+        if has_explicit_tools
+        else min(len(fallback_tools), _TOOLS_COUNTED)
+    )
+    return names, final_tools
 
 
 def _is_project_pyproject(data: bytes) -> bool:
@@ -3591,6 +3493,7 @@ class _Walk:
         self.template_files: dict[str, str] = {}
         self.prompt_paths: list[str] = []
         self.unread = 0
+        self.js_unread = 0
         # Unread files whose reader raised a kind not foreseen (a kit fault, not the file's).
         self.faults = 0
         # When the step after the walk must give up: see _RESULT_GRACE.
@@ -3600,13 +3503,14 @@ class _Walk:
         self.reader.charge(_JOIN_BASE)
         # Files the join works on (`_MAX_JOINED`).
         self.joined = 0
+        self.js_joined = 0
+        self.js_imports_capped = False
         self.stopped: Literal["", "limit", "clock", "memory"] = ""
         self.source_outside_side = False
         self.script_outside_side = False
         self.projects = _Projects(self.top, _PROJECT_FILES, self.reader.charge)
-        self.script_projects = _Projects(
-            self.top, (*_PROJECT_FILES, _PACKAGE_FILE), self.reader.charge
-        )
+        self.js_projects = _Projects(self.top, (_PACKAGE_FILE,), self.reader.charge)
+        self.js_entries: dict[str, tuple[str, ...]] = {}
         self._sdk_self_packages: dict[str, bool] = {}
         self._py_sdk_self_projects: set[str] = set()
         self._llama_index_declared: dict[str, bool] = {}
@@ -3619,7 +3523,7 @@ class _Walk:
         self.package_dirs: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {}
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
-        self._owned_by: dict[str, _Owned] = {}
+        self._owned_by: dict[tuple[str, bool], _Owned] = {}
 
     def run(self) -> None:
         # The customer's own code first, then side folders, so tests and examples can't use
@@ -3657,7 +3561,13 @@ class _Walk:
         if name == _PYPROJECT:
             self._keep_package_dirs(folder, full)
             return
-        is_script = _is_written_script(path) and not _is_never_agent_path(path)
+        if name == _PACKAGE_FILE:
+            try:
+                self._load_package_json(folder)
+            except _CapReached:
+                self.stopped = "limit"
+            return
+        is_script = _is_written_script(path) and not is_js_test_path(path)
         if not (
             name.endswith(".py")
             or is_script
@@ -3679,10 +3589,12 @@ class _Walk:
                     facts = _python_facts(data, shadowed | {"workflows"}, path)
                 self._keep_facts(path, facts)
             elif is_script:
-                facts = _script_facts(data)
-                if facts.builds and self._is_js_sdk_self_folder(folder):
-                    facts = replace(facts, builds=(), found_any=False)
-                if facts.builds or facts.env or facts.keys or path in self.graphs:
+                facts = _script_facts(data, path)
+                if (facts.builds or facts.invokes) and self._is_js_sdk_self_folder(
+                    folder
+                ):
+                    facts = replace(facts, builds=(), invokes=(), found_any=False)
+                if _has_kept_script_facts(facts) or path in self.graphs:
                     self._keep_facts(path, facts)
             elif name == _LANGGRAPH:
                 self._keep_graphs(path, self._graph_targets(folder, data))
@@ -3691,7 +3603,10 @@ class _Walk:
         except _CapReached:
             self.stopped = "limit"
         except _FILE_ERRORS:
-            self.unread += 1
+            if is_script:
+                self.js_unread += 1
+            else:
+                self.unread += 1
         except MemoryError:
             raise
         except Exception:
@@ -3702,7 +3617,10 @@ class _Walk:
             if not self.faults:
                 logger.warning("agent walk: a file's reader failed", exc_info=True)
             self.faults += 1
-            self.unread += 1
+            if is_script:
+                self.js_unread += 1
+            else:
+                self.unread += 1
 
     def _manifest(self, path: str) -> bytes | None:
         if not os.path.isfile(path) or os.path.islink(path):
@@ -3734,21 +3652,55 @@ class _Walk:
         project = self.projects.nearest(posixpath.dirname(entry)) or ""
         return project in self._py_sdk_self_projects
 
-    def _is_js_sdk_self_folder(self, folder: str) -> bool:
-        project = self.script_projects.nearest(folder) or ""
+    def _load_package_json(self, project: str) -> bool:
         cached = self._sdk_self_packages.get(project)
-        if cached is None:
-            self.reader.charge(_ENTRY + _text(project))
-            data = self._manifest(os.path.join(self.top, project, _PACKAGE_FILE))
+        if cached is not None:
+            return cached
+        self.reader.charge(_ENTRY + _text(project))
+        data = self._manifest(os.path.join(self.top, project, _PACKAGE_FILE))
+        is_sdk = False
+        if data is not None:
             try:
-                name = "" if data is None else _package_name(data)
+                is_sdk = _package_name(data) in _JS_SDK_SELF_PACKAGES
             except _FILE_ERRORS:
-                name = ""
-            cached = name in _JS_SDK_SELF_PACKAGES
-            self._sdk_self_packages[project] = cached
-        return cached
+                is_sdk = False
+            entries = parse_package_json_entries_bytes(data, project)
+            if entries:
+                self.reader.charge(
+                    _ENTRY
+                    + _text(project)
+                    + _tuple(len(entries))
+                    + sum(_text(p) for p in entries)
+                )
+                self.js_entries[project] = entries
+        self._sdk_self_packages[project] = is_sdk
+        return is_sdk
+
+    def _is_js_sdk_self_folder(self, folder: str) -> bool:
+        project = self.js_projects.nearest(folder) or ""
+        return self._load_package_json(project)
 
     def _keep_facts(self, path: str, facts: _Facts) -> None:
+        if path.endswith(_SCRIPT_SUFFIXES):
+            has_own_sign = _sign(path, facts, {}) is not None
+            if (
+                facts.js is not None
+                and facts.js.local_imports
+                and not has_own_sign
+            ):
+                if self.js_joined >= _MAX_JS_JOINED:
+                    self.js_imports_capped = True
+                    facts = replace(facts, js=replace(facts.js, local_imports=()))
+                else:
+                    self.js_joined += 1
+            joined = has_own_sign
+            if joined and self.joined >= _MAX_JOINED:
+                raise _CapReached()
+            self.reader.charge(_held_facts(path, facts))
+            self.facts[path] = facts
+            self._keys[path] = path
+            self.joined += joined
+            return
         joined = _joined(path, facts)
         if joined and self.joined >= _MAX_JOINED:
             raise _CapReached()
@@ -3886,6 +3838,12 @@ class _Walk:
                 target = self._graph_named(path, graph_id)
                 if target is not None and target != path and target in self.facts:
                     found[self._keys[target]] = None
+            js = self.facts[path].js
+            if js is not None:
+                for specifier in js.local_imports:
+                    target = _resolve_js_import(path, specifier, self.facts)
+                    if target is not None and target != path:
+                        found[self._keys[target]] = None
             self._edges[path] = tuple(found)
         return self._edges[path]
 
@@ -4039,6 +3997,78 @@ class _Walk:
                     work_signs[path] = "agent_py"
                     coordinators.add(path)
 
+        # Promote at most one top tie-broken JS/TS entrypoint per connected strong JS agent set
+        # within a JS project so `src/main.ts` absorbs `src/graph.ts` without colliding with `index.ts`.
+        js_strong_projects = {
+            project_of(path)
+            for path, sign in work_signs.items()
+            if sign not in _WEAKEST
+            and not is_side(path)
+            and path.endswith(_SCRIPT_SUFFIXES)
+        }
+        if js_strong_projects:
+            js_candidates: dict[tuple[str, frozenset[str]], list[str]] = {}
+            for path in sorted(self.facts):
+                if (
+                    path in work_signs
+                    or not path.endswith(_SCRIPT_SUFFIXES)
+                    or _is_never_agent_path(path)
+                    or is_side(path)
+                    or is_js_test_path(path)
+                ):
+                    continue
+                facts = self.facts[path]
+                if facts.js is None or not facts.js.local_imports:
+                    continue
+                proj = project_of(path)
+                if proj not in js_strong_projects:
+                    continue
+                pkg_entries = self.js_entries.get(proj, ())
+                stem = posixpath.splitext(posixpath.basename(path))[0].lower()
+                if path not in pkg_entries and stem not in _JS_ENTRY_PRIORITY:
+                    continue
+                reached = self._reached(path, work_signs)
+                same_strong = frozenset(
+                    target
+                    for target in reached
+                    if not is_side(target)
+                    and target.endswith(_SCRIPT_SUFFIXES)
+                    and project_of(target) == proj
+                    and work_signs[target] not in _WEAKEST
+                )
+                if same_strong:
+                    js_candidates.setdefault((proj, same_strong), []).append(path)
+            covered_by_proj: dict[str, set[str]] = {}
+            for (proj, targets), paths in sorted(
+                js_candidates.items(),
+                key=lambda item: (item[0][0], -len(item[0][1]), sorted(item[0][1])),
+            ):
+                covered = covered_by_proj.setdefault(proj, set())
+                if targets <= covered:
+                    continue
+                pkg_entries = set(self.js_entries.get(proj, ()))
+
+                def _js_entry_rank(p: str) -> tuple[bool, int, int, str]:
+                    return (
+                        p not in pkg_entries,
+                        _JS_ENTRY_PRIORITY.get(
+                            posixpath.splitext(posixpath.basename(p))[0].lower(), 5
+                        ),
+                        len(p),
+                        p,
+                    )
+
+                winner = min(paths, key=_js_entry_rank)
+                # Do not let a lower-priority barrel (e.g. `src/index.ts`) usurp a single strong
+                # entry that already outranks it (e.g. `src/main.ts`).
+                if len(targets) == 1:
+                    only_target = next(iter(targets))
+                    if _js_entry_rank(winner) >= _js_entry_rank(only_target):
+                        continue
+                work_signs[winner] = "agent_py"
+                coordinators.add(winner)
+                covered.update(targets)
+
         nodes = sorted(work_signs)
         for node in nodes:
             if work_signs[node] not in ("agent_py", "client", "model") or is_side(node):
@@ -4135,10 +4165,10 @@ class _Walk:
                 if project in (stronger_any if side else stronger_own):
                     continue
             kept.append((entry, side))
-        sharing: dict[str, int] = {}
+        sharing: dict[tuple[str, bool], int] = {}
         for other, other_side in kept:
             if not other_side:
-                key = project_of(other)
+                key = (project_of(other), other.endswith(_SCRIPT_SUFFIXES))
                 sharing[key] = sharing.get(key, 0) + 1
         agents = []
         for entry, side in kept:
@@ -4155,23 +4185,27 @@ class _Walk:
         return agents
 
     def _projects_for(self, path: str) -> _Projects:
-        return (
-            self.script_projects if path.endswith(_SCRIPT_SUFFIXES) else self.projects
-        )
+        return self.js_projects if path.endswith(_SCRIPT_SUFFIXES) else self.projects
 
     def _project_of(self, path: str) -> str:
         return self._projects_for(path).nearest(posixpath.dirname(path)) or ""
 
-    def _subfolder(self, entry: str, side: bool, sharing: dict[str, int]) -> str:
+    def _subfolder(
+        self, entry: str, side: bool, sharing: dict[tuple[str, bool], int]
+    ) -> str:
         folder = posixpath.dirname(entry)
         if side:
             return folder
         project = self._projects_for(entry).nearest(folder)
         if project is None:
             return folder
-        # Only agents of this same project count: one in a deeper project of its own
-        # doesn't move this agent's folder.
-        return project if sharing.get(project, 0) == 1 else folder
+        # Only agents of this same project and language count: one in a deeper project of its own
+        # or in another language doesn't move this agent's folder.
+        return (
+            project
+            if sharing.get((project, entry.endswith(_SCRIPT_SUFFIXES)), 0) == 1
+            else folder
+        )
 
     def _openai_agents_shadowed(self, path: str) -> bool:
         """Mirror ``framework_detection._agents_rule``: when a local ``agents/`` package (one
@@ -4196,6 +4230,7 @@ class _Walk:
     def candidate(
         self, agent: _Agent, listed: list[_Agent], *, upload: bool
     ) -> Candidate:
+        is_js = agent.entry.endswith(_SCRIPT_SUFFIXES)
         subfolder = "" if upload else agent.subfolder
         deeper: list[str] = []
         if not upload:
@@ -4203,10 +4238,16 @@ class _Walk:
             deeper = [
                 other.subfolder
                 for other in listed
-                if other.subfolder != subfolder and _under(other.subfolder, subfolder)
+                if other.subfolder != subfolder
+                and _under(other.subfolder, subfolder)
+                and other.entry.endswith(_SCRIPT_SUFFIXES) == is_js
             ]
-        owned = self._owned(subfolder, deeper)
-        names, tools = owned.names, owned.tools
+        owned = self._owned(subfolder, deeper, is_js=is_js)
+        names = list(owned.names)
+        tools = owned.tools
+        has_explicit_tools = owned.has_explicit_tools
+        fallback_tools = set(owned.fallback_tools)
+        js_paths = list(owned.js_paths)
         keys = dict(owned.keys)
         reads = dict(owned.reads)
         facts = self.facts.get(agent.entry)
@@ -4215,16 +4256,33 @@ class _Walk:
             _under(agent.entry, subfolder)
             and not any(_under(agent.entry, folder) for folder in deeper)
             and not _is_side_path(_below(agent.entry, subfolder))
+            and not is_js_test_path(_below(agent.entry, subfolder))
         ):
             # The entry is always its own row's, even where the folder rule leaves it out.
-            names = _first_names((names, facts.env), _file_rank(reads, facts))
-            tools += len(facts.tools)
-            _keep_file_reads(reads, agent.entry, facts, names)
+            if facts.js is not None:
+                if agent.entry not in js_paths:
+                    js_paths.append(agent.entry)
+                if facts.js.fallback_tools:
+                    fallback_tools.update(facts.js.fallback_tools)
+            if facts.env:
+                names = _first_names((names, facts.env), _file_rank(reads, facts))
+                _keep_file_reads(reads, agent.entry, facts, names)
+            if facts.tools:
+                tools = min(tools + len(facts.tools), _TOOLS_COUNTED)
+                has_explicit_tools = True
             for key in _file_keys(facts, shadowed_openai=shadowed_openai):
                 keys.setdefault(key, (agent.entry, facts.key_line))
         if subfolder and agent.entry in self.facts:
             for dep in self._config_modules(agent.entry, subfolder):
                 dep_facts = self.facts[dep]
+                if dep_facts.js is not None:
+                    if dep not in js_paths:
+                        js_paths.append(dep)
+                    if (
+                        dep_facts.js.fallback_tools
+                        and len(fallback_tools) < _TOOLS_COUNTED
+                    ):
+                        fallback_tools.update(dep_facts.js.fallback_tools)
                 if dep_facts.env:
                     names = _first_names(
                         (names, dep_facts.env), _file_rank(reads, dep_facts)
@@ -4238,6 +4296,18 @@ class _Walk:
         for folder in dict.fromkeys((subfolder, "")):
             for name in sorted(self.templates.get(folder, ())):
                 templates.setdefault(name, self.template_files[folder])
+        if is_js and js_paths:
+            names, tools = _apply_js_env_and_tools(
+                js_paths,
+                self.facts,
+                templates,
+                self._imported,
+                reads,
+                names,
+                tools,
+                has_explicit_tools,
+                fallback_tools,
+            )
         env_names = _env_names(names, set(templates), keys, reads)
         project_file = self._projects_for(agent.entry).file_in(subfolder)
         effective_builds = (
@@ -4285,6 +4355,7 @@ class _Walk:
 
     def _config_modules(self, entry: str, subfolder: str) -> list[str]:
         project = self._project_of(entry)
+        is_js = entry.endswith(_SCRIPT_SUFFIXES)
         seen = {entry}
         level = [entry]
         found: list[str] = []
@@ -4296,6 +4367,7 @@ class _Walk:
                     if (
                         dep in seen
                         or dep not in self.facts
+                        or dep.endswith(_SCRIPT_SUFFIXES) != is_js
                         or _is_never_agent_path(dep)
                         or _is_side_path(dep)
                         or self._project_of(dep) != project
@@ -4310,19 +4382,23 @@ class _Walk:
             level = following
         return found
 
-    def _owned(self, subfolder: str, deeper: list[str]) -> _Owned:
+    def _owned(self, subfolder: str, deeper: list[str], *, is_js: bool) -> _Owned:
         """The first setting names, the distinct tool names' count and the keys clients read for
         themselves, of the kept files a row at ``subfolder`` owns: under it, under none of the
-        ``deeper`` listed folders, and not in a side folder below it. Rows of one folder share
-        one pass over its range of the sorted paths. The tool names are let go once counted."""
-        if subfolder in self._owned_by:
-            return self._owned_by[subfolder]
+        ``deeper`` listed folders, in the row's own language, and not in a side folder below it.
+        Rows of one folder and language share one pass over its range of the sorted paths. The
+        tool names are let go once counted."""
+        cache_key = (subfolder, is_js)
+        if cache_key in self._owned_by:
+            return self._owned_by[cache_key]
         if self._sorted is None:
             self._sorted = sorted(self.facts)
         paths = self._sorted
         start, end = _range(paths, subfolder)
         names: list[str] = []
         tools: set[str] = set()
+        fallback_tools: set[str] = set()
+        js_paths: list[str] = []
         keys: dict[str, tuple[str, int]] = {}
         reads: dict[str, tuple[EnvKind, str, int]] = {}
         at = start
@@ -4334,8 +4410,15 @@ class _Walk:
                 checked += 1
                 if not checked % 4_096:
                     self._in_time()
-                if not _is_side_path(_below(path, subfolder)):
+                below = _below(path, subfolder)
+                if not _is_side_path(below) and not is_js_test_path(below):
                     facts = self.facts[path]
+                    if path.endswith(_SCRIPT_SUFFIXES) != is_js:
+                        continue
+                    if facts.js is not None:
+                        js_paths.append(path)
+                        if facts.js.fallback_tools and len(fallback_tools) < _TOOLS_COUNTED:
+                            fallback_tools.update(facts.js.fallback_tools)
                     if facts.env:
                         names = _first_names(
                             (names, facts.env), _file_rank(reads, facts)
@@ -4348,8 +4431,16 @@ class _Walk:
                     ):
                         keys.setdefault(key, (path, facts.key_line))
             at = max(at, skip_end)
-        owned = _Owned(names, min(len(tools), _TOOLS_COUNTED), keys, reads)
-        self._owned_by[subfolder] = owned
+        owned = _Owned(
+            names,
+            min(len(tools), _TOOLS_COUNTED),
+            keys,
+            reads,
+            has_explicit_tools=bool(tools),
+            fallback_tools=tuple(sorted(fallback_tools))[:_TOOLS_COUNTED],
+            js_paths=tuple(js_paths),
+        )
+        self._owned_by[cache_key] = owned
         return owned
 
     def _imported_in_project(self) -> frozenset[str]:
@@ -4410,7 +4501,14 @@ class _Walk:
             else:
                 left_out += 1
         agents.sort(
-            key=lambda a: (a.side, -_STRENGTH[a.sign], a.subfolder, a.entry)
+            key=lambda a: (
+                a.side,
+                a.sign in _WEAKEST,
+                a.entry.endswith(_SCRIPT_SUFFIXES),
+                -_STRENGTH[a.sign],
+                a.subfolder,
+                a.entry,
+            )
         )
         listed = agents[:1] if upload else agents[:_MAX_AGENTS]
         outside = {sign for path, sign in signs.items() if not _is_side_path(path)}
@@ -4432,6 +4530,8 @@ class _Walk:
             upload_others_side=sum(agent.side for agent in agents[len(listed) :])
             if upload
             else 0,
+            js_unread_files=self.js_unread,
+            js_imports_capped=self.js_imports_capped,
         )
 
 
@@ -4584,16 +4684,6 @@ def _row_env_reads(
     return tuple(rows)
 
 
-def _tool_count(groups: Iterable[tuple[str, ...]]) -> int:
-    """The distinct tool names in ``groups``, counted up to `_TOOLS_COUNTED`."""
-    seen: set[str] = set()
-    for names in groups:
-        if len(seen) >= _TOOLS_COUNTED:
-            break
-        seen.update(names)
-    return min(len(seen), _TOOLS_COUNTED)
-
-
 def _prompt_count(paths: list[str], subfolder: str) -> int:
     return sum(
         1
@@ -4615,6 +4705,8 @@ def _empty_result(walk: _Walk, stopped: Literal["limit", "memory", "clock"]) -> 
         paths_left_out=0,
         upload_others=0,
         upload_others_side=0,
+        js_unread_files=walk.js_unread,
+        js_imports_capped=walk.js_imports_capped,
     )
 
 
@@ -4662,13 +4754,15 @@ def walk_repo(
         walk.facts.clear()
         return _empty_result(walk, "limit")
     logger.info(
-        "agent walk: files_read=%d unread=%d reader_faults=%d agents=%d left_out=%d stopped=%s",
+        "agent walk: files_read=%d unread=%d reader_faults=%d agents=%d left_out=%d stopped=%s js_unread=%d js_imports_capped=%s",
         walk.reader.files_read,
         result.unread_files,
         walk.faults,
         len(result.agents),
         result.paths_left_out,
         result.stopped or "no",
+        result.js_unread_files,
+        "yes" if result.js_imports_capped else "no",
     )
     return result
 
@@ -4750,16 +4844,17 @@ class _Description:
         *,
         deadline: float,
         clock: Callable[[], float],
+        is_js: bool = False,
     ) -> None:
         self.top = top
         self.entry = entry
         self.subfolder = subfolder
         self.deadline = deadline
         self.clock = clock
+        self.is_js = is_js
+        self.is_py = entry.endswith(".py")
         self.projects = _Projects(top, _PROJECT_FILES)
         self.facts: dict[str, _Facts] = {}
-        self.script_env: dict[str, tuple[str, EnvKind, int]] = {}
-        self.script_keys: dict[str, tuple[str, int]] = {}
         self.llama_index_declared: dict[str, bool] = {}
         self.templates: dict[str, str] = {}
         self.prompt_files = 0
@@ -4828,9 +4923,20 @@ class _Description:
         below = _below(path, self.subfolder)
         if "prompt" in below.lower() and not os.path.islink(full):
             self.prompt_files += 1
-        if path != self.entry and _is_side_path(below):
+        if path != self.entry and (_is_side_path(below) or is_js_test_path(below)):
             return
-        if not name.endswith((".py", *_SCRIPT_SUFFIXES)):
+        if self.is_js:
+            if not name.endswith(_SCRIPT_SUFFIXES):
+                return
+            if path != self.entry and not _is_written_script(path):
+                return
+        elif self.is_py:
+            if not name.endswith(".py"):
+                return
+        elif not name.endswith(".py") and not (
+            name.endswith(_SCRIPT_SUFFIXES)
+            and (path == self.entry or _is_written_script(path))
+        ):
             return
         data = self._read(full)
         if data is None:
@@ -4843,13 +4949,9 @@ class _Description:
                     facts = _python_facts(data, shadowed | {"workflows"}, path)
                 self.facts[path] = facts
             else:
-                script = _script_facts(data)
-                for found, kind, line in script.env_reads:
-                    held = self.script_env.get(found)
-                    if held is None or _KIND_RANK[kind] > _KIND_RANK[held[1]]:
-                        self.script_env[found] = (path, kind, line)
-                for key in _file_keys(script, shadowed_openai=False):
-                    self.script_keys.setdefault(key, (path, script.key_line))
+                js_facts = _script_facts(data, path)
+                if _has_kept_script_facts(js_facts):
+                    self.facts[path] = js_facts
         except _FILE_ERRORS:
             # Its facts are missing, so the row's counts are short.
             self.short = True
@@ -4910,7 +5012,14 @@ def describe_entry(
         return None
     top = os.fspath(source)
     entry_folder = posixpath.dirname(entry)
-    projects = _Projects(top, (*_PROJECT_FILES, _PACKAGE_FILE))
+    is_js = entry.endswith(_SCRIPT_SUFFIXES)
+    is_py = entry.endswith(".py")
+    manifest_files = (
+        (_PACKAGE_FILE,)
+        if is_js
+        else (_PROJECT_FILES if is_py else (*_PROJECT_FILES, _PACKAGE_FILE))
+    )
+    projects = _Projects(top, manifest_files)
     if upload:
         subfolder = ""
     elif (not folder or fits_path_rule(folder)) and _under(entry, folder):
@@ -4918,7 +5027,9 @@ def describe_entry(
     else:
         nearest = projects.nearest(entry_folder)
         subfolder = entry_folder if nearest is None else nearest
-    reading = _Description(top, entry, subfolder, deadline=deadline, clock=clock)
+    reading = _Description(
+        top, entry, subfolder, deadline=deadline, clock=clock, is_js=is_js
+    )
     try:
         reading.run()
     except MemoryError:
@@ -4930,20 +5041,61 @@ def describe_entry(
         logger.warning("agent description stopped", exc_info=True)
         reading.partial = True
     facts = reading.facts.get(entry)
-    reads: dict[str, tuple[EnvKind, str, int]] = {
-        name: (kind, path, line) for name, (path, kind, line) in reading.script_env.items()
-    }
-    keys: dict[str, tuple[str, int]] = dict(reading.script_keys)
+    reads: dict[str, tuple[EnvKind, str, int]] = {}
+    keys: dict[str, tuple[str, int]] = {}
+    js_paths: list[str] = []
+    explicit_tools: set[str] = set()
+    fallback_tools: set[str] = set()
+    code_names: list[str] = []
     for path in sorted(reading.facts):
         found = reading.facts[path]
-        for name, kind, line in found.env_reads:
-            held = reads.get(name)
-            if held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]:
-                reads[name] = (kind, path, line)
+        if found.js is not None:
+            js_paths.append(path)
+            if found.js.fallback_tools and len(fallback_tools) < _TOOLS_COUNTED:
+                fallback_tools.update(found.js.fallback_tools)
+        if found.env:
+            code_names = _first_names((code_names, found.env), _file_rank(reads, found))
+            _keep_file_reads(reads, path, found, code_names)
+        if len(explicit_tools) < _TOOLS_COUNTED:
+            explicit_tools.update(found.tools)
         shadowed = reading.shadows_openai(path, found)
         for key in _file_keys(found, shadowed_openai=shadowed):
             keys.setdefault(key, (path, found.key_line))
-    code = sorted(reads)
+
+    js_edge_cache: dict[str, tuple[str, ...]] = {}
+
+    def describe_js_edges(path: str) -> tuple[str, ...]:
+        cached = js_edge_cache.get(path)
+        if cached is not None:
+            return cached
+        found = reading.facts.get(path)
+        if found is None or found.js is None:
+            js_edge_cache[path] = ()
+            return ()
+        resolved: dict[str, None] = {}
+        for specifier in found.js.local_imports:
+            target = _resolve_js_import(path, specifier, reading.facts)
+            if target is not None and target != path:
+                resolved[target] = None
+        edges = tuple(resolved)
+        js_edge_cache[path] = edges
+        return edges
+
+    if is_js and js_paths:
+        code, tools = _apply_js_env_and_tools(
+            js_paths,
+            reading.facts,
+            reading.templates,
+            describe_js_edges,
+            reads,
+            code_names,
+            min(len(explicit_tools), _TOOLS_COUNTED),
+            bool(explicit_tools),
+            fallback_tools,
+        )
+    else:
+        code = code_names
+        tools = min(len(explicit_tools), _TOOLS_COUNTED)
     env_names = _env_names(code, set(reading.templates), keys, reads)
     entry_shadowed = facts is not None and reading.shadows_openai(entry, facts)
     project_file = projects.file_in(subfolder)
@@ -4968,7 +5120,7 @@ def describe_entry(
         partial=partial,
         env_names=env_names,
         env_reads=_row_env_reads(env_names, reads, keys, reading.templates),
-        tools=_tool_count(found.tools for found in reading.facts.values()),
+        tools=tools,
         prompt_files=reading.prompt_files,
         evidence=_evidence(
             entry,

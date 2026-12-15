@@ -47,6 +47,7 @@ _KNOWN_ENV_LABELS: dict[str, str] = {
     "ANTHROPIC_API_KEY": "Anthropic API key",
     "GEMINI_API_KEY": "Gemini API key",
     "GOOGLE_API_KEY": "Google API key",
+    "GOOGLE_GENERATIVE_AI_API_KEY": "Google Generative AI API key",
     "GOOGLE_APPLICATION_CREDENTIALS_JSON": "Google service account JSON",
     "VAPI_API_KEY": "Vapi API key",
     "RETELL_API_KEY": "Retell API key",

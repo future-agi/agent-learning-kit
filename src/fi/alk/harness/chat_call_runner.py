@@ -1068,6 +1068,7 @@ class HostedChatTarget:
         door: Any = None,
         scenario_variables: Mapping[str, Any] | None = None,
         call_execution_id: str | None = None,
+        include_tools: bool | None = None,
     ) -> None:
         from .chat_transport import filter_request_variables
 
@@ -1077,6 +1078,7 @@ class HostedChatTarget:
         self.world = world
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
+        self._include_tools = include_tools
         self._call_execution_id = _clean_call_execution_id(call_execution_id)
         self._scenario_variables = filter_request_variables(
             interface, dict(scenario_variables or {})
@@ -1174,9 +1176,15 @@ class HostedChatTarget:
                     messages=list(self._messages),
                     new_message=dict(self._messages[-1]),
                     tools=_tools(self._contract)
-                    if self._contract.runtime
-                    and self._contract.runtime.interface
-                    and self._contract.runtime.interface.include_tools
+                    if (
+                        self._include_tools
+                        if self._include_tools is not None
+                        else bool(
+                            self._contract.runtime
+                            and self._contract.runtime.interface
+                            and self._contract.runtime.interface.include_tools
+                        )
+                    )
                     else [],
                     variables=dict(self._scenario_variables),
                 )
