@@ -26,6 +26,7 @@ from pydantic import (
     JsonValue,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -41,7 +42,7 @@ MAX_WEBSITE_EXTRA_ORIGINS = 10
 MIN_WEBSITE_MAX_STATES = 5
 MAX_WEBSITE_MAX_STATES = 50
 MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
-_E164_PHONE = re.compile(r"^\+[1-9]\d{1,14}$")
+_E164_PHONE = re.compile(r"^\+[1-9]\d{6,14}$")
 _WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
 _PLATFORM_BROWSER_PROVIDER_KEYS: dict[str, frozenset[str]] = {
     "browserbase": frozenset({"ALK_BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"}),
@@ -263,7 +264,20 @@ class RepositorySource(BaseModel):
     image: str | None = None
     endpoint: str | None = None
     subfolder: str | None = None
+    entry: str | None = None
     website: WebsiteSource | None = None
+
+    @field_validator("entry", mode="before")
+    @classmethod
+    def _usable_entry_or_none(cls, value):
+        from .source_folder import _FOLDER_FORM, _FOLDER_MAX
+
+        if not isinstance(value, str):
+            return None
+        entry = value.strip()
+        if len(entry) > _FOLDER_MAX or not _FOLDER_FORM.fullmatch(entry):
+            return None
+        return entry
 
     @model_validator(mode="before")
     @classmethod
@@ -306,6 +320,16 @@ class RepositorySource(BaseModel):
         if self.kind is SourceKind.GITHUB and self.commit_sha:
             if not is_commit_sha(self.commit_sha):
                 raise ValueError("github_commit_sha_invalid")
+        return self
+
+    @model_validator(mode="after")
+    def _entry_inside_the_source(self) -> RepositorySource:
+        if self.entry and (
+            self.kind
+            not in (SourceKind.GITHUB, SourceKind.ARCHIVE, SourceKind.LOCAL_REPOSITORY)
+            or (self.subfolder and not self.entry.startswith(self.subfolder + "/"))
+        ):
+            object.__setattr__(self, "entry", None)
         return self
 
 
@@ -460,7 +484,9 @@ class HarnessArtifactPolicy(BaseModel):
     level: ArtifactLevel = ArtifactLevel.TRACES
     retention_days: int | None = Field(default=30, ge=1, le=3650)
     allow_bundle_download: bool = False
-    max_artifact_bytes: int = Field(default=1_073_741_824, ge=0)
+    max_artifact_bytes: int = Field(default=5_368_709_120, ge=0)
+    # Bytes of max_artifact_bytes only evidence kinds may use; absent from older platforms, so 0.
+    protected_evidence_bytes: int = Field(default=0, ge=0)
 
 
 class SandboxSecurityPolicy(BaseModel):
@@ -778,6 +804,15 @@ def _with_openai_prefix(target_model: str) -> str:
     return name if name.startswith("openai/") else f"openai/{name}"
 
 
+class JobSkill(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore", frozen=True)
+
+    name: str = Field(min_length=1, max_length=64)
+    version_number: int = Field(ge=1)
+    path: str = Field(min_length=1, max_length=512)
+    kind: str = Field(pattern=r"^(skill|context)$")
+
+
 class HarnessJob(BaseModel):
     schema_version: str = HARNESS_JOB_SCHEMA_VERSION
     job_id: str
@@ -841,6 +876,14 @@ class HarnessJob(BaseModel):
                 "using the available execution capabilities; this standalone Dockerfile limitation "
                 "does not prohibit source-owned Compose deployment when enabled. Do not invent a replacement agent "
                 "when its required runtime is unsupported."
+            )
+        if self.source.entry:
+            instructions.append(
+                f"The person picked {self.source.entry} (a path from the source's root) as the "
+                "file that starts this agent. Read it first. The runtime you record must start "
+                "this file, with the launcher its project uses (node, tsx, bun, python, uv or the "
+                "like), even where a Dockerfile, a package.json script or another file name "
+                "suggests a different one."
             )
         names = self.available_target_environment_names()
         target_model = self.agent.config.get("target_model")
@@ -1100,6 +1143,7 @@ class FailureCause(str, Enum):
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
     EGRESS_BLOCKED = "egress_blocked"
+    TOOL_NOT_BOUND = "tool_not_bound"
 
 
 class FailureOwner(str, Enum):
@@ -1124,6 +1168,14 @@ class HarnessFailure(BaseModel):
     message: str
     retryable: bool = False
     details: dict[str, JsonValue] = Field(default_factory=dict)
+    cause: FailureCause | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if self.cause is None:
+            data.pop("cause", None)
+        return data
 
     @property
     def owner(self) -> FailureOwner:

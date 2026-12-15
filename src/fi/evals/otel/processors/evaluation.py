@@ -174,7 +174,9 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
             # Extract content for evaluation
             prompt = self._extract_prompt(attrs)
             completion = self._extract_completion(attrs)
-            model = attrs.get(GenAIAttributes.REQUEST_MODEL)
+            model = attrs.get(GenAIAttributes.REQUEST_MODEL) or attrs.get(
+                GenAIAttributes.RESPONSE_MODEL
+            )
 
             if not prompt or not completion:
                 logger.debug(f"Skipping evaluation for span {span_id}: no content")
@@ -199,6 +201,30 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
         except Exception as e:
             logger.warning(f"Evaluation processing error: {e}")
 
+    @staticmethod
+    def _extract_indexed_content(
+        attrs: Dict[str, Any],
+        prefix: str,
+        suffix: str = ".content",
+    ) -> Optional[str]:
+        """Extract indexed GenAI content attributes (e.g. gen_ai.prompt.{i}.content)."""
+        indexed: List[tuple[int, str]] = []
+        for key, value in attrs.items():
+            if not isinstance(key, str) or not key.startswith(prefix) or not key.endswith(suffix):
+                continue
+            mid = key[len(prefix) : len(key) - len(suffix)]
+            if not mid.isdigit():
+                continue
+            if value is None:
+                continue
+            text = str(value)
+            if text:
+                indexed.append((int(mid), text))
+        if not indexed:
+            return None
+        indexed.sort(key=lambda item: item[0])
+        return "\n".join(text for _, text in indexed)
+
     def _extract_prompt(self, attrs: Dict[str, Any]) -> Optional[str]:
         """Extract prompt from span attributes."""
         for key in [
@@ -207,9 +233,12 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
             "prompt",
             "input",
         ]:
-            if key in attrs:
-                return str(attrs[key])
-        return None
+            val = attrs.get(key)
+            if val is not None:
+                text = str(val)
+                if text:
+                    return text
+        return self._extract_indexed_content(attrs, "gen_ai.prompt.")
 
     def _extract_completion(self, attrs: Dict[str, Any]) -> Optional[str]:
         """Extract completion from span attributes."""
@@ -220,9 +249,12 @@ class EvaluationSpanProcessor(BaseSpanProcessor):
             "output",
             "response",
         ]:
-            if key in attrs:
-                return str(attrs[key])
-        return None
+            val = attrs.get(key)
+            if val is not None:
+                text = str(val)
+                if text:
+                    return text
+        return self._extract_indexed_content(attrs, "gen_ai.completion.")
 
     def _evaluate_sync(
         self,

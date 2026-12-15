@@ -7,6 +7,7 @@ evaluation pipelines from natural language descriptions or templates.
 import inspect
 import logging
 import time
+from types import SimpleNamespace
 from typing import Dict, Any, List, Optional, Type, Union
 
 from .types import AutoEvalResult, AppAnalysis
@@ -95,6 +96,21 @@ def _get_scanner_class(name: str) -> Optional[Type]:
     return _scanner_classes().get(name)
 
 
+def _validate_delegate_categories(scanner: ScannerConfig) -> None:
+    """Check category names without instantiating the scanner or evaluator."""
+    if not {"categories", "thresholds"}.intersection(scanner.params or {}):
+        return
+    from fi.evals.guardrails.scanners.eval_delegate import EvalDelegateScanner
+
+    cls = _get_scanner_class(scanner.name)
+    # Subclasses inheriting this constructor accept the same category settings.
+    # Factories and custom constructors may interpret their parameters differently.
+    if isinstance(cls, type) and cls.__init__ is EvalDelegateScanner.__init__:
+        cls.normalize_category_config(
+            scanner.params.get("categories"), scanner.params.get("thresholds")
+        )
+
+
 class AutoEvalPipeline:
     """
     Automatic evaluation pipeline builder.
@@ -138,6 +154,10 @@ class AutoEvalPipeline:
             config: AutoEvalConfig with evaluations and scanners
             analysis: Optional AppAnalysis for explanation context
         """
+        for scanner in config.scanners:
+            if scanner.enabled:
+                _validate_delegate_categories(scanner)
+
         self.config = config
         self.analysis = analysis
         self._evaluator = None
@@ -304,6 +324,13 @@ class AutoEvalPipeline:
                 results.append(result)
             except Exception as e:
                 logger.warning(f"Core metric '{eval_config.name}' failed: {e}")
+                results.append(
+                    SimpleNamespace(
+                        eval_name=eval_config.name,
+                        score=None,
+                        error=str(e),
+                    )
+                )
         return results
 
     def _build_evaluator(self) -> None:
@@ -318,14 +345,19 @@ class AutoEvalPipeline:
         for eval_config in self._get_class_configs():
             eval_class = _get_eval_class(eval_config.name)
             if eval_class is None:
-                logger.warning(f"Evaluation class not found: {eval_config.name}")
-                continue
+                valid_names = sorted(_EVAL_CLASS_REGISTRY)
+                raise ValueError(
+                    f"unknown evaluation {eval_config.name!r}; "
+                    f"valid: {', '.join(valid_names)}"
+                )
 
             try:
                 instance = eval_class(**eval_config.params)
                 self._eval_instances.append(instance)
             except Exception as e:
-                logger.warning(f"Failed to instantiate {eval_config.name}: {e}")
+                raise ValueError(
+                    f"Evaluation {eval_config.name} could not be built: {type(e).__name__}"
+                ) from e
 
         if self._eval_instances:
             mode = (
@@ -366,6 +398,12 @@ class AutoEvalPipeline:
 
                 if not isinstance(instance, BaseScanner):
                     raise TypeError(f"{scanner_config.name} did not return a scanner")
+                from fi.evals.guardrails.scanners.regex import RegexScanner
+
+                if isinstance(instance, RegexScanner) and not instance.patterns:
+                    raise ValueError(
+                        "RegexScanner requires at least one configured pattern"
+                    )
                 # Set threshold and action if the scanner supports them
                 if hasattr(instance, "threshold"):
                     instance.threshold = scanner_config.threshold
@@ -460,7 +498,7 @@ class AutoEvalPipeline:
                 config = metric_configs.get(getattr(r, "eval_name", ""))
                 threshold = config.threshold if config else 0.5
                 score = getattr(r, "score", None)
-                if score is not None and score < threshold:
+                if score is None or score < threshold:
                     failed_count += 1
             if total_count > 0:
                 success_rate = (total_count - failed_count) / total_count
@@ -502,6 +540,8 @@ class AutoEvalPipeline:
             self.config.evaluations.append(item)
             self._evaluator = None  # Reset to rebuild
         elif isinstance(item, ScannerConfig):
+            if item.enabled:
+                _validate_delegate_categories(item)
             self.config.scanners.append(item)
             self._scanner_pipeline = None  # Reset to rebuild
         else:
@@ -569,6 +609,11 @@ class AutoEvalPipeline:
 
     def enable(self, name: str) -> "AutoEvalPipeline":
         """Enable an evaluation or scanner."""
+        # Validate all matches first so a bad entry cannot leave others enabled.
+        for scanner in self.config.scanners:
+            if scanner.name == name:
+                _validate_delegate_categories(scanner)
+
         for e in self.config.evaluations:
             if e.name == name:
                 e.enabled = True

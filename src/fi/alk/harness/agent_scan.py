@@ -13,9 +13,11 @@ may be missing from it.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import stat
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -41,6 +43,7 @@ from .scan_document import (
     root_name,
     write_agents_json,
 )
+from .scan_entry import Budget, entry_options, start_file
 from .scan_env_ai import (
     ENV_AI_ENV,
     ENV_AI_MIN_LEFT,
@@ -48,7 +51,15 @@ from .scan_env_ai import (
     classify_required_envs,
 )
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
-from .scan_walk import _WEAKEST, Candidate, Hazard, WalkResult, describe_entry, walk_repo
+from .scan_walk import (
+    _SCRIPT_SUFFIXES,
+    _WEAKEST,
+    Candidate,
+    Hazard,
+    WalkResult,
+    describe_entry,
+    walk_repo,
+)
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -118,6 +129,8 @@ class _Scan:
     """What one scan has so far, kept where the after-model catch can still reach it."""
 
     upload: bool
+    source: Path | None = None
+    deadline: float = math.inf
     walk_rows: list[Row] = field(default_factory=list)
     ai_found: list[Candidate] = field(default_factory=list)
     ai_rows: list[Row] = field(default_factory=list)
@@ -243,7 +256,7 @@ def _hints(walk: WalkResult) -> str:
         "source files outside those folders: yes; "
         f"agent-like files inside them: {side}; "
         f"files outside them that only call a model: {weak}; "
-        f"files the check could not read: {walk.unread_files}."
+        f"files the check could not read: {walk.unread_files + walk.js_unread_files}."
     )
 
 
@@ -279,7 +292,24 @@ def _check_into(
                 _unchecked(left, found_by_ai=found_by_ai) for left in candidates[index:]
             )
             return
-        rows.append(Row(candidate, word.framework, word.finished, found_by_ai))
+        is_js = candidate.entry.endswith(_SCRIPT_SUFFIXES)
+        framework = (
+            word.js_framework
+            if is_js and word.js_framework is not None
+            else word.framework
+        )
+        instrumentation = (
+            word.node_instrumentation if is_js else word.instrumentation
+        )
+        rows.append(
+            Row(
+                candidate,
+                framework,
+                word.finished,
+                found_by_ai,
+                instrumentation=instrumentation,
+            )
+        )
 
 
 def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row], bool]:
@@ -300,6 +330,62 @@ def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row
     if chosen.candidate.subfolder:
         chosen = replace(chosen, candidate=replace(chosen.candidate, subfolder=""))
     return [chosen], len(every) > 1
+
+
+def _start_entry(
+    source: Path,
+    row: Row,
+    *,
+    alone: bool,
+    taken: set[str],
+    budget: Budget,
+    deadline: float,
+) -> Row:
+    candidate = row.candidate
+    picked = candidate.entry
+    started = start_file(source, candidate.subfolder)
+    entry = picked
+    if started and alone and started not in taken:
+        entry = started
+    options = entry_options(
+        source,
+        candidate.subfolder,
+        entry,
+        picked=picked,
+        started=started,
+        budget=budget,
+        deadline=deadline,
+    )
+    if entry != picked:
+        candidate = replace(candidate, entry=entry)
+    return replace(row, candidate=candidate, entry_options=options)
+
+
+def _start_entries(scan: _Scan, rows: Sequence[Row]) -> list[Row]:
+    if scan.source is None:
+        return list(rows)
+    folders = Counter(row.candidate.subfolder for row in rows)
+    taken = {row.candidate.entry for row in rows}
+    budget = Budget()
+    kept: list[Row] = []
+    for row in rows:
+        try:
+            kept.append(
+                _start_entry(
+                    scan.source,
+                    row,
+                    alone=folders[row.candidate.subfolder] == 1,
+                    taken=taken - {row.candidate.entry},
+                    budget=budget,
+                    deadline=scan.deadline,
+                )
+            )
+        except MemoryError:
+            raise
+        except Exception:
+            logger.warning("agent scan: a row's start file was not read", exc_info=True)
+            kept.append(row)
+    return kept
 
 
 def _write(
@@ -354,6 +440,7 @@ def _result(
         rows, others = _one_row(scan.walk_rows, scan.ai_rows)
     else:
         rows, others = [*scan.walk_rows, *scan.ai_rows], False
+    rows = _start_entries(scan, rows)
     truncated = scan.truncated or others
     error: str | None = None
     if outcome is not None:
@@ -381,12 +468,17 @@ def _result(
             else:
                 error = SCAN_AI_NO_ANSWER if outcome.kind == "no_answer" else SCAN_TIMED_OUT
         truncated = truncated or outcome.refused > 0 or outcome.uncarried > 0
+    has_js_row = any(row.candidate.entry.endswith(_SCRIPT_SUFFIXES) for row in rows)
+    js_incomplete = (walk.js_unread_files > 0 or walk.js_imports_capped) and (
+        has_js_row or not rows
+    )
     truncated = (
         truncated
         or walk.more_than_fifty
         or bool(walk.stopped and rows)
         or walk.paths_left_out > 0
         or walk.unread_files > 0
+        or js_incomplete
         or scan.cut_by_clock
         or walk.upload_others > 0
         or any(row.candidate.partial or not row.finished for row in rows)
@@ -561,6 +653,7 @@ def _keep_what_was_paid_for(
     else:
         rows = [*scan.walk_rows, *ai_rows]
     try:
+        rows = _start_entries(scan, rows)
         body, _ = finish(
             rows=rows,
             root_name=root_name(job),
@@ -594,6 +687,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
     clock = time.monotonic
     # Taken first, so the source check counts against the clock too.
     deadline = clock() + limit_seconds(CLOCK_ENV, CLOCK)
+    scan.deadline = deadline
     looked, folders, held = _look(source, deadline=deadline, clock=clock)
     if looked in ("limit", "clock"):
         # No regular file was found before the look's own bound or the clock: the same end as a
@@ -693,7 +787,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
 
 
 async def _work(job: HarnessJob, source: Path, output: Path) -> int:
-    scan = _Scan(upload=job.source.kind is SourceKind.ARCHIVE)
+    scan = _Scan(upload=job.source.kind is SourceKind.ARCHIVE, source=Path(source))
     try:
         return await _scan(job, Path(source), Path(output), scan)
     finally:

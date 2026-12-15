@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import shutil
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -53,6 +54,154 @@ def open_log(path: Path) -> BinaryIO:
     fd = os.open(path, flags | os.O_EXCL, 0o666)
     os.set_blocking(fd, True)
     return os.fdopen(fd, "wb")
+
+
+def _write_exclusive(path: Path, content: bytes, mode: int) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_LINK, 0o600)
+    try:
+        os.set_blocking(fd, True)
+        view = memoryview(content)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def overwrite_own_file(path: Path, content: bytes) -> None:
+    """Overwrite an existing regular file owned by this process's UID, never through a link.
+
+    Opens without ``O_CREAT`` and without ``O_TRUNC`` first so neither a symlink nor a hard link
+    to another file is ever created or truncated. Refuses non-regular files, hard-linked files
+    (``st_nlink != 1``), and files owned by another UID with ``OSError(EPERM)``.
+    """
+    fd = os.open(path, os.O_WRONLY | _NO_LINK)
+    try:
+        info = os.fstat(fd)
+        if not (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid()
+        ):
+            raise OSError(errno.EPERM, "not a harness-owned regular file", str(path))
+        os.ftruncate(fd, 0)
+        os.set_blocking(fd, True)
+        view = memoryview(content)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+
+
+def place_file(
+    path: Path, content: bytes, mode: int, *, verify_content: bool = False
+) -> None:
+    """Write ``content`` to ``path`` as a fresh file of ``mode``, never through a link.
+
+    A regular file of its own already at ``path`` is kept as it is when ``verify_content``
+    is false, or when ``verify_content`` is true and both its exact bytes and permission bits
+    match ``content`` and ``mode``. When ``verify_content`` is true and an existing regular
+    file's content or permissions differ, the harness replaces it with a fresh verified file
+    (or raises ``OSError`` if replacement is not possible). Anything else there, a link above
+    all, is refused with ``OSError`` and left untouched.
+    """
+    try:
+        _write_exclusive(path, content, mode)
+        return
+    except FileExistsError:
+        pass
+    try:
+        existing_fd = os.open(path, os.O_RDONLY | _NO_LINK)
+    except OSError:
+        raise OSError(errno.EPERM, "not a regular file of its own", str(path)) from None
+    try:
+        info = os.fstat(existing_fd)
+        if not (stat.S_ISREG(info.st_mode) and _not_linked_elsewhere(info)):
+            raise OSError(errno.EPERM, "not a regular file of its own", str(path))
+        if not verify_content:
+            return
+        chunks: list[bytes] = []
+        remaining = len(content) + 1
+        while remaining > 0:
+            chunk = os.read(existing_fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        existing_bytes = b"".join(chunks)
+        if existing_bytes == content and (stat.S_IMODE(info.st_mode) & 0o777) == (mode & 0o777):
+            return
+    finally:
+        os.close(existing_fd)
+    path.unlink()
+    _write_exclusive(path, content, mode)
+
+
+def copy_tree(source: Path, destination: Path, *, ignore: frozenset[str]) -> None:
+    """Copy ``source`` to a new ``destination`` by descriptor, never following a link.
+
+    Another process may write in ``source`` while this runs. A link listed as a link is copied as
+    a link; an entry listed as a folder or file that has since become a link, or anything that is
+    not a folder, regular file or link, fails with ``OSError``. Names in ``ignore`` are skipped at
+    every level. Copies keep their mode, made writable by their owner, and modification time.
+    """
+    os.mkdir(destination, 0o700)
+    source_fd = os.open(source, _DIRECTORY)
+    try:
+        destination_fd = os.open(destination, _DIRECTORY)
+        try:
+            _copy_folder(source_fd, destination_fd, ignore)
+        finally:
+            os.close(destination_fd)
+    finally:
+        os.close(source_fd)
+
+
+def _keep_metadata(fd: int, info: os.stat_result) -> None:
+    os.fchmod(fd, stat.S_IMODE(info.st_mode) | stat.S_IWUSR)
+    os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def _copy_folder(source_fd: int, destination_fd: int, ignore: frozenset[str]) -> None:
+    with os.scandir(source_fd) as listing:
+        entries = [(entry.name, entry.is_symlink()) for entry in listing]
+    for name, is_link in entries:
+        if name in ignore:
+            continue
+        if is_link:
+            os.symlink(os.readlink(name, dir_fd=source_fd), name, dir_fd=destination_fd)
+            continue
+        # O_NOFOLLOW: an entry swapped for a link since the listing fails here with ELOOP.
+        fd = os.open(name, os.O_RDONLY | _NO_LINK, dir_fd=source_fd)
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISDIR(info.st_mode):
+                os.mkdir(name, 0o700, dir_fd=destination_fd)
+                child = os.open(name, _DIRECTORY, dir_fd=destination_fd)
+                try:
+                    _copy_folder(fd, child, ignore)
+                    _keep_metadata(child, info)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode):
+                os.set_blocking(fd, True)
+                out = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_LINK,
+                    0o600,
+                    dir_fd=destination_fd,
+                )
+                try:
+                    with os.fdopen(fd, "rb", closefd=False) as reader:
+                        with os.fdopen(out, "wb", closefd=False) as writer:
+                            shutil.copyfileobj(reader, writer)
+                    _keep_metadata(out, info)
+                finally:
+                    os.close(out)
+            else:
+                raise OSError(errno.EPERM, "not a folder, file or link", name)
+        finally:
+            os.close(fd)
 
 
 def _folder(root: Path, relative: Path, *, create: bool) -> int:
@@ -286,5 +435,69 @@ def own_tree(
                     chown(name, uid, gid, dir_fd=current)
                 except FileNotFoundError:
                     continue  # removed while the walk ran: nothing left to give
+    finally:
+        os.close(descriptor)
+
+
+def _group_shared_mode(st_mode: int, *, is_dir: bool) -> int:
+    mode = stat.S_IMODE(st_mode)
+    grant = 0o050 if is_dir else (0o040 | (0o010 if (mode & 0o100) else 0))
+    # Strip setuid/setgid (0o6000) and group/other write (0o022).
+    return (mode & ~0o6022) | grant
+
+
+def share_tree_with_group(root: Path, *, owner_uid: int) -> None:
+    """Make ``root`` and every directory or regular file inside it owned by ``owner_uid``
+    group-readable (and group-traversable/executable where the owner has execute), stripping
+    group/other write and setuid/setgid, without ever following a symlink or altering entries
+    owned by another user.
+
+    Modeled after ``own_tree``: walks by descriptor, checks ``lstat`` before opening so device
+    nodes are never opened, opens each entry with ``O_NOFOLLOW``, verifies ``fstat`` ownership
+    against ``owner_uid`` (including hard-linked files owned by ``owner_uid``, such as ``uv``'s
+    hard-linked ``.venv`` entries, so setuid/write bits cannot survive via hard links), and calls
+    ``os.fchmod`` on the open descriptor.
+    """
+    descriptor = os.open(root, _DIRECTORY)
+    try:
+        root_info = os.fstat(descriptor)
+        if root_info.st_uid == owner_uid:
+            root_mode = _group_shared_mode(root_info.st_mode, is_dir=True)
+            if stat.S_IMODE(root_info.st_mode) != root_mode:
+                os.fchmod(descriptor, root_mode)
+        for _, directories, files, current in os.fwalk(
+            ".", dir_fd=descriptor, follow_symlinks=False
+        ):
+            for name in (*directories, *files):
+                try:
+                    pre = os.stat(name, dir_fd=current, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not (stat.S_ISDIR(pre.st_mode) or stat.S_ISREG(pre.st_mode)):
+                    continue
+                if pre.st_uid != owner_uid:
+                    continue
+                try:
+                    fd = os.open(name, os.O_RDONLY | _NO_LINK, dir_fd=current)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP):
+                        continue
+                    raise
+                try:
+                    info = os.fstat(fd)
+                    if info.st_uid != owner_uid:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        new_mode = _group_shared_mode(info.st_mode, is_dir=True)
+                    elif stat.S_ISREG(info.st_mode):
+                        new_mode = _group_shared_mode(info.st_mode, is_dir=False)
+                    else:
+                        continue
+                    if stat.S_IMODE(info.st_mode) != new_mode:
+                        os.fchmod(fd, new_mode)
+                finally:
+                    os.close(fd)
     finally:
         os.close(descriptor)

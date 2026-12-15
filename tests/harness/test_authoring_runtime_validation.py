@@ -4492,6 +4492,32 @@ def test_stale_pre_run_sessions_are_written_again_before_the_bundle_is_compiled(
         assert order == [("refresh", authoring), ("compile", None)]
 
 
+def test_a_pre_run_session_its_model_could_not_write_fails_validation_before_the_compile(tmp_path, monkeypatch):
+    from fi.alk.harness import bundle_author_v2, pre_run
+    from fi.alk.harness.actor_model import ActorModelFailed
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text("{}")
+    compiled = []
+
+    async def refresh(root, write=None):
+        raise ActorModelFailed("model route answered 429")
+
+    def compile_bundle(**kwargs):
+        compiled.append(kwargs)
+        raise AssertionError("a bundle was compiled from a pre-run session that was not written")
+
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+    with pytest.raises(RuntimeValidationError) as failed:
+        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=secrets, local_runtime=True))
+    assert "ActorModelFailed" in str(failed.value)
+    assert compiled == []
+
+
 def _door_manifest(*users_by_name):
     return SimpleNamespace(
         provenance=SimpleNamespace(source_digest="a" * 64),
@@ -5702,3 +5728,93 @@ def test_validate_and_repair_rejects_refusal_for_flask_app(tmp_path, monkeypatch
                 readiness_only=True,
             )
         )
+
+
+def test_short_non_secret_build_inputs_are_not_redacted_while_long_inputs_and_short_secrets_are(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import (
+        bundle_author_v2,
+        input_requests,
+        process_preflight,
+        process_runtime,
+    )
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    # Real secret of length 1 must remain redacted even though non-secret build inputs < 8 are not.
+    secrets.write_text('{"TINY_SECRET":"Q"}', encoding="utf-8")
+    logs = authoring / "generic-harness" / "process-logs"
+    logs.mkdir(parents=True)
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, *args, **kwargs):
+            raise process_runtime.ProcessRuntimeError(
+                "depends_on", "depends_on_timeout", "readiness probe timed out"
+            )
+
+        async def close(self, **kwargs):
+            (logs / ("worlds-w0-agent-" + "b" * 32 + ".log")).write_text(
+                "11:30:46.253 INFO custom-build-tag-99 marker=Q\n",
+                encoding="utf-8",
+            )
+
+    def compile_bundle(**kwargs):
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+                control_service="agent",
+            )
+        )
+
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+
+    job = SimpleNamespace(
+        agent=SimpleNamespace(secret_refs={}),
+        metadata={
+            "input_requests": {"version": 1},
+            "build_inputs": {
+                "q1": {
+                    "type": "supply_missing_env_var",
+                    "subject": "MAX_RETRIES",
+                    "value": "3",
+                },
+                "q2": {
+                    "type": "supply_missing_env_var",
+                    "subject": "CUSTOM_ENDPOINT_TAG",
+                    "value": "custom-build-tag-99",
+                },
+            },
+        },
+    )
+    with pytest.raises(RuntimeValidationError) as caught:
+        asyncio.run(
+            validate_once(
+                job,
+                tmp_path,
+                authoring,
+                secrets_path=secrets,
+                local_runtime=True,
+            )
+        )
+
+    # sync_non_secret_build_inputs still persisted both short and long build inputs to disk.
+    persisted = input_requests.load_build_input_env(authoring)
+    assert persisted["MAX_RETRIES"] == "3"
+    assert persisted["CUSTOM_ENDPOINT_TAG"] == "custom-build-tag-99"
+
+    for evidence in (caught.value.process_evidence, caught.value.target_process_evidence):
+        # Short non-secret build input "3" did NOT mangle the timestamp.
+        assert "11:30:46.253" in evidence
+        # 8+ char non-secret build input IS redacted.
+        assert "custom-build-tag-99" not in evidence
+        # 1-char real secret "Q" IS STILL redacted.
+        assert "marker=<redacted>" in evidence
+        assert "marker=Q" not in evidence

@@ -135,6 +135,8 @@ class EvalResult(BaseModel):
     skipped_step: Optional[str] = None
     refusal_code: Optional[str] = None
     status_code: Optional[int] = None  # HTTP status of a refused request
+    status: Optional[str] = None
+    error: Optional[str] = None
 
 
 class BatchRunResult(BaseModel):

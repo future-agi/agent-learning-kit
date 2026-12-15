@@ -1,3 +1,5 @@
+import contextlib
+import errno
 import json
 from typing import Any
 import logging
@@ -17,6 +19,7 @@ from fi.alk.harness.generated_runtime import (
     GENERATED_DOCKERFILE,
     GeneratedRuntimeError,
     detect_generated_runtime,
+    planned_component,
     prepare_generated_runtime,
 )
 from fi.alk.harness import provision as provisioning
@@ -229,6 +232,103 @@ def test_node_start_runtime_runs_declared_build_phase(tmp_path: Path) -> None:
     plan = detect_generated_runtime(source, Runtime())
 
     assert "RUN npm run build" in plan.dockerfile
+
+
+def test_the_nested_component_probe_never_lists_an_ignored_folder(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The ignored folders are passed over by name, so none of them is listed."""
+    source = tmp_path / "repo"
+    for decoy in ("node_modules/a", ".venv/a", ".git/a", "agent/node_modules/a"):
+        source.joinpath(decoy).mkdir(parents=True)
+        source.joinpath(decoy, "package.json").write_text("{}")
+    source.joinpath("agent/package.json").write_text("{}")
+    listed: list[str] = []
+    real = os.scandir
+    monkeypatch.setattr(
+        os, "scandir", lambda path: listed.append(os.fspath(path)) or real(path)
+    )
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+    walked = [Path(path).relative_to(source.resolve()).parts for path in listed]
+    assert () in walked
+    ignored = {"node_modules", ".venv", ".git"}
+    assert not [parts for parts in walked if ignored & set(parts)]
+
+
+def test_a_folder_the_probe_cannot_search_holds_no_component(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A folder the process may not enter (a database's bind-mounted data, say) is read as
+    holding no component, and the component beside it is still found. Listing it and reaching
+    a file in it are both denied, as they are for a folder the user can't search."""
+    source = tmp_path / "repo"
+    source.joinpath("agent").mkdir(parents=True)
+    source.joinpath("agent/package.json").write_text("{}")
+    source.joinpath("pgdata").mkdir()
+    denied = source.resolve() / "pgdata"
+    real_stat, real_scandir = os.stat, os.scandir
+
+    def stat_outside(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if denied in Path(path).parents:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    def list_outside(path: Any) -> Any:
+        if Path(path) == denied:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "stat", stat_outside)
+    monkeypatch.setattr(os, "scandir", list_outside)
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+
+
+def test_a_link_loop_does_not_hide_the_folders_listed_after_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A link that can't be followed is passed over alone; the folders listed after it are
+    still probed."""
+    source = tmp_path / "repo"
+    source.joinpath("agent").mkdir(parents=True)
+    source.joinpath("agent/package.json").write_text("{}")
+    source.joinpath("0loop").symlink_to("0loop")
+    real = os.scandir
+
+    def by_name(path: Any) -> Any:
+        # The loop sorts ahead of the component, so it is listed first.
+        with real(path) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+        return contextlib.nullcontext(entries)
+
+    monkeypatch.setattr(os, "scandir", by_name)
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+
+
+def test_the_nested_component_probe_never_follows_a_link_out_of_the_tree(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A link to a folder outside the tree is not followed: the folder it leads to is not
+    listed, and the manifest in it makes no component, so the one in the tree is still found."""
+    source = tmp_path / "repo"
+    source.joinpath("agent").mkdir(parents=True)
+    source.joinpath("agent/package.json").write_text("{}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.joinpath("package.json").write_text("{}")
+    source.joinpath("linked").symlink_to(outside, target_is_directory=True)
+    listed: list[str] = []
+    real = os.scandir
+    monkeypatch.setattr(
+        os, "scandir", lambda path: listed.append(os.fspath(path)) or real(path)
+    )
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+    walked = [Path(path).relative_to(source.resolve()).parts for path in listed]
+    assert () in walked
+    assert not [parts for parts in walked if "linked" in parts]
 
 
 def test_python_optional_group_is_inferred_from_grounded_entrypoint(
@@ -1103,7 +1203,9 @@ def test_real_unpackaged_node_agent_builds_and_starts(
         stop_runtime(session)
         stop(session)
 
-@pytest.mark.parametrize("version", ["3.11.9", "not-a-version", "<3.12"])
+@pytest.mark.parametrize(
+    "version", ["3.11.9", "not-a-version", "<3.12", "3.10++", "+3.10", "3.x+"]
+)
 def test_generated_python_rejects_incompatible_version(tmp_path: Path, version: str) -> None:
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
@@ -1120,6 +1222,40 @@ def test_generated_python_range_intersects_project_requirement(tmp_path: Path) -
     (tmp_path / "agent.py").write_text("print('agent')\n")
     plan = detect_generated_runtime(tmp_path, Runtime(language="python", version=">=3.12"))
     assert "FROM python:3.13-slim" in plan.dockerfile
+
+
+@pytest.mark.parametrize("version", ["3.10+", "3.11+", "3.10.4+", "3.10 +"])
+def test_generated_python_reads_a_saved_plus_version_as_a_floor(
+    tmp_path: Path, version: str
+) -> None:
+    """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version=version))
+    assert "FROM python:3.12-slim" in plan.dockerfile
+
+
+def test_generated_python_plus_version_still_intersects_project_requirement(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.13'\n"
+    )
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version="3.10+"))
+    assert "FROM python:3.13-slim" in plan.dockerfile
+
+
+def test_generated_python_refused_plus_version_is_reported_as_written(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    with pytest.raises(
+        GeneratedRuntimeError,
+        match=r"generated_runtime_python_version_unsupported: 3\.15\+ ",
+    ):
+        detect_generated_runtime(tmp_path, Runtime(language="python", version="3.15+"))
 
 
 def test_generated_python_minor_image_allows_source_patch_floor(tmp_path: Path) -> None:
@@ -2771,6 +2907,83 @@ def test_an_env_file_parse_error_is_still_shown_off_the_sandbox(
         provisioning._run(environment, "config")
 
     assert "parse-canary" in str(raised.value)
+
+
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+class _UnloadableModule:
+    """An import finder for which loading one module fails with an OSError, as an unreadable file would."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def find_spec(self, name, path=None, target=None):
+        if name == self.name:
+            raise PermissionError(name)
+        return None
+
+
+def _pyproject(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "pyproject.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_pyproject_metadata_reads_the_same_on_either_branch(tmp_path: Path, monkeypatch, python310) -> None:
+    from fi.alk.harness import generated_runtime
+
+    if python310:
+        monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
+    path = _pyproject(tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n')
+    assert generated_runtime._pyproject_document(path)["project"]["name"] == "a"
+    assert generated_runtime._pyproject_scripts(path) == ["serve"]
+    path.write_text("not = [toml", encoding="utf-8")
+    assert generated_runtime._pyproject_document(path) == {}
+    assert generated_runtime._pyproject_scripts(path) == []
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_toml_reader_that_cannot_load_reads_as_no_metadata(tmp_path: Path, monkeypatch, python310) -> None:
+    """Loading the reader is inside the read's exception boundary: an OSError there reads as nothing, not a crash."""
+    import sys
+
+    from fi.alk.harness import generated_runtime
+
+    if python310:
+        monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
+        reader = "fi.alk.harness._toml"
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    else:
+        reader = "tomllib"
+    path = _pyproject(tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n')
+    monkeypatch.delitem(sys.modules, reader, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_UnloadableModule(reader), *sys.meta_path])
+    assert generated_runtime._pyproject_document(path) == {}
+    assert generated_runtime._pyproject_scripts(path) == []
+
+
+def test_on_the_python310_branch_a_missing_toml_reader_is_named(tmp_path: Path, monkeypatch) -> None:
+    """Python 3.10 has no stdlib TOML reader; without tomli the read says so rather than reading nothing."""
+    from fi.alk.harness import _toml, generated_runtime
+
+    monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    path = _pyproject(tmp_path, '[project]\nname = "a"\n')
+    with pytest.raises(GeneratedRuntimeError, match="Install tomli on Python 3.10"):
+        generated_runtime._pyproject_document(path)
+    with pytest.raises(GeneratedRuntimeError, match="Install tomli on Python 3.10"):
+        generated_runtime._pyproject_scripts(path)
 
 
 def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_insensitively(

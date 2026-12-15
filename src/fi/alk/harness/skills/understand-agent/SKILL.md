@@ -357,6 +357,12 @@ Find, in roughly this order:
    the environment stage must stop and tell the person which runnable seam the agent needs. It
    never writes a replacement implementation.
 
+   In JavaScript/TypeScript agents (such as Omega or Vercel AI SDK) where a factory function like
+   `createTools(backend, state)` constructs `defineTool({...})` or `tool({...})` objects per
+   conversation, set `callable` to that factory function's name (for example `createTools`) and
+   `notes` to `"factory-created"`. Never invent a module-level function name that does not exist
+   in the file.
+
 11. **How its code says no.** Code written for production often reports failure by returning a
    value rather than raising, so a returned string can be a refusal. Read one or two of its tools
    and record the convention. Without it, every refusal is recorded as a success, which hides the
@@ -385,6 +391,18 @@ Find, in roughly this order:
    startable but the simulator cannot honestly claim to have exercised it. When the ingress is
    HTTP, the runtime command must start the long-running web or API server the source documents
    for it, never a terminal REPL that reads a console.
+
+   **The settings it can't run without.** Always say, in `runtime.required_environment`, which
+   environment variables the selected process needs before it can start or answer: an API key, a
+   base URL, a token. Key them by that process (`agent` for a native process, the Compose
+   service's name otherwise), names only, never values. Follow a helper that reads a setting by
+   its name, and read the README. A variable is not required only when the code falls back to a
+   value that works without it: a port, a log level, a public base URL. A default that can't work
+   keeps it required: `os.getenv("OPENAI_API_KEY", "")`, `os.environ.get("TOKEN", None)`, a
+   pydantic `BaseSettings` field with no default (its variable is the field's name after the
+   class's env_prefix), and a key read from `.env` through `load_dotenv()`. If it needs none, give
+   the process an empty list (`{"agent": []}`): an empty `required_environment` says nothing, and
+   the save asks once for an answer.
 
    **Noninteractive CLI agents (`kind: "command"`).** When a repository ships a noninteractive
    one-shot CLI (and no HTTP server, exported agent callback, or `langgraph.json`), declare

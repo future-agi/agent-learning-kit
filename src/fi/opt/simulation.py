@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 from .evidence import score_simulation_evidence
@@ -10,11 +11,10 @@ from .targets import AgentCandidate, CandidateEvaluation
 
 class SimulationEvaluator:
     """
-    Evaluates an AgentCandidate through simulate-sdk and optionally ai-evaluation.
+    Evaluate an AgentCandidate with the kit's simulation and evaluation engines.
 
-    The bridge is dependency-light by design:
-    - pass fake runner/evaluate functions in tests,
-    - or install `agent-simulate` and `ai-evaluation` for real runs.
+    Pass a runner or evaluation function to use a test double. Both engines
+    ship with agent-learning-kit; hosted runs still require their credentials.
     """
 
     def __init__(
@@ -133,7 +133,8 @@ class SimulationEvaluator:
             from fi.simulate import TestRunner
         except Exception as exc:  # pragma: no cover - import clarity
             raise RuntimeError(
-                "agent-simulate is required for SimulationEvaluator unless runner/runner_cls is provided."
+                "Cannot import TestRunner from the kit's fi.simulate module. "
+                "Inspect the underlying import error, or supply runner or runner_cls."
             ) from exc
         return TestRunner()
 
@@ -144,7 +145,8 @@ class SimulationEvaluator:
                 from fi.simulate.evaluation import evaluate_report as imported
             except Exception as exc:  # pragma: no cover - import clarity
                 raise RuntimeError(
-                    "simulate-sdk evaluate_report is required unless evaluate_report_fn is provided."
+                    "Cannot import the kit's fi.simulate.evaluation.evaluate_report. "
+                    "Inspect the underlying import error, or supply evaluate_report_fn."
                 ) from exc
             evaluate_report = imported
 
@@ -168,8 +170,8 @@ class SimulationEvaluator:
                 from fi.evals.metrics.agents import evaluate_agent_report
             except Exception as exc:  # pragma: no cover - import clarity
                 raise RuntimeError(
-                    "SimulationEvaluator local agent report scoring requires "
-                    "simulate-sdk with evaluate_agent_report or ai-evaluation>=1.1."
+                    "Cannot import evaluate_agent_report from the kit's "
+                    "fi.simulate.evaluation or fi.evals.metrics.agents module."
                 ) from exc
 
         return evaluate_agent_report(
@@ -192,7 +194,8 @@ class SimulationEvaluator:
 
     def _score_report(self, report: Any, candidate: AgentCandidate) -> float:
         if self.report_scorer is not None:
-            return float(self.report_scorer(report, candidate))
+            scored = float(self.report_scorer(report, candidate))
+            return scored if math.isfinite(scored) else 0.0
         direct_score = _coerce_score(getattr(report, "score", None))
         if direct_score is not None:
             return direct_score
@@ -238,7 +241,10 @@ def _coerce_score(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
-        return max(0.0, min(1.0, float(value)))
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            return None
+        return max(0.0, min(1.0, numeric))
     if isinstance(value, str):
         lowered = value.strip().lower()
         if lowered in {"pass", "passed", "true", "yes"}:
@@ -246,9 +252,12 @@ def _coerce_score(value: Any) -> Optional[float]:
         if lowered in {"fail", "failed", "false", "no"}:
             return 0.0
         try:
-            return max(0.0, min(1.0, float(lowered)))
+            numeric = float(lowered)
         except ValueError:
             return None
+        if not math.isfinite(numeric):
+            return None
+        return max(0.0, min(1.0, numeric))
     return None
 
 

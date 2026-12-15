@@ -514,6 +514,19 @@ async def _build(args: argparse.Namespace) -> int:
     if not world_saved(destination):
         print("\nNo world was saved.", file=sys.stderr)
         return 1
+    from .world.tools import unseeded_database
+
+    # save_world refuses an empty world for the agent's database. A world saved empty
+    # before that refusal, or resumed from one, is still on disk, so the stage fails.
+    if not (external_runtime or native_runtime) and (
+        unseeded := unseeded_database(contract, destination)
+    ):
+        print(
+            f"\nThe saved world holds no baseline for the agent's {unseeded} "
+            "database, and the contract names no loader of the agent's own for it.",
+            file=sys.stderr,
+        )
+        return 1
     if native_runtime:
         if deferred_runtime:
             print(f"\nworld: {destination}")
@@ -621,7 +634,11 @@ async def _environment(args: argparse.Namespace) -> int:
 
     print(f"environment: {environment.project}")
     print(f"services:    {', '.join(environment.services)}")
-    print(f"ready in:    {environment.provision_seconds:.3f}s")
+    if args.action == "status":
+        print(f"state: {'running' if environment.running else 'stopped'}")
+        print(f"last provisioned in: {environment.provision_seconds:.3f}s")
+    else:
+        print(f"ready in:    {environment.provision_seconds:.3f}s")
     for name, value in sorted(environment.overrides.items()):
         print(f"set:         {name}={value}")
     return 0
@@ -1163,6 +1180,29 @@ def _auto_enable_local_certified_surfaces(destination: Path, job: Any) -> None:
         )
 
 
+_AUTO_RESUME_STAGES = (None, "start", "world", "scenarios")
+
+
+def _resume_index(
+    stages: list[tuple[str, Any, Any]], destination: Path, resume_stage: str | None
+) -> int:
+    """Where a resumed automatic run starts: the world, or readiness/scenarios when a world is saved."""
+    if resume_stage not in ("world", "scenarios"):
+        return 0
+    if not (destination / "contract.json").is_file():
+        raise FileNotFoundError(
+            f"resume_stage={resume_stage!r} requires {destination / 'contract.json'}"
+        )
+    from .world.snapshot import saved as world_saved
+
+    labels = [label for label, *_ in stages]
+    if resume_stage == "world" or not world_saved(destination):
+        return labels.index("environment")
+    if "runtime_readiness" in labels:
+        return labels.index("runtime_readiness")
+    return labels.index("scenarios")
+
+
 async def _auto(args: argparse.Namespace) -> int:
     """Take one source connection through every stage without operator messages.
 
@@ -1292,8 +1332,12 @@ async def _auto(args: argparse.Namespace) -> int:
             run_model=args.run_model,
         )
         return 0 if result.stage is HarnessStage.COMPLETED else 1
-    # A chat started beside this run may already have put its hidden state here.
-    if destination.is_dir() and any(
+    resume_stage = getattr(args, "resume_stage", None)
+    if resume_stage not in _AUTO_RESUME_STAGES:
+        raise ValueError(f"an automatic run cannot resume at {resume_stage!r}")
+    # A chat started beside this run may already have put its hidden state here; a resumed
+    # build intentionally starts from a populated checkpoint directory.
+    if resume_stage in (None, "start") and destination.is_dir() and any(
         not item.name.startswith(".") for item in destination.iterdir()
     ):
         raise FileExistsError(f"authoring destination is not empty: {destination}")
@@ -1643,8 +1687,9 @@ async def _auto_stages(
     from .provision import ProvisionError, stop
 
     cleanup_failed: ProvisionError | None = None
+    resume_stage = getattr(args, "resume_stage", None)
     try:
-        if is_website_job:
+        if is_website_job and resume_stage in (None, "start"):
             from .url_gym.blueprint import CaptureFailureError
             from .url_gym.pipeline import run_website_capture_pipeline
 
@@ -1694,7 +1739,7 @@ async def _auto_stages(
                 )
                 _report_failure_file(destination)
                 return EXIT_REFUSED
-        stage_index = 0
+        stage_index = _resume_index(stages, destination, resume_stage)
         adjustment_cursor = 0
         applying: dict[str, list[str]] = {label: [] for label, *_ in stages}
         scenario_adjustment_guidance: dict[str, str] = {}
@@ -2257,6 +2302,21 @@ async def _gate(args: argparse.Namespace) -> int:
     return 0 if report.get("passed") else 1
 
 
+
+
+async def _ui(args: argparse.Namespace) -> int:
+    try:
+        from .ui.server import serve_async
+    except ImportError as exc:
+        print(
+            f"harness-ui dependencies are not installed ({exc}). "
+            "Install them with: pip install 'agent-learning-kit[harness-ui]'",
+            file=sys.stderr,
+        )
+        return 1
+    return await serve_async(host=args.host, port=args.port, sessions_dir=args.sessions_dir)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -2266,6 +2326,12 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument('action', nargs='?', choices=['list'])
     listing.add_argument('--out', help='session root (defaults to artifacts/sessions)')
     listing.set_defaults(run=_sessions)
+
+    viewer = sub.add_parser("ui", aliases=["view"], help="open the local browser session viewer")
+    viewer.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    viewer.add_argument("--port", type=int, default=8777, help="bind port (default: 8777)")
+    viewer.add_argument("--sessions-dir", dest="sessions_dir", default=None, help="directory containing saved sessions")
+    viewer.set_defaults(run=_ui)
 
 
     understand = add(

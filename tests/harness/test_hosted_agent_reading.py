@@ -161,3 +161,62 @@ def test_reading_marks_controller_process_before_running_understand(
     hosted_agent_reading.main(["--source", str(tmp_path), "--output", str(output)])
 
     assert seen == [True]
+
+
+def test_reading_omega_factory_folder_writes_tool_binding_flags(
+    monkeypatch, reading, tmp_path
+):
+    _, output = reading
+    source = tmp_path / "omega-agent"
+    (source / "src").mkdir(parents=True)
+    (source / "src" / "tools.ts").write_text(
+        """import { defineTool } from "@futureagi/omega";
+
+export function createTools(backend: unknown, state: unknown) {
+  return [
+    defineTool({ name: "verify_requester", description: "Verify" }),
+  ];
+}
+""",
+        encoding="utf-8",
+    )
+    omega_contract = AgentContract.model_validate(
+        {
+            "agent": "hr-payroll-desk",
+            "modality": "chat",
+            "runtime": {"language": "node", "command": ["node", "dist/index.js"]},
+            "tools": [{"name": "verify_requester", "args": ["employee_id"]}],
+            "tool_entrypoints": [
+                {
+                    "tool": "verify_requester",
+                    "mode": "unreachable",
+                    "module": "src/tools.ts",
+                    "callable": "createTools",
+                }
+            ],
+        }
+    ).model_dump_json()
+
+    def understand(argv):
+        out = Path(argv[argv.index("--out") + 1])
+        (out / "contract.json").write_text(omega_contract, encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(cli, "main", understand)
+
+    status = hosted_agent_reading.main(
+        ["--source", str(source), "--output", str(output), "--name", "hr"]
+    )
+
+    assert status == 0
+    document = json.loads((output / "agent.json").read_text(encoding="utf-8"))
+    assert document["agent"]["extension"]["tool_binding"] == {
+        "tools": [
+            {
+                "name": "verify_requester",
+                "binding": "factory_created",
+                "path": "src/tools.ts",
+                "line": 3,
+            }
+        ]
+    }

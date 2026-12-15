@@ -675,7 +675,7 @@ def test_local_sandbox_exposes_secret_safe_live_stage_outputs(tmp_path, monkeypa
         "simulation",
     ]
     assert "book_ride" in serialized
-    assert "postgresql://***@postgres:5432/app" in serialized
+    assert "postgresql://postgres:5432/app" in serialized
     assert "password" not in serialized
     assert "must-not-be-returned" not in serialized
     assert (
@@ -1948,6 +1948,79 @@ def test_live_contract_output_loses_url_credentials_from_a_raw_contract(tmp_path
         "Confirm before booking",
     ]
     assert "hunter2" not in json.dumps(contract) and "sk-1" not in json.dumps(contract)
+
+
+def test_live_environment_overrides_are_masked_by_name_and_by_content(tmp_path):
+    from fi.alk.harness.sandbox_server import _stage_outputs
+
+    (tmp_path / "environment.json").write_text(
+        json.dumps(
+            {
+                "services": ["postgres"],
+                "overrides": {
+                    "STRIPE_API_KEY": "plain-looking-value-123",
+                    "DB_PASSWORD": 12345678,
+                    "DATABASE_URL": "postgresql://user:hunter2@postgres:5432/app",
+                    "LOG_LEVEL": "debug",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    [environment] = [
+        item for item in _stage_outputs(tmp_path) if item["kind"] == "environment"
+    ]
+    overrides = environment["data"]["overrides"]
+
+    assert overrides["STRIPE_API_KEY"] == "[redacted]"
+    assert overrides["DB_PASSWORD"] == "[redacted]"
+    assert "hunter2" not in overrides["DATABASE_URL"]
+    assert overrides["DATABASE_URL"] == "postgresql://postgres:5432/app"
+    assert overrides["LOG_LEVEL"] == "debug"
+
+
+def test_live_contract_runtime_is_masked_by_key(tmp_path):
+    from fi.alk.harness.sandbox_server import _stage_outputs
+
+    (tmp_path / "contract.json").write_text(
+        json.dumps(
+            {
+                "one_liner": "Books rides",
+                "modality": "chat",
+                "runtime": {
+                    "kind": "http",
+                    "local_auth": {"password": "p4ss-w0rd-value", "name": "login"},
+                    "url": "https://bot:hunter2@hooks.example/v1",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    [contract] = [
+        item for item in _stage_outputs(tmp_path) if item["kind"] == "contract"
+    ]
+    runtime = contract["data"]["runtime"]
+
+    assert runtime["local_auth"] == {"password": "[redacted]", "name": "login"}
+    assert "hunter2" not in json.dumps(runtime)
+    assert runtime["kind"] == "http"
+
+
+def test_sandbox_server_defines_one_stage_outputs():
+    import ast
+    import inspect
+
+    from fi.alk.harness import sandbox_server
+
+    tree = ast.parse(inspect.getsource(sandbox_server))
+    defs = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_stage_outputs"
+    ]
+    assert len(defs) == 1
 
 
 @pytest.mark.parametrize("flag", [None, "0", "false", "", "true", "yes", " 1", "1 "])
@@ -4946,6 +5019,100 @@ def test_an_idle_server_shuts_down_cleanly(tmp_path, caplog):
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def _count_cancels(cancels):
+    """From here on, each task the running loop starts adds itself to ``cancels`` on every cancel() it is sent."""
+
+    class Counted(asyncio.Task):
+        def cancel(self, *args, **kwargs):
+            cancels.append(self)
+            return super().cancel(*args, **kwargs)
+
+    asyncio.get_running_loop().set_task_factory(
+        lambda loop, coro, **kwargs: Counted(coro, loop=loop, **kwargs)
+    )
+
+
+def test_on_the_python310_branch_a_service_stop_leaves_a_cancelled_jobs_cleanup_running(
+    tmp_path, monkeypatch, fake_worker
+):
+    """Python 3.10 has no Task.cancelling(): cancel() records its request, and the service stop that follows finds it
+    there and sends no second cancel, which would cut the job's environment cleanup short."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    monkeypatch.setattr(sandbox_server, "_CANCEL_RESPONSE_SECONDS", 0.3)
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 0.3)
+    released = threading.Event()
+    monkeypatch.setattr(sandbox_server, "stop", lambda _output: released.wait(10))
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            job_id = sandbox.submit(LocalSandboxRequest(source_path=str(source))).job.job_id
+            task = sandbox._tasks[job_id]
+            await _until(lambda: _running(fake_worker))
+            answer = await sandbox.cancel(job_id)
+            recorded = task in sandbox._cancel_requested
+        still_cleaning = not task.done()
+        released.set()
+        await asyncio.wait({task}, timeout=10)
+        return answer, recorded, still_cleaning, [one for one in cancels if one is task]
+
+    answer, recorded, still_cleaning, sent = asyncio.run(scenario())
+
+    assert answer.status.detail == "canceled; environment cleanup still running"
+    assert recorded
+    assert still_cleaning
+    assert len(sent) == 1
+
+
+def test_on_the_python310_branch_the_server_stops_its_jobs_before_it_exits(
+    tmp_path, monkeypatch, fake_worker, stops
+):
+    """Without Task.cancelling(), the service stop cancels a job nobody cancelled, once, and records that it did."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    # Bounded, so a stop that never cancels the job fails here rather than waiting out the real grace.
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 10)
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            response = sandbox.submit(LocalSandboxRequest(source_path=str(source)))
+            task = sandbox._tasks[response.job.job_id]
+            await _until(lambda: _running(fake_worker))
+        # Still inside this loop: only the lifespan can have stopped the job by now.
+        assert task.done()
+        assert fake_worker.children[0].poll() is not None
+        recorded = task in sandbox._cancel_requested
+        return response.job.job_id, recorded, [one for one in cancels if one is task]
+
+    job_id, recorded, sent = asyncio.run(scenario())
+
+    assert recorded
+    assert len(sent) == 1
+    assert len(stops) == 1
+    state = json.loads((sandbox.jobs_root / job_id / "state.json").read_text())
+    assert state["stage"] == "failed"
+    assert state["failure"]["code"] == "service_stopped"
+
+
 def test_the_guard_swaps_every_worker_start():
     seen = []
 
@@ -5013,7 +5180,7 @@ def test_the_worker_allow_list_is_the_one_written_here():
         "AGENTCC_API_KEY", "AGENTCC_BASE_URL", "ALK_AGENT_MODEL", "ALK_DOCKER_BIND_HOST",
         "ALK_DOCKER_NETWORK", "ALK_DOCKER_PUBLISHED_HOST",
         "ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER", "ALK_HARNESS", "ALK_HARNESS_MODEL",
-        "ALK_HARNESS_THINKING", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
+        "ALK_HARNESS_THINKING", "ALK_HARNESS_THINKING_LEVEL", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
         "ALK_VERTEX_LOCATION", "ANTHROPIC_MODEL", "ANTHROPIC_VERTEX_PROJECT_ID",
         "CARTESIA_API_KEY", "CLAUDE_CODE_USE_VERTEX", "CLOUD_ML_REGION", "DOCKER_HOST",
         "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "HARNESS_OBSERVABILITY",
@@ -5108,3 +5275,42 @@ def test_sandbox_allows_uploading_customer_fi_secret_file_and_rejects_observabil
     with pytest.raises(HTTPException) as refused:
         asyncio.run(_upload_credential(sandbox, "harness_observability_api_key"))
     assert refused.value.status_code == 400
+
+
+def test_importing_the_sandbox_server_touches_no_files(tmp_path: Path, worker_guard) -> None:
+    # Creating the app wipes and recreates the secret-file root. Done at import, parallel test
+    # workers collecting any module that imports this one raced on secret-files/pending
+    # (FileExistsError, FileNotFoundError), and a mere import cleared a running server's uploads.
+    # A fresh interpreter, started past the guard: this test's own process imported it long ago.
+    root = tmp_path / "sandbox"
+    child = worker_guard.real_popen(
+        [sys.executable, "-c", "import fi.alk.harness.sandbox_server"],
+        cwd=tmp_path,
+        env={**os.environ, "ALK_SANDBOX_ROOT": str(root)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _, stderr = child.communicate(timeout=120)
+    assert child.returncode == 0, stderr
+    assert not root.exists()
+    assert not (tmp_path / "artifacts").exists()
+    assert not hasattr(sandbox_server, "app")
+
+
+def test_the_server_is_built_once_when_it_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from uvicorn.importer import import_from_string
+
+    served: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: served.append((args, kwargs)))
+    monkeypatch.setattr(sandbox_server, "_startup_refusal", lambda *args: None)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+    monkeypatch.setattr("fi.alk.harness.privilege.establish_isolation", lambda: None)
+
+    sandbox_server.main()
+
+    [(args, kwargs)] = served
+    assert kwargs["factory"] is True
+    assert import_from_string(args[0]) is sandbox_server.create_app

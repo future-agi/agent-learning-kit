@@ -77,8 +77,10 @@ def test_a_world_s_database_opens_only_after_its_own_role_is_the_only_one_let_in
         role=role,
     )
 
+    # The reset clears memberships the harness did not grant before it clones (`_NORMALISE_MEMBERSHIPS`).
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "w3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w3" TEMPLATE "baseline_t" ALLOW_CONNECTIONS false',
         'REVOKE ALL ON DATABASE "w3" FROM PUBLIC',
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'alk_w3') THEN "
@@ -121,8 +123,10 @@ def test_with_one_fixed_user_a_world_s_database_resets_as_before():
         process_name="db",
     )
 
+    # The reset clears memberships the harness did not grant before it clones (`_NORMALISE_MEMBERSHIPS`).
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "baseline_t"',
     ]
 
@@ -277,6 +281,39 @@ _REAL = os.environ.get("ALK_TEST_POSTGRES_DSN")
 real_postgres = pytest.mark.skipif(
     not _REAL, reason="set ALK_TEST_POSTGRES_DSN to a superuser DSN"
 )
+
+
+@pytest.fixture(autouse=True)
+def _migrator_rights_dropped_before_checks():
+    """These tests call the seed steps one by one instead of `seed_store_safely`. Apply the same step it runs
+    before the checks (the migrator loses CREATEROLE and BYPASSRLS) so the escalation checks test what a build
+    really checks, not the migrator's own seed-time rights."""
+    original = pr._refuse_seed_escalation
+
+    def checked(*args, **kwargs):
+        if _REAL:
+            parts = urlsplit(_REAL)
+            _customer_sql(
+                host=parts.hostname or "localhost",
+                port=parts.port or 5432,
+                user=parts.username,
+                password=parts.password or "",
+                dbname="postgres",
+                statement=(
+                    "DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                    f"'{pr.MIGRATOR_ROLE}') THEN ALTER ROLE \"{pr.MIGRATOR_ROLE}\" "
+                    "NOCREATEROLE NOBYPASSRLS; END IF; END $$"
+                ),
+            )
+        return original(*args, **kwargs)
+
+    # Patched by hand, not with `monkeypatch`: requesting `monkeypatch` here would set it up before the tests'
+    # own fixtures and undo it after their teardown, so a test's `psycopg.connect` patch would leak into it.
+    pr._refuse_seed_escalation = checked
+    try:
+        yield
+    finally:
+        pr._refuse_seed_escalation = original
 
 
 @pytest.fixture
@@ -2798,7 +2835,8 @@ def test_seeds_a_superuser_load_took_still_build_as_the_restricted_login(tmp_pat
 @pytest.mark.parametrize(
     ("seed", "said"),
     (
-        ("CREATE ROLE anon NOLOGIN;\n", "Roles are the harness's own"),
+        # A plain `CREATE ROLE anon NOLOGIN;` is now allowed (the CREATEROLE migrator); refused role seeds are
+        # covered in test_agent_postgres_roles.
         ("COPY public.items FROM '/etc/hostname';\n", "COPY ... FROM STDIN"),
         ("SELECT 1;\n\\! touch {marker}\n", "line 2: \\! is a psql command, not SQL"),
     ),

@@ -69,6 +69,15 @@ def test_the_template_stamps_a_build_id_only_for_an_image_this_run_built(script)
     assert "ALK_BUILD_ID" not in script.HOSTED_RUNTIME_ENV
 
 
+def test_the_template_carries_the_images_handler_isolation(script):
+    """The image's ENV may not reach a command, so the template repeats the handler isolation the
+    image sets, as it repeats PATH and the rest of that block."""
+    image = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "ALK_HANDLER_ISOLATION=namespace" in image
+    for revision in (None, CLEAN):
+        assert script._template_envs(revision)["ALK_HANDLER_ISOLATION"] == "namespace"
+
+
 class _Published(Exception):
     pass
 
@@ -417,3 +426,71 @@ def test_build_template_reapplies_root_lock_and_setuid_strip_before_svc_control(
     assert command.startswith("passwd -l root && ")
     for path in script.SETUID_STRIPPED:
         assert path in command
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_process_isolation_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["process-isolation-marker"]
+    assert "test -f /opt/alk/process-isolation" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/process-isolation" in (ROOT / "Dockerfile.hosted").read_text()
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_desktop_runtime_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["desktop-runtime-marker"]
+    assert "test -f /opt/alk/desktop-runtime" in command
+    assert "test ! -L /opt/alk/desktop-runtime" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/desktop-runtime" in (ROOT / "Dockerfile.hosted").read_text()
+
+
+def test_desktop_packages_and_marker_precede_hardening_and_readonly_locks():
+    text = (ROOT / "Dockerfile.hosted").read_text()
+    desktop_apt_pos = text.index("xvfb openbox x11vnc")
+    root_lock_pos = text.index("RUN passwd -l root")
+    utempter_strip_pos = text.index("utempter/utempter")
+    marker_pos = text.index("install -m 0444 /dev/null /opt/alk/desktop-runtime")
+    readonly_match = re.search(r"chmod -R a-w /opt/alk(?:\s|$)", text)
+    assert readonly_match is not None
+
+    assert desktop_apt_pos < root_lock_pos < utempter_strip_pos
+    assert marker_pos < readonly_match.start()
+def test_build_id_falls_back_to_image_file_when_env_is_unset_or_empty(monkeypatch, tmp_path):
+    build_id_file = tmp_path / "build-id"
+    build_id_file.write_text(f"{CLEAN.upper()}\n", encoding="utf-8")
+    monkeypatch.setattr(seed_contract, "_BUILD_ID_PATH", build_id_file)
+
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+    assert seed_contract._build_id() == CLEAN
+
+    monkeypatch.setenv("ALK_BUILD_ID", "")
+    assert seed_contract._build_id() == CLEAN
+
+    # Explicit non-empty env takes precedence over the image file (and invalid env stays empty).
+    monkeypatch.setenv("ALK_BUILD_ID", "abc1234")
+    assert seed_contract._build_id() == "abc1234"
+
+    monkeypatch.setenv("ALK_BUILD_ID", f"{CLEAN}-dirty")
+    assert seed_contract._build_id() == ""
+
+    # Invalid file content is rejected when env is unset.
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+    build_id_file.write_text(f"{CLEAN}-dirty\n", encoding="utf-8")
+    assert seed_contract._build_id() == ""
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_build_id_file(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["build-id-file"]
+    assert "test -f /opt/alk/build-id" in command
+    assert "444:root" in command
+    assert "/opt/alk/build-id" in (ROOT / "Dockerfile.hosted").read_text()

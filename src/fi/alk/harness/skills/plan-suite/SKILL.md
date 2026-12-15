@@ -103,10 +103,9 @@ So when you size the suite, spend it on distance across the axes rather than on 
 same one.
 
 You own the suite end to end: you find the tasks, decide which are worth testing, and save once at
-the end. While dealing to writers is held (section 7), you write the suite yourself in this session;
-`suite_progress` refuses a `deal` until it is on.
+the end. The writing itself goes to `scenario_writer` sub-agents, from the first scenario (section 7).
 
-Dealing exists for a hard reason, and it is not style. Everything you do accumulates in your own
+Handing out exists for a hard reason, and it is not style. Everything you do accumulates in your own
 context and is re-sent on every later turn, so your cost grows with the square of how long you work.
 A writer starts fresh, writes its slice, and ends. Ten writers cost ten short sessions; you writing
 the same ten slices costs one session that gets more expensive with every scenario. Measured on a
@@ -114,7 +113,7 @@ hosted fifty-scenario suite written entirely by the main loop: the turn budget r
 a repair pass had to finish the rest, and the run cost twenty two dollars.
 
 Work in this order: find the tasks, pick the ones worth testing, size them, decide who the people
-are, write the work (or hand it out once dealing is on), then save once at the end.
+are, hand the work out, then save once at the end.
 
 ## 1. Find the tasks
 
@@ -941,11 +940,59 @@ one.
 
 ## 7. Hand it out, one round at a time
 
-**Write the suite in this session.** Dealing a round to parallel `scenario_writer` sub-agents is held for now:
-a deal's brief does not yet carry the records the agent's tools can read, and writers briefed without them invent
-record ids the agent does not hold, so their cases cannot pass. Do not call `suite_progress` with `deal: true` and
-do not brief writers in parallel. Write and submit each scenario here, and check the caller names you mean to
-give with `names_taken` before you write them.
+**Hand every new scenario to `scenario_writer` sub-agents, even when the suite is one scenario.** You plan,
+brief and save; the writers write, all of them at the same time, so the suite is written as fast as it can be.
+
+- **You choose how many writers a round has.** Enough that each writer has a few cases and the whole round is
+  written at the same time: one or two cases are one writer; around ten are at least three writers; a large
+  suite takes as many as a round allows (`suite_progress` holds the number to its ceiling). Each writer reads
+  the world once, so never give a writer a single case when the suite has many.
+- **One or two left to write:** brief one writer with them, directly. No deal.
+- **More left to write:** declare the grid with `aim_for`, then call `suite_progress` with `writers` set to
+  the number you chose.
+  It deals everything still to write in one round: one deal per writer, each the writer's own share of your
+  grid's cells. While the suite holds no scenario yet, one writer goes first, alone (below). Then brief one
+  `scenario_writer` per deal, ALL of them in ONE message so they run in parallel, each
+  with its deal word for word, the suite summary that comes with the deals, and what section 8 asks. Never
+  brief the deals one after another, never merge or split deals (that first writer's three cells apart), and
+  never write one yourself while writers
+  can. A writer passes its deal on every `submit_scenario` and is held to its cells. When the writers report,
+  call `suite_progress` again at once and hand out whatever is still missing the same way: the cells a writer
+  came back without are dealt again to a new writer in that same turn, never left empty.
+
+A brief does not carry the world's records. Tell each writer to read them with `inspect_world` before it names
+any record id, and to use only ids it finds there or creates in `setup_code`, never an invented one.
+
+**The first dealt round starts with one writer, whatever the size of the suite.** `suite_progress` answers a deal
+with "brief one scenario_writer per deal in ONE message". While the suite holds no scenario yet, that is your
+second step, never your first. First brief ONE writer, alone, with three cells of the first deal, passing that
+deal: where the cells allow, one case that changes a record, one the agent must refuse, one about something
+that does not exist. Wait for its report. Where a refusal named a sub-goal's check, repair that sub-goal
+yourself with `add_sub_goal` before anyone else writes against it, from the report and the check as
+`sub_goals.json` holds it, and add the sub-goal a task had none of: never brief a sub-agent to ask about a
+refusal. Then, in that same turn and whatever the first writer kept, even nothing,
+brief every deal in one message (a plain
+`suite_progress` lists every deal that still has cases to write, with what each has left),
+the first deal with the cells it has left, and pass what that writer learned in `for_writers` on that
+`suite_progress`: what `setup_code` and the fixture may hold for this agent, how a check here must
+read the calls, and each refusal it met with what fixed it. The cases the first writer could not get kept go
+back to a writer with the rest of its deal: your part is the catalogue and the briefs, and a case you write
+under a deal yourself is written alone while every other deal waits. Every writer starts cold, so a lesson left out
+is learned again by each of them, and a catalogue fault left in is met by all of them at once.
+
+Changing, dropping or restoring a scenario that already exists stays with you. While a round is out, call
+`suite_progress` with `end_round` once every writer has reported, then make the change.
+
+**Where this session has no `scenario_writer` to brief**, write the new scenarios here. If `submit_scenario`
+asks for a deal, call `suite_progress` once with `deal: false` and write the suite without rounds.
+
+**Where your own instructions say not to deal rounds, they win:** call `suite_progress` once with
+`deal: false` and brief the writers yourself.
+
+**A suite written from approved source cases is never dealt.** Call `suite_progress` once with `deal: false`;
+then one writer takes all the cases, so two writers never take the same one, and this session writes them only
+when it has no writers. Variations of existing scenarios are never dealt either: `write-variations` says how
+they go to writers.
 
 When the plan's cells cannot hold the count, `aim_for` says so. Widen the plan first: add the levels this
 agent's tools and world genuinely support, on any axis, and declare them with `aim_for`. Only when the agent
@@ -955,9 +1002,20 @@ what the plan holds, and the build reports "this agent supports about X distinct
 
 ## 8. Hand each writer its part
 
-Held for now, with dealing (section 7): the rules below are for when writers are briefed again.
+The worker is called `scenario_writer`. The whole round is briefed in one message, and a deal that message
+leaves out has no writer until every writer in it has returned. So what every writer needs is written once,
+never in the briefs: pass it as `for_writers` on `suite_progress`, which writes it to one file with the suite
+summary and every deal's cells, and brief each writer with the one line the reply gives (that file, and its
+deal). A writer that stopped early (its turn limit, a refusal) leaves its deal open: the next
+`suite_progress` lists what it has left, and a new writer takes it. **`for_writers` holds:** where the agent
+keeps its data and whether `setup_code` may write to it; every axis of the grid
+with its levels as `aim_for` took them and a line on what each means, the axes a deal does not name included;
+the persona values `offered_values` returns; each
+sub-goal with the cases it applies to; and what the first writer learned. Never
+write the scenarios themselves for a writer (their names, people, solutions or controls): that is the writer's
+work, and written here it is written one after another instead of at the same time.
 
-The worker is called `scenario_writer`. **Every brief MUST carry, for each cell it deals:**
+**What `for_writers` MUST carry, for each level the round deals (a brief carries only what is one deal's alone):**
 
 - the task the person wants done, end to end, and what the person must hold to finish it, including
   when the scenario's difficulty sits in an earlier step, so the call carries on past it (never a
@@ -1043,19 +1101,8 @@ them, and spread them across writers the way you spread profiles.
 that profile's background, never famous, historical or fictional. No two people in the suite share a
 full name: keep the list of names writers report and pass it on in every later brief.
 
-Two signs the sizing is wrong: every slice holds one or two scenarios, which means you listed
-scenarios instead of grouping them and every writer will re-read the world for almost nothing; or
-every slice holds exactly the same number, which means you padded to reach a target rather than
-grouping cells that belong together.
-
-**The first of those is what actually happens, and it is expensive.** On a hundred-scenario run the
-loop briefed **45 writers** where the budget allows seven, so slices averaged two scenarios, the
-world was read **215 times**, and the stage cost **$12.86** against **$3.85** for fifty scenarios
-written in slices of sixteen. Per scenario that is $0.134 against $0.077, for a suite twice the
-size. Before you brief a round, count: **writers so far plus this round must stay under
-`(budget - 90) / 110`**, which is three for fifty and seven for a hundred. If your slices do not
-fit in that many writers, your slices are too small, and the answer is to group cells, never to
-brief more writers.
+A deal is already the right size for one writer: brief every deal of a round, each to its own writer, and never
+split one into briefs of a scenario or two, which makes every writer re-read the world for almost nothing.
 
 ## 9. Close it out
 

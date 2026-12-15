@@ -19,19 +19,7 @@ logger = logging.getLogger(__name__)
 AGENT_SCHEMA_VERSION = "1.0"
 MAIN_UNIT_ID = "main"
 
-_REDACTION_MARKERS = (
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "credential",
-    "authorization",
-    "password",
-    "passphrase",
-    "cookie",
-    "api-key",
-    "private_key",
-)
+_REDACTION_MARKERS = secret_shapes.REDACTION_MARKERS
 _REDACTED = "[redacted]"
 _DIRECTION_ORDER = ("inbound", "outbound")
 _AUTHORED_TYPES = ("voice", "chat", "browser")
@@ -158,9 +146,11 @@ def build_authored_agent(
     subfolder: str | None = None,
     framework: Mapping[str, Any] | None = None,
     source_note: Mapping[str, Any] | None = None,
+    tool_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The agent document for a contract. ``source_note`` is what the document says about the
-    agent's source (the unparsed files), set before the hash so the hash covers it."""
+    agent's source (the unparsed files), and ``tool_binding`` carries static per-tool binding
+    verdicts; both are set before the hash so the hash covers them."""
     contract = _redact(
         {key: value for key, value in document.items() if key != "base_environment"}
     )
@@ -201,6 +191,8 @@ def build_authored_agent(
     model_source = _authored_model_source(contract.get("model"))
     if model_source is not None:
         agent["extension"]["model_source"] = model_source
+    if tool_binding is not None:
+        agent["extension"]["tool_binding"] = dict(tool_binding)
     agent["setup_hash"] = compute_setup_hash(agent)
     try:
         return Agent.model_validate(agent).model_dump(mode="json")
@@ -286,6 +278,14 @@ def _yaml_scalar(text: str) -> str | None:
     except ValueError:
         return inner.strip() or None
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _prompt_text(raw: Any, is_text: bool) -> str | None:
+    """The prompt's text in ``raw``: as it is when the save read it as text (a name or a key at
+    its front is part of it), and otherwise with the lines' own wrapper taken off."""
+    if is_text:
+        return raw.strip() or None if isinstance(raw, str) else None
+    return _clean_prompt_text(raw)
 
 
 def _clean_prompt_text(raw: Any) -> str | None:
@@ -425,6 +425,7 @@ def _worker_units(
     tool_names: list[str],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     tool_set = set(tool_names)
+    is_text = bool(contract.get("system_prompt_is_text"))
     ids = _UnitIds(MAIN_UNIT_ID)
     id_map: dict[str, str] = {}
     name_to_id: dict[str, str] = {}
@@ -454,7 +455,7 @@ def _worker_units(
     worker_prompt_parts: dict[str, list[str]] = {}
     untagged_parts: list[tuple[Mapping[str, Any], str]] = []
     for part in prompt_parts:
-        cleaned_part = _clean_prompt_text(part.get("text"))
+        cleaned_part = _prompt_text(part.get("text"), is_text)
         if not cleaned_part:
             continue
         resolved_worker = _resolve_unit(part.get("worker_id"), id_map, name_to_id)
@@ -492,13 +493,13 @@ def _worker_units(
         or _span_covered_by_workers(part, worker_spans)
         or (
             isinstance(part.get("text"), str)
-            and bool(cleaned := _clean_prompt_text(part.get("text")))
+            and bool(cleaned := _prompt_text(part.get("text"), is_text))
             and _text_covered_by_workers(cleaned, worker_norms)
         )
         for part in raw_prompt_from
     )
 
-    excerpt = _clean_prompt_text(contract.get("system_prompt_excerpt"))
+    excerpt = _prompt_text(contract.get("system_prompt_excerpt"), is_text)
     had_root_prompt = bool(raw_prompt_from or excerpt)
     if coord_parts:
         coord_instructions: str | None = "\n\n".join(coord_parts)
@@ -586,7 +587,7 @@ def _worker_units(
 
 
 def _prompt_chain_units(
-    prompt_parts: list[Mapping[str, Any]], tool_names: list[str]
+    prompt_parts: list[Mapping[str, Any]], tool_names: list[str], is_text: bool = False
 ) -> list[dict[str, Any]]:
     ids = _UnitIds()
     part_ids: list[str] = []
@@ -598,7 +599,7 @@ def _prompt_chain_units(
         {
             "id": part_ids[index],
             "shape": "flow_node",
-            "instructions": _clean_prompt_text(part.get("text")),
+            "instructions": _prompt_text(part.get("text"), is_text),
             "tools": tool_names if index == 0 else [],
             "transitions": [part_ids[index + 1]] if index + 1 < len(part_ids) else [],
         }
@@ -623,13 +624,21 @@ def _authored_behaviour(
     if workers:
         return _worker_units(contract, workers, prompt_parts, tool_names)
     if len(prompt_parts) > 1 and any(str(part.get("label") or "").strip() for part in prompt_parts):
-        return _prompt_chain_units(prompt_parts, tool_names), []
+        return (
+            _prompt_chain_units(
+                prompt_parts, tool_names, bool(contract.get("system_prompt_is_text"))
+            ),
+            [],
+        )
     return (
         [
             {
                 "id": MAIN_UNIT_ID,
                 "shape": "external",
-                "instructions": _clean_prompt_text(contract.get("system_prompt_excerpt")),
+                "instructions": _prompt_text(
+                    contract.get("system_prompt_excerpt"),
+                    bool(contract.get("system_prompt_is_text")),
+                ),
                 "tools": tool_names,
                 "transitions": [],
             }
@@ -668,7 +677,8 @@ def _authored_tool(
             "properties": {
                 arg: _parameter(arg_values.get(arg), arg_bounds.get(arg)) for arg in args
             },
-            "required": required or list(args),
+            # Empty or missing arg_required means none are required (matches chat_call_runner._tools).
+            "required": required,
         }
     return {
         "name": name,
@@ -726,13 +736,23 @@ def _authored_model_source(value: Any) -> dict[str, Any] | None:
     }
 
 
-def _redact(value: Any, key: str = "", hits: list[str] | None = None) -> Any:
+def _redact(
+    value: Any,
+    key: str = "",
+    hits: list[str] | None = None,
+    *,
+    keep_scalars: bool = False,
+) -> Any:
     """`value` cleaned, with one log line when anything was masked. `hits` are kinds the caller
     already masked in `value` before handing it here (chat's line-start mask, `_line_starts_joined`),
-    so they go on the same line."""
+    so they go on the same line.
+
+    With `keep_scalars`, a number is kept under a key ending in "tokens" (any case) and anywhere
+    inside a "usage" or "modelUsage" dict, so token counts survive the key mask. Any other number
+    under a credential name (password, a numeric api_key, a 2FA token) is still masked."""
     refused: list[str] = []
     found = list(hits or ())
-    redacted = _redact_in(value, key, refused, found)
+    redacted = _redact_in(value, key, refused, found, keep_scalars)
     if (refused or found) and (redacted != value or hits):
         # Once per call, not per string: a crafted contract can hold half a million of them.
         _log_redacted(refused, found)
@@ -748,21 +768,75 @@ def _log_redacted(refused: list[str], hits: list[str]) -> None:
     logger.warning("secrets redacted: %s", "; ".join(parts))
 
 
-def _redact_in(value: Any, key: str, refused: list[str], hits: list[str]) -> Any:
+def redact_strings(value: Any) -> Any:
+    """`value` with every string leaf cleaned by the text rule, and no key ever masking a value.
+
+    For prose (messages, notes, instructions) under keys the caller doesn't choose. A dict under
+    a "password" key keeps its key and has its strings cleaned by what they say. Numbers,
+    booleans and None pass through. Logs the cleaner's one line, once, like `_redact`."""
+    refused: list[str] = []
+    found: list[str] = []
+    redacted = _redact_strings_in(value, refused, found)
+    if (refused or found) and redacted != value:
+        _log_redacted(refused, found)
+    return redacted
+
+
+def _redact_strings_in(value: Any, refused: list[str], hits: list[str]) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            item_key: _redact_strings_in(item, refused, hits)
+            for item_key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_strings_in(item, refused, hits) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_strings_in(item, refused, hits) for item in value)
+    if isinstance(value, str):
+        return _redact_text(value, refused, hits)
+    return value
+
+
+_USAGE_KEYS = ("usage", "modelusage")
+
+
+def _is_count(value: Any, lowered: str, in_usage: bool) -> bool:
+    """A number the key mask may keep: a token count, by its key or by sitting in usage."""
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return number and (in_usage or lowered.endswith("tokens"))
+
+
+def _redact_in(
+    value: Any,
+    key: str,
+    refused: list[str],
+    hits: list[str],
+    keep_scalars: bool = False,
+    in_usage: bool = False,
+) -> Any:
     lowered = key.lower()
     if any(marker in lowered for marker in _REDACTION_MARKERS):
+        if keep_scalars and _is_count(value, lowered, in_usage):
+            return value
         return _REDACTED
     if lowered == "headers":
         if isinstance(value, Mapping):
             return {str(item_key): _REDACTED for item_key in value}
         return _REDACTED
+    # A usage dict's descendants are all counts.
+    in_usage = in_usage or (keep_scalars and lowered in _USAGE_KEYS)
     if isinstance(value, Mapping):
         return {
-            str(item_key): _redact_in(item, str(item_key), refused, hits)
+            str(item_key): _redact_in(
+                item, str(item_key), refused, hits, keep_scalars, in_usage
+            )
             for item_key, item in value.items()
         }
     if isinstance(value, list):
-        return [_redact_in(item, key, refused, hits) for item in value]
+        return [
+            _redact_in(item, key, refused, hits, keep_scalars, in_usage)
+            for item in value
+        ]
     if isinstance(value, str):
         return _redact_text(value, refused, hits)
     return value

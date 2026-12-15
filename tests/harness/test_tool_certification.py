@@ -456,6 +456,39 @@ def test_certify_tool_inventory_keeps_a_traced_function_tool_runtime_only(tmp_pa
     assert item.implementation_validated is False
 
 
+@pytest.mark.parametrize("sdk_import", [True, False])
+@pytest.mark.parametrize(("sdk_statement", "decorator"), [
+    ("from agents import function_tool", "function_tool"),
+    ("from agents import function_tool as sdk_tool", "sdk_tool()"),
+    ("import agents", "agents.function_tool"),
+    ("import agents as sdk", "sdk.function_tool()"),
+])
+def test_certification_of_factory_tools_agrees_with_the_build_gate(
+    tmp_path, sdk_import, sdk_statement, decorator
+):
+    from fi.alk.harness.build import blockers
+    from fi.alk.harness.tool_certification import ToolProbeMode
+
+    (tmp_path / "agent.py").write_text(
+        (sdk_statement + "\n" if sdk_import else "")
+        + "class Desk:\n"
+        "    def make_tool(self):\n"
+        f"        @{decorator}\n"
+        "        def look_up_order(order_id: str) -> str: ...\n"
+        "        return look_up_order\n"
+    )
+    contract = _traced_contract()
+    assert bool(blockers(contract, str(tmp_path))) is not sdk_import
+    item, = certify_tool_inventory(
+        contract, tmp_path, external_provider=False, source=tmp_path
+    ).tools
+    assert item.availability is (
+        ToolAvailability.RUNTIME_ONLY if sdk_import else ToolAvailability.REJECTED
+    )
+    assert item.probe_mode is ToolProbeMode.RUNTIME_ONLY
+    assert item.implementation_validated is False
+
+
 @pytest.mark.parametrize("module,callable,code", [
     ("", "", "from agents import function_tool\ndef look_up_order(): ...\n"),
     ("agent", "look_up_order", "from agents import function_tool\n"),

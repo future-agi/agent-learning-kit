@@ -1036,6 +1036,39 @@ def test_certify_only_runs_the_real_runtime_gate_without_a_model(
     assert json.loads((authoring / ARTIFACT).read_text())["status"] == "not_applicable"
 
 
+def test_certify_only_accepts_a_plus_python_version_saved_by_an_earlier_kit(
+    tmp_path, monkeypatch
+) -> None:
+    """Stands in for a bundle an earlier kit authored: it copied README wording into runtime.version."""
+    from fi.alk.harness import generated_runtime
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    opened = _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={}, authoring=authoring)
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    contract["runtime"]["version"] = "3.10+"
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    seen: list[str] = []
+    real = generated_runtime._python_language_version
+
+    def spy(root, configured, **kwargs):
+        seen.append(configured)
+        return real(root, configured, **kwargs)
+
+    monkeypatch.setattr(bundle_author, "_python_language_version", spy)
+    monkeypatch.setattr(generated_runtime, "_python_language_version", spy)
+    bundle = tmp_path / "bundle"
+
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    )
+
+    assert opened == []
+    assert "3.10+" in seen
+    certificate = json.loads((authoring / "runtime-validation.json").read_text())
+    assert certificate["status"] == "certified"
+
+
 def test_certify_only_asks_for_the_tools_the_qualifying_chat_did_not_show_once(tmp_path, monkeypatch) -> None:
     from fi.alk.harness import tool_routing
 
@@ -1096,7 +1129,10 @@ def test_certify_only_rejection_records_the_closed_cause_and_no_guest_text(
     )
 
     recorded = (tmp_path / "cause.json").read_text()
-    assert json.loads(recorded) == {"cause": cause}
+    payload = json.loads(recorded)
+    assert payload["schema_version"] == 2
+    assert payload["cause"] == cause
+    assert set(payload) == {"schema_version", "cause", "kit_version"}
     assert "HELD-BACK" not in recorded
 
 

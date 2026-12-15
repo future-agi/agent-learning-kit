@@ -79,6 +79,8 @@ def create_chat_wrapper(
         )
         if headers:
             options["headers"] = dict(headers)
+        if interface.content_type:
+            options["content_type"] = interface.content_type
         if interface.local_auth:
             options["private_response_values"] = local_auth_values
         if total_timeout is not None:

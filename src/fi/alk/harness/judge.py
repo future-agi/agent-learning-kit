@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 JUDGE_MODEL_ALIAS = "ALK_JUDGE_MODEL"
 _LIMIT = 600
+_LIST_LIMIT = 20
 # Past this many levels a value is said to go on, not shown: JSON is written by recursion.
 _DEEPEST = 60
 _STEPS = 20
@@ -257,7 +258,10 @@ def _short(value: object, depth: int = 0) -> object:
     if isinstance(value, dict):
         return {key: _short(item, depth + 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [_short(item, depth + 1) for item in value[:20]]
+        shown = [_short(item, depth + 1) for item in value[:_LIST_LIMIT]]
+        if len(value) > _LIST_LIMIT:
+            shown.append(f"... [{len(value) - _LIST_LIMIT} more items]")
+        return shown
     return value
 
 
@@ -313,7 +317,8 @@ class CallEvidence:
             (
                 "The native environment's declared capabilities and evidence limits; no database state."
                 if native
-                else "The world's tables: without a name, every table and its row count; with one, its rows."
+                else "Without a name, each table and its row count; with a name, "
+                f"its first {_LIST_LIMIT} rows. Use query_world for a specific row."
             ),
             schema({} if native else {"table": str}, []),
         )
@@ -707,10 +712,17 @@ def _others_present(messages: Sequence[Any]) -> str:
     return f"Also heard during the call: {', '.join(names)}. They are not the person being served.\n\n"
 
 
+def _format_turn_content(content: Any) -> str:
+    """Indent continuation lines so a turn's content cannot start a new speaker line."""
+    text = str(content or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\n", "\n  ")
+
+
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
     body = "\n".join(
-        (f"[at {float(m['at']):.1f}] " if m.get("at") else "") + f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
+        (f"[at {float(m['at']):.1f}] " if m.get("at") else "")
+        + f"{_speaker(m)}: {_format_turn_content(m.get('content'))}"
         for m in messages
         if isinstance(m, dict)
     )
@@ -806,6 +818,12 @@ def _call(call: Any) -> dict[str, Any]:
     at = getattr(call, "at", 0.0) or 0.0
     return {
         "name": getattr(call, "name", ""),
+        **({"worker_id": worker} if (worker := getattr(call, "worker_id", "")) else {}),
+        **(
+            {"worker_label": label}
+            if (label := getattr(call, "worker_label", ""))
+            else {}
+        ),
         "arguments": getattr(call, "arguments", None) or {},
         "result": getattr(call, "result", None),
         "ok": bool(getattr(call, "ok", False)),

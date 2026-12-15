@@ -1340,7 +1340,7 @@ def test_a_longer_run_than_the_four_digit_value_is_kept(text):
     assert out == text
 
 
-def test_the_non_secret_settings_are_exactly_these_27_names():
+def test_the_non_secret_settings_are_exactly_these_28_names():
     assert observability.NON_SECRET_SETTINGS == frozenset(
         {
             "AGENTCC_BASE_URL",
@@ -1350,6 +1350,7 @@ def test_the_non_secret_settings_are_exactly_these_27_names():
             "ALK_HARNESS",
             "ALK_HARNESS_MODEL",
             "ALK_HARNESS_THINKING",
+            "ALK_HARNESS_THINKING_LEVEL",
             "ALK_JUDGE_MODE",
             "ALK_VERTEX_LOCATION",
             "ALK_VOICEMAIL_SCENARIOS",
@@ -1372,7 +1373,7 @@ def test_the_non_secret_settings_are_exactly_these_27_names():
             "SIMULATOR_TTS_PROVIDER",
         }
     )
-    assert len(observability.NON_SECRET_SETTINGS) == 27
+    assert len(observability.NON_SECRET_SETTINGS) == 28
 
 
 def test_a_lone_surrogate_in_plain_text_does_not_cost_the_attribute_its_export():
@@ -2055,6 +2056,9 @@ def test_auto_cli_traces_only_when_enabled(tmp_path, monkeypatch, telemetry, wor
     value = "synthetic-connection-value"
     (source / ".env").write_text("CONNECTION_PASSWORD=" + value + "\n")
     monkeypatch.delenv("CONNECTION_PASSWORD", raising=False)
+    # An earlier cli run in the same process can leave the sandbox manifest set, and then the
+    # source .env is treated as the controller's and never loaded.
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     monkeypatch.setenv("FI_API_KEY", "test-api")
     monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
     monkeypatch.setenv("ALK_TELEMETRY", telemetry)
@@ -2283,3 +2287,194 @@ def test_normalize_platform_observability_aliases_canonical_wins_and_drops_legac
     assert observability.normalize_platform_observability_aliases(
         {"HARNESS_OBSERVABILITY_URL": "", "FI_BASE_URL": "https://legacy.example"}
     ) == {"HARNESS_OBSERVABILITY_URL": "https://legacy.example"}
+
+
+# --- the harness's exporter follows no redirect ---------------------------------
+
+# Loopback plain-http endpoint; the transport is stubbed below every session,
+# so nothing is actually sent.
+_COLLECTOR = "127.0.0.1"
+_ELSEWHERE = "elsewhere.test"
+
+
+def _redirecting_transport(monkeypatch, status):
+    """Answer the collector with a redirect to another host, and anything else 200.
+
+    At urllib3's connection pool, below every session and adapter, so the routing
+    functions of requests stay as they are and a redirect a session follows shows
+    up as a second request. Returns the list of (host, headers) each request carried.
+    """
+    import io
+
+    import urllib3
+    from urllib3.connectionpool import HTTPConnectionPool
+
+    seen = []
+
+    def urlopen(self, method, url, body=None, headers=None, **kwargs):
+        seen.append((self.host, dict(headers or {})))
+        answer = {"Content-Length": "0"}
+        code = 200
+        if self.host == _COLLECTOR:
+            code = status
+            answer["Location"] = f"http://{_ELSEWHERE}/v1/traces"
+        return urllib3.HTTPResponse(
+            body=io.BytesIO(b""),
+            headers=answer,
+            status=code,
+            preload_content=False,
+            request_method=method,
+        )
+
+    monkeypatch.setattr(HTTPConnectionPool, "urlopen", urlopen)
+    return seen
+
+
+@pytest.fixture
+def _collector_env(monkeypatch):
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "fake-api-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "fake-secret-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", f"http://{_COLLECTOR}")
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_the_harness_exporter_follows_no_redirect_with_its_keys(
+    monkeypatch, _collector_env, status
+):
+    seen = _redirecting_transport(monkeypatch, status)
+    exporter = _REAL_EXPORTER()
+
+    result = None
+    with contextlib.suppress(Exception):
+        result = exporter.export([_readable()])
+
+    hosts = [host for host, _ in seen]
+    assert hosts and set(hosts) == {_COLLECTOR}
+    assert _ELSEWHERE not in hosts
+    # The export was tried, so the check above is not vacuous.
+    first = {name.lower() for name in seen[0][1]}
+    assert {"x-api-key", "x-secret-key"} & first
+    assert result != SpanExportResult.SUCCESS
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_plain_session_still_follows_the_same_redirect(monkeypatch, status):
+    seen = _redirecting_transport(monkeypatch, status)
+
+    requests.Session().post(f"http://{_COLLECTOR}/v1/traces", headers={"x-team": "a"})
+
+    assert [host for host, _ in seen] == [_COLLECTOR, _ELSEWHERE]
+    assert seen[1][1].get("x-team") == "a"
+
+
+def test_exporters_built_elsewhere_keep_their_default_redirects(_collector_env):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    _REAL_EXPORTER()
+
+    assert (
+        OTLPSpanExporter(endpoint=f"http://{_COLLECTOR}/tracer/v1/traces")._session.max_redirects
+        == requests.Session().max_redirects
+    )
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
+
+
+def test_an_exporter_whose_redirects_cannot_be_bounded_turns_tracing_off(
+    _real_begin, monkeypatch, caplog
+):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    built = []
+
+    def sessionless_exporter():
+        # A real exporter, so register() and everything before it run as usual; only
+        # this exporter's session is gone, so the bound itself is what fails.
+        exporter = OTLPSpanExporter(endpoint=f"http://{_COLLECTOR}:9/tracer/v1/traces")
+        exporter._session = None
+        built.append(exporter)
+        observability._refuse_redirects(exporter)
+        return exporter
+
+    monkeypatch.setattr(observability, "_exporter", sessionless_exporter)
+
+    _real_begin.begin()
+
+    assert len(built) == 1
+    assert _warnings(caplog) == ["tracing off: RuntimeError"]
+    assert observability._tracer is None
+    assert observability._provider is None
+    assert _real_begin.posts == []
+
+
+@pytest.mark.parametrize("session", [None, object()])
+def test_refusing_redirects_without_a_bounded_session_raises(session):
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = session
+
+    with pytest.raises(RuntimeError):
+        observability._refuse_redirects(exporter)
+
+
+def test_refusing_redirects_bounds_only_this_exporters_session():
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = requests.Session()
+
+    observability._refuse_redirects(exporter)
+
+    assert exporter._session.max_redirects == 0
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
+
+
+# The local run ledger: a run reported with emit_run (bench, run_benchmark, optimize,
+# improve) keeps its kind, name and metrics in its row, so two runs with the same verdict
+# get their own run_id and `agent-learn runs show` finds each one. A re-run with the same
+# kind, name and metrics gets its own run_id too.
+_BENCH = {"kind": "bench", "name": "a", "metrics": {"pass_rate": 0.9}}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"kind": "optimize", "name": "b", "metrics": {"pass_rate": 0.1}},
+        {**_BENCH, "name": "b"},
+        {**_BENCH, "metrics": {"pass_rate": 0.1}},
+        {**_BENCH, "kind": "benchmark"},
+        dict(_BENCH),
+    ],
+    ids=["all-differ", "name-differs", "metrics-differ", "kind-differs", "identical"],
+)
+def test_runs_with_the_same_verdict_get_their_own_ledger_rows(
+    tmp_path, monkeypatch, second
+):
+    from fi.alk.cli import main
+    from fi.alk.telemetry import RunLedger, emit_run
+
+    monkeypatch.setenv("AGENT_LEARNING_LEDGER_PATH", str(tmp_path / "ledger"))
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "local")
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    runs = [_BENCH, second]
+
+    ids = [emit_run(verdict="pass", **run).run_id for run in runs]
+
+    assert all(ids) and ids[0] != ids[1]
+    rows = {row["run_id"]: row for row in RunLedger().iter_rows()}
+    phases = {"bench": "suite", "benchmark": "suite", "optimize": "optimize"}
+    for run_id, run in zip(ids, runs):
+        assert rows[run_id]["scores"]["pass_rate"] == run["metrics"]["pass_rate"]
+        assert rows[run_id]["phase"] == phases[run["kind"]]
+        assert main(["runs", "show", run_id]) == 0
+    assert RunLedger().verify()["chain_intact"]
