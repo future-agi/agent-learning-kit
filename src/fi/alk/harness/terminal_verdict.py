@@ -81,14 +81,14 @@ class Decision:
     # Set only when `status` is ERRORED: the operational fault's code, as ReceiptFailure uses.
     failure_code: str | None = None
     failure_detail: str | None = None
-    # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
-    operator_detail: str | None = None
     # What was scored: the releases by digest, the task and its split. Set by a grader that knows
     # them; the hosted scheduler's receipt carries the same facts by its own route and leaves it unset.
     provenance: Mapping[str, Any] | None = None
     # Each task sub-goal's outcome by name: True, False, or None when undecided. An observation for a trainer that
     # wants to shape its own signal; never part of the reward, which stays the one number above.
     sub_goals: Mapping[str, bool | None] | None = None
+    # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
+    operator_detail: str | None = None
 
     @property
     def graded(self) -> bool:
@@ -177,7 +177,7 @@ def _unmeasured_details(undecided: Sequence[SubGoalLike]) -> str:
             continue
         why = reason.removeprefix(UNMEASURED).strip()
         parts.append(f"{result.name}: {why}" if why else result.name)
-    return ", ".join(parts)
+    return "; ".join(parts)
 
 
 def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) -> Decision:
@@ -198,9 +198,7 @@ def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) 
             status=Status.ERRORED,
             failure_code="evidence_unmeasured",
             failure_detail=f"a sub-goal's evidence could not be read: {names}",
-            operator_detail=(
-                f"a sub-goal's evidence could not be read: {details}" if details else None
-            ),
+            operator_detail=f"a sub-goal's evidence could not be read: {details}",
         )
     return Decision(
         status=Status.ERRORED,

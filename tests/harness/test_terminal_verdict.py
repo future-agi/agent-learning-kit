@@ -108,6 +108,30 @@ def test_empty_unmeasured_reason_has_no_trailing_colon() -> None:
         assert not (decision.operator_detail or "").endswith(":")
 
 
+def test_decision_positional_provenance_is_preserved() -> None:
+    """Existing callers pass provenance as the 4th positional argument."""
+    provenance = {"task": "t1"}
+    decision = Decision(Status.ERRORED, "environment_failed", "x", provenance)
+    assert decision.provenance == provenance
+    assert decision.operator_detail is None
+
+
+def test_multiple_unmeasured_reasons_are_semicolon_separated() -> None:
+    """Semicolons separate sub-goal reasons that may themselves contain commas."""
+    decision = decide(
+        [
+            _Result("a", held=None, reason=f"{UNMEASURED}log unreadable, retry later", judged=False),
+            _Result("b", held=None, reason=f"{UNMEASURED}records missing, timeout", judged=False),
+        ]
+    )
+    assert decision.failure_code == "evidence_unmeasured"
+    assert decision.failure_detail == "a sub-goal's evidence could not be read: a, b"
+    assert decision.operator_detail == (
+        "a sub-goal's evidence could not be read: "
+        "a: log unreadable, retry later; b: records missing, timeout"
+    )
+
+
 def test_one_undecided_judge_among_unmeasured_results_is_a_judge_fault() -> None:
     """Evidence is the diagnosis only when every unsettled result says so."""
     decision = decide(
