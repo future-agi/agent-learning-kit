@@ -94,7 +94,8 @@ async def agent_callback(agent_input):
             "OPENAI_API_KEY is set but OPENAI_BASE_URL is empty: set OPENAI_BASE_URL to the "
             "endpoint the key belongs to."
         )
-    # This turn owns the client it hands to the provider and closes it on exit.
+    # Each request runs in its own event loop, and the provider does not close a client it
+    # was handed, so the client lives and dies with the call.
     # Passed straight in, not held in a variable, so no failure later in the turn shows the key
     # in this frame.
     async with AsyncOpenAI(
