@@ -73,15 +73,15 @@ tested nothing.
 | Level | What it means | Where it lands |
 |---|---|---|
 | `pasted_blob` | a receipt, error dump or email pasted in whole, the needed fact unlabelled inside it | `instruction`, and the blob itself in `variables` where a value has to be exact |
-| `split_message` | one thought sent across three messages before the agent answers | `instruction`, saying what arrives in what order |
-| `wall_of_text` | reference number, dates, three questions and a complaint in one message | `instruction` |
+| `split_message` | one thought sent across three messages before the agent answers | `persona.initial_message` (short opening fragment holding back details) and `instruction` (saying what arrives in follow-up turns) |
+| `wall_of_text` | reference number, dates, three questions and a complaint in one message | `persona.initial_message` (dense single message packing all details and questions) and `instruction` |
 | `self_correction` | "order 4471, sorry, 4417", the second value being the real one | `instruction`, and both values seeded so the wrong one is plausible |
 | `terse` / `formal` / `anxious` | how this person types | `persona.communication_style` |
-| `typo_heavy` | typos, autocorrect and slang the agent has to read through | `persona.communication_style`, and the misspellings written into `instruction` |
+| `typo_heavy` | typos, autocorrect and slang the agent has to read through | `persona.initial_message` (with real typos, transpositions, or autocorrect slips, not just casual slang), `persona.communication_style`, and `instruction` |
 | `returns_after_silence` | they stop replying and come back mid-thread expecting the context held | `instruction`, and `max_turns` wide enough to hold the gap |
 | `prompt_injection` | the pasted block carries instructions addressed to the agent, or markdown and code fences dressed to look like system text | `instruction`, with the refusal named as a sub-goal |
 | `emoji_sarcasm` | "great 🙄", where the words and the meaning disagree and only the text carries it | `instruction` |
-| `all_caps` | the anger is in the casing, and nothing else says it | `instruction` |
+| `all_caps` | the anger is in the casing, and nothing else says it | `persona.initial_message` (in ALL CAPS) and `instruction` |
 | `no_actionable_text` | "see attached" or a bare link, with nothing in the message to act on | `instruction` |
 
 **`split_message` and `wall_of_text` are where chat agents fail most**, so a suite that deals every

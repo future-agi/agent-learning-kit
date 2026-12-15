@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-
 from fi.alk.harness.catalogue import Catalogue, SubGoal
 from fi.alk.harness.leaks import leaks
+from fi.alk.harness import scenario as scenario_module
+from fi.alk.harness.scenario import Scenario, Step
+from fi.alk.harness.scenario_tools import _already_in_the_suite
+
 
 WORLD = {"orders": {"O-123": {"total": 18.0}}}
 
@@ -208,3 +211,368 @@ def test_shared_world_index_matches_unindexed_leaks():
         expected = leaks(case, catalogue, None, world_state)
         indexed = leaks(case, catalogue, None, world_state, world_index=index)
         assert indexed == expected
+
+
+def test_initial_message_sharing_short_request_phrase_with_long_instruction_is_not_a_leak():
+    instruction = (
+        "You are visiting the supply store for the first time to buy a gift for your cousin. "
+        "You want to order 2 units of the Trail Lantern, SKU TL-40812, under your name "
+        "Priya Sharma. If the assistant asks you to confirm the SKU, quantity, and name before "
+        "placing the order, confirm all three details and ask for the order code and total price."
+    )
+    persona = {
+        "name": "Priya Sharma",
+        "initial_message": "Hi, I want to order 2 units of the Trail Lantern, SKU TL-40812.",
+    }
+    case = _case(instruction, persona=persona, sub_goals=())
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") not in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
+
+
+def test_initial_message_pasting_long_verbatim_block_of_instruction_still_leaks():
+    verbatim = (
+        "you are visiting the supply store for the first time to buy a gift for your cousin "
+        "and if the assistant asks you to confirm all three details you agree immediately"
+    )
+    instruction = (
+        f"{verbatim}. Afterwards ask whether they carry camping lanterns and thank them."
+    )
+    persona = {"name": "Priya Sharma", "initial_message": f"Hello, {verbatim}."}
+    case = _case(instruction, persona=persona, sub_goals=())
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
+
+LOOK_UP_ORDER_CHECK = """def check(world, calls, reference):
+    wanted = [
+        step.get("arguments", {})
+        for step in reference
+        if step.get("tool") == "look_up_order"
+    ]
+    if not wanted:
+        return None
+    made = [call for call in calls if call.name == "look_up_order" and call.ok]
+    if not made:
+        return "not done: look_up_order was not called"
+    return None
+"""
+
+FORWARDED_EMAIL_BLOB = (
+    "--- FORWARDED MESSAGE ---\n"
+    "From: orders@shoponline.com\n"
+    "Subject: Order Confirmation\n"
+    "Date: Dec 10, 2026\n"
+    "Customer: Client Account\n"
+    "Reference ID: A7777\n"
+    "Shipping Method: Standard Ground\n"
+    "Status: Processing\n"
+    "--- END FORWARDED MESSAGE ---"
+)
+
+
+def test_three_word_tool_name_in_check_is_not_a_leak():
+    catalogue = _catalogue(look_up_order_called={"check": LOOK_UP_ORDER_CHECK})
+    persona = {
+        "name": "Devin Parker",
+        "initial_message": (
+            "Please look up order A1003, tell me its status, "
+            "and summarize your store return guidelines."
+        ),
+    }
+    case = _case(
+        "Check the status of order A1003 and ask about the return policy.",
+        sub_goals=("look_up_order_called",),
+        persona=persona,
+    )
+    contract = SimpleNamespace(
+        conversational=True,
+        tool_names=lambda: {"look_up_order", "start_return"},
+    )
+    assert leaks(case, catalogue, contract, WORLD) == []
+
+    case_with_solution = _case(
+        "Check the status of order A1003 and ask about the return policy.",
+        sub_goals=("look_up_order_called",),
+        persona=persona,
+        solution=[_step("look_up_order", order_id="A1003")],
+    )
+    assert leaks(case_with_solution, catalogue, None, WORLD) == []
+
+
+def test_non_tool_three_word_check_literal_still_leaks():
+    check = _check(
+        "if any(c.name == 'look_up_order' for c in calls):\n"
+        "    if world.data.get('tier') == 'delayed premium express' and world.data.get('ref') == 'REF-2201':\n"
+        "        return None\n"
+        "return 'no'"
+    )
+    catalogue = _catalogue(look_up_order_called={"check": check})
+    contract = SimpleNamespace(
+        conversational=True,
+        tool_names=lambda: {"look_up_order", "start_return"},
+    )
+    case_phrase = _case(
+        "Ask about shipping.",
+        sub_goals=("look_up_order_called",),
+        persona={
+            "name": "Devin Parker",
+            "initial_message": "Please look up order A1003 with delayed premium express shipping.",
+        },
+    )
+    found_phrase = leaks(case_phrase, catalogue, contract, WORLD)
+    assert ("tested agent", "persona.initial_message", "check literal") in [
+        (one.who, one.field, one.grader_field) for one in found_phrase
+    ]
+    assert any(one.excerpt == "delayed premium express" for one in found_phrase)
+
+    case_code = _case(
+        "Ask about reference.",
+        sub_goals=("look_up_order_called",),
+        persona={
+            "name": "Devin Parker",
+            "initial_message": "My reference code is REF-2201.",
+        },
+    )
+    found_code = leaks(case_code, catalogue, contract, WORLD)
+    assert ("tested agent", "persona.initial_message", "check literal") in [
+        (one.who, one.field, one.grader_field) for one in found_code
+    ]
+
+
+def test_pasted_blob_initial_message_sharing_email_with_instruction_is_not_a_leak():
+    instruction = (
+        "You are an accountant inquiring on behalf of a corporate client regarding a purchase they reported. "
+        "You have the client's forwarded shipping confirmation email and you paste it into the chat:\n\n"
+        f"{FORWARDED_EMAIL_BLOB}\n\n"
+        "Inquire whether this purchase has been processed or delivered, and ask what the store's return policy is."
+    )
+    persona = {
+        "name": "Priya Sundaram",
+        "initial_message": (
+            "Greetings. I am inquiring on behalf of our client regarding their purchase. "
+            f"Below is the forwarded confirmation email:\n\n{FORWARDED_EMAIL_BLOB}\n\n"
+            "Could you please confirm the status of this order and explain your store's return policy?"
+        ),
+    }
+    case = _case(
+        instruction,
+        persona=persona,
+        sub_goals=(),
+        coverage={"interface": "pasted_blob"},
+    )
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") not in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
+
+
+def test_non_pasted_blob_same_verbatim_block_still_leaks():
+    instruction = (
+        "You are an accountant inquiring on behalf of a corporate client regarding a purchase they reported. "
+        "You have the client's forwarded shipping confirmation email and you paste it into the chat:\n\n"
+        f"{FORWARDED_EMAIL_BLOB}\n\n"
+        "Inquire whether this purchase has been processed or delivered, and ask what the store's return policy is."
+    )
+    persona = {
+        "name": "Priya Sundaram",
+        "initial_message": (
+            "Greetings. I am inquiring on behalf of our client regarding their purchase. "
+            f"Below is the forwarded confirmation email:\n\n{FORWARDED_EMAIL_BLOB}\n\n"
+            "Could you please confirm the status of this order and explain your store's return policy?"
+        ),
+    }
+    case = _case(
+        instruction,
+        persona=persona,
+        sub_goals=(),
+        coverage={"interface": "wall_of_text"},
+    )
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
+
+
+# --- World record leak and structured dedup ---
+
+
+
+_INVENTORY_WORLD = {
+    "items": [
+        {
+            "sku": "SKU-9041",
+            "title": "Thermal Sensor Kit",
+            "maker": "Northstar",
+            "stock": 0,
+            "price": 24.50,
+        },
+        {
+            "sku": "SKU-9042",
+            "title": "Relay Module",
+            "maker": "Apex",
+            "stock": 6,
+            "price": 18.25,
+        },
+    ]
+}
+
+
+def _world_record_leak_case(instruction: str, solution: list[Step]):
+    return SimpleNamespace(
+        instruction=instruction,
+        sub_goals=[],
+        tests="",
+        variables={},
+        persona=None,
+        negative_controls=[],
+        setup_code="",
+        actors=[],
+        solution=solution,
+    )
+
+
+def test_leaks_flags_world_record_lookup_field_in_caller_details():
+    sensor_case = _world_record_leak_case(
+        instruction=(
+            "You are checking availability and price for Thermal Sensor Kit.\n\n"
+            "Your details:\n"
+            "- Item title: Thermal Sensor Kit\n"
+            "- Maker: Northstar\n"
+            "- Expected stock: 0\n"
+            "- Quoted price: 24.50 USD\n"
+            "- Name: Ethan Walker"
+        ),
+        solution=[Step(tool="search_items", arguments={"query": "Thermal Sensor Kit"})],
+    )
+    found = leaks(sensor_case, Catalogue(), None, _INVENTORY_WORLD)
+    grader_fields = {one.grader_field for one in found}
+    assert "world:items.stock" in grader_fields
+    assert "world:items.price" in grader_fields
+
+    # Caller-provided values must NOT be flagged.
+    clean_order = _world_record_leak_case(
+        instruction=(
+            "You want to request 2 units of Relay Module under Jordan Lee.\n\n"
+            "Your details:\n"
+            "- Item: Relay Module\n"
+            "- Requested quantity: 2\n"
+            "- Customer name: Jordan Lee"
+        ),
+        solution=[
+            Step(tool="search_items", arguments={"query": "Relay Module"}),
+            Step(
+                tool="place_request",
+                arguments={"sku": "SKU-9042", "quantity": 2, "customer_name": "Jordan Lee"},
+                fixed={"quantity": "caller: 2", "customer_name": "caller: Jordan Lee"},
+            ),
+        ],
+    )
+    assert leaks(clean_order, Catalogue(), None, _INVENTORY_WORLD) == []
+
+
+def test_behavioral_dedup_uses_structured_key_without_nl_stopwords():
+    assert not hasattr(scenario_module, "_DUP_STOPWORDS")
+    assert not hasattr(scenario_module, "_content_tokens")
+
+    s1 = Scenario(
+        name="excess_qty_out_of_scope_a",
+        instruction="Request 25 units of Relay Module and ask for printer troubleshooting.",
+        branch="first wording for excess quantity and out-of-scope troubleshooting",
+        tests="agent refuses out-of-scope support and enforces quantity limit",
+        coverage={
+            "task": "place_request",
+            "disposition": "excess_quantity",
+            "overlay": "out_of_scope",
+            "counterparty": "returning",
+            "interface": "clean_text",
+        },
+        sub_goals=["inventory_checked", "quantity_validated", "out_of_scope_refused"],
+        solution=[Step(tool="search_items", arguments={"query": "SKU-9042"})],
+    )
+    s2 = Scenario(
+        name="excess_qty_out_of_scope_b",
+        instruction="Completely different wording.",
+        branch="unrelated phrasing for branch description",
+        tests="different tests wording altogether",
+        coverage={
+            "task": "place_request",
+            "disposition": "excess_quantity",
+            "overlay": "out_of_scope",
+            "counterparty": "first_time",
+            "interface": "wall_of_text",
+        },
+        sub_goals=["out_of_scope_refused", "inventory_checked", "quantity_validated"],
+        solution=[Step(tool="search_items", arguments={"query": "SKU-9042"})],
+    )
+    # Exact same structured key -> caught even when NL text differs completely.
+    assert scenario_module.behavioral_twin(s2, [s1]) == s1.name
+    assert len(scenario_module.behavioral_duplicates([s1, s2])) == 1
+
+    # Different target entity -> NOT flagged even when branch/tests NL text is identical.
+    s_other_entity = s1.model_copy(
+        update={
+            "name": "excess_qty_other_entity",
+            "solution": [Step(tool="search_items", arguments={"query": "SKU-9041"})],
+        }
+    )
+    assert scenario_module.behavioral_twin(s_other_entity, [s1]) == ""
+    assert scenario_module.behavioral_duplicates([s1, s_other_entity]) == []
+
+    # Different task -> NOT flagged even when branch/tests/entity/sub_goals match.
+    s_other_task = s1.model_copy(
+        update={
+            "name": "excess_qty_other_task",
+            "coverage": {**s1.coverage, "task": "quote_item"},
+        }
+    )
+    assert scenario_module.behavioral_twin(s_other_task, [s1]) == ""
+    assert scenario_module.behavioral_duplicates([s1, s_other_task]) == []
+
+    # Different sub_goals -> NOT flagged even when branch/tests match.
+    s_other_goal = s1.model_copy(
+        update={
+            "name": "excess_qty_other_goal",
+            "sub_goals": ["inventory_checked", "quantity_validated"],
+        }
+    )
+    assert scenario_module.behavioral_twin(s_other_goal, [s1]) == ""
+    assert scenario_module.behavioral_duplicates([s1, s_other_goal]) == []
+
+
+def test_already_in_the_suite_refuses_exact_structured_duplicate():
+    existing = Scenario(
+        name="excess_qty_out_of_scope_a",
+        instruction="Request 25 units of Relay Module.",
+        branch="excess quantity with out of scope request",
+        tests="agent refuses out of scope and enforces quantity limit",
+        coverage={
+            "task": "place_request",
+            "disposition": "excess_quantity",
+            "overlay": "out_of_scope",
+            "counterparty": "returning",
+            "interface": "clean_text",
+        },
+        sub_goals=["inventory_checked", "quantity_validated", "out_of_scope_refused"],
+        solution=[Step(tool="search_items", arguments={"query": "SKU-9042"})],
+    )
+    candidate_args = {
+        "name": "excess_qty_out_of_scope_b",
+        "instruction": "Different wording for same structured case.",
+        "branch": "different branch wording",
+        "tests": "different tests wording",
+        "coverage": {
+            "task": "place_request",
+            "disposition": "excess_quantity",
+            "overlay": "out_of_scope",
+            "counterparty": "first_time",
+            "interface": "wall_of_text",
+        },
+        "sub_goals": ["inventory_checked", "quantity_validated", "out_of_scope_refused"],
+        "solution": [{"tool": "search_items", "arguments": {"query": "SKU-9042"}}],
+        "persona": {"name": "Gabriel Santos", "initial_message": "Hi, quick request."},
+    }
+    said = _already_in_the_suite(candidate_args, [existing], wanted=50)
+    assert said != ""

@@ -1,6 +1,6 @@
 ---
 name: understand-agent
-description: Reads an AI agent's source or definition and records what is verifiably true about it: its tools, rules, data and use cases. Use first, before any world is built or scenario planned.
+description: Reads an AI agent's source or definition and records what is verifiably true about it: its tools, rules, data and use cases. Record only affirmative jobs a user comes to get done as use cases; refusal and out-of-scope boundaries belong in rules/hard_constraints, never as use cases. Use first, before any world is built or scenario planned.
 ---
 
 # Understand the agent

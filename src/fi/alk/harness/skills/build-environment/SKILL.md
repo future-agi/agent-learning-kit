@@ -603,20 +603,31 @@ def check(world, calls, reference):
     def same(a, b):
         return str(a).strip().lower() == str(b).strip().lower()
 
-    wanted = {}
-    for step in reference:
-        if step["tool"] == "set_detail" and "value" in step["arguments"]:
-            wanted[step["arguments"].get("field")] = step["arguments"]["value"]  # the later one counts
-    made = [call for call in calls if call.name == "set_detail" and call.ok]
-    for field, value in wanted.items():
-        if not made:
-            return "not done: no detail was set"
-        if not any(same(c.arguments.get("value"), value)
-                   for c in made if c.arguments.get("field") == field):
-            got = [c.arguments.get("value") for c in made if c.arguments.get("field") == field]
-            return f"done wrong: {field} expected {value!r}, got {got!r}"
+    # Collect every matching reference step in a list (never overwrite a single `wanted = {}` dict,
+    # which silently drops earlier steps when a scenario calls the same tool more than once).
+    wanted = [
+        step.get("arguments", {})
+        for step in reference
+        if step.get("tool") == "update_record" and "record_id" in step.get("arguments", {})
+    ]
+    if not wanted:
+        return None
+    made = [call for call in calls if call.name == "update_record" and call.ok]
+    if not made:
+        return "not done: update_record was not called"
+    for req in wanted:
+        record_id = req.get("record_id")
+        if not any(same((c.arguments or {}).get("record_id", ""), record_id) for c in made):
+            got = [(c.arguments or {}).get("record_id") for c in made]
+            return f"done wrong: record_id expected {record_id!r}, got {got!r}"
     return None
 ```
+
+For a search/lookup tool, never compare free-text search query arguments against `reference` (an agent may legitimately
+search by `<a search field>` or `<a value the caller gave>`); assert on what `call.result` returned or on `<the record>` acted on
+in `world.state()`. For a refusal or forbidden-write sub-goal (`verifier: "both"`), check both
+`world.state()` and `calls` (no forbidden write committed or called) and prove it with a negative
+control that performs the forbidden change.
 
 Reading an argument is not checking it. `if not str(c.arguments.get("record_id") or "").strip()`
 passes an agent that misheard and named the wrong record; compare the value with the one the
@@ -746,6 +757,11 @@ agent that gets every fixed value right but chooses everything else itself, and 
 fixed value wrong at a time. A check that fails a correct agent is refused as too strict; a fixed
 value that no check notices when wrong is refused as unchecked. The five steps above are how you pass
 these the first time.
+
+When fixing a code-check refusal:
+- When the fixed-value probe fires, compare the fixed argument in the code check or unfix it.
+- When the vacuous-check gate fires, add a negative control so the check proves it can fail.
+- Never drop a deterministic code check to judged-only to get past a code-check refusal.
 
 ## Actors
 

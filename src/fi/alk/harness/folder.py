@@ -212,12 +212,12 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
     return root
 
 
-def refresh_check(destination: Path, sub_goal: SubGoal) -> list[str]:
-    """Bring every folder that names this sub-goal into step with its new definition."""
+def _scenario_folders_naming(destination: Path, sub_goal_name: str) -> list[Path]:
+    """Kept scenario folders on disk whose scenario.json references `sub_goal_name`."""
     root = Path(destination) / SCENARIOS
     if not root.is_dir():
         return []
-    touched: list[str] = []
+    found: list[Path] = []
     for folder in sorted(one for one in root.iterdir() if one.is_dir()):
         body = folder / "scenario.json"
         if not body.is_file():
@@ -226,8 +226,15 @@ def refresh_check(destination: Path, sub_goal: SubGoal) -> list[str]:
             named = json.loads(body.read_text(encoding="utf-8")).get("sub_goals") or []
         except (OSError, ValueError):
             continue
-        if sub_goal.name not in named:
-            continue
+        if sub_goal_name in named:
+            found.append(folder)
+    return found
+
+
+def refresh_check(destination: Path, sub_goal: SubGoal) -> list[str]:
+    """Bring every folder that names this sub-goal into step with its new definition."""
+    touched: list[str] = []
+    for folder in _scenario_folders_naming(destination, sub_goal.name):
         path = folder / "checks" / f"{sub_goal.name}.py"
         if sub_goal.deterministic():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,6 +245,11 @@ def refresh_check(destination: Path, sub_goal: SubGoal) -> list[str]:
             continue
         touched.append(folder.name)
     return touched
+
+
+def scenarios_naming(destination: Path, sub_goal_name: str) -> list[str]:
+    """Names of kept scenario folders on disk that reference `sub_goal_name`."""
+    return [folder.name for folder in _scenario_folders_naming(destination, sub_goal_name)]
 
 
 def read_folder(destination: Path, name: str) -> Scenario | None:
