@@ -650,6 +650,7 @@ class ClaudeSession:
             data = received.data if isinstance(received.data, dict) else {}
             return [SessionOpened(session_id=data.get("session_id"))]
         if isinstance(received, AssistantMessage):
+            delegate = str(getattr(received, "parent_tool_use_id", None) or "")
             parts: list[Any] = []
             for block in received.content:
                 if isinstance(block, TextBlock) and not self._streaming:
@@ -657,7 +658,12 @@ class ClaudeSession:
                 elif isinstance(block, ToolUseBlock):
                     self._tool_names[block.id] = block.name
                     parts.append(
-                        Call(id=block.id, name=block.name, arguments=block.input)
+                        Call(
+                            id=block.id,
+                            name=block.name,
+                            arguments=block.input,
+                            caller_id=delegate,
+                        )
                     )
             return [
                 ModelReply(

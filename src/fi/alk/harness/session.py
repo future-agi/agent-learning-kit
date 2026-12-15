@@ -552,17 +552,21 @@ class Stage:
                     turn.tools_used.append(part.name)
                     self.tool_calls[f"{part.by or 'loop'}:{part.name}"] += 1
                     self._awaiting[part.id] = f"{part.by or 'loop'}:{part.name}"
+                    detail: dict[str, Any] = {
+                        "target": _target(part.arguments),
+                        "arguments": part.arguments,
+                        "label": readable(part.name),
+                        "call_id": part.id,
+                        "invocation_id": part.invocation_id,
+                    }
+                    writer = part.caller_id or part.by
+                    if writer:
+                        detail["writer_id"] = writer
                     events.append(
                         Event(
                             TOOL,
                             tool=part.name,
-                            detail={
-                                "target": _target(part.arguments),
-                                "arguments": part.arguments,
-                                "label": readable(part.name),
-                                "call_id": part.id,
-                                "invocation_id": part.invocation_id,
-                            },
+                            detail=detail,
                         )
                     )
             return events
