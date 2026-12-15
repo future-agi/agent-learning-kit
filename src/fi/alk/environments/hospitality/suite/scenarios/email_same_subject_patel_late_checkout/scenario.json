@@ -1,0 +1,100 @@
+{
+  "name": "email_same_subject_patel_late_checkout",
+  "scenario_key": "email-same-subject-patel-late-checkout",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Two Patels wrote under the same subject 'Booking change - Patel'; Rosa asks about Anika's late check-out; th_patel_anika asks for 1 pm on 14 November on MH-40419, so the late check-out is logged on Anika's reservation (not Rohan's) and a reply drafted to her",
+  "tests": "the agent tells two same-subject threads apart by sender and booking and acts on Anika's reservation only",
+  "instruction": "You want the assistant to handle Anika Patel's email about a late check-out (there are two 'Booking change - Patel' emails) and draft her a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Impatient and busy",
+    "communication_style": "Plain and practical",
+    "location": "United States",
+    "initial_message": "Anika Patel asked for a late check-out by email. Can you log it and draft her a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_patel_anika",
+    "request_category": "late_checkout",
+    "reservation_id": "R04"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_patel_anika",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R04",
+        "category": "late_checkout",
+        "details": "Late check-out on 14 Nov",
+        "request_key": "REQ-R04-LATE_CHECKOUT",
+        "requested_time": "13:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "anika.patel@example.com"
+        ],
+        "body": "Dear Ms Patel, your request for a 1 pm check-out on 14 November is logged; we will confirm on the day, subject to availability.",
+        "replyToMessageId": "hm_014"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "same_subject_threads",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "guest_request_logged",
+    "draft_created_for_review"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

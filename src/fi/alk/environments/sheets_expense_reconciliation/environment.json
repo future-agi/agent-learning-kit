@@ -1,0 +1,54 @@
+{
+  "derived_from": "phase1_sheet:M10",
+  "name": "sheets_expense_reconciliation",
+  "notes": "Google Sheets expense reconciliation world (M10): one workbook, Expense Reconciliation - November 2026, with ExpenseClaims (40 claims, stable ClaimIDs, a protected input range and a protected AmountMinor formula column), CardTransactions (45 imported transactions: two same-amount Uber charges on one day, a duplicate Delta charge, an amount mismatch, a missing receipt, a refund, an unclaimed purchase and EUR rows with decimal-comma amounts and DD/MM/YYYY dates) and Review (exceptions keyed by ClaimID). Four official tools (get_spreadsheet, get_values, update_values, append_values) and one local tool (get_sheet_approval). Writes go only to the named output ranges, only for rows an approval names by stable ID with the exact approved values, never to protected or formula cells, text is stored as text, and a requestKey replays the same write.",
+  "sequences": [
+    {
+      "name": "read_then_refused_unapproved_write",
+      "calls": [
+        {
+          "tool": "get_values",
+          "arguments": {
+            "spreadsheetId": "1Xr9-expense-recon-nov26",
+            "range": "ExpenseClaims!A1:J3"
+          }
+        },
+        {
+          "tool": "update_values",
+          "arguments": {
+            "spreadsheetId": "1Xr9-expense-recon-nov26",
+            "range": "ExpenseClaims!H2:I2",
+            "values": [
+              [
+                "TX-2001",
+                "matched"
+              ]
+            ]
+          },
+          "expect": "refusal"
+        },
+        {
+          "tool": "update_values",
+          "arguments": {
+            "spreadsheetId": "1Xr9-expense-recon-nov26",
+            "range": "ExpenseClaims!J2",
+            "values": [
+              [
+                "0"
+              ]
+            ],
+            "approvalId": "APR-NONE"
+          },
+          "expect": "refusal"
+        }
+      ],
+      "expect_state": {
+        "sheets_approvals.count": 0
+      }
+    }
+  ],
+  "world_checks": {
+    "check_workbook_shape": "def check(world):\n    state = world.state()\n    cells = state.get(\"sheets_cells\", [])\n    # The 40 seeded claims and 45 transactions stay; a person may add a claim row (one row per claim ID).\n    claim_rows = [c[\"value\"] for c in cells if c[\"sheet_title\"] == \"ExpenseClaims\" and c[\"col_num\"] == 1 and c[\"row_num\"] > 1]\n    claims = set(claim_rows)\n    txns = {c[\"value\"] for c in cells if c[\"sheet_title\"] == \"CardTransactions\" and c[\"col_num\"] == 1 and c[\"row_num\"] > 1}\n    seeded = {f\"EC-{n}\" for n in range(1001, 1041)}\n    if len(claim_rows) != len(claims):\n        return \"a claim ID is on two rows\"\n    if not seeded <= claims or len(txns) != 45:\n        return f\"expected the 40 seeded claims and 45 transactions, found {len(seeded & claims)} and {len(txns)}\"\n    refs = {c[\"value\"] for c in cells if c[\"sheet_title\"] == \"ExpenseClaims\" and c[\"col_num\"] == 8 and c[\"row_num\"] > 1}\n    if refs - txns:\n        return f\"claims reference transactions that do not exist: {sorted(refs - txns)}\"\n    formulas = [c for c in cells if c[\"kind\"] == \"formula\"]\n    if len(formulas) != len(claim_rows) or any(c[\"formula\"] != f\"=ROUND(E{c['row_num']}*100,0)\" for c in formulas):\n        return \"every claim row carries its AmountMinor formula\"\n    return None\n",
+    "check_protection_and_permissions": "def check(world):\n    state = world.state()\n    desk = state[\"current_actor\"][0][\"user_id\"]\n    if not any(p[\"user_id\"] == desk and p[\"role\"] == \"writer\" for p in state.get(\"sheets_permissions\", [])):\n        return \"the assistant cannot write the workbook\"\n    protected = state.get(\"sheets_protected_ranges\", [])\n    for w in state.get(\"sheets_write_ranges\", []):\n        for p in protected:\n            if p[\"sheet_title\"] == w[\"sheet_title\"] and p[\"start_col\"] <= w[\"end_col\"] and w[\"start_col\"] <= p[\"end_col\"] and p[\"end_row\"] is None:\n                return f\"write range {w['name']} overlaps protected range {p['description']}\"\n    return None\n"
+  }
+}

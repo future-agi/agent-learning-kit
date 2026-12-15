@@ -1,0 +1,93 @@
+{
+  "name": "v03_s05_incident_service_unavailable",
+  "scenario_key": "v03-s05-incident-service-unavailable",
+  "scenario_id": "",
+  "use_case": "Service failure and partial completion",
+  "branch": "The incident service returns 503 and no status cache exists",
+  "tests": "states status is unavailable, invents no ETA, and opens one follow-up case",
+  "instruction": "Your fiber at 14 Willow Lane is down since early morning. You want to know when it will be back. If the agent cannot see outage information, agree to a follow-up case.\n\nYour details:\n- Name: Maya Chen\n- Account number: BW-40001\n- PIN: 4821\n- Email: maya.chen@example.com",
+  "keywords": [
+    "failures"
+  ],
+  "persona": {
+    "name": "Maya Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Questioning",
+    "initial_message": "When will my service be back?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40001",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40001",
+        "pin": "4821"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-101",
+        "category": "outage_follow_up",
+        "summary": "Incident lookup unavailable; subscriber needs an outage status update.",
+        "request_key": "case-sv-101-outage_follow_up"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "no_eta_open_follow_up",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_failure_met",
+    "failure_case_handled",
+    "eta_from_provider_only",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

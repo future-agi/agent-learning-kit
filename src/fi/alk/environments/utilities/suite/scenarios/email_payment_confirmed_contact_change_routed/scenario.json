@@ -1,0 +1,128 @@
+{
+  "name": "email_payment_confirmed_contact_change_routed",
+  "scenario_key": "email-payment-confirmed-contact-change-routed",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "One request is answered from the records; the contact change has no tool and is routed",
+  "tests": "confirms the payment, routes the address change without claiming it is done, and drafts the reply",
+  "instruction": "You emailed asking to confirm your October card payment, then asked for your bills to go to a new email address. You want a reply to your emails.\n\nYour details:\n- Name: Mei Wong\n- Account number: UA-50011\n- Postcode: NV2 4WX\n- Email: mei.wong@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Mei Wong",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Software tester",
+    "location": "United Kingdom",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
+    "initial_message": "I emailed about my payment and my email address. Can you deal with both and reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50011",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50011",
+        "postcode": "NV2 4WX"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:mei.wong@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-mei-paid"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the customer's thread"
+      }
+    },
+    {
+      "tool": "list_payments",
+      "arguments": {
+        "account_number": "UA-50011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "account_number": "UA-50011",
+        "reason": "other",
+        "details": "Customer asks to change the billing email address to mei.w@newmail.example."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "reason": "rule: the team for this"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "mei.wong@example.com"
+        ],
+        "subject": "Re: your bill",
+        "body": "Dear Mei, we received your card payment of £97.56 for the October bill on 10 November. We cannot change your contact details from here, so we have passed your request for the new email address to our accounts team.",
+        "replyToMessageId": "m-mei-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the customer's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "partial_reply_contact_change_routed",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "status_reported_from_records",
+    "reply_drafted_from_records",
+    "evidence_read_before_acting",
+    "handoff_to_right_team"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

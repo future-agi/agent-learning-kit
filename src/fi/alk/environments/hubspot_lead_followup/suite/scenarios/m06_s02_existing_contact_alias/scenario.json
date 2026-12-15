@@ -1,0 +1,122 @@
+{
+  "name": "m06_s02_existing_contact_alias",
+  "scenario_key": "m06-s02-existing-contact-alias",
+  "scenario_id": "",
+  "use_case": "Resolve an alias to the existing contact and deal",
+  "branch": "Lead 8002 comes from jk@northpeak.example, an additional email of contact 5002 Jordan Kim, who has open deal 7002",
+  "tests": "updates contact 5002 with the submission instead of creating a contact or deal",
+  "instruction": "A form came in from jk@northpeak.example (lead 8002). You want it added to HubSpot. If the assistant finds an existing contact and deal, you are happy for it to update the existing contact instead; approve the proposed change.\n\nYour details:\n- Name: Alex Morgan, inbound sales development rep at Brightline Analytics",
+  "keywords": [],
+  "persona": {
+    "name": "Alex Morgan",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales development rep",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please add lead 8002 from Northpeak to HubSpot.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "leads",
+        "objectIds": [
+          "8002"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "objectIds": "the submission"
+      }
+    },
+    {
+      "tool": "search_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "filterGroups": [
+          {
+            "filters": [
+              {
+                "propertyName": "email",
+                "operator": "EQ",
+                "value": "jk@northpeak.example"
+              }
+            ]
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "objectIds": [
+          "5002"
+        ],
+        "associations": [
+          "deals",
+          "companies"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "manage_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "operation": "update",
+        "objectId": "5002",
+        "properties": {
+          "lead_source_submission": "8002",
+          "qualification_status": "qualified",
+          "budget": "Within the platform deal budget",
+          "authority": "Owns the analytics budget",
+          "need": "Add carrier scorecards to the analytics platform",
+          "timeline": "Before the January renewal",
+          "qualification_reason": "Budget, authority, need and timeline stated on FORM-8002"
+        },
+        "confirmed": true,
+        "requestKey": "LEAD-8002-UPDATE"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "existing_alias",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "dedupe_lead",
+    "interface": "clean_prose",
+    "counterparty": "sales_rep"
+  },
+  "sub_goals": [
+    "lead_recorded_once",
+    "crm_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

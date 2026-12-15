@@ -16,6 +16,7 @@ from typing import Any
 try:  # Beside the server in a bundle; the harness package when run from source.
     import tool_trace_proxy as _proxy
     from world_door import (
+        CALL_EXECUTION_ID_HEADER,
         DOOR_FAILED,
         DOOR_OUT_OF_REACH,
         EVIDENCE_INCOMPLETE,
@@ -32,11 +33,13 @@ try:  # Beside the server in a bundle; the harness package when run from source.
         claim_worker_stop,
         is_timeout,
         mark_worker_run,
+        read_call_execution_id_file,
         worker_due,
     )
 except ImportError:  # pragma: no cover - imported as part of the package
     from fi.alk.harness import tool_trace_proxy as _proxy  # type: ignore[no-redef]
     from fi.alk.harness.world_door import (  # type: ignore[no-redef]
+        CALL_EXECUTION_ID_HEADER,
         DOOR_FAILED,
         DOOR_OUT_OF_REACH,
         EVIDENCE_INCOMPLETE,
@@ -53,6 +56,7 @@ except ImportError:  # pragma: no cover - imported as part of the package
         claim_worker_stop,
         is_timeout,
         mark_worker_run,
+        read_call_execution_id_file,
         worker_due,
     )
 
@@ -144,13 +148,30 @@ class InProcessDoor:
         if door is not None and isinstance(getattr(door, "executor", None), Routed):
             door.executor.tools = _AgentRuns(self.pending)
 
-    def begin(self, name: str, arguments: Any, action: str = "", unrecorded: int = 0) -> dict[str, Any]:
+    def begin(
+        self,
+        name: str,
+        arguments: Any,
+        action: str = "",
+        unrecorded: int = 0,
+        call_execution_id: str | None = None,
+    ) -> dict[str, Any]:
         """Whether the agent's tool may run: `{"run": true, "id"}`, or what the scenario's fault answers instead. A
         call the door could not decide or record still runs, and is marked in the log as evidence missing, so the
         trial reads unmeasured; `unrecorded` is how many of this tool's calls ran while the door was out of reach."""
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         if unrecorded > 0:
             # One mark for them all, carrying how many: a single log write, however long the door was away.
-            missed = ToolCall(action=action or name, name=name, arguments={"count": unrecorded})
+            missed = ToolCall(
+                action=action or name,
+                name=name,
+                arguments={"count": unrecorded},
+                call_execution_id=active_call_id,
+            )
             self._unrecorded(missed, DOOR_OUT_OF_REACH)
         call_id = uuid.uuid4().hex
         waiting = _Pending()
@@ -163,6 +184,7 @@ class InProcessDoor:
             path=call_id,
             method="POST",
             effect="read" if name in READ_TOOLS or action in READ_TOOLS else "",
+            call_execution_id=active_call_id,
         )
         waiting.read = call.effect == "read"
 
@@ -365,8 +387,21 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         body = body if isinstance(body, dict) else {}
         if self.path == "/begin":
-            self._reply(200, _door().begin(str(body.get("name") or "unknown"), body.get("arguments"),
-                                           str(body.get("action") or ""), _int_or_zero(body.get("unrecorded"))))
+            call_execution_id = (
+                (self.headers.get(CALL_EXECUTION_ID_HEADER) or "").strip()
+                or str(body.get("call_execution_id") or "").strip()
+                or read_call_execution_id_file()
+            )
+            self._reply(
+                200,
+                _door().begin(
+                    str(body.get("name") or "unknown"),
+                    body.get("arguments"),
+                    str(body.get("action") or ""),
+                    _int_or_zero(body.get("unrecorded")),
+                    call_execution_id=call_execution_id,
+                ),
+            )
         elif self.path == "/end":
             self._reply(200, _door().end(str(body.get("id") or ""), bool(body.get("ok")), body.get("result"),
                                          str(body.get("error") or "")))

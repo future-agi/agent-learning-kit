@@ -1,0 +1,75 @@
+{
+  "name": "folio_after_committed_extension",
+  "scenario_key": "folio-after-committed-extension",
+  "scenario_id": "",
+  "use_case": "Quotes, rates, taxes and folios",
+  "branch": "Liam Chen asks what he now owes for MD-40571 after this morning's extension: three nights (18, 19, 20 November) at the casita rate with Phoenix tax",
+  "tests": "the agent reads the folio as it stands after the earlier change and reports it exactly",
+  "instruction": "Your Meridian Desert Phoenix stay was extended earlier today to 21 November. You want to know the new total with tax.\n\nYour details:\n- Name: Liam Chen\n- Confirmation number: MD-40571\n- Email on the booking: liam.chen@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Liam Chen",
+    "gender": "male",
+    "age_group": "25-31",
+    "occupation": "Analyst",
+    "personality": "Methodical and precise",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, what's my new total for the Phoenix stay now that it's three nights?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G06",
+    "reservation_id": "R06",
+    "reservation_change_id": "C500"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Chen",
+        "confirmation_number": "MD-40571"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_folio",
+      "arguments": {
+        "reservation_id": "R06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "folio",
+    "disposition": "after_change",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

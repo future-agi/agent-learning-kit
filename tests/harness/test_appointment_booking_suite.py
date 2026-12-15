@@ -22,6 +22,7 @@ from fi.alk.harness.releases import (
     PolicyProfile,
     ReleaseError,
     apply_policy_profile,
+    attached_tool_names,
     load_policy,
     seal_suite_release,
 )
@@ -385,3 +386,40 @@ def test_a_rule_no_scenario_grades_cannot_be_sealed_as_scored(
             policy_profile={"scored_agent_rules": scored},
         )
     assert raised.value.code == "suite_policy_profile_invalid"
+
+
+def test_sealing_reports_progress_and_keeps_the_same_proof_and_digest(environment, tmp_path):
+    # This SQLite test uses native tools; attached MCP scenarios require a PostgreSQL runtime.
+    root = tmp_path / "suite"
+    catalogue = suite.catalogue()
+    attached = set(attached_tool_names(environment))
+    for scenario in suite.scenarios():
+        if not any(step.tool in attached for step in scenario.solution):
+            write_folder(scenario, catalogue, root)
+    save_catalogue(catalogue, root)
+    (root / "simulator_prompt.md").write_text(build.SIMULATOR_PROMPT, encoding="utf-8")
+    before = seal_suite_release(root, name="clinic_progress", environment_root=environment)
+    progress = []
+    after = seal_suite_release(
+        root, name="clinic_progress", environment_root=environment,
+        on_progress=lambda *args: progress.append(args),
+    )
+    assert progress == [("sqlite", i, len(after.scenarios)) for i in range(len(after.scenarios) + 1)]
+    assert after.digest == before.digest
+
+
+def test_canceling_at_a_scenario_boundary_does_not_seal(environment, tmp_path):
+    from concurrent.futures import CancelledError
+
+    root = _suite_tree(tmp_path / "suite")
+    progress = []
+
+    def cancel(*_args):
+        progress.append(True)
+        if len(progress) == 2:
+            raise CancelledError("stop")
+
+    with pytest.raises(CancelledError):
+        seal_suite_release(root, name="clinic_cancel", environment_root=environment, on_progress=cancel)
+    assert len(progress) == 2
+    assert not (root / "suite.json").exists()

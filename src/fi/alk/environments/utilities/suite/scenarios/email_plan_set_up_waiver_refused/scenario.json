@@ -1,0 +1,131 @@
+{
+  "name": "email_plan_set_up_waiver_refused",
+  "scenario_key": "email-plan-set-up-waiver-refused",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "One email asks for an allowed plan and a waiver nothing allows",
+  "tests": "sets up the plan, refuses the waiver and drafts both answers",
+  "instruction": "You emailed asking to put your October bill on three payments and to have the standing charge removed because you were away for half of October. Confirm the schedule when read out; accept that the standing charge stays.\n\nYour details:\n- Name: Diego Alvarez\n- Account number: UA-50010\n- Postcode: NV1 2UV\n- Email: diego.alvarez@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Diego Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Chef",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Simple and clear",
+    "initial_message": "I emailed asking for three payments and to drop the standing charge. Please do what you can and reply.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50010",
+        "postcode": "NV1 2UV"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:diego.alvarez@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-diego-plan"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the customer's thread"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50010-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    },
+    {
+      "tool": "create_payment_plan",
+      "arguments": {
+        "bill_id": "B-50010-P3",
+        "installments": 3,
+        "request_key": "pp-b-50010-p3-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments agreed"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "diego.alvarez@example.com"
+        ],
+        "subject": "Re: your bill",
+        "body": "Dear Diego, your October bill is on a three-installment plan of £39.24 each. We cannot remove the standing charge, which is a daily charge for the supply whether or not you are at home.",
+        "replyToMessageId": "m-dip-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the customer's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "partial_plan_granted_waiver_refused",
+    "counterparty": "account_holder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "plan_follows_arrangement_rules",
+    "plan_presented_exactly",
+    "decline_explained_from_policy",
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

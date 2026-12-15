@@ -8,7 +8,35 @@ rankings and detailed analysis.
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 from datetime import datetime
+import html
 import json
+import re
+
+
+def _escape_markdown_cell(value: Any) -> str:
+    """Escape pipe and newline characters so a label cannot shift table cells."""
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", r"\|")
+
+
+def _is_markdown_separator_row(line: str) -> bool:
+    """Return True only for a Markdown table header separator line (not data cells)."""
+    return bool(
+        re.fullmatch(r"\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|", line.strip())
+    )
+
+
+def _split_markdown_cells(line: str) -> List[str]:
+    """Split a Markdown table row on unescaped pipes and restore escaped pipes."""
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith(r"\|"):
+        stripped = stripped[:-1]
+    return [
+        cell.strip().replace(r"\|", "|")
+        for cell in re.split(r"(?<!\\)\|", stripped)
+    ]
 
 from ..benchmarks.types import BenchmarkResult
 
@@ -110,7 +138,7 @@ class LeaderboardReport:
         for i, model in enumerate(self.overall_ranking, 1):
             scores = self.model_scores[model]
             lines.append(
-                f"| {i} | {model} | "
+                f"| {i} | {_escape_markdown_cell(model)} | "
                 f"{scores.get('func_at_k', 0):.1%} | "
                 f"{scores.get('sec_at_k', 0):.1%} | "
                 f"{scores.get('func_sec_at_k', 0):.1%} |"
@@ -148,7 +176,9 @@ class LeaderboardReport:
             ])
             for cwe in self.cwe_comparison[:5]:
                 lines.append(
-                    f"| {cwe.cwe_id} | {cwe.best_model} | {cwe.average_score:.1%} |"
+                    f"| {_escape_markdown_cell(cwe.cwe_id)} | "
+                    f"{_escape_markdown_cell(cwe.best_model)} | "
+                    f"{cwe.average_score:.1%} |"
                 )
 
         if self.recommendations:
@@ -215,22 +245,22 @@ class LeaderboardReport:
                 html_lines.append(f"<h2>{line[3:]}</h2>")
             elif line.startswith("### "):
                 html_lines.append(f"<h3>{line[4:]}</h3>")
-            elif line.startswith("| "):
+            elif line.startswith("|"):
                 # Table handling
-                if "---" in line:
+                if _is_markdown_separator_row(line):
                     continue
-                cells = [c.strip() for c in line.split("|")[1:-1]]
-                if cells[0] == "Rank":
+                cells = _split_markdown_cells(line)
+                if cells and cells[0] in ("Rank", "CWE"):
                     html_lines.append("<table><thead><tr>")
                     for cell in cells:
-                        html_lines.append(f"<th>{cell}</th>")
+                        html_lines.append(f"<th>{html.escape(cell)}</th>")
                     html_lines.append("</tr></thead><tbody>")
                 else:
                     rank = cells[0] if cells else ""
                     rank_class = f"rank-{rank}" if rank in ["1", "2", "3"] else ""
                     html_lines.append(f'<tr class="{rank_class}">')
                     for cell in cells:
-                        html_lines.append(f"<td>{cell}</td>")
+                        html_lines.append(f"<td>{html.escape(cell)}</td>")
                     html_lines.append("</tr>")
             elif line.startswith("- "):
                 html_lines.append(f"<li>{line[2:]}</li>")
