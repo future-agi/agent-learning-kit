@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..failure_file import FAILURE_FILE
 from ..hosted_authoring_entrypoint import (
     _SECRETS_PATH,
     _TARGET_CREDENTIAL_NAMES,
@@ -267,6 +268,20 @@ def prove_again(
     return result
 
 
+def _builder_failure(workspace: Path) -> dict[str, str] | None:
+    """The failure the conversation's builder left in the workspace, if it stopped on one."""
+    try:
+        failure = json.loads((workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(failure, dict):
+        return None
+    return {
+        "code": str(failure.get("code") or "adaptation_failed"),
+        "message": str(failure.get("message") or "the builder stopped"),
+    }
+
+
 def _await_result(
     output: Path,
     environment_root: Path,
@@ -281,6 +296,13 @@ def _await_result(
         os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300
     )
     while time.monotonic() < deadline:
+        failure = _builder_failure(output.parent)
+        if failure is not None and not (output / RESULT).is_file():
+            # The builder stopped (it stalled, or its turns kept failing) without a result:
+            # nothing more will be bound, so end the adaptation with its reason now.
+            return failed_before_start(
+                output, failure["code"], failure["message"], hosted=True
+            )
         if marker.is_file() and (output / RESULT).is_file():
             result = prove_again(
                 output, environment_root, suite_root, postgres_dsn, control
@@ -340,8 +362,9 @@ def run_hosted(args: argparse.Namespace) -> int:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump({"postgres_dsn": dsn}, stream)
         write_json(output / PROFILE, profile.document())
-        # What an earlier round verified is not this one's.
+        # What an earlier round verified, or the failure it stopped on, is not this one's.
         verified_path(output.parent).unlink(missing_ok=True)
+        (output.parent / FAILURE_FILE).unlink(missing_ok=True)
         if getattr(args, "auto", False):
             return _run_auto(output, environments, suite_root, dsn, profile, job)
         # This process's own workbench, where the builder's tools cannot write: what the builder

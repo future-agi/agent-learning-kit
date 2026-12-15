@@ -17,11 +17,16 @@ import json
 import secrets
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+from . import user_files
 
 SECRET_HEADER = "x-alk-tool-secret"
 BINDING_HEADER = "x-alk-binding"
 BINDING_KEY = "alk_binding"
+CALL_EXECUTION_ID_HEADER = "x-alk-call-execution-id"
+CALL_EXECUTION_ID_KEY = "call_execution_id"
 # Where the runtime keeps a world's clone secret (`ProcessRuntime` world metadata).
 SECRET_METADATA_KEY = "provider_tool_secret"
 
@@ -58,7 +63,8 @@ ALTER TABLE _alk_tool_trace
   ADD COLUMN IF NOT EXISTS agent_tool text,
   ADD COLUMN IF NOT EXISTS provider_call_id text,
   ADD COLUMN IF NOT EXISTS tool_call_id text,
-  ADD COLUMN IF NOT EXISTS status text;
+  ADD COLUMN IF NOT EXISTS status text,
+  ADD COLUMN IF NOT EXISTS call_execution_id text;
 """
 
 
@@ -82,9 +88,15 @@ def secret_matches(presented: str | None, expected_sha256: str) -> bool:
     return hmac.compare_digest(secret_sha256(presented), expected_sha256)
 
 
-def call_metadata(token: str) -> dict[str, str]:
+def call_metadata(
+    token: str, *, call_execution_id: str | None = None
+) -> dict[str, str]:
     """What a runner attaches to the provider call or chat it creates (metadata and variables)."""
-    return {BINDING_KEY: token}
+    values = {BINDING_KEY: token}
+    cleaned = _text(call_execution_id)
+    if cleaned:
+        values[CALL_EXECUTION_ID_KEY] = cleaned
+    return values
 
 
 def register_active_call(
@@ -102,6 +114,64 @@ def register_active_call(
             "scenario_key = EXCLUDED.scenario_key, registered_at = EXCLUDED.registered_at",
             (token, secret_sha256(secret), scenario_key, time.time()),
         )
+
+
+def register_active_call_file(
+    path: str | Path, *, token: str, secret: str, scenario_key: str
+) -> None:
+    """Overwrite the pre-created harness-owned active-call file in place, never following links.
+
+    Writes in place (no temp-file rename and no file creation) because under PER_USER isolation
+    the harness pre-creates this 0o644 file before chowning the world directory to ``svc-tools``.
+    """
+    payload = json.dumps(
+        {
+            "token": token,
+            "secret_sha256": secret_sha256(secret),
+            "scenario_key": scenario_key,
+            "registered_at": time.time(),
+        },
+        sort_keys=True,
+    )
+    user_files.overwrite_own_file(Path(path), payload.encode("utf-8"))
+
+
+def read_active_call_file(path: str | Path) -> tuple[str, str] | None:
+    """Return ``(token, secret_sha256)`` from the active-call file, or None when empty/unreadable."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    token = _text(parsed.get("token"))
+    expected_secret = _text(parsed.get("secret_sha256"))
+    if not token or not expected_secret:
+        return None
+    return (token, expected_secret)
+
+
+def refusal(
+    active: tuple[str, str] | None, headers: Mapping[str, str] | Any, body: Any
+) -> str | None:
+    """Return the refusal reason for a bound request, or None if it matches ``active``."""
+    if active is None:
+        return "no_active_call"
+    expected_token, expected_secret_sha256 = active
+    if not secret_matches(presented_secret(headers), expected_secret_sha256):
+        return "bad_secret"
+    token = token_from_request(headers, body)
+    if not token or not hmac.compare_digest(
+        token.encode("utf-8"), expected_token.encode("utf-8")
+    ):
+        return "stray"
+    return None
 
 
 def read_stray_calls(dsn: str) -> list[dict[str, Any]]:
@@ -161,6 +231,29 @@ def token_from_request(headers: Mapping[str, str] | Any, body: Any) -> str | Non
         ),
     )
     return next((token for token in map(_text, candidates) if token), None)
+
+
+def call_execution_id_from_request(
+    headers: Mapping[str, str] | Any, body: Any
+) -> str | None:
+    """The active call execution id, from request headers or provider metadata."""
+    candidates = (
+        _header(headers, CALL_EXECUTION_ID_HEADER),
+        _at(body, "call", "metadata", CALL_EXECUTION_ID_KEY),
+        _at(body, "chat", "metadata", CALL_EXECUTION_ID_KEY),
+        _at(body, "message", "call", "metadata", CALL_EXECUTION_ID_KEY),
+        _at(body, "call", "retell_llm_dynamic_variables", CALL_EXECUTION_ID_KEY),
+        _at(
+            body,
+            "message",
+            "call",
+            "assistantOverrides",
+            "variableValues",
+            CALL_EXECUTION_ID_KEY,
+        ),
+        _at(body, CALL_EXECUTION_ID_KEY),
+    )
+    return next((value for value in map(_text, candidates) if value), None)
 
 
 def presented_secret(headers: Mapping[str, str] | Any) -> str | None:

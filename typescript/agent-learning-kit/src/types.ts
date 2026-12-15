@@ -148,6 +148,10 @@ interface EvalResult {
   error_localizer_enabled?: boolean;
   /** Error localization analysis dict (present when enabled and available) */
   error_localizer?: Record<string, any> | null;
+  /** Post-evaluation step that could not complete after grading, when reported */
+  skipped_step?: string | null;
+  /** Machine-readable code when an item was refused without being graded */
+  refusal_code?: string | null;
   /** @deprecated Legacy field returned by the v1 `/sdk/api/v1/eval/` path. */
   data?: Record<string, any> | any[];
   /** @deprecated Legacy field returned by the v1 `/sdk/api/v1/eval/` path. */

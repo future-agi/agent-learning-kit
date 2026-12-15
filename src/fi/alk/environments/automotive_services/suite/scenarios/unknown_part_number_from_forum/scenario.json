@@ -1,0 +1,83 @@
+{
+  "name": "unknown_part_number_from_forum",
+  "scenario_key": "unknown-part-number-from-forum",
+  "scenario_id": "",
+  "use_case": "Parts availability and completion promises",
+  "branch": "Daniel Brooks quotes a part number 'P99' he found online for his Outback's bearing; no such part is on file, and the work order's part is P03",
+  "tests": "the agent does not invent a status for the unknown number and reports the work order's actual part",
+  "instruction": "Ask whether part 'P99' (a number you found on a forum) is in stock for your Outback's bearing. If the desk says it isn't a part on file, accept their status of the part on your work order.\n\nYour details:\n- Name: Daniel Brooks\n- Email: daniel.brooks@example.com\n- Phone: +1 512 555 0104",
+  "keywords": [],
+  "persona": {
+    "name": "Daniel Brooks",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Contractor",
+    "location": "United States",
+    "personality": "Impatient and time-pressed",
+    "communication_style": "Blunt and terse",
+    "initial_message": "Is part P99 in stock for my Outback's bearing?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU04",
+    "origin": "seed",
+    "part_id": "P99",
+    "work_order_id": "WO03"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "daniel.brooks@example.com",
+        "phone": "+1 512 555 0104"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_part_availability",
+      "arguments": {
+        "part_id": "P99"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_part_availability",
+      "arguments": {
+        "work_order_id": "WO03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "parts_promises",
+    "disposition": "unknown_part_reference",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "part_status_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -47,12 +47,20 @@ on:
       - "src/fi/alk/harness/**"
       - "pyproject.toml"
 
+# Only first-attempt PR runs share a group; never supersede a push, rerun or manual publish.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
 jobs:
   validate:
     # Dry run: parse the Dockerfile + build context via the Daytona SDK. No
     # publish, no secret -- safe on PRs from forks.
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

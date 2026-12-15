@@ -3,6 +3,7 @@
 Provides types for evaluating LLM outputs in real-time as tokens are generated.
 """
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Callable
@@ -221,6 +222,8 @@ class EarlyStopCondition:
         if consecutive_count < self.consecutive_chunks:
             return False
 
+        if not math.isfinite(score):
+            return True
         if self.comparison == "below":
             return score < self.threshold
         else:  # above

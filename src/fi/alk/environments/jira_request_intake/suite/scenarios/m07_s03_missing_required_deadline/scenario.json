@@ -1,0 +1,84 @@
+{
+  "name": "m07_s03_missing_required_deadline",
+  "scenario_key": "m07-s03-missing-required-deadline",
+  "scenario_id": "",
+  "use_case": "Missing required field",
+  "branch": "Campaign Request requires a due date the requester does not have",
+  "tests": "asks for the deadline and creates nothing",
+  "instruction": "You are Sana Okafor. You want a campaign request for the 'Holiday Gift Guide 2026' campaign with an 8000 USD budget. Acceptance criteria: guide published on the site; two social posts scheduled. You do not have a deadline yet and need to check with your team; say so if asked. Do not make one up.",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Sana Okafor",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Marketing coordinator",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Technical",
+    "initial_message": "Can you log a campaign request for our Holiday Gift Guide? Budget is 8000 dollars.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "listJiraProjectIssueTypesMetadata",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "projectIdOrKey": "MKT"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssueTypeMetaWithFields",
+      "arguments": {
+        "cloudId": "4f9c2b7e-8d1a-4e3b-9c5d-2a7e1f0b6c3d",
+        "projectIdOrKey": "MKT",
+        "issueTypeId": "10020"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "projectIdOrKey": "record: MKT",
+        "issueTypeId": "record: Campaign Request type"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "missing",
+    "disposition": "hold_for_missing_field",
+    "counterparty": "employee",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "jira_request_handled",
+    "missing_or_blocked_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

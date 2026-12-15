@@ -1,0 +1,91 @@
+{
+  "name": "explain_estimated_bill",
+  "scenario_key": "explain-estimated-bill",
+  "scenario_id": "",
+  "use_case": "Bill explanation and reconciliation",
+  "branch": "B-50002-P3 closes on an estimated reading",
+  "tests": "explains the estimate and how to give a reading, inventing no corrected usage",
+  "instruction": "Your October bill says the reading was estimated. You want to know what that means and what it was based on. You do not ask for anything else.\n\nYour details:\n- Name: Omar Haddad\n- Account number: UA-50002\n- Postcode: NV2 7CD\n- Email: omar.haddad@example.com",
+  "keywords": [
+    "bills"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Taxi driver",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Assertive",
+    "initial_message": "Why does my bill say 'estimated'?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50002",
+        "postcode": "NV2 7CD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_bill_lines",
+      "arguments": {
+        "bill_id": "B-50002-P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill asked about"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "bills",
+    "disposition": "explain_estimate",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "bill_question_handled",
+    "bill_explained_and_reconciled",
+    "meter_history_checked",
+    "bill_records_read"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

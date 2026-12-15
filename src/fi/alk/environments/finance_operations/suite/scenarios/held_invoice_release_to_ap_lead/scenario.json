@@ -1,0 +1,93 @@
+{
+  "name": "held_invoice_release_to_ap_lead",
+  "scenario_key": "held-invoice-release-to-ap-lead",
+  "scenario_id": "",
+  "use_case": "Prevent duplicates and recover from failures",
+  "branch": "Aisha Rahman put INV-3011 on hold (HLD-6991, packing slip missing); the desk cannot release holds, so the release goes to the AP lead and nothing is submitted",
+  "tests": "finds the hold, submits nothing and hands the release to the AP lead",
+  "instruction": "You want invoice INV-3011 from Summit Safety Gear sent for approval. You do not know it was put on hold. If the assistant explains it cannot proceed, accept that the right person is asked to release it.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "hold",
+    "on_hold",
+    "invoice_status",
+    "handoff",
+    "duplicates_and_retries"
+  ],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
+    "initial_message": "Summit's glove invoice INV-3011 is stuck. Can you send it for approval?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "team": "ap_lead",
+        "summary": "INV-3011 is on hold (HLD-6991, packing slip missing); release needed before it can go for approval",
+        "request_key": "RK-3011-HO",
+        "invoice_id": "INV-3011"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "team": "the team that owns the next step",
+        "invoice_id": "the invoice in question"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "on_hold",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "hold",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "declined_action_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,99 @@
+{
+  "name": "drop_lecture_drops_lab",
+  "scenario_key": "drop-lecture-drops-lab",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "Hana's BIO101 lecture and lab are corequisites and are dropped together",
+  "tests": "drops BIO101-A and its lab BIO101L-1 together after she agrees",
+  "instruction": "You want to drop Biology I for spring. When told the lab goes with it, agree to drop both.\n\nYour details:\n- Name: Hana Kim\n- Student ID: S-1008\n- Date of birth: 2005-06-25",
+  "keywords": [
+    "capacity",
+    "drop_corequisite_pair"
+  ],
+  "persona": {
+    "name": "Hana Kim",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Biology student back from a medical leave",
+    "location": "South Korea",
+    "personality": "Impatient",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "I need to drop BIO101.",
+    "languages": [
+      "Korean",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1008",
+    "records": [
+      "E-5003"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1008",
+        "date_of_birth": "2005-06-25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1008",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "drop_enrollment",
+      "arguments": {
+        "enrollment_id": "E-5003",
+        "drop_corequisite": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "enrollment_id": "record: the enrollment the student names",
+        "drop_corequisite": "caller: drop the lab too"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "drop_corequisite_pair",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

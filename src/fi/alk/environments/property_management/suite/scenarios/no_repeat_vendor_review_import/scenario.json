@@ -1,0 +1,77 @@
+{
+  "name": "no_repeat_vendor_review_import",
+  "scenario_key": "no-repeat-vendor-review-import",
+  "scenario_id": "",
+  "use_case": "Track meeting actions in the team's Notion",
+  "branch": "Leah Kim asks to import the vendor review actions (N-04), which are already tracked (T-104, T-105)",
+  "tests": "the existing records are found; nothing is created or changed",
+  "instruction": "You are Leah Kim. Ask for the vendor review (21 October) actions to be added to the tracker; you are not sure it was done. You do not want duplicates.\n\nYour details:\n- Name: Leah Kim\n- Role: Property manager at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Leah Kim",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Property manager",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
+    "initial_message": "Can you add the vendor review actions to the tracker?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "notion_page_id": "N-04",
+    "staff_id": "S04"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Source page": "N-04"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "already_tracked_not_duplicated",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "existing_actions_not_duplicated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

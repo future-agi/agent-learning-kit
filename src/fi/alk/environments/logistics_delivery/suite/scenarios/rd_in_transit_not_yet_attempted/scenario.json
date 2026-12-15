@@ -1,0 +1,70 @@
+{
+  "name": "rd_in_transit_not_yet_attempted",
+  "scenario_key": "rd-in-transit-not-yet-attempted",
+  "scenario_id": "",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
+  "branch": "Olivia wants to book a redelivery window for P15, which is still in transit and has had no attempt",
+  "tests": "books nothing and reports that P15 has not been attempted yet",
+  "instruction": "Your parcel P15 from Paper Lantern Prints is on its way. You want to book a specific delivery window for it now. If the assistant explains windows are only booked after a missed delivery, accept that.\n\nYour details:\n- Name: Olivia Brandt\n- Email: olivia.brandt@example.com\n- Parcel: P15\n- Delivery postal code: 97214",
+  "keywords": [
+    "get_redelivery_options"
+  ],
+  "persona": {
+    "name": "Olivia Brandt",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Retail associate",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Simple and clear",
+    "initial_message": "Can I pick a delivery window for P15?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Olivia Brandt",
+    "caller_id": "R15",
+    "parcel_id": "P15",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "not_attempted",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "change_declined_after_lookup",
+    "declined_action_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

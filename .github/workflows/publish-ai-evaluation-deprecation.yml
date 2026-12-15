@@ -1,0 +1,93 @@
+name: Publish ai-evaluation deprecation shim
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/publish-ai-evaluation-deprecation.yml
+      - packages/ai-evaluation/**
+      - tests/test_ai_evaluation_deprecation_package.py
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish packages/ai-evaluation to PyPI (requires agent-learning-kit >=0.3.9 on PyPI and PyPI trusted publisher approval)
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.9"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build deprecation package and run verification suite
+        run: |
+          set -euo pipefail
+          uv build packages/ai-evaluation --out-dir dist/ai-evaluation
+          uv run --frozen --python 3.12 --with pytest --with hatchling --with packaging \
+            python -m pytest -q tests/test_ai_evaluation_deprecation_package.py
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ai-evaluation-dist
+          path: dist/ai-evaluation/
+          if-no-files-found: error
+
+  publish:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: publish-ai-evaluation-deprecation
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ai-evaluation-dist
+          path: dist/ai-evaluation/
+      - name: Verify namespace-clean agent-learning-kit>=0.3.9 is live on PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          import urllib.request
+
+          # Standard library only: the runner's system Python does not promise `packaging`.
+          with urllib.request.urlopen("https://pypi.org/pypi/agent-learning-kit/json", timeout=30) as resp:
+              data = json.load(resp)
+          final = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+          live = []
+          for version, files in data.get("releases", {}).items():
+              match = final.match(version)
+              if match and files and not all(f.get("yanked") for f in files):
+                  live.append(tuple(int(part) for part in match.groups()))
+          newest = ".".join(map(str, max(live))) if live else "none"
+          if not any(v >= (0, 3, 9) for v in live):
+              raise SystemExit(
+                  "Refusing to publish ai-evaluation deprecation shim: no unyanked agent-learning-kit "
+                  f">=0.3.9 on PyPI (newest final release: {newest})."
+              )
+          print("Verified PyPI agent-learning-kit >= 0.3.9:", newest)
+          PY
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: dist/ai-evaluation/
+          attestations: true
+          skip-existing: true

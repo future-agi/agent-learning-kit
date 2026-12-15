@@ -57,8 +57,6 @@ SCANNER_MAPPINGS: Dict[str, str] = {
     "LanguageScanner": "LanguageScanner",
     "topic_restriction": "TopicRestrictionScanner",
     "TopicRestrictionScanner": "TopicRestrictionScanner",
-    "regex": "RegexScanner",
-    "RegexScanner": "RegexScanner",
 }
 
 # Risk-based thresholds
