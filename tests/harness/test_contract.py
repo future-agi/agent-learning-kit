@@ -605,6 +605,69 @@ _KEPT_FIELDS = {
         },
         _GITHUB_TOKEN,
     ),
+    "runtime.command": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "command": ["python", "app.py", "--token", _GITHUB_TOKEN],
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.config_files": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "config_files": {
+                    ".env": {"values": {"UPSTREAM": _URL_WITH_PASSWORD}}
+                },
+            }
+        },
+        _URL_WITH_PASSWORD,
+    ),
+    "runtime.interface.headers_template": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "interface": {
+                    "kind": "http",
+                    "port": 8000,
+                    "path": "/chat",
+                    "headers_template": {"X-Trace": _GITHUB_TOKEN},
+                },
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.interface.setup_requests": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "interface": {
+                    "kind": "http",
+                    "port": 8000,
+                    "path": "/chat",
+                    "setup_requests": [
+                        {"path": "/session", "body_template": {"note": _GITHUB_TOKEN}}
+                    ],
+                },
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.tool_service.command": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "tool_service": {
+                    "command": ["node", "tools.js", _GITHUB_TOKEN],
+                    "port": 8001,
+                    "url_environment": "TOOLS_URL",
+                },
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
     "dependencies[db].reached": (
         lambda: {
             "dependencies": [
@@ -860,3 +923,90 @@ def test_worker_and_prompt_part_counts_are_capped() -> None:
     assert any(p.startswith("too-many-workers:") for p in problems)
     assert any(p.startswith("too-many-prompt-parts:") for p in problems)
 
+
+def _full_runtime() -> dict:
+    """A runtime that names its secrets and placeholders everywhere it may, and holds none."""
+    return {
+        "language": "python",
+        "command": ["python", "app.py", "--max-tokens", "100", "--password-stdin"],
+        "required_environment": {"agent": ["OPENAI_API_KEY", "LIVEKIT_API_SECRET"]},
+        "secret_files": {
+            "agent": [
+                {
+                    "alias": "google_credentials",
+                    "destination": "/run/app/key.json",
+                    "environment_variable": "GOOGLE_APPLICATION_CREDENTIALS",
+                }
+            ]
+        },
+        "config_files": {
+            ".env": {
+                "values": {
+                    "LOG_LEVEL": "info",
+                    "TOKEN_URL": "https://auth.example.com/oauth/token",
+                    "DATABASE_URL": "postgresql://app:${DB_PASSWORD}@db:5432/app",
+                },
+                "secret_aliases": {"OPENAI_API_KEY": "openai_api_key"},
+            }
+        },
+        "interface": {
+            "kind": "http",
+            "port": 8000,
+            "path": "/chat",
+            "headers_template": {
+                "Authorization": "Bearer {{session_token}}",
+                "Origin": "http://localhost:3000",
+            },
+            "setup_secrets": {"admin_password": "ADMIN_PASSWORD"},
+            "setup_requests": [
+                {
+                    "path": "/login",
+                    "body_template": {
+                        "username": "test",
+                        "password": "{{admin_password}}",
+                    },
+                    "capture": {"session_token": "access_token"},
+                }
+            ],
+        },
+        "tool_service": {
+            "command": ["node", "tools.js", "--port", "8001"],
+            "port": 8001,
+            "url_environment": "TOOLS_URL",
+        },
+    }
+
+
+def test_a_runtime_that_only_names_its_secrets_is_not_a_problem():
+    contract = _kept_field_contract(runtime=_full_runtime())
+    assert _credential_problems(contract) == []
+
+
+@pytest.mark.parametrize("part", ["command", "tool_service"])
+def test_a_password_given_as_the_next_word_of_a_command_is_a_problem(part):
+    argv = ["node", "tools.js", "--password", "hunter2x"]
+    runtime = _full_runtime()
+    if part == "command":
+        runtime["command"] = argv
+        where = "runtime.command"
+    else:
+        runtime["tool_service"]["command"] = argv
+        where = "runtime.tool_service.command"
+    problems = _credential_problems(_kept_field_contract(runtime=runtime))
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"{where} holds a credential")
+    assert "hunter2x" not in problems[0]
+
+
+def test_a_credential_an_older_contract_holds_in_one_part_of_the_runtime_does_not_stop_another():
+    older = _full_runtime()
+    older["interface"]["headers_template"] = {"X-Trace": _GITHUB_TOKEN}
+    changed = _full_runtime()
+    changed["interface"]["headers_template"] = {"X-Trace": _GITHUB_TOKEN}
+    changed["interface"]["port"] = 9000
+
+    problems = validate_contract(
+        _kept_field_contract(runtime=changed),
+        saved=_kept_field_contract(runtime=older),
+    )
+    assert not [one for one in problems if "holds a credential" in one]

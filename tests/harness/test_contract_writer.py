@@ -3450,3 +3450,39 @@ def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(
     assert contract.system_prompt_from[0].text == ""
     assert contract.workers[0].prompt_from[0].text == ""
     assert contract.workers[0].instructions == 'PROMPT = """You help with billing."""'
+
+
+def test_a_runtime_repair_whose_command_holds_a_key_is_refused_and_saves_nothing(
+    tmp_path: Path,
+) -> None:
+    key = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
+    source = tmp_path / "source"
+    service = source / "service"
+    service.mkdir(parents=True)
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("# entrypoint\n")
+    contract = AgentContract(agent="support-agent", runtime=Runtime(language="python"))
+    contract_path = tmp_path / "contract.json"
+    contract_path.write_text(contract.model_dump_json(indent=2) + "\n")
+    before = contract_path.read_text(encoding="utf-8")
+
+    with pytest.raises(contract_module.ContractCredentialRefused) as refused:
+        runtime_repair.apply_runtime_plan_patch(
+            source,
+            contract_path,
+            runtime_repair.RuntimePlanPatch(
+                base_contract_hash=runtime_repair._contract_hash(contract),
+                runtime=Runtime(
+                    language="python",
+                    workdir="service",
+                    command=["python", "app.py", "--token", key],
+                    interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+                ),
+                evidence_paths=["service/pyproject.toml", "service/app.py"],
+                summary="Run the HTTP service declared by the submitted component.",
+            ),
+        )
+
+    assert "runtime.command" in str(refused.value)
+    assert key not in str(refused.value)
+    assert contract_path.read_text(encoding="utf-8") == before
