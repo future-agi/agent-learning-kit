@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -213,34 +214,101 @@ def _open_source_to(source: Path, gid: int) -> None:
         path.chmod(path.stat().st_mode | (0o050 if path.is_dir() else 0o040))
 
 
-def _own_venv(directory: Path | None) -> Path | None:
-    """The venv the agent's build made in its directory (`.venv`, as the provider builds it), or None."""
-    if directory is None:
-        return None
-    venv = Path(directory) / ".venv"
+@dataclass(frozen=True)
+class Interpreter:
+    """The interpreter a handler child runs on, the `sys.prefix` it must report (None where it cannot be told from
+    outside), and where it was taken from."""
+
+    python: str
+    prefix: str | None
+    source: str
+
+
+_PYTHON_NAME = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+
+
+def _is_file(path: Path) -> bool:
     try:
-        return venv if (venv / "bin" / "python").is_file() else None
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _prefix_of(python: str) -> str | None:
+    """The `sys.prefix` `python` runs with when it is a venv's (its `pyvenv.cfg` one up), else None."""
+    venv = Path(python).parent.parent
+    return str(venv) if _is_file(venv / "pyvenv.cfg") else None
+
+
+def _at(python: str, source: str) -> Interpreter:
+    return Interpreter(python, _prefix_of(python), source)
+
+
+def _resolve(word: str, directory: Path | None, search_path: str | None) -> str | None:
+    """`word` as `execvp` finds it: a path (relative to `directory`), else on `search_path`."""
+    if "/" in word:
+        path = Path(word) if Path(word).is_absolute() or directory is None else Path(directory) / word
+        return str(path) if _is_file(path) else None
+    return shutil.which(word, path=search_path)
+
+
+def _proc(pid: int, name: str) -> bytes | None:
+    try:
+        return Path(f"/proc/{pid}/{name}").read_bytes()
     except OSError:
         return None
 
 
-def _python(environment: dict[str, str], directory: Path | None = None) -> str:
-    """The agent's own interpreter: its venv's in its directory where its build made one (as the stdio rewrite picks
-    it), else the one its `PATH` finds first."""
-    venv = _own_venv(directory)
-    if venv is not None:
-        return str(venv / "bin" / "python")
-    path = environment.get("PATH")
-    return shutil.which("python3", path=path) or shutil.which("python", path=path) or sys.executable
+def _children(pid: int) -> list[int]:
+    found = _proc(pid, f"task/{pid}/children") or b""
+    return [int(one) for one in found.split() if one.isdigit()]
 
 
-def _venv_on_path(environment: dict[str, str]) -> Path | None:
-    """The `.venv` the agent's `PATH` names first, read from the text alone (this side may not be able to look in it)."""
-    for entry in str(environment.get("PATH") or "").split(os.pathsep):
-        path = Path(entry)
-        if entry and path.is_absolute() and path.name == "bin" and path.parent.name == ".venv":
-            return path.parent
+def _running(pid: int, search_path: str | None) -> Interpreter | None:
+    """The Python the running agent process is, or the first of its children that is (`uv run` starts its Python as a
+    child): its venv where its environment names one (`VIRTUAL_ENV`, which `uv run` sets), else its argv's first word
+    as `execvp` found it. Never `/proc/<pid>/exe` itself: that is the venv's link resolved, the base interpreter without
+    the venv's packages."""
+    for one in [pid, *_children(pid), *(grand for child in _children(pid) for grand in _children(child))]:
+        try:
+            executable = os.readlink(f"/proc/{one}/exe")
+        except OSError:
+            continue
+        if not _PYTHON_NAME.match(Path(executable).name):
+            continue
+        environ = dict(
+            entry.split("=", 1) for entry in (_proc(one, "environ") or b"").decode(errors="replace").split("\0") if "=" in entry
+        )
+        venv = environ.get("VIRTUAL_ENV", "")
+        if venv and _is_file(Path(venv) / "bin" / "python"):
+            return Interpreter(str(Path(venv) / "bin" / "python"), venv, "agent process")
+        argv = (_proc(one, "cmdline") or b"").split(b"\0")
+        try:
+            cwd: Path | None = Path(os.readlink(f"/proc/{one}/cwd"))
+        except OSError:
+            cwd = None
+        found = _resolve(argv[0].decode(errors="replace"), cwd, environ.get("PATH") or search_path) if argv[0] else None
+        return _at(found or executable, "agent process")
     return None
+
+
+def _interpreter(agent: AgentProcess) -> Interpreter:
+    """The agent's own interpreter, in this order: (a) the running agent process's (`_running`); (b) its run command's
+    first word, when that names a Python; (c) the `.venv` in its directory; (d) the first Python on its `PATH`."""
+    search_path = dict(agent.environment).get("PATH")
+    if agent.pid is not None:
+        running = _running(agent.pid, search_path)
+        if running is not None:
+            return running
+    if agent.command and _PYTHON_NAME.match(Path(agent.command[0]).name):
+        found = _resolve(agent.command[0], agent.cwd, search_path)
+        if found:
+            return _at(found, "run command")
+    venv = Path(agent.cwd) / ".venv"
+    if _is_file(venv / "bin" / "python"):
+        return Interpreter(str(venv / "bin" / "python"), str(venv), "directory venv")
+    found = shutil.which("python3", path=search_path) or shutil.which("python", path=search_path)
+    return _at(found, "PATH") if found else Interpreter(sys.executable, None, "harness")
 
 
 def _read_started(sock: socket.socket) -> dict[str, Any]:
@@ -264,20 +332,24 @@ def _read_started(sock: socket.socket) -> dict[str, Any]:
     return started
 
 
-def _wrong_interpreter(started: dict[str, Any], venv: Path | None) -> str:
-    """Why the child is not running the agent's interpreter, or "" when it is (or there is no venv to compare)."""
-    if venv is None:
-        return ""
-    prefix = str(started.get("prefix") or "")
+def _same_path(one: str, other: str) -> bool:
     try:
-        same = prefix == str(venv) or Path(prefix).resolve() == venv.resolve()
+        return one == other or os.path.realpath(one) == os.path.realpath(other)
     except OSError:
-        same = prefix == str(venv)
-    if same:
+        return one == other
+
+
+def _wrong_interpreter(started: dict[str, Any], chosen: Interpreter) -> str:
+    """Why the child is not running the interpreter chosen for it (`_interpreter`), or "" when it is: the same
+    `sys.prefix` where the choice says which, else the same executable."""
+    prefix, executable = str(started.get("prefix") or ""), str(started.get("executable") or "")
+    if chosen.prefix is not None and _same_path(prefix, chosen.prefix):
+        return ""
+    if chosen.prefix is None and _same_path(executable, chosen.python):
         return ""
     return (
-        f"handler_child_wrong_interpreter: the child ran {started.get('executable')!r} (prefix "
-        f"{started.get('prefix')!r}), not the agent's venv {str(venv)!r}"
+        f"handler_child_wrong_interpreter: the child ran {executable!r} (prefix {prefix!r}), not the agent's "
+        f"{chosen.python!r} (prefix {chosen.prefix!r}, from the {chosen.source})"
     )
 
 
@@ -324,7 +396,8 @@ def start_handler_child(
     if agent is not None:
         # The agent's own environment, its secrets among them: its code reads them as it does in its process.
         environment, directory = dict(agent.environment), agent.cwd
-        python = _python(environment, directory)
+        chosen = _interpreter(agent)
+        python = chosen.python
     else:
         environment = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -377,7 +450,7 @@ def start_handler_child(
         raise CallAborted(f"handler_child_failed: {type(exc).__name__}: {exc}", code="call_failed") from exc
     # The agent's code needs the agent's packages: a child on another interpreter fails every call it is given, which
     # would read as the world refusing them. It is ours, and stops here.
-    wrong = _wrong_interpreter(child.started, _own_venv(directory) or _venv_on_path(environment))
+    wrong = _wrong_interpreter(child.started, chosen)
     if wrong:
         child.close()
         raise CallAborted(wrong, code="call_failed")

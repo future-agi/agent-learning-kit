@@ -772,20 +772,89 @@ def test_the_child_runs_the_venv_the_agent_s_build_made_in_its_directory_whateve
     assert child.started is not None and child.started["prefix"] == str(venv)
 
 
-def test_a_child_on_another_interpreter_than_the_agent_s_venv_aborts_and_is_no_refusal_of_the_world(
-    tmp_path, monkeypatch
-):
-    """Whatever puts the child on another interpreter, it fails every call with the agent's own imports, which would read
-    as the world refusing them. It stops at the start as ours, and says which interpreter it ran."""
+def _stale_venv(where: Path) -> Path:
+    # A venv without the agent's packages: what a `.venv` left in the directory holds when the agent runs elsewhere.
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where)], check=True)
+    return where
+
+
+@contextlib.contextmanager
+def _running_agent(python: Path, directory: Path):
+    process = subprocess.Popen([str(python), "-c", "import time; time.sleep(60)"], cwd=directory)
+    try:
+        yield process
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _run_pinned(tmp_path: Path, agent: AgentProcess) -> tuple[Any, HandlerChild]:
+    child = start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    try:
+        return HandlerChannel(child.sock).run(_PINNED_HANDLER, "pinned", {}, Db(store=None)), child
+    finally:
+        child.close()
+
+
+def test_the_child_runs_the_running_agent_s_interpreter_over_a_stale_venv_in_its_directory(tmp_path):
+    """The agent runs on another interpreter than the `.venv` in its directory (`uv run` with its own environment, a
+    container's venv, a run command naming one). The child takes the running process's, and the check agrees."""
     directory = tmp_path / "agent-cwd"
     directory.mkdir()
-    venv = _venv_with_mark(tmp_path / "elsewhere" / ".venv")
-    agent = AgentProcess({"PATH": f"{venv / 'bin'}{os.pathsep}/usr/bin:/bin"}, directory)
-    # This side cannot find the agent's interpreter: the PATH search lands on the harness's.
-    monkeypatch.setattr(handler_child.shutil, "which", lambda name, path=None: sys.executable)
-    with pytest.raises(CallAborted, match="handler_child_wrong_interpreter") as raised:
-        start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
-    assert sys.prefix in str(raised.value) and str(venv) in str(raised.value)
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    environment = {"PATH": f"{Path(sys.executable).parent}{os.pathsep}/usr/bin:/bin"}
+    with _running_agent(real / "bin" / "python", directory) as process:
+        agent = AgentProcess(environment, directory, ("python", "-m", "agent"), process.pid)
+        value, child = _run_pinned(tmp_path, agent)
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+    assert child.started is not None and child.started["prefix"] == str(real)
+
+
+def test_without_a_running_process_the_run_command_names_the_interpreter_over_a_stale_venv(tmp_path):
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    agent = AgentProcess({"PATH": "/usr/bin:/bin"}, directory, (str(real / "bin" / "python"), "-m", "agent"))
+    value, _ = _run_pinned(tmp_path, agent)
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_without_process_information_the_child_takes_the_directory_venv_then_path(tmp_path):
+    """No running process and no Python in the run command (`uv run ...`): the `.venv` in the directory, and without one
+    the first Python on the agent's `PATH`. (The directory case is also the test above this group.)"""
+    with_venv = tmp_path / "with-venv"
+    with_venv.mkdir()
+    venv = _venv_with_mark(with_venv / ".venv")
+    on_path = _venv_with_mark(tmp_path / "on-path")
+    environment = {"PATH": f"{on_path / 'bin'}{os.pathsep}/usr/bin:/bin"}
+    uv = ("uv", "run", "--no-sync", "python", "-m", "agent")
+    assert _run_pinned(tmp_path, AgentProcess(environment, with_venv, uv))[0]["prefix"] == str(venv)
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert _run_pinned(tmp_path, AgentProcess(environment, bare, uv))[0]["prefix"] == str(on_path)
+
+
+def test_a_child_on_another_interpreter_than_the_agent_s_aborts_and_is_no_refusal_of_the_world(tmp_path, monkeypatch):
+    """Whatever puts the child on another interpreter than the one chosen for it, it fails every call with the agent's
+    own imports, which would read as the world refusing them. It stops at the start as ours, naming both.
+    (Replaces the a9d7fa609 test, which compared against a `.venv` named on `PATH`: the check now compares against the
+    interpreter chosen for the child, whatever its source.)"""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    started = handler_child.containment.popen
+
+    def on_the_harness_python(argv, **kwargs):
+        return started([sys.executable, *argv[1:]], **kwargs)
+
+    monkeypatch.setattr(handler_child.containment, "popen", on_the_harness_python)
+    with _running_agent(real / "bin" / "python", directory) as process:
+        agent = AgentProcess({"PATH": "/usr/bin:/bin"}, directory, ("python", "-m", "agent"), process.pid)
+        with pytest.raises(CallAborted, match="handler_child_wrong_interpreter") as raised:
+            start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    assert sys.prefix in str(raised.value) and str(real) in str(raised.value)
 
 
 # -- review fixes: what the child's own failures, and the agent's own errors, are -----------------------------------

@@ -3562,15 +3562,19 @@ class SpawnedWorldProcess:
     environment: dict[str, str] = field(default_factory=dict, repr=False)
     cwd: Path | None = None
     stubbed_stdio_mcp: bool = False
+    # The argv it was started with, after placeholders: its first word names the interpreter a Python agent runs on.
+    command: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class AgentProcess:
-    """How a world's agent process was started: the environment it got (its venv first on `PATH`, its injected secrets)
-    and the directory it runs in."""
+    """How a world's agent process was started: the environment it got (its venv first on `PATH`, its injected secrets),
+    the directory it runs in, the argv it was started with and, while it runs, its pid."""
 
     environment: Mapping[str, str] = field(repr=False)
     cwd: Path
+    command: tuple[str, ...] = ()
+    pid: int | None = None
 
 
 def _agent_name_source_default(source_root: Path) -> str:
@@ -4723,6 +4727,7 @@ def spawn_source_process(
         environment=env,
         cwd=runtime_dir,
         stubbed_stdio_mcp=stubbed_stdio_mcp,
+        command=tuple(command),
     )
 
 
@@ -13177,7 +13182,10 @@ class ProcessRuntimeProvider:
         handle = (self._world_handles.get(runtime.world_index) or {}).get(control or "")
         if handle is None or handle.cwd is None:
             return None
-        return AgentProcess(dict(handle.environment), handle.cwd)
+        pid = getattr(getattr(handle.handle, "popen", None), "pid", None)
+        return AgentProcess(
+            dict(handle.environment), handle.cwd, tuple(handle.command), pid if isinstance(pid, int) else None
+        )
 
     def _stop_process_sync(
         self, runtime: EnvironmentRuntime, process_name: str
