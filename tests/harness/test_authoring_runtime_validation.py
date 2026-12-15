@@ -2470,7 +2470,11 @@ def _validate_chat_with_stubs(
         (chat_call_runner, "_scenario_document", lambda bundle, key: {"scenario_key": key}),
         (chat_call_runner, "_with_scenario_edits", lambda doc, metadata, key: doc),
         (chat_call_runner, "_tools", lambda contract: ()),
-        (authoring_runtime_validation, "_representative_chat_candidates", lambda items, bundle: list(items)),
+        (
+            authoring_runtime_validation,
+            "_representative_chat_candidates",
+            lambda items, bundle, **_kwargs: list(items),
+        ),
         (authoring_runtime_validation, "_readiness_probe_timeout_and_headers", lambda *args: (1.0, None)),
         (authoring_runtime_validation, "_generic_candidate_hash", lambda *args: "sha256:cand"),
         (call_runner, "collect_file_tool_calls", lambda runtime: ()),
