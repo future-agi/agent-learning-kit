@@ -3013,6 +3013,7 @@ def _extract_ts_env_fallback(
         )
     )
     has_azure_in_file = "AZURE_OPENAI_" in content
+    has_explicit_api_key = bool(re.search(r"\b(?:apiKey|openAIApiKey)\s*:", content))
     is_core = is_entrypoint or Path(rel).name.lower() in (
         "env.ts",
         "env.js",
@@ -3036,7 +3037,7 @@ def _extract_ts_env_fallback(
                     "@ai-sdk/openai",
                     "@langchain/openai",
                     "@llamaindex/openai",
-                ) and (has_custom_base_url or has_azure_in_file):
+                ) and (has_custom_base_url or has_azure_in_file or has_explicit_api_key):
                     continue
                 if mod == "@google/genai":
                     collector.cloud_llm_signals = True
@@ -3456,6 +3457,7 @@ def _extract_ts_env_ast(
         )
     )
     has_azure_in_file = "AZURE_OPENAI_" in content
+    has_explicit_api_key = bool(re.search(r"\b(?:apiKey|openAIApiKey)\s*:", content))
 
     env_obj_aliases: set[str] = set()
     var_to_env: dict[str, tuple[str, int]] = {}
@@ -3894,7 +3896,9 @@ def _extract_ts_env_ast(
                         "@ai-sdk/openai",
                         "@langchain/openai",
                         "@llamaindex/openai",
-                    ) and (has_custom_base_url or has_azure_in_file):
+                    ) and (
+                        has_custom_base_url or has_azure_in_file or has_explicit_api_key
+                    ):
                         continue
                     if mod == "@google/genai":
                         collector.cloud_llm_signals = True

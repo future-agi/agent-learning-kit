@@ -15,8 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-
-from fi.alk.harness import agent_scan, reading_entry, scan_walk, spend
+from fi.alk.harness import agent_scan, reading_entry, scan_folders, scan_walk, spend
 from fi.alk.harness.agent_scan import FIND_AGENTS, _check_job, _hints, _work
 from fi.alk.harness.job import (
     FailureDomain,
@@ -71,6 +70,8 @@ class FakeChecker:
 
     def __init__(self) -> None:
         self.name = "langgraph"
+        self.instrumentation = "none"
+        self.node_instrumentation = "none"
         self.fail_at: int | None = None
         self.error: Exception = ClockRanOut("the clock ran out")
         self.calls: list[str] = []
@@ -86,7 +87,10 @@ class FakeChecker:
         if self.fail_at is not None and len(self.calls) >= self.fail_at:
             raise self.error
         return FolderWord(
-            {"name": self.name, "version": None, "label": None}, finished=True
+            {"name": self.name, "version": None, "label": None},
+            finished=True,
+            instrumentation=self.instrumentation,
+            node_instrumentation=self.node_instrumentation,
         )
 
 
@@ -1924,6 +1928,298 @@ def test_the_settings_model_is_asked_only_about_the_rows_the_document_keeps(
     assert len(call["entries"]) == MAX_AGENTS
 
 
+def test_upload_scan_recognises_recruiting_screener_langchain_js_without_ai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai: FakeAi
+) -> None:
+    """End-to-end upload scan reproducing the LangChain.js / LangGraph.js recruiting screener."""
+    monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
+    source = _write(
+        tmp_path / "recruiting-screener-langchain",
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "recruiting-screener-langchain",
+                    "type": "module",
+                    "main": "dist/main.js",
+                    "scripts": {"start": "node dist/main.js"},
+                    "dependencies": {
+                        "@langchain/core": "^0.3.42",
+                        "@langchain/langgraph": "^0.2.57",
+                        "@langchain/openai": "^0.5.0",
+                        "@traceai/fi-core": "^1.4.1",
+                        "@traceai/langchain": "^1.4.1",
+                        "zod": "^3.24.2",
+                    },
+                }
+            ),
+            "Dockerfile": "FROM node:22-slim\nCMD [\"npm\", \"start\"]\n",
+            ".env.example": (
+                "AGENTCC_MODEL=gpt-4o-mini\n"
+                "AGENTCC_API_KEY=\n"
+                "AGENTCC_BASE_URL=\n"
+                "UNUSED_DOC_ONLY=ignore_me\n"
+                "HARNESS_OBSERVABILITY_API_KEY=\n"
+                "FI_API_KEY=\n"
+                "NODE_OPTIONS=--max-old-space-size=4096\n"
+            ),
+            "scripts/check_fixtures.py": "import json\nprint(json.dumps({'ok': True}))\n",
+            "src/main.ts": (
+                "import { loadConfig } from './config.js';\n"
+                "import { initTracing } from './tracing.js';\n"
+                "import { buildScreenerGraph } from './graph.js';\n"
+                "export async function start() {\n"
+                "  const config = loadConfig(process.env);\n"
+                "  await initTracing();\n"
+                "  return buildScreenerGraph(config);\n"
+                "}\n"
+            ),
+            "src/index.ts": "export { buildScreenerGraph } from './graph.js';\n",
+            "src/config.ts": (
+                "export interface AppConfig {\n"
+                "  model: string;\n"
+                "  apiKey: string;\n"
+                "  baseUrl?: string;\n"
+                "}\n"
+                "export function loadConfig(env: Record<string, string | undefined>): AppConfig {\n"
+                "  const model = env.AGENTCC_MODEL?.trim() || 'gpt-4o-mini';\n"
+                "  const apiKey = env.AGENTCC_API_KEY?.trim();\n"
+                "  if (!apiKey) {\n"
+                "    throw new Error('AGENTCC_API_KEY is required');\n"
+                "  }\n"
+                "  const baseUrl = env.AGENTCC_BASE_URL?.trim() || undefined;\n"
+                "  return { model, apiKey, baseUrl };\n"
+                "}\n"
+            ),
+            "src/tracing.ts": (
+                "export async function initTracing() {\n"
+                "  const { register } = await import('@traceai/fi-core');\n"
+                "  const { LangChainInstrumentation } = await import('@traceai/langchain');\n"
+                "  const provider = register({ projectName: 'recruiting-screener' });\n"
+                "  new LangChainInstrumentation().manuallyInstrument({ provider });\n"
+                "}\n"
+            ),
+            "src/graph.ts": (
+                "import { StateGraph, Annotation } from '@langchain/langgraph';\n"
+                "import { ToolNode } from '@langchain/langgraph/prebuilt';\n"
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import type { AppConfig } from './config.js';\n"
+                "import { ALL_TOOLS } from './tools.js';\n"
+                "const ScreenerState = Annotation.Root({ messages: Annotation<any[]>() });\n"
+                "export function buildScreenerGraph(config: AppConfig) {\n"
+                "  const llm = new ChatOpenAI({\n"
+                "    model: config.model,\n"
+                "    apiKey: config.apiKey,\n"
+                "    configuration: { baseURL: config.baseUrl },\n"
+                "  }).bindTools(ALL_TOOLS);\n"
+                "  const toolNode = new ToolNode(ALL_TOOLS);\n"
+                "  return new StateGraph<typeof ScreenerState.State>(ScreenerState)\n"
+                "    .addNode('intake', async (s) => s)\n"
+                "    .addNode('parse_resume', async (s) => s)\n"
+                "    .addNode('score_skills', async (s) => s)\n"
+                "    .addNode('verify_refs', async (s) => s)\n"
+                "    .addNode('agent', async () => llm.invoke([]))\n"
+                "    .addNode('tools', toolNode)\n"
+                "    .addNode('summarize', async (s) => s)\n"
+                "    .compile();\n"
+                "}\n"
+            ),
+            "src/tools.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "import { z } from 'zod';\n"
+                "export const searchJobs = tool(async ({ q }) => q, { name: 'search_jobs', schema: z.object({ q: z.string() }) });\n"
+                "export const parseResume = tool(async ({ id }) => id, { name: 'parse_resume', schema: z.object({ id: z.string() }) });\n"
+                "export const scoreCandidate = tool(async ({ id }) => id, { name: 'score_candidate', schema: z.object({ id: z.string() }) });\n"
+                "export const checkAvailability = tool(async ({ id }) => id, { name: 'check_availability', schema: z.object({ id: z.string() }) });\n"
+                "export const scheduleScreen = tool(async ({ id }) => id, { name: 'schedule_screen', schema: z.object({ id: z.string() }) });\n"
+                "export const recordDecision = tool(async ({ id }) => id, { name: 'record_decision', schema: z.object({ id: z.string() }) });\n"
+                "export const ALL_TOOLS = [\n"
+                "  searchJobs, parseResume, scoreCandidate, checkAvailability, scheduleScreen, recordDecision,\n"
+                "];\n"
+            ),
+            "src/tools.test.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "export const dummyTestTool = tool(async () => 'x', { name: 'test_only_tool' });\n"
+            ),
+            "dist/main.js": "// compiled bundle\nexport {};\n",
+        },
+    )
+    output = tmp_path / "out"
+
+    assert _read_mode("archive", source, output) == 0
+
+    document = _agents(output)
+    assert wire_problems(document) == []
+    assert ai.calls == []
+    assert document["status"] == "found"
+    assert document["truncated"] is False
+    assert len(document["agents"]) == 1
+
+    agent = document["agents"][0]
+    assert agent["entry"] == "src/main.ts"
+    assert agent["subfolder"] == ""
+    assert agent["framework"] == {"name": "langgraph", "version": None, "label": None}
+    assert agent["confidence"] == "high"
+    assert agent["estimates"]["tools"] == 6
+    assert {"AGENTCC_MODEL", "AGENTCC_API_KEY", "AGENTCC_BASE_URL"} <= set(agent["env_names"])
+    assert "OPENAI_API_KEY" not in agent["env_names"]
+    assert "UNUSED_DOC_ONLY" not in agent["env_names"]
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in agent["env_names"]
+    assert "FI_API_KEY" not in agent["env_names"]
+    assert "NODE_OPTIONS" not in agent["env_names"]
+    assert agent["required_env_names"] == ["AGENTCC_API_KEY"]
+    assert agent["instrumentation"] == "traceai"
+
+
+def test_mixed_repo_scan_isolates_frameworks_env_tools_and_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai: FakeAi
+) -> None:
+    monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
+
+    # 1. Mixed GitHub repo: CrewAI Python at root + LangGraph JS in web/ + >1 MiB JS file.
+    mixed = _write(
+        tmp_path / "mixed",
+        {
+            "pyproject.toml": "[project]\nname = 'mixed'\n",
+            "web/package.json": json.dumps({"name": "web"}),
+            "graph.py": (
+                "from crewai import Crew\n"
+                "import os\n"
+                "from langchain_core.tools import tool\n"
+                "Crew()\n"
+                "@tool\n"
+                "def py_tool():\n"
+                "    return os.environ['DB_URL']\n"
+            ),
+            "web/src/agent.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { tool } from '@langchain/core/tools';\n"
+                "if (!process.env.AGENTCC_API_KEY) throw new Error('missing');\n"
+                "export const t1 = tool(async () => '1', { name: 'js_one' });\n"
+                "export const t2 = tool(async () => '2', { name: 'js_two' });\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "web/big.js": "export const x = 1;\n" * 60_000,
+        },
+    )
+    out_mixed = tmp_path / "out-mixed"
+    assert _read_mode("github", mixed, out_mixed) == 0
+    doc_mixed = _agents(out_mixed)
+    assert wire_problems(doc_mixed) == []
+    by_entry = {row["entry"]: row for row in doc_mixed["agents"]}
+    assert by_entry["graph.py"]["framework"] == {
+        "name": "crewai",
+        "version": None,
+        "label": None,
+    }
+    assert by_entry["graph.py"]["confidence"] == "high"
+    assert by_entry["graph.py"]["env_names"] == ["DB_URL"]
+    assert by_entry["graph.py"]["required_env_names"] == ["DB_URL"]
+    assert by_entry["graph.py"]["estimates"]["tools"] == 1
+
+    assert by_entry["web/src/agent.ts"]["framework"] == {
+        "name": "langgraph",
+        "version": None,
+        "label": None,
+    }
+    assert by_entry["web/src/agent.ts"]["confidence"] == "high"
+    assert by_entry["web/src/agent.ts"]["env_names"] == ["AGENTCC_API_KEY"]
+    assert by_entry["web/src/agent.ts"]["estimates"]["tools"] == 2
+    assert doc_mixed["truncated"] is True
+
+    # 2. Python-only listed repo beside >1 MiB JS, symlinked JS, and capped JS imports is NOT truncated.
+    py_only = _write(
+        tmp_path / "py_only",
+        {
+            "graph.py": "from crewai import Crew\nCrew()\n",
+            "web/big.js": "export const x = 1;\n" * 60_000,
+            **{
+                f"web/m{i:02}.ts": f"import {{ v{(i + 1) % 6} }} from './m{(i + 1) % 6:02}.js';\nexport const v{i} = v{(i + 1) % 6};\n"
+                for i in range(6)
+            },
+        },
+    )
+    os.symlink("/nonexistent/target.ts", py_only / "web" / "link.ts")
+    with monkeypatch.context() as mp:
+        mp.setattr(scan_walk, "_MAX_JS_JOINED", 3)
+        out_py = tmp_path / "out-py"
+        assert _read_mode("github", py_only, out_py) == 0
+    doc_py = _agents(out_py)
+    assert wire_problems(doc_py) == []
+    assert _entries(doc_py) == ["graph.py"]
+    assert doc_py["agents"][0]["framework"]["name"] == "crewai"
+    assert doc_py["truncated"] is False
+
+    # 3. JS-listed repo hitting _MAX_JS_JOINED truthfully sets truncated=True.
+    js_capped = _write(
+        tmp_path / "js_capped",
+        {
+            "src/main.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            **{
+                f"src/m{i:02}.ts": f"import {{ v{(i + 1) % 6} }} from './m{(i + 1) % 6:02}.js';\nexport const v{i} = v{(i + 1) % 6};\n"
+                for i in range(6)
+            },
+        },
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(scan_walk, "_MAX_JS_JOINED", 3)
+        out_js_cap = tmp_path / "out-js-cap"
+        assert _read_mode("github", js_capped, out_js_cap) == 0
+    doc_js_cap = _agents(out_js_cap)
+    assert wire_problems(doc_js_cap) == []
+    assert _entries(doc_js_cap) == ["src/main.ts"]
+    assert doc_js_cap["truncated"] is True
+
+    # 4. Mixed upload prefers root agent.py over small frontend web/src/lib/suggest.ts.
+    mixed_upload = _write(
+        tmp_path / "mixed_upload",
+        {
+            "agent.py": CLIENT,
+            "web/package.json": json.dumps({"name": "web"}),
+            "web/src/lib/suggest.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "export const llm = new ChatOpenAI({}).bindTools([suggest]);\n"
+            ),
+        },
+    )
+    out_upload = tmp_path / "out-upload"
+    assert _read_mode("archive", mixed_upload, out_upload) == 0
+    doc_upload = _agents(out_upload)
+    assert wire_problems(doc_upload) == []
+    assert _entries(doc_upload) == ["agent.py"]
+    assert doc_upload["truncated"] is True
+
+    # 5. CrewAI Python + plain AI-found JS agent in same root: JS row gets unknown, never crewai.
+    ai_mixed = _write(
+        tmp_path / "ai_mixed",
+        {
+            "crew.py": "from crewai import Crew\nCrew()\n",
+            "web/agent.ts": SCRIPT_AGENT,
+        },
+    )
+    ai.outcome = _outcome("pairs", [("", "web/agent.ts")])
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            agent_scan,
+            "walk_repo",
+            lambda *args, **kwargs: _walk(
+                source_outside_side=True, script_outside_side=True
+            ),
+        )
+        out_ai = tmp_path / "out-ai"
+        assert _read_mode("github", ai_mixed, out_ai) == 0
+    doc_ai = _agents(out_ai)
+    assert wire_problems(doc_ai) == []
+    ai_by_entry = {row["entry"]: row for row in doc_ai["agents"]}
+    assert ai_by_entry["web/agent.ts"]["framework"] == {
+        "name": "unknown",
+        "version": None,
+        "label": None,
+    }
+
+
 SERVER_TS = (
     "import express from 'express';\n"
     "const app = express();\n"
@@ -2448,3 +2744,207 @@ def test_scan_preserves_google_application_credentials_in_env_names(
     [agent] = _agents(tmp_path / "out")["agents"]
     assert "GOOGLE_APPLICATION_CREDENTIALS" in agent["env_names"]
     assert "GOOGLE_API_KEY" not in agent["required_env_names"]
+
+
+def test_unified_ts_langgraph_emits_entry_options_instrumentation_zod_layer2_and_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai: FakeAi
+) -> None:
+    monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
+    source = _write(
+        tmp_path / "unified-langgraph",
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "unified-langgraph",
+                    "type": "module",
+                    "main": "dist/main.js",
+                    "scripts": {"start": "node src/main.ts"},
+                    "dependencies": {
+                        "@langchain/core": "^0.3.42",
+                        "@langchain/langgraph": "^0.2.57",
+                        "@langchain/openai": "^0.5.0",
+                        "@traceai/fi-core": "^1.4.1",
+                        "@traceai/langchain": "^1.4.1",
+                        "zod": "^3.24.2",
+                    },
+                }
+            ),
+            "Dockerfile": 'FROM node:22-slim\nCMD ["npm", "start"]\n',
+            "src/main.ts": (
+                "import { loadConfig } from './config.js';\n"
+                "import { initTracing } from './tracing.js';\n"
+                "import { buildGraph } from './graph.js';\n"
+                "export async function start() {\n"
+                "  const config = loadConfig(process.env);\n"
+                "  await initTracing();\n"
+                "  return buildGraph(config);\n"
+                "}\n"
+            ),
+            "src/config.ts": (
+                "import { z } from 'zod';\n"
+                "const envSchema = z.object({\n"
+                "  ZOD_DATABASE_URL: z.string().min(1),\n"
+                "  ZOD_LOG_LEVEL: z.string().optional(),\n"
+                "});\n"
+                "export const parsedEnv = envSchema.parse(process.env);\n"
+                "export function loadConfig(env: Record<string, string | undefined>) {\n"
+                "  const model = env.AGENTCC_MODEL?.trim() || 'gpt-4o-mini';\n"
+                "  const apiKey = env.AGENTCC_API_KEY?.trim();\n"
+                "  if (!apiKey) {\n"
+                "    throw new Error('AGENTCC_API_KEY is required');\n"
+                "  }\n"
+                "  return { model, apiKey, db: parsedEnv.ZOD_DATABASE_URL };\n"
+                "}\n"
+            ),
+            "src/tracing.ts": (
+                "export async function initTracing() {\n"
+                "  const { register } = await import('@traceai/fi-core');\n"
+                "  const { LangChainInstrumentation } = await import('@traceai/langchain');\n"
+                "  const provider = register({ projectName: 'unified-langgraph' });\n"
+                "  new LangChainInstrumentation().manuallyInstrument({ provider });\n"
+                "}\n"
+            ),
+            "src/graph.ts": (
+                "import { StateGraph, Annotation } from '@langchain/langgraph';\n"
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import { tool } from '@langchain/core/tools';\n"
+                "const t1 = tool(async () => '1', { name: 'lookup_user' });\n"
+                "const t2 = tool(async () => '2', { name: 'fetch_orders' });\n"
+                "const t3 = tool(async () => '3', { name: 'issue_refund' });\n"
+                "const State = Annotation.Root({ messages: Annotation<any[]>() });\n"
+                "export function buildGraph(cfg: { model: string; apiKey: string }) {\n"
+                "  const llm = new ChatOpenAI({ model: cfg.model, apiKey: cfg.apiKey }).bindTools([t1, t2, t3]);\n"
+                "  return new StateGraph<typeof State.State>(State)\n"
+                "    .addNode('agent', async () => llm.invoke([]))\n"
+                "    .compile();\n"
+                "}\n"
+            ),
+        },
+    )
+    output = tmp_path / "out"
+
+    assert _read_mode("archive", source, output) == 0
+
+    document = _agents(output)
+    assert wire_problems(document) == []
+    assert ai.calls == []
+    assert document["status"] == "found"
+    assert document["truncated"] is False
+    [agent] = document["agents"]
+    assert agent["entry"] == "src/main.ts"
+    assert agent["framework"] == {"name": "langgraph", "version": None, "label": None}
+    assert agent["instrumentation"] == "traceai"
+    assert agent["estimates"]["tools"] == 3
+    assert {"AGENTCC_API_KEY", "AGENTCC_MODEL", "ZOD_DATABASE_URL", "ZOD_LOG_LEVEL"} <= set(
+        agent["env_names"]
+    )
+    assert set(agent["required_env_names"]) == {"AGENTCC_API_KEY", "ZOD_DATABASE_URL"}
+    assert "OPENAI_API_KEY" not in agent["env_names"]
+    assert agent["entry_options"][0] == {"path": "src/main.ts", "reason": "start_command"}
+
+
+def test_unified_mixed_repo_isolates_python_vercel_mastra_and_supervisor_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai: FakeAi
+) -> None:
+    monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
+    source = _write(
+        tmp_path / "polyglot-agents",
+        {
+            "py_agent/pyproject.toml": "[project]\nname = 'py-agent'\n",
+            "py_agent/agent.py": (
+                "from crewai import Crew\n"
+                "import os\n"
+                "from langchain_core.tools import tool\n"
+                "Crew()\n"
+                "@tool\n"
+                "def py_lookup():\n"
+                "    return os.environ['PY_SECRET']\n"
+            ),
+            "vercel_app/package.json": json.dumps(
+                {
+                    "name": "vercel-app",
+                    "scripts": {"start": "node src/agent.ts"},
+                    "dependencies": {"ai": "^4.0.0", "@ai-sdk/openai": "^1.0.0"},
+                }
+            ),
+            "vercel_app/src/agent.ts": (
+                "import { ToolLoopAgent } from 'ai';\n"
+                "import { openai } from '@ai-sdk/openai';\n"
+                "if (!process.env.VERCEL_TOKEN) throw new Error('missing');\n"
+                "export const agent = new ToolLoopAgent({ model: openai('gpt-4o') });\n"
+            ),
+            "mastra_app/package.json": json.dumps(
+                {
+                    "name": "mastra-app",
+                    "dependencies": {
+                        "@mastra/core": "^0.10.0",
+                        "@opentelemetry/sdk-node": "^0.52.0",
+                        "@opentelemetry/exporter-trace-otlp-http": "^0.52.0",
+                    },
+                }
+            ),
+            "mastra_app/src/agent.ts": (
+                "import { Agent } from '@mastra/core/agent';\n"
+                "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n"
+                "new NodeSDK({ traceExporter: new OTLPTraceExporter() }).start();\n"
+                "if (!process.env.MASTRA_KEY) throw new Error('missing');\n"
+                "export const bot = new Agent({ name: 'support' });\n"
+            ),
+            "supervisor_app/package.json": json.dumps(
+                {
+                    "name": "supervisor-app",
+                    "dependencies": {
+                        "@langchain/langgraph-supervisor": "^0.0.15",
+                        "@traceai/fi-core": "^1.4.1",
+                    },
+                }
+            ),
+            "supervisor_app/src/agent.ts": (
+                "import { createSupervisor } from '@langchain/langgraph-supervisor';\n"
+                "import { register } from '@traceai/fi-core';\n"
+                "register({ projectName: 'sup' });\n"
+                "if (!process.env.SUPERVISOR_KEY) throw new Error('missing');\n"
+                "export const app = createSupervisor({ agents: [], llm });\n"
+            ),
+        },
+    )
+    output = tmp_path / "out"
+
+    assert _read_mode("github", source, output) == 0
+
+    document = _agents(output)
+    assert wire_problems(document) == []
+    assert ai.calls == []
+    assert document["truncated"] is False
+    by_entry = {row["entry"]: row for row in document["agents"]}
+    assert set(by_entry) == {
+        "py_agent/agent.py",
+        "vercel_app/src/agent.ts",
+        "mastra_app/src/agent.ts",
+        "supervisor_app/src/agent.ts",
+    }
+
+    py_row = by_entry["py_agent/agent.py"]
+    assert py_row["framework"] == {"name": "crewai", "version": None, "label": None}
+    assert py_row["env_names"] == ["PY_SECRET"]
+    assert py_row["estimates"]["tools"] == 1
+    assert "instrumentation" not in py_row
+
+    vercel_row = by_entry["vercel_app/src/agent.ts"]
+    assert vercel_row["framework"] == {"name": "other", "version": None, "label": "vercel_ai"}
+    assert set(vercel_row["env_names"]) == {"OPENAI_API_KEY", "VERCEL_TOKEN"}
+    assert vercel_row["entry_options"][0] == {
+        "path": "vercel_app/src/agent.ts",
+        "reason": "start_command",
+    }
+
+    mastra_row = by_entry["mastra_app/src/agent.ts"]
+    assert mastra_row["framework"] == {"name": "other", "version": None, "label": "mastra"}
+    assert mastra_row["env_names"] == ["MASTRA_KEY"]
+    assert mastra_row["instrumentation"] == "opentelemetry"
+
+    sup_row = by_entry["supervisor_app/src/agent.ts"]
+    assert sup_row["framework"] == {"name": "langgraph", "version": None, "label": None}
+    assert sup_row["env_names"] == ["SUPERVISOR_KEY"]
+    assert sup_row["instrumentation"] == "traceai"

@@ -54,10 +54,12 @@ from .scan_env_ai import (
 )
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
 from .scan_walk import (
+    _SCRIPT_SUFFIXES,
     _WEAKEST,
     Candidate,
     Hazard,
     WalkResult,
+    _is_reserved_env,
     describe_entry,
     sanitize_required_env_names,
     walk_repo,
@@ -265,7 +267,7 @@ def _hints(walk: WalkResult) -> str:
         "source files outside those folders: yes; "
         f"agent-like files inside them: {side}; "
         f"files outside them that only call a model: {weak}; "
-        f"files the check could not read: {walk.unread_files}."
+        f"files the check could not read: {walk.unread_files + walk.js_unread_files}."
     )
 
 
@@ -303,7 +305,24 @@ def _check_into(
                 _unchecked(left, found_by_ai=found_by_ai) for left in candidates[index:]
             )
             return
-        rows.append(Row(candidate, word.framework, word.finished, found_by_ai))
+        is_js = candidate.entry.endswith(_SCRIPT_SUFFIXES)
+        framework = (
+            word.js_framework
+            if is_js and word.js_framework is not None
+            else word.framework
+        )
+        instrumentation = (
+            word.node_instrumentation if is_js else word.instrumentation
+        )
+        rows.append(
+            Row(
+                candidate,
+                framework,
+                word.finished,
+                found_by_ai,
+                instrumentation=instrumentation,
+            )
+        )
 
 
 def _one_row(
@@ -627,6 +646,60 @@ def _row_framework_name(row: Row) -> tuple[str | None, str | None, str]:
     return fw_raw, fw_label, fw_name
 
 
+_NON_CODE_ENV_EVIDENCE_TAG_PREFIXES = (
+    "env_template_",
+    "compose_",
+    "dockerfile_",
+    "readme_",
+    "yaml_",
+)
+
+
+def _is_code_env_evidence(src: Any) -> bool:
+    if not isinstance(src, str) or not src:
+        return False
+    if src.startswith("framework_default:"):
+        return False
+    tag = src.rsplit(":", 1)[-1]
+    return tag != "dockerfile" and not tag.startswith(
+        _NON_CODE_ENV_EVIDENCE_TAG_PREFIXES
+    )
+
+
+def _filter_live_scan_env_vars(
+    env_vars: Mapping[str, Any],
+    existing_env_names: Sequence[str],
+) -> dict[str, Any]:
+    existing = set(existing_env_names)
+    raw_evidence = env_vars.get("evidence")
+    evidence = raw_evidence if isinstance(raw_evidence, Mapping) else {}
+
+    def _keep(name: Any) -> bool:
+        if not isinstance(name, str):
+            return False
+        key = name.strip()
+        if not key or _is_reserved_env(key):
+            return False
+        if key in existing:
+            return True
+        sources = evidence.get(key)
+        if isinstance(sources, (list, tuple)) and sources:
+            return any(_is_code_env_evidence(src) for src in sources)
+        return True
+
+    filtered = dict(env_vars)
+    filtered["required"] = [k for k in (env_vars.get("required") or ()) if _keep(k)]
+    filtered["optional"] = [k for k in (env_vars.get("optional") or ()) if _keep(k)]
+    groups = []
+    for grp in env_vars.get("either_or_groups") or ():
+        if isinstance(grp, (list, tuple)):
+            kept = [k for k in grp if _keep(k)]
+            if len(kept) >= 2:
+                groups.append(kept)
+    filtered["either_or_groups"] = groups
+    return filtered
+
+
 def _merge_env_runtime_into_row(row: Row, er: Mapping[str, Any]) -> Row:
     candidate = row.candidate
     new_env_names = candidate.env_names
@@ -640,9 +713,10 @@ def _merge_env_runtime_into_row(row: Row, er: Mapping[str, Any]) -> Row:
     if isinstance(env_vars, Mapping):
         from .static_env_runtime import reconcile_env_tiers
 
+        filtered_env_vars = _filter_live_scan_env_vars(env_vars, new_env_names)
         reconciled = reconcile_env_tiers(
             new_env_reads,
-            dict(env_vars),
+            filtered_env_vars,
             fallback_entry=candidate.entry,
             existing_env_names=new_env_names,
             existing_choices=row_choices,
@@ -1151,12 +1225,17 @@ def _result(
                     SCAN_AI_NO_ANSWER if outcome.kind == "no_answer" else SCAN_TIMED_OUT
                 )
         truncated = truncated or outcome.refused > 0 or outcome.uncarried > 0
+    has_js_row = any(row.candidate.entry.endswith(_SCRIPT_SUFFIXES) for row in rows)
+    js_incomplete = (walk.js_unread_files > 0 or walk.js_imports_capped) and (
+        has_js_row or not rows
+    )
     truncated = (
         truncated
         or walk.more_than_fifty
         or bool(walk.stopped and rows)
         or walk.paths_left_out > 0
         or walk.unread_files > 0
+        or js_incomplete
         or scan.cut_by_clock
         or walk.upload_others > 0
         or any(row.candidate.partial or not row.finished for row in rows)

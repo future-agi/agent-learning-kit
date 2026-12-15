@@ -664,6 +664,7 @@ _PROVIDER_JS_ENV_RE = re.compile(r"process\.env\.([A-Z][A-Z0-9_]*)")
 _ALIAS_PROVIDER_HINTS: dict[str, frozenset[str]] = {
     "GOOGLE_API_KEY": frozenset({"google", "gemini"}),
     "GEMINI_API_KEY": frozenset({"gemini", "google"}),
+    "GOOGLE_GENERATIVE_AI_API_KEY": frozenset({"google", "gemini"}),
     "AWS_ACCESS_KEY_ID": frozenset({"bedrock"}),
     "AWS_BEARER_TOKEN_BEDROCK": frozenset({"bedrock"}),
 }
@@ -2002,6 +2003,7 @@ _STANDARD_LLM_PROVIDER_ENV_VARS = frozenset(
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_GENAI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "OPENROUTER_API_KEY",
         "AZURE_OPENAI_API_KEY",
         "AZURE_OPENAI_ENDPOINT",
