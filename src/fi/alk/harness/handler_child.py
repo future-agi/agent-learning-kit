@@ -264,12 +264,48 @@ def _children(pid: int) -> list[int]:
     return [int(one) for one in found.split() if one.isdigit()]
 
 
-def _running(pid: int, search_path: str | None) -> Interpreter | None:
-    """The Python the running agent process is, or the first of its children that is (`uv run` starts its Python as a
-    child): its venv where its environment names one (`VIRTUAL_ENV`, which `uv run` sets), else its argv's first word
-    as `execvp` found it. Never `/proc/<pid>/exe` itself: that is the venv's link resolved, the base interpreter without
-    the venv's packages."""
-    for one in [pid, *_children(pid), *(grand for child in _children(pid) for grand in _children(child))]:
+# How far below the agent's process a Python that runs its code is looked for: a launcher (`uv run`, `hatch run`,
+# `pdm run`, a shell) and what it starts.
+_MOST_DEPTH = 4
+
+
+def _argv(pid: int) -> tuple[str, ...]:
+    found = _proc(pid, "cmdline") or b""
+    return tuple(one.decode(errors="replace") for one in found.split(b"\0")[:-1]) if found else ()
+
+
+def _still_ours(pid: int, command: tuple[str, ...]) -> bool:
+    """`pid` is still the process the agent was started as: its argv ends with the command it was started with (a
+    wrapper that stays its parent may stand before it). A pid the system gave to another process since fails, and so
+    does a start with no command to compare."""
+    argv = _argv(pid)
+    return bool(command) and len(argv) >= len(command) and argv[len(argv) - len(command) :] == command
+
+
+def _descendants(pid: int) -> list[tuple[int, int]]:
+    """`pid` and every process below it, to `_MOST_DEPTH`, each with its depth."""
+    found, level = [(pid, 0)], [pid]
+    for depth in range(1, _MOST_DEPTH + 1):
+        level = [child for one in level for child in _children(one)]
+        found += [(one, depth) for one in level]
+    return found
+
+
+def _running(pid: int, command: tuple[str, ...], search_path: str | None) -> Interpreter | None:
+    """The Python that runs the agent's code, read off the running agent process (`pid`, checked to still be it) and
+    the processes below it.
+
+    1. The deepest Python process whose environment names a venv (`VIRTUAL_ENV`, which `uv run`, `hatch run`, `pdm run`
+       and an activated venv set) that has `bin/python`: that venv.
+    2. Else the deepest Python process: its argv's first word as `execvp` found it.
+    A launcher above that process is never chosen over it, whether or not it names a venv itself: a launcher is
+    itself a Python often enough (hatch, pdm), but what it starts is what imports the agent's code, and a launcher
+    sets `VIRTUAL_ENV` for that child, not for itself. Never `/proc/<pid>/exe` while a path is known: that is a venv's
+    link resolved, the base interpreter without the venv's packages."""
+    if not _still_ours(pid, command):
+        return None
+    pythons: list[tuple[int, int, str, dict[str, str]]] = []
+    for one, depth in _descendants(pid):
         try:
             executable = os.readlink(f"/proc/{one}/exe")
         except OSError:
@@ -279,25 +315,30 @@ def _running(pid: int, search_path: str | None) -> Interpreter | None:
         environ = dict(
             entry.split("=", 1) for entry in (_proc(one, "environ") or b"").decode(errors="replace").split("\0") if "=" in entry
         )
+        pythons.append((depth, one, executable, environ))
+    deepest_first = sorted(pythons, key=lambda found: -found[0])
+    for _, _, _, environ in deepest_first:
         venv = environ.get("VIRTUAL_ENV", "")
         if venv and _is_file(Path(venv) / "bin" / "python"):
             return Interpreter(str(Path(venv) / "bin" / "python"), venv, "agent process")
-        argv = (_proc(one, "cmdline") or b"").split(b"\0")
+    for _, one, executable, environ in deepest_first:
+        argv = _argv(one)
         try:
             cwd: Path | None = Path(os.readlink(f"/proc/{one}/cwd"))
         except OSError:
             cwd = None
-        found = _resolve(argv[0].decode(errors="replace"), cwd, environ.get("PATH") or search_path) if argv[0] else None
+        found = _resolve(argv[0], cwd, environ.get("PATH") or search_path) if argv and argv[0] else None
         return _at(found or executable, "agent process")
     return None
 
 
 def _interpreter(agent: AgentProcess) -> Interpreter:
-    """The agent's own interpreter, in this order: (a) the running agent process's (`_running`); (b) its run command's
-    first word, when that names a Python; (c) the `.venv` in its directory; (d) the first Python on its `PATH`."""
+    """The agent's own interpreter, in this order: (a) the running agent process's (`_running`), when its pid is still
+    that process; (b) its run command's first word, when that names a Python; (c) the `.venv` in its directory; (d) the
+    first Python on its `PATH`."""
     search_path = dict(agent.environment).get("PATH")
     if agent.pid is not None:
-        running = _running(agent.pid, search_path)
+        running = _running(agent.pid, tuple(agent.command), search_path)
         if running is not None:
             return running
     if agent.command and _PYTHON_NAME.match(Path(agent.command[0]).name):

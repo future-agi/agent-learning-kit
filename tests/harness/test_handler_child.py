@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -779,13 +780,37 @@ def _stale_venv(where: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _running_agent(python: Path, directory: Path):
-    process = subprocess.Popen([str(python), "-c", "import time; time.sleep(60)"], cwd=directory)
+def _running_agent(python: Path, directory: Path, *more: str, children: int = 0):
+    """A running process standing for the agent (`argv` is what it was started with); with `children`, it is a launcher
+    and this waits until it has started them."""
+    argv = (str(python), "-c", more[0] if more else "import time; time.sleep(60)", *more[1:])
+    process = subprocess.Popen(list(argv), cwd=directory)
+    def below(pid: int) -> list[int]:
+        try:
+            return [int(one) for one in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+        except OSError:
+            return []
+
     try:
-        yield process
+        deadline = time.monotonic() + 10
+        while children and len(below(process.pid)) < children and time.monotonic() < deadline:
+            time.sleep(0.05)
+        yield process, argv
     finally:
+        for child in below(process.pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child, 9)
         process.kill()
         process.wait()
+
+
+# A launcher that is itself a Python (hatch / pdm run style): starts argv[1] with VIRTUAL_ENV=argv[2] (none when empty).
+_LAUNCHER = (
+    "import os, subprocess, sys\n"
+    "env = {k: v for k, v in os.environ.items() if k != 'VIRTUAL_ENV'}\n"
+    "env.update({'VIRTUAL_ENV': sys.argv[2]} if sys.argv[2] else {})\n"
+    "subprocess.run([sys.argv[1], '-c', 'import time; time.sleep(60)'], env=env)\n"
+)
 
 
 def _run_pinned(tmp_path: Path, agent: AgentProcess) -> tuple[Any, HandlerChild]:
@@ -804,11 +829,47 @@ def test_the_child_runs_the_running_agent_s_interpreter_over_a_stale_venv_in_its
     _stale_venv(directory / ".venv")
     real = _venv_with_mark(tmp_path / "app" / ".venv")
     environment = {"PATH": f"{Path(sys.executable).parent}{os.pathsep}/usr/bin:/bin"}
-    with _running_agent(real / "bin" / "python", directory) as process:
-        agent = AgentProcess(environment, directory, ("python", "-m", "agent"), process.pid)
+    with _running_agent(real / "bin" / "python", directory) as (process, argv):
+        agent = AgentProcess(environment, directory, argv, process.pid)
         value, child = _run_pinned(tmp_path, agent)
     assert value == {"mark": "from the agent venv", "prefix": str(real)}
     assert child.started is not None and child.started["prefix"] == str(real)
+
+
+def test_a_python_launcher_s_child_on_a_venv_is_the_agent_s_interpreter_not_the_launcher(tmp_path):
+    """hatch / pdm run style: the agent's process is a launcher that is itself a Python, on another interpreter, and the
+    agent's code runs in the child it starts with `VIRTUAL_ENV` set. The child's venv wins over the launcher's argv."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    launched = (_LAUNCHER, str(real / "bin" / "python"), str(real))
+    with _running_agent(Path(sys.executable), directory, *launched, children=1) as (process, argv):
+        value, child = _run_pinned(tmp_path, AgentProcess({"PATH": "/usr/bin:/bin"}, directory, argv, process.pid))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_a_python_launcher_s_child_without_a_venv_variable_still_wins_as_the_deepest_python(tmp_path):
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    launched = (_LAUNCHER, str(real / "bin" / "python"), "")
+    with _running_agent(Path(sys.executable), directory, *launched, children=1) as (process, argv):
+        value, child = _run_pinned(tmp_path, AgentProcess({"PATH": "/usr/bin:/bin"}, directory, argv, process.pid))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_a_pid_that_now_belongs_to_another_process_is_not_read_and_the_child_falls_back(tmp_path):
+    """The recorded pid was given to an unrelated process (here a Python on the harness's interpreter): its argv is not
+    the agent's command, so nothing is read off it, and the child falls back to the directory venv."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    venv = _venv_with_mark(directory / ".venv")
+    with _running_agent(Path(sys.executable), tmp_path) as (unrelated, _):
+        agent = AgentProcess({"PATH": "/usr/bin:/bin"}, directory, ("python", "-m", "agent"), unrelated.pid)
+        value, _ = _run_pinned(tmp_path, agent)
+    assert value == {"mark": "from the agent venv", "prefix": str(venv)}
 
 
 def test_without_a_running_process_the_run_command_names_the_interpreter_over_a_stale_venv(tmp_path):
@@ -850,8 +911,8 @@ def test_a_child_on_another_interpreter_than_the_agent_s_aborts_and_is_no_refusa
         return started([sys.executable, *argv[1:]], **kwargs)
 
     monkeypatch.setattr(handler_child.containment, "popen", on_the_harness_python)
-    with _running_agent(real / "bin" / "python", directory) as process:
-        agent = AgentProcess({"PATH": "/usr/bin:/bin"}, directory, ("python", "-m", "agent"), process.pid)
+    with _running_agent(real / "bin" / "python", directory) as (process, argv):
+        agent = AgentProcess({"PATH": "/usr/bin:/bin"}, directory, argv, process.pid)
         with pytest.raises(CallAborted, match="handler_child_wrong_interpreter") as raised:
             start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
     assert sys.prefix in str(raised.value) and str(real) in str(raised.value)
