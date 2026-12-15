@@ -2731,6 +2731,14 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.retell_chat_call_runner",
         "RetellChatCallRunner._run",
+        "_bind_call",
+    ): (
+        2,
+        "registers the active call id for the world-door / benchmark provider proxy, not the contract",
+    ),
+    (
+        "fi.alk.harness.retell_chat_call_runner",
+        "RetellChatCallRunner._run",
         "_drive_conversation",
     ): (1, _TRACE),
     ("fi.alk.harness.sandbox_server", "LocalSandbox.rerun", "_claim_secret_files"): (
