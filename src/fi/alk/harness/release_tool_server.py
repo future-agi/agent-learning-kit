@@ -168,12 +168,17 @@ def make_handler(
 
     try:
         call_params = inspect.signature(world.call).parameters
-        pass_call_execution_id = "call_execution_id" in call_params or any(
+        has_var_keyword = any(
             param.kind is inspect.Parameter.VAR_KEYWORD
             for param in call_params.values()
         )
+        pass_call_execution_id = (
+            "call_execution_id" in call_params or has_var_keyword
+        )
+        pass_result_limit = "result_limit" in call_params or has_var_keyword
     except (TypeError, ValueError):
         pass_call_execution_id = False
+        pass_result_limit = False
 
     def call(
         name: str,
@@ -181,13 +186,17 @@ def make_handler(
         call_id: str | None = None,
         tool_id: str | None = None,
         call_execution_id: str | None = None,
+        *,
+        result_limit: int | None = None,
     ) -> Any:
         # Only a bound request is remembered: its tables exist and its ids are the provider's.
-        extra = (
+        extra: dict[str, Any] = (
             {"call_execution_id": call_execution_id}
             if pass_call_execution_id
             else {}
         )
+        if result_limit is not None and pass_result_limit:
+            extra["result_limit"] = result_limit
         return world.call(
             name,
             arguments,
@@ -261,7 +270,12 @@ def make_handler(
                     or read_call_execution_id_file()
                 )
                 self._answer_retell(
-                    call(path.rsplit("/", 1)[-1], body, call_execution_id=execution_id)
+                    call(
+                        path.rsplit("/", 1)[-1],
+                        body,
+                        call_execution_id=execution_id,
+                        result_limit=RESULT_LIMIT,
+                    )
                 )
             else:
                 self._reply(404, {"error": "not found"})
@@ -341,14 +355,13 @@ def make_handler(
                     request_binding.provider_call_id(body),
                     retell_operation_id(body, name, arguments),
                     execution_id,
+                    result_limit=RESULT_LIMIT,
                 )
             )
 
         def _answer_retell(self, outcome: Any) -> None:
             if outcome.status != "ok":
                 self._reply(200, {"error": outcome.error or outcome.status})
-            elif len(outcome.content) > RESULT_LIMIT:
-                self._reply(200, {"error": _TOO_LONG})
             else:
                 is_json = True
                 try:
