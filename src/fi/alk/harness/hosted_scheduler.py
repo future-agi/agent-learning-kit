@@ -647,8 +647,9 @@ CANCEL_SEAL_ENV = "ALK_CANCEL_SEAL_SECONDS"
 _CANCEL_SEAL_DEFAULT_SECONDS = 15.0
 _CANCEL_POLL_SECONDS = 0.5
 # After a stop, a call that already sealed gets this long past the seal bound to deliver what it kept (uploads through a
-# platform that is busy with the stop itself), then it is cut like any other.
-_SEALED_DELIVERY_SECONDS = 60.0
+# platform that is busy with the stop itself), then it is cut like any other. Kept within the 45s platform cancel-seal
+# cap together with `_CANCEL_SEAL_DEFAULT_SECONDS` (15s + 30s = 45s).
+_SEALED_DELIVERY_SECONDS = 30.0
 # How often a call's watcher reads the trial's worker deadlines, for a worker the app serves as its own process.
 _WORKER_STOP_POLL_SECONDS = 0.5
 
