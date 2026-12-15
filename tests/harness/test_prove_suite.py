@@ -87,6 +87,25 @@ def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path,
     assert str(folder) not in sys.path and "shoptools" not in sys.modules
 
 
+@pytest.mark.parametrize("folder_mode,file_mode", [(0o700, 0o644), (0o755, 0o600)])
+def test_public_source_with_private_entries_is_staged(tmp_path, folder_mode, file_mode):
+    from fi.alk.harness.world.handler_host import mountable_source
+
+    folder = tmp_path / "source" / "shop"
+    folder.mkdir(parents=True)
+    folder.parent.chmod(0o755)
+    folder.chmod(folder_mode)
+    module = folder / "tools.py"
+    module.touch()
+    module.chmod(file_mode)
+    with mountable_source(folder.parent) as staged:
+        assert staged != folder.parent
+        assert (staged / "shop").stat().st_mode & 0o005 == 0o005
+        assert (staged / "shop/tools.py").stat().st_mode & 0o004
+    assert folder.stat().st_mode & 0o777 == folder_mode
+    assert module.stat().st_mode & 0o777 == file_mode
+
+
 def test_private_source_staging_leaves_external_links_alone(tmp_path):
     from fi.alk.harness.world.handler_host import mountable_source
 

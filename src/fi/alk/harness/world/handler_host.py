@@ -39,6 +39,7 @@ import json
 import os
 import pwd
 import selectors
+import stat
 import subprocess
 import sys
 import tempfile
@@ -214,9 +215,16 @@ def _source_handler_identity() -> dict[str, Any]:
     return _as_declared_user({"user": user, "group": user})
 
 
+def _source_readable(path: Path) -> bool:
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        return mode & 0o005 == 0o005 and all(_source_readable(child) for child in path.iterdir())
+    return stat.S_ISLNK(mode) or bool(mode & stat.S_IROTH)
+
+
 @contextlib.contextmanager
 def mountable_source(source: Path | None):
-    if source is None or source.stat().st_mode & 0o005 == 0o005:
+    if source is None or _source_readable(source):
         yield source
         return
 

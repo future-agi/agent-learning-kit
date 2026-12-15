@@ -343,9 +343,12 @@ def test_uploaded_code_cannot_read_controller_state(monkeypatch, tmp_path, entry
     marker = tmp_path / "credential-marker"
     marker.touch(mode=0o600)
     name = "ready" if entry.endswith("phase") else entry
+    subuid = handler_host._subordinate_id(handler_host._SUBUID)
     source = (
         "import builtins, os\n"
         f"def {name}(world, calls=None):\n"
+        "    with open('/proc/self/uid_map') as mapping:\n"
+        f"        if mapping.read().split() != ['0', '{subuid}', '1']: return 'wrong uid mapping'\n"
         f"    if os.getpid() == {os.getpid()} or hasattr(builtins, '_controller_marker'): return 'controller'\n"
         "    if 'ALK_TEST_MARKER' in os.environ: return 'environment'\n"
         f"    for path in ({str(marker)!r}, '/proc/{os.getpid()}/environ', '/proc/{os.getpid()}/mem'):\n"
