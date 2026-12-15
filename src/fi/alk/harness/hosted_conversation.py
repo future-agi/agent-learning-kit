@@ -793,61 +793,72 @@ _CUT_OFF_CALL = (
 
 def _close_cut_off_calls(database: sqlite3.Connection) -> None:
     """Answer each tool call a session's history leaves open, in the copy that is checkpointed.
-    A later turn sends the whole history, and a model refuses a call with no response."""
+    A later turn sends the whole history, and a model refuses a call with no response. Calls made
+    in one event are answered together, right after it and before the session's next event."""
     columns = [row[1] for row in database.execute("PRAGMA table_info(events)")]
     waiting: dict[
         tuple[str, ...], dict[str, tuple[dict[str, Any], dict[str, Any]]]
     ] = {}
+    latest: dict[tuple[str, ...], str] = {}
+    # (session, event id) -> when the session's next event was stored.
+    followed: dict[tuple[str, ...], str] = {}
     for values in database.execute(
         "SELECT * FROM events ORDER BY timestamp, rowid"
     ).fetchall():
         row = dict(zip(columns, values))
+        session = (row["app_name"], row["user_id"], row["session_id"])
+        if session in latest:
+            followed[(*session, latest[session])] = row["timestamp"]
+        latest[session] = row["id"]
         if row["event_data"] is None:
             continue
         content = json.loads(row["event_data"]).get("content") or {}
-        session = (row["app_name"], row["user_id"], row["session_id"])
         calls = waiting.setdefault(session, {})
         for part in content.get("parts") or []:
             if call := part.get("function_call"):
                 calls[call.get("id") or ""] = (call, row)
             elif answer := part.get("function_response"):
                 calls.pop(answer.get("id") or "", None)
-    for calls in waiting.values():
-        if not calls:
-            continue
-        row = list(calls.values())[-1][1]
-        asked = json.loads(row["event_data"])
-        event_id = uuid.uuid4().hex
-        parts = [
-            {
-                "function_response": {
-                    **({"id": call["id"]} if call.get("id") else {}),
-                    "name": call.get("name"),
-                    "response": {"error": _CUT_OFF_CALL},
+    for session, calls in waiting.items():
+        asking: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+        for call, row in calls.values():
+            asking.setdefault(row["id"], (row, []))[1].append(call)
+        for row, unanswered in asking.values():
+            asked = json.loads(row["event_data"])
+            event_id = uuid.uuid4().hex
+            parts = [
+                {
+                    "function_response": {
+                        **({"id": call["id"]} if call.get("id") else {}),
+                        "name": call.get("name"),
+                        "response": {"error": _CUT_OFF_CALL},
+                    }
                 }
+                for call in unanswered
+            ]
+            # The column is how ADK orders what it reads back, in the form SQLAlchemy stores.
+            asked_at = datetime.fromisoformat(row["timestamp"])
+            gap = timedelta(milliseconds=1)
+            if following := followed.get((*session, row["id"])):
+                gap = min(gap, (datetime.fromisoformat(following) - asked_at) / 2)
+            event = {
+                **{key: asked[key] for key in ("author", "branch") if key in asked},
+                "id": event_id,
+                "invocation_id": row["invocation_id"],
+                "timestamp": asked["timestamp"] + gap.total_seconds(),
+                "content": {"role": "user", "parts": parts},
             }
-            for call, _ in calls.values()
-        ]
-        event = {
-            **{key: asked[key] for key in ("author", "branch") if key in asked},
-            "id": event_id,
-            "invocation_id": row["invocation_id"],
-            "timestamp": asked["timestamp"] + 0.001,
-            "content": {"role": "user", "parts": parts},
-        }
-        # The column is how ADK orders what it reads back, in the form SQLAlchemy stores.
-        later = datetime.fromisoformat(row["timestamp"]) + timedelta(milliseconds=1)
-        added = {
-            **row,
-            "id": event_id,
-            "timestamp": later.strftime("%Y-%m-%d %H:%M:%S.%f"),
-            "event_data": json.dumps(event),
-        }
-        database.execute(
-            f"INSERT INTO events ({', '.join(columns)}) "
-            f"VALUES ({', '.join('?' * len(columns))})",
-            [added[column] for column in columns],
-        )
+            added = {
+                **row,
+                "id": event_id,
+                "timestamp": (asked_at + gap).strftime("%Y-%m-%d %H:%M:%S.%f"),
+                "event_data": json.dumps(event),
+            }
+            database.execute(
+                f"INSERT INTO events ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' * len(columns))})",
+                [added[column] for column in columns],
+            )
 
 
 def _cleaned_adk_database(path: Path) -> bytes | None:
