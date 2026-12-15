@@ -153,15 +153,17 @@ def _arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> 
 def _held(decision: dict[str, Any]) -> BaseException:
     mode = str(decision.get("mode") or "")
     detail = str(decision.get("detail") or "")
+    action_id = str(decision.get("action_id") or "").strip()
+    suffix = f" [alk-held:{action_id}]" if action_id else ""
     # The scenario's timeout is what the agent sees, even for a call the world refused behind it.
     if mode.startswith("timeout"):
-        return ToolTimedOut("the request timed out")
+        return ToolTimedOut(f"the request timed out{suffix}")
     if decision.get("outcome") == "refused":
-        return ToolRefused(f"refused ({decision.get('status')}): {detail}")
+        return ToolRefused(f"refused ({decision.get('status')}): {detail}{suffix}")
     if mode == "unavailable":
-        return ToolUnavailable("the service is unavailable (503)")
+        return ToolUnavailable(f"the service is unavailable (503){suffix}")
     # An error fault, or a call held for a reason the door could not settle (an approval it could not read).
-    return ToolFailed(f"error {decision.get('status')}: {detail}")
+    return ToolFailed(f"error {decision.get('status')}: {detail}{suffix}")
 
 
 def _delay(answer: dict[str, Any]) -> float:

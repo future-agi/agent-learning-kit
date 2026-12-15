@@ -153,16 +153,76 @@ def door_failure(result: Any) -> str | None:
 # The exceptions the in-process door raises in the agent's tool when it holds a call. `in_process_door_bootstrap.py`
 # defines them; it runs inside the agent and imports nothing of the kit's, so their names are kept here as well.
 HELD_CALL_ERRORS = ("ToolTimedOut", "ToolUnavailable", "ToolFailed", "ToolRefused", "WorkerStopped")
-_HELD_CALL_TEXT = re.compile(r"^\s*(?:Error:\s*)?(?:" + "|".join(HELD_CALL_ERRORS) + r")(?:\(|: )")
+HELD_TOKEN_RE = re.compile(r"\[alk-held:([A-Za-z0-9_-]+)\]")
+_NO_ERROR_GIVEN = "no error given"
 
 
-def door_held_error(result: Any) -> str | None:
-    """The text when `result` is one of the door's own exceptions as the agent's framework handed it back to the model
-    in place of the tool's value (LangGraph's ToolNode: `Error: ToolUnavailable('the service is unavailable (503)')`),
-    else None. Only a text naming one of those exceptions by its class is read so."""
-    if isinstance(result, str) and _HELD_CALL_TEXT.search(result):
-        return result.strip()[:2000]
-    return None
+def held_token_ids(value: Any) -> list[str]:
+    """Extract every `[alk-held:<action_id>]` token from a tool result (string or nested dict/list)."""
+    if isinstance(value, str):
+        return HELD_TOKEN_RE.findall(value)
+    if isinstance(value, Mapping):
+        found: list[str] = []
+        for item in value.values():
+            found.extend(held_token_ids(item))
+        return found
+    if isinstance(value, (list, tuple)):
+        found = []
+        for item in value:
+            found.extend(held_token_ids(item))
+        return found
+    return []
+
+
+def apply_held_tokens(
+    calls: Sequence[Any],
+    log: Iterable[Mapping[str, Any]] | None,
+) -> list[Any]:
+    """Reclassify agent-reported calls whose result carries a `[alk-held:<action_id>]` token confirmed by a
+    held (`faulted` or `refused`) agent row in the door's action log."""
+    held_rows: dict[str, Mapping[str, Any]] = {
+        str(row["action_id"]): row
+        for row in (log or ())
+        if (row.get("actor_id") or AGENT) == AGENT
+        and row.get("outcome") in ("faulted", "refused")
+        and row.get("action_id")
+    }
+    if not held_rows:
+        return list(calls)
+    out: list[Any] = []
+    for call in calls:
+        if getattr(call, "source", "") == AGENT and getattr(call, "ok", False):
+            matched = next(
+                (
+                    held_rows[tid]
+                    for tid in held_token_ids(getattr(call, "result", None))
+                    if tid in held_rows
+                ),
+                None,
+            )
+            if matched is not None:
+                err = (
+                    str(
+                        matched.get("error")
+                        or matched.get("refusal")
+                        or matched.get("refusal_code")
+                        or _NO_ERROR_GIVEN
+                    ).strip()[:2000]
+                    or _NO_ERROR_GIVEN
+                )
+                out.append(
+                    replace(
+                        call,
+                        ok=False,
+                        result=None,
+                        error=err,
+                        refused=bool(getattr(call, "refused", False))
+                        or matched.get("outcome") == "refused",
+                    )
+                )
+                continue
+        out.append(call)
+    return out
 
 
 # The code of a row that marks a call of the agent's which ran without the door deciding or recording it: the trial's

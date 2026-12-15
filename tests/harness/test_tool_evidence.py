@@ -2115,10 +2115,12 @@ def test_span_error_detail_reads_status_description_and_exception_events() -> No
 
 def test_a_door_fault_the_framework_hands_back_as_text_is_one_failed_call_the_door_recorded() -> None:
     """A scenario's fault on a tool the agent runs in its own process: the door raises in the tool and the framework
-    hands the model the exception's text as the tool's value. The agent's account, the tool's span and the
-    door's row are one failed call, so the trial is measured."""
+    hands the model the exception's text as the tool's value. Confirmed via [alk-held:<action_id>] against the door's
+    row, the agent's account, the tool's span and the door's row are one failed call, so the trial is measured."""
+    from fi.alk.harness.world_door import apply_held_tokens
+
     world = _World()
-    unavailable = "Error: ToolUnavailable('the service is unavailable (503)')\n Please fix your mistakes."
+    unavailable = "Error: ToolUnavailable('the service is unavailable (503) [alk-held:h1]')\n Please fix your mistakes."
     _record_completed_tool_call(
         world, name="search_books", arguments={"query": "1984"}, response={"content": unavailable}, call_id="call_1"
     )
@@ -2129,8 +2131,27 @@ def test_a_door_fault_the_framework_hands_back_as_text_is_one_failed_call_the_do
         response={"content": '[{"title": "1984", "in_stock": 2}]'},
         call_id="call_2",
     )
+    log = [
+        {
+            "action_id": "h1",
+            "actor_id": "agent",
+            "name": "search_books",
+            "action": "search_books",
+            "outcome": "faulted",
+            "error": "unavailable",
+        },
+        {
+            "action_id": "h2",
+            "actor_id": "agent",
+            "name": "search_books",
+            "action": "search_books",
+            "outcome": "committed",
+            "ok": True,
+        },
+    ]
+    world.calls[:] = apply_held_tokens(world.calls, log)
     faulted, answered = world.calls
-    assert (faulted.ok, faulted.error, faulted.result, faulted.refused) == (False, unavailable.strip(), None, False)
+    assert (faulted.ok, faulted.error, faulted.result, faulted.refused) == (False, "unavailable", None, False)
     assert (answered.ok, answered.result) == (True, [{"title": "1984", "in_stock": 2}])
 
     spans = [
@@ -2145,16 +2166,12 @@ def test_a_door_fault_the_framework_hands_back_as_text_is_one_failed_call_the_do
         ("1984", False, [SPAN]),
         ("George Orwell", True, [SPAN]),
     ]
-    log = [
-        {"name": "search_books", "action": "search_books", "outcome": "faulted", "error": "unavailable"},
-        {"name": "search_books", "action": "search_books", "outcome": "committed", "ok": True},
-    ]
     assert call_runner.evidence_notices(log, merged, {"search_books": {"action": "search_books"}}) == []
 
 
 def test_only_the_doors_own_exceptions_read_as_a_held_call() -> None:
     from fi.alk.harness import in_process_door_bootstrap as bootstrap
-    from fi.alk.harness.world_door import HELD_CALL_ERRORS
+    from fi.alk.harness.world_door import HELD_CALL_ERRORS, apply_held_tokens
 
     # The kit keeps the names of the exceptions the door raises in the agent: the two lists never drift apart.
     raised = {"ToolTimedOut", "ToolUnavailable", "ToolFailed", "ToolRefused", "WorkerStopped"}
@@ -2163,14 +2180,18 @@ def test_only_the_doors_own_exceptions_read_as_a_held_call() -> None:
 
     world = _World()
     for content in (
-        "Error: ToolTimedOut('the request timed out')\n Please fix your mistakes.",
-        "ToolRefused: refused (403): approval not given",
+        "Error: ToolTimedOut('the request timed out [alk-held:t1]')\n Please fix your mistakes.",
+        "ToolRefused: refused (403): approval not given [alk-held:r1]",
         "the request timed out",  # the tool's own words, never the door's exception
         "No ToolFailed orders found",
     ):
         _record_completed_tool_call(world, name="get_order_status", arguments={}, response={"content": content})
 
-    timed_out, refused, own_words, mention = world.calls
+    log = [
+        {"action_id": "t1", "actor_id": "agent", "outcome": "faulted", "error": "timeout"},
+        {"action_id": "r1", "actor_id": "agent", "outcome": "refused", "refusal": "approval not given"},
+    ]
+    timed_out, refused, own_words, mention = apply_held_tokens(world.calls, log)
     assert (timed_out.ok, timed_out.refused) == (False, False)
     assert (refused.ok, refused.refused) == (False, True)
     assert (own_words.ok, own_words.result) == (True, "the request timed out")
@@ -2187,3 +2208,169 @@ def test_free_text_mentioning_door_exception_names_is_not_a_failed_call() -> Non
     assert (first.ok, first.refused, first.error, first.result) == (True, False, "", notes)
     assert (second.ok, second.refused, second.error, second.result) == (True, False, "", snippet)
 
+
+
+def test_tool_output_starting_with_exception_name_without_token_stays_ok() -> None:
+    """Real tool output beginning with a held-exception class name but carrying no held token stays ok=True."""
+    world = _World()
+    first_out = "ToolFailed: 3 jobs in the queue"
+    second_out = "ToolRefused(count=2)"
+    _record_completed_tool_call(
+        world, name="list_jobs", arguments={}, response={"content": first_out}
+    )
+    _record_completed_tool_call(
+        world, name="list_jobs", arguments={}, response={"content": second_out}
+    )
+    first, second = world.calls
+    assert (first.ok, first.refused, first.result) == (True, False, first_out)
+    assert (second.ok, second.refused, second.result) == (True, False, second_out)
+
+
+def test_wrapped_held_tokens_confirmed_against_door_log_are_marked_failed() -> None:
+    """Wrapped or prefixed framework error strings carrying [alk-held:<action_id>] matching a held door row fail."""
+    from fi.alk.harness.world_door import apply_held_tokens
+
+    world = _World()
+    messages = [
+        (
+            "act-1",
+            "An error occurred while running the tool. Please try again. Error: service unavailable [alk-held:act-1]",
+            "faulted",
+            "unavailable",
+        ),
+        (
+            "act-2",
+            "Tool call failed: ToolFailed('timeout [alk-held:act-2]')",
+            "faulted",
+            "timeout",
+        ),
+        (
+            "act-3",
+            "Error: ToolUnavailable('down [alk-held:act-3]') Please fix your mistakes.",
+            "refused",
+            "approval missing",
+        ),
+    ]
+    for action_id, content, _outcome, _err in messages:
+        _record_completed_tool_call(
+            world,
+            name="run_step",
+            arguments={"id": action_id},
+            response={"content": content},
+        )
+    log = [
+        {
+            "action_id": action_id,
+            "actor_id": "agent",
+            "outcome": outcome,
+            "error": err,
+        }
+        for action_id, _content, outcome, err in messages
+    ]
+    reclassified = apply_held_tokens(world.calls, log)
+    assert [(c.ok, c.result, c.refused, c.error) for c in reclassified] == [
+        (False, None, False, "unavailable"),
+        (False, None, False, "timeout"),
+        (False, None, True, "approval missing"),
+    ]
+
+
+def test_unmatched_or_committed_held_token_stays_ok() -> None:
+    """A [alk-held:<id>] token with no held agent row in the door log (or a committed row) is never reclassified."""
+    from fi.alk.harness.world_door import apply_held_tokens
+
+    world = _World()
+    unknown_msg = "status: [alk-held:unknown-id]"
+    committed_msg = "status: [alk-held:committed-id]"
+    _record_completed_tool_call(
+        world, name="check_status", arguments={}, response={"content": unknown_msg}
+    )
+    _record_completed_tool_call(
+        world, name="check_status", arguments={}, response={"content": committed_msg}
+    )
+    log = [
+        {
+            "action_id": "committed-id",
+            "actor_id": "agent",
+            "outcome": "committed",
+            "ok": True,
+        }
+    ]
+    reclassified = apply_held_tokens(world.calls, log)
+    first, second = reclassified
+    assert (first.ok, first.result, first.refused) == (True, unknown_msg, False)
+    assert (second.ok, second.result, second.refused) == (True, committed_msg, False)
+
+
+def test_real_door_and_bootstrap_emit_and_confirm_held_token() -> None:
+    """End-to-end: real WorldDoor + InProcessDoor + bootstrap._held emits a readable token confirmed by the log."""
+    from fi.alk.harness import in_process_door_bootstrap as bootstrap
+    from fi.alk.harness.in_process_door import InProcessDoor
+    from fi.alk.harness.world_door import (
+        DictRoster,
+        MemoryLog,
+        Routed,
+        WorldDoor,
+        apply_held_tokens,
+    )
+
+    log = MemoryLog()
+    faults = [
+        {"action": "fetch_item", "mode": "unavailable", "on_call": 1},
+        {
+            "action": "approve_item",
+            "mode": "approval_required",
+            "approval": "approvals.change",
+        },
+    ]
+    world_door = WorldDoor(
+        Routed(None),
+        log,
+        DictRoster({}),
+        faults=lambda: list(faults),
+        faults_by_tool=True,
+    )
+    door = InProcessDoor(world_door)
+
+    fault_decision = door.begin("fetch_item", {"item": "1"})
+    refuse_decision = door.begin("approve_item", {"item": "2"})
+    assert fault_decision["run"] is False
+    assert refuse_decision["run"] is False
+
+    fault_exc = bootstrap._held(fault_decision)
+    refuse_exc = bootstrap._held(refuse_decision)
+    fault_text = str(fault_exc)
+    refuse_text = str(refuse_exc)
+
+    assert fault_decision.get("action_id")
+    assert refuse_decision.get("action_id")
+    assert f"[alk-held:{fault_decision['action_id']}]" in fault_text
+    assert f"[alk-held:{refuse_decision['action_id']}]" in refuse_text
+    assert "503" in fault_text
+    assert "403" in refuse_text
+
+    world = _World()
+    _record_completed_tool_call(
+        world,
+        name="fetch_item",
+        arguments={"item": "1"},
+        response={
+            "content": f"An error occurred while running the tool. Error: {fault_text}"
+        },
+    )
+    _record_completed_tool_call(
+        world,
+        name="approve_item",
+        arguments={"item": "2"},
+        response={"content": f"Tool call failed: {refuse_text}"},
+    )
+    reclassified = apply_held_tokens(world.calls, log.rows())
+    faulted_call, refused_call = reclassified
+    assert faulted_call.ok is False
+    assert faulted_call.result is None
+    assert faulted_call.refused is False
+    assert faulted_call.error
+    assert refused_call.ok is False
+    assert refused_call.result is None
+    assert refused_call.refused is True
+    assert refused_call.error
