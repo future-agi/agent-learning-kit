@@ -618,9 +618,7 @@ _KEPT_FIELDS = {
         lambda: {
             "runtime": {
                 "language": "python",
-                "config_files": {
-                    ".env": {"values": {"UPSTREAM": _URL_WITH_PASSWORD}}
-                },
+                "config_files": {".env": {"values": {"UPSTREAM": _URL_WITH_PASSWORD}}},
             }
         },
         _URL_WITH_PASSWORD,
