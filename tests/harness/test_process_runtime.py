@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import select
 import signal
 import stat
 import subprocess
@@ -55,7 +56,7 @@ from fi.alk.harness.bundle_v2 import (
     SecretPurpose,
     SourceProcess,
 )
-from fi.alk.harness import privilege
+from fi.alk.harness import privilege, user_files
 from fi.alk.harness import process_runtime as pr
 from fi.alk.harness.job import (
     AgentConnection,
@@ -272,16 +273,18 @@ def _fake_user_resolver(
     return resolver
 
 
-def _reap(handle: Any, *, attempts: int = 50, interval: float = 0.05) -> None:
-    """Waits for a real spawned subprocess to exit. `pytest.fail`s loudly on exhaustion rather
-    than falling through to an assertion that would blame the wrong thing — a hung reap here means
-    the child never exited, not that its output was wrong."""
-    for _ in range(attempts):
-        if not handle.is_running():
-            return
-        time.sleep(interval)
-    else:
-        pytest.fail(f"subprocess did not exit within {attempts * interval}s")
+# Only for a child that never exits: `_reap` returns the moment it does.
+_HUNG_CHILD_SECONDS = 60.0
+
+
+def _reap(handle: Any) -> None:
+    """Waits for a real spawned subprocess to exit and for its log thread to drain what it wrote,
+    so `captured_output()` reads all of it. Blocks on the exit itself (`handle.wait`), not on a
+    fixed number of polls: a child that starts slowly on a loaded runner is waited for, however
+    long it takes. `pytest.fail`s loudly only for a child that hangs, rather than falling through
+    to an assertion that would blame its output."""
+    if not handle.wait(_HUNG_CHILD_SECONDS):
+        pytest.fail(f"subprocess did not exit, or its output did not drain, in {_HUNG_CHILD_SECONDS}s")
 
 
 # --- §2b port allocation ------------------------------------------------------------------------
@@ -810,6 +813,9 @@ def _spawned_environment(
         captured.update(env)
         return FakeHandle()
 
+    # A real spawn always follows the build, and the agent starts from a private copy of the
+    # build tree, so the tree must exist.
+    (tmp_path / "build").mkdir(parents=True, exist_ok=True)
     pr.spawn_source_process(
         process,
         build_dir=tmp_path / "build",
@@ -2896,6 +2902,9 @@ def test_spawn_world_keeps_the_cause_of_a_source_process_that_crashes_at_import(
         )
     )
     plan = pr.plan_ports(manifest, instances=1)
+    # The agent starts from a private copy of its build tree, so the tree must exist.
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     credentials = pr.generate_engine_credentials(manifest, token=lambda: "PW")
 
     def runner(argv, *, cwd, env, log_path, user=None, group=None):
@@ -2945,6 +2954,9 @@ def test_spawn_world_waits_for_terminal_source_started_check(tmp_path: Path) -> 
         }
     )
     plan = pr.plan_ports(manifest, instances=1)
+    # The agent starts from a private copy of its build tree, so the tree must exist.
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     credentials = pr.generate_engine_credentials(manifest, token=lambda: "PW")
     marker_reads = {"count": 0}
 
@@ -2988,6 +3000,9 @@ def test_spawn_world_waits_for_terminal_source_process_started_check(
 
     manifest = _manifest(terminal_check)
     plan = pr.plan_ports(manifest, instances=1)
+    # The agent starts from a private copy of its build tree, so the tree must exist.
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     credentials = pr.generate_engine_credentials(manifest, token=lambda: "PW")
     marker_reads = 0
 
@@ -3490,13 +3505,16 @@ def test_probe_http_without_path_reports_not_ready_when_nothing_listens() -> Non
     )
 
 
-def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
-    tmp_path: Path,
-) -> None:
-    release = tmp_path / "release"
-    serving = tmp_path / "serving"
+def _read_line_within(process: subprocess.Popen[str], seconds: float) -> str:
+    assert process.stdout is not None
+    ready, _, _ = select.select([process.stdout], [], [], seconds)
+    assert ready, "child process did not answer in time"
+    return process.stdout.readline().strip()
+
+
+def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves() -> None:
     script = (
-        "import http.server, sys, time\n"
+        "import http.server, sys\n"
         "class Handler(http.server.BaseHTTPRequestHandler):\n"
         "    def do_GET(self):\n"
         "        self.send_response(200)\n"
@@ -3505,25 +3523,19 @@ def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
         "        pass\n"
         "server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n"
         "print(server.server_address[1], flush=True)\n"
-        "release, serving = sys.argv[1], sys.argv[2]\n"
-        "deadline = time.monotonic() + 10\n"
-        "while time.monotonic() < deadline:\n"
-        "    try:\n"
-        "        open(release).close()\n"
-        "        break\n"
-        "    except OSError:\n"
-        "        time.sleep(0.05)\n"
-        "open(serving, 'w').close()\n"
+        "sys.stdin.readline()\n"
+        "print('serving', flush=True)\n"
         "server.serve_forever()\n"
     )
     process = subprocess.Popen(
-        [sys.executable, "-c", script, str(release), str(serving)],
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
     try:
-        assert process.stdout is not None
-        port = int(process.stdout.readline())
+        assert process.stdin is not None
+        port = int(_read_line_within(process, 10))
         assert (
             pr.default_capability_prober(
                 protocol=CapabilityProtocol.HTTP,
@@ -3533,12 +3545,10 @@ def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
             )
             is True
         )
-        assert not serving.exists()
-        release.touch()
-        deadline = time.monotonic() + 10
-        while not serving.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert serving.exists()
+        assert process.poll() is None
+        process.stdin.write("go\n")
+        process.stdin.flush()
+        assert _read_line_within(process, 10) == "serving"
         assert (
             pr.default_capability_prober(
                 protocol=CapabilityProtocol.HTTP,
@@ -3555,8 +3565,9 @@ def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
-        if process.stdout is not None:
-            process.stdout.close()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
 
 
 def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(
@@ -4493,6 +4504,461 @@ def test_typed_postgres_seed_persists_the_accepted_source_and_world(
     assert applied and applied[0][1] is compiled
 
 
+def test_canonical_seed_retries_with_legacy_schema_visibility_on_pinned_prefix_conflict(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness import certification
+    from fi.alk.harness.compile import postgres as compiler
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR
+
+    def cart_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest="sha256:" + "d" * 64,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = cart_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = cart_model("nextval('public.cart_items_id_seq'::regclass)")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(pre_pin.model_dump_json())
+    world = WorldIR.create(source_model_fingerprint=pre_pin.fingerprint, tables=())
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    connect_kwargs: list[dict[str, Any]] = []
+    inspect_flags: list[bool] = []
+    applied = []
+
+    def fake_connect(**kwargs: Any):
+        connect_kwargs.append(kwargs)
+        return nullcontext(object())
+
+    def fake_inspect(_conn, *, include_schema_in_search_path: bool = False, **_kwargs):
+        inspect_flags.append(include_schema_in_search_path)
+        return pre_pin if include_schema_in_search_path else post_pin
+
+    monkeypatch.setitem(
+        sys.modules, "psycopg", types.SimpleNamespace(connect=fake_connect)
+    )
+    monkeypatch.setattr(schema, "inspect_postgres", fake_inspect)
+    monkeypatch.setattr(
+        compiler,
+        "apply_postgres",
+        lambda _connection, compiled: applied.append(compiled),
+    )
+
+    artifact_root = tmp_path / "artifacts"
+    pr.apply_postgres_world_ir(
+        seed / "world-ir.json",
+        port=14000,
+        dbname="baseline",
+        credentials=pr.EngineCredentials(username="harness", password="pw"),
+        source_digest=pre_pin.source_digest,
+        artifact_root=artifact_root,
+    )
+
+    assert connect_kwargs[0]["autocommit"] is True
+    assert inspect_flags == [False, True]
+    assert applied[0].source_schema_hash == pre_pin.fingerprint
+    store = certification.GenericHarnessArtifactStore(artifact_root)
+    assert store.read_source_model() == pre_pin
+
+
+def test_canonical_seed_retries_on_fingerprint_mismatch_when_source_model_has_no_tables(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness import certification
+    from fi.alk.harness.compile import postgres as compiler
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR
+
+    digest = "sha256:" + "e" * 64
+    code_only = SourceModel.create(source_digest=digest, engine="none")
+
+    def state_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest=digest,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = state_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = state_model("nextval('public.cart_items_id_seq'::regclass)")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(code_only.model_dump_json())
+    world = WorldIR.create(source_model_fingerprint=pre_pin.fingerprint, tables=())
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    inspect_flags: list[bool] = []
+    applied = []
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+
+    def fake_inspect(_conn, *, include_schema_in_search_path: bool = False, **_kwargs):
+        inspect_flags.append(include_schema_in_search_path)
+        return pre_pin if include_schema_in_search_path else post_pin
+
+    monkeypatch.setattr(schema, "inspect_postgres", fake_inspect)
+    monkeypatch.setattr(
+        compiler,
+        "apply_postgres",
+        lambda _connection, compiled: applied.append(compiled),
+    )
+
+    artifact_root = tmp_path / "artifacts"
+    pr.apply_postgres_world_ir(
+        seed / "world-ir.json",
+        port=14000,
+        dbname="baseline",
+        credentials=pr.EngineCredentials(username="harness", password="pw"),
+        source_digest=digest,
+        artifact_root=artifact_root,
+    )
+
+    assert inspect_flags == [False, True]
+    assert applied[0].source_schema_hash == pre_pin.fingerprint
+    store = certification.GenericHarnessArtifactStore(artifact_root)
+    assert store.read_source_model() == pre_pin
+
+
+def test_sqlite_seed_retries_with_legacy_schema_visibility_on_pinned_prefix_conflict(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+    from contextlib import nullcontext
+
+    from fi.alk.harness.compile import postgres as compiler
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_import import sqlite as sqlite_import
+    from fi.alk.harness.world_ir import WorldIR
+
+    def cart_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest="sha256:" + "f" * 64,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = cart_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = cart_model("nextval('public.cart_items_id_seq'::regclass)")
+    world_path = tmp_path / "world.sqlite"
+    with sqlite3.connect(world_path):
+        pass
+    (tmp_path / "source-model.json").write_text(pre_pin.model_dump_json())
+
+    inspect_flags: list[bool] = []
+    applied = []
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+
+    def fake_inspect(_conn, *, include_schema_in_search_path: bool = False, **_kwargs):
+        inspect_flags.append(include_schema_in_search_path)
+        return pre_pin if include_schema_in_search_path else post_pin
+
+    monkeypatch.setattr(schema, "inspect_postgres", fake_inspect)
+    monkeypatch.setattr(
+        sqlite_import,
+        "import_sqlite_world",
+        lambda _conn, src, **_k: types.SimpleNamespace(
+            world=WorldIR.create(source_model_fingerprint=src.fingerprint, tables=())
+        ),
+    )
+    monkeypatch.setattr(
+        compiler,
+        "apply_postgres",
+        lambda _connection, compiled: applied.append(compiled),
+    )
+
+    pr.apply_postgres_sqlite_world(
+        world_path,
+        port=14000,
+        dbname="baseline",
+        credentials=pr.EngineCredentials(username="harness", password="pw"),
+        source_digest=pre_pin.source_digest,
+    )
+
+    assert inspect_flags == [False, True]
+    assert applied[0].source_schema_hash == pre_pin.fingerprint
+
+
+def test_canonical_seed_does_not_retry_digest_conflict_and_preserves_drift_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR
+
+    digest = "sha256:" + "a" * 64
+    recorded = SourceModel.create(
+        source_digest=digest,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="cart_items",
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.INTEGER,
+                        native_type="bigint",
+                        nullable=False,
+                        has_default=False,
+                    ),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+    drifted = SourceModel.create(
+        source_digest=digest,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="cart_items",
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.STRING,
+                        native_type="text",
+                        nullable=False,
+                        has_default=False,
+                    ),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(recorded.model_dump_json())
+    world = WorldIR.create(source_model_fingerprint=recorded.fingerprint, tables=())
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+
+    # 1. Digest conflict never retries with schema visibility.
+    digest_flags: list[bool] = []
+    monkeypatch.setattr(
+        schema,
+        "inspect_postgres",
+        lambda _conn, *, source_digest, include_schema_in_search_path=False, **_k: (
+            digest_flags.append(include_schema_in_search_path)
+            or SourceModel.create(source_digest=source_digest, engine="postgres")
+        ),
+    )
+    with pytest.raises(pr.GenericWorldSeedError, match="source_model_digest_conflict"):
+        pr.apply_postgres_world_ir(
+            seed / "world-ir.json",
+            port=14000,
+            dbname="baseline",
+            credentials=pr.EngineCredentials(username="harness", password="pw"),
+            source_digest="b" * 64,
+        )
+    assert digest_flags == [False]
+
+    # 2. Genuine column type drift retries once, still fails closed with Pass 1's conflict.
+    drift_flags: list[bool] = []
+    monkeypatch.setattr(
+        schema,
+        "inspect_postgres",
+        lambda _conn, *, include_schema_in_search_path=False, **_k: (
+            drift_flags.append(include_schema_in_search_path) or drifted
+        ),
+    )
+    with pytest.raises(pr.GenericWorldSeedError, match="source_model_conflict") as exc:
+        pr.apply_postgres_world_ir(
+            seed / "world-ir.json",
+            port=14000,
+            dbname="baseline",
+            credentials=pr.EngineCredentials(username="harness", password="pw"),
+            source_digest=digest,
+        )
+    assert drift_flags == [False, True]
+    assert exc.value.diagnostics[0].location.table == "cart_items"
+
+
+def test_canonical_seed_surfaces_legacy_validation_error_after_fingerprint_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+
+    from fi.alk.harness import certification
+    from fi.alk.harness.source_model import (
+        LogicalType,
+        SourceColumn,
+        SourceModel,
+        SourceTable,
+    )
+    from fi.alk.harness.source_schema import postgres as schema
+    from fi.alk.harness.world_ir import WorldIR, WorldRow, WorldTable, WorldValue
+
+    digest = "sha256:" + "1" * 64
+    code_only = SourceModel.create(source_digest=digest, engine="none")
+
+    def state_model(default_expr: str) -> SourceModel:
+        return SourceModel.create(
+            source_digest=digest,
+            engine="postgres",
+            tables=(
+                SourceTable(
+                    name="cart_items",
+                    columns=(
+                        SourceColumn(
+                            name="id",
+                            logical_type=LogicalType.INTEGER,
+                            native_type="bigint",
+                            nullable=False,
+                            has_default=True,
+                            default_expression=default_expr,
+                        ),
+                    ),
+                    primary_key=("id",),
+                ),
+            ),
+        )
+
+    pre_pin = state_model("nextval('cart_items_id_seq'::regclass)")
+    post_pin = state_model("nextval('public.cart_items_id_seq'::regclass)")
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "source-model.json").write_text(code_only.model_dump_json())
+    # Fingerprint matches pre_pin, but a row references a nonexistent column.
+    world = WorldIR.create(
+        source_model_fingerprint=pre_pin.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="cart_items",
+                rows=(
+                    WorldRow(
+                        identity="r1",
+                        values={
+                            "id": WorldValue.present(LogicalType.INTEGER, 1),
+                            "ghost": WorldValue.present(LogicalType.STRING, "x"),
+                        },
+                    ),
+                ),
+            ),
+        ),
+    )
+    (seed / "world-ir.json").write_text(world.model_dump_json())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psycopg",
+        types.SimpleNamespace(connect=lambda **_: nullcontext(object())),
+    )
+    monkeypatch.setattr(
+        schema,
+        "inspect_postgres",
+        lambda _conn, *, include_schema_in_search_path=False, **_k: (
+            pre_pin if include_schema_in_search_path else post_pin
+        ),
+    )
+
+    artifact_root = tmp_path / "artifacts"
+    with pytest.raises(pr.GenericWorldSeedError) as raised:
+        pr.apply_postgres_world_ir(
+            seed / "world-ir.json",
+            port=14000,
+            dbname="baseline",
+            credentials=pr.EngineCredentials(username="harness", password="pw"),
+            source_digest=digest,
+            artifact_root=artifact_root,
+        )
+
+    codes = [item.code for item in raised.value.diagnostics]
+    assert "unknown_column" in codes
+    assert "source_model_fingerprint_mismatch" not in codes
+    store = certification.GenericHarnessArtifactStore(artifact_root)
+    assert store.read_source_model() == pre_pin
+
+
 def test_apply_seed_file_requires_provenance_for_typed_world(tmp_path: Path) -> None:
     world = tmp_path / "world.sqlite"
     world.write_bytes(b"sqlite fixture")
@@ -4656,6 +5122,64 @@ def test_apply_seed_file_raises_seed_failed_on_nonzero_exit(tmp_path: Path) -> N
     assert excinfo.value.code == "seed_failed"
     assert excinfo.value.stage == "seed"
     assert "syntax error" in str(excinfo.value)
+
+
+def test_trigger_toggles_after_copy_rows_with_an_apostrophe_all_become_replica_switches(tmp_path: Path) -> None:
+    """A lone apostrophe in a COPY ... FROM stdin row (O'Brien) is data, not the start of a string: every toggle line
+    after its `\\.` is still rewritten, and a row that reads like a toggle line is kept as data."""
+    file = tmp_path / "seed.sql"
+    file.write_text(
+        "ALTER TABLE public.riders DISABLE TRIGGER ALL;\n"
+        "COPY public.riders (id, name) FROM stdin;\n"
+        "1\tO'Brien\n"
+        "\\.\n"
+        "ALTER TABLE public.riders ENABLE TRIGGER ALL;\n"
+        "ALTER TABLE public.trips DISABLE TRIGGER ALL;\n"
+        "COPY public.trips (note) FROM stdin;\n"
+        "ALTER TABLE public.trips ENABLE TRIGGER ALL;\n"
+        "\\.\n"
+        "ALTER TABLE public.trips ENABLE TRIGGER ALL;\n",
+        encoding="utf-8",
+    )
+
+    rewritten, changed = pr._without_trigger_toggles(file)
+
+    assert changed == 4
+    assert rewritten.read_text(encoding="utf-8").splitlines() == [
+        "SET session_replication_role = replica;  -- was: ALTER TABLE public.riders DISABLE TRIGGER ALL;",
+        "COPY public.riders (id, name) FROM stdin;",
+        "1\tO'Brien",
+        "\\.",
+        "SET session_replication_role = DEFAULT;  -- was: ALTER TABLE public.riders ENABLE TRIGGER ALL;",
+        "SET session_replication_role = replica;  -- was: ALTER TABLE public.trips DISABLE TRIGGER ALL;",
+        "COPY public.trips (note) FROM stdin;",
+        "ALTER TABLE public.trips ENABLE TRIGGER ALL;",
+        "\\.",
+        "SET session_replication_role = DEFAULT;  -- was: ALTER TABLE public.trips ENABLE TRIGGER ALL;",
+    ]
+
+
+def test_ownership_lines_after_copy_rows_with_an_apostrophe_are_still_left_out(tmp_path: Path) -> None:
+    file = tmp_path / "schema.sql"
+    file.write_text(
+        "COPY public.notes (body) FROM stdin;\n"
+        "don't\n"
+        "ALTER TABLE public.notes OWNER TO postgres;\n"
+        "\\.\n"
+        "ALTER TABLE public.notes OWNER TO postgres;\n",
+        encoding="utf-8",
+    )
+
+    filtered, skipped = pr._without_ownership(file)
+
+    assert skipped == 1
+    assert filtered.read_text(encoding="utf-8").splitlines() == [
+        "COPY public.notes (body) FROM stdin;",
+        "don't",
+        "ALTER TABLE public.notes OWNER TO postgres;",
+        "\\.",
+        "-- left out by the harness (ownership): ALTER TABLE public.notes OWNER TO postgres;",
+    ]
 
 
 def test_apply_seed_file_rabbitmq_import_failure_is_seed_failed(tmp_path: Path) -> None:
@@ -5436,6 +5960,7 @@ def test_world_clone_template_database_issues_terminate_drop_create_template(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
         "WHERE datname = 'w0' AND pid <> pg_backend_pid()",
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "alk_baseline_postgres"',
     ]
 
@@ -6843,6 +7368,41 @@ def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
     assert "OPENAI_BASE_URL" not in captured_envs[0]
 
 
+def test_lifecycle_target_secret_values_excludes_harness_secrets_and_preserves_missing_keys(
+    tmp_path: Path,
+) -> None:
+    provider, _, _, _ = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-key",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "BROWSERBASE_API_KEY": "browser_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    provider._context = types.SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-key")
+    )
+    filtered = provider._lifecycle_target_secret_values(
+        {
+            "OPENAI_API_KEY": "proxy-policy-key",
+            "VAPI_API_KEY": "",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        ("OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"),
+    )
+    assert filtered == {
+        "OPENAI_API_KEY": "proxy-policy-key",
+        "VAPI_API_KEY": "",
+        "BROWSERBASE_API_KEY": "",
+    }
+
+
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -8055,6 +8615,49 @@ def test_reset_transitions_ready_or_unhealthy_per_sentinel(tmp_path: Path) -> No
     assert runtime.state is pr.RuntimeState.READY
 
 
+def test_single_world_reset_restores_plain_agent_cwd(tmp_path: Path) -> None:
+    """with one world and an agent that declares no workspaces, config files,
+    directories or stdio tool servers, a reset (before the next trial, or before a same-world
+    retry) starts the agent from the sealed build output again. Edits, deletions and new files
+    from the previous attempt are gone, and the shared build tree is never touched."""
+    manifest = _manifest()
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "original.txt").write_text("original\n", encoding="utf-8")
+    (source / "delete-me.txt").write_text("delete me\n", encoding="utf-8")
+    provider = _sql_spy_provider(secrets_path=tmp_path / "secrets.json")
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=1,
+            require_declared_user=False,
+        )
+    )
+    runtime = runtimes[0]
+    build_copy = tmp_path / "build" / "agent" / "original.txt"
+    for _ in range(2):
+        agent = provider.agent_process(runtime)
+        assert agent is not None
+        cwd = agent.cwd
+        (cwd / "original.txt").write_text("edited by the previous trial\n", encoding="utf-8")
+        (cwd / "delete-me.txt").unlink()
+        (cwd / "previous-trial.txt").write_text("left behind\n", encoding="utf-8")
+
+        asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+        assert runtime.state is pr.RuntimeState.READY
+        restarted = provider.agent_process(runtime)
+        assert restarted is not None
+        assert (restarted.cwd / "original.txt").read_text(encoding="utf-8") == "original\n"
+        assert (restarted.cwd / "delete-me.txt").read_text(encoding="utf-8") == "delete me\n"
+        assert not (restarted.cwd / "previous-trial.txt").exists()
+        assert build_copy.read_text(encoding="utf-8") == "original\n"
+        assert (tmp_path / "build" / "agent" / "delete-me.txt").exists()
+        assert not (tmp_path / "build" / "agent" / "previous-trial.txt").exists()
+
+
 def test_ensure_world_mutates_the_same_environment_runtime_object_across_rebuilds(
     tmp_path: Path,
 ) -> None:
@@ -8996,6 +9599,84 @@ def test_spawn_managed_process_rabbitmq_conf_overwrites_a_datadir_copy_style_pre
     assert "stale content" not in conf_text
 
 
+def test_spawn_managed_process_rabbitmq_refuses_symlinked_enabled_plugins(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "queue"
+    data_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched", encoding="utf-8")
+    (data_dir / "enabled_plugins").symlink_to(target)
+    creds = pr.EngineCredentials(username="harness", password="pw")
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.spawn_managed_process(
+            _rabbitmq_process(),
+            port=15003,
+            data_dir=data_dir,
+            credentials=creds,
+            runner=lambda *a, **k: FakeHandle(),
+            sync_run=_fake_sync_run,
+        )
+
+    assert excinfo.value.stage == "spawn"
+    assert excinfo.value.code == "spawn_failed"
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert (data_dir / "enabled_plugins").is_symlink()
+
+
+def test_spawn_managed_process_rabbitmq_refuses_symlinked_rabbitmq_conf(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "queue"
+    data_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched", encoding="utf-8")
+    (data_dir / "rabbitmq.conf").symlink_to(target)
+    creds = pr.EngineCredentials(username="harness", password="pw")
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.spawn_managed_process(
+            _rabbitmq_process(),
+            port=15003,
+            data_dir=data_dir,
+            credentials=creds,
+            runner=lambda *a, **k: FakeHandle(),
+            sync_run=_fake_sync_run,
+        )
+
+    assert excinfo.value.stage == "spawn"
+    assert excinfo.value.code == "spawn_failed"
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert (data_dir / "rabbitmq.conf").is_symlink()
+
+
+@pytest.mark.parametrize("filename", ["enabled_plugins", "rabbitmq.conf"])
+def test_spawn_managed_process_rabbitmq_refuses_hardlinked_config_files(
+    tmp_path: Path, filename: str
+) -> None:
+    data_dir = tmp_path / "queue"
+    data_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched", encoding="utf-8")
+    os.link(target, data_dir / filename)
+    creds = pr.EngineCredentials(username="harness", password="pw")
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.spawn_managed_process(
+            _rabbitmq_process(),
+            port=15003,
+            data_dir=data_dir,
+            credentials=creds,
+            runner=lambda *a, **k: FakeHandle(),
+            sync_run=_fake_sync_run,
+        )
+
+    assert excinfo.value.stage == "spawn"
+    assert excinfo.value.code == "spawn_failed"
+    assert target.read_text(encoding="utf-8") == "untouched"
+
+
 # --- Q2, p6-review-r3 (MAJOR): rabbitmq's mnesia data path must not depend on the node name -------
 
 
@@ -9192,7 +9873,8 @@ def test_close_terminates_in_reverse_topological_order(tmp_path: Path) -> None:
 
     def runner(argv, *, cwd, env, log_path, user=None, group=None):
         handle = FakeHandle()
-        name = Path(cwd).name
+        # The agent runs from its private copy, `worlds/w0/agent/runtime`.
+        name = Path(cwd).parent.name if Path(cwd).name == "runtime" else Path(cwd).name
 
         def recording_terminate(
             _name: str = name, _handle: FakeHandle = handle
@@ -11188,6 +11870,166 @@ def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(tmp_path: Pa
         assert (captured["world_dir"] / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
 
 
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "sitecustomize.py",
+        "simulation_mark_bootstrap.py",
+        "simulation_worker_events.py",
+        "simulation_measure.py",
+        "simulation_mark_node.cjs",
+    ],
+)
+def test_reset_does_not_write_hooks_through_symlinks(tmp_path: Path, hook: str) -> None:
+    # the agent's user owns world_dir and may leave a link where a hook was.
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
+    root = tmp_path / "root"
+    captured = _spawn(root, process, _EXPORT)
+    placed = captured["world_dir"] / hook
+    assert placed.is_file() and not placed.is_symlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "planted"
+    placed.unlink()
+    placed.symlink_to(target)
+
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        _spawn(root, process, _EXPORT)
+
+    assert raised.value.code == "spawn_failed"
+    assert not target.exists()
+    assert list(outside.iterdir()) == []
+
+
+def test_reset_reuses_existing_hook_files_unchanged(tmp_path: Path) -> None:
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
+    first = _spawn(tmp_path, process, _EXPORT)
+    hook = first["world_dir"] / "sitecustomize.py"
+    before = hook.stat()
+    _spawn(tmp_path, process, _EXPORT)
+    after = hook.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert after.st_mode & 0o777 == 0o444
+
+
+@pytest.mark.parametrize("swapped", ["data", "data/notes.txt"])
+def test_world_copy_refuses_build_entries_swapped_for_links(
+    tmp_path: Path, monkeypatch, swapped: str
+) -> None:
+    # the declared user owns the build tree and can swap an entry for a link while the
+    # harness copies it into a world; the copy must never follow that link.
+    build = tmp_path / "build"
+    (build / "workspace" / "data").mkdir(parents=True)
+    (build / "workspace" / "data" / "notes.txt").write_text("notes")
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "held.json").write_text("CANARY")
+    entry = build / "workspace" / swapped
+    parent = entry.parent
+    link_target = secret if swapped == "data" else secret / "held.json"
+    swaps: list[Path] = []
+
+    def swap_after_listing(listed) -> None:
+        if swaps:
+            return
+        if isinstance(listed, int):
+            info = os.fstat(listed)
+            matches = (info.st_dev, info.st_ino) == (
+                parent.stat().st_dev,
+                parent.stat().st_ino,
+            )
+        else:
+            matches = Path(listed) == parent
+        if matches:
+            entry.rename(tmp_path / "moved-away")
+            entry.symlink_to(link_target)
+            swaps.append(entry)
+
+    real_scandir, real_listdir = os.scandir, os.listdir
+
+    def scandir(path="."):
+        entries = list(real_scandir(path))
+        swap_after_listing(path)
+
+        class _Listing:
+            def __init__(self) -> None:
+                self._entries = iter(entries)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._entries)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def close(self) -> None:
+                pass
+
+        return _Listing()
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        swap_after_listing(path)
+        return names
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os, "listdir", listdir)
+    process = _source_process().model_copy(
+        update={"workspaces": {"project": "workspace"}}
+    )
+    calls: list[object] = []
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None):
+        calls.append(cwd)
+        return FakeHandle()
+
+    world_dir = tmp_path / "w0"
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr.spawn_source_process(
+            process,
+            build_dir=build,
+            world_dir=world_dir,
+            world_index=0,
+            port_plan=_solo_port_plan("svc"),
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            runner=runner,
+        )
+
+    assert swaps == [entry]
+    assert raised.value.code == "spawn_failed"
+    assert calls == []
+    assert not (world_dir / "runtime").exists()
+    for path in world_dir.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert b"CANARY" not in path.read_bytes()
+
+
+def test_world_copy_keeps_existing_links_and_skips_generated_folders(tmp_path: Path) -> None:
+    build = tmp_path / "build"
+    (build / "pkg" / "__pycache__").mkdir(parents=True)
+    (build / "pkg" / "__pycache__" / "x.pyc").write_bytes(b"x")
+    (build / "pkg" / "mod.py").write_text("print(1)")
+    (build / "pkg" / "mod.py").chmod(0o555)
+    (build / "node_modules").mkdir()
+    (build / "link").symlink_to("pkg/mod.py")
+    runtime = tmp_path / "runtime"
+
+    user_files.copy_tree(build, runtime, ignore=pr._IGNORED_GENERATED_SOURCE_DIRECTORIES)
+
+    assert (runtime / "pkg" / "mod.py").read_text() == "print(1)"
+    assert (runtime / "pkg" / "mod.py").stat().st_mode & 0o777 == 0o755
+    assert os.readlink(runtime / "link") == "pkg/mod.py"
+    assert not (runtime / "pkg" / "__pycache__").exists()
+    assert not (runtime / "node_modules").exists()
+
+
 def _hosted_job(secret_refs: dict[str, SecretRef]) -> HarnessJob:
     return HarnessJob(
         job_id="job-1",
@@ -12432,6 +13274,7 @@ def test_clone_world_database_points_a_copy_at_a_fresh_baseline_clone():
     assert runtime.endpoints["db"].address.endswith("/w0")
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "lane3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "lane3" TEMPLATE "baseline_t"',
     ]
 
@@ -12449,6 +13292,24 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
     assert asyncio.run(provider.clone_world_database(runtime, "lane0")) is None
     assert statements == []
+
+
+def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
+    assert provider.can_snapshot_world_database(runtime) is True
+    # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
+    provider._context.require_declared_user = True
+    assert provider.can_snapshot_world_database(runtime) is True
+
+    for strategies, shared in (
+        ([pr.BaselineStrategy.DATADIR_COPY], True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE] * 2, True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE], False),
+    ):
+        other_provider, other_runtime, _ = _clone_provider(strategies, shared=shared)
+        assert other_provider.can_snapshot_world_database(other_runtime) is False
+
+
 def test_build_failure_retains_redacted_output_and_late_error(tmp_path: Path) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     retained = []
@@ -13224,6 +14085,55 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
     assert not stale.exists()
 
 
+@pytest.mark.parametrize("engine,binary,package", [
+    ("postgres", "postgres", "postgresql"),
+    ("postgres", "initdb", "postgresql"),
+    ("redis", "redis-server", "redis"),
+    ("rabbitmq", "rabbitmq-server", "rabbitmq"),
+])
+def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypatch, engine, binary, package):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
+    # A host PostgreSQL install outside PATH would otherwise satisfy the check.
+    monkeypatch.setattr(pr, "_resolve_postgres_binary", lambda name: name)
+    process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    with pytest.raises(pr.ProcessRuntimeError) as caught:
+        _provision_one(provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path)
+    error = caught.value
+    assert error.code == "host_engine_binary_missing"
+    assert binary in str(error)
+    assert "brew install " + package in str(error)
+    assert "PATH" in str(error)
+    diagnostic, = error.diagnostics
+    assert diagnostic.code == error.code
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert not diagnostic.retryable
+
+
+def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_missing(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    from fi.alk.harness import process_runtime as runtime
+
+    command = [runtime.HARNESS_PYTHON, "server.py"]
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(tmp_path / "missing" / "python"))
+    assert runtime.harness_interpreter([runtime.HARNESS_PYTHON, "server.py"]) == [
+        sys.executable,
+        "server.py",
+    ]
+    present = tmp_path / "python"
+    present.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(present))
+    assert runtime.harness_interpreter([str(present), "server.py"]) == [str(present), "server.py"]
+    # Any other command is left exactly as sealed.
+    assert runtime.harness_interpreter(command[1:]) == ["server.py"]
+    assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
+
+
 def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(
     tmp_path: Path,
 ) -> None:
@@ -13470,3 +14380,849 @@ def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
     assert captured["env"]["ALK_WORLD_DOOR_MARK"] == metadata["world_door_mark"]
     assert metadata["world_door_mark"] == str(stale)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("content", [b"fixture-file-token\n", b"", b"\x00\xffbinary"])
+def test_spawn_source_process_rematerializes_generic_credential_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    from types import SimpleNamespace
+
+    mounted = tmp_path / "controller-only-token"
+    mounted.write_bytes(content)
+    mounted.chmod(0o600)
+    original_open = os.open
+
+    def open_mounted(path, *args, **kwargs):
+        if str(path) == "/run/futureagi/credential-TOKEN_FILE":
+            path = mounted
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_mounted)
+    user = SimpleNamespace(pw_uid=12345, pw_gid=12346)
+    owners = []
+    world = tmp_path / "world"
+    world.mkdir()
+    process = _source_process(secret_purposes=["target_provider"])
+    for _ in range(2):  # Reset rematerializes, including empty and binary files.
+        result = pr._materialize_process_secret_files(
+            process, injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
+            world_dir=world, resolved_user=user,
+            chown=lambda path, uid, gid: owners.append((Path(path), uid, gid)),
+        )
+        copied = Path(result["TOKEN_FILE"])
+        assert copied.is_relative_to(world)
+        assert copied.read_bytes() == content
+        assert copied.stat().st_mode & 0o777 == 0o600
+        assert copied.parent.stat().st_mode & 0o777 == 0o700
+        assert (copied, 12345, 12346) in owners
+        assert (copied.parent, 12345, 12346) in owners
+
+
+def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path: Path) -> None:
+    process = _source_process(secret_purposes=["target_provider"])
+    values = {"TOKEN_FILE": "/run/futureagi/simulator-secrets.json"}
+    assert pr._materialize_process_secret_files(
+        process, injected=values, world_dir=tmp_path, resolved_user=None,
+        chown=lambda *args: None,
+    ) == values
+
+
+def test_provision_reset_and_close_expose_and_clear_private_agent_log_path(
+    tmp_path: Path,
+) -> None:
+    def add_dispatch_env(body: dict[str, Any]) -> dict[str, Any]:
+        for process in body["processes"]:
+            if process["name"] == "agent":
+                process["environment"]["LIVEKIT_AGENT_NAME"] = "agent-w{{WORLD_INDEX}}"
+        return body
+
+    manifest = _manifest(add_dispatch_env)
+    source, bundle_dir = _provision_dirs(tmp_path)
+    seen_log_paths: list[Path] = []
+
+    class _RecordingHandle(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    def recording_runner(argv, *, cwd, env, log_path, **kwargs):
+        seen_log_paths.append(log_path)
+        return _RecordingHandle(log_path)
+
+    provider = _sql_spy_provider(
+        secrets_path=tmp_path / "secrets.json",
+        runner=recording_runner,
+    )
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=2,
+            require_declared_user=False,
+        )
+    )
+
+    # Public metadata stays clean while private _agent_log_path carries the exact spawner log_path.
+    assert [runtime.metadata for runtime in runtimes] == [
+        {"livekit_agent_name": "agent-w0"},
+        {"livekit_agent_name": "agent-w1"},
+    ]
+    assert runtimes[0]._agent_log_path in seen_log_paths
+    assert runtimes[1]._agent_log_path in seen_log_paths
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+    assert runtimes[1]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 1, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.reset(runtimes[0], work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path is None
+    assert runtimes[1]._agent_log_path is None
+
+
+def test_agent_log_path_for_prefers_unique_dispatch_handle_then_control_service(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest()
+    provider = pr.ProcessRuntimeProvider()
+    provider._manifest = manifest
+
+    class _WithLog(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    voice_log = tmp_path / "voice.log"
+    control_log = tmp_path / "agent.log"
+    handles = {
+        "agent": pr.SpawnedWorldProcess(
+            process_name="agent",
+            handle=_WithLog(control_log),
+            port=8001,
+            world_index=0,
+            dispatch_agent_name=None,
+        ),
+        "voice-worker": pr.SpawnedWorldProcess(
+            process_name="voice-worker",
+            handle=_WithLog(voice_log),
+            port=8002,
+            world_index=0,
+            dispatch_agent_name="voice-w0",
+        ),
+    }
+
+    assert provider._agent_log_path_for(0, handles) == voice_log
+
+    # Without a dispatched worker, falls back to control_service.
+    handles["voice-worker"].dispatch_agent_name = None
+    assert provider._agent_log_path_for(0, handles) == control_log
+
+
+def test_customer_subprocess_gets_customer_fi_secrets_and_never_controller_harness_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", "https://platform-obs.example")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-run-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-run-secret")
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform-run.example")
+    monkeypatch.setenv("FI_API_KEY", "ambient-controller-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "ambient-controller-fi-secret")
+    monkeypatch.setenv("FI_BASE_URL", "https://ambient-controller.invalid")
+
+    without_customer = _spawn(tmp_path / "no-customer-fi", _source_process(name="agent"))
+    for name in (
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_URL",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+    ):
+        assert name not in without_customer["env"]
+
+    selected = pr.select_process_secrets(
+        _source_process(name="agent", secret_purposes=[SecretPurpose.TARGET_PROVIDER]),
+        secret_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+            "HARNESS_OBSERVABILITY_API_KEY": "platform-obs-key",
+        },
+        secret_purposes={
+            "FI_API_KEY": "target_provider",
+            "FI_SECRET_KEY": "target_provider",
+            "FI_BASE_URL": "target_provider",
+            "HARNESS_OBSERVABILITY_API_KEY": "simulator_provider",
+        },
+    )
+    assert selected == {
+        "FI_API_KEY": "customer-fi-key",
+        "FI_SECRET_KEY": "customer-fi-secret",
+        "FI_BASE_URL": "https://customer-fi.example",
+    }
+
+    with_customer = _spawn(
+        tmp_path / "with-customer-fi",
+        _source_process(name="agent", environment=selected),
+    )
+    assert with_customer["env"]["FI_API_KEY"] == "customer-fi-key"
+    assert with_customer["env"]["FI_SECRET_KEY"] == "customer-fi-secret"
+    assert with_customer["env"]["FI_BASE_URL"] == "https://customer-fi.example"
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in with_customer["env"]
+    assert "HARNESS_PLATFORM_API_KEY" not in with_customer["env"]
+
+
+def test_build_cache_oserror_maps_to_infrastructure_build_cache_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_files
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def boom(_build_dir: Path) -> dict[str, str]:
+        raise PermissionError("cache dir read-only")
+
+    monkeypatch.setattr(runtime_files, "prepare_runtime_environment", boom)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            _source_process(working_directory="."),
+            source_root=source,
+            build_root=build_root,
+            require_declared_user=False,
+        )
+
+    assert excinfo.value.stage == "build"
+    assert excinfo.value.code == "build_failed"
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_depends_on_timeout_splits_exited_dependency_source_vs_slow_running_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(_control("agent"))
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Slow-but-running dependency -> INFRASTRUCTURE / depends_on_timeout.
+    running_handle = FakeHandle("still starting...\n")
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", running_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 2. Exited dependency during readiness wait -> SOURCE / compose_dependency_exited.
+    exited_handle = FakeHandle("fatal: bad config\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as early_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert early_exc.value.domain is pr.FailureDomain.AGENT
+    assert early_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 3. Dependency exits with an observed exit code right at the probe timeout boundary.
+    class _ExitOnTimeoutHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("exited at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitOnTimeoutHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert timeout_exit_exc.value.code == "depends_on_timeout"
+    assert timeout_exit_exc.value.domain is pr.FailureDomain.AGENT
+    assert timeout_exit_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_wait_for_store_ready_stays_infrastructure_for_running_and_exited_handle(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                *body["readiness"],
+                {
+                    "capability": "database",
+                    "timeout_seconds": 0.05,
+                    "interval_seconds": 0.01,
+                },
+            ],
+        }
+    )
+    postgres = next(
+        proc for proc in manifest.processes if isinstance(proc, pr.ManagedProcess)
+    )
+    ctx = _spawn_context(
+        manifest,
+        bundle_dir=tmp_path,
+        prober=lambda **kwargs: False,
+        work_directory=tmp_path,
+    )
+
+    # Running but slow -> INFRASTRUCTURE / depends_on_timeout.
+    running = FakeHandle()
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=running,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited kit-managed store -> still INFRASTRUCTURE / depends_on_timeout (never blames user).
+    class _ExitedStoreHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("FATAL: invalid config\n")
+            self.terminated = True
+
+        def exit_code(self) -> int | None:
+            return 1
+
+    ticks2 = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=_ExitedStoreHandle(),
+            clock=lambda: ticks2["t"],
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_started_check_timeout_splits_exited_dependency_vs_slow_running() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    body["processes"][2],
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # Slow-but-running -> INFRASTRUCTURE / depends_on_timeout.
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", FakeHandle("booting\n"), 15001, 0),
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited with observed exit code at timeout -> SOURCE / compose_dependency_exited.
+    class _ExitAtDeadlineHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("booting\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_deadline = _ExitAtDeadlineHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 1.0:
+            at_deadline.returncode = 2
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_deadline, 15001, 0),
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.AGENT
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_build_process_tree_classifies_npm_lockfile_and_python_version_failures(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from fi.alk.harness.diagnostics import DiagnosticLocation, RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    # 1. npm ci EUSAGE out-of-sync lockfile -> NPM_LOCKFILE_OUT_OF_SYNC.
+    node_src = tmp_path / "node_src"
+    node_src.mkdir()
+    (node_src / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def fake_npm_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr=(
+                "npm error code EUSAGE\n"
+                "npm error `npm ci` can only install packages when your package.json and "
+                "package-lock.json are in sync.\n"
+            ),
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as npm_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["npm", "ci"]],
+            ),
+            source_root=node_src,
+            build_root=build_root,
+            run=fake_npm_fail,
+            require_declared_user=False,
+        )
+    assert npm_exc.value.code == "build_failed"
+    assert npm_exc.value.reason == FailureReason(
+        code=ReasonCode.NPM_LOCKFILE_OUT_OF_SYNC,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 2. Incompatible requires-python in pyproject.toml -> PYTHON_VERSION_UNSUPPORTED with line.
+    py_src = tmp_path / "py_src"
+    py_src.mkdir()
+    (py_src / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.9,<3.11"\n',
+        encoding="utf-8",
+    )
+
+    def fake_uv_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr="error: No interpreter found for Python >=3.9,<3.11\n",
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as py_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync"]],
+            ),
+            source_root=py_src,
+            build_root=tmp_path / "build2",
+            run=fake_uv_fail,
+            require_declared_user=False,
+        )
+    assert py_exc.value.code == "build_failed"
+    assert py_exc.value.reason == FailureReason(
+        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+        owner=RepairOwner.SOURCE,
+        evidence=(DiagnosticLocation(source_path="pyproject.toml", line=3),),
+    )
+
+
+def test_managed_dependency_exit_at_probe_timeout_stays_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                {
+                    "capability": "database",
+                    "timeout_seconds": 1,
+                    "interval_seconds": 0.5,
+                }
+            ],
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    class _ManagedExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__()
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    handle = _ManagedExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 1.0:
+            handle.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "postgres",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("postgres", handle, 15000, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_build_process_tree_shares_build_outputs_read_only_with_base_group(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import stat
+
+    from fi.alk.harness import privilege
+
+    source = tmp_path / "source"
+    source.mkdir(mode=0o700)
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "app.py").chmod(0o600)
+    source.chmod(0o700)
+
+    def fake_build_step(step, *, cwd, **kwargs):
+        venv_bin = Path(cwd) / ".venv" / "bin"
+        venv_bin.mkdir(parents=True, mode=0o700)
+        (Path(cwd) / ".venv").chmod(0o700)
+        venv_bin.chmod(0o700)
+        script = venv_bin / "tool"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o700)
+        pkg_file = Path(cwd) / ".venv" / "pkg.py"
+        pkg_file.write_text("X = 1\n", encoding="utf-8")
+        pkg_file.chmod(0o600)
+        return subprocess.CompletedProcess(step, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
+    build_dir = pr.build_process_tree(
+        _source_process(
+            working_directory=".",
+            build_commands=[["fake-install"]],
+        ),
+        source_root=source,
+        build_root=tmp_path / "build",
+        run=fake_build_step,
+        user_resolver=lambda name: types.SimpleNamespace(
+            pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(tmp_path / "home")
+        ),
+        require_declared_user=True,
+        chown=lambda *a, **k: None,
+    )
+
+    assert stat.S_IMODE(build_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "bin").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "bin" / "tool").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "pkg.py").stat().st_mode) == 0o640
+    assert stat.S_IMODE((build_dir / "app.py").stat().st_mode) == 0o640
+
+    # Under FIXED_USER isolation, share_tree_with_group is not invoked.
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.FIXED_USER)
+    fixed_build = pr.build_process_tree(
+        _source_process(
+            working_directory=".",
+            build_commands=[["fake-install"]],
+        ),
+        source_root=source,
+        build_root=tmp_path / "build-fixed",
+        run=fake_build_step,
+        user_resolver=lambda name: types.SimpleNamespace(
+            pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(tmp_path / "home")
+        ),
+        require_declared_user=True,
+        chown=lambda *a, **k: None,
+    )
+    assert stat.S_IMODE((fixed_build / ".venv").stat().st_mode) == 0o700
+
+
+def test_bundle_origin_world_door_exit_and_timeout_report_infrastructure_not_compose() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "name": "world-door",
+                        "user": "svc-door",
+                        "source_origin": "bundle",
+                        "environment": {
+                            **body["processes"][1]["environment"],
+                            "PORT": "{{PORT_world-door}}",
+                        },
+                    },
+                    {
+                        **body["processes"][2],
+                        "depends_on": ["postgres", "world-door"],
+                    },
+                ],
+                "capabilities": {
+                    **body["capabilities"],
+                    "tools": {
+                        **body["capabilities"]["tools"],
+                        "service": "world-door",
+                    },
+                },
+                "readiness": [
+                    {
+                        "capability": "tools",
+                        "path": "/health",
+                        "timeout_seconds": 5,
+                        "interval_seconds": 1,
+                    }
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Bundle-origin world-door exits before readiness probe passes -> INFRASTRUCTURE, reason=None.
+    exited_handle = FakeHandle("PermissionError: server.py\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "world-door",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("world-door", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert exit_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exit_exc.value.reason is None
+
+    # 2. Bundle-origin world-door exits at probe timeout boundary -> INFRASTRUCTURE / DEPENDS_ON_TIMEOUT.
+    class _ExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("door died at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "world-door",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("world-door", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert timeout_exc.value.code == "depends_on_timeout"
+    assert timeout_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert timeout_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 3. Same guarantee for started_check exit and timeout on a bundle-origin process.
+    started_manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "name": "world-door",
+                        "user": "svc-door",
+                        "source_origin": "bundle",
+                        "environment": {
+                            **body["processes"][1]["environment"],
+                            "PORT": "{{PORT_world-door}}",
+                        },
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    {
+                        **body["processes"][2],
+                        "depends_on": ["postgres", "world-door"],
+                    },
+                ],
+                "capabilities": {
+                    **body["capabilities"],
+                    "tools": {
+                        **body["capabilities"]["tools"],
+                        "service": "world-door",
+                    },
+                },
+            }
+        )
+    )
+    started_plan = pr.plan_ports(started_manifest, instances=1)
+
+    exited_started = FakeHandle("door crash\n")
+    exited_started.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as started_exit_exc:
+        pr.wait_for_dependency(
+            started_manifest,
+            "world-door",
+            world_index=0,
+            port_plan=started_plan,
+            spawned=pr.SpawnedWorldProcess("world-door", exited_started, 15001, 0),
+            sleep=lambda _s: None,
+        )
+    assert started_exit_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert started_exit_exc.value.reason is None
+
+    at_started_timeout = _ExitAtDeadline()
+    ticks2 = {"t": 0.0}
+
+    def _clock2() -> float:
+        if ticks2["t"] >= 1.0:
+            at_started_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as started_timeout_exc:
+        pr.wait_for_dependency(
+            started_manifest,
+            "world-door",
+            world_index=0,
+            port_plan=started_plan,
+            spawned=pr.SpawnedWorldProcess("world-door", at_started_timeout, 15001, 0),
+            clock=_clock2,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert started_timeout_exc.value.code == "depends_on_timeout"
+    assert started_timeout_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert started_timeout_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )

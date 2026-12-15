@@ -40,7 +40,13 @@ from ..environment import (
     save_simulator_prompt,
     validate_simulator_prompt,
 )
+from ..handler_child import source_isolation_active
 from ..tools import schema
+from .handler_child import (
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
 from .snapshot import clear_covered_untestable_rules
 from .stores import Store, StoreError, resolve, supported
 from .stores.prove import prove_checks_bite, prove_store
@@ -218,6 +224,11 @@ def provision_tools(
         ),
     )
     async def write_store_ops(args: dict[str, Any]) -> dict[str, Any]:
+        if source_isolation_active():
+            return _err(
+                "Custom store ops cannot be compiled in-process in an isolated "
+                "authoring session. Use a built-in store engine instead."
+            )
         from .stores.written import register_written
 
         try:
@@ -530,9 +541,15 @@ def _checks(catalogue: Any) -> dict[str, Any]:
 
 def _compiled(one: Any) -> Any:
     def run(store: Store) -> str | None:
-        namespace: dict[str, Any] = {}
-        exec(compile(one.check, f"<check:{one.name}>", "exec"), namespace)  # nosec B102
-        return namespace["check"](store, [])
+        namespace: dict[str, Any] = {"__builtins__": guarded_builtins()}
+        with track_interrupt() as interrupted:
+            try:
+                exec(compile(one.check, f"<check:{one.name}>", "exec"), namespace)  # nosec B102
+                return namespace["check"](store, [])
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
 
     return run
 

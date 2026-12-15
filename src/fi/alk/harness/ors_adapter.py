@@ -34,6 +34,7 @@ What the spec gives us, and what it does not:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -62,6 +63,8 @@ SESSION_IDLE_ENV = "ALK_RL_SESSION_IDLE_SECONDS"
 EXPIRED_REMEMBERED = 1024
 # Responses above this are split across `chunk` events before `end`.
 CHUNK_BYTES = 4096
+
+logger = logging.getLogger(__name__)
 
 # Our extension, named so it is obviously not the standard's.
 GRADING_FIELD = "futureagi_grading"
@@ -140,6 +143,8 @@ class Session:
     results: dict[str, str] = field(default_factory=dict)
     # What each task_id asked for (tool and arguments), so a reused id that asks for something else is a conflict.
     requests: dict[str, str] = field(default_factory=dict)
+    # Snapshot of `/episode_log` captured when the terminal grade lands so `/episode_log` still serves after `/delete`.
+    episode_log_snapshot: dict[str, Any] | None = None
     # What takes turns on this session: a create (which leases a world), a terminal grade and every way the session
     # ends. One at a time, so an episode is opened once, never torn down mid-grade, and given back exactly once.
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -541,6 +546,56 @@ def ping(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"status": "ok"}
 
 
+def _read_episode_log(episode: Episode) -> dict[str, Any]:
+    door = getattr(episode, "door", None)
+    cached = getattr(door, "episode_log_snapshot", None)
+    if isinstance(cached, Mapping):
+        return dict(cached)
+    log = getattr(door, "log", None)
+    if log is None:
+        log = getattr(getattr(door, "door", None), "log", None)
+    rows = (
+        [dict(row) if isinstance(row, Mapping) else row for row in log.rows()]
+        if log is not None and hasattr(log, "rows")
+        else []
+    )
+    out: dict[str, Any] = {"rows": rows}
+    reasons = getattr(door, "sub_goal_reasons", None)
+    if isinstance(reasons, Mapping):
+        out["sub_goal_reasons"] = dict(reasons)
+    return out
+
+
+def snapshot_episode_log(episode: Episode) -> dict[str, Any]:
+    """Read `/episode_log` safely for terminal-time snapshots, never failing the terminal call."""
+    try:
+        return _read_episode_log(episode)
+    except Exception:
+        logger.exception(
+            "failed to snapshot episode log for %s",
+            getattr(episode, "episode_id", None),
+        )
+        out: dict[str, Any] = {"rows": []}
+        reasons = getattr(getattr(episode, "door", None), "sub_goal_reasons", None)
+        if isinstance(reasons, Mapping):
+            out["sub_goal_reasons"] = dict(reasons)
+        return out
+
+
+def episode_log(store: SessionStore, sid: str | None) -> dict[str, Any]:
+    """`/episode_log`: the episode's action-log rows (and train-only failure reasons), even after `/delete`."""
+    if not sid:
+        raise OrsError(400, "missing X-Session-ID header")
+    session = store.get(sid)
+    if session is None or session.idle(store.idle_seconds):
+        raise OrsError(404, "Active environment not found")
+    if session.episode_log_snapshot is not None:
+        return dict(session.episode_log_snapshot)
+    if session.deleted or session.episode is None:
+        raise OrsError(404, "Active environment not found")
+    return _read_episode_log(session.episode)
+
+
 def delete_episode(store: SessionStore, sid: str | None) -> dict[str, Any]:
     """`/delete`. Tears the episode down. Quietly 200 for a session it does not know.
 
@@ -853,6 +908,7 @@ def _finish(
     ended = episode.freeze().end_reason
     decision = grade(episode) or _UNGRADED
     session.finished = True
+    session.episode_log_snapshot = snapshot_episode_log(episode)
     return terminal_output(
         decision,
         blocks,

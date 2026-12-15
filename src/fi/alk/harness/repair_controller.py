@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from pydantic import (
@@ -16,6 +17,8 @@ from pydantic import (
 )
 
 from .diagnostics import HarnessDiagnostic, RepairOwner
+from .failure_reasons import FailureReason, ReasonCode, reason_of
+from .input_requests import InputPolicy, InputRequest, InputType, question_id
 from .job import HarnessStage
 
 
@@ -39,11 +42,22 @@ def is_chat_setup_investigation(diagnostics) -> bool:
 
 class RepairAction(str, Enum):
     CERTIFY = "certify"
+    ASK = "ask"
     RETRY_INFRASTRUCTURE = "retry_infrastructure"
     RECOMPILE = "recompile"
     PATCH_ENVIRONMENT = "patch_environment"
     PATCH_SCENARIOS = "patch_scenarios"
     REJECT = "reject"
+
+
+_NON_TERMINAL_ACTIONS = frozenset(
+    {
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.RECOMPILE,
+        RepairAction.PATCH_ENVIRONMENT,
+        RepairAction.PATCH_SCENARIOS,
+    }
+)
 
 
 class RepairPhase(str, Enum):
@@ -129,6 +143,7 @@ class RepairDecision(BaseModel):
     diagnostic_fingerprints: tuple[str, ...]
     repair_strategies: tuple[str, ...] = ()
     retry_after_seconds: float | None = Field(default=None, ge=0)
+    request: InputRequest | None = None
 
 
 class RepairOutcome(str, Enum):
@@ -176,8 +191,10 @@ class RepairController:
         budgets: RepairBudgets | None = None,
         *,
         rng: random.Random | None = None,
+        input_policy: InputPolicy | None = None,
     ) -> None:
         self.budgets = budgets or RepairBudgets()
+        self.input_policy = input_policy
         self._rng = rng or random.Random()
         self._compiler_candidates = 0
         self._runtime_patches = 0
@@ -188,6 +205,7 @@ class RepairController:
         self._repair_signatures: set[tuple[str, tuple[str, ...]]] = set()
         self._history: list[RepairDecision] = []
         self._results: list[RepairAttemptResult] = []
+        self._reopened: set[int] = set()
 
     @property
     def history(self) -> RepairHistory:
@@ -207,6 +225,7 @@ class RepairController:
         reason: str,
         diagnostics: tuple[HarnessDiagnostic, ...],
         retry_after_seconds: float | None = None,
+        request: InputRequest | None = None,
     ) -> RepairDecision:
         decision = RepairDecision(
             sequence=len(self._history) + 1,
@@ -226,9 +245,29 @@ class RepairController:
                 )
             ),
             retry_after_seconds=retry_after_seconds,
+            request=request,
         )
         self._history.append(decision)
         return decision
+
+    def reopen(self, sequence: int) -> None:
+        """Allow a terminal non-CERTIFY decision without a result yet to record a kit-adaptation result."""
+        if sequence < 1:
+            raise ValueError("repair_decision_sequence_unknown")
+        try:
+            decision = self._history[sequence - 1]
+        except IndexError as exc:
+            raise ValueError("repair_decision_sequence_unknown") from exc
+        if decision.sequence != sequence:
+            raise ValueError("repair_decision_sequence_unknown")
+        if (
+            decision.action is RepairAction.CERTIFY
+            or decision.action in _NON_TERMINAL_ACTIONS
+        ):
+            raise ValueError("only_terminal_decision_can_be_reopened")
+        if any(item.decision_sequence == sequence for item in self._results):
+            raise ValueError("repair_decision_result_already_recorded")
+        self._reopened.add(sequence)
 
     def record_result(
         self,
@@ -239,6 +278,8 @@ class RepairController:
     ) -> RepairAttemptResult:
         """Attach the immutable result of executing one selected repair action."""
 
+        if decision_sequence < 1:
+            raise ValueError("repair_decision_sequence_unknown")
         try:
             decision = self._history[decision_sequence - 1]
         except IndexError as exc:
@@ -247,17 +288,23 @@ class RepairController:
             raise ValueError("repair_decision_sequence_unknown")
         if any(item.decision_sequence == decision_sequence for item in self._results):
             raise ValueError("repair_decision_result_already_recorded")
-        if decision.action in {RepairAction.CERTIFY, RepairAction.REJECT}:
+        if decision.action is RepairAction.CERTIFY or (
+            decision.action is RepairAction.REJECT
+            and decision_sequence not in self._reopened
+        ):
             raise ValueError("terminal_repair_decision_has_no_execution_result")
         if (
             outcome is RepairOutcome.APPLIED
             and after_candidate_hash == decision.candidate_hash
-            and decision.action
-            in {
-                RepairAction.RECOMPILE,
-                RepairAction.PATCH_ENVIRONMENT,
-                RepairAction.PATCH_SCENARIOS,
-            }
+            and (
+                decision.action
+                in {
+                    RepairAction.RECOMPILE,
+                    RepairAction.PATCH_ENVIRONMENT,
+                    RepairAction.PATCH_SCENARIOS,
+                }
+                or decision_sequence in self._reopened
+            )
         ):
             outcome = RepairOutcome.NO_MATERIAL_CHANGE
         result = RepairAttemptResult(
@@ -271,7 +318,14 @@ class RepairController:
         self._results.append(result)
         return result
 
-    def decide(self, observation: CandidateObservation) -> RepairDecision:
+    def decide(
+        self,
+        observation: CandidateObservation,
+        *,
+        error: BaseException | None = None,
+        reason: FailureReason | None = None,
+        source: Path | None = None,
+    ) -> RepairDecision:
         diagnostics = tuple(
             sorted(
                 observation.diagnostics,
@@ -285,6 +339,37 @@ class RepairController:
                 "candidate passed validation",
                 diagnostics,
             )
+
+        resolved_reason = (
+            reason
+            if reason is not None
+            else (reason_of(error) if error is not None else None)
+        )
+        if self.input_policy is not None and resolved_reason is not None:
+            req = self.input_policy.question_for(resolved_reason, source=source)
+            if req is not None:
+                return self._decision(
+                    observation,
+                    RepairAction.ASK,
+                    f"awaiting typed user input: {req.question_id}",
+                    diagnostics,
+                    request=req,
+                )
+            if (
+                self.input_policy.enabled
+                and resolved_reason.code is ReasonCode.RUNTIME_ENV_VAR_MISSING
+                and resolved_reason.candidates
+                and question_id(
+                    InputType.SUPPLY_MISSING_ENV_VAR, resolved_reason.candidates[0]
+                )
+                in self.input_policy.answered
+            ):
+                return self._decision(
+                    observation,
+                    RepairAction.REJECT,
+                    "supplied environment variable is still missing at runtime",
+                    diagnostics,
+                )
 
         if (
             observation.phase is RepairPhase.ENVIRONMENT

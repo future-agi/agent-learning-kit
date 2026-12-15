@@ -86,6 +86,112 @@ def _turn(adapter, text: str = "hi") -> str:
     return adapter._invoke({"new_message": {"content": text}})["content"]
 
 
+REAL_CONTEXT_GRAPH = '''
+from dataclasses import dataclass, field
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.runtime import Runtime
+
+@dataclass
+class Context:
+    model: str = "source-default-model"
+    calls: list = field(default_factory=list)
+
+async def call_model(state, runtime: Runtime[Context]):
+    runtime.context.calls.append("call")
+    return {"messages": [{"role": "assistant", "content":
+        f"{runtime.context.model}:{len(runtime.context.calls)}"}]}
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("call_model", call_model)
+builder.add_edge(START, "call_model")
+builder.add_edge("call_model", END)
+graph = builder.compile()
+'''
+
+
+def test_declared_context_defaults_reach_real_langgraph_and_are_fresh_each_turn(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH)
+
+    assert _turn(adapter) == "source-default-model:1"
+    assert _turn(adapter) == "source-default-model:1"
+    assert adapter._invoke({"thread_id": "another", "new_message": {"content": "hi"}}) == {
+        "content": "source-default-model:1"
+    }
+
+
+@pytest.mark.parametrize("binding", ["with_retry()", "bind()", "with_config(tags=['source'])"])
+def test_declared_context_defaults_reach_wrapped_langgraph(load, binding):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH + f"\ngraph = graph.{binding}\n")
+
+    assert _turn(adapter) == "source-default-model:1"
+
+
+def test_source_bound_context_is_preserved(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH + '\ngraph = graph.bind(context=Context(model="bound-model")).with_retry()\n')
+
+    assert _turn(adapter) == "bound-model:1"
+
+
+@pytest.mark.parametrize("schema_kind", ["dataclass", "pydantic"])
+def test_required_context_values_are_not_invented(load, schema_kind):
+    pytest.importorskip("langgraph")
+    source = REAL_CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str')
+    source = source.replace('    runtime.context.calls.append("call")', '''    if runtime.context is None:
+        return {"messages": [{"role": "assistant", "content": "anon"}]}
+    runtime.context.calls.append("call")''')
+    if schema_kind == "pydantic":
+        source = source.replace(
+            '@dataclass\nclass Context:',
+            'from pydantic import BaseModel\nclass Context(BaseModel):',
+        ).replace('calls: list = field(default_factory=list)', 'calls: list = []')
+    adapter = load(source)
+
+    assert _turn(adapter) == "anon"
+    assert _turn(adapter) == "anon"
+
+
+def test_context_constructor_failure_preserves_missing_context_and_is_checked_once(load):
+    pytest.importorskip("langgraph")
+    source = REAL_CONTEXT_GRAPH.replace('@dataclass', 'attempts = []\n\n@dataclass')
+    source = source.replace('async def call_model', '''    def __post_init__(self):
+        attempts.append("construct")
+        raise ValueError("source requires configuration")
+
+async def call_model''')
+    source = source.replace('    runtime.context.calls.append("call")', '''    assert runtime.context is None
+    return {"messages": [{"role": "assistant", "content": str(len(attempts))}]}
+    runtime.context.calls.append("call")''')
+    adapter = load(source)
+
+    assert _turn(adapter) == "1"
+    assert _turn(adapter) == "1"
+
+
+def test_pydantic_context_defaults_reach_real_langgraph(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH.replace(
+        '@dataclass\nclass Context:', 'from pydantic import BaseModel\nclass Context(BaseModel):'
+    ).replace('calls: list = field(default_factory=list)', 'calls: list = []'))
+
+    assert _turn(adapter) == "source-default-model:1"
+    assert _turn(adapter) == "source-default-model:1"
+
+
+def test_unrelated_runnable_context_schema_is_not_interpreted(load):
+    adapter = load('''
+class Graph:
+    context_schema = dict
+    async def ainvoke(self, state):
+        return {"final_report": "unchanged"}
+graph = Graph()
+''')
+
+    assert _turn(adapter) == "unchanged"
+
+
 BOUND_CLIENT_GRAPH = """
 import asyncio
 
@@ -614,6 +720,45 @@ def test_close_refuses_to_run_on_the_adapters_own_loop(load) -> None:
         _turn(adapter)
 
 
+def test_a_block_list_reply_keeps_only_its_text(load) -> None:
+    adapter = load(
+        "class Message:\n"
+        "    content = [\n"
+        "        {'type': 'thinking', 'thinking': 'hmm', 'signature': 'sig-abc'},\n"
+        "        {'type': 'text', 'text': 'The status '},\n"
+        "        {'type': 'text', 'text': 'is complete.'},\n"
+        "    ]\n"
+        "class Graph:\n"
+        "    async def ainvoke(self, state):\n"
+        "        return {'messages': [Message()]}\n"
+        "graph = Graph()\n",
+        name="text_graph",
+    )
+    assert adapter._invoke({"new_message": {"content": "hi"}}) == {
+        "content": "The status is complete."
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["[]", "[{'type': 'thinking', 'thinking': 'hmm', 'signature': 'sig-abc'}]", "''"],
+    ids=["empty-list", "only-thinking", "empty-string"],
+)
+def test_a_reply_with_no_text_is_an_empty_answer_whatever_its_form(
+    load, content
+) -> None:
+    adapter = load(
+        "class Message:\n"
+        f"    content = {content}\n"
+        "class Graph:\n"
+        "    async def ainvoke(self, state):\n"
+        "        return {'messages': [Message()]}\n"
+        "graph = Graph()\n",
+        name="empty_graph",
+    )
+    assert adapter._invoke({"new_message": {"content": "hi"}}) == {"content": ""}
+
+
 THREAD_GRAPH = """
 SEEN = []
 NO_CONFIG = "no config"
@@ -769,6 +914,147 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
         "content": "ok"
     }
     assert sys.modules["plain_graph.graph"].SEEN == [receives]
+
+
+@pytest.mark.parametrize(
+    "state, text",
+    [
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "content": "Let me check."},
+                    {"role": "tool", "content": "TOOL-OUTPUT status=shipped"},
+                ]
+            },
+            "Let me check.",
+        ),
+        ({"messages": [{"role": "user", "content": "CALLER-WORDS"}]}, ""),
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "content": "Let me check."},
+                    {"role": "user", "content": "CALLER-WORDS"},
+                ]
+            },
+            "",
+        ),
+        (
+            {
+                "messages": [
+                    {"role": "assistant", "content": "Let me check."},
+                    {"type": "tool", "content": [{"type": "text", "text": "TOOL-OUT"}]},
+                ]
+            },
+            "Let me check.",
+        ),
+        (
+            {
+                "final_report": "The report.",
+                "messages": [{"role": "tool", "content": "TOOL-OUTPUT"}],
+            },
+            "The report.",
+        ),
+    ],
+    ids=[
+        "ends-on-a-tool-message",
+        "only-the-callers-words",
+        "ends-on-the-callers-message",
+        "ends-on-a-tool-block-list",
+        "final-report-first",
+    ],
+)
+def test_a_graph_state_gives_its_last_agent_turn(load, state, text) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="state_graph",
+    )
+    assert adapter._response_text(state) == text
+
+
+_Q1 = {"role": "user", "content": "Q1"}
+_OLD = {"role": "assistant", "content": "A1-OLD-REPLY"}
+_Q2 = {"role": "user", "content": "Q2"}
+
+
+@pytest.mark.parametrize(
+    "messages, text",
+    [
+        ([_Q1, _OLD, _Q2], ""),
+        ([_Q1, _OLD, _Q2, {"role": "ai", "content": "NEW-REPLY"}], "NEW-REPLY"),
+        ([_Q1, {"role": "ai", "content": "Hello from ai"}], "Hello from ai"),
+        (
+            [
+                _Q1,
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "pay",
+                                "arguments": '{"card": "4111-TOOLARG"}',
+                            },
+                        }
+                    ],
+                },
+            ],
+            "",
+        ),
+        (
+            [
+                _Q1,
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "PRIVATE-THOUGHT", "thought": True},
+                        {"text": "visible"},
+                    ],
+                },
+            ],
+            "",
+        ),
+        (
+            [
+                _Q1,
+                {
+                    "role": "assistant",
+                    "content": {"answer": "A", "reasoning": "PRIVATE-REASONING"},
+                },
+            ],
+            "",
+        ),
+    ],
+    ids=[
+        "stopped-before-answering",
+        "ai-role-reply-after-an-older-one",
+        "ai-role-reply",
+        "tool-call-arguments-only",
+        "gemini-parts-with-a-thought",
+        "content-with-reasoning",
+    ],
+)
+def test_a_graph_state_sends_only_this_turns_readable_reply(
+    load, messages, text
+) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="turn_graph",
+    )
+    reply = adapter._response_text({"messages": messages})
+    assert reply == text
+    for private in ("A1-OLD-REPLY", "4111", "PRIVATE", "{"):
+        if private not in text:
+            assert private not in reply
+
+
+def test_a_graph_state_with_no_messages_is_still_refused(load) -> None:
+    adapter = load(
+        "class Graph:\n    async def ainvoke(self, state):\n        return {}\ngraph = Graph()\n",
+        name="empty_state_graph",
+    )
+    with pytest.raises(ValueError):
+        adapter._response_text({"messages": []})
 
 
 CONTEXT_GRAPH = """

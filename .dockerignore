@@ -17,4 +17,9 @@ __pycache__
 # uploading them makes the Daytona build time out.
 python
 typescript
-examples
+# pyproject.toml wheel force-include inputs stay in the context; the rest of examples/ does not.
+examples/*
+!examples/eval_suite.json
+!examples/run_manifest.json
+!examples/optimization_manifest.json
+!examples/redteam_manifest.json

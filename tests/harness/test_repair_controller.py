@@ -259,12 +259,16 @@ def test_chat_investigation_cannot_exceed_already_consumed_environment_budget():
     assert controller.decide(CandidateObservation(candidate_hash="second", phase=RepairPhase.ENVIRONMENT, diagnostics=(diagnostic,))).action is RepairAction.REJECT
 
 
-@pytest.mark.parametrize("code", ["external_service_unavailable", "chat_ingress_timeout"])
+@pytest.mark.parametrize(
+    "code", ["external_service_unavailable", "chat_ingress_timeout", "simulator_failed"]
+)
 def test_ingress_failure_retry_budget_is_stable_and_does_not_reauthor(code):
     controller = RepairController(RepairBudgets(infrastructure_retries_per_candidate=2))
     actions = [controller.decide(_observation("same-candidate", code)).action for _ in range(4)]
     assert actions == [RepairAction.RETRY_INFRASTRUCTURE, RepairAction.RETRY_INFRASTRUCTURE,
                        RepairAction.REJECT, RepairAction.REJECT]
+    assert controller.history.environment_patches_used == 0
+    assert controller.history.runtime_patches_used == 0
     assert controller.decide(_observation("changed-candidate", code)).action is RepairAction.RETRY_INFRASTRUCTURE
 
 

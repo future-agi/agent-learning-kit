@@ -51,8 +51,8 @@ from fi.alk.harness.seed_contract import (
     use_seed,
     with_record,
 )
+from fi.alk.harness.scenario_source import authored_agent_document
 from fi.alk.harness.understand import load
-from fi.alk.providers.agent import build_authored_agent
 
 FOLDER = "agents/a"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -308,11 +308,11 @@ def test_the_record_never_reaches_the_agent_document(tmp_path):
     saved = json.loads((reading / "contract.json").read_text(encoding="utf-8"))
     stored = {k: v for k, v in saved[RECORD_KEY].items() if k != "made_by"}
     assert stored == record_for(job)
-    contract = AgentContract.model_validate(saved).model_dump(mode="json")
+    contract = AgentContract.model_validate(saved).model_dump_json()
     framework = detect_framework(source / FOLDER, repo_root=source, package_dir=None)
-    assert json.loads(text)["agent"] == build_authored_agent(
-        contract, subfolder=FOLDER, framework=framework
-    )
+    assert json.loads(text)["agent"] == authored_agent_document(
+        contract, subfolder=FOLDER, framework=framework, source=source
+    )["agent"]
 
 
 @pytest.mark.parametrize(

@@ -41,6 +41,17 @@ _PR_CAP_AMBIENT_CLEAR_ALL = 4
 
 
 class IsolationMode(str, Enum):
+    """Process UID isolation mode for customer workloads.
+
+    OS-enforced separation that prevents a running agent process from replacing
+    staged startup hooks inside its world directory applies only under
+    ``PER_USER`` isolation. Under ``FIXED_USER`` (default on hosts without
+    per-user capabilities, including single-user containers), the harness and
+    child processes share one UID; the harness therefore re-verifies hook file
+    contents on spawn/reset and authenticates hook-written trace/mark records
+    with a per-start secret key.
+    """
+
     FIXED_USER = "fixed_user"
     PER_USER = "per_user"
 
@@ -169,6 +180,7 @@ def writable_harness_source(roots: list[Path] | None = None) -> list[str]:
     return found
 
 
+_PR_SET_DUMPABLE = 4
 _PR_SET_NO_NEW_PRIVS = 38
 
 
@@ -197,6 +209,16 @@ def _load_prctl():
 
 # Loaded once at import time in the parent so preexec_fn never calls dlopen after fork().
 _PRCTL_FN, _GET_ERRNO = _load_prctl()
+
+
+def disable_dumpable() -> bool:
+    """Set PR_SET_DUMPABLE=0 on Linux so same-UID child processes cannot read /proc/<pid>/environ or ptrace us."""
+    if _PRCTL_FN is None or _GET_ERRNO is None:
+        return False
+    if _PRCTL_FN(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        err = _GET_ERRNO()
+        raise OSError(err, os.strerror(err), "prctl(PR_SET_DUMPABLE)")
+    return True
 
 
 def set_no_new_privs() -> None:

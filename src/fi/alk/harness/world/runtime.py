@@ -21,12 +21,15 @@ import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
 # Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
 from .handler_child import agent_instance, call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
 from .handler_host import HandlerHostError
+
+if TYPE_CHECKING:
+    from ..handler_child import HandlerSession
 
 # The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
 # timeout with an unknown outcome is not a failure to retry blindly.
@@ -135,6 +138,8 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
         # The process that runs the handlers failed, not the handler: whatever the signature names, no refusal.
         return False
     classes = [base.__name__ for base in type(raised).__mro__]
+    if "AuthoredExit" in classes:
+        return False
     if "ToolError" in classes:
         return True
     # Submitted tools commonly use their own semantic exception type (for example
@@ -252,6 +257,7 @@ class Call:
     # A tool-trace file line's own mark: the framework hook or observer that wrote it, empty when the kit's tracer or
     # the agent wrote it.
     trace_mark: str = field(default="", compare=False)
+    call_execution_id: str = field(default="", compare=False)
 
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -358,9 +364,19 @@ def worker_events(
     return [event, {**event, "type": "returned", "at": call.ended_at, "status": status}]
 
 
-def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str, Any]:
+def trace_row(
+    call: Call,
+    workers: Mapping[str, str] | None = None,
+    *,
+    call_execution_id: str | None = None,
+) -> dict[str, Any]:
     """One call as the sealed tool trace keeps it, with who in the agent made it when the runtime said; `workers` as
     `worker_events` takes it."""
+    active_call_id = (
+        call_execution_id.strip()
+        if isinstance(call_execution_id, str) and call_execution_id.strip()
+        else (call.call_execution_id.strip() if isinstance(call.call_execution_id, str) else "")
+    )
     return {
         "name": call.name,
         "arguments": call.arguments,
@@ -369,6 +385,7 @@ def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str,
         "error": call.error,
         "refused": call.refused,
         "at": call.at,
+        **({"call_execution_id": active_call_id} if active_call_id else {}),
         **{
             key: getattr(call, key)
             for key in (
@@ -524,7 +541,9 @@ class GeneratedWorld(EnvironmentAdapter):
         self.answered_by_record = []
         self.state_object = copy.deepcopy(type(self).state_object)
         self.session: dict[str, Any] = {}
+        self.source_root = type(self).source_root
         self.source_subfolder = ""
+        self._source_child: HandlerSession | None = None
         self.database = str(database)
         # Where this agent's records live. Given rather than assumed, because the harness
         # writes statements in whatever the agent's own store speaks and they have to reach
@@ -538,8 +557,8 @@ class GeneratedWorld(EnvironmentAdapter):
         self.store.start()
         self.calls: list[Call] = []
         # Whether the handlers are the environment's own (a designed or released world) rather
-        # than bound to an agent's code: those run in the isolated child when
-        # ALK_HANDLER_ISOLATION is set (see `handler_host`).
+        # than bound to an agent's code: those run in the isolated child, in a user namespace
+        # unless ALK_HANDLER_ISOLATION says otherwise (see `handler_host`).
         self.isolated = False
 
     @property
@@ -557,6 +576,29 @@ class GeneratedWorld(EnvironmentAdapter):
                 "connection. Use the store, or put, change and drop."
             )
         return found
+
+    @property
+    def source_isolated(self) -> bool:
+        """Whether customer module imports and handlers run in the handler child."""
+        return self._source_child is not None
+
+    def enable_source_isolation(self) -> None:
+        """Route customer module imports, `adopt_state`, and bound handlers into the handler child."""
+        if self._source_child is None:
+            # Lazy import: handler_child imports world.runtime.
+            from ..handler_child import HandlerSession
+
+            self._source_child = HandlerSession(self.source_root, self.source_subfolder)
+        else:
+            self._source_child.configure(self.source_root, self.source_subfolder)
+
+    def load_state(self, module: str, called: str) -> Any:
+        """Load the agent's in-memory state object, via the handler child when source-isolated."""
+        if self._source_child is not None:
+            return self._source_child.load_state(module, called)
+        loaded = __import__(module, fromlist=[called])
+        factory = getattr(loaded, called)
+        return factory()
 
     def reach(self, source_root: str, subfolder: str = "") -> None:
         """Make the agent's own code importable, so a binding can call it rather than copy it.
@@ -582,6 +624,10 @@ class GeneratedWorld(EnvironmentAdapter):
         self.source_root = str(source_root or "")
         if subfolder:
             self.source_subfolder = subfolder
+        if self._source_child is not None:
+            # Customer import roots belong only to the handler child, never the service process's sys.path.
+            self._source_child.configure(self.source_root, self.source_subfolder)
+            return
         for path in reversed(import_paths(self.source_root, self.source_subfolder)):
             if path not in sys.path:
                 sys.path.insert(0, path)
@@ -706,33 +752,49 @@ class GeneratedWorld(EnvironmentAdapter):
         refused = record_refusal(self, name, args)
         if refused is not None:
             return self._record(refused)
-        try:
-            value = self._handle(name, args, Db(self.store, self.state_object, self.session))
-        except self.harness_faults:
-            raise
-        except Exception as raised:
-            self._kept = bool(getattr(raised, "keep_writes", False))
-            if _is_refusal(raised, self.refusal_signature):
+        from .handler_child import (
+            AUTHORED_EXCEPTIONS,
+            AuthoredExit,
+            should_propagate_authored_exception,
+            track_interrupt,
+        )
+
+        with track_interrupt() as interrupted:
+            try:
+                value = self._handle(name, args, Db(self.store, self.state_object, self.session))
+            except self.harness_faults:
+                raise
+            except AUTHORED_EXCEPTIONS as raised:
+                if should_propagate_authored_exception(
+                    raised, interrupted=interrupted()
+                ):
+                    raise
+                self._kept = bool(getattr(raised, "keep_writes", False))
+                if (
+                    isinstance(raised, Exception)
+                    and not isinstance(raised, AuthoredExit)
+                    and _is_refusal(raised, self.refusal_signature)
+                ):
+                    return self._record(
+                        Call(
+                            name=name,
+                            arguments=args,
+                            ok=False,
+                            refused=True,
+                            refusal_code="world_rule",
+                            error=str(raised),
+                        )
+                    )
+                # Our bug, not the agent's. Labelled differently so a run is never scored
+                # against a world that fell over.
                 return self._record(
                     Call(
                         name=name,
                         arguments=args,
                         ok=False,
-                        refused=True,
-                        refusal_code="world_rule",
-                        error=str(raised),
+                        error=f"{type(raised).__name__}: {raised}",
                     )
                 )
-            # Our bug, not the agent's. Labelled differently so a run is never scored
-            # against a world that fell over.
-            return self._record(
-                Call(
-                    name=name,
-                    arguments=args,
-                    ok=False,
-                    error=f"{type(raised).__name__}: {raised}",
-                )
-            )
         # A tool of the agent's own may refuse by returning rather than by raising, which is
         # ordinary in code that was never written to be tested. Recording that as a success
         # would hide exactly the behaviour worth measuring, so the agent's own convention
@@ -761,6 +823,12 @@ class GeneratedWorld(EnvironmentAdapter):
         mode = isolation_mode() if self.isolated else None
         if mode is not None:
             return run_handler(self.handlers[name], name, args, db, mode=mode)
+        if self._source_child is not None:
+            try:
+                return self._source_child.run(self.handlers[name], name, args, db)
+            finally:
+                if self.state_object is not None or db.state is not None:
+                    self.state_object = db.state
         return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)
 
     def _refused_by_value(self, value: Any) -> bool:
@@ -1010,7 +1078,11 @@ class GeneratedWorld(EnvironmentAdapter):
         return "This world holds:\n" + ("\n".join(lines) or "  nothing yet")
 
     def close(self) -> None:
-        self.store.close()
+        try:
+            if self._source_child is not None:
+                self._source_child.close()
+        finally:
+            self.store.close()
 
 
 @dataclass

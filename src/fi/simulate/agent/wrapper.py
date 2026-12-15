@@ -64,6 +64,7 @@ class AgentInput(BaseModel):
     events: List[SimulationEvent] = Field(default_factory=list)
     memory: Dict[str, Any] = Field(default_factory=dict)
     tools: List[Dict[str, Any]] = Field(default_factory=list)
+    variables: Dict[str, Any] = Field(default_factory=dict)
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 class AgentResponse(BaseModel):

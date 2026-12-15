@@ -20,7 +20,11 @@ from .events import CanonicalEvent
 from .failures import FailureStage, SimulationFailure
 from .plan import SimulationPlan
 from .planner import build_plan
-from .report import SimulationReport, SimulationTestCaseResult
+from .report import (
+    CASE_INDEX_METADATA_KEY,
+    SimulationReport,
+    SimulationTestCaseResult,
+)
 from .run import CleanupStatus, RunStatus
 from .spec import SimulationSpec
 
@@ -69,11 +73,15 @@ class SimulationRunner:
 
             async def _remember(index: int, legacy_case: Any) -> None:
                 try:
-                    finished.append(
-                        SimulationTestCaseResult.from_legacy_case(
-                            legacy_case, index=index, run_id=spec.run_id
-                        )
+                    kept = SimulationTestCaseResult.from_legacy_case(
+                        legacy_case, index=index, run_id=spec.run_id
                     )
+                    # Cases finish out of order, so the list position of a kept case
+                    # is not its dataset index. Save the index so the sink writes
+                    # the case to its own row, not to the row of whichever case
+                    # happened to finish first.
+                    kept.metadata[CASE_INDEX_METADATA_KEY] = index
+                    finished.append(kept)
                 except Exception as exc:  # noqa: BLE001 - never fail a case over bookkeeping
                     logger.warning(
                         "could not keep a finished case for the timeout path: %s", exc

@@ -44,6 +44,7 @@ _CHAT_ENV = frozenset(
         GOOGLE_ADK_APPROVAL_ENV,
         "ALK_HARNESS_MODEL",
         "ALK_HARNESS_THINKING",
+        "ALK_HARNESS_THINKING_LEVEL",
         "ALK_VERTEX_LOCATION",
         "ALK_CHAT_TARGET_TIMEOUT_SECONDS",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -303,6 +304,7 @@ async def main() -> None:
     from .chat_call_runner import HostedChatCallRunner
     from .hosted_agent import CONNECTOR as HOSTED_AGENT
     from .hosted_agent import HostedAgentCallRunner
+    from .http_chat_call_runner import HttpChatCallRunner
     from .job import HarnessJob
     from .retell_chat_call_runner import RetellChatCallRunner
 
@@ -347,12 +349,14 @@ async def main() -> None:
         runner_type = {
             "retell_chat": RetellChatCallRunner,
             HOSTED_AGENT: HostedAgentCallRunner,
-        }.get(job.agent.connector, HostedChatCallRunner)
+            "http": HttpChatCallRunner,
+            "chat_endpoint": HttpChatCallRunner,
+        }.get(job.agent.connector.lower(), HostedChatCallRunner)
         runtime = EnvironmentRuntime.model_validate(payload["runtime"])
         runtime._local_auth_values = dict(payload.get("local_auth_values", {}))
         runner = runner_type(collector, context)
         started = payload.get("start")
-        if isinstance(started, dict) and isinstance(runner, HostedChatCallRunner):
+        if isinstance(started, dict) and hasattr(runner, "started_before_setup"):
             runner.started_before_setup(runtime, started)
         outcome = await runner.run(
             SimpleNamespace(

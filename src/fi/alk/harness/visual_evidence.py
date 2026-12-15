@@ -31,8 +31,15 @@ logger = logging.getLogger(__name__)
 
 def _strip_url_secrets(url: str) -> str:
     """Strip userinfo, query string, and fragment from HTTP(S) URLs before storing in evidence."""
-    if not url or url.startswith("about:"):
-        return url
+    if not url:
+        return ""
+    if url == "about:blank":
+        return "about:blank"
+    if url.startswith("about:"):
+        safe_suffix = "".join(
+            ch for ch in url[6:38] if ch.isalnum() or ch in ("_", "-")
+        )
+        return f"about:{safe_suffix}" if safe_suffix else "about:blank"
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
@@ -426,6 +433,7 @@ class VisualRecorder:
         self._sampler_last_png: bytes | None = None
         self._sampler_last_at: float = 0.0
         self._last_non_sample_at: float = 0.0
+        self._remote_metadata: dict[str, Any] | None = None
 
     def set_desktop_capture(
         self, capture_fn: Callable[[], bytes | None] | None
@@ -433,6 +441,29 @@ class VisualRecorder:
         """Bind or clear a live desktop screenshot callable used by timed desktop frame sampling."""
         with self._lock:
             self._desktop_capture_fn = capture_fn
+
+    def set_remote_metadata(self, meta: Mapping[str, Any] | None) -> None:
+        """Store safe remote-browser provenance for timeline metadata (never secrets or ws_url)."""
+        allowed = ("provider", "session_id", "replay_ref", "context_mode")
+        with self._lock:
+            if meta is None:
+                self._remote_metadata = None
+            else:
+                sanitized: dict[str, Any] = {}
+                for key in allowed:
+                    val = meta.get(key)
+                    if val is None:
+                        continue
+                    if key == "replay_ref" and isinstance(val, str) and "://" in val:
+                        val = _strip_url_secrets(val)
+                    sanitized[key] = val
+                if (
+                    "session_id" not in sanitized
+                    and meta.get("remote_session_id") is not None
+                ):
+                    sanitized["session_id"] = meta["remote_session_id"]
+                self._remote_metadata = sanitized or None
+            self._flush_timeline_unlocked()
 
     @property
     def timeline_path(self) -> Path:
@@ -567,6 +598,11 @@ class VisualRecorder:
             **({"persona": self._persona} if self._persona is not None else {}),
             **({"surface": self._surface} if self._surface else {}),
             **({"viewport": self._viewport} if self._viewport else {}),
+            **(
+                {"remote_browser": dict(self._remote_metadata)}
+                if self._remote_metadata
+                else {}
+            ),
             "step_count": len(self._entries),
             "unique_frames": len(self._saved_hashes),
             "video": (vp.name if (vp := self.video_path) is not None else None),

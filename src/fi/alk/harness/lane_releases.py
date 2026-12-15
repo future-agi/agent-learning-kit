@@ -76,12 +76,13 @@ from .bundle_releases import (
     playable,
     speech_tool_name,
 )
-from .bundle_v2 import BundleV2Error, RuntimeKindV2, load_bundle_v2
+from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, RuntimeKindV2, load_bundle_v2
 from .catalogue import Catalogue, load_catalogue
 from .certification import GenericHarnessArtifactStore
 from .chat_call_runner import (
     _tools,
     chat_door,
+    coerced_arguments,
     handler_child_at,
     service_actions,
     tool_world,
@@ -94,7 +95,7 @@ from .hosted_entrypoint import ProcessWorldFactory
 from .hosted_scheduler import NoWorldsAvailable, WorldPool
 from .judge import judge_sub_goal
 from .live_proof import fresh_world, set_up
-from .ors_adapter import OrsError, ors_tools_response
+from .ors_adapter import OrsError, ors_tools_response, snapshot_episode_log
 from .process_runtime import (
     AgentProcess,
     EnvironmentRuntime,
@@ -384,10 +385,13 @@ class _LaneCatalogue:
         speaks: bool,
     ) -> None:
         typed = {one["name"]: one for one in _tools(contract)}
+        coerced = coerced_arguments(contract)
         names = [name for name in typed if drivable.get(name, "") is None]
         entries = {name: contract.entry_for(name) for name in names}
         published = [
-            PublicTool(name, typed[name]["description"], typed[name]["parameters"])
+            PublicTool(
+                name, typed[name]["description"], typed[name]["parameters"], coerced=coerced.get(name, frozenset())
+            )
             for name in names
         ]
         # A route is often named otherwise than its tool (`<tool>` -> `<resource>.get`): the door names a call by it.
@@ -496,7 +500,7 @@ class _LaneTrial(_Trial):
         secrets: Mapping[str, tuple[str, str]],
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, user_built=True, **kwargs)
         self._methods = methods
         self._secrets = secrets
         # The lane this trial's world is on: grading reads it only while it is still this episode's.
@@ -1249,6 +1253,7 @@ class LaneReleases(Served):
             )
         else:
             decision = grade_trial(episode, self._judge, self._joint_judge)
+        trial.episode_log_snapshot = snapshot_episode_log(episode)
         episode.close()
         return decision
 
@@ -1320,10 +1325,19 @@ def _published_tools_from(contract: AgentContract, drivable: Mapping[str, str | 
     }
 
 
+def certified_bundle(root: Path) -> Path:
+    """The sealed bundle the certificate under ``root`` is for. A build has it only as the copy its validation froze
+    (``generic-harness/certified-bundle``) until a later step copies that to ``environment-bundle``, so the frozen copy
+    is read when there is one, and ``environment-bundle`` otherwise."""
+    frozen = root / CERTIFICATIONS / "certified-bundle"
+    return frozen if (frozen / BUNDLE_V2_MANIFEST).is_file() else root / BUNDLE
+
+
 def rl_serve_payload(root: Path, drivable: Mapping[str, str | None]) -> dict[str, Any]:
     """Build the pre-session ``rl-serve.json`` payload from ``root`` and a live ``drivable`` map."""
-    manifest = load_bundle_v2(root / BUNDLE)
-    contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+    bundle = certified_bundle(root)
+    manifest = load_bundle_v2(bundle)
+    contract = AgentContract.model_validate_json((bundle / "contract.json").read_text(encoding="utf-8"))
     scenarios = {proof_key(one): one for one in load_scenarios(root)}
     proofs = load_shown_proofs(root)
     return {

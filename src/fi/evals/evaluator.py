@@ -8,18 +8,18 @@ from typing import Any, Dict, List, Optional, Union
 
 from requests import Response
 
-from fi.api.auth import APIKeyAuth, ResponseHandler
-from fi.api.types import HttpMethod, RequestConfig
+from fi._alk_internal.api.auth import APIKeyAuth, ResponseHandler
+from fi._alk_internal.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import (
+from fi._alk_internal.utils.errors import (
     EvaluationBadRequestError,
     EvaluationBatchDenied,
     EvaluationRefused,
     InvalidAuthError,
 )
-from fi.utils.routes import Routes
+from fi._alk_internal.utils.routes import Routes
 
 def _coerce_to_api_input(value: Any) -> Any:
     """Serialize rich native Python objects into API-supported input values."""
@@ -526,6 +526,8 @@ class Evaluator(APIKeyAuth):
                 timeout=self._default_timeout,
             ),
         )
+        if getattr(response, "status_code", 200) >= 400:
+            EvalInfoResponseHandler._handle_error(response)
 
         return response.json()
 
@@ -649,6 +651,8 @@ class Evaluator(APIKeyAuth):
                 timeout=self._default_timeout,
             ),
         )
+        if getattr(response, "status_code", 200) >= 400:
+            EvalInfoResponseHandler._handle_error(response)
         body = response.json() if hasattr(response, "json") else {}
         # Envelope: {"status": true, "result": {"eval_status": ..., "result": <body|str>}}
         payload = body.get("result") or {}
@@ -670,6 +674,8 @@ class Evaluator(APIKeyAuth):
                 model=raw_result.get("model"),
                 error_localizer_enabled=raw_result.get("error_localizer_enabled"),
                 error_localizer=raw_result.get("error_localizer"),
+                skipped_step=raw_result.get("skipped_step"),
+                refusal_code=raw_result.get("error_code") or raw_result.get("refusal_code"),
             )
             error_localizer = raw_result.get("error_localizer")
             error_message = raw_result.get("error_message") or error_message

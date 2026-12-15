@@ -931,42 +931,54 @@ class Guardrails:
         # Apply category thresholds
         processed_results = self._apply_thresholds(results)
 
-        # Count total distinct models/scanners that produced results.
-        # Models that didn't flag a category are implicit "pass" votes.
-        all_model_names = set(r.model for r in processed_results)
-        total_voters = len(all_model_names)
-
-        # Group results by category
-        category_results: Dict[str, List[GuardrailResult]] = {}
-        for result in processed_results:
-            if result.category not in category_results:
-                category_results[result.category] = []
-            category_results[result.category].append(result)
-
-        # Apply aggregation strategy
         blocked_categories: List[str] = list(scanner_block_categories)
         flagged_categories: List[str] = []
         # A refused check always blocks: no strategy, threshold or action lowers it.
-        if "refused" in category_results and "refused" not in blocked_categories:
+        if any(r.category == "refused" for r in processed_results) and "refused" not in blocked_categories:
             blocked_categories.append("refused")
 
-        for category, cat_results in category_results.items():
-            if category in ("safe", "empty", "error", "refused"):
-                continue
-            if category in scanner_block_categories:
-                continue
+        strategy = self._aggregation_strategy(self.config.aggregation)
+        backend_vote = strategy in (AggregationStrategy.ALL, AggregationStrategy.MAJORITY)
+        if backend_vote:
+            voters = set()
+            block_votes: List[GuardrailResult] = []
+            for result in processed_results:
+                scanner = result.model.startswith("scanner:")
+                # Every backend that returned a result counts once, an error too:
+                # an error is never a block vote, but must not shrink the quorum.
+                if not scanner:
+                    voters.add(result.model)
+                if result.passed or result.category in ("safe", "empty", "error", "refused"):
+                    continue
 
-            should_block = self._should_block(cat_results, total_voters)
+                # Scanners keep their own actions and do not vote in the backend quorum.
+                action = result.action if scanner else self._category_action(result.category)
+                if not scanner and action == "block":
+                    block_votes.append(result)
+                if action == "flag" and result.category not in flagged_categories:
+                    flagged_categories.append(result.category)
 
-            if should_block:
-                category_config = self.config.categories.get(category)
-                if category_config:
-                    if category_config.action == "block":
+            quorum = len(voters) if strategy is AggregationStrategy.ALL else len(voters) // 2 + 1
+            if block_votes and len({r.model for r in block_votes}) >= quorum:
+                for r in block_votes:
+                    if r.category not in blocked_categories:
+                        blocked_categories.append(r.category)
+            flagged_categories = [c for c in flagged_categories if c not in blocked_categories]
+        else:
+            category_results: Dict[str, List[GuardrailResult]] = {}
+            for result in processed_results:
+                category_results.setdefault(result.category, []).append(result)
+            for category, cat_results in category_results.items():
+                if category in ("safe", "empty", "error", "refused"):
+                    continue
+                if category in scanner_block_categories:
+                    continue
+                if self._should_block(cat_results, strategy):
+                    action = self._category_action(category)
+                    if action == "block":
                         blocked_categories.append(category)
-                    elif category_config.action == "flag":
+                    elif action == "flag":
                         flagged_categories.append(category)
-                else:
-                    blocked_categories.append(category)
 
         # Create response
         passed = len(blocked_categories) == 0
@@ -983,6 +995,11 @@ class Guardrails:
             # A scanner check that did not run still blocks when failing open: name it.
             error=self._scanner_error_names(results),
         )
+
+    def _category_action(self, category: str) -> str:
+        """Disabling a category threshold does not disable its action on a failed result."""
+        category_config = self.config.categories.get(category)
+        return category_config.action if category_config else "block"
 
     def _apply_thresholds(
         self,
@@ -1016,34 +1033,12 @@ class Guardrails:
             processed.append(result)
         return processed
 
-    def _should_block(self, cat_results: List[GuardrailResult], total_voters: int = 0) -> bool:
-        """
-        Determine if content should be blocked based on aggregation strategy.
-
-        Args:
-            cat_results: Results for a single category from all models.
-            total_voters: Total distinct models/scanners that ran.
-                Models that didn't flag this category are implicit passes.
-
-        Returns:
-            True if content should be blocked
-        """
-        if not cat_results:
-            return False
-
-        failed_count = sum(1 for r in cat_results if not r.passed)
-        # Use total_voters (all models that ran) as denominator, not just
-        # models that flagged this specific category. Models that returned
-        # "safe" instead are implicit passes for any category they didn't flag.
-        total_count = max(total_voters, len(cat_results))
-        strategy = self._aggregation_strategy(self.config.aggregation)
-
+    def _should_block(
+        self, results: List[GuardrailResult], strategy: AggregationStrategy
+    ) -> bool:
+        """Whether one category meets the ANY or WEIGHTED threshold."""
         if strategy is AggregationStrategy.ANY:
-            return failed_count > 0
-        elif strategy is AggregationStrategy.ALL:
-            return failed_count == total_count
-        elif strategy is AggregationStrategy.MAJORITY:
-            return failed_count > total_count / 2
+            return any(not r.passed for r in results)
         elif strategy is AggregationStrategy.WEIGHTED:
             weights = self.config.model_weights
             # Total weight includes ALL models that ran (from backends dict),
@@ -1052,17 +1047,17 @@ class Guardrails:
                 weights.get(m.value, 1.0) for m in self.backends
             )
             if total_weight == 0:
-                # Fallback: just use weights from cat_results
-                total_weight = sum(weights.get(r.model, 1.0) for r in cat_results)
+                # Fallback: just use weights from the category results
+                total_weight = sum(weights.get(r.model, 1.0) for r in results)
             if total_weight == 0:
                 return False
             failed_weight = 0.0
-            for r in cat_results:
+            for r in results:
                 if not r.passed:
                     failed_weight += weights.get(r.model, 1.0)
             return failed_weight > self.config.weighted_threshold * total_weight
         else:
-            return failed_count > 0
+            raise ValueError(f"unsupported aggregation strategy: {strategy!r}")
 
     def __repr__(self) -> str:
         models = [m.value for m in self.config.models]

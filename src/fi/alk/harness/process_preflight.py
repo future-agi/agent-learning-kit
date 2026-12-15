@@ -258,7 +258,6 @@ def preflight_bundle(
             manifest, secret_refs, policy_endpoint=policy_endpoint
         )  # 5
         _verify_provider_lifecycle(manifest)  # 5
-        _verify_provider_import(manifest)  # 5
         _verify_depends_on(manifest)  # 5
         _verify_engine_catalog(manifest)  # 5
         _verify_fixed_port_not_reserved(manifest)  # 5 / §2b
@@ -269,6 +268,7 @@ def preflight_bundle(
         _verify_reserved_names(bundle_dir, manifest)  # 5
         _verify_seed_files_on_disk_and_listed(bundle_dir, manifest, files)  # 5
 
+    _verify_provider_import(manifest)  # 5
     _verify_no_sql_store(manifest)  # 6
     _verify_resource_sanity(manifest, parallelism=parallelism)  # 7
 
@@ -578,11 +578,14 @@ def _verify_secret_purposes(
 ) -> None:
     """§2b: both directions, scoped to `target_provider` only — `source_checkout` and any other
     gateway-only purpose never crosses into the guest (§0 step 3) and has nothing to claim here."""
-    # Credentials only the harness holds: the simulator's, the trace exporter's, and the trainer's (RL path B).
+    # Credentials only the harness holds: the simulator's, the trace exporter's,
+    # the trainer's (RL path B), remote browser providers, and capture site logins.
     for purpose in (
         SecretPurpose.SIMULATOR_PROVIDER,
         SecretPurpose.OBSERVABILITY_EXPORT,
         SecretPurpose.POLICY_ENDPOINT,
+        SecretPurpose.BROWSER_PROVIDER,
+        SecretPurpose.TARGET_SITE_LOGIN,
     ):
         claimants = [
             process.name
@@ -627,8 +630,21 @@ def _verify_secret_purposes(
     )
     lifecycle = manifest.metadata.get("provider_lifecycle")
     lifecycle_required_secrets = (
-        lifecycle.get("required_secrets") if isinstance(lifecycle, dict) else None
-    ) or ()
+        lifecycle.get("required_secrets")
+        if isinstance(lifecycle, dict)
+        and isinstance(lifecycle.get("required_secrets"), (list, tuple))
+        else ()
+    )
+    for req_name in lifecycle_required_secrets:
+        if (
+            isinstance(req_name, str)
+            and req_name in secret_refs
+            and secret_refs[req_name] != SecretPurpose.TARGET_PROVIDER.value
+        ):
+            raise PreflightError(
+                "secret_purpose_forbidden",
+                f"provider_lifecycle.required_secrets may only reference target_provider secrets, not {req_name!r}",
+            )
     lifecycle_claims_target_provider = bool(lifecycle_required_secrets)
     lifecycle_requires_non_model_secret = any(
         not is_known_model_env_var(str(name)) for name in lifecycle_required_secrets
@@ -640,9 +656,25 @@ def _verify_secret_purposes(
     # Connect-only describes how the target is reached, not inherently who owns
     # the credentials. Provider APIs need a customer target-provider key, while
     # the phone connector dials with platform-owned telephony credentials.
-    connect_only_claims_target_provider = isinstance(connect_only, dict) and str(
-        connect_only.get("connector") or ""
-    ).lower() in {"vapi", "retell", "retell_chat", "livekit"}
+    connect_only_connector = (
+        str(connect_only.get("connector") or "").lower()
+        if isinstance(connect_only, dict)
+        else ""
+    )
+    connect_only_claims_target_provider = connect_only_connector in {
+        "vapi",
+        "retell",
+        "retell_chat",
+        "livekit",
+        "http",
+        "chat_endpoint",
+    }
+    connect_only_requires_target_provider = connect_only_connector in {
+        "vapi",
+        "retell",
+        "retell_chat",
+        "livekit",
+    }
     has_policy_endpoint = policy_endpoint or (
         SecretPurpose.POLICY_ENDPOINT.value in secret_refs.values()
     )
@@ -673,7 +705,7 @@ def _verify_secret_purposes(
             else lifecycle_claims_target_provider
         )
         or provider_import_claims_target_provider
-        or connect_only_claims_target_provider
+        or connect_only_requires_target_provider
     )
     if ref_has_target_provider and not guest_claims_target_provider:
         raise PreflightError(
@@ -734,19 +766,35 @@ def _verify_provider_import(manifest: EnvironmentBundleV2) -> None:
         )
     if spec.request_binding:
         # Only per-tool admission puts the world secret on the clone's tools, and the runner
-        # registers each call's token in the world's PostgreSQL.
+        # registers each call's token in the world's PostgreSQL or active-call file.
         if spec.admission != "per_tool":
             raise PreflightError(
                 "bundle_manifest_invalid",
                 "provider_import request_binding requires admission 'per_tool'",
             )
-        if not any(
+        has_postgres = any(
             item.protocol is CapabilityProtocol.POSTGRES
             for item in manifest.capabilities.values()
-        ):
+        )
+        public_process = next(
+            (
+                process
+                for process in manifest.processes
+                if isinstance(process, SourceProcess)
+                and process.name == capability.service
+            ),
+            None,
+        )
+        has_active_call_file = (
+            public_process is not None
+            and public_process.environment.get("ALK_BENCHMARK_ACTIVE_CALL_FILE")
+            == "{{WORLD_DIR}}/benchmark_active_call.json"
+        )
+        if not (has_postgres or has_active_call_file):
             raise PreflightError(
                 "capability_unresolved",
-                "provider_import request_binding requires a postgres capability",
+                "provider_import request_binding requires a postgres capability or "
+                "ALK_BENCHMARK_ACTIVE_CALL_FILE on the public capability service",
             )
 
 

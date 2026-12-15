@@ -28,6 +28,12 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .actors import Fault, Limits, PreRunSession, ScenarioActor, StartsWith
+from ..providers.agent import redact_strings
+from ..providers.secret_shapes import (
+    credential_in,
+    credential_in_check_code,
+    credential_named_arg_values_refusal,
+)
 from .catalogue import Catalogue
 from .simulator import variables_in
 
@@ -376,9 +382,6 @@ DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
         "verifiers": ("db", "guard"),
     },
 }
-_FORBIDDEN_START_URL_HOSTS = frozenset(
-    {"169.254.169.254", "metadata.google.internal", "metadata"}
-)
 
 
 class SurfaceInputFile(BaseModel):
@@ -442,7 +445,9 @@ class SurfaceTask(BaseModel):
     perturbation_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
     required_interactions: list[Literal["type", "click"]] = Field(default_factory=list)
     verifiers: list[
-        Literal["db", "dom", "file", "download", "network", "visual", "guard"]
+        Literal[
+            "db", "dom", "file", "download", "network", "visual", "guard", "web_judge"
+        ]
     ] = Field(default_factory=list)
     verifier_specs: list[dict[str, Any]] = Field(default_factory=list)
     milestones: list[dict[str, Any]] = Field(default_factory=list)
@@ -494,9 +499,19 @@ class SurfaceTask(BaseModel):
             raise ValueError(
                 f"surface_task.start_url {value!r} must be an absolute http(s):// URL with a host"
             )
-        if host in _FORBIDDEN_START_URL_HOSTS:
+        from .egress_proxy import LOOPBACK, is_forbidden_host_name, is_forbidden_ip
+
+        is_blocked_metadata = False
+        if host not in LOOPBACK and not host.endswith(".localhost"):
+            try:
+                is_blocked_metadata = is_forbidden_ip(host, allow_loopback=True)
+            except ValueError:
+                is_blocked_metadata = is_forbidden_host_name(
+                    host, include_non_public_suffixes=False
+                )
+        if is_blocked_metadata:
             raise ValueError(
-                f"surface_task.start_url {value!r} targets a blocked metadata host"
+                f"surface_task.start_url {value!r} targets a blocked private or metadata host"
             )
         return cleaned
 
@@ -1093,6 +1108,210 @@ def scenario_edit_problems(scenario: Scenario) -> list[str]:
     return problems
 
 
+# Said with every refusal, so the writer knows what will be accepted.
+_WHAT_PASSES = (
+    ". What passes: $NAME, <...>, {{...}}, a FAKE-...-FOR-TESTING-ONLY value, or a made-up value "
+    "the scenario's `fixture` or solution also holds"
+)
+
+
+def _made_up_values(scenario: Scenario) -> frozenset[str]:
+    """The strings the scenario holds as data: its fixture, variables, the solution's arguments
+    and what the caller is scripted to say. A named value among them is part of the case."""
+    found: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str) and len(value) >= 3:
+            found.add(value)
+
+    walk(scenario.fixture)
+    walk(scenario.variables)
+    for way in (scenario.solution, *scenario.alternatives):
+        for step in way:
+            walk(step.arguments)
+            walk(step.environment_arguments)
+    if scenario.persona:
+        walk(scenario.persona.scripted_caller)
+    return frozenset(found)
+
+
+def _credentials_in_kept_fields(
+    scenario: Scenario, made_up: frozenset[str] = frozenset()
+) -> list[str]:
+    """The fields a scenario keeps exactly as written that hold a credential.
+
+    They are never cleaned, since the world replays them and the caller reads them as facts, so a
+    credential in one would be saved and sent on as it is. Refused here instead; the value is
+    never echoed back."""
+    persona = scenario.persona
+    kept = {
+        "solution": [step.model_dump() for step in scenario.solution],
+        "alternatives": [
+            [step.model_dump() for step in way] for way in scenario.alternatives
+        ],
+        "variables": scenario.variables,
+        "fixture": scenario.fixture,
+        "persona.metadata": persona.metadata if persona else None,
+        "persona.scripted_caller": persona.scripted_caller if persona else None,
+    }
+    for index, actor in enumerate(scenario.actors):
+        # Matched against the world's records to decide whether the actor comes in.
+        if actor.trigger is not None:
+            kept[f"actors[{index}].trigger.where"] = actor.trigger.where
+            kept[f"actors[{index}].trigger.args_match"] = actor.trigger.args_match
+        for step, action in enumerate(actor.actions):
+            kept[f"actors[{index}].actions[{step}].arguments"] = action.arguments
+            if action.trigger is not None:
+                kept[f"actors[{index}].actions[{step}].trigger.where"] = (
+                    action.trigger.where
+                )
+                kept[f"actors[{index}].actions[{step}].trigger.args_match"] = (
+                    action.trigger.args_match
+                )
+    kept["surface_task"] = (
+        scenario.surface_task.model_dump() if scenario.surface_task else None
+    )
+    for index, control in enumerate(scenario.negative_controls):
+        kept[f"negative_controls[{index}].steps"] = [
+            one.model_dump() for one in control.steps
+        ]
+    for index, session in enumerate(scenario.pre_run):
+        kept[f"pre_run[{index}].where"] = session.where
+        for step, message in enumerate(session.thread):
+            kept[f"pre_run[{index}].thread[{step}].arguments"] = message.arguments
+    for index, fault in enumerate(scenario.faults):
+        kept[f"faults[{index}].approved_when"] = fault.approved_when
+    return [
+        f"{field} holds a credential. A scenario's {field.split('.')[-1]} is kept as written, so "
+        "give the agent the secret through its settings and use a placeholder here"
+        + _WHAT_PASSES
+        for field, value in kept.items()
+        if _holds_a_credential(field, value, made_up)
+    ]
+
+
+def _holds_a_credential(
+    field: str, value: Any, made_up: frozenset[str] = frozenset()
+) -> bool:
+    if credential_in(value, made_up=made_up):
+        return True
+    # A where's key names the record field it matches, so a shapeless value under a credential's
+    # name (`password: hunter2`) is one too.
+    return (
+        field.endswith(".where")
+        and isinstance(value, dict)
+        and any(
+            credential_named_arg_values_refusal(str(key), one, made_up=made_up)
+            for key, one in value.items()
+        )
+    )
+
+
+def _credentials_in_copied_files(
+    scenario: Scenario,
+    catalogue: Catalogue,
+    made_up: frozenset[str] = frozenset(),
+    saved: Scenario | None = None,
+) -> list[str]:
+    """The code files a scenario's folder is written with, each copied as written: setup.py,
+    ready.py and the check of each sub-goal it names. Named by file, never echoed."""
+    files = {"setup.py": scenario.setup_code, "ready.py": scenario.ready_code}
+    for name in scenario.sub_goals:
+        sub_goal = catalogue.named(name)
+        if sub_goal is not None and sub_goal.deterministic():
+            files[f"checks/{name}.py"] = sub_goal.check
+    # A setup or ready file unchanged since it was saved is not judged again for named values.
+    unchanged = (
+        {"setup.py": saved.setup_code, "ready.py": saved.ready_code} if saved else {}
+    )
+    return [
+        f"{file} holds a credential. It is copied into the scenario as written, so give the agent "
+        "the secret through its settings and use a placeholder here" + _WHAT_PASSES
+        for file, code in files.items()
+        if code
+        and credential_in_check_code(
+            code, made_up=made_up, named=unchanged.get(file) != code
+        )
+    ]
+
+
+def _replayed_text(scenario: Scenario) -> dict[str, Any]:
+    persona = scenario.persona
+    replayed: dict[str, Any] = {"instruction": scenario.instruction}
+    if persona is not None:
+        # Everything the simulated caller is told about itself is read from the saved copy.
+        # `metadata` and `scripted_caller` are kept exactly and checked for credentials instead.
+        replayed.update(
+            {
+                f"persona.{name}": value
+                for name, value in persona.model_dump().items()
+                if name not in {"metadata", "scripted_caller", "multilingual"}
+            }
+        )
+    if scenario.starts_with is not None:
+        replayed["starts_with.text"] = scenario.starts_with.text
+    for index, fault in enumerate(scenario.faults):
+        # The error the world returns to the agent, which the call runner matches on.
+        replayed[f"faults[{index}].message"] = fault.message
+    for index, actor in enumerate(scenario.actors):
+        replayed[f"actors[{index}].instruction"] = actor.instruction
+        replayed[f"actors[{index}].knowledge"] = actor.knowledge
+    return replayed
+
+
+def _fields_the_cleaner_would_change(
+    scenario: Scenario,
+    made_up: frozenset[str] = frozenset(),
+    saved: Scenario | None = None,
+) -> list[str]:
+    """Fields the saved file would hold differently from the document submitted.
+
+    The run replays `instruction`, the persona's prose, `starts_with.text`, each fault's
+    `message` and each actor's instruction and knowledge from the saved copy, and names the folder and the checks from `name`, `scenario_key` and the sub-goal
+    ids, so each must come back from cleaning exactly as it went in. Refused instead of masked, so
+    the proof never changes after submission. The value is never echoed back."""
+    replayed = _replayed_text(scenario)
+    before = _replayed_text(saved) if saved else {}
+    named = {
+        "name": scenario.name,
+        "scenario_key": scenario.scenario_key,
+        "sub_goals": list(scenario.sub_goals),
+    }
+    problems = [
+        f"{field} is changed when the scenario is cleaned for saving, and the caller is given the "
+        "saved copy, so a value it must say would arrive masked. Put a value the caller replays in "
+        "`fixture` (and in `persona.scripted_caller` if the caller must say it)"
+        + _WHAT_PASSES
+        for field, text in replayed.items()
+        # A key or a credential URL is always refused, since a save refuses it too. A named
+        # value only where the cleaner would take it out, and not in text unchanged since it was
+        # saved. An honest URL query is neither.
+        if text
+        and (
+            credential_in(text, named=False)
+            or (
+                redact_strings(text) != text
+                and credential_in(
+                    text, made_up=made_up, named=before.get(field) != text
+                )
+            )
+        )
+    ]
+    problems.extend(
+        f"{field} is changed when the scenario is cleaned for saving, so the saved file and its "
+        "folder would no longer match what was submitted. Keep a name free of credentials"
+        for field, value in named.items()
+        if value and redact_strings(value) != value
+    )
+    return problems
+
+
 def task_sub_goal_problem(
     name: str,
     sub_goals: Sequence[Any],
@@ -1134,13 +1353,18 @@ def validate_scenario(
     allow_empty_solution: bool = False,
     spoken: bool = True,
     require_task_sub_goal: bool = True,
+    required_request_variables: dict[str, str] | None = None,
+    saved: Scenario | None = None,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
     Whether it can actually be passed is a different question, and no amount of reading settles
     it. That is what the gates are for.
     """
-    problems: list[str] = []
+    made_up = _made_up_values(scenario)
+    problems: list[str] = _credentials_in_kept_fields(scenario, made_up)
+    problems.extend(_credentials_in_copied_files(scenario, catalogue, made_up, saved))
+    problems.extend(_fields_the_cleaner_would_change(scenario, made_up, saved))
     if not scenario.name.strip():
         problems.append("no name")
     if not scenario.instruction.strip():
@@ -1256,6 +1480,23 @@ def validate_scenario(
             problems.append(
                 f"the simulator prompt asks for {', '.join(unfilled)}, which this scenario does "
                 "not supply. An unfilled slot reaches the caller verbatim"
+            )
+    if required_request_variables:
+        from fi.simulate.agent.wrappers.http import is_valid_request_variable_value
+
+        invalid_request_vars = sorted(
+            name
+            for name in required_request_variables
+            if not is_valid_request_variable_value(scenario.variables.get(name))
+        )
+        if invalid_request_vars:
+            examples = ", ".join(
+                f"{name} (e.g. {required_request_variables[name]!r})"
+                for name in invalid_request_vars
+            )
+            problems.append(
+                f"the agent's HTTP interface requires valid request variable(s) {examples}, "
+                "which this scenario does not supply in variables"
             )
 
     if not scenario.solution and not allow_empty_solution:

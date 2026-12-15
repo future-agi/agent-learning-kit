@@ -20,7 +20,7 @@ import subprocess
 import sys
 import types
 import typing
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -203,22 +203,22 @@ KEPT_WITH_A_URL = (
     "chosen_evals",
     "data_schema",
     "base_environment",
-    "tools[].arg_values",
-    "tool_entrypoints[].endpoint",
     "tool_entrypoints[].module",
     "dependencies[].name",
     "dependencies[].engine",
     "runtime_dependencies[].name",
-    "data_store.host",
-    "data_store.configured_by",
     "workers[].id",
     "workers[].name",
 )
+# The kept fields replayed or called exactly as written refuse a credential outright
+# (`_credential_problems`, now run by write_contract itself): the fixture gives them a URL
+# with none, and the refusal tests at the end of this file cover them.
+CLEAN_URL = "https://hooks.example/v1/post"
 
 
 def _full_contract() -> AgentContract:
     """A contract with a URL holding a password and a key in every free-text field, and in each
-    kept field that takes a free string."""
+    kept field that takes a free string, except those that refuse a credential (CLEAN_URL)."""
     body: dict[str, Any] = {
         "agent": URL,
         "modality": "chat",
@@ -229,15 +229,19 @@ def _full_contract() -> AgentContract:
         "data_schema": {"hook": URL},
         "base_environment": {"hook": [URL]},
         "tools": [
-            {"name": "post", "args": ["kind"], "arg_values": {"kind": [URL]}},
+            {"name": "post", "args": ["kind"], "arg_values": {"kind": [CLEAN_URL]}},
             {"name": "book", "args": []},
         ],
         "tool_entrypoints": [
-            {"tool": "post", "mode": "service", "endpoint": URL, "module": URL},
+            {"tool": "post", "mode": "service", "endpoint": CLEAN_URL, "module": URL},
         ],
         "dependencies": [{"name": URL, "engine": URL}],
         "runtime_dependencies": [{"name": URL}],
-        "data_store": {"kind": "database", "host": URL, "configured_by": URL},
+        "data_store": {
+            "kind": "database",
+            "host": "db.internal",
+            "configured_by": CLEAN_URL,
+        },
         "workers": [{"id": URL, "name": URL, "tools": ["post"]}],
         "system_prompt_from": [{"path": "prompt.py", "start_line": 1, "end_line": 1}],
         "amendment_records": [
@@ -920,58 +924,179 @@ class _Module:
     instances: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class _FileFacts:
+    """Single-walk per-file AST facts shared across helper, export, and write scans."""
+
+    context: _Module
+    docs: set[int]
+    aliases: frozenset[str]
+    module_own: list[ast.AST]
+    defs: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool, list[ast.AST]]]
+    has_static_marker: bool
+    referenced_imports: frozenset[str]
+    referenced_module_attrs: frozenset[tuple[str, str]]
+
+
 def _module_name(path: Path, root: Path) -> str:
     parts = path.relative_to(root.parent.parent).with_suffix("").parts
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _context(
+def _docstring_id(node: ast.AST) -> int | None:
+    if isinstance(
+        node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    ):
+        body = node.body
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+        ):
+            return id(body[0].value)
+    return None
+
+
+def _assignment_value_targets(node: ast.AST) -> tuple[ast.AST, list[ast.AST]] | None:
+    if isinstance(node, ast.Assign):
+        return node.value, node.targets
+    if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+        return node.value, [node.target]
+    if isinstance(node, ast.withitem) and node.optional_vars is not None:
+        return node.context_expr, [node.optional_vars]
+    return None
+
+
+def _collect_file_facts(
     tree: ast.Module, path: Path, root: Path, package: frozenset[str]
-) -> _Module:
+) -> _FileFacts:
     name = _module_name(path, root)
     here = name.split(".") if path.name == "__init__.py" else name.split(".")[:-1]
     modules = {one: one for one in _KNOWN_MODULES}
     functions: dict[str, str] = {}
     names: dict[str, tuple[str, str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
+    aliases: set[str] = set()
+    docs: set[int] = set()
+    root_doc = _docstring_id(tree)
+    if root_doc is not None:
+        docs.add(root_doc)
+
+    defined: set[str] = set()
+    classes: set[str] = set()
+    candidate_instances: list[tuple[ast.AST, list[ast.AST]]] = []
+    defs: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool, list[ast.AST]]] = []
+    module_own: list[ast.AST] = []
+    has_static_marker = False
+    name_ids: set[str] = set()
+    attr_pairs: set[tuple[str, str]] = set()
+
+    todo: deque[tuple[ast.AST, list[ast.AST] | None, bool]] = deque(
+        (child, module_own, False) for child in ast.iter_child_nodes(tree)
+    )
+    while todo:
+        child, own, in_class = todo.popleft()
+        if own is not None:
+            own.append(child)
+        if isinstance(child, ast.Constant):
+            if (
+                isinstance(child.value, str)
+                and id(child) not in docs
+                and bool(_MARKER_PATH.search(child.value))
+            ):
+                has_static_marker = True
+            continue
+        if isinstance(child, ast.Name):
+            name_ids.add(child.id)
+            if child.id in MARKER_NAMES:
+                has_static_marker = True
+            continue
+        if isinstance(child, ast.Attribute):
+            if child.attr in MARKER_NAMES:
+                has_static_marker = True
+            if isinstance(child.value, ast.Name):
+                attr_pairs.add((child.value.id, child.attr))
+        elif isinstance(child, ast.Import):
+            for alias in child.names:
                 if alias.asname:
                     modules[alias.asname] = alias.name
                 else:
-                    modules[alias.name.split(".")[0]] = alias.name.split(".")[0]
-        elif isinstance(node, ast.ImportFrom):
-            base = here[: len(here) - node.level + 1] if node.level else []
-            source = ".".join([*base, *([node.module] if node.module else [])])
-            for alias in node.names:
+                    head = alias.name.split(".")[0]
+                    modules[head] = head
+        elif isinstance(child, ast.ImportFrom):
+            base = here[: len(here) - child.level + 1] if child.level else []
+            source = ".".join([*base, *([child.module] if child.module else [])])
+            for alias in child.names:
                 local = alias.asname or alias.name
+                if alias.name in MARKER_NAMES and alias.asname:
+                    aliases.add(alias.asname)
                 if f"{source}.{alias.name}" in package:
                     modules[local] = f"{source}.{alias.name}"
                 elif source in _KNOWN_MODULES:
                     functions[local] = f"{source}.{alias.name}"
                 else:
                     names[local] = (source, alias.name)
-    defined = frozenset(node.name for node, method in _defs(tree) if not method)
-    classes = frozenset(
-        node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-    )
-    instances: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            value, targets = node.value, node.targets
-        elif (
-            isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None
-        ):
-            value, targets = node.value, [node.target]
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            value, targets = node.context_expr, [node.optional_vars]
         else:
-            continue
-        if _instance_of(value, classes):
+            pair = _assignment_value_targets(child)
+            if pair is not None:
+                candidate_instances.append(pair)
+
+        if isinstance(child, _DEFS):
+            if not in_class:
+                defined.add(child.name)
+            sub_doc = _docstring_id(child)
+            if sub_doc is not None:
+                docs.add(sub_doc)
+            def_own: list[ast.AST] = []
+            defs.append((child, in_class, def_own))
+            for sub in ast.iter_child_nodes(child):
+                todo.append((sub, def_own, False))
+        elif isinstance(child, ast.ClassDef):
+            classes.add(child.name)
+            sub_doc = _docstring_id(child)
+            if sub_doc is not None:
+                docs.add(sub_doc)
+            for sub in ast.iter_child_nodes(child):
+                todo.append((sub, None, True))
+        else:
+            for sub in ast.iter_child_nodes(child):
+                todo.append((sub, own, in_class))
+    frozen_classes = frozenset(classes)
+    instances: set[str] = set()
+    for value, targets in candidate_instances:
+        if _instance_of(value, frozen_classes):
             instances |= {one.id for one in targets if isinstance(one, ast.Name)}
-    return _Module(
-        name, modules, functions, names, defined, classes, frozenset(instances)
+
+    if aliases & name_ids:
+        has_static_marker = True
+    referenced_imports = frozenset(names.keys() & name_ids)
+    referenced_module_attrs = frozenset(
+        (modules[obj], attr) for obj, attr in attr_pairs if obj in modules
     )
+    context = _Module(
+        name,
+        modules,
+        functions,
+        names,
+        frozenset(defined),
+        frozen_classes,
+        frozenset(instances),
+    )
+    return _FileFacts(
+        context=context,
+        docs=docs,
+        aliases=frozenset(aliases),
+        module_own=module_own,
+        defs=defs,
+        has_static_marker=has_static_marker,
+        referenced_imports=referenced_imports,
+        referenced_module_attrs=referenced_module_attrs,
+    )
+
+
+def _context(
+    tree: ast.Module, path: Path, root: Path, package: frozenset[str]
+) -> _Module:
+    return _collect_file_facts(tree, path, root, package).context
 
 
 def _instance_of(node: ast.AST, classes: frozenset[str]) -> bool:
@@ -1084,33 +1209,40 @@ def _written(call: ast.Call, slots: frozenset[int | str]) -> list[ast.AST]:
 _Helpers = dict[tuple[str, str, str], frozenset[int | str]]
 
 
-def _helper(
-    func: ast.AST, helpers: _Helpers, imports: _Module
-) -> frozenset[int | str] | None:
+def _resolve_helper_target(
+    func: ast.AST, imports: _Module
+) -> tuple[str, str, str] | None:
+    """Resolve the canonical (kind, module, name) callee a call expression targets."""
     if isinstance(func, ast.Name):
         if func.id in imports.defined:
-            return helpers.get(("function", imports.name, func.id))
+            return ("function", imports.name, func.id)
         if func.id in imports.names:
-            return helpers.get(("function", *imports.names[func.id]))
+            return ("function", *imports.names[func.id])
         return None
     if isinstance(func, ast.Attribute) and _instance_of(func.value, imports.classes):
-        return helpers.get(("method", imports.name, func.attr))
+        return ("method", imports.name, func.attr)
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-        if func.value.id in _SELF or func.value.id in imports.instances:
-            return helpers.get(("method", imports.name, func.attr))
-        if func.value.id in imports.classes:
-            # A static or class method called on its class: Store.keep(...) (change review r3).
-            return helpers.get(("method", imports.name, func.attr))
+        if (
+            func.value.id in _SELF
+            or func.value.id in imports.instances
+            or func.value.id in imports.classes
+        ):
+            return ("method", imports.name, func.attr)
         module = imports.modules.get(func.value.id)
         if module is not None:
-            return helpers.get(("function", module, func.attr))
+            return ("function", module, func.attr)
     return None
 
 
-def _verb(
-    call: ast.Call, helpers: _Helpers, imports: _Module
-) -> tuple[str, list[ast.AST]] | None:
-    """The write verb a call is, with the expressions it writes to."""
+def _helper(
+    func: ast.AST, helpers: _Helpers, imports: _Module
+) -> frozenset[int | str] | None:
+    target = _resolve_helper_target(func, imports)
+    return helpers.get(target) if target is not None else None
+
+
+def _builtin_verb(call: ast.Call, imports: _Module) -> tuple[str, list[ast.AST]] | None:
+    """Return a built-in (non-helper) write verb and its target expressions, if any."""
     func = call.func
     dotted = _dotted(func, imports)
     if dotted in _DOTTED_VERBS:
@@ -1149,9 +1281,7 @@ def _verb(
         if func.attr in ("writestr", "addfile"):
             # ZipFile.writestr(arcname, data) and TarFile.addfile(tarinfo, fileobj).
             return func.attr, list(call.args[:1])
-        slots = _helper(func, helpers, imports)
-        return (func.attr, _written(call, slots)) if slots is not None else None
-    if isinstance(func, ast.Name):
+    elif isinstance(func, ast.Name):
         if func.id == "open":
             return (
                 ("open", list(call.args[:1]))
@@ -1160,6 +1290,34 @@ def _verb(
             )
         if func.id == "_write_whole":
             return func.id, list(call.args[:1])
+    return None
+
+
+def _is_fixed_open_call(call: ast.Call, imports: _Module) -> bool:
+    func = call.func
+    if _dotted(func, imports) is not None:
+        return True
+    if isinstance(func, ast.Attribute) and func.attr == "open":
+        return True
+    if isinstance(func, ast.Name) and func.id == "open":
+        return True
+    return False
+
+
+def _verb(
+    call: ast.Call, helpers: _Helpers, imports: _Module
+) -> tuple[str, list[ast.AST]] | None:
+    """The write verb a call is, with the expressions it writes to."""
+    builtin = _builtin_verb(call, imports)
+    if builtin is not None:
+        return builtin
+    if _is_fixed_open_call(call, imports):
+        return None
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        slots = _helper(func, helpers, imports)
+        return (func.attr, _written(call, slots)) if slots is not None else None
+    if isinstance(func, ast.Name):
         slots = _helper(func, helpers, imports)
         return (func.id, _written(call, slots)) if slots is not None else None
     return None
@@ -1237,47 +1395,167 @@ def _parameters(
     return named
 
 
-def _writer_helpers(
-    trees: dict[Path, ast.Module], imports: dict[Path, _Module]
-) -> _Helpers:
-    """Functions, methods and nested defs that write to one of their parameters, each with the
-    parameters it writes to (by position and by name). Found to a fixed point: a def that hands
-    a parameter to a known helper is a helper too, however deep.
+def _assignment_pairs(nodes: list[ast.AST]) -> list[tuple[set[str], set[str]]]:
+    pairs: list[tuple[set[str], set[str]]] = []
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            value, targets = node.value, node.targets
+        elif (
+            isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
+            and node.value
+        ):
+            value, targets = node.value, [node.target]
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            value, targets = node.context_expr, [node.optional_vars]
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            value, targets = node.iter, [node.target]
+        else:
+            continue
+        bound_targets: set[str] = set()
+        for target in targets:
+            bound_targets |= _names_in(target)
+        pairs.append((_names_in(value), bound_targets))
+    return pairs
 
-    write_contract is the sanctioned writer, so a call to it is never a write verb here."""
-    prepared = []
-    for path, tree in trees.items():
-        for node, method in _defs(tree):
-            if node.name == "write_contract":
-                continue
-            own = _own_nodes(node)
-            calls = [sub for sub in own if isinstance(sub, ast.Call)]
-            if not calls:
-                continue
-            derived = [
-                (slot, name, _bound(own, {name}))
-                for slot, name in _parameters(node, method)
-            ]
-            key = ("method" if method else "function", imports[path].name, node.name)
-            prepared.append((key, calls, derived, imports[path]))
-    helpers: dict[tuple[str, str, str], set[int | str]] = {}
+
+def _propagate_names(pairs: list[tuple[set[str], set[str]]], seed: str) -> set[str]:
+    marked = {seed}
+    if not pairs:
+        return marked
     changed = True
     while changed:
         changed = False
-        known = {key: frozenset(slots) for key, slots in helpers.items()}
-        for key, calls, derived, module_imports in prepared:
-            for call in calls:
-                found = _verb(call, known, module_imports)
-                if not found:
-                    continue
-                written = set().union(*map(_names_in, found[1]))
-                for slot, parameter, names in derived:
-                    if written & names:
-                        fresh = {parameter} if slot is None else {parameter, slot}
-                        slots = helpers.setdefault(key, set())
-                        if not fresh <= slots:
-                            slots |= fresh
-                            changed = True
+        for rhs_names, bound_targets in pairs:
+            if (rhs_names & marked) and (bound_targets - marked):
+                marked |= bound_targets
+                changed = True
+    return marked
+
+
+def _call_slot_names(
+    call: ast.Call,
+) -> tuple[list[set[str]], dict[str, set[str]], set[str]]:
+    pos_names: list[set[str]] = []
+    star_names: set[str] = set()
+    for arg in call.args:
+        names = _names_in(arg)
+        pos_names.append(names)
+        if isinstance(arg, ast.Starred):
+            star_names |= names
+    kw_names: dict[str, set[str]] = {}
+    for kw in call.keywords:
+        names = _names_in(kw.value)
+        if kw.arg is None:
+            star_names |= names
+        else:
+            existing = kw_names.get(kw.arg)
+            kw_names[kw.arg] = (existing | names) if existing is not None else names
+    return pos_names, kw_names, star_names
+
+
+def _writer_helpers_from_facts(facts_by_path: dict[Path, _FileFacts]) -> _Helpers:
+    """Worklist fixed-point solver over all defs using pre-collected single-walk facts."""
+    callable_defs: list[
+        tuple[
+            tuple[str, str, str],
+            _Module,
+            list[ast.Call],
+            list[tuple[int | None, str, set[str]]],
+        ]
+    ] = []
+    defined_keys: set[tuple[str, str, str]] = set()
+    for facts in facts_by_path.values():
+        module_imports = facts.context
+        for node, method, own in facts.defs:
+            if node.name == "write_contract":
+                continue
+            calls = [sub for sub in own if isinstance(sub, ast.Call)]
+            if not calls:
+                continue
+            params = _parameters(node, method)
+            pairs = _assignment_pairs(own) if params else []
+            derived = [
+                (slot, name, _propagate_names(pairs, name)) for slot, name in params
+            ]
+            key = ("method" if method else "function", module_imports.name, node.name)
+            defined_keys.add(key)
+            callable_defs.append((key, module_imports, calls, derived))
+
+    helpers: dict[tuple[str, str, str], set[int | str]] = {}
+    worklist: deque[tuple[str, str, str]] = deque()
+    in_queue: set[tuple[str, str, str]] = set()
+    callers_by_callee: dict[
+        tuple[str, str, str],
+        list[
+            tuple[
+                tuple[str, str, str],
+                list[tuple[int | None, str, set[str]]],
+                list[set[str]],
+                dict[str, set[str]],
+                set[str],
+            ]
+        ],
+    ] = {}
+
+    def record_written(
+        caller_key: tuple[str, str, str],
+        derived: list[tuple[int | None, str, set[str]]],
+        written: set[str],
+    ) -> None:
+        if not written:
+            return
+        for slot, parameter, names in derived:
+            if written & names:
+                fresh = {parameter} if slot is None else {parameter, slot}
+                slots = helpers.setdefault(caller_key, set())
+                if not fresh <= slots:
+                    slots |= fresh
+                    if caller_key not in in_queue:
+                        worklist.append(caller_key)
+                        in_queue.add(caller_key)
+
+    for key, module_imports, calls, derived in callable_defs:
+        for call in calls:
+            builtin = _builtin_verb(call, module_imports)
+            if builtin is not None:
+                written: set[str] = set()
+                for expr in builtin[1]:
+                    written |= _names_in(expr)
+                record_written(key, derived, written)
+                continue
+            if _is_fixed_open_call(call, module_imports):
+                continue
+            target = _resolve_helper_target(call.func, module_imports)
+            if target is not None and target in defined_keys:
+                pos_names, kw_names, star_names = _call_slot_names(call)
+                callers_by_callee.setdefault(target, []).append(
+                    (key, derived, pos_names, kw_names, star_names)
+                )
+
+    while worklist:
+        callee_key = worklist.popleft()
+        in_queue.discard(callee_key)
+        slots = helpers.get(callee_key)
+        if not slots:
+            continue
+        for (
+            caller_key,
+            derived,
+            pos_names,
+            kw_names,
+            star_names,
+        ) in callers_by_callee.get(callee_key, ()):
+            written = set(star_names)
+            for s in slots:
+                if isinstance(s, int):
+                    if 0 <= s < len(pos_names):
+                        written |= pos_names[s]
+                else:
+                    names = kw_names.get(s)
+                    if names:
+                        written |= names
+            record_written(caller_key, derived, written)
+
     return {key: frozenset(slots) for key, slots in helpers.items()}
 
 
@@ -1363,37 +1641,182 @@ def _marker_names(
     return MARKER_NAMES | _marker_aliases(tree) | imported
 
 
-def _exported_markers(
-    trees: dict[Path, ast.Module], imports: dict[Path, _Module]
+def _exported_markers_from_facts(
+    facts_by_path: dict[Path, _FileFacts],
 ) -> dict[str, frozenset[str]]:
-    """Each module's module-level names bound to the contract file, or to an expression holding
-    it, found to a fixed point across modules: a name bound to one imported from elsewhere is
-    one too (change review r2, plant N1)."""
+    """Worklist fixed-point solver over module-level marker exports using single-walk facts."""
+
+    def analyze_value_static(
+        value: ast.AST,
+        docs: set[int],
+        base_names: frozenset[str],
+        module_imports: _Module,
+    ) -> tuple[set[str], bool, list[tuple[str, str]], list[tuple[str, str]]]:
+        rhs_names: set[str] = set()
+        static_seed = False
+        import_deps: list[tuple[str, str]] = []
+        attr_deps: list[tuple[str, str]] = []
+        for sub in ast.walk(value):
+            if isinstance(sub, ast.Constant):
+                if (
+                    isinstance(sub.value, str)
+                    and id(sub) not in docs
+                    and bool(_MARKER_PATH.search(sub.value))
+                ):
+                    static_seed = True
+            elif isinstance(sub, ast.Name):
+                rhs_names.add(sub.id)
+                if sub.id in base_names:
+                    static_seed = True
+                elif sub.id in module_imports.names:
+                    import_deps.append(module_imports.names[sub.id])
+            elif isinstance(sub, ast.Attribute):
+                if sub.attr in MARKER_NAMES:
+                    static_seed = True
+                if (
+                    isinstance(sub.value, ast.Name)
+                    and sub.value.id in module_imports.modules
+                ):
+                    attr_deps.append((module_imports.modules[sub.value.id], sub.attr))
+        return rhs_names, static_seed, import_deps, attr_deps
+
+    prepared: dict[
+        str,
+        tuple[
+            _FileFacts,
+            list[
+                tuple[
+                    set[str],
+                    set[str],
+                    bool,
+                    list[tuple[str, str]],
+                    list[tuple[str, str]],
+                ]
+            ],
+        ],
+    ] = {}
+    dependents_by_source: dict[str, set[str]] = {}
     exported: dict[str, frozenset[str]] = {}
-    docs = {path: _docstrings(tree) for path, tree in trees.items()}
-    owns = {path: _own_nodes(tree) for path, tree in trees.items()}
-    while True:
-        found: dict[str, frozenset[str]] = {}
-        for path, tree in trees.items():
-            module_imports = imports[path]
-            names = _marker_names(tree, module_imports, exported)
 
-            def seed(
-                sub: ast.AST,
-                path: Path = path,
-                names: frozenset[str] = names,
-                module_imports: _Module = module_imports,
-            ) -> bool:
-                return _names_the_file(sub, docs[path], names, module_imports, exported)
-
-            # A name bound to a marker by an import (from .contract import CONTRACT_FILE as
-            # CONTRACT_JSON) is one too, as W7 says (change review r3, B-M1).
-            found[module_imports.name] = frozenset(
-                _bound(owns[path], set(), seed) | (names - MARKER_NAMES)
+    for facts in facts_by_path.values():
+        module_imports = facts.context
+        mod_name = module_imports.name
+        base_names = MARKER_NAMES | facts.aliases
+        dep_sources: set[str] = {src for src, _ in module_imports.names.values()}
+        edges: list[
+            tuple[
+                set[str],
+                set[str],
+                bool,
+                list[tuple[str, str]],
+                list[tuple[str, str]],
+            ]
+        ] = []
+        for node in facts.module_own:
+            if isinstance(node, ast.Assign):
+                value, targets = node.value, node.targets
+            elif (
+                isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
+                and node.value
+            ):
+                value, targets = node.value, [node.target]
+            elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+                value, targets = node.context_expr, [node.optional_vars]
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                value, targets = node.iter, [node.target]
+            else:
+                continue
+            rhs_names, static_seed, import_deps, attr_deps = analyze_value_static(
+                value, facts.docs, base_names, module_imports
             )
-        if found == exported:
-            return exported
-        exported = found
+            bound_targets: set[str] = set()
+            for target in targets:
+                bound_targets |= _names_in(target)
+            for target_mod, _ in attr_deps:
+                dep_sources.add(target_mod)
+            edges.append(
+                (rhs_names, bound_targets, static_seed, import_deps, attr_deps)
+            )
+        for src in dep_sources:
+            dependents_by_source.setdefault(src, set()).add(mod_name)
+        prepared[mod_name] = (facts, edges)
+
+    def eval_module(mod_name: str) -> frozenset[str]:
+        facts, edges = prepared[mod_name]
+        module_imports = facts.context
+        imported = {
+            local
+            for local, (source, name) in module_imports.names.items()
+            if name in exported.get(source, frozenset())
+        }
+        marked: set[str] = set()
+        if edges:
+            changed = True
+            while changed:
+                changed = False
+                for (
+                    rhs_names,
+                    bound_targets,
+                    static_seed,
+                    import_deps,
+                    attr_deps,
+                ) in edges:
+                    if not (bound_targets - marked):
+                        continue
+                    seeded = (
+                        static_seed
+                        or any(
+                            name in exported.get(src, frozenset())
+                            for src, name in import_deps
+                        )
+                        or any(
+                            attr in exported.get(mod, frozenset())
+                            for mod, attr in attr_deps
+                        )
+                    )
+                    if seeded or (rhs_names & marked):
+                        marked |= bound_targets
+                        changed = True
+        return frozenset(marked | ((facts.aliases | imported) - MARKER_NAMES))
+
+    worklist: deque[str] = deque()
+    in_queue: set[str] = set()
+    for mod_name in prepared:
+        result = eval_module(mod_name)
+        exported[mod_name] = result
+        if result:
+            for dep in dependents_by_source.get(mod_name, ()):
+                if dep not in in_queue:
+                    worklist.append(dep)
+                    in_queue.add(dep)
+
+    while worklist:
+        mod_name = worklist.popleft()
+        in_queue.discard(mod_name)
+        result = eval_module(mod_name)
+        if result != exported[mod_name]:
+            exported[mod_name] = result
+            for dep in dependents_by_source.get(mod_name, ()):
+                if dep not in in_queue:
+                    worklist.append(dep)
+                    in_queue.add(dep)
+    return exported
+
+
+def _module_can_reference_contract(
+    facts: _FileFacts, exported: dict[str, frozenset[str]]
+) -> bool:
+    if facts.has_static_marker:
+        return True
+    module_names = facts.context.names
+    for local in facts.referenced_imports:
+        source, name = module_names[local]
+        if name in exported.get(source, frozenset()):
+            return True
+    for target_mod, attr in facts.referenced_module_attrs:
+        if attr in exported.get(target_mod, frozenset()):
+            return True
+    return False
 
 
 def scan_contract_writers(root: Path) -> dict[tuple[str, str, str], int]:
@@ -1402,17 +1825,26 @@ def scan_contract_writers(root: Path) -> dict[tuple[str, str, str], int]:
         for path in sorted(root.rglob("*.py"))
     }
     package = frozenset(_module_name(path, root) for path in trees)
-    imports = {
-        path: _context(tree, path, root, package) for path, tree in trees.items()
+    facts_by_path = {
+        path: _collect_file_facts(tree, path, root, package)
+        for path, tree in trees.items()
     }
-    helpers = _writer_helpers(trees, imports)
-    exported = _exported_markers(trees, imports)
+    helpers = _writer_helpers_from_facts(facts_by_path)
+    exported = _exported_markers_from_facts(facts_by_path)
     hits: dict[tuple[str, str, str], int] = {}
     for path, tree in trees.items():
-        docs = _docstrings(tree)
+        facts = facts_by_path[path]
+        if not _module_can_reference_contract(facts, exported):
+            continue
+        docs = facts.docs
         module = ".".join(path.relative_to(root.parent.parent).with_suffix("").parts)
-        module_imports = imports[path]
-        marker_names = _marker_names(tree, module_imports, exported)
+        module_imports = facts.context
+        imported = {
+            local
+            for local, (source, name) in module_imports.names.items()
+            if name in exported.get(source, frozenset())
+        }
+        marker_names = MARKER_NAMES | facts.aliases | imported
 
         def names_it(
             sub: ast.AST,
@@ -1604,8 +2036,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "copies the suite's scenarios and the release's handlers and attached files",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "shutil.copyfile"): (
-        5,
-        "copies sub_goals.json, the simulator prompt, tools.json, servers.json and the binding",
+        6,
+        "copies sub_goals.json, the simulator prompt, tools.json, servers.json, site_routes.json and the binding",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "write_text"): (
         3,
@@ -1618,6 +2050,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "compose_bundle", "_copy_site_assets"): (
         1,
         "copies a simulated site release's site/ assets and site.json into the tool-server dir",
+    ),
+    ("fi.alk.harness.releases", "compose_bundle", "_copy_replay_assets"): (
+        1,
+        "copies a URL-to-Gym replay/ archive into the tool-server dir without following symlinks, not the contract",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "_code_agent_process"): (
         1,
@@ -1667,6 +2103,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
+        "adapt",
+    ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair",
+        "write_request",
+    ): (1, _READS + " (writes /run/futureagi/input-request.json, not contract.json)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair",
         "_seal_soft_cua_outcome",
     ): (
         2,
@@ -1679,12 +2125,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "write_text",
     ): (
         3,
-        _READS
-        + " (diagnostics and runtime-validation records)",
+        _READS + " (diagnostics and runtime-validation records)",
     ),
     (
         "fi.alk.harness.cli",
-        "_auto",
+        "_auto_stages",
         "_auto_enable_local_certified_surfaces",
     ): (
         1,
@@ -1758,6 +2203,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "validate_once",
         "keep_rejected_certification",
     ): (1, _READS + " (the rejected certification log)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once",
+        "sync_non_secret_build_inputs",
+    ): (1, _READS + " (writes generic-harness/build-inputs.json, not contract.json)"),
     # The job document and the secrets copy, written by `_prepare_runtime_work`, which a prove-only pass shares.
     (
         "fi.alk.harness.authoring_runtime_validation",
@@ -1818,12 +2268,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         _READS + " (its digest); copies a bundle folder",
     ),
-    ("fi.alk.harness.cli", "_auto", "_write_adjustment_status"): (
+    ("fi.alk.harness.cli", "_auto_stages", "_write_adjustment_status"): (
         2,
         _READS + " (the status)",
     ),
-    ("fi.alk.harness.cli", "_auto", "seal_artifacts"): (1, _READS + " (the seal)"),
-    ("fi.alk.harness.cli", "_auto", "write_text"): (1, _READS + " (job.json)"),
+    ("fi.alk.harness.cli", "_auto_stages", "seal_artifacts"): (
+        1,
+        _READS + " (the seal)",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "write_text"): (1, _READS + " (job.json)"),
     (
         "fi.alk.harness.compose_integration",
         "validate_native",
@@ -1894,39 +2347,43 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "Path.rename"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "Path.rename"): (
         3,
         _COPIES,
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_compile_source_tool_handlers",
     ): (1, _COPIES),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_chat_authoring"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "_copy_chat_authoring",
+    ): (
         1,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_scenarios"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "_copy_scenarios"): (
         1,
         _COPIES,
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_copy_sub_goal_catalogue",
     ): (1, _COPIES),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_generic_postgres_seed_artifacts",
     ): (1, _COPIES),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_reuse_certified_bundle",
     ): (1, _COPIES),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "compile_bundle"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "compile_bundle"): (
         1,
         _COPIES,
     ),
@@ -1934,24 +2391,65 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     # contract.json's content: the actors file, and the kit's own door modules (world_door.py,
     # in_process_door.py, tool_trace_proxy.py) into the bundle's generated folders, so each is a copy
     # of a file that is not the contract.
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_site_assets"): (
-        1,
-        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
-    ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copy2"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "shutil.copy2"): (
         6,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copyfile"): (
-        1,
-        _COPIES + " (copies site_server.py into the bundle, not the contract)",
+    # The tool server's staging (world-mcp's tools.json, site assets, site_server.py) moved into
+    # _stage_tool_server, called twice (site and world-mcp). None of it is the contract.
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "_stage_tool_server",
+    ): (
+        2,
+        _COPIES + " (stages the tool server's files, not the contract)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copytree"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "_copy_site_assets",
+    ): (
+        1,
+        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "_copy_replay_assets",
+    ): (
+        1,
+        _COPIES
+        + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "shutil.copyfile",
+    ): (
+        2,
+        _COPIES
+        + " (copies tools.json and site_routes.json into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "shutil.copytree",
+    ): (
         1,
         _COPIES + " (copies site/ assets into the bundle, not the contract)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_text"): (
-        9,
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl._stage_tool_server",
+        "write_text",
+    ): (
+        1,
+        _COPIES
+        + " (writes world-mcp's tools.json from the world's tool definitions, not the contract)",
+    ),
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "write_text"): (
+        8,
         _COPIES
         + " (one writes the parsed authoring body back as written; door.json is the door's "
         "sealed outcome, read from the plan and the tool modes; reviewed-source pin and site runtime files)",
@@ -2118,13 +2616,17 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "the __main__ guard; main runs author_bundle_v2 (listed) and refuse_unusable_folder "
         "(the failure file)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_adopted_seed_sql"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "_adopted_seed_sql",
+    ): (
         1,
         "reads the agent's schema files; " + _TEMP_COMPOSE,
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "_package_process_sources",
     ): (
         1,
@@ -2133,11 +2635,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     (
         "fi.alk.harness.bundle_author_v2",
-        "author_bundle_v2",
+        "_author_bundle_v2_impl",
         "resolve_environment_plan",
     ): (1, _TEMP_COMPOSE),
     # Added by dev's actors (2aed5a4d): written only when the authoring folder has an actors file.
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_actor_rules"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "write_actor_rules",
+    ): (
         1,
         "writes actor_rules.json into the bundle (actors.write_actor_rules), not the contract",
     ),
@@ -2145,11 +2651,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "_carried_world writes the world seed (world.sqlite, world-ir.json)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_seal_tool_proxy"): (
+    ("fi.alk.harness.bundle_author_v2", "_author_bundle_v2_impl", "_seal_tool_proxy"): (
         1,
         "copies the kit's tool proxy and door modules and writes the proxy's routes, not the contract",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_worker_limits"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "_author_bundle_v2_impl",
+        "write_worker_limits",
+    ): (
         1,
         "writes each scenario's sealed worker limits (call_runner.write_worker_limits), not the contract",
     ),
@@ -2166,11 +2676,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "makes the handler child's own scratch folder and log, not the contract",
     ),
-    ("fi.alk.harness.cli", "_auto", "refuse_saved_contract"): (
-        1,
+    ("fi.alk.harness.cli", "_auto_stages", "refuse_saved_contract"): (
+        2,
         "writes the build's failure file when the agent needs an environment the job lacks",
     ),
-    ("fi.alk.harness.cli", "_auto", "save_session"): (
+    ("fi.alk.harness.cli", "_auto_stages", "run_website_capture_pipeline"): (
+        1,
+        "runs the URL-to-Gym capture/classify/compile stages, saving contract.json through write_contract",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "save_session"): (
         1,
         "sessions.save writes the session's own record (META)",
     ),
@@ -2210,6 +2724,19 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "copies the judge's source verdicts into the output for the platform's reseal",
     ),
     (
+        "fi.alk.harness.http_chat_call_runner",
+        "HttpChatCallRunner._run",
+        "_drive_conversation",
+    ): (1, _TRACE),
+    (
+        "fi.alk.harness.retell_chat_call_runner",
+        "RetellChatCallRunner._run",
+        "_bind_call",
+    ): (
+        2,
+        "registers the active call id for the world-door / benchmark provider proxy, not the contract",
+    ),
+    (
         "fi.alk.harness.retell_chat_call_runner",
         "RetellChatCallRunner._run",
         "_drive_conversation",
@@ -2229,6 +2756,39 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.tools", "contract_tools.submit_contract", "write_failure_file"): (
         1,
         "writes the stage's failure file, not the contract",
+    ),
+    # Recording a run and the platform round trip (TH-11282) write their own files, never a contract.
+    ("fi.alk.harness.cli", "_auto_stages", "record_run"): (
+        1,
+        "sessions.record_run writes the session's own record (session.json)",
+    ),
+    ("fi.alk.harness.hosted_agent_reading", "_read", "main"): (
+        1,
+        "runs the understand stage through cli.main, whose contract goes through write_contract",
+    ),
+    ("fi.alk.harness.submit", "_upload_bundle", "Path.open"): (
+        1,
+        "reads contract.json and the other authoring inputs into the upload archive",
+    ),
+    ("fi.alk.harness.submit", "submit", "Path.replace"): (
+        1,
+        "publishes the staged download folder of a platform run, which holds no contract",
+    ),
+    ("fi.alk.harness.submit", "submit", "_download"): (
+        1,
+        "writes a platform run's results, transcripts and job.json, not the contract",
+    ),
+    ("fi.alk.harness.submit", "submit", "record_run"): (
+        1,
+        "sessions.record_run writes the session's own record (session.json)",
+    ),
+    ("fi.alk.harness.observe", "trial", "apply_runtime_plan_patch"): (
+        1,
+        "applies a kit-made observed RuntimePlanPatch through write_contract",
+    ),
+    ("fi.alk.harness.observe", "trial", "_restore_file"): (
+        1,
+        "atomically restores the pre-trial contract.json snapshot after a failed trial",
     ),
 }
 
@@ -2741,7 +3301,107 @@ def test_no_file_the_amend_chain_writes_holds_the_password(tmp_path: Path) -> No
         assert PASSWORD not in text and KEY not in text, path
 
 
-def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path) -> None:
+# ---------------------------------------------- the writer refuses a kept-exactly credential
+# A runtime repair and the data-store promotion save without validate_contract, so the check
+# runs in write_contract itself.
+_URL_PASSWORD = "https://deploy:s3cretPass@pypi.internal.example.com/simple"
+
+
+def test_write_contract_refuses_a_credential_in_a_kept_field_and_names_only_the_field(
+    tmp_path: Path,
+) -> None:
+    saved = AgentContract(agent="support", real_use_cases=["log in"])
+    write_contract(saved, tmp_path)
+    before = (tmp_path / "contract.json").read_text(encoding="utf-8")
+    contract = AgentContract(
+        agent="support",
+        real_use_cases=["log in"],
+        runtime=Runtime(
+            language="python",
+            install=f"pip install --index-url {_URL_PASSWORD} -r requirements.txt",
+        ),
+    )
+
+    with pytest.raises(contract_module.ContractCredentialRefused) as refused:
+        write_contract(contract, tmp_path)
+
+    assert "runtime.install" in str(refused.value)
+    assert "s3cretPass" not in str(refused.value)
+    assert (tmp_path / "contract.json").read_text(encoding="utf-8") == before
+
+
+def test_a_runtime_repair_whose_install_holds_a_url_password_is_refused_and_saves_nothing(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    service = source / "service"
+    service.mkdir(parents=True)
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("# entrypoint\n")
+    contract = AgentContract(agent="support-agent", runtime=Runtime(language="python"))
+    contract_path = tmp_path / "contract.json"
+    contract_path.write_text(contract.model_dump_json(indent=2) + "\n")
+    before = contract_path.read_text(encoding="utf-8")
+
+    with pytest.raises(contract_module.ContractCredentialRefused) as refused:
+        runtime_repair.apply_runtime_plan_patch(
+            source,
+            contract_path,
+            runtime_repair.RuntimePlanPatch(
+                base_contract_hash=runtime_repair._contract_hash(contract),
+                runtime=Runtime(
+                    language="python",
+                    workdir="service",
+                    install=f"pip install --index-url {_URL_PASSWORD} -e .",
+                    command=["python", "app.py"],
+                    interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+                ),
+                evidence_paths=("service/pyproject.toml", "service/app.py"),
+                diagnostic_codes=("generated_runtime_plan_invalid",),
+                summary="Run the HTTP service declared by the submitted component.",
+            ),
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+
+    assert "runtime.install" in str(refused.value)
+    assert "s3cretPass" not in str(refused.value)
+    assert contract_path.read_text(encoding="utf-8") == before
+
+
+def test_a_data_store_promotion_holding_a_credential_is_refused_and_saves_nothing(
+    tmp_path: Path,
+) -> None:
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(agent="desk", real_use_cases=["book"])
+    (authoring / "contract.json").write_text(
+        contract.model_dump_json(), encoding="utf-8"
+    )
+    before = (authoring / "contract.json").read_text(encoding="utf-8")
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "contract.json").write_text(
+        AgentContract(
+            agent="desk",
+            data_store={
+                "kind": "postgres",
+                "configured_by": "postgres://app:s3cretPass@db.internal/app",
+            },
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(contract_module.ContractCredentialRefused) as refused:
+        authoring_runtime_validation._promote_data_store(contract, authoring, candidate)
+
+    assert "data_store" in str(refused.value)
+    assert "s3cretPass" not in str(refused.value)
+    assert (authoring / "contract.json").read_text(encoding="utf-8") == before
+
+
+def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.contract import AgentContract as Contract
     from fi.alk.harness.contract import write_contract as write
 
@@ -2760,18 +3420,24 @@ def test_prompt_text_copied_into_the_contract_is_cleaned_on_save(tmp_path: Path)
     saved = (tmp_path / "contract.json").read_text(encoding="utf-8")
     assert "hunter2pass" not in saved
     body = json.loads(saved)
-    for text in (body["system_prompt_from"][0]["text"], body["workers"][0]["instructions"]):
+    for text in (
+        body["system_prompt_from"][0]["text"],
+        body["workers"][0]["instructions"],
+    ):
         url = re.search(r"https?://\S+", text)
         assert url is not None
         assert urlsplit(url.group(0)).hostname == "api.example.com"
 
 
-
-def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: Path) -> None:
+def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.contract import AgentContract as Contract
     from fi.alk.harness.tools import _copy_prompt
 
-    (tmp_path / "main.py").write_text('PROMPT = """You help with billing."""\n', encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        'PROMPT = """You help with billing."""\n', encoding="utf-8"
+    )
     contract = Contract.model_validate(
         {
             "agent": "a",
@@ -2782,7 +3448,12 @@ def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: 
                 {
                     "id": "w",
                     "prompt_from": [
-                        {"path": "main.py", "start_line": 1, "end_line": 1, "text": "Invented."}
+                        {
+                            "path": "main.py",
+                            "start_line": 1,
+                            "end_line": 1,
+                            "text": "Invented.",
+                        }
                     ],
                 }
             ],
@@ -2792,3 +3463,41 @@ def test_prompt_text_sent_with_the_contract_is_replaced_by_the_source(tmp_path: 
     assert contract.system_prompt_from[0].text == ""
     assert contract.workers[0].prompt_from[0].text == ""
     assert contract.workers[0].instructions == 'PROMPT = """You help with billing."""'
+
+
+def test_a_runtime_repair_whose_command_holds_a_key_is_refused_and_saves_nothing(
+    tmp_path: Path,
+) -> None:
+    key = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
+    source = tmp_path / "source"
+    service = source / "service"
+    service.mkdir(parents=True)
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("# entrypoint\n")
+    contract = AgentContract(agent="support-agent", runtime=Runtime(language="python"))
+    contract_path = tmp_path / "contract.json"
+    contract_path.write_text(contract.model_dump_json(indent=2) + "\n")
+    before = contract_path.read_text(encoding="utf-8")
+
+    with pytest.raises(contract_module.ContractCredentialRefused) as refused:
+        runtime_repair.apply_runtime_plan_patch(
+            source,
+            contract_path,
+            runtime_repair.RuntimePlanPatch(
+                base_contract_hash=runtime_repair._contract_hash(contract),
+                runtime=Runtime(
+                    language="python",
+                    workdir="service",
+                    command=["python", "app.py", "--token", key],
+                    interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+                ),
+                evidence_paths=("service/pyproject.toml", "service/app.py"),
+                diagnostic_codes=("generated_runtime_plan_invalid",),
+                summary="Run the HTTP service declared by the submitted component.",
+            ),
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+
+    assert "runtime.command" in str(refused.value)
+    assert key not in str(refused.value)
+    assert contract_path.read_text(encoding="utf-8") == before

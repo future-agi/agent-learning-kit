@@ -362,6 +362,8 @@ def test_save_checker_propagates_provider_owned_tools_in_both_modes(
         tools=[{"name": "emit_expense_alert", "args": [], "returns": "dict"}],
         tool_entrypoints=[],
     )
+    # The agent needs no settings: without an answer the check asks before it saves.
+    payload["runtime"]["required_environment"] = {"agent": []}
     checker = SaveChecker(source_root=repo, scan_root=repo, subfolder=None, mode=mode)
 
     async def _run() -> tuple[Any, Any]:
@@ -996,6 +998,61 @@ def test_open_built_flags_tool_entrypoints_from_job(
     assert captured == [True, True, False, False, False, False]
 
 
+def test_open_built_hands_the_world_and_scenario_tools_one_catalogue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import builder as builder_mod
+    from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+
+    to_scenarios: list[Any] = []
+    to_world: list[Any] = []
+
+    def _fake_open_builder(*_args: Any, **kwargs: Any) -> Any:
+        to_scenarios.append(kwargs.get("catalogue"))
+        return SimpleNamespace(tool_progress_at=None)
+
+    monkeypatch.setattr(builder_mod, "open_builder", _fake_open_builder)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rt = object.__new__(HostedChatRuntime)
+    rt.job = {
+        "job_id": "job-1",
+        "run_id": "run-1",
+        "execution": "hosted",
+        "source": {
+            "kind": "github",
+            "visibility": "public",
+            "repository": "acme/agent",
+            "commit_sha": "a" * 40,
+        },
+        "runtime": {"isolation": "dedicated_vm"},
+        "agent": {"connector": "auto"},
+        "metadata": {"generic_harness_v1": True},
+    }
+    rt.source = _write_ambient_repo(tmp_path / "src")
+    rt.workspace = ws
+    rt._nudge = None
+    rt.reviewed = None
+    # Control-only sessions hold the world tools beside the scenario tools.
+    rt._control_only = lambda: True
+    rt._builder_platform_server = lambda: None
+    rt._world_servers = lambda _c, catalogue: to_world.append(catalogue) or {}
+    rt._cast_servers = lambda _c: {}
+    rt._ask = None
+    rt._hosted_prompt = lambda: ""
+    rt._removed_with_key = None
+    rt._tab_status = None
+    rt._make_progress_bridge = None
+    contract = AgentContract.model_validate(_base_payload(tools=[], tool_entrypoints=[]))
+
+    rt._open_built(contract, overview={})
+
+    assert len(to_world) == 1 and to_world[0] is not None
+    assert len(to_scenarios) == 1 and to_scenarios[0] is to_world[0]
+
+
 def test_declare_tool_restores_tool_entrypoints_when_contract_validation_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1018,8 +1075,12 @@ def test_declare_tool_restores_tool_entrypoints_when_contract_validation_fails(
             tool_entrypoints=existing,
         )
     )
-    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
-    monkeypatch.setattr(contract_mod, "validate_contract", lambda _c: ["synthetic-invalid"])
+    declare = _declare_tool_from_suite(
+        contract, out, repo, require_tool_entrypoints=True
+    )
+    monkeypatch.setattr(
+        contract_mod, "validate_contract", lambda _c, saved=None: ["synthetic-invalid"]
+    )
 
     result = asyncio.run(
         declare.handler(

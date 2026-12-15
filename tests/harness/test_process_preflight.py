@@ -1336,6 +1336,11 @@ _SECTION_2F_CODES = frozenset(
         "port_not_consumable",
         "resource_capacity_unknown",
         "resource_capacity_unavailable",
+        # `host_engine_binary_missing` (TH-11282 local certified lane): a managed engine's binary
+        # (postgres, redis-server, rabbitmq-server) is not on the host's PATH, found before any
+        # build or repair. A host setup gap the user fixes by installing it, never a bundle defect:
+        # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
+        "host_engine_binary_missing",
         "policy_unsupported_sdk",
     }
 )
@@ -1958,3 +1963,124 @@ def test_build_environment_rejects_split_world_database_token(tmp_path: Path) ->
     with pytest.raises(PreflightError) as exc_info:
         preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS)
     assert exc_info.value.code == "unknown_placeholder"
+
+
+def test_external_bundle_with_provider_import_and_no_capabilities_fails_preflight(
+    tmp_path: Path,
+) -> None:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"] = {"kind": "external"}
+        body["processes"] = []
+        body["capabilities"] = {}
+        body["readiness"] = []
+        body["seed"] = None
+        body["metadata"] = {
+            "public_benchmark": True,
+            "provider_import": {
+                "type": "retell",
+                "source_target_id": "agent-1",
+                "public_capability": "tools",
+                "admission": "per_tool",
+                "request_binding": True,
+            },
+        }
+        return body
+
+    manifest = _build_bundle(tmp_path, include_seed=False, body_overrides=mutate)
+    with pytest.raises(PreflightError) as exc_info:
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"RETELL_API_KEY": "target_provider"},
+        )
+    assert exc_info.value.code == "capability_unresolved"
+
+
+def test_provider_import_request_binding_accepts_active_call_file_without_postgres(
+    tmp_path: Path,
+) -> None:
+    def _benchmark_provider_bundle(
+        label: str, *, active_call_env: str | None
+    ) -> EnvironmentBundleV2:
+        env: dict[str, str] = {
+            "PORT": "{{PORT_tool-server}}",
+            "TOOL_PATH": "/provider/tools",
+            "EVENT_PATH": "/provider/events",
+            "ALK_BENCHMARK_PROXY_TARGET_FILE": "{{WORLD_DIR}}/benchmark_world_url.txt",
+        }
+        if active_call_env is not None:
+            env["ALK_BENCHMARK_ACTIVE_CALL_FILE"] = active_call_env
+
+        def mutate(body: dict[str, Any]) -> dict[str, Any]:
+            body["runtime"] = {
+                "kind": "process",
+                "evidence_seam": "tool_trace",
+                "control_service": None,
+            }
+            body["processes"] = [
+                {
+                    "name": "tool-server",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "run_command": ["python", "-m", "fi.alk.harness.benchmark_provider_proxy"],
+                    "environment": env,
+                    "user": "svc-tools",
+                    "depends_on": [],
+                }
+            ]
+            body["capabilities"] = {
+                "tools": {
+                    "protocol": "http",
+                    "service": "tool-server",
+                    "container_port": 8080,
+                    "configuration_name": "TOOLS_URL",
+                }
+            }
+            body["readiness"] = [
+                {"capability": "tools", "path": "/health", "timeout_seconds": 60}
+            ]
+            body["seed"] = None
+            body["metadata"] = {
+                "public_benchmark": True,
+                "provider_import": {
+                    "type": "retell",
+                    "source_target_id": "agent-1",
+                    "public_capability": "tools",
+                    "admission": "per_tool",
+                    "request_binding": True,
+                },
+            }
+            return body
+
+        bundle_root = tmp_path / label
+        bundle_root.mkdir()
+        return _build_bundle(bundle_root, include_seed=False, body_overrides=mutate)
+
+    ok_manifest = _benchmark_provider_bundle(
+        "with_file", active_call_env="{{WORLD_DIR}}/benchmark_active_call.json"
+    )
+    assert (
+        preflight_bundle(
+            tmp_path / "with_file",
+            ok_manifest,
+            parallelism=1,
+            secret_refs={"RETELL_API_KEY": "target_provider"},
+        )
+        is None
+    )
+
+    for label, bad_env in (
+        ("without_file", None),
+        ("absolute_path", "/tmp/attacker_target.json"),
+        ("traversal_path", "{{WORLD_DIR}}/../escape.json"),
+    ):
+        bad_manifest = _benchmark_provider_bundle(label, active_call_env=bad_env)
+        with pytest.raises(PreflightError) as exc_info:
+            preflight_bundle(
+                tmp_path / label,
+                bad_manifest,
+                parallelism=1,
+                secret_refs={"RETELL_API_KEY": "target_provider"},
+            )
+        assert exc_info.value.code == "capability_unresolved"
