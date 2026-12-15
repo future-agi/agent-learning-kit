@@ -607,6 +607,13 @@ def _unknown_reference_tools(source: str, tool_names: set[str] | frozenset[str])
                 ):
                     for tgt in node.targets:
                         item_vars.update(_target_names(tgt))
+                elif isinstance(val, (ast.ListComp, ast.SetComp, ast.GeneratorExp)) and val.generators:
+                    src = val.generators[0].iter
+                    if any(_uses_name(src, c) for c in collection_vars) and (
+                        not world_param or not _uses_name(src, world_param)
+                    ):
+                        for tgt in node.targets:
+                            collection_vars.update(_target_names(tgt))
                 elif any(_uses_name(val, c) for c in collection_vars) and (
                     not world_param or not _uses_name(val, world_param)
                 ):
@@ -717,19 +724,54 @@ def _is_const_str_sequence(node: ast.AST) -> bool:
     )
 
 
-def _loop_exits_early(loop: ast.For) -> bool:
-    """True when `loop` breaks out of itself or returns early (e.g. find-first)."""
-    stack: list[ast.AST] = list(loop.body)
+def _has_loop_exit(nodes: Sequence[ast.stmt], *, allow_break: bool = True) -> bool:
+    stack: list[tuple[ast.AST, bool]] = [(n, allow_break) for n in nodes]
     while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Break):
+        node, can_break = stack.pop()
+        if isinstance(node, ast.Break) and can_break:
             return True
         if isinstance(node, ast.Return):
             return True
-        if isinstance(node, (ast.For, ast.While, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        stack.extend(ast.iter_child_nodes(node))
+        if isinstance(node, (ast.For, ast.While)):
+            for child in ast.iter_child_nodes(node):
+                stack.append((child, False))
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, can_break))
     return False
+
+
+def _loop_exits_early_after(loop: ast.For, target: ast.AST) -> bool:
+    """True when `loop` breaks out of itself or returns after `target` executes."""
+
+    def _walk_block(stmts: Sequence[ast.stmt], in_inner_loop: bool) -> tuple[bool, bool]:
+        for idx, stmt in enumerate(stmts):
+            if stmt is target:
+                return True, _has_loop_exit(stmts[idx + 1 :], allow_break=not in_inner_loop)
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            child_in_loop = in_inner_loop or isinstance(stmt, (ast.For, ast.While))
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    found, exits = _walk_block(sub, child_in_loop)
+                    if found:
+                        return True, exits or _has_loop_exit(
+                            stmts[idx + 1 :], allow_break=not in_inner_loop
+                        )
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    found, exits = _walk_block(handler.body, child_in_loop)
+                    if found:
+                        return True, exits or _has_loop_exit(
+                            stmts[idx + 1 :], allow_break=not in_inner_loop
+                        )
+        return False, False
+
+    _, exits = _walk_block(loop.body, in_inner_loop=False)
+    return exits
 
 
 def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
@@ -762,8 +804,6 @@ def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
             continue
         if not isinstance(stmt.target, ast.Name):
             continue
-        if _loop_exits_early(stmt):
-            continue
         step_var = stmt.target.id
 
         # Track local variables derived from `step_var` (e.g. `args = step.get("arguments", {})`)
@@ -784,11 +824,12 @@ def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
         for node in ast.walk(stmt):
             if not isinstance(node, ast.Assign):
                 continue
+            assign_overwrites = False
             for tgt in node.targets:
                 # Pattern 1: `wanted = step.get("arguments", {})` or `wanted = args`
                 if isinstance(tgt, ast.Name) and tgt.id in pre_loop_dicts:
                     if any(_uses_name(node.value, name) for name in step_derived):
-                        overwrites = True
+                        assign_overwrites = True
                         break
                 # Pattern 2: `wanted["query"] = ...` or `wanted[k] = ...` where k iterates over constant keys
                 if (
@@ -799,9 +840,10 @@ def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
                     if _const_str(tgt.slice) is not None or (
                         isinstance(tgt.slice, ast.Name) and tgt.slice.id in const_key_vars
                     ):
-                        overwrites = True
+                        assign_overwrites = True
                         break
-            if overwrites:
+            if assign_overwrites and not _loop_exits_early_after(stmt, node):
+                overwrites = True
                 break
         if overwrites:
             return [
@@ -1093,17 +1135,8 @@ def normalize_covers_rules(contract: Any, refs: Sequence[str]) -> tuple[list[str
     return normalized, None
 
 
-_MANNER_OR_STYLE_ADVISORY = re.compile(
-    r"\b(?:responds|handles|acts|behaves|keeps|maintains|stays|remains|provides|gives|offers)\b"
-    r"[^.;\n]{0,40}\b(?:appropriately|protectively|patiently|brief|briefly|concise|concisely|"
-    r"succinct|friendly\s+tone|warm\s*,?\s*friendly|pleasant\s+responses|age-appropriate\s+assistance)\b",
-    re.IGNORECASE,
-)
-
-
 def judged_wording_advisory(sub_goal: SubGoal) -> str:
-    """Advisory notes for judged sub-goals (never refusals): accuracy claims, unrenderable audio,
-    or manner-only / universal-style phrasing."""
+    """Advisory notes for judged sub-goals (never refusals): accuracy claims or unrenderable audio."""
     if sub_goal.check.strip():
         return ""
     text = f"{sub_goal.what} {sub_goal.judged}"
@@ -1119,12 +1152,6 @@ def judged_wording_advisory(sub_goal: SubGoal) -> str:
         said.append(
             "it depends on audio a synthesised caller never produces. Name what a caller can do: a "
             "vague or half-finished question the agent has to clarify"
-        )
-    graded_lines = _criteria_lines(sub_goal.judged, "Pass when", "Fail when")
-    if any(_MANNER_OR_STYLE_ADVISORY.search(line) for line in graded_lines):
-        said.append(
-            "its criteria lean on manner or universal style/brevity wording rather than a concrete action; "
-            "prefer naming the specific behaviour the agent must take or avoid"
         )
     return f"{sub_goal.name}: " + "; and ".join(said) + ". Add it again reworded" if said else ""
 

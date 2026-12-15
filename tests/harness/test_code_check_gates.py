@@ -164,6 +164,28 @@ def test_validate_sub_goal_allows_find_first_loop_with_break_or_return():
     )
     assert validate_sub_goal(find_first_break) == []
 
+    guard_return_overwrite = SubGoal(
+        name="record_updated_after_guard",
+        what="The requested record was updated.",
+        verifier="code",
+        reference="record_id from caller",
+        check='''def check(world, calls, reference):
+    wanted = None
+    for step in reference:
+        if not step:
+            return None
+        if step.get("tool") == "update_record":
+            wanted = step.get("arguments", {}).get("record_id")
+    if not wanted:
+        return None
+    made = [c for c in calls if c.name == "update_record" and c.ok]
+    if not any((c.arguments or {}).get("record_id") == wanted for c in made):
+        return f"done wrong: expected {wanted!r}"
+    return None
+''',
+    )
+    assert bool(validate_sub_goal(guard_return_overwrite))
+
 
 def test_validate_sub_goal_refuses_search_query_comparison_but_allows_record_id_vs_target():
     from fi.alk.harness.catalogue import SubGoal, validate_sub_goal

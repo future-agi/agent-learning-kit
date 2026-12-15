@@ -1879,23 +1879,26 @@ def apply_door_held_rows(
         if (row.get("actor_id") or AGENT) != AGENT:
             continue
         outcome = row.get("outcome")
-        if outcome not in ("faulted", "refused"):
-            continue
+        is_held = outcome in ("faulted", "refused")
         wanted_name = str(row.get("name") or "")
         wanted_args = _loose_arguments(row_arguments(row.get("arguments")))
         for idx, call in enumerate(kept):
-            if idx in matched or not call.ok or call.source != evidence.AGENT:
+            if idx in matched or call.source != evidence.AGENT:
+                continue
+            if not is_held and not call.ok:
                 continue
             if call.name != wanted_name:
                 continue
             if not same_json(_loose_arguments(call.arguments), wanted_args):
                 continue
-            reason = row.get("error") or row.get("refusal") or row.get("refusal_code")
-            error = str(reason).strip()[:2000] if reason not in (None, "") else NO_ERROR_GIVEN
-            call.ok = False
-            call.result = None
-            call.error = error
-            call.refused = call.refused or (outcome == "refused")
+            if is_held:
+                if call.ok:
+                    reason = row.get("error") or row.get("refusal") or row.get("refusal_code")
+                    error = str(reason).strip()[:2000] if reason not in (None, "") else NO_ERROR_GIVEN
+                    call.ok = False
+                    call.result = None
+                    call.error = error
+                call.refused = call.refused or (outcome == "refused")
             matched.add(idx)
             break
     return kept

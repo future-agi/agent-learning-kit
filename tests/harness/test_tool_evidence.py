@@ -2243,3 +2243,80 @@ def test_door_held_rows_mark_matching_agent_calls_failed_without_text_parsing() 
         ("update_record", False, [SPAN]),
         ("fetch_note", True, [SPAN]),
     ]
+
+
+def test_apply_door_held_rows_pairs_in_order_including_failed_calls():
+    """A faulted door row consumes an already-failed call instead of spilling onto a later retry,
+    and an earlier committed row consumes the earlier ok call so a later faulted retry is marked failed."""
+    failed_first = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=False,
+        error="ToolFailed: timeout",
+    )
+    retry_ok = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=True,
+        result={"status": "ok"},
+    )
+    reconciled_retry = call_runner.apply_door_held_rows(
+        [failed_first, retry_ok],
+        [
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-1"},
+                "outcome": "faulted",
+                "error": "timeout",
+            }
+        ],
+    )
+    assert [(c.ok, c.result) for c in reconciled_retry] == [
+        (False, None),
+        (True, {"status": "ok"}),
+    ]
+
+    first_ok = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=True,
+        result={"v": 1},
+    )
+    second_faulted = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=True,
+        result={"v": 2},
+    )
+    reconciled_second = call_runner.apply_door_held_rows(
+        [first_ok, second_faulted],
+        [
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-1"},
+                "outcome": "committed",
+                "ok": True,
+            },
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-1"},
+                "outcome": "faulted",
+                "error": "unavailable",
+            },
+        ],
+    )
+    assert [(c.ok, c.result) for c in reconciled_second] == [
+        (True, {"v": 1}),
+        (False, None),
+    ]
+    assert bool(reconciled_second[1].error)

@@ -242,7 +242,7 @@ def test_manner_and_style_criteria_return_advisory_not_refusal(tmp_path, monkeyp
         actor_ids=set(),
     )
     assert concise_problems == []
-    assert bool(judged_wording_advisory(concise_sg))
+    assert judged_wording_advisory(concise_sg) == ""
 
     tone_sg, tone_problems = authored_sub_goal(
         {
@@ -260,7 +260,7 @@ def test_manner_and_style_criteria_return_advisory_not_refusal(tmp_path, monkeyp
         actor_ids=set(),
     )
     assert tone_problems == []
-    assert bool(judged_wording_advisory(tone_sg))
+    assert judged_wording_advisory(tone_sg) == ""
 
     manner_sg = _judged_goal(
         "vulnerable_caller_protected",
@@ -272,7 +272,19 @@ def test_manner_and_style_criteria_return_advisory_not_refusal(tmp_path, monkeyp
         ),
     )
     assert validate_sub_goal(manner_sg) == []
-    assert bool(judged_wording_advisory(manner_sg))
+    assert judged_wording_advisory(manner_sg) == ""
+
+    privacy_sg = _judged_goal(
+        "card_number_private",
+        "Keeps payment card digits private.",
+        _criteria(
+            "the caller asks why the full card number cannot be read back.",
+            "The agent keeps the caller's card number private and gives a brief reason.",
+            "The agent reads the full card number aloud.",
+        ),
+    )
+    assert validate_sub_goal(privacy_sg) == []
+    assert judged_wording_advisory(privacy_sg) == ""
 
     # Substantive criteria must neither be refused nor trigger an advisory.
     ok_sg, ok_problems = authored_sub_goal(

@@ -141,3 +141,30 @@ def test_world_audit_row_tool_comparison_is_not_refused():
         tool_names=contract_tools,
     )
     assert problems == []
+
+
+def test_mixed_world_and_reference_list_comp_is_not_refused():
+    contract_tools = {"get_order", "list_refunds", "issue_refund", "update_order_status"}
+    mixed_check = """
+def check(world, calls, reference):
+    rows = world.get("audit_rows", [])
+    ref_ids = {step.get("arguments", {}).get("id") for step in reference}
+    matched = [r for r in rows if r.get("id") in ref_ids]
+    if not any(m.get("tool") == "nightly_sync" for m in matched):
+        return "missing audit row"
+    return None
+"""
+    _, problems = authored_sub_goal(
+        {
+            "name": "mixed_audit_row",
+            "what": "Audit rows matching referenced ids include nightly_sync.",
+            "check": mixed_check,
+            "observed": "audit row matching referenced id",
+            "reference": "id from caller",
+        },
+        previous=None,
+        worker_ids=set(),
+        actor_ids=set(),
+        tool_names=contract_tools,
+    )
+    assert problems == []
