@@ -912,11 +912,13 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         fs.readFileSync(path.join(__dirname, 'fixtures', 'eval_error_code_contract.json'), 'utf8'));
     const realTransport = (reply: (config: any) => { status: number; data: unknown }) => {
         const axiosRequest = jest.fn(async (config: any) => reply(config));
-        const transport = {
+        const transport = Object.assign(Object.create(HttpClient.prototype), {
+            _baseUrl: 'https://api.futureagi.com',
+            _origin: new URL('https://api.futureagi.com').origin,
             _axiosInstance: { request: axiosRequest },
             _executor: new BoundedExecutor(1, 1),
             _defaultTimeout: 200, _defaultRetryAttempts: 3, _defaultRetryDelay: 1,
-        };
+        });
         mockRequest.mockImplementation((config: any, handler?: any) =>
             HttpClient.prototype.request.call(transport as any, config, handler));
         return axiosRequest;
@@ -1169,11 +1171,13 @@ describe('Evaluator.getExecution on an HTTP error', () => {
             if ('reject' in reply) throw reply.reject;
             return reply;
         });
-        const transport = {
+        const transport = Object.assign(Object.create(HttpClient.prototype), {
+            _baseUrl: 'https://api.futureagi.com',
+            _origin: new URL('https://api.futureagi.com').origin,
             _axiosInstance: { request: axiosRequest },
             _executor: new BoundedExecutor(1, 1),
             _defaultTimeout: 200, _defaultRetryAttempts: 3, _defaultRetryDelay: RETRY_DELAY_MS,
-        };
+        });
         const client = new Evaluator({ fiApiKey: 'fixture', fiSecretKey: 'fixture' });
         ((client as any).request as jest.Mock).mockReset().mockImplementation(
             (config: any, handler?: any) => HttpClient.prototype.request.call(transport as any, config, handler));

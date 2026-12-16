@@ -20,8 +20,12 @@ import { RequestConfig } from "./types.js";
 export abstract class ResponseHandler<T = any, U = any> {
     static readonly _classifyRejectedResponse: boolean = false;
 
-    static parse<T, U>(response: AxiosResponse, handlerClass: typeof ResponseHandler): T | U {
-        const status = response?.status;
+    static parse<T, U>(
+        response: AxiosResponse,
+        handlerClass: typeof ResponseHandler,
+        capturedStatus?: unknown
+    ): T | U {
+        const status = capturedStatus !== undefined ? capturedStatus : response?.status;
         if (!response || status !== 200) {
             handlerClass._handleError(response, status);
         }
@@ -197,12 +201,12 @@ export class HttpClient {
         return this._executor.submit(async () => {
             for (let attempt = 0; attempt < retryAttempts; attempt++) {
                 try {
-                    const response = await this._send(requestConfig, isWrite);
+                    const { response, status } = await this._send(requestConfig, isWrite);
                     if (responseHandler) {
-                        return ResponseHandler.parse(response, responseHandler);
+                        return ResponseHandler.parse(response, responseHandler, status);
                     }
-                    if (response.status >= 400 || (isWrite && response.status >= 300)) {
-                        ResponseHandler._handleError(response);
+                    if (typeof status === "number" && (status >= 400 || (isWrite && status >= 300))) {
+                        ResponseHandler._handleError(response, status);
                     }
                     return response;
                 } catch (caught) {
@@ -260,18 +264,21 @@ export class HttpClient {
      * POST/PATCH redirects are returned unfollowed and surface as errors.
      * `requestConfig` is never mutated, so a retry starts from the original URL.
      */
-    private async _send(requestConfig: any, isWrite: boolean): Promise<AxiosResponse> {
+    private async _send(
+        requestConfig: any,
+        isWrite: boolean
+    ): Promise<{ response: AxiosResponse; status: unknown }> {
         let hopConfig = requestConfig;
         let currentUrl = this._absoluteUrl(String(requestConfig.url ?? ""));
         for (let hops = 0; ; hops++) {
             const response = await this._axiosInstance.request(hopConfig);
-            const location = isRedirectStatus(response?.status) ? locationHeader(response) : undefined;
+            const status = response?.status;
+            const location = isRedirectStatus(status) ? locationHeader(response) : undefined;
             if (isWrite || location === undefined) {
-                return response;
+                return { response, status };
             }
-            const status = response.status;
             // Refuses an unparseable, cross-origin or over-the-cap target.
-            const target = sameOriginTarget(status, location, currentUrl, this._origin, hops);
+            const target = sameOriginTarget(status as number, location, currentUrl, this._origin, hops);
             const method = String(hopConfig.method || "GET").toUpperCase();
             const toGet = status === 303 && method !== "GET" && method !== "HEAD";
             const hasBody = hopConfig.data !== undefined && hopConfig.data !== null;
