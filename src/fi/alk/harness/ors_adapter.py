@@ -964,7 +964,10 @@ def _run_tool(
         if getattr(public, "blocks", ())
         else [{"type": "text", "text": json.dumps(public.output)}]
     )
-    blocks = _validated_wire_blocks(raw_blocks)
+    try:
+        blocks = _validated_wire_blocks(raw_blocks)
+    except OrsError as exc:
+        return run_tool_error(exc.detail, exc.code or "media_limit_exceeded")
     if episode.observe().end_reason in _CONVERSATION_OVER:
         # The conversation is over, so this line is the episode's last: grade now and
         # put the reward on it, as a stock client expects, rather than refusing its next call.

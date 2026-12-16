@@ -45,7 +45,10 @@ from fi.alk.bench.runners.container_shell import (
     SHELL_BENCHMARK_CONFIGS,
     _load_harbor_upstream_tasks,
 )
-from fi.alk.bench.tau_world_sealing import BENCHMARK_WORLD_RUNTIMES
+from fi.alk.bench.tau_world_sealing import (
+    BENCHMARK_WORLD_RUNTIMES,
+    RESERVED_BENCHMARK_WORLD_RUNTIMES,
+)
 from fi.alk.bench.world_observation import (
     MAX_WORLD_STATE_BYTES,
     WORLD_OBSERVATION_SCHEMA,
@@ -152,13 +155,14 @@ def test_world_state_is_scrubbed_and_bounded() -> None:
 
 
 def test_new_runner_and_runtime_constants_registered() -> None:
-    expected_runtimes = {
+    expected_reserved = {
         WORLD_RUNTIME_HARBOR_BUNDLE,
         WORLD_RUNTIME_RETRO_SYNTHESIS,
         WORLD_RUNTIME_DISCRETE_EVENT_OPS,
         WORLD_RUNTIME_STATEFUL_GAME,
     }
-    assert expected_runtimes.issubset(BENCHMARK_WORLD_RUNTIMES)
+    assert expected_reserved == set(RESERVED_BENCHMARK_WORLD_RUNTIMES)
+    assert expected_reserved.isdisjoint(BENCHMARK_WORLD_RUNTIMES)
     assert {
         RUNNER_KIND_HARBOR_BUNDLE,
         RUNNER_KIND_RETRO_SYNTHESIS,
@@ -188,12 +192,26 @@ def _write_minimal_harbor_task(root: Path, name: str = "task-1", *, version: str
 
 def test_harbor_task_load_and_withheld_separation(tmp_path: Path) -> None:
     tdir = _write_minimal_harbor_task(tmp_path)
+    # INV-2: Held-out verifier fields (f2p/p2p/solution digest) NEVER enter agent-visible metadata
+    (tdir / "tests" / "f2p.json").write_text(
+        json.dumps(["tests/test_secret.py::test_hidden_case"]), encoding="utf-8"
+    )
+    (tdir / "tests" / "p2p.json").write_text(
+        json.dumps(["tests/test_smoke.py::test_ok"]), encoding="utf-8"
+    )
+    # Normal repo subdirectory named app/tests/ under environment/ is allowed
+    (tdir / "environment" / "app" / "tests").mkdir(parents=True)
+    (tdir / "environment" / "app" / "tests" / "test_app.py").write_text("assert True\n", encoding="utf-8")
+
     spec = load_harbor_task_dir(tdir, benchmark_id="smoldataenvs", domain="data_analysis")
     assert spec.task_id == "task-1"
     assert spec.qualified_name == "demo/task-1"
     assert spec.schema_version in HARBOR_SCHEMA_VERSIONS
-    assert spec.starter_files == {"app.py": "print('hi')\n"}
+    assert spec.starter_files["app.py"] == "print('hi')\n"
+    assert spec.starter_files["app/tests/test_app.py"] == "assert True\n"
     assert spec.withheld_solution_sha256 is not None
+    assert spec.fail_to_pass == ("tests/test_secret.py::test_hidden_case",)
+    assert spec.pass_to_pass == ("tests/test_smoke.py::test_ok",)
     assert "patch.diff" not in spec.starter_files
     assert spec.test_script is not None
     assert spec.agent_timeout_seconds == 45.0
@@ -204,7 +222,14 @@ def test_harbor_task_load_and_withheld_separation(tmp_path: Path) -> None:
     defs = _load_harbor_upstream_tasks(tmp_path, cfg)
     assert len(defs) == 1
     assert defs[0].task_id == "task-1"
-    assert harbor_to_shell_definition(spec, cfg).task_id == "task-1"
+    shell_def = harbor_to_shell_definition(spec, cfg)
+    assert shell_def.task_id == "task-1"
+    agent_visible = shell_def.to_agent_visible_dict()
+    assert agent_visible["metadata"] == {"source_format": "harbor_task_dir"}
+    agent_blob = json.dumps(agent_visible)
+    assert "test_hidden_case" not in agent_blob
+    assert "fail_to_pass" not in agent_blob
+    assert "withheld_solution_sha256" not in agent_blob
     assert len(load_harbor_suite(tmp_path, benchmark_id="smoldataenvs", domain="data_analysis")) == 1
 
 
@@ -244,6 +269,24 @@ def test_harbor_task_fail_closed_refusals(tmp_path: Path) -> None:
     with pytest.raises(HarborTaskError) as exc_info:
         load_harbor_task_dir(sym)
     assert exc_info.value.code == "harbor_symlink"
+
+    # Symlink on instruction.md outside environment/ also refused
+    sym_inst = _write_minimal_harbor_task(tmp_path / "sym_inst")
+    secret = tmp_path / "host_secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+    (sym_inst / "instruction.md").unlink()
+    (sym_inst / "instruction.md").symlink_to(secret)
+    with pytest.raises(HarborTaskError) as exc_info:
+        load_harbor_task_dir(sym_inst)
+    assert exc_info.value.code == "harbor_symlink"
+
+    # Empty setup.sha256 -> coded HarborTaskError (never IndexError)
+    bad_sha = _write_minimal_harbor_task(tmp_path / "bad_sha")
+    (bad_sha / "environment" / "setup.tar.gz").write_bytes(b"abc")
+    (bad_sha / "environment" / "setup.sha256").write_text("", encoding="utf-8")
+    with pytest.raises(HarborTaskError) as exc_info:
+        load_harbor_task_dir(bad_sha)
+    assert exc_info.value.code == "harbor_path_unsafe"
 
     # Dockerfile required_image extraction
     df = _write_minimal_harbor_task(tmp_path / "df")
@@ -297,12 +340,29 @@ def test_media_roundtrip_image_audio_and_cua_normalization() -> None:
     assert parts[1] == "Transcribe."
     assert isinstance(parts[2], Media) and parts[2].kind == "image" and parts[2].data == png_bytes
 
-    # 6 MB cap enforced (at construction and via validate_wire_blocks)
+    # 6 MB cap enforced (including against lying detail.bytes=0 for BOTH image and audio!)
     with pytest.raises(MediaError):
         Media(kind="image", mime_type="image/png", data=b"x" * (MAX_MEDIA_BYTES + 1))
     half = Media(kind="image", mime_type="image/png", data=b"x" * (MAX_MEDIA_BYTES // 2 + 1))
     with pytest.raises(MediaError):
         validate_wire_blocks([half, half])
+
+    big_b64 = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode("ascii")
+    lying_img = {"type": "image", "mimeType": "image/png", "data": big_b64, "detail": {"bytes": 0}}
+    with pytest.raises(MediaError):
+        validate_wire_blocks([lying_img, lying_img])
+
+    huge_aud_b64 = base64.b64encode(b"y" * (MAX_MEDIA_BYTES + 1024)).decode("ascii")
+    lying_aud = {
+        "type": "text",
+        "text": "[audio]",
+        "detail": {
+            "bytes": 0,
+            AUDIO_DETAIL_KEY: {"mimeType": "audio/wav", "data": huge_aud_b64},
+        },
+    }
+    with pytest.raises(MediaError):
+        validate_wire_blocks([lying_aud])
 
 
 class _DummyCatalogue:
@@ -481,7 +541,7 @@ def test_ors_routes_lazy_discovery_and_10k_cap() -> None:
 
 
 def test_rl_ineligible_reason_table_and_serve_request_corpus(tmp_path: Path) -> None:
-    # ServeRequest accepts corpus grant and rejects unknown keys
+    # ServeRequest accepts https corpus grant and rejects non-https URLs (SSRF boundary)
     req = ServeRequest(
         environment="fleurs_asr",
         bundle_root="/work/bundle",
@@ -489,15 +549,26 @@ def test_rl_ineligible_reason_table_and_serve_request_corpus(tmp_path: Path) -> 
         corpus=CorpusGrant(base_url="https://example.invalid/fleurs"),
     )
     assert req.corpus is not None and req.corpus.base_url == "https://example.invalid/fleurs"
+    with pytest.raises(ValueError, match="https://"):
+        CorpusGrant(base_url="http://169.254.169.254/latest/meta-data")
 
-    # Bench release admitted
+    # Bench release admitted (registered runtime)
     bench = tmp_path / "bench"
     (bench / "environment").mkdir(parents=True)
     (bench / "environment" / "world_config.json").write_text(
-        json.dumps({"world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE}), encoding="utf-8"
+        json.dumps({"world_runtime": "container_shell_world"}), encoding="utf-8"
     )
     assert _ServedReleases._classify_release_kind(bench) == "bench"
     assert _ServedReleases._rl_ineligible_reason(bench) is None
+
+    # Site release declaring CUA environment_needs in environment/release.json is refused (tools bypass closed)
+    site_cua = tmp_path / "site_cua"
+    (site_cua / "environment").mkdir(parents=True)
+    (site_cua / "environment" / "release.json").write_text(
+        json.dumps({"environment_needs": ["browser"]}), encoding="utf-8"
+    )
+    assert _ServedReleases._classify_release_kind(site_cua) == "site_cua_bypass"
+    assert _ServedReleases._rl_ineligible_reason(site_cua) == "cua_certification_missing"
 
     # Corpus release admitted
     corpus = tmp_path / "corpus"

@@ -2928,6 +2928,15 @@ class CorpusGrant(BaseModel):
     headers: dict[str, SecretStr] = Field(default_factory=dict)
 
 
+    @model_validator(mode="after")
+    def _validate_base_url(self) -> CorpusGrant:
+        if self.base_url is not None:
+            parsed = urlsplit(self.base_url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise ValueError("CorpusGrant.base_url must be a valid https:// URL")
+        return self
+
+
 class ServeRequest(BaseModel):
     """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
 
@@ -3017,6 +3026,15 @@ def _open_source_tree(path: Path) -> None:
             if not item.is_symlink():
                 item_mode = stat.S_IMODE(item.stat(follow_symlinks=False).st_mode)
                 item.chmod((item_mode & ~0o022) | 0o444)
+
+
+_RL_REQUIRES_CUA_ATTESTATION: Mapping[str, bool] = {
+    "cua": True,
+    "site_cua_bypass": True,
+    "bench": False,
+    "corpus": False,
+    "standard": False,
+}
 
 
 class _ServedReleases:
@@ -3136,6 +3154,15 @@ class _ServedReleases:
                 if isinstance(runtime, str) and runtime in BENCHMARK_WORLD_RUNTIMES:
                     return "bench"
 
+        env_release = bundle / "environment" / "release.json"
+        if env_release.is_file():
+            try:
+                rel_doc = json.loads(env_release.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rel_doc = None
+            if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
+                return "site_cua_bypass"
+
         suite_json = bundle / "suite" / "suite.json"
         if suite_json.is_file():
             try:
@@ -3217,13 +3244,9 @@ class _ServedReleases:
         release_kind = (
             "cua" if (cua_bundle or cua_requested) else cls._classify_release_kind(bundle)
         )
-        requires_cua_attestation = {
-            "cua": True,
-            "bench": False,
-            "corpus": False,
-            "standard": False,
-        }
-        if requires_cua_attestation.get(release_kind, True) and not cua_attested:
+        if release_kind == "site_cua_bypass":
+            return "cua_certification_missing"
+        if _RL_REQUIRES_CUA_ATTESTATION.get(release_kind, True) and not cua_attested:
             return "cua_certification_missing"
         return None
 

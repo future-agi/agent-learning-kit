@@ -77,6 +77,7 @@ from ..tau_world_sealing import (
     _write_reproducible_tar_gz,
     safe_task_slug,
 )
+from ._harbor_task import _load_harbor_upstream_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -1313,9 +1314,7 @@ def _shell_tools_schema(*, include_submit_flag: bool) -> list[dict[str, Any]]:
     return tools
 
 
-# --- Harbor Upstream Loader (moved to _harbor_task.py) --------------------------------
-
-from ._harbor_task import _load_harbor_upstream_tasks  # noqa: E402, F401
+# --- Harbor Upstream Loader (moved to _harbor_task.py; imported at top of module) ----
 
 
 # --- Bundled Canonical Suites (Real Executable Tasks) --------------------------------

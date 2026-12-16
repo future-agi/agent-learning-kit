@@ -82,10 +82,16 @@ def parse_wav_mono_float32(raw: bytes) -> tuple[Any, int, int]:
         raise MediaError("invalid WAV channels or sample_rate")
 
     if audio_format == 1 and bits_per_sample == 16:
+        if len(pcm_data) % 2 != 0:
+            raise MediaError("WAV 16-bit PCM data length is not a multiple of 2 bytes")
         arr = np.frombuffer(pcm_data, dtype="<i2").astype(np.float32) / 32768.0
     elif audio_format == 1 and bits_per_sample == 32:
+        if len(pcm_data) % 4 != 0:
+            raise MediaError("WAV 32-bit PCM data length is not a multiple of 4 bytes")
         arr = np.frombuffer(pcm_data, dtype="<i4").astype(np.float32) / 2147483648.0
     elif audio_format == 3 and bits_per_sample == 32:
+        if len(pcm_data) % 4 != 0:
+            raise MediaError("WAV 32-bit float data length is not a multiple of 4 bytes")
         arr = np.frombuffer(pcm_data, dtype="<f4").astype(np.float32, copy=True)
     else:
         raise MediaError(
@@ -182,35 +188,41 @@ def _media_to_wire(item: Media) -> dict[str, Any]:
     }
 
 
-def _raw_bytes_of_wire_block(block: Mapping[str, Any]) -> int:
-    btype = block.get("type")
-    if btype == "image":
-        detail = block.get("detail")
-        if isinstance(detail, Mapping) and isinstance(detail.get("bytes"), int):
-            return int(detail["bytes"])
-        data = block.get("data")
-        if isinstance(data, str):
-            return (len(data) * 3) // 4
-    elif btype == "text":
-        detail = block.get("detail")
-        if isinstance(detail, Mapping) and isinstance(detail.get(AUDIO_DETAIL_KEY), Mapping):
-            if isinstance(detail.get("bytes"), int):
-                return int(detail["bytes"])
-            audio = detail[AUDIO_DETAIL_KEY]
-            data = audio.get("data")
-            if isinstance(data, str):
-                return (len(data) * 3) // 4
-    return 0
+def _decode_base64_bounded(data: Any, *, kind: str, max_bytes: int = MAX_MEDIA_BYTES) -> bytes:
+    if not isinstance(data, str) or not data:
+        raise MediaError(f"{kind} block requires non-empty base64 data")
+    # Pre-check encoded length so a massive payload cannot allocate unbounded RAM before failing.
+    if len(data) > ((max_bytes + 2) // 3) * 4 + 64:
+        raise MediaError(f"{kind} block exceeds MAX_MEDIA_BYTES ({max_bytes})")
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except Exception as exc:
+        raise MediaError(f"{kind} block contains invalid base64 data") from exc
+    if not raw:
+        raise MediaError(f"{kind} block requires non-empty data")
+    if len(raw) > max_bytes:
+        raise MediaError(f"{kind} block exceeds MAX_MEDIA_BYTES ({len(raw)} > {max_bytes})")
+    return raw
 
 
-def to_wire(block: Media | Mapping[str, Any]) -> dict[str, Any]:
-    """Normalise a :class:`Media` or dict block into the canonical ORS wire shape.
+def _to_wire_with_size(
+    block: Media | Mapping[str, Any], *, max_media_bytes: int = MAX_MEDIA_BYTES
+) -> tuple[dict[str, Any], int]:
+    """Normalise a block and return ``(wire_dict, verified_raw_media_bytes)``.
 
-    Accepts existing CUA image dicts (``mime_type``, ``frame_ref``, ``frame_sha256``)
-    and moves non-ORS image keys into ``detail`` so CUA lanes stay compatible.
+    Never trusts incoming ``detail["bytes"]`` or ``detail["sha256"]``: always computes
+    them from decoded raw bytes so untrusted tool output cannot bypass ``MAX_MEDIA_BYTES``.
     """
     if isinstance(block, Media):
-        return _media_to_wire(block)
+        if len(block.data) > max_media_bytes:
+            raise MediaError(
+                f"{block.kind} block exceeds MAX_MEDIA_BYTES ({len(block.data)} > {max_media_bytes})"
+            )
+        wire = _media_to_wire(block)
+        # Always enforce authoritative bytes/sha256 even if caller supplied conflicting detail.
+        wire["detail"]["sha256"] = block.sha256
+        wire["detail"]["bytes"] = len(block.data)
+        return wire, len(block.data)
     if not isinstance(block, Mapping):
         raise MediaError(f"unsupported block type {type(block).__name__}")
 
@@ -220,30 +232,46 @@ def to_wire(block: Media | Mapping[str, Any]) -> dict[str, Any]:
         mime = str(out.pop("mimeType", None) or out.pop("mime_type", None) or "image/png")
         if mime not in IMAGE_TYPES:
             raise MediaError(f"unsupported image mimeType {mime!r}")
-        data = out.get("data")
-        if not isinstance(data, str) or not data:
-            raise MediaError("image block requires non-empty base64 data")
+        raw = _decode_base64_bounded(out.get("data"), kind="image", max_bytes=max_media_bytes)
         detail = dict(out.get("detail") or {}) if isinstance(out.get("detail"), Mapping) else {}
         for extra_key in ("frame_ref", "frame_sha256"):
             if extra_key in out:
                 detail[extra_key] = out.pop(extra_key)
-        try:
-            raw = base64.b64decode(data, validate=True)
-        except Exception as exc:
-            raise MediaError("image block contains invalid base64 data") from exc
-        if len(raw) > MAX_MEDIA_BYTES:
-            raise MediaError(
-                f"image block exceeds MAX_MEDIA_BYTES ({len(raw)} > {MAX_MEDIA_BYTES})"
-            )
-        detail.setdefault("sha256", hashlib.sha256(raw).hexdigest())
-        detail.setdefault("bytes", len(raw))
+        detail["sha256"] = hashlib.sha256(raw).hexdigest()
+        detail["bytes"] = len(raw)
         return {
             "type": "image",
-            "data": data,
+            "data": out["data"],
             "mimeType": mime,
             "detail": detail,
-        }
-    return out
+        }, len(raw)
+
+    if btype == "text":
+        raw_detail = out.get("detail")
+        if isinstance(raw_detail, Mapping) and isinstance(raw_detail.get(AUDIO_DETAIL_KEY), Mapping):
+            audio_in = dict(raw_detail[AUDIO_DETAIL_KEY])
+            mime = str(audio_in.get("mimeType") or "audio/wav")
+            if mime not in AUDIO_TYPES:
+                raise MediaError(f"unsupported audio mimeType {mime!r}")
+            raw = _decode_base64_bounded(audio_in.get("data"), kind="audio", max_bytes=max_media_bytes)
+            detail = dict(raw_detail)
+            audio_in["mimeType"] = mime
+            detail[AUDIO_DETAIL_KEY] = audio_in
+            detail["sha256"] = hashlib.sha256(raw).hexdigest()
+            detail["bytes"] = len(raw)
+            out["detail"] = detail
+            return out, len(raw)
+    return out, 0
+
+
+def to_wire(block: Media | Mapping[str, Any]) -> dict[str, Any]:
+    """Normalise a :class:`Media` or dict block into the canonical ORS wire shape.
+
+    Accepts existing CUA image dicts (``mime_type``, ``frame_ref``, ``frame_sha256``)
+    and moves non-ORS image keys into ``detail`` so CUA lanes stay compatible.
+    """
+    encoded, _size = _to_wire_with_size(block)
+    return encoded
 
 
 def validate_wire_blocks(
@@ -253,8 +281,8 @@ def validate_wire_blocks(
     wire: list[dict[str, Any]] = []
     total_media = 0
     for block in blocks:
-        encoded = to_wire(block)
-        total_media += _raw_bytes_of_wire_block(encoded)
+        encoded, raw_bytes = _to_wire_with_size(block, max_media_bytes=max_media_bytes)
+        total_media += raw_bytes
         if total_media > max_media_bytes:
             raise MediaError(
                 f"observation media exceeds MAX_MEDIA_BYTES ({total_media} > {max_media_bytes})"

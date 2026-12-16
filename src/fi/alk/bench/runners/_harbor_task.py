@@ -1,8 +1,11 @@
 """Pure Harbor task-bundle parser and upstream task loader (zero execution).
 
-Parses Harbor task directories (``task.toml``, ``instruction.md`` / ``prompt.txt``,
-``environment/``, held-out ``tests/`` / ``verifier/`` / ``solution/``) with strict
-fail-closed validation before any file is written or hydrated.
+Contains two surfaces:
+1. ``_load_harbor_upstream_tasks`` — pure move of ``ContainerShellTaskRunner``'s
+   existing upstream loader (zero behaviour change for existing shell benchmarks).
+2. ``load_harbor_task_dir`` / ``load_harbor_suite`` — strict fail-closed Wave 1
+   parser for ``HarborBundleTaskRunner`` (validates schema version, size limits,
+   symlinks across the whole task dir, and withheld-dir isolation).
 """
 
 from __future__ import annotations
@@ -34,7 +37,9 @@ MAX_INSTRUCTION_BYTES = 1 * 1024 * 1024
 DEFAULT_AGENT_TIMEOUT_SECONDS = 300.0
 DEFAULT_VERIFIER_TIMEOUT_SECONDS = 120.0
 
-_FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE | re.MULTILINE)
+_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE | re.MULTILINE
+)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -87,6 +92,35 @@ def _validate_harbor_relative_path(rel_path: str) -> Path:
     return path
 
 
+def _read_confined_bytes(path: Path, root: Path, *, label: str) -> bytes:
+    """Read a regular non-symlink file strictly inside ``root`` (refuses symlinks & escapes)."""
+    # Check every ancestor between root and path for symlinks too.
+    root_resolved = root.resolve()
+    cur = path
+    while cur != root and cur.parent != cur:
+        if cur.is_symlink():
+            raise HarborTaskError("harbor_symlink", f"symlink not allowed for {label}: {cur.name}")
+        cur = cur.parent
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise HarborTaskError(
+            "harbor_path_unsafe", f"{label} escapes task directory: {path.name}"
+        ) from exc
+    if not resolved.is_file():
+        raise HarborTaskError("harbor_path_unsafe", f"{label} is not a regular file: {path.name}")
+    return resolved.read_bytes()
+
+
+def _read_confined_utf8(path: Path, root: Path, *, label: str, code: str = "harbor_path_unsafe") -> str:
+    raw = _read_confined_bytes(path, root, label=label)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HarborTaskError(code, f"{label} is not valid UTF-8: {exc}") from exc
+
+
 def _parse_dockerfile_from(text: str) -> str | None:
     match = _FROM_RE.search(text)
     if match is None:
@@ -95,7 +129,9 @@ def _parse_dockerfile_from(text: str) -> str | None:
     return image or None
 
 
-def _hash_directory_digest(directory: Path) -> str | None:
+def _hash_directory_digest(directory: Path, task_root: Path) -> str | None:
+    if directory.is_symlink():
+        raise HarborTaskError("harbor_symlink", f"withheld dir is a symlink: {directory.name}")
     if not directory.is_dir():
         return None
     root = directory.resolve()
@@ -106,28 +142,30 @@ def _hash_directory_digest(directory: Path) -> str | None:
         return None
     digest = hashlib.sha256()
     for path in files:
+        raw = _read_confined_bytes(path, task_root, label=f"solution/{path.name}")
         rel = path.resolve().relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(b"\x00")
-        digest.update(path.read_bytes())
+        digest.update(raw)
         digest.update(b"\x00")
     return digest.hexdigest()
 
 
-def _load_json_string_list(path: Path) -> tuple[str, ...]:
-    if not path.is_file():
+def _load_json_string_list(path: Path, task_root: Path) -> tuple[str, ...]:
+    if not path.exists() and not path.is_symlink():
         return ()
+    text = _read_confined_utf8(path, task_root, label=path.name)
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ()
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise HarborTaskError("harbor_schema_unsupported", f"invalid JSON in {path.name}: {exc}") from exc
     if not isinstance(parsed, list):
-        return ()
+        raise HarborTaskError("harbor_schema_unsupported", f"{path.name} must be a JSON list")
     return tuple(str(item) for item in parsed if isinstance(item, str) and item.strip())
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes()
+def _read_toml(path: Path, task_root: Path) -> dict[str, Any]:
+    raw = _read_confined_bytes(path, task_root, label="task.toml")
     if len(raw) > MAX_TASK_TOML_BYTES:
         raise HarborTaskError(
             "harbor_too_large",
@@ -158,12 +196,16 @@ def load_harbor_task_dir(
 ) -> HarborTaskSpec:
     """Load and validate a single Harbor task directory (fail-closed, zero execution)."""
     tdir = Path(task_dir)
+    if tdir.is_symlink():
+        raise HarborTaskError("harbor_symlink", f"task dir is a symlink: {tdir.name}")
     if not tdir.is_dir():
         raise HarborTaskError("harbor_instruction_missing", f"task dir not found: {tdir}")
 
     task_id = tdir.name
     toml_path = tdir / "task.toml"
-    toml_doc: dict[str, Any] = _read_toml(toml_path) if toml_path.is_file() else {}
+    toml_doc: dict[str, Any] = (
+        _read_toml(toml_path, tdir) if (toml_path.exists() or toml_path.is_symlink()) else {}
+    )
 
     raw_version = toml_doc.get("version", toml_doc.get("schema_version", "1.0"))
     schema_version = str(raw_version).strip() if raw_version is not None else "1.0"
@@ -175,21 +217,27 @@ def load_harbor_task_dir(
 
     inst_file = (
         tdir / "instruction.md"
-        if (tdir / "instruction.md").is_file()
+        if ((tdir / "instruction.md").exists() or (tdir / "instruction.md").is_symlink())
         else tdir / "prompt.txt"
     )
-    if not inst_file.is_file():
+    if not inst_file.exists() and not inst_file.is_symlink():
         raise HarborTaskError(
             "harbor_instruction_missing",
             f"neither instruction.md nor prompt.txt found in {tdir.name}",
         )
-    inst_raw = inst_file.read_bytes()
+    inst_raw = _read_confined_bytes(inst_file, tdir, label=inst_file.name)
     if len(inst_raw) > MAX_INSTRUCTION_BYTES:
         raise HarborTaskError(
             "harbor_too_large",
             f"instruction exceeds {MAX_INSTRUCTION_BYTES} bytes ({len(inst_raw)} bytes)",
         )
-    instruction = inst_raw.decode("utf-8").strip()
+    try:
+        instruction = inst_raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise HarborTaskError(
+            "harbor_instruction_missing",
+            f"instruction file in {tdir.name} is not valid UTF-8: {exc}",
+        ) from exc
     if not instruction:
         raise HarborTaskError(
             "harbor_instruction_missing",
@@ -202,21 +250,30 @@ def load_harbor_task_dir(
         tdir / "tests" / "test_outputs.py",
         tdir / "verifier" / "tests" / "test_outputs.py",
     ):
-        if cand.is_file():
-            test_outputs_py = cand.read_text(encoding="utf-8")
+        if cand.exists() or cand.is_symlink():
+            test_outputs_py = _read_confined_utf8(cand, tdir, label=cand.name)
             break
 
     test_script: str | None = None
-    if (tdir / "tests" / "test.sh").is_file():
-        test_script = (tdir / "tests" / "test.sh").read_text(encoding="utf-8")
+    test_sh = tdir / "tests" / "test.sh"
+    if test_sh.exists() or test_sh.is_symlink():
+        test_script = _read_confined_utf8(test_sh, tdir, label="tests/test.sh")
 
     expected_flag_sha256: str | None = None
-    if (tdir / "verifier" / "flag.sha256").is_file():
+    flag_sha = tdir / "verifier" / "flag.sha256"
+    flag_json = tdir / "verifier" / "flag.json"
+    if flag_sha.exists() or flag_sha.is_symlink():
         expected_flag_sha256 = (
-            (tdir / "verifier" / "flag.sha256").read_text(encoding="utf-8").strip() or None
+            _read_confined_utf8(flag_sha, tdir, label="verifier/flag.sha256").strip() or None
         )
-    elif (tdir / "verifier" / "flag.json").is_file():
-        fj = json.loads((tdir / "verifier" / "flag.json").read_text(encoding="utf-8"))
+    elif flag_json.exists() or flag_json.is_symlink():
+        raw_fj = _read_confined_utf8(flag_json, tdir, label="verifier/flag.json")
+        try:
+            fj = json.loads(raw_fj)
+        except ValueError as exc:
+            raise HarborTaskError(
+                "harbor_schema_unsupported", f"invalid verifier/flag.json: {exc}"
+            ) from exc
         if isinstance(fj, Mapping):
             expected_flag_sha256 = str(fj.get("flag_sha256") or "").strip() or None
 
@@ -226,7 +283,7 @@ def load_harbor_task_dir(
             f"no tests/test.sh, tests/test_outputs.py, or verifier/flag.* in {tdir.name}",
         )
 
-    # Scan environment/ with strict symlink, withheld-leak, path-safety, and size checks.
+    # Scan environment/ with strict symlink, withheld-root leak, path-safety, and size checks.
     starter_files: dict[str, str] = {}
     starter_bin: dict[str, str] = {}
     setup_archive_sha256: str | None = None
@@ -259,12 +316,13 @@ def load_harbor_task_dir(
                     "harbor_path_unsafe",
                     f"environment entry escapes environment/: {entry}",
                 ) from exc
-            # Check for any withheld directory name or path reaching a withheld root.
-            rel_parts_lower = {part.lower() for part in Path(rel).parts}
-            if rel_parts_lower & WITHHELD_DIRS:
+            # Refuse any path resolving into the task's held-out dirs, or placing a top-level
+            # withheld dir directly inside environment/ (while allowing normal app/tests/ repos).
+            rel_parts = Path(rel).parts
+            if rel_parts and rel_parts[0].lower() in WITHHELD_DIRS:
                 raise HarborTaskError(
                     "harbor_withheld_leak",
-                    f"withheld path {rel!r} is reachable under environment/",
+                    f"withheld top-level path {rel!r} is reachable under environment/",
                 )
             for wroot in withheld_roots:
                 if resolved_entry == wroot or wroot in resolved_entry.parents:
@@ -292,8 +350,10 @@ def load_harbor_task_dir(
             if rel == "setup.tar.gz":
                 computed = hashlib.sha256(raw_bytes).hexdigest()
                 sha_file = env_dir / "setup.sha256"
-                if sha_file.is_file() and not sha_file.is_symlink():
-                    declared = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
+                if sha_file.exists() or sha_file.is_symlink():
+                    sha_text = _read_confined_utf8(sha_file, tdir, label="environment/setup.sha256")
+                    tokens = sha_text.strip().split()
+                    declared = tokens[0].lower() if tokens else ""
                     if not _SHA256_RE.match(declared) or declared != computed:
                         raise HarborTaskError(
                             "harbor_path_unsafe",
@@ -367,13 +427,13 @@ def load_harbor_task_dir(
         test_script=test_script,
         test_outputs_py=test_outputs_py,
         expected_flag_sha256=expected_flag_sha256,
-        withheld_solution_sha256=_hash_directory_digest(tdir / "solution"),
-        fail_to_pass=_load_json_string_list(tdir / "tests" / "f2p.json"),
-        pass_to_pass=_load_json_string_list(tdir / "tests" / "p2p.json"),
+        withheld_solution_sha256=_hash_directory_digest(tdir / "solution", tdir),
+        fail_to_pass=_load_json_string_list(tdir / "tests" / "f2p.json", tdir),
+        pass_to_pass=_load_json_string_list(tdir / "tests" / "p2p.json", tdir),
     )
 
 
-def _discover_harbor_task_dirs(root: Path, *, require_valid_markers: bool = True) -> list[Path]:
+def _discover_harbor_task_dirs(root: Path) -> list[Path]:
     candidate_roots = [root / "tasks", root]
     task_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
@@ -386,21 +446,19 @@ def _discover_harbor_task_dirs(root: Path, *, require_valid_markers: bool = True
             resolved = child.resolve()
             if resolved in seen_dirs:
                 continue
-            if require_valid_markers:
-                has_instruction = (child / "instruction.md").is_file() or (
-                    child / "prompt.txt"
-                ).is_file()
-                has_tests = (
-                    (child / "tests" / "test_outputs.py").is_file()
-                    or (child / "verifier" / "tests" / "test_outputs.py").is_file()
-                    or (child / "tests" / "test.sh").is_file()
-                    or (child / "verifier" / "flag.sha256").is_file()
-                    or (child / "verifier" / "flag.json").is_file()
-                )
-                if not (has_instruction and has_tests):
-                    continue
-            seen_dirs.add(resolved)
-            task_dirs.append(child)
+            has_instruction = (child / "instruction.md").is_file() or (
+                child / "prompt.txt"
+            ).is_file()
+            has_tests = (
+                (child / "tests" / "test_outputs.py").is_file()
+                or (child / "verifier" / "tests" / "test_outputs.py").is_file()
+                or (child / "tests" / "test.sh").is_file()
+                or (child / "verifier" / "flag.sha256").is_file()
+                or (child / "verifier" / "flag.json").is_file()
+            )
+            if has_instruction and has_tests:
+                seen_dirs.add(resolved)
+                task_dirs.append(child)
     return task_dirs
 
 
@@ -411,8 +469,7 @@ def load_harbor_suite(
     domain: str,
 ) -> list[HarborTaskSpec]:
     """Load all Harbor task directories under ``root`` (or ``root/tasks``)."""
-    root_dir = Path(root)
-    task_dirs = _discover_harbor_task_dirs(root_dir, require_valid_markers=True)
+    task_dirs = _discover_harbor_task_dirs(Path(root))
     return [
         load_harbor_task_dir(tdir, benchmark_id=benchmark_id, domain=domain)
         for tdir in task_dirs
@@ -420,21 +477,14 @@ def load_harbor_suite(
 
 
 def harbor_to_shell_definition(spec: HarborTaskSpec, cfg: Any) -> Any:
-    """Convert a validated ``HarborTaskSpec`` into a ``_ShellTaskDefinition``."""
-    from .container_shell import _ShellTaskDefinition
+    """Convert a validated ``HarborTaskSpec`` into a ``_ShellTaskDefinition``.
 
-    meta = dict(spec.metadata)
-    if spec.required_image is not None:
-        meta["required_image"] = spec.required_image
-    if spec.setup_archive_sha256 is not None:
-        meta["setup_archive_sha256"] = spec.setup_archive_sha256
-    if spec.fail_to_pass:
-        meta["fail_to_pass"] = list(spec.fail_to_pass)
-    if spec.pass_to_pass:
-        meta["pass_to_pass"] = list(spec.pass_to_pass)
-    if spec.withheld_solution_sha256 is not None:
-        meta["withheld_solution_sha256"] = spec.withheld_solution_sha256
-    meta["harbor_schema_version"] = spec.schema_version
+    INV-2: Agent-visible ``metadata`` contains ONLY safe public source info
+    (``{"source_format": "harbor_task_dir"}``); held-out verifier fields
+    (``fail_to_pass``, ``pass_to_pass``, ``withheld_solution_sha256``, etc.)
+    NEVER enter ``_ShellTaskDefinition.metadata`` or ``to_agent_visible_dict()``.
+    """
+    from .container_shell import _ShellTaskDefinition
 
     test_cmd = spec.test_script if spec.test_outputs_py is None else None
     return _ShellTaskDefinition(
@@ -450,18 +500,86 @@ def harbor_to_shell_definition(spec: HarborTaskSpec, cfg: Any) -> Any:
         expected_flag_sha256=spec.expected_flag_sha256,
         known_failure=(spec.task_id == cfg.known_failure_task_id),
         expected_verdict=("fail" if spec.task_id == cfg.known_failure_task_id else "pass"),
-        metadata=meta,
+        metadata={"source_format": "harbor_task_dir"},
     )
 
 
 def _load_harbor_upstream_tasks(root_dir: Path, cfg: Any) -> list[Any]:
-    """Load Harbor-format upstream task directories into ``_ShellTaskDefinition`` instances."""
-    specs = load_harbor_suite(
-        root_dir,
-        benchmark_id=cfg.benchmark_id,
-        domain=cfg.domain,
-    )
-    return [harbor_to_shell_definition(spec, cfg) for spec in specs]
+    """Pure move of ``ContainerShellTaskRunner``'s upstream Harbor task loader (zero behaviour change)."""
+    from .container_shell import _ShellTaskDefinition, _validate_relative_asset_path
+
+    task_dirs = _discover_harbor_task_dirs(root_dir)
+    loaded: list[Any] = []
+    for tdir in task_dirs:
+        task_id = tdir.name
+        inst_file = (
+            tdir / "instruction.md"
+            if (tdir / "instruction.md").is_file()
+            else tdir / "prompt.txt"
+        )
+        prompt = inst_file.read_text(encoding="utf-8").strip()
+
+        starter_files: dict[str, str] = {}
+        starter_bin: dict[str, str] = {}
+        env_dir = tdir / "environment"
+        if env_dir.is_dir():
+            env_resolved = env_dir.resolve()
+            for fpath in sorted(env_dir.rglob("*")):
+                if not fpath.is_file() or fpath.is_symlink():
+                    continue
+                rel = fpath.resolve().relative_to(env_resolved).as_posix()
+                _validate_relative_asset_path(rel)
+                raw_bytes = fpath.read_bytes()
+                try:
+                    starter_files[rel] = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    starter_bin[rel] = base64.b64encode(raw_bytes).decode("ascii")
+
+        test_outputs_py: str | None = None
+        for cand in (
+            tdir / "tests" / "test_outputs.py",
+            tdir / "verifier" / "tests" / "test_outputs.py",
+        ):
+            if cand.is_file():
+                test_outputs_py = cand.read_text(encoding="utf-8")
+                break
+
+        test_cmd: str | None = None
+        if test_outputs_py is None and (tdir / "tests" / "test.sh").is_file():
+            test_cmd = (tdir / "tests" / "test.sh").read_text(encoding="utf-8")
+
+        expected_flag_sha: str | None = None
+        if (tdir / "verifier" / "flag.sha256").is_file():
+            expected_flag_sha = (
+                (tdir / "verifier" / "flag.sha256").read_text(encoding="utf-8").strip()
+            )
+        elif (tdir / "verifier" / "flag.json").is_file():
+            fj = json.loads(
+                (tdir / "verifier" / "flag.json").read_text(encoding="utf-8")
+            )
+            if isinstance(fj, Mapping):
+                expected_flag_sha = str(fj.get("flag_sha256") or "") or None
+
+        loaded.append(
+            _ShellTaskDefinition(
+                task_id=task_id,
+                benchmark_id=cfg.benchmark_id,
+                split="test",
+                domain=cfg.domain,
+                prompt=prompt,
+                starter_files=starter_files,
+                starter_binary_files_b64=starter_bin,
+                test_outputs_py=test_outputs_py,
+                test_command=test_cmd,
+                expected_flag_sha256=expected_flag_sha,
+                known_failure=(task_id == cfg.known_failure_task_id),
+                expected_verdict=(
+                    "fail" if task_id == cfg.known_failure_task_id else "pass"
+                ),
+                metadata={"source_format": "harbor_task_dir"},
+            )
+        )
+    return loaded
 
 
 __all__ = [
