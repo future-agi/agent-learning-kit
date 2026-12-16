@@ -25,6 +25,12 @@ UNGRADED, TRAIN_ONLY, NOT_SUPPORTED, BASELINE_UNREADABLE, SCORE_INVALID, COMPUTA
     "score_invalid",
     "computation_failed",
 )
+# Hard-zero reasons: shared with `ors_adapter._HARD_ZERO_REASONS` so a rename cannot drift.
+DUPLICATE_WRITE, OFF_SCRIPT, GUARD_VIOLATED = (
+    "duplicate_write",
+    "off_script",
+    "guard_violated",
+)
 # Mirrored from `judge.NOT_APPLICABLE` so this module never imports judge backends (pinned by U84).
 NOT_APPLICABLE = "Not applicable: "
 
@@ -114,11 +120,11 @@ def weighted_reward(
     scale = anchor_met / anchor_total if anchor_total > 0 else 1.0
     credited = anchor_met + judged_met * scale
     if duplicates:
-        value, reason = 0.0, "duplicate_write"
+        value, reason = 0.0, DUPLICATE_WRITE
     elif off_script:
-        value, reason = 0.0, "off_script"
+        value, reason = 0.0, OFF_SCRIPT
     elif any(term.role == GUARD and outcomes[term.name] is False for term in terms):
-        value, reason = 0.0, "guard_violated"
+        value, reason = 0.0, GUARD_VIOLATED
     elif passed:
         value, reason = 1.0, "passed"
     elif total <= 0:
@@ -155,8 +161,6 @@ def scored_reward(
     verifier: Any,
     gate: bool = False,
     threshold: Any = None,
-    duplicates: bool = False,
-    off_script: bool = False,
 ) -> dict[str, Any]:
     def number(value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
@@ -169,19 +173,13 @@ def scored_reward(
         or not isinstance(verifier, str)
         or not verifier.strip()
         or not isinstance(gate, bool)
-        or not isinstance(duplicates, bool)
-        or not isinstance(off_script, bool)
         or (passed and gate)
     ):
         return no_value(SCORE_INVALID)
 
     score = float(score)
     threshold_f = float(threshold) if threshold is not None else None
-    if duplicates:
-        value, reason = 0.0, "duplicate_write"
-    elif off_script:
-        value, reason = 0.0, "off_script"
-    elif gate:
+    if gate:
         value, reason = 0.0, "verifier_gate"
     elif threshold_f is None:
         if not passed:

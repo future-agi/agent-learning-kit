@@ -294,7 +294,8 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
     # 3. provision_tools
     prov_dest = tmp_path / "prov_dest"
     prov_dest.mkdir()
-    prov_server, _ = provision_tools(contract, prov_dest)
+    prov_cat = Catalogue()
+    prov_server, _ = provision_tools(contract, prov_dest, catalogue=prov_cat)
     prov_tool = next(t for t in prov_server.tools if t.name == "add_sub_goal")
     assert "weight" in prov_tool.input_schema["properties"]
     assert "role" in prov_tool.input_schema["properties"]
@@ -312,11 +313,6 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
     )
     assert not res_ok.get("is_error")
     assert "g3 added" in res_ok["content"][0]["text"]
-    prov_cat = next(
-        cell.cell_contents
-        for cell in (prov_tool.handler.__closure__ or ())
-        if isinstance(cell.cell_contents, Catalogue)
-    )
     g3 = prov_cat.named("g3")
     assert g3 is not None
     assert g3.weight == 3.0
@@ -333,5 +329,10 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
     )
     assert res_bad.get("is_error")
     assert prov_cat.named("g_bad3") is None
-    # Hand-edited sub_goals.json with `"role": null` still loads as empty role.
-    assert SubGoal(name="null_role", what="w", judged=VALID_JUDGED, role=None).role == ""
+    # Hand-edited sub_goals.json with `"weight": null` / `"role": null` loads as defaults and omits both on dump.
+    null_defaults = SubGoal(name="null_defaults", what="w", judged=VALID_JUDGED, weight=None, role=None)
+    assert null_defaults.weight == 1.0
+    assert null_defaults.role == ""
+    dumped = null_defaults.model_dump()
+    assert "weight" not in dumped
+    assert "role" not in dumped

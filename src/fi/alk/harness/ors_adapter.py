@@ -55,7 +55,10 @@ from .episode_driver import (
 )
 from .reward_weighting import (
     COMPUTATION_FAILED,
+    DUPLICATE_WRITE,
+    GUARD_VIOLATED,
     NOT_SUPPORTED,
+    OFF_SCRIPT,
     TRAIN_ONLY,
     UNGRADED,
     no_value,
@@ -637,11 +640,15 @@ def delete_session(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"sid": sid}
 
 
-_HARD_ZERO_REASONS = frozenset({"duplicate_write", "off_script", "guard_violated"})
+_HARD_ZERO_REASONS = frozenset({DUPLICATE_WRITE, OFF_SCRIPT, GUARD_VIOLATED})
 
 
 def _use_scored_form(decision: Decision) -> bool:
-    """Whether a scored decision should be graded with the continuous score form instead of a sub-goal block."""
+    """Whether a scored decision should be graded with the continuous score form instead of a sub-goal block.
+
+    ``Decision`` carries no duplicate-write or off-script flag, so a future scored grader without a ``_Trial``
+    must zero duplicate writes and off-script trials itself before returning a score.
+    """
     if decision.score is None:
         return False
     if decision.weighted is None:

@@ -549,12 +549,3 @@ def test_scored_reward_threshold_one_maps_below_threshold_pass_to_floor() -> Non
     assert failed["value"] == 0.499999
     assert failed["reason"] == "partial"
 
-
-def test_scored_reward_duplicate_write_and_off_script_return_zero() -> None:
-    """Duplicate writes and off-script failures always earn 0.0 in the scored form."""
-    dup = scored_reward(passed=False, score=0.8, verifier="cer.v1", threshold=0.9, duplicates=True)
-    assert dup["value"] == 0.0
-    assert dup["reason"] == "duplicate_write"
-    off = scored_reward(passed=False, score=0.8, verifier="cer.v1", threshold=0.9, off_script=True)
-    assert off["value"] == 0.0
-    assert off["reason"] == "off_script"

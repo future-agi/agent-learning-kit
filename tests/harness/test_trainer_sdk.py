@@ -1520,19 +1520,17 @@ def test_rewards_weighted_reward_contract_and_drop_rate(caplog) -> None:
     )
     assert weighted_reward(good) == 0.4
 
-    # Missing block (weighted_reward_detail is None) raises distinct older-server message.
+    # Missing block (weighted_reward_detail is None) names both missing opt-in and older server.
     missing_block = EpisodeResult(reward=1.0, graded=True, status="passed")
     assert missing_block.weighted_reward_detail is None
     with pytest.raises(TrainerError) as missing_exc:
         weighted_reward(missing_block)
     assert missing_exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
     assert drop_reason(missing_exc.value) is None
-    assert (
-        str(missing_exc.value)
-        == "the server returned no weighted reward block; the platform or sandbox is older than this feature"
-    )
+    assert "WEIGHTED_REWARD_V1" in str(missing_exc.value)
+    assert "predates" in str(missing_exc.value)
 
-    # Contract-error reasons with a returned block raise TrainerError with the reason message.
+    # Contract-error reasons with a returned block raise TrainerError carrying the reason.
     for reason in ("not_supported", "train_only", "score_invalid"):
         bad_res = EpisodeResult(
             reward=1.0,
@@ -1551,7 +1549,7 @@ def test_rewards_weighted_reward_contract_and_drop_rate(caplog) -> None:
             weighted_reward(bad_res)
         assert exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
         assert drop_reason(exc.value) is None
-        assert f"this episode carries no weighted reward ({reason})" in str(exc.value)
+        assert reason in str(exc.value)
 
     # Unusable returns None; baseline_unreadable and computation_failed log throttled warnings and return None.
     assert weighted_reward(EpisodeResult(reward=None, graded=False, status="errored")) is None
@@ -1580,4 +1578,19 @@ def test_rewards_weighted_reward_contract_and_drop_rate(caplog) -> None:
                 assert weighted_reward(drop_res) is None
         warn_msgs = [rec.getMessage() for rec in caplog.records if drop_kind in rec.getMessage()]
         assert len(warn_msgs) == 1
-        assert f"weighted_reward {drop_kind} drop rate: 1/4 (25.0%)" in warn_msgs[0]
+        assert "1/4" in warn_msgs[0]
+        assert "25.0%" in warn_msgs[0]
+
+
+def test_rewards_reason_sets_match_harness_constants() -> None:
+    from fi.alk.harness.reward_weighting import (
+        BASELINE_UNREADABLE,
+        COMPUTATION_FAILED,
+        NOT_SUPPORTED,
+        SCORE_INVALID,
+        TRAIN_ONLY,
+    )
+    from fi.alk.trainer_adapters.rewards import _DROP_REASONS, _INVALID_REASONS
+
+    assert _DROP_REASONS == frozenset({BASELINE_UNREADABLE, COMPUTATION_FAILED})
+    assert _INVALID_REASONS == frozenset({NOT_SUPPORTED, TRAIN_ONLY, SCORE_INVALID})

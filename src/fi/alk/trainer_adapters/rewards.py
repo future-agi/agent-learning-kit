@@ -96,7 +96,9 @@ def weighted_reward(result: EpisodeResult) -> float | None:
         and result.weighted_reward_reason is None
     ):
         raise TrainerError(
-            "the server returned no weighted reward block; the platform or sandbox is older than this feature",
+            "this episode carries no weighted reward block; open the episode with"
+            " weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1 (if it was opted in,"
+            " the platform or sandbox predates this feature)",
             code=WEIGHTED_REWARD_UNAVAILABLE_CODE,
         )
     if (

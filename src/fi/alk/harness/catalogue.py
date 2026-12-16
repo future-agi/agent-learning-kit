@@ -89,6 +89,8 @@ class SubGoal(BaseModel):
     @field_validator("weight", mode="before")
     @classmethod
     def _bounded_weight(cls, value: Any) -> float:
+        if value is None:
+            return 1.0
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("weight is a number from 1 to 5")
         value = float(value)

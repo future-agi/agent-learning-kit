@@ -11,8 +11,6 @@ All notable release changes for Agent Learning Kit are tracked here.
   - Added opt-in `weighted_reward="futureagi.reward.weighted_subgoals.v1"` (`WEIGHTED_REWARD_V1`) across ORS
     `/create`, `/batch/create`, sync/async SDK clients, and TRL/veRL/Tinker trainer adapters while keeping
     default binary `reward` semantics unchanged.
-  - **Deploy-together note:** Publish and activate the updated hosted E2B sandbox template before landing the
-    matching platform weighted-reward change so opted-in sessions receive the weighted reward block.
 - Unified hosted E2B template (`Dockerfile.hosted`, `scripts/e2b-template.py`):
   - Folded the Desktop CUA X11/AT-SPI runtime packages and `/opt/alk/desktop-runtime` marker directly into
     `Dockerfile.hosted` (stripping `utempter`'s setgid bit during image hardening) and deleted the separate

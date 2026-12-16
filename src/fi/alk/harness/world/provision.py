@@ -29,6 +29,7 @@ from ..catalogue import (
     CONTRACT_SCHEMA,
     CRITERIA_RULES,
     WEIGHT_ROLE_TOOL_NOTE,
+    Catalogue,
     authored_sub_goal,
     normalize_covers_rules,
     worker_subjects_note,
@@ -77,16 +78,21 @@ def _counts(state: dict[str, list[dict]]) -> str:
 
 
 def provision_tools(
-    contract: AgentContract, destination: Path, source: str | Path | None = None
+    contract: AgentContract,
+    destination: Path,
+    source: str | Path | None = None,
+    *,
+    catalogue: Catalogue | None = None,
 ) -> Any:
     """A server exposing the provisioning surface for one agent.
 
     ``source`` is the agent's repository. An in-memory store is reached by importing the
     agent's own loader, so the path its modules live under has to be known here; for a store
-    behind a socket it is unused.
+    behind a socket it is unused. ``catalogue`` shares one catalogue object with the caller;
+    without it the catalogue is read from disk.
     """
     destination.mkdir(parents=True, exist_ok=True)
-    catalogue = load_catalogue(destination)
+    catalogue = catalogue if catalogue is not None else load_catalogue(destination)
 
     # Everything the stage builds up, held here until ``save_environment`` writes it out.
     standing: dict[str, Any] = {
