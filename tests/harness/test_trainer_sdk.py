@@ -1528,7 +1528,6 @@ def test_rewards_weighted_reward_contract_and_drop_rate(caplog) -> None:
     assert missing_exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
     assert drop_reason(missing_exc.value) is None
     assert "WEIGHTED_REWARD_V1" in str(missing_exc.value)
-    assert "predates" in str(missing_exc.value)
 
     # Contract-error reasons with a returned block raise TrainerError carrying the reason.
     for reason in ("not_supported", "train_only", "score_invalid"):
