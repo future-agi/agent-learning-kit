@@ -95,7 +95,17 @@ def sessions_per_worker(num_workers: int | None) -> int:
 
 @register(AGENT_NAME)
 class FutureAgiAgentLoop(AgentLoopBase):
-    """One episode per rollout. Options come from ``actor_rollout_ref.rollout.agent`` / the row's ``extra_info``."""
+    """One episode per rollout. Options come from ``actor_rollout_ref.rollout.agent`` / the row's ``extra_info``.
+
+    Weighted reward::
+
+        from fi.alk.trainer import WEIGHTED_REWARD_V1
+        from fi.alk.trainer_adapters import weighted_reward
+
+        class WeightedLoop(FutureAgiAgentLoop):
+            sdk_options = {"weighted_reward": WEIGHTED_REWARD_V1}
+            reward_fn = staticmethod(weighted_reward)
+    """
 
     # None: the organisation's cap split across veRL's agent-loop worker processes (see ``sessions_per_worker``).
     max_concurrent_sessions: int | None = None

@@ -908,3 +908,63 @@ def test_async_episode_sends_label_headers() -> None:
     assert create_session["X-FI-Training-Run"] == "async-run"
     assert create_session["X-FI-Round"] == "7"
     assert create_session["X-FI-Checkpoint"] == "step-7"
+
+
+def test_u54_async_episode_weighted_reward_opt_in_and_plain() -> None:
+    from fi.alk.trainer import WEIGHTED_REWARD_HEADER, WEIGHTED_REWARD_V1
+
+    class _CaptureService(Service):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_headers: list[tuple[str, dict[str, str]]] = []
+            self.req_headers: list[tuple[str, dict[str, str], Any]] = []
+
+        def stream(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None):
+            self.stream_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+        def request(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None):
+            self.req_headers.append((url, dict(headers), json_body))
+            return super().request(method, url, headers=headers, json_body=json_body)
+
+    # Opt-in
+    inner_opt = _CaptureService()
+
+    async def run_opt() -> None:
+        async with async_episode(
+            ENV,
+            index=0,
+            weighted_reward=WEIGHTED_REWARD_V1,
+            transport=AsyncService(inner_opt),
+            keepalive_seconds=None,
+            **KEYS,
+        ) as ep:
+            await ep.finish()
+
+    _run(run_opt())
+    cs = [h for u, h in inner_opt.stream_headers if u.endswith("/create_session")][0]
+    cr_hdr, cr_body = [(h, b) for u, h, b in inner_opt.req_headers if u.endswith("/create")][0]
+    assert cs[WEIGHTED_REWARD_HEADER] == WEIGHTED_REWARD_V1
+    assert cr_hdr[WEIGHTED_REWARD_HEADER] == WEIGHTED_REWARD_V1
+    assert cr_body["weighted_reward"] == WEIGHTED_REWARD_V1
+
+    # Plain
+    inner_plain = _CaptureService()
+
+    async def run_plain() -> None:
+        async with async_episode(
+            ENV,
+            index=0,
+            transport=AsyncService(inner_plain),
+            keepalive_seconds=None,
+            **KEYS,
+        ) as ep:
+            await ep.finish()
+
+    _run(run_plain())
+    assert all(WEIGHTED_REWARD_HEADER not in h for _, h in inner_plain.stream_headers)
+    plain_cr_hdr, plain_cr_body = [
+        (h, b) for u, h, b in inner_plain.req_headers if u.endswith("/create")
+    ][0]
+    assert WEIGHTED_REWARD_HEADER not in plain_cr_hdr
+    assert "weighted_reward" not in plain_cr_body

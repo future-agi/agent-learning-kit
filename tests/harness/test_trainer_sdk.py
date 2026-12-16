@@ -1395,3 +1395,174 @@ def test_httpx_tls_error_is_fatal_like_requests_ssl_error() -> None:
     classified = _classify_stream_error(tls_err, "https://example.invalid/create")
     assert isinstance(classified, TrainerError)
     assert drop_reason(classified) is None
+
+
+# --- weighted reward SDK & rewards.weighted_reward (U47-U53 + Amendment P1(c)) ---------
+
+
+def test_u47_u48_u49_episode_weighted_reward_header_body_and_validation() -> None:
+    from fi.alk.trainer import WEIGHTED_REWARD_HEADER, WEIGHTED_REWARD_V1
+
+    # U47: opt-in sends header on create_session & /create, and body field on /create.
+    t_opt = _Transport()
+    with episode(
+        "retail-returns",
+        index=0,
+        weighted_reward=WEIGHTED_REWARD_V1,
+        transport=t_opt,
+        api_key="k",
+        secret_key="s",
+        base_url="https://example.invalid",
+        keepalive_seconds=None,
+    ):
+        pass
+    cs_idx = next(i for i, u in enumerate(t_opt.urls) if u.endswith("/create_session"))
+    cr_idx = next(i for i, u in enumerate(t_opt.urls) if u.endswith("/create"))
+    assert t_opt.headers[cs_idx][WEIGHTED_REWARD_HEADER] == WEIGHTED_REWARD_V1
+    assert t_opt.headers[cr_idx][WEIGHTED_REWARD_HEADER] == WEIGHTED_REWARD_V1
+    create_body = next(body for _, u, body in t_opt.requests if u.endswith("/create"))
+    assert create_body["weighted_reward"] == WEIGHTED_REWARD_V1
+
+    # U48: plain sends neither header nor body key.
+    t_plain = _Transport()
+    with episode(
+        "retail-returns",
+        index=0,
+        transport=t_plain,
+        api_key="k",
+        secret_key="s",
+        base_url="https://example.invalid",
+        keepalive_seconds=None,
+    ):
+        pass
+    assert all(WEIGHTED_REWARD_HEADER not in hdrs for hdrs in t_plain.headers)
+    plain_create = next(body for _, u, body in t_plain.requests if u.endswith("/create"))
+    assert "weighted_reward" not in plain_create
+
+    # U49: invalid weighted_reward raises ValueError before network calls.
+    for bad in ("", "   ", 5):
+        with pytest.raises(ValueError, match="weighted_reward"):
+            with episode(
+                "retail-returns",
+                index=0,
+                weighted_reward=bad,  # type: ignore[arg-type]
+                transport=_Transport(),
+                api_key="k",
+                secret_key="s",
+                base_url="https://example.invalid",
+                keepalive_seconds=None,
+            ):
+                pass
+
+
+def test_u50_u51_episode_result_parses_weighted_reward_block() -> None:
+    from fi.alk.trainer import WEIGHTED_REWARD_V1, Episode
+
+    block = {"definition": WEIGHTED_REWARD_V1, "value": 0.4, "reason": "partial"}
+    payload_graded = {
+        "ok": True,
+        "output": {
+            "reward": 0.0,
+            "finished": True,
+            "metadata": {
+                "futureagi_grading": {
+                    "graded": True,
+                    "status": "failed",
+                    "weighted_reward": block,
+                }
+            },
+        },
+    }
+    res = Episode._episode_result(payload_graded)
+    assert res.reward == 0.0
+    assert res.weighted_reward == 0.4
+    assert res.weighted_reward_definition == WEIGHTED_REWARD_V1
+    assert res.weighted_reward_reason == "partial"
+    assert res.weighted_reward_detail == block
+
+    # U51: graded=False -> weighted_reward is None, reason kept.
+    ungraded_block = {"definition": WEIGHTED_REWARD_V1, "value": 0.4, "reason": "ungraded"}
+    payload_ungraded = {
+        "ok": True,
+        "output": {
+            "reward": None,
+            "finished": True,
+            "metadata": {
+                "futureagi_grading": {
+                    "graded": False,
+                    "status": "errored",
+                    "weighted_reward": ungraded_block,
+                }
+            },
+        },
+    }
+    res_u = Episode._episode_result(payload_ungraded)
+    assert res_u.weighted_reward is None
+    assert res_u.weighted_reward_reason == "ungraded"
+
+
+def test_u52_u53_and_amendment_p1c_rewards_weighted_reward(caplog) -> None:
+    import logging
+
+    from fi.alk.trainer import WEIGHTED_REWARD_UNAVAILABLE_CODE, WEIGHTED_REWARD_V1, drop_reason
+    from fi.alk.trainer_adapters.rewards import weighted_reward
+
+    # Usable with numeric weighted_reward -> returns float.
+    good = EpisodeResult(
+        reward=0.0,
+        graded=True,
+        status="failed",
+        weighted_reward=0.4,
+        weighted_reward_definition=WEIGHTED_REWARD_V1,
+        weighted_reward_reason="partial",
+    )
+    assert weighted_reward(good) == 0.4
+
+    # U52 + Amendment P1(c): no block, not_supported, train_only, score_invalid -> raises TrainerError
+    for bad_res in (
+        EpisodeResult(reward=1.0, graded=True, status="passed"),
+        EpisodeResult(
+            reward=1.0,
+            graded=True,
+            status="passed",
+            weighted_reward=None,
+            weighted_reward_definition=WEIGHTED_REWARD_V1,
+            weighted_reward_reason="not_supported",
+        ),
+        EpisodeResult(
+            reward=1.0,
+            graded=True,
+            status="passed",
+            weighted_reward=None,
+            weighted_reward_definition=WEIGHTED_REWARD_V1,
+            weighted_reward_reason="train_only",
+        ),
+        EpisodeResult(
+            reward=1.0,
+            graded=True,
+            status="passed",
+            weighted_reward=None,
+            weighted_reward_definition=WEIGHTED_REWARD_V1,
+            weighted_reward_reason="score_invalid",
+        ),
+    ):
+        with pytest.raises(TrainerError) as exc:
+            weighted_reward(bad_res)
+        assert exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
+        assert drop_reason(exc.value) is None
+
+    # U53 + Amendment P1(c): unusable -> None; baseline_unreadable -> warning + None.
+    assert weighted_reward(EpisodeResult(reward=None, graded=False, status="errored")) is None
+    with caplog.at_level(logging.WARNING, logger="fi.alk.trainer_adapters.rewards"):
+        dropped = weighted_reward(
+            EpisodeResult(
+                reward=1.0,
+                graded=True,
+                status="passed",
+                weighted_reward=None,
+                weighted_reward_definition=WEIGHTED_REWARD_V1,
+                weighted_reward_reason="baseline_unreadable",
+            )
+        )
+    assert dropped is None
+    assert any("baseline_unreadable" in rec.getMessage() for rec in caplog.records)

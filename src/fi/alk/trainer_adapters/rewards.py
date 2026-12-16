@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from ..trainer import EpisodeResult
+import logging
+
+from ..trainer import WEIGHTED_REWARD_UNAVAILABLE_CODE, EpisodeResult, TrainerError
+
+logger = logging.getLogger(__name__)
 
 
 def subgoal_mean(result: EpisodeResult) -> float | None:
@@ -13,7 +17,9 @@ def subgoal_mean(result: EpisodeResult) -> float | None:
     trial (``result.reward == 0.0``) even though all decided sub-goals read met, this returns ``0.0`` so the server's
     verdict wins; if the server passed (``result.reward > 0.0``) with a missed sub-goal, partial credit is kept
     intentionally so the trainer gets denser signal for the sub-goals it met while respecting server failures. For
-    training only: report ``result.reward``, which is the environment's verdict, when evaluating.
+    training only: report ``result.reward``, which is the environment's verdict, when evaluating. It counts every
+    sub-goal alike, including ones that hold when the agent does nothing; prefer ``weighted_reward`` where the
+    environment returns one.
     """
     if not result.usable or not result.sub_goals:
         return None
@@ -25,3 +31,44 @@ def subgoal_mean(result: EpisodeResult) -> float | None:
         # verdict wins, never full credit.
         return 0.0
     return sum(1.0 for met in decided if met) / len(decided)
+
+
+def weighted_reward(result: EpisodeResult) -> float | None:
+    """The environment's own weighted reward, as a denser training signal than pass/fail.
+
+    Open the episodes with ``weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1`` (TRL: a keyword of
+    ``environment_factory``; veRL: in ``sdk_options``; Tinker: a keyword of ``group_builders``). ``None`` when the
+    trial carries no label or when the opening baseline could not be read (``baseline_unreadable``), so it is dropped
+    like any ungraded sample. Raises ``TrainerError`` (code ``weighted_reward_unavailable``) on any other missing or
+    invalid weighted value (including ``score_invalid``, ``not_supported``, ``train_only``) so a contract bug or
+    misconfiguration stops the run instead of training on nothing. For training only: report ``result.reward`` when
+    evaluating.
+    """
+    if not result.usable:
+        return None
+    if result.weighted_reward is None:
+        if result.weighted_reward_reason == "baseline_unreadable":
+            logger.warning(
+                "weighted_reward_dropped: baseline_unreadable; dropping sample from training update"
+            )
+            return None
+        raise TrainerError(
+            "this episode carries no weighted reward"
+            + (f" ({result.weighted_reward_reason})" if result.weighted_reward_reason else "")
+            + ": open it with weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1 on a train task of an environment"
+            " that supports it",
+            code=WEIGHTED_REWARD_UNAVAILABLE_CODE,
+        )
+    if result.weighted_reward_definition is None or result.weighted_reward_reason in (
+        "not_supported",
+        "train_only",
+        "score_invalid",
+    ):
+        raise TrainerError(
+            "this episode carries no weighted reward"
+            + (f" ({result.weighted_reward_reason})" if result.weighted_reward_reason else "")
+            + ": open it with weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1 on a train task of an environment"
+            " that supports it",
+            code=WEIGHTED_REWARD_UNAVAILABLE_CODE,
+        )
+    return result.weighted_reward
