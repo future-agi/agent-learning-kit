@@ -925,15 +925,20 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
     invariant_warnings: list[str] = []
+    # The sealed bundle recorded a provider agent: its tools stay the provider's to run, as its build read them.
+    certify = partial(
+        validate_once,
+        reuse_invariants_only=True,
+        provider_runs_tools=bool(prior_provider_metadata),
+    )
     validator = (
         partial(
-            validate_once,
-            reuse_invariants_only=True,
+            certify,
             warn_on_source_invariants=True,
             invariant_warnings=invariant_warnings,
         )
         if warn_only_invariants
-        else partial(validate_once, reuse_invariants_only=True)
+        else certify
     )
     from .input_requests import AwaitingInput
 
@@ -944,7 +949,7 @@ def _certify_only(args: argparse.Namespace) -> int:
                 source,
                 output,
                 validate=(
-                    partial(validate_once, reuse_invariants_only=True, skip_invariants=True)
+                    partial(certify, skip_invariants=True)
                     if provided
                     else validator
                 ),
