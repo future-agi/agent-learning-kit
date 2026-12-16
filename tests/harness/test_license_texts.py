@@ -14,6 +14,8 @@ from fi.alk.harness.corpora.licenses import (
     SPDX_TEXTS,
     license_text_sha256,
 )
+from fi.alk.harness.corpora.manifest import UNVERIFIED_SPDX, validate_license
+from fi.alk.harness.releases import ReleaseError
 
 # Pinned canonical SPDX license texts (spdx/license-list-data, LF line endings).
 # Any reflow, CRLF conversion, or whitespace edit MUST fail CI rather than silently
@@ -132,9 +134,17 @@ def test_all_corpus_adapters_use_real_spdx_hashes_and_no_placeholders() -> None:
         assert lic.text_sha256 == license_text_sha256(expected_spdx)
         assert lic.text_sha256 not in forbidden_hashes
 
-    # Any future adapter registered in ADAPTERS must also match its real canonical SPDX digest.
+    # Any future adapter registered in ADAPTERS must also match its real canonical SPDX digest
+    # (or declare UNVERIFIED_SPDX with commercial_use=False so hosted sealing always refuses it).
     for name in ADAPTERS:
         lic = get_adapter(name).license()
+        if lic.spdx == UNVERIFIED_SPDX:
+            assert lic.commercial_use is False
+            assert lic.text_sha256 == "0" * 64
+            with pytest.raises(ReleaseError) as exc_info:
+                validate_license(lic, hosted=True)
+            assert exc_info.value.code == "corpus_license_unverified"
+            continue
         assert lic.text_sha256 == license_text_sha256(lic.spdx)
         assert lic.text_sha256 not in forbidden_hashes
 

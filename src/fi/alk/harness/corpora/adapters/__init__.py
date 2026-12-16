@@ -1,4 +1,4 @@
-"""Corpus adapter protocol and built-in registry (FLEURS, Sarvam OCR, Street Geolocation, Nayana OCR)."""
+"""Corpus adapter protocol and built-in registry (FLEURS, Sarvam OCR, Street Geolocation, Nayana OCR, LaTeX OCR)."""
 
 from __future__ import annotations
 
@@ -75,6 +75,7 @@ class CorpusAdapter(ABC):
 
 
 from .fleurs import FleursAdapter
+from .latex_ocr import LatexOcrAdapter, LatexOcrFixtureAdapter
 from .nayana_ocr import NayanaOcrAdapter
 from .sarvam_ocr import SarvamOcrAdapter
 from .street_geolocation import StreetGeolocationAdapter
@@ -84,6 +85,8 @@ ADAPTERS: dict[str, type[CorpusAdapter]] = {
     SarvamOcrAdapter.name: SarvamOcrAdapter,
     StreetGeolocationAdapter.name: StreetGeolocationAdapter,
     NayanaOcrAdapter.name: NayanaOcrAdapter,
+    LatexOcrAdapter.name: LatexOcrAdapter,
+    LatexOcrFixtureAdapter.name: LatexOcrFixtureAdapter,
 }
 
 
@@ -98,6 +101,8 @@ __all__ = [
     "ADAPTERS",
     "CorpusAdapter",
     "FleursAdapter",
+    "LatexOcrAdapter",
+    "LatexOcrFixtureAdapter",
     "NayanaOcrAdapter",
     "SarvamOcrAdapter",
     "StreetGeolocationAdapter",
