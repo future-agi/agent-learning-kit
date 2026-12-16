@@ -1295,6 +1295,84 @@ def test_reviewed_scenario_bundle_defers_target_configuration_until_run(tmp_path
     require_deferred_agent_settings(bundle, {name: "test-value" for name in names})
 
 
+def test_reviewed_scenario_bundle_releases_overridden_model_key_at_build_and_run(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.hosted_entrypoint import require_deferred_agent_settings
+    from fi.alk.harness.process_preflight import PreflightError
+    from fi.alk.harness.reviewed_build import PIN_FILE
+
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    _write_voice_contract(authoring)
+    path = authoring / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    contract["model"] = {
+        "setting": "DEFAULT_MODEL",
+        "name": "gpt-4-turbo-preview",
+        "provider": "openai",
+        "path": "agent.py",
+        "line": 1,
+    }
+    contract.setdefault("runtime", {})["required_environment"] = {
+        "agent": ["OPENAI_API_KEY"]
+    }
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    digest = "sha256:" + "4" * 64
+    (authoring / PIN_FILE).write_text(
+        json.dumps(
+            {
+                "id": "source_snapshot_" + "4" * 16,
+                "digest": digest,
+                "schema_digest": digest,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Deferred at build (no customer secrets on build job) -> released at run time when
+    # customer supplies DEFAULT_MODEL + ANTHROPIC_API_KEY.
+    deferred_bundle = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", with_secrets=True),
+        authoring=authoring,
+        output=tmp_path / "bundle-deferred",
+        reviewed_scenarios_only=True,
+    )
+    assert deferred_bundle.metadata["deferred_agent_settings"] == ["OPENAI_API_KEY"]
+    assert deferred_bundle.metadata["deferred_agent_model"] == {
+        "setting": "DEFAULT_MODEL",
+        "provider": "openai",
+    }
+    with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
+        require_deferred_agent_settings(deferred_bundle, {"ANTHROPIC_API_KEY": "sk-ant"})
+    with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
+        require_deferred_agent_settings(
+            deferred_bundle, {"DEFAULT_MODEL": "   ", "ANTHROPIC_API_KEY": "sk-ant"}
+        )
+    require_deferred_agent_settings(
+        deferred_bundle,
+        {"DEFAULT_MODEL": "claude-sonnet-4-5", "ANTHROPIC_API_KEY": "sk-ant"},
+    )
+
+    # 2. Refs already present on reviewed build -> OPENAI_API_KEY is left out of deferred_agent_settings.
+    preconfigured_bundle = author_bundle_v2(
+        source=source,
+        job=_job(
+            connector="auto",
+            with_secrets=True,
+            secret_aliases=("DEFAULT_MODEL", "ANTHROPIC_API_KEY"),
+        ),
+        authoring=authoring,
+        output=tmp_path / "bundle-preconfigured",
+        reviewed_scenarios_only=True,
+    )
+    assert "deferred_agent_settings" not in preconfigured_bundle.metadata
+    assert "deferred_agent_model" not in preconfigured_bundle.metadata
+
+
 def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(tmp_path: Path) -> None:
     import asyncio
 
@@ -16779,3 +16857,115 @@ def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() ->
     assert target_probe.path is None
     tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
     assert tools_probe.path == "/health"
+
+
+def test_author_bundle_v2_releases_default_model_provider_key_when_dspy_model_overridden(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from fi.alk.harness.source_schema.live import _resolve_control_process
+
+    source = tmp_path / "dspy-agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    contract = {
+        "modality": "chat",
+        "model": {
+            "setting": "DEFAULT_MODEL",
+            "name": "gpt-4-turbo-preview",
+            "provider": "openai",
+            "path": "agent.py",
+            "line": 1,
+        },
+        "runtime": {
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
+            "required_environment": {"agent": ["OPENAI_API_KEY"]},
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "health_path": "/health",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+            },
+        },
+        "data_store": {"kind": "none"},
+        "tools": [],
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+
+    # With DEFAULT_MODEL + ANTHROPIC_API_KEY supplied, OPENAI_API_KEY is released and the bundle builds.
+    overridden_job = _job(
+        connector="auto",
+        with_secrets=True,
+        secret_aliases=("DEFAULT_MODEL", "ANTHROPIC_API_KEY"),
+    )
+    with caplog.at_level(logging.INFO, logger="fi.alk.harness.credentials"):
+        bundle = author_bundle_v2(
+            source=source,
+            job=overridden_job,
+            authoring=authoring,
+            output=tmp_path / "bundle-ok",
+        )
+    assert any(proc.name == "agent" for proc in bundle.processes)
+    assert (
+        "plan: OPENAI_API_KEY not required: DEFAULT_MODEL selects the model and ANTHROPIC_API_KEY is supplied"
+        in caplog.text
+    )
+
+    # source_schema.live._resolve_control_process threads contract_model identically.
+    control_proc = _resolve_control_process(source, overridden_job, contract)
+    assert control_proc.name == "agent"
+
+    # Without DEFAULT_MODEL, OPENAI_API_KEY remains required and raises target_runtime_configuration_missing.
+    missing_setting_job = _job(
+        connector="auto",
+        with_secrets=True,
+        secret_aliases=("ANTHROPIC_API_KEY",),
+    )
+    with pytest.raises(
+        BundleAuthorError, match="target_runtime_configuration_missing: agent:OPENAI_API_KEY"
+    ) as exc_info:
+        author_bundle_v2(
+            source=source,
+            job=missing_setting_job,
+            authoring=authoring,
+            output=tmp_path / "bundle-missing",
+        )
+    assert exc_info.value.reason_code == "target_runtime_configuration_missing"
+
+    # Malformed or absent contract_model stays strict and does not fail on type assumptions.
+    for bad_model in (None, "gpt-4-turbo-preview", {"setting": 1, "provider": None}):
+        with pytest.raises(
+            BundleAuthorError,
+            match="target_runtime_configuration_missing: agent:OPENAI_API_KEY",
+        ):
+            resolve_environment_plan(
+                source,
+                overridden_job,
+                contract_modality="chat",
+                contract_interface_kind="http",
+                contract_runtime=contract["runtime"],
+                contract_model=bad_model,
+            )
+
+    # A repo-declared default in alk.yaml does not count as customer-supplied; without the
+    # customer supplying DEFAULT_MODEL, OPENAI_API_KEY stays required.
+    (source / "alk.yaml").write_text(
+        "runtime:\n  environment:\n    DEFAULT_MODEL: gpt-4\n", encoding="utf-8"
+    )
+    with pytest.raises(
+        BundleAuthorError,
+        match="target_runtime_configuration_missing: agent:OPENAI_API_KEY",
+    ):
+        author_bundle_v2(
+            source=source,
+            job=missing_setting_job,
+            authoring=authoring,
+            output=tmp_path / "bundle-repo-default",
+        )
