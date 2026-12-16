@@ -31,6 +31,7 @@ from ..world.snapshot import (
     save as save_world_snapshot,
 )
 from .models import (
+    TRUSTED_PROBE_SOURCES,
     ContainerImageError,
     ContainerImageInspection,
     ContainerProofReport,
@@ -48,10 +49,10 @@ SIMULATOR_PROMPT = "simulator_prompt.md"
 
 
 def _require_docker_probe(inspection: ContainerImageInspection, *, action: str) -> None:
-    if inspection.probe_source != "docker":
+    if inspection.probe_source not in TRUSTED_PROBE_SOURCES:
         raise ContainerImageError(
             "fixture_seal_refused",
-            f"refusing to {action} from a fixture probe; real Docker container image inspection is required",
+            f"refusing to {action} from a fixture probe; real container image inspection is required",
         )
 
 
