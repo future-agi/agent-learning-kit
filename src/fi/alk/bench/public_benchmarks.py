@@ -59,6 +59,7 @@ _SELF_CONTAINED_RUNNER_KINDS = frozenset(
         "container_shell",
         "repo_patch_swe",
         "card_arithmetic",
+        "stateful_game",
     }
 )
 _BENCHMARK_ID_ALIASES: dict[str, str] = {
@@ -449,6 +450,16 @@ class BenchmarkSpec:
 
             bundled = load_bundled_scott_wu_tasks()
             return tuple(str(row["id"]) for row in bundled.get("test", ()))
+        if self.runner_kind == "stateful_game":
+            from .runners.game import WORDLE_TEST_COUNT, WORDLE_TRAIN_COUNT
+
+            return tuple(
+                f"wordle-{idx:03d}"
+                for idx in range(
+                    WORDLE_TRAIN_COUNT + 1,
+                    WORDLE_TRAIN_COUNT + WORDLE_TEST_COUNT + 1,
+                )
+            )
         # Preserve Phase 1 held-out task_ids() counts for pre-FineEnvs legacy benchmarks so
         # existing sealed selections and pass-rate denominators never silently shrink (P2-5).
         if self.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
@@ -482,6 +493,10 @@ class BenchmarkSpec:
 
             bundled = load_bundled_scott_wu_tasks()
             return tuple(str(row["id"]) for row in bundled.get("train", ()))
+        if self.runner_kind == "stateful_game":
+            from .runners.game import WORDLE_TRAIN_COUNT
+
+            return tuple(f"wordle-{idx:03d}" for idx in range(1, WORDLE_TRAIN_COUNT + 1))
         if self.default_splits.train <= 0:
             return ()
         return tuple(
@@ -3213,7 +3228,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             ),
             upstream="github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle",
             upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle",
-            license="MIT",
+            license="Apache-2.0",
             default_revision="v1.0.0",
             latest_revision="v1.0.0",
             available_revisions=(
@@ -3230,16 +3245,13 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=50,
             default_splits=BenchmarkSplits(train=40, test=10),
-            access_status="coming_soon",
-            access_label="Coming soon · MIT",
-            access_note=(
-                "Wordle runner currently ships 4 reference words; full 50-word "
-                "upstream pack (40 train / 10 test from WORD_LIST[:50]) lands in Wave P2-2."
-            ),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=RL_TRAIN_SPLIT_MESSAGE,
             default_runtime_config={"max_turns": 12, "timeout_seconds": 60},
             upstream_runtime_config={"max_turns": 12, "timeout_seconds": 60},
-            known_failure_task="wordle-kf",
-            reference_tasks=("wordle-crane-1", "wordle-slate-2", "wordle-apple-3", "wordle-kf"),
+            known_failure_task="wordle-050",
+            reference_tasks=("wordle-041", "wordle-042", "wordle-043", "wordle-050"),
             subset_presets=(
                 SubsetPreset(
                     id="wordle-10",
@@ -5155,7 +5167,7 @@ def _resolve_locally_backed_task_count(
         except Exception:  # noqa: BLE001
             return 0
         try:
-            return len(runner.list_tasks())
+            return len(runner.list_tasks(split=None))
         finally:
             runner.close()
 
