@@ -1731,6 +1731,8 @@ class RetroSynthesisRunner:
             suite_archive=suite_archive,
             suite_path=suite_path,
             expected_env_digest=expected_env_digest,
+            max_members=250_000,
+            max_total_bytes=1024 * 1024 * 1024,
         )
         try:
             _verify_sealed_release_integrity(env_root)
