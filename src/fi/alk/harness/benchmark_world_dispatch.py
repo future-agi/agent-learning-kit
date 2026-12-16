@@ -212,6 +212,7 @@ def _invoke_agent_driver(
     observation: dict[str, Any],
     tool_server_url: str | None,
     leased_runtime: Any = None,
+    workspace_dir: Path | None = None,
 ) -> Any:
     sig = inspect.signature(agent_driver)
     params = list(sig.parameters.values())
@@ -225,6 +226,8 @@ def _invoke_agent_driver(
         kwargs["server_url"] = tool_server_url
     if leased_runtime is not None and (has_var_kw or "leased_runtime" in param_names):
         kwargs["leased_runtime"] = leased_runtime
+    if workspace_dir is not None and (has_var_kw or "workspace_dir" in param_names):
+        kwargs["workspace_dir"] = workspace_dir
 
     positional_params = [
         p
@@ -698,6 +701,7 @@ def _compute_official_benchmark_verdict(
     verifier_spec: Mapping[str, Any],
     *,
     nl_judge: Callable[..., Any] | None = None,
+    grader_user: str | None = None,
 ) -> dict[str, Any]:
     """Compute the official benchmark verdict inside the trusted E2B controller AFTER agent exit.
 
@@ -1178,7 +1182,18 @@ def _compute_official_benchmark_verdict(
 
     grade_trial_fn = getattr(runner, "grade_trial", None)
     if callable(grade_trial_fn):
-        raw_verdict = grade_trial_fn(raw_artifacts, verifier_spec)
+        grade_kwargs: dict[str, Any] = {}
+        if grader_user is not None:
+            try:
+                sig = inspect.signature(grade_trial_fn)
+                if "grader_user" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    grade_kwargs["grader_user"] = grader_user
+            except (TypeError, ValueError):
+                pass
+        raw_verdict = grade_trial_fn(raw_artifacts, verifier_spec, **grade_kwargs)
         if not isinstance(raw_verdict, Mapping):
             raise BenchError(
                 f"runner.grade_trial() must return a mapping, got {type(raw_verdict).__name__!r}"
@@ -1364,6 +1379,14 @@ def dispatch_benchmark_world_trial(
         observation = runner.reset(task_id)
         if receipt_scenario_key and isinstance(observation, Mapping):
             observation = {**observation, "execution_scenario_key": receipt_scenario_key}
+        raw_workspace = (
+            getattr(runner, "workspace_dir", None)
+            or getattr(runner, "_workspace_dir", None)
+            or getattr(runner, "_repo_dir", None)
+        )
+        workspace_dir: Path | None = (
+            Path(raw_workspace) if raw_workspace is not None else None
+        )
         resolved_suite = suite_path or suite_archive
         user_brief: dict[str, Any] | None = None
         if user_simulator_driver is not None:
@@ -1438,6 +1461,7 @@ def dispatch_benchmark_world_trial(
                                 observation=observation,
                                 tool_server_url=tool_server_url,
                                 leased_runtime=leased_runtime,
+                                workspace_dir=workspace_dir,
                             )
                         except Exception as exc:  # noqa: BLE001
                             agent_exc = exc
@@ -1453,6 +1477,7 @@ def dispatch_benchmark_world_trial(
                             observation=observation,
                             tool_server_url=tool_server_url,
                             leased_runtime=leased_runtime,
+                            workspace_dir=workspace_dir,
                         )
                     except Exception as exc:  # noqa: BLE001
                         agent_exc = exc
@@ -1488,6 +1513,7 @@ def dispatch_benchmark_world_trial(
                             observation=observation,
                             tool_server_url=None,
                             leased_runtime=leased_runtime,
+                            workspace_dir=workspace_dir,
                         )
                     except Exception as exc:  # noqa: BLE001
                         agent_exc = exc
@@ -1503,6 +1529,7 @@ def dispatch_benchmark_world_trial(
                         observation=observation,
                         tool_server_url=None,
                         leased_runtime=leased_runtime,
+                        workspace_dir=workspace_dir,
                     )
                 except Exception as exc:  # noqa: BLE001
                     agent_exc = exc
@@ -1570,9 +1597,28 @@ def dispatch_benchmark_world_trial(
                 },
             }
         else:
+            from .cli_harness import HarnessRun
+
+            harness_run: HarnessRun | None = (
+                driver_result if isinstance(driver_result, HarnessRun) else None
+            )
             extra_messages = _extract_agent_messages(driver_result)
             raw_artifacts = runner.finalize(agent_messages=extra_messages)
-            if raw_artifacts.get("errored"):
+            if harness_run is not None:
+                # Take turns_used from HarnessRun when present (§6.2).
+                raw_artifacts["turns_used"] = int(harness_run.policy_calls)
+                raw_artifacts["turns"] = int(harness_run.policy_calls)
+            if harness_run is not None and harness_run.failure_code is not None:
+                errored = True
+                failure_domain = harness_run.failure_domain or "environment"
+                failure_code = harness_run.failure_code
+                retryable_fault = bool(harness_run.retryable)
+                error_reason = (
+                    harness_run.messages[0]
+                    if harness_run.messages
+                    else f"{harness_run.failure_code}: stop_reason={harness_run.stop_reason}"
+                )
+            elif raw_artifacts.get("errored"):
                 errored = True
                 error_reason = str(
                     raw_artifacts.get("error_reason") or "benchmark world runtime error"
@@ -1650,6 +1696,11 @@ def dispatch_benchmark_world_trial(
                                     raw_artifacts,
                                     verifier_spec,
                                     nl_judge=nl_judge,
+                                    grader_user=(
+                                        harness_run.grader_user
+                                        if harness_run is not None
+                                        else None
+                                    ),
                                 )
                         except Exception as grading_exc:
                             logger.exception(
@@ -1755,12 +1806,36 @@ def dispatch_benchmark_world_trial(
         benchmark_verdict=benchmark_verdict,
     )
 
+    from .cli_harness import HarnessRun as _HarnessRun
+
+    cli_harness_meta: dict[str, Any] | None = None
+    call_stop_reason: str | None = None
+    call_policy_calls: int | None = None
+    call_policy_attempted_calls: int | None = None
+    if isinstance(driver_result, _HarnessRun):
+        turns = int(driver_result.policy_calls)
+        call_stop_reason = driver_result.stop_reason
+        call_policy_calls = int(driver_result.policy_calls)
+        call_policy_attempted_calls = int(driver_result.policy_attempted_calls)
+        cli_harness_meta = {
+            "name": driver_result.harness,
+            "version": driver_result.version,
+            "tool_calls": int(driver_result.tool_calls),
+            "stop_reason": driver_result.stop_reason,
+            "dropped_tools": list(driver_result.dropped_tools),
+            "exit_code": driver_result.exit_code,
+        }
+
     call_summary = CallSummary(
         started_at=started_at,
         ended_at=ended_at,
         duration_ms=duration_ms,
         turns=turns,
         transcript_artifact=transcript_artifact,
+        stop_reason=call_stop_reason,
+        policy_calls=call_policy_calls,
+        policy_attempted_calls=call_policy_attempted_calls,
+        cli_harness=cli_harness_meta,
     )
     failure: ReceiptFailure | None = (
         ReceiptFailure(

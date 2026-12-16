@@ -785,6 +785,7 @@ class CallSummary:
     policy_attempted_calls: int | None = None
     attempt_id: str | None = None
     mode: str | None = None
+    cli_harness: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1662,6 +1663,19 @@ class WorldPool:
             except TypeError:
                 pass
         return counter(episode)
+
+    def open_policy_relay(
+        self,
+        call_file: Path,
+        limits: Any = None,
+        *,
+        translate_responses: bool = True,
+    ) -> Any:
+        """RL path B: open a per-trial PolicyRelay via the provisioner (key stays in provider/relay)."""
+        opener = getattr(self._provisioner, "open_policy_relay", None)
+        if opener is None:
+            raise RuntimeError("provisioner does not support open_policy_relay")
+        return opener(call_file, limits, translate_responses=translate_responses)
 
     def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
         """Whether the provisioner's Postgres engine for ``runtime`` is job-shared and survives resets."""
@@ -3275,6 +3289,8 @@ class HostedScheduler:
                 return receipt
 
             assert self._benchmark_release_path is not None
+            episode = getattr(scenario, "call_execution_id", None)
+            attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
             current_attempt = attempt
             while True:
                 context.attempt = current_attempt
@@ -3291,23 +3307,95 @@ class HostedScheduler:
                     getattr(scenario, "source_scenario_key", None)
                     or scenario.scenario_key
                 )
-                dispatched = await asyncio.to_thread(
-                    dispatch_benchmark_world_trial,
-                    self._benchmark_release_path,
-                    benchmark_task_id,
-                    self._benchmark_agent_driver,
-                    suite_path=self._benchmark_suite_path,
-                    expected_suite_digest=self._benchmark_expected_suite_digest,
-                    user_simulator_driver=self._benchmark_user_simulator_driver,
-                    require_user_simulator_for_tau2=True,
-                    expose_http_tool_door=True,
-                    scenario_id=scenario.scenario_id,
-                    receipt_scenario_key=scenario.scenario_key,
-                    scenario_attempt=current_attempt,
-                    world_index=world_index,
-                    leased_runtime=leased_runtime,
+                # D4/D5: build attempt_id & write call file for benchmark-world Path B runs.
+                attempt_id: str | None = (
+                    f"{self._rl_attempt}.{current_attempt}"
+                    if self._rl_attempt is not None
+                    else None
                 )
+                policy_calls_before = (
+                    self._pool.policy_calls(episode) if episode else None
+                )
+                policy_attempted_before = (
+                    attempted_fn(episode)
+                    if (episode and attempted_fn is not None)
+                    else None
+                )
+                bench_call_file_path = self._pool.call_file(world_index)
+                if episode:
+                    bench_call_file_path.parent.mkdir(parents=True, exist_ok=True)
+                call_file = _write_call_file(
+                    bench_call_file_path,
+                    episode,
+                    attempt=attempt_id if attempt_id is not None else current_attempt,
+                )
+                driver_for_attempt = self._benchmark_agent_driver
+                plan_max_turns: int | None = None
+                binder = getattr(self._benchmark_agent_driver, "for_attempt", None)
+                if callable(binder):
+                    driver_for_attempt = binder(
+                        scenario, attempt_id if attempt_id is not None else str(current_attempt)
+                    )
+                    driver_plan = getattr(self._benchmark_agent_driver, "plan", None)
+                    if driver_plan is not None and getattr(driver_plan, "max_calls", None) is not None:
+                        plan_max_turns = int(driver_plan.max_calls)
+                try:
+                    dispatched = await asyncio.to_thread(
+                        dispatch_benchmark_world_trial,
+                        self._benchmark_release_path,
+                        benchmark_task_id,
+                        driver_for_attempt,
+                        suite_path=self._benchmark_suite_path,
+                        expected_suite_digest=self._benchmark_expected_suite_digest,
+                        user_simulator_driver=self._benchmark_user_simulator_driver,
+                        require_user_simulator_for_tau2=True,
+                        max_turns=plan_max_turns,
+                        expose_http_tool_door=True,
+                        scenario_id=scenario.scenario_id,
+                        receipt_scenario_key=scenario.scenario_key,
+                        scenario_attempt=current_attempt,
+                        world_index=world_index,
+                        leased_runtime=leased_runtime,
+                    )
+                finally:
+                    _remove_call_file(call_file)
                 receipt = dispatched["receipt"]
+                # D5: pass receipt through _with_policy_calls using calls_after / attempted_after.
+                if (
+                    receipt.call is not None
+                    and receipt.call.policy_calls is not None
+                ):
+                    receipt = self._with_policy_calls(
+                        receipt,
+                        episode,
+                        0,
+                        attempted_before=0,
+                        attempt_id=attempt_id,
+                        calls_after=receipt.call.policy_calls,
+                        attempted_after=(
+                            receipt.call.policy_attempted_calls
+                            if receipt.call.policy_attempted_calls is not None
+                            else receipt.call.policy_calls
+                        ),
+                    )
+                else:
+                    policy_calls_after = (
+                        self._pool.policy_calls(episode) if episode else None
+                    )
+                    policy_attempted_after = (
+                        attempted_fn(episode)
+                        if (episode and attempted_fn is not None)
+                        else None
+                    )
+                    receipt = self._with_policy_calls(
+                        receipt,
+                        episode,
+                        policy_calls_before or 0,
+                        attempted_before=policy_attempted_before or 0,
+                        attempt_id=attempt_id,
+                        calls_after=policy_calls_after,
+                        attempted_after=policy_attempted_after,
+                    )
                 context.call = receipt.call
                 if (
                     dispatched.get("retryable")

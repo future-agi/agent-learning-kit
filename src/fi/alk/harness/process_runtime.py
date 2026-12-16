@@ -13703,6 +13703,40 @@ class ProcessRuntimeProvider:
             return None
         return getattr(self, "_provider_attempt_id", None) or None
 
+    def open_policy_relay(
+        self,
+        call_file: Path,
+        limits: Any = None,
+        *,
+        translate_responses: bool = True,
+    ) -> PolicyRelay:
+        """Open a per-trial PolicyRelay using the provider's held trainer endpoint & key.
+
+        The trainer's API key never leaves the provider and the returned relay.
+        """
+        if self._context is None or self._context.policy_endpoint is None:
+            raise ProcessRuntimeError(
+                "spawn",
+                "policy_endpoint_missing",
+                "no policy_endpoint configured on this run",
+                domain=FailureDomain.ENVIRONMENT,
+            )
+        pe = self._context.policy_endpoint
+        if len(pe) == 2:
+            base_url, key = pe
+            url_mode = "header"
+        else:
+            base_url, key, url_mode = pe[:3]
+        return PolicyRelay(
+            base_url,
+            key,
+            call_file,
+            url_mode=url_mode,
+            served_model=getattr(self._context, "policy_model", None),
+            limits=limits,
+            translate_responses=translate_responses,
+        )
+
     async def close(self, *, work_directory: Path) -> None:
         import asyncio
 

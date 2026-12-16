@@ -475,6 +475,27 @@ def _scrubbed_repo_env(
     return env
 
 
+def _resolve_grader_uid_gid(grader_user: str) -> tuple[int, int]:
+    import pwd
+
+    pw = pwd.getpwnam(grader_user)
+    return int(pw.pw_uid), int(pw.pw_gid)
+
+
+def _chown_tree_for_grader(root: Path, uid: int, gid: int) -> None:
+    """Transfer a reconstructed grading tree to ``(uid, gid)`` without following symlinks."""
+    if os.geteuid() == uid and os.getegid() == gid:
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        os.lchown(dp, uid, gid)
+        for name in dirnames:
+            os.lchown(dp / name, uid, gid)
+        for name in filenames:
+            os.lchown(dp / name, uid, gid)
+    os.lchown(root, uid, gid)
+
+
 def _run_subprocess_bounded(
     argv: Sequence[str],
     *,
@@ -486,8 +507,16 @@ def _run_subprocess_bounded(
     stdin_bytes: bytes | None = None,
     pass_fds: Sequence[int] = (),
     close_parent_fds: Sequence[int] = (),
+    grader_user: str | None = None,
 ) -> tuple[int | None, str, str, bool]:
     """Run subprocess in its own session with rlimits, streaming output caps, and process-group SIGKILL cleanup."""
+    popen_extra: dict[str, Any] = {}
+    if grader_user is not None:
+        uid, gid = _resolve_grader_uid_gid(grader_user)
+        if os.geteuid() != uid or os.getegid() != gid:
+            popen_extra["user"] = uid
+            popen_extra["group"] = gid
+            popen_extra["extra_groups"] = []
     try:
         proc = subprocess.Popen(
             list(argv),
@@ -499,6 +528,7 @@ def _run_subprocess_bounded(
             start_new_session=True,
             preexec_fn=_make_rlimit_preexec(timeout_seconds),
             pass_fds=tuple(pass_fds),
+            **popen_extra,
         )
     finally:
         for fd in close_parent_fds:
@@ -1411,6 +1441,7 @@ def _run_single_swe_test(
     private_home: Path,
     test_command: str | None,
     timeout_seconds: float,
+    grader_user: str | None = None,
 ) -> tuple[bool, bool, bool, bool]:
     """Execute one ``FAIL_TO_PASS`` or ``PASS_TO_PASS`` test via stdin ``python -I -`` + anonymous pipe.
 
@@ -1433,6 +1464,7 @@ def _run_single_swe_test(
                 cwd=grade_dir,
                 env=env,
                 timeout_seconds=timeout_seconds,
+                grader_user=grader_user,
             )
         except OSError:
             return False, False, True, False
@@ -1478,6 +1510,7 @@ def _run_single_swe_test(
                 stdin_bytes=bootstrap_bytes,
                 pass_fds=(report_w,),
                 close_parent_fds=(report_w,),
+                grader_user=grader_user,
             )
         except OSError:
             t_pipe.join(timeout=1.0)
@@ -1545,6 +1578,7 @@ def _grade_swe_repo_patch(
     pass_to_pass: Sequence[str],
     test_command: str | None,
     timeout_seconds: float,
+    grader_user: str | None = None,
 ) -> tuple[bool, bool, str, str, dict[str, Any]]:
     """Reconstruct an untampered ``0o700`` grading repo, apply held-out ``test_patch``, and run all tests.
 
@@ -1720,6 +1754,11 @@ def _grade_swe_repo_patch(
                 },
             )
 
+        if grader_user is not None:
+            g_uid, g_gid = _resolve_grader_uid_gid(grader_user)
+            _chown_tree_for_grader(grade_parent, g_uid, g_gid)
+            _chown_tree_for_grader(patch_dir, g_uid, g_gid)
+
         f2p_passed = 0
         p2p_passed = 0
         any_timed_out = False
@@ -1734,6 +1773,7 @@ def _grade_swe_repo_patch(
                 private_home=private_home,
                 test_command=test_command,
                 timeout_seconds=timeout_seconds,
+                grader_user=grader_user,
             )
             if tamper_rt:
                 any_runtime_tamper = True
@@ -1753,6 +1793,7 @@ def _grade_swe_repo_patch(
                 private_home=private_home,
                 test_command=test_command,
                 timeout_seconds=timeout_seconds,
+                grader_user=grader_user,
             )
             if tamper_rt:
                 any_runtime_tamper = True
@@ -3469,6 +3510,16 @@ class RepoPatchSWERunner:
     runner_kind: str = RUNNER_KIND_REPO_PATCH_SWE
     world_runtime: str = WORLD_RUNTIME_SWE_REPO_PATCH
 
+    @property
+    def supports_cli_harness(self) -> bool:
+        """Whether external Path B CLI harnesses may operate directly on this runner's workspace."""
+        return True
+
+    @property
+    def workspace_dir(self) -> Path | None:
+        """Active task repository workspace directory for external CLI harnesses."""
+        return self._repo_dir
+
     def __init__(
         self,
         benchmark_id: str = "swe-bench-verified",
@@ -4144,6 +4195,7 @@ class RepoPatchSWERunner:
         *,
         task_id: str | None = None,
         artifacts: Mapping[str, Any] | None = None,
+        grader_user: str | None = None,
     ) -> dict[str, Any]:
         """Reconstruct clean grading repo from trusted base + allowed source edits, apply ``test_patch``, and run all tests."""
         effective_artifacts: Mapping[str, Any] | None = artifacts
@@ -4250,6 +4302,7 @@ class RepoPatchSWERunner:
             pass_to_pass=vf.get("pass_to_pass") or (),
             test_command=vf.get("test_command"),
             timeout_seconds=self._test_timeout_seconds,
+            grader_user=grader_user,
         )
         details["turns_used"] = turns_used
         details["max_turns"] = self._max_turns
