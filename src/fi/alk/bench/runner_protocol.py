@@ -64,6 +64,8 @@ WORLD_RUNTIME_HARBOR_BUNDLE = "harbor_bundle_world"
 WORLD_RUNTIME_RETRO_SYNTHESIS = "retro_synthesis_world"
 WORLD_RUNTIME_DISCRETE_EVENT_OPS = "discrete_event_ops_world"
 WORLD_RUNTIME_STATEFUL_GAME = "stateful_game_world"
+WORLD_RUNTIME_CARD_ARITHMETIC = "card_arithmetic_world"
+WORLD_RUNTIME_NOTEBOOK_CELLS = "notebook_cells_world"
 
 RUNNER_KIND_STATEFUL_TOOL = "stateful_tool_world"
 RUNNER_KIND_FUNCTION_CALLING = "function_calling"
@@ -74,6 +76,8 @@ RUNNER_KIND_HARBOR_BUNDLE = "harbor_bundle"
 RUNNER_KIND_RETRO_SYNTHESIS = "retro_synthesis"
 RUNNER_KIND_DISCRETE_EVENT_OPS = "discrete_event_ops"
 RUNNER_KIND_STATEFUL_GAME = "stateful_game"
+RUNNER_KIND_CARD_ARITHMETIC = "card_arithmetic"
+RUNNER_KIND_NOTEBOOK_CELLS = "notebook_cells"
 
 _VALID_GRADING_STATUSES: frozenset[str] = frozenset({"graded", "partial", "ungraded"})
 _ALLOWED_VERDICT_EXTRA_FIELDS: frozenset[str] = frozenset(
@@ -420,6 +424,26 @@ def ensure_default_runners_registered() -> None:
                     RUNNER_KIND_STATEFUL_GAME,
                     world_runtime=WORLD_RUNTIME_STATEFUL_GAME,
                     runner_cls=mod.StatefulGameRunner,
+                )
+
+        # Runner 10: Scott Wu Card-Arithmetic Exact Expression Math
+        if RUNNER_KIND_CARD_ARITHMETIC not in BENCHMARK_RUNNER_REGISTRY:
+            mod = _import_if_module_exists("fi.alk.bench.runners.card_arithmetic")
+            if mod is not None and hasattr(mod, "CardArithmeticRunner"):
+                register_benchmark_runner(
+                    RUNNER_KIND_CARD_ARITHMETIC,
+                    world_runtime=WORLD_RUNTIME_CARD_ARITHMETIC,
+                    runner_cls=mod.CardArithmeticRunner,
+                )
+
+        # Runner 11: In-Sandbox Jupyter Notebook Cells Agent
+        if RUNNER_KIND_NOTEBOOK_CELLS not in BENCHMARK_RUNNER_REGISTRY:
+            mod = _import_if_module_exists("fi.alk.bench.runners.notebook_cells")
+            if mod is not None and hasattr(mod, "NotebookCellsRunner"):
+                register_benchmark_runner(
+                    RUNNER_KIND_NOTEBOOK_CELLS,
+                    world_runtime=WORLD_RUNTIME_NOTEBOOK_CELLS,
+                    runner_cls=mod.NotebookCellsRunner,
                 )
 
 
@@ -791,10 +815,12 @@ def resolve_pinned_benchmark_dir(
 
 __all__ = [
     "BENCHMARK_RUNNER_REGISTRY",
+    "RUNNER_KIND_CARD_ARITHMETIC",
     "RUNNER_KIND_CONTAINER_SHELL",
     "RUNNER_KIND_DISCRETE_EVENT_OPS",
     "RUNNER_KIND_FUNCTION_CALLING",
     "RUNNER_KIND_HARBOR_BUNDLE",
+    "RUNNER_KIND_NOTEBOOK_CELLS",
     "RUNNER_KIND_REPO_PATCH_SWE",
     "RUNNER_KIND_RETRO_SYNTHESIS",
     "RUNNER_KIND_STATEFUL_GAME",
@@ -804,10 +830,12 @@ __all__ = [
     "VERDICT_SCHEMA_VERSION",
     "VERIFICATION_MODE_BUNDLED_SUITE",
     "VERIFICATION_MODE_LIVE_UPSTREAM",
+    "WORLD_RUNTIME_CARD_ARITHMETIC",
     "WORLD_RUNTIME_CONTAINER_SHELL",
     "WORLD_RUNTIME_DISCRETE_EVENT_OPS",
     "WORLD_RUNTIME_FUNCTION_CALLING",
     "WORLD_RUNTIME_HARBOR_BUNDLE",
+    "WORLD_RUNTIME_NOTEBOOK_CELLS",
     "WORLD_RUNTIME_RETRO_SYNTHESIS",
     "WORLD_RUNTIME_RUNNER_REGISTRY",
     "WORLD_RUNTIME_STATEFUL_GAME",

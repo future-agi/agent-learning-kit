@@ -21,6 +21,17 @@ from FineEnvs, including:
 - Wordle stateful game environment (src/fi/alk/bench/runners/game.py)
 - SmolDataEnvs and Harbor task-bundle runner derivations
   (src/fi/alk/bench/runners/harbor_bundle.py, src/fi/alk/bench/runners/_harbor_task.py)
+- Scott Wu card-arithmetic math checker, solver, and deterministic deal generator
+  (src/fi/alk/bench/runners/card_arithmetic.py, src/fi/alk/bench/runners/_cards/)
+- Jupyter notebook cell tracker and task definitions
+  (src/fi/alk/bench/runners/notebook_cells.py, src/fi/alk/bench/runners/_notebook/)
+- Watercolour aesthetic environment anti-cheat gate and scoring specification
+  (src/fi/alk/environments/watercolour/)
+- LaTeX OCR reward rubric and environment prompt
+  (src/fi/alk/harness/corpora/latex.py, src/fi/alk/harness/corpora/adapters/latex_ocr.py)
+  Portions adapted from FineEnvs 01-latex-ocr (adapted from openenv/OpenEnv PR #1003,
+  commit 9fc674b9922f22d2e62274b09476236bcf7984eb), licensed under the BSD 3-Clause License,
+  Copyright (c) Meta Platforms, Inc. and affiliates; Copyright (c) 2026, Hugging Face, Inc.
 
 Additional per-suite upstream license and notice obligations (including
 MIT-licensed SmolDataEnvs trajectory grader derivatives and Apache-2.0

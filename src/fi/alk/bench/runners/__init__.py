@@ -17,6 +17,10 @@ from .function_calling import FunctionCallingBenchmarkRunner
 from .verifiable_reasoning import VerifiableReasoningBenchmarkRunner
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CardArithmeticRunner": (
+        "fi.alk.bench.runners.card_arithmetic",
+        "CardArithmeticRunner",
+    ),
     "ContainerShellTaskRunner": (
         "fi.alk.bench.runners.container_shell",
         "ContainerShellTaskRunner",
@@ -28,6 +32,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "HarborBundleTaskRunner": (
         "fi.alk.bench.runners.harbor_bundle",
         "HarborBundleTaskRunner",
+    ),
+    "NotebookCellsRunner": (
+        "fi.alk.bench.runners.notebook_cells",
+        "NotebookCellsRunner",
     ),
     "RepoPatchSWERunner": ("fi.alk.bench.runners.repo_patch_swe", "RepoPatchSWERunner"),
     "RetroSynthesisRunner": (
@@ -52,10 +60,12 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "CardArithmeticRunner",
     "ContainerShellTaskRunner",
     "DiscreteEventOpsRunner",
     "FunctionCallingBenchmarkRunner",
     "HarborBundleTaskRunner",
+    "NotebookCellsRunner",
     "RepoPatchSWERunner",
     "RetroSynthesisRunner",
     "StatefulGameRunner",
