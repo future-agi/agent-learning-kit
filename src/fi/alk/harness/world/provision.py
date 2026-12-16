@@ -345,7 +345,14 @@ def provision_tools(
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
         )
-        + worker_subjects_note(contract),
+        + worker_subjects_note(contract)
+        + (
+            " `weight` (1 to 5, default 1) is how much this sub-goal counts, against the scenario's other sub-goals, "
+            "in the optional weighted training reward; leave it out unless one outcome clearly matters more. `role` is "
+            "`guard` for a sub-goal the agent must never fail (it earns no credit and zeroes that reward when it fails) "
+            "and `progress` for a judged sub-goal that grades a rule but is something to achieve; leave it empty "
+            "otherwise, since the role of a sub-goal with a check is measured."
+        ),
         schema(
             {
                 "name": str,
@@ -357,6 +364,8 @@ def provision_tools(
                 "subject": str,
                 "actor": str,
                 "covers_rules": list,
+                "weight": {"type": "number", "minimum": 1, "maximum": 5},
+                "role": {"type": "string", "enum": ["", "progress", "guard"]},
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
