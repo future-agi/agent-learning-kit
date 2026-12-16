@@ -2955,8 +2955,8 @@ def _certify_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path
     source.mkdir()
     job = HarnessJob.model_validate(
         {
-            "job_id": "job-th-15417",
-            "run_id": "run-th-15417",
+            "job_id": "job-provider-certify",
+            "run_id": "run-provider-certify",
             "execution": "hosted",
             "source": {
                 "kind": "github",
