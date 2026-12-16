@@ -314,14 +314,14 @@ def test_200_random_ops_python_and_js_reducer_parity() -> None:
 
 def test_designworld_fixtures_build_and_bundle_split(tmp_path: Path) -> None:
     fixtures = load_builtin_fixtures()
-    assert len(fixtures) == 3
+    assert len(fixtures) == 12
     for f in fixtures:
         assert compute_step_budget(f.document) >= 72
 
     out = tmp_path / "built"
     summary = build_authoring_tree(out, skins=("figma", "canva"), seed=7)
     assert summary["bundle_count"] == 1
-    assert summary["scenario_count"] == 6
+    assert summary["scenario_count"] == 24
     assert (out / "site.json").is_file()
     assert (out / "scenarios" / "fixture_poster_01__figma" / "target.png").is_file()
     scen = json.loads(

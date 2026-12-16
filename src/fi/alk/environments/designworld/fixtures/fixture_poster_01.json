@@ -41,7 +41,7 @@
         "fill": "#f8fafc",
         "asset_id": "",
         "text": "OPEN SOURCE SUMMIT",
-        "font_family": "sans-serif",
+        "font_family": "Inter",
         "font_size": 64
       },
       {
@@ -72,7 +72,7 @@
         "fill": "#e2e8f0",
         "asset_id": "",
         "text": "OCTOBER 18 · SAN FRANCISCO",
-        "font_family": "sans-serif",
+        "font_family": "Inter",
         "font_size": 40
       }
     ],

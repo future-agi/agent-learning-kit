@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 from .pack import (
+    FILE_DIALOG_OS,
+    LAYOUT_MODES,
     SKINS,
     THEMES,
     DesignTaskSpec,
@@ -41,10 +43,10 @@ def _opaque_id(prefix: str, key: str, seed: int) -> str:
 
 
 def _copy_static_package(dest: Path) -> int:
-    """Copy site/, handlers/, site.json, tools.json, world.sql, policy.json, NOTICE.md into ``dest``."""
+    """Copy site/, handlers/, site.json, tools.json, world.sql, policy.json, fonts.json, NOTICE.md into ``dest``."""
     dest.mkdir(parents=True, exist_ok=True)
     total = 0
-    for rel in ("site.json", "tools.json", "world.sql", "policy.json", "NOTICE.md"):
+    for rel in ("site.json", "tools.json", "world.sql", "policy.json", "fonts.json", "NOTICE.md"):
         src = _PACKAGE_DIR / rel
         if src.is_file():
             dst = dest / rel
@@ -95,6 +97,8 @@ def _write_scenario(
     skin: str,
     theme: str,
     seed: int,
+    layout: str = "default",
+    dialog_os: str = "mac",
 ) -> dict[str, Any]:
     scenario_key = f"{task.task_id}__{skin}"
     opaque_task_id = _opaque_id("dw", scenario_key, seed)
@@ -132,7 +136,10 @@ def _write_scenario(
         f"Recreate the target design on the {doc_w}x{doc_h} canvas in the editor.{asset_clause} "
         "Match the layout, colors, shapes, images, and text shown in the target image."
     )
-    start_url = f"http://{_SITE_HOST}/?skin={skin}&theme={theme}&task_id={opaque_task_id}"
+    start_url = (
+        f"http://{_SITE_HOST}/?skin={skin}&theme={theme}"
+        f"&layout={layout}&os={dialog_os}&task_id={opaque_task_id}"
+    )
 
     ground_truth_doc = {
         **dict(task.document),
@@ -252,8 +259,16 @@ def build_authoring_tree(
         for task in chunk:
             for skin in valid_skins:
                 theme = THEMES[rng.randrange(len(THEMES))]
+                layout = LAYOUT_MODES[rng.randrange(len(LAYOUT_MODES))]
+                dialog_os = FILE_DIALOG_OS[rng.randrange(len(FILE_DIALOG_OS))]
                 meta = _write_scenario(
-                    scenarios_dir, task, skin=skin, theme=theme, seed=seed
+                    scenarios_dir,
+                    task,
+                    skin=skin,
+                    theme=theme,
+                    seed=seed,
+                    layout=layout,
+                    dialog_os=dialog_os,
                 )
                 roster[meta["scenario_key"]] = meta["split"]
                 scenario_count += 1

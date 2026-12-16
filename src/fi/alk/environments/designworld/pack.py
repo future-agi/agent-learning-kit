@@ -18,15 +18,91 @@ DESIGN_DOCUMENT_SCHEMA = "alk.design-document.v1"
 SKINS: tuple[str, ...] = (
     "figma",
     "canva",
-    "slides",
+    "photoshop",
     "powerpoint",
-    "sketch",
-    "illustrator",
+    "slides",
+    "inkscape",
 )
+SKIN_LABELS: dict[str, str] = {
+    "figma": "Studio layout",
+    "canva": "Template layout",
+    "photoshop": "Pixel layout",
+    "powerpoint": "Deck layout",
+    "slides": "Web deck layout",
+    "inkscape": "Vector layout",
+}
+SKIN_BEHAVIOR_FLAGS: dict[str, dict[str, Any]] = {
+    "figma": {
+        "frameLabel": "Frame 1",
+        "fitPadding": 56,
+        "rotateHandle": False,
+        "alwaysShowSize": True,
+        "floatingToolbar": False,
+        "fill": "#d9d9d9",
+    },
+    "canva": {
+        "frameLabel": "",
+        "fitPadding": 48,
+        "rotateHandle": True,
+        "alwaysShowSize": False,
+        "floatingToolbar": True,
+        "fill": "#c1c1c1",
+    },
+    "photoshop": {
+        "frameLabel": "",
+        "fitPadding": 36,
+        "rotateHandle": False,
+        "alwaysShowSize": False,
+        "floatingToolbar": False,
+        "fill": "#5b8def",
+    },
+    "slides": {
+        "frameLabel": "",
+        "fitPadding": 32,
+        "rotateHandle": True,
+        "alwaysShowSize": False,
+        "floatingToolbar": False,
+        "fill": "#9aa0a6",
+    },
+    "powerpoint": {
+        "frameLabel": "",
+        "fitPadding": 32,
+        "rotateHandle": True,
+        "alwaysShowSize": False,
+        "floatingToolbar": False,
+        "fill": "#4472c4",
+    },
+    "inkscape": {
+        "frameLabel": "",
+        "fitPadding": 40,
+        "rotateHandle": False,
+        "alwaysShowSize": False,
+        "floatingToolbar": False,
+        "fill": "#c3c3c3",
+    },
+}
 THEMES: tuple[str, ...] = ("light", "dark")
+LAYOUT_MODES: tuple[str, ...] = ("default", "swap")
+FILE_DIALOG_OS: tuple[str, ...] = ("mac", "windows", "linux")
+OFL_FONT_FAMILIES: tuple[str, ...] = (
+    "Inter",
+    "Source Serif 4",
+    "JetBrains Mono",
+    "Noto Sans",
+)
+OFL_FONTS_RUNTIME_DIR = "/opt/designworld-fonts"
 DEFAULT_LINE_HEIGHT = 1.2
 _FIXTURES_DIR = Path(__file__).parent / "fixtures"
+_FONTS_MANIFEST_PATH = Path(__file__).parent / "fonts.json"
 _HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
+
+
+def load_font_manifest() -> dict[str, Any]:
+    """Load the OFL-1.1 runtime font manifest (zero bundled font binaries)."""
+    raw = json.loads(_FONTS_MANIFEST_PATH.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise TypeError("DesignWorld fonts.json must be a JSON object")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -382,7 +458,7 @@ def _parse_task_json(path: Path) -> DesignTaskSpec:
 
 
 def load_builtin_fixtures() -> list[DesignTaskSpec]:
-    """Load the 3 original Apache-2.0 synthetic fixtures shipped with ALK."""
+    """Load the 12 original Apache-2.0 DesignWorld templates shipped with ALK (9 train / 3 test)."""
     if not _FIXTURES_DIR.is_dir():
         return []
     return [_parse_task_json(p) for p in sorted(_FIXTURES_DIR.glob("*.json"))]

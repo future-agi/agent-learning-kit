@@ -263,9 +263,9 @@ def test_exact_bipartite_matching_15_plus_cases_including_fixtures() -> None:
         expected = pinned_opt if pinned_opt is not None else _bruteforce_max_weight(mat)
         assert got == pytest.approx(expected, abs=1e-9), f"{label}: got {got} vs {expected}"
 
-    # All 3 DesignWorld fixtures with perturbed + reordered submissions match brute-force oracle
+    # All 12 DesignWorld fixtures with perturbed + reordered submissions match brute-force oracle
     fixtures = load_builtin_fixtures()
-    assert len(fixtures) == 3
+    assert len(fixtures) == 12
     for fixture in fixtures:
         target = parse_document(fixture.document, is_reference=True)
         sub_elems = list(reversed(target.elements))
