@@ -53,6 +53,14 @@ from .episode_driver import (
     PublicTool,
     ToolNotPermitted,
 )
+from .reward_weighting import (
+    NOT_SUPPORTED,
+    SCORE_INVALID,
+    TRAIN_ONLY,
+    UNGRADED,
+    no_value,
+    scored_reward,
+)
 from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
 # A session nothing has touched for this long is abandoned: its episode is given back and it is forgotten, so a trainer
@@ -139,6 +147,8 @@ class Session:
     deleted: bool = False
     # Set by the terminal tool. Every later call is `episode_finished`.
     finished: bool = False
+    # Weighted reward definition id requested at `/create`, or None for plain sessions.
+    weighted_reward: str | None = None
     # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
     results: dict[str, str] = field(default_factory=dict)
     # What each task_id asked for (tool and arguments), so a reused id that asks for something else is a conflict.
@@ -627,7 +637,45 @@ def delete_session(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"sid": sid}
 
 
-def grading_status(decision: Decision) -> dict[str, Any]:
+def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any] | None:
+    """The weighted reward block for a session that asked for one, else None."""
+    if definition is None:
+        return None
+    if not decision.graded:
+        return no_value(UNGRADED)
+    try:
+        if decision.weighted is not None:
+            # Amendment P1(a): a 0-sub-goal trial carrying a verifier score uses the scored form.
+            if (
+                decision.score is not None
+                and decision.weighted.get("reason") == "no_progress_sub_goals"
+                and not decision.weighted.get("sub_goals")
+            ):
+                pass
+            else:
+                return dict(decision.weighted)
+        if decision.score is not None:
+            # A verifier-scored trial (no sub-goal block). Train split only, and only when the grader said which split.
+            if str((decision.provenance or {}).get("split") or "") != "train":
+                return no_value(TRAIN_ONLY)
+            return scored_reward(
+                passed=decision.status is Status.PASSED,
+                score=decision.score,
+                verifier=decision.score_verifier,
+                gate=decision.score_gate,
+                threshold=decision.score_threshold,
+            )
+        return no_value(NOT_SUPPORTED)
+    except Exception:  # noqa: BLE001 - a weighted-reward bug never loses or alters the official decision
+        logger.exception("weighted_block computation failed; preserving official decision")
+        return no_value(SCORE_INVALID)
+
+
+def grading_status(
+    decision: Decision,
+    *,
+    weighted: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Our extension: what the reward means, since ORS leaves null undefined.
 
     `graded` is the field a trainer must branch on. When it is false the reward is null and the
@@ -646,6 +694,8 @@ def grading_status(decision: Decision) -> dict[str, Any]:
     if decision.sub_goals is not None:
         # Labelled as observations: what each sub-goal came to, never a second reward to add up.
         status["observations"] = {"sub_goals": dict(decision.sub_goals)}
+    if weighted is not None:
+        status["weighted_reward"] = dict(weighted)
     return status
 
 
@@ -713,6 +763,7 @@ def terminal_output(
     *,
     ended: str | None = None,
     usage: Mapping[str, Any] | None = None,
+    weighted: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
@@ -724,7 +775,7 @@ def terminal_output(
     metadata: dict[str, Any] = {
         # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
         GRADING_FIELD: {
-            **grading_status(decision),
+            **grading_status(decision, weighted=weighted),
             **({"ended": ended} if ended else {}),
         }
     }
@@ -914,6 +965,7 @@ def _finish(
         blocks,
         ended=getattr(ended, "value", ended),
         usage=_usage_record(episode),
+        weighted=weighted_block(session.weighted_reward, decision),
     )
 
 
