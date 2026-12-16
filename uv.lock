@@ -217,6 +217,10 @@ port-envs = [
     { name = "pytest" },
     { name = "rdkit" },
 ]
+trainer-sft = [
+    { name = "datasets" },
+    { name = "trl", marker = "python_full_version >= '3.11'" },
+]
 trainer-tinker = [
     { name = "tinker-cookbook", marker = "python_full_version >= '3.11'" },
 ]
@@ -265,6 +269,7 @@ requires-dist = [
     { name = "chromadb", marker = "extra == 'feedback'", specifier = ">=0.4.0" },
     { name = "claude-agent-sdk", specifier = ">=0.2.140,<0.3" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "datasets", marker = "extra == 'trainer-sft'", specifier = ">=3" },
     { name = "datasets", marker = "extra == 'trainer-trl'", specifier = ">=3" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "defusedxml", marker = "extra == 'cua-render'", specifier = ">=0.7.1" },
@@ -339,12 +344,13 @@ requires-dist = [
     { name = "traceai-claude-agent-sdk", marker = "extra == 'hosted-tracing'", specifier = ">=0.1.1" },
     { name = "transformers", marker = "extra == 'all'", specifier = ">=5.2.0,<6" },
     { name = "transformers", marker = "extra == 'nli'", specifier = ">=5.2.0,<6" },
+    { name = "trl", marker = "python_full_version >= '3.11' and extra == 'trainer-sft'", specifier = "==1.19.0" },
     { name = "trl", marker = "python_full_version >= '3.11' and extra == 'trainer-trl'", specifier = "==1.19.0" },
     { name = "typer", specifier = ">=0.9.0,<1.0.0" },
     { name = "uvicorn", marker = "extra == 'harness-ui'", specifier = ">=0.30,<1" },
     { name = "verl", marker = "python_full_version >= '3.11' and extra == 'trainer-verl'", specifier = "==0.9.0" },
 ]
-provides-extras = ["simulate", "evaluation", "optimize", "livekit", "langchain", "pipecat", "mcp", "a2a", "nli", "trainer-trl", "trainer-verl", "trainer-tinker", "bench-chem", "bench-or", "corpora", "cua-render", "port-envs", "embeddings", "harness-ui", "harness-stores", "harness-browser", "documents", "hosted-tracing", "feedback", "environment-inputs", "notebook", "trinity", "all"]
+provides-extras = ["simulate", "evaluation", "optimize", "livekit", "langchain", "pipecat", "mcp", "a2a", "nli", "trainer-trl", "trainer-sft", "trainer-verl", "trainer-tinker", "bench-chem", "bench-or", "corpora", "cua-render", "port-envs", "embeddings", "harness-ui", "harness-stores", "harness-browser", "documents", "hosted-tracing", "feedback", "environment-inputs", "notebook", "trinity", "all"]
 
 [package.metadata.requires-dev]
 dev = [

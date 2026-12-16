@@ -26,6 +26,8 @@ ARG OPENAI_MATH_REV=adc7f1241b42e322a6451854ab7e4b4c146bf78a
 ARG COMPARATOR_REV=d03acab154d269c06e60e4de7e4cc85deebff94b
 ARG LANDRUN_REV=811cfff51ceaf3d9843708aa6d22e9b84ccac8b4
 ARG GO_VERSION=1.24.7
+ARG ALK_TEMPLATE_NAME=alk-lean4-mathlib
+ENV ALK_HOSTED_TEMPLATE_NAME=${ALK_TEMPLATE_NAME}
 
 RUN mkdir -p /opt/build
 
@@ -352,6 +354,12 @@ if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission' || ! grep -q 'Build
   echo "grader user cannot build against prebuilt Mathlib" >&2
   exit 1
 fi
+# --- Running template identity marker (P2-A) ---
+install -d -o root -g root -m 0755 /opt/alk
+printf '%s\n' "${ALK_TEMPLATE_NAME}" > /opt/alk/template-name
+chmod 0444 /opt/alk/template-name
+chmod 0555 /opt/alk
+
 rm -rf "$smoke" /tmp/smoke.log /opt/build /root/.cache
 EOF
 
