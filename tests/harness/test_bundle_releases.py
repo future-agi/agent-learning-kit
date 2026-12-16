@@ -913,3 +913,25 @@ def test_sub_goal_reasons_user_built_train_only_and_never_in_call(built):
         log_test = built_client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
         assert "rows" in log_test
         assert "sub_goal_reasons" not in log_test
+
+
+def test_simulator_failed_returns_decision_parts_pair():
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_releases import _decision_parts, grade_trial
+
+    door = SimpleNamespace(scenario=None, checked=None, provenance={"split": "train"})
+    episode = SimpleNamespace(
+        door=door,
+        freeze=lambda: None,
+        observe=lambda: SimpleNamespace(end_reason=EndReason.SIMULATOR_FAILED),
+    )
+    decision, parts = _decision_parts(episode, _Judge(), None)
+    assert decision.status is Status.ERRORED
+    assert decision.failure_code == "simulator_failed"
+    assert parts == {}
+
+    graded = grade_trial(episode, _Judge())
+    assert graded.status is Status.ERRORED
+    assert graded.failure_code == "simulator_failed"
+    assert graded.provenance == {"split": "train"}

@@ -274,10 +274,13 @@ def _decision_parts(
     scenario, world = trial.scenario, trial.checked
     end_reason = episode.observe().end_reason
     if end_reason is EndReason.SIMULATOR_FAILED:
-        return Decision(
-            Status.ERRORED,
-            "simulator_failed",
-            "the simulated customer's model failed, so this trial cannot be graded",
+        return (
+            Decision(
+                Status.ERRORED,
+                "simulator_failed",
+                "the simulated customer's model failed, so this trial cannot be graded",
+            ),
+            {},
         )
     if end_reason is EndReason.FAILED:
         # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
