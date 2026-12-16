@@ -688,11 +688,21 @@ def grading_status(decision: Decision) -> dict[str, Any]:
         # Which rules produced this reward: a trainer must not pool rewards across definitions.
         "reward_definition": REWARD_DEFINITION,
     }
+    world_state: Any = None
     if decision.provenance is not None:
-        status["provenance"] = dict(decision.provenance)
+        prov = dict(decision.provenance)
+        had_world_state = "world_state" in prov
+        world_state = prov.pop("world_state", None)
+        if prov or not had_world_state:
+            status["provenance"] = prov
+    observations: dict[str, Any] = {}
     if decision.sub_goals is not None:
         # Labelled as observations: what each sub-goal came to, never a second reward to add up.
-        status["observations"] = {"sub_goals": dict(decision.sub_goals)}
+        observations["sub_goals"] = dict(decision.sub_goals)
+    if world_state is not None:
+        observations["world_state"] = world_state
+    if observations:
+        status["observations"] = observations
     return status
 
 

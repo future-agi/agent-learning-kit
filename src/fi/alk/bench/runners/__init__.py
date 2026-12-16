@@ -21,7 +21,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "fi.alk.bench.runners.container_shell",
         "ContainerShellTaskRunner",
     ),
+    "DiscreteEventOpsRunner": (
+        "fi.alk.bench.runners.discrete_event",
+        "DiscreteEventOpsRunner",
+    ),
+    "HarborBundleTaskRunner": (
+        "fi.alk.bench.runners.harbor_bundle",
+        "HarborBundleTaskRunner",
+    ),
     "RepoPatchSWERunner": ("fi.alk.bench.runners.repo_patch_swe", "RepoPatchSWERunner"),
+    "RetroSynthesisRunner": (
+        "fi.alk.bench.runners.retro",
+        "RetroSynthesisRunner",
+    ),
+    "StatefulGameRunner": (
+        "fi.alk.bench.runners.game",
+        "StatefulGameRunner",
+    ),
 }
 
 
@@ -37,7 +53,11 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "ContainerShellTaskRunner",
+    "DiscreteEventOpsRunner",
     "FunctionCallingBenchmarkRunner",
+    "HarborBundleTaskRunner",
     "RepoPatchSWERunner",
+    "RetroSynthesisRunner",
+    "StatefulGameRunner",
     "VerifiableReasoningBenchmarkRunner",
 ]

@@ -3030,7 +3030,6 @@ def _open_source_tree(path: Path) -> None:
 
 _RL_REQUIRES_CUA_ATTESTATION: Mapping[str, bool] = {
     "cua": True,
-    "site_cua_bypass": True,
     "bench": False,
     "corpus": False,
     "standard": False,
@@ -3050,6 +3049,7 @@ class _ServedReleases:
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
+        from .bench_releases import BENCH_ENV_ARCHIVE, is_bench_release_dir
         from .episode_customer import customer_timeout
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
@@ -3072,12 +3072,13 @@ class _ServedReleases:
                 status_code=500, detail=f"sandbox misconfigured: {exc}"
             ) from exc
         built = (bundle / BUNDLE).is_dir()
-        if not built and not (
+        bench = not built and is_bench_release_dir(bundle)
+        if not built and not bench and not (
             (bundle / "environment").is_dir() and (bundle / "suite").is_dir()
         ):
             raise HTTPException(
                 status_code=400,
-                detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/",
+                detail=f"bundle_root needs environment/ and suite/, {BENCH_ENV_ARCHIVE}, or {BUNDLE}/",
             )
         if ineligible_reason := self._rl_ineligible_reason(
             bundle, surface=getattr(request, "surface", None)
@@ -3101,6 +3102,8 @@ class _ServedReleases:
                 loaded = (
                     self._lane_releases(bundle, Path(base), request)
                     if built
+                    else self._bench_releases(bundle, request)
+                    if bench
                     else self._bundle_releases(bundle, request)
                 )
             except ReleaseError as exc:
@@ -3120,7 +3123,7 @@ class _ServedReleases:
             len(self._loaded.task_handles(environment, split.name))
             for split in self._loaded.splits(environment)
         )
-        served = {"environment": environment, "tasks": tasks}
+        served: dict[str, Any] = {"environment": environment, "tasks": tasks}
         if hasattr(
             self._loaded, "lane_count"
         ):  # a built environment: its lanes and what they cannot serve
@@ -3128,6 +3131,11 @@ class _ServedReleases:
                 "lanes": self._loaded.lane_count,
                 "unserved": self._loaded.unserved(environment),
             }
+        elif hasattr(self._loaded, "unserved"):
+            raw_unserved = self._loaded.unserved
+            served["unserved"] = dict(
+                raw_unserved(environment) if callable(raw_unserved) else raw_unserved
+            )
         return served
 
     @staticmethod
@@ -3135,13 +3143,19 @@ class _ServedReleases:
         """Classify a staged RL release root for table-driven RL eligibility checks.
 
         Returns one of ``"bench"``, ``"corpus"``, or ``"standard"`` (CUA overrides via
-        manifest metadata or explicit request ``surface``).
+        manifest metadata, ``environment/release.json``, or explicit request ``surface``).
         """
         from ..bench.tau_world_sealing import BENCHMARK_WORLD_RUNTIMES
+        from .bench_releases import is_bench_release_dir
+
+        if is_bench_release_dir(bundle):
+            return "bench"
 
         for env_meta in (
             bundle / "environment" / "manifest.json",
             bundle / "environment" / "world_config.json",
+            bundle / "environment" / "world" / "world_config.json",
+            bundle / "world" / "world_config.json",
         ):
             if not env_meta.is_file():
                 continue
@@ -3153,15 +3167,6 @@ class _ServedReleases:
                 runtime = doc.get("world_runtime")
                 if isinstance(runtime, str) and runtime in BENCHMARK_WORLD_RUNTIMES:
                     return "bench"
-
-        env_release = bundle / "environment" / "release.json"
-        if env_release.is_file():
-            try:
-                rel_doc = json.loads(env_release.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                rel_doc = None
-            if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
-                return "site_cua_bypass"
 
         suite_json = bundle / "suite" / "suite.json"
         if suite_json.is_file():
@@ -3186,9 +3191,11 @@ class _ServedReleases:
         Rules:
         - Any explicit ``rl_eligible: False`` or non-empty ``rl_blocked_reason`` in a bundle-v2
           manifest blocks serving immediately.
-        - CUA bundles (``environment_needs`` containing ``browser``/``desktop``) and CUA
-          ``surface`` requests fail closed unless a manifest explicitly attests
-          ``rl_eligible: True`` (otherwise ``cua_certification_missing``).
+        - CUA bundles (``environment_needs`` containing ``browser``/``desktop`` in either a
+          bundle-v2 manifest or ``environment/release.json``) and CUA ``surface`` requests fail
+          closed unless a manifest explicitly attests ``rl_eligible: True`` (otherwise
+          ``cua_certification_missing``). Checked BEFORE release-kind classification so a bench
+          or corpus marker can never bypass CUA attestation.
         - Unparseable bundle-v2 manifests fail closed with ``cua_certification_missing``.
         - Recognized sealed ``bench`` (``BENCHMARK_WORLD_RUNTIMES`` / ``public_benchmark``),
           ``corpus`` (``source == "corpus"``), and non-CUA ``standard`` releases are eligible
@@ -3241,14 +3248,30 @@ class _ServedReleases:
         if found_any and not parsed_any:
             return "cua_certification_missing"
 
+        # Read environment/release.json CUA needs BEFORE classifying release kind so a bench
+        # or corpus marker can never bypass CUA attestation (Wave 0 Opus N1).
+        env_release = bundle / "environment" / "release.json"
+        if env_release.is_file():
+            try:
+                rel_doc = json.loads(env_release.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rel_doc = None
+            if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
+                cua_bundle = True
+
         release_kind = (
             "cua" if (cua_bundle or cua_requested) else cls._classify_release_kind(bundle)
         )
-        if release_kind == "site_cua_bypass":
-            return "cua_certification_missing"
         if _RL_REQUIRES_CUA_ATTESTATION.get(release_kind, True) and not cua_attested:
             return "cua_certification_missing"
         return None
+
+    @staticmethod
+    def _bench_releases(bundle: Path, request: ServeRequest) -> Any:
+        from .bench_releases import BenchReleases
+
+        _lock_owner_only(bundle)
+        return BenchReleases(bundle, roster=request.roster)
 
     @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
