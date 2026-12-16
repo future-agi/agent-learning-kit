@@ -1208,6 +1208,25 @@ def _reseal_bundle_manifest(
 PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
 
 
+def provider_records_run_tools(provider_metadata: Mapping[str, Any] | None) -> bool:
+    """Whether the provider records a bundle was built with say a managed provider runs its tools, as
+    `provider_owns_tool_execution` read the build's job: an import, a lifecycle, or a connect-only agent on a
+    managed connector. Any other connect-only agent (an HTTP or chat endpoint) keeps its own tools."""
+    from .job import PROVIDER_MANAGED_CONNECTORS
+
+    records = provider_metadata or {}
+    connect_only = records.get("provider_connect_only")
+    return (
+        isinstance(records.get("provider_import"), dict)
+        or isinstance(records.get("provider_lifecycle"), dict)
+        or (
+            isinstance(connect_only, dict)
+            and str(connect_only.get("connector") or "").strip().lower()
+            in PROVIDER_MANAGED_CONNECTORS
+        )
+    )
+
+
 def seal_provider_metadata(
     bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
 ) -> Any:
@@ -2681,9 +2700,9 @@ async def validate_once(
         is ProviderExecutionMode.CONNECT_ONLY
     )
     # A certify-only job may not say how its agent runs; the bundle it reseals does.
-    provider_owned_tools = bool(provider_metadata) or provider_owns_tool_execution(
-        job
-    )
+    provider_owned_tools = provider_records_run_tools(
+        provider_metadata
+    ) or provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True

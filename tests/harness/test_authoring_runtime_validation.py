@@ -2162,6 +2162,9 @@ def _validate_with_stubs(
     modality="voice",
     endpoints=None,
     scenarios=None,
+    evidence=None,
+    provider_metadata=None,
+    job_fields=None,
 ):
     """validate_once over a generic contract with every collaborator stubbed; the clones made."""
     from fi.alk.harness import (
@@ -2252,6 +2255,7 @@ def _validate_with_stubs(
         (kwargs["output"] / "contract.json").write_text("{}")
         return SimpleNamespace(
             digest="sha256:test",
+            metadata={},
             runtime=BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.HTTP_TOOL,
@@ -2286,7 +2290,7 @@ def _validate_with_stubs(
         (
             authoring_runtime_validation,
             "_write_runtime_evidence",
-            lambda **kwargs: None,
+            lambda **kwargs: evidence.append(kwargs) if evidence is not None else None,
         ),
         (authoring_runtime_validation, "_freeze_certified_bundle", lambda *args: None),
         (process_runtime, "ProcessRuntimeProvider", Provider),
@@ -2319,18 +2323,99 @@ def _validate_with_stubs(
     ):
         monkeypatch.setattr(module, name, value)
     job = SimpleNamespace(
-        agent=SimpleNamespace(secret_refs={}),
-        scenario_count=len(scenario_list),
-        seed=0,
-        runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
-        metadata={"generic_harness_v1": True},
+        **{
+            "agent": SimpleNamespace(secret_refs={}),
+            "scenario_count": len(scenario_list),
+            "seed": 0,
+            "runtime": SimpleNamespace(cpu_units=4, memory_mb=8192),
+            "metadata": {"generic_harness_v1": True},
+            **(job_fields or {}),
+        }
     )
 
-    assert (
-        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=original))
-        == len(scenario_list)
-    )
+    assert asyncio.run(
+        validate_once(
+            job,
+            tmp_path,
+            authoring,
+            secrets_path=original,
+            provider_metadata=provider_metadata,
+        )
+    ) == len(scenario_list)
     return clones
+
+
+@pytest.mark.parametrize(
+    "prior, provider_runs_tools",
+    [
+        ({"provider_lifecycle": {"type": "vapi"}}, True),
+        ({"provider_import": {"type": "retell"}}, True),
+        ({"provider_connect_only": {"connector": "vapi"}}, True),
+        # An HTTP agent connected as it is keeps its own tools, as its build read it.
+        ({"provider_connect_only": {"connector": "http"}}, False),
+    ],
+)
+def test_a_certify_seals_the_prior_provider_records_before_its_evidence_and_keeps_who_runs_the_tools(
+    tmp_path, monkeypatch, prior, provider_runs_tools
+):
+    from fi.alk.harness import authoring_runtime_validation
+
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_reseal_bundle_manifest",
+        lambda bundle, *, metadata_updates: SimpleNamespace(
+            digest="sha256:resealed", metadata=dict(metadata_updates)
+        ),
+    )
+    certified: list = []
+    evidence: list = []
+
+    _validate_with_stubs(
+        tmp_path,
+        monkeypatch,
+        certified=certified,
+        evidence=evidence,
+        provider_metadata=prior,
+    )
+
+    assert [call["external_provider"] for call in certified] == [provider_runs_tools]
+    # The evidence, which the certificate is issued from, is written for the bundle that holds the records.
+    assert [call["manifest"].metadata for call in evidence] == [prior]
+
+
+def test_a_connect_only_provider_certify_seals_its_prior_record_before_its_evidence(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import authoring_runtime_validation
+    from fi.alk.harness.job import ProviderExecutionMode, SourceKind
+
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_reseal_bundle_manifest",
+        lambda bundle, *, metadata_updates: SimpleNamespace(
+            digest="sha256:resealed", metadata=dict(metadata_updates)
+        ),
+    )
+    prior = {"provider_connect_only": {"connector": "retell"}}
+    evidence: list = []
+
+    _validate_with_stubs(
+        tmp_path,
+        monkeypatch,
+        evidence=evidence,
+        provider_metadata=prior,
+        job_fields={
+            "source": SimpleNamespace(kind=SourceKind.PROVIDER),
+            "agent": SimpleNamespace(
+                secret_refs={},
+                connector="retell",
+                mode=ProviderExecutionMode.CONNECT_ONLY,
+            ),
+        },
+    )
+
+    assert [call["external_provider"] for call in evidence] == [True]
+    assert [call["manifest"].metadata for call in evidence] == [prior]
 
 
 def test_a_build_whose_live_proof_crashes_leaves_its_cases_unplayed(tmp_path, monkeypatch):
