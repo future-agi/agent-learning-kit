@@ -929,12 +929,13 @@ def _verify_cli_harnesses(sandbox: Any) -> list[str]:
                 f"certification failed [cli-harness-{name}]: invalid manifest entry {entry!r}"
             )
         label = f"cli-harness-{name}"
+        version_flag = "--help" if name == "mini-swe-agent" else "--version"
         _sandbox_command(
             sandbox,
             (
                 f'test -x "{binary}" && test ! -w "{binary}" && '
                 'h="$(mktemp -d /tmp/alk-cli-cert.XXXXXX)" && '
-                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" --version && '
+                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" {version_flag} >/dev/null && '
                 'rm -rf "$h"'
             ),
             label=label,
