@@ -1140,6 +1140,7 @@ jobs:
             tests/bench/test_track_a_harbor_and_warm.py \
             tests/bench/test_track_a_domains_and_from_repo.py \
             tests/bench/test_harbor_notice_coverage.py \
+            tests/test_harbor_contrast_matrix.py \
             tests/harness/test_track_b_cli_harness.py \
             tests/test_task_dataset_shipped.py \
             | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
