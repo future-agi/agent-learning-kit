@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -247,6 +248,8 @@ def _to_wire_with_size(
         }, len(raw)
 
     if btype == "text":
+        if "data" in out and out["data"] is not None:
+            raise MediaError("text block may not carry top-level 'data'; use image or detail.futureagi_audio")
         raw_detail = out.get("detail")
         if isinstance(raw_detail, Mapping) and isinstance(raw_detail.get(AUDIO_DETAIL_KEY), Mapping):
             audio_in = dict(raw_detail[AUDIO_DETAIL_KEY])
@@ -261,7 +264,34 @@ def _to_wire_with_size(
             detail["bytes"] = len(raw)
             out["detail"] = detail
             return out, len(raw)
-    return out, 0
+        if isinstance(raw_detail, Mapping) and "data" in raw_detail and raw_detail["data"] is not None:
+            raise MediaError(
+                f"text block detail may not carry raw 'data'; use detail.{AUDIO_DETAIL_KEY} for audio"
+            )
+        return out, 0
+
+    # Unknown block types: refuse any block carrying raw media data (e.g. {"type": "audio", "data": ...})
+    # and size-bound any other non-standard block against max_media_bytes so nothing bypasses the 6 MB cap.
+    raw_detail = out.get("detail")
+    carries_data = (
+        btype == "audio"
+        or ("data" in out and out["data"] is not None)
+        or (isinstance(raw_detail, Mapping) and "data" in raw_detail and raw_detail["data"] is not None)
+    )
+    if carries_data:
+        raise MediaError(
+            f"unsupported block type {btype!r} carrying media data; "
+            f"use 'image' or text with detail.{AUDIO_DETAIL_KEY}"
+        )
+    try:
+        serialized_size = len(json.dumps(out, separators=(",", ":"), default=str).encode("utf-8"))
+    except Exception as exc:
+        raise MediaError(f"block type {btype!r} is not JSON-serializable") from exc
+    if serialized_size > max_media_bytes:
+        raise MediaError(
+            f"block type {btype!r} exceeds MAX_MEDIA_BYTES ({serialized_size} > {max_media_bytes})"
+        )
+    return out, serialized_size
 
 
 def to_wire(block: Media | Mapping[str, Any]) -> dict[str, Any]:
@@ -307,10 +337,7 @@ def from_wire(
         btype = block.get("type")
         if btype == "image":
             mime = str(block.get("mimeType") or block.get("mime_type") or "image/png")
-            data_b64 = block.get("data")
-            if not isinstance(data_b64, str) or not data_b64:
-                raise MediaError("image block missing base64 data")
-            raw = base64.b64decode(data_b64, validate=True)
+            raw = _decode_base64_bounded(block.get("data"), kind="image", max_bytes=max_media_bytes)
             total_media += len(raw)
             if total_media > max_media_bytes:
                 raise MediaError(
@@ -323,10 +350,7 @@ def from_wire(
             if isinstance(detail, Mapping) and isinstance(detail.get(AUDIO_DETAIL_KEY), Mapping):
                 audio = detail[AUDIO_DETAIL_KEY]
                 mime = str(audio.get("mimeType") or "audio/wav")
-                data_b64 = audio.get("data")
-                if not isinstance(data_b64, str) or not data_b64:
-                    raise MediaError("audio block missing base64 data")
-                raw = base64.b64decode(data_b64, validate=True)
+                raw = _decode_base64_bounded(audio.get("data"), kind="audio", max_bytes=max_media_bytes)
                 total_media += len(raw)
                 if total_media > max_media_bytes:
                     raise MediaError(

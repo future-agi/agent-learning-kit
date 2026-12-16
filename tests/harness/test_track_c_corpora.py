@@ -1,0 +1,937 @@
+"""Track C unit & E2E tests: CorpusReleases, SQLite sharded indexer, storage, render, adapters (C-A5/A6)."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import sqlite3
+import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from fi.alk.harness.bundle_releases import TaskUnavailable
+from fi.alk.harness.corpora import (
+    CorpusAccess,
+    CorpusLicense,
+    CorpusReleases,
+    CorpusRoster,
+    CorpusUnavailable,
+    Group,
+    MediaGuardFile,
+    MediaReadViolationError,
+    PredictionRecord,
+    RangeFile,
+    RangeResponse,
+    RenderPolicy,
+    RowGroupCache,
+    get_adapter,
+    index_corpus,
+    is_corpus_bundle,
+    load_corpus_suite,
+    render_audio,
+    render_crop,
+    render_page,
+    render_panorama_view,
+    repack_parquet,
+    seal_corpus_suite,
+    select_blind_handles,
+    validate_license,
+    validate_remote_url,
+)
+from fi.alk.harness.corpora.__main__ import main as corpora_cli_main
+from fi.alk.harness.corpora.adapters.nayana_ocr import document_split_v1
+from fi.alk.harness.corpora.index import _parquet_media_ranges
+from fi.alk.harness.corpora.verdict import error_unit_for, exact_match
+from fi.alk.harness.ors_routes import ors_router
+from fi.alk.harness.releases import ReleaseError
+from fi.alk.harness.terminal_verdict import Decision, Status
+from fi.alk.media import from_wire, parse_wav_mono_float32
+from fi.alk.trainer import sse_events
+
+
+def _parse_sse_call_json(text: str) -> dict[str, Any]:
+    pieces: list[str] = []
+    for ev_name, data in sse_events(text.splitlines()):
+        if ev_name in ("chunk", "end"):
+            pieces.append(data)
+    return json.loads("".join(pieces))
+
+
+# --- Synthetic media & Parquet helpers -------------------------------------------------------
+
+
+def _make_float32_wav(
+    *, sample_rate: int = 16000, duration_s: float = 0.6, channels: int = 1, include_list_chunk: bool = True
+) -> bytes:
+    """Build a 32-bit IEEE float RIFF WAV (the format FLEURS emits that stdlib `wave` rejects)."""
+    n_frames = int(sample_rate * duration_s)
+    t = np.linspace(0.0, duration_s, n_frames, dtype=np.float32)
+    wave = 0.25 * np.sin(2.0 * np.pi * 440.0 * t).astype("<f4")
+    if channels > 1:
+        wave = np.repeat(wave[:, None], channels, axis=1).reshape(-1).astype("<f4")
+    pcm_bytes = wave.tobytes()
+    block_align = channels * 4
+    byte_rate = sample_rate * block_align
+    fmt_chunk = struct.pack(
+        "<4sIHHIIHH", b"fmt ", 16, 3, channels, sample_rate, byte_rate, block_align, 32
+    )
+    extra = b""
+    if include_list_chunk:
+        info = b"INFOINAM\x0c\x00\x00\x00SECRET_TITLE"
+        extra = struct.pack("<4sI", b"LIST", len(info)) + info
+    data_chunk = struct.pack("<4sI", b"data", len(pcm_bytes)) + pcm_bytes
+    riff_size = 4 + len(fmt_chunk) + len(extra) + len(data_chunk)
+    return struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE") + fmt_chunk + extra + data_chunk
+
+
+def _make_jpeg_with_gps_exif(
+    width: int = 256, height: int = 128, *, secret_tag: str = "GPS_SECRET_37.7749_-122.4194"
+) -> bytes:
+    """Build a JPEG containing EXIF GPS/UserComment metadata to verify strict metadata stripping."""
+    rng = np.random.default_rng(42)
+    arr = rng.integers(0, 255, size=(height, width, 3), dtype=np.uint8)
+    img = Image.fromarray(arr, mode="RGB")
+    exif = Image.Exif()
+    exif[0x010E] = secret_tag  # ImageDescription
+    exif[0x8825] = {1: "N", 2: (37.0, 46.0, 30.0), 3: "W", 4: (122.0, 25.0, 10.0)}
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92, exif=exif.tobytes())
+    raw = buf.getvalue()
+    assert secret_tag.encode("ascii") in raw
+    return raw
+
+
+def _write_fleurs_parquet(root: Path, *, rows_per_lang: int = 4) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    wav_bytes = _make_float32_wav(sample_rate=16000, duration_s=0.6)
+    langs = ["kn_in", "en_us", "jpn_jp"]
+    records: list[dict[str, Any]] = []
+    doc_counter = 100
+    for split in ("train", "validation", "test"):
+        for i in range(rows_per_lang):
+            doc_id = str(doc_counter)
+            doc_counter += 1
+            for lang in langs:
+                records.append(
+                    {
+                        "row_key": f"{lang}:{split}:{doc_id}",
+                        "id": doc_id,
+                        "lang": lang,
+                        "split": split,
+                        "transcription": f"SECRET_TRANSCRIPT_{lang}_{split}_{doc_id}",
+                        "raw_transcription": f"SECRET_TRANSCRIPT_{lang}_{split}_{doc_id}",
+                        "translation": "",
+                        "target_lang": "",
+                        "num_samples": 9600,
+                        "sample_rate": 16000,
+                        "audio": wav_bytes,
+                    }
+                )
+    table = pa.Table.from_pylist(records)
+    pq_path = root / "fleurs_sample.parquet"
+    pq.write_table(table, pq_path, row_group_size=6)
+    return pq_path
+
+
+def _write_geo_parquet(root: Path, *, inject_close_leak: bool = False) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    pano = _make_jpeg_with_gps_exif(256, 128)
+    rows = [
+        {
+            "row_key": "geo-train-0",
+            "task_id": "geo-train-0",
+            "sequence_id": "seq-train-0",
+            "split": "train",
+            "lat": 37.7749,
+            "lon": -122.4194,
+            "initial_heading_deg": 45.0,
+            "contributor": "SECRET_CONTRIB_ALICE",
+            "image": pano,
+        },
+        {
+            "row_key": "geo-train-1",
+            "task_id": "geo-train-1",
+            "sequence_id": "seq-train-1",
+            "split": "train",
+            "lat": 48.8566,
+            "lon": 2.3522,
+            "initial_heading_deg": 180.0,
+            "contributor": "SECRET_CONTRIB_BOB",
+            "image": pano,
+        },
+        {
+            "row_key": "geo-test-0",
+            "task_id": "geo-test-0",
+            "sequence_id": "seq-test-0",
+            "split": "test",
+            # If inject_close_leak, place ~0.2 km from geo-train-0; else Tokyo (~8000 km away).
+            "lat": 37.7760 if inject_close_leak else 35.6762,
+            "lon": -122.4190 if inject_close_leak else 139.6503,
+            "initial_heading_deg": 90.0,
+            "contributor": "SECRET_CONTRIB_CHARLIE",
+            "image": pano,
+        },
+    ]
+    pq_path = root / "geo.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), pq_path, row_group_size=2)
+    return pq_path
+
+
+# --- 1. Shared CorpusRoster test vectors -----------------------------------------------------
+
+
+def test_shared_corpus_roster_vectors() -> None:
+    vec_path = Path(__file__).resolve().parents[1] / "fixtures" / "corpus_roster_vectors.json"
+    vectors = json.loads(vec_path.read_text(encoding="utf-8"))
+
+    groups = [Group.model_validate(g) for g in vectors["groups"]]
+    roster = CorpusRoster(vectors["snapshot"], groups)
+
+    assert roster.counts() == vectors["expected_counts"]
+    assert len(roster) == sum(vectors["expected_counts"].values())
+
+    # __iter__ MUST raise TypeError so 12M handles are never materialized.
+    with pytest.raises(TypeError, match="not enumerable"):
+        iter(roster)
+
+    # Lazy train() sequence supports len, index, slice, containment.
+    train_seq = roster.train()
+    assert len(train_seq) == vectors["expected_counts"]["train"]
+
+    for case in vectors["index_to_handle"]:
+        split, idx, expected = case["split"], case["index"], case["handle"]
+        assert roster.index_to_handle(split, idx) == expected
+        assert roster.split_sequence(split)[idx] == expected
+        assert roster.handle_to_index(expected) == (split, idx)
+        assert roster.get(expected) == split
+        assert expected in roster
+
+    for sc in vectors["slice_checks"]:
+        assert roster.split_sequence(sc["split"])[sc["start"] : sc["end"]] == sc["handles"]
+
+    for bad in vectors["invalid_handles"]:
+        assert bad not in roster
+        assert roster.get(bad) is None
+        with pytest.raises(KeyError):
+            _ = roster[bad]
+
+    for oob in vectors["out_of_range_indices"]:
+        with pytest.raises(IndexError):
+            roster.index_to_handle(oob["split"], oob["index"])
+
+
+# --- 2. Zero-media-download indexing, determinism, resume, isolation, repack -----------------
+
+
+def test_indexer_zero_media_download_determinism_resume_and_repack(tmp_path: Path) -> None:
+    src_dir = tmp_path / "fleurs_src"
+    pq_path = _write_fleurs_parquet(src_dir, rows_per_lang=3)
+
+    # Prove MediaGuardFile actually catches a read into the audio column!
+    adapter = get_adapter("fleurs")
+    md, forbidden, _ = _parquet_media_ranges(pq_path, adapter.META_COLUMNS)
+    assert forbidden, "expected non-empty media byte ranges for audio column"
+    with MediaGuardFile(pq_path, forbidden_ranges=forbidden) as guard:
+        pf = pq.ParquetFile(guard, metadata=md, pre_buffer=False)
+        with pytest.raises(MediaReadViolationError):
+            pf.read_row_group(0, columns=["audio"])
+
+    # Index run 1: succeeds with zero media bytes read.
+    idx1 = tmp_path / "index1"
+    rep1 = index_corpus(adapter, src_dir, idx1, shard_size=4, seed=7)
+    assert rep1.media_bytes_read == 0
+    assert rep1.total_tasks > 0
+    assert rep1.written_shards > 0 and rep1.reused_shards == 0
+
+    # FLEURS language_id group hides language from group key & labels!
+    lid_groups = [g for g in rep1.document.groups if g.key == "language_id"]
+    assert lid_groups
+    for g in lid_groups:
+        assert "language" not in g.labels
+        assert g.labels == {"family": "language_id"}
+
+    # CER vs WER mapping for unspaced scripts.
+    assert error_unit_for("jpn_jp") == "cer"
+    assert error_unit_for("cmn_hans_cn") == "cer"
+    assert error_unit_for("kn_in") == "wer"
+
+    # Resumable re-run into same dir reuses 100% of shards.
+    rep_resume = index_corpus(adapter, src_dir, idx1, shard_size=4, seed=7)
+    assert rep_resume.written_shards == 0
+    assert rep_resume.reused_shards == len(rep1.document.shards)
+    assert rep_resume.document.snapshot == rep1.document.snapshot
+
+    # Separate clean run produces the EXACT same snapshot & shard hashes.
+    idx2 = tmp_path / "index2"
+    rep2 = index_corpus(adapter, src_dir, idx2, shard_size=4, seed=7)
+    assert rep2.document.snapshot == rep1.document.snapshot
+    assert [s.sha256 for s in rep2.document.shards] == [s.sha256 for s in rep1.document.shards]
+
+    # Repack produces smaller row groups and verifies identical media SHA-256.
+    repacked_dir = tmp_path / "repacked"
+    repack_summary = repack_parquet(src_dir, repacked_dir, max_row_group_mb=0.05, media_column="audio")
+    assert repack_summary[0]["row_groups"] >= 2
+
+
+def test_document_isolation_and_geo_1km_isolation_fail_closed(tmp_path: Path) -> None:
+    # 1. Document appearing in both train and test MUST fail indexing.
+    leak_dir = tmp_path / "doc_leak"
+    leak_dir.mkdir()
+    wav = _make_float32_wav()
+    rows = [
+        {
+            "row_key": "k1",
+            "id": "shared-doc-999",
+            "lang": "en_us",
+            "split": "train",
+            "transcription": "hello",
+            "raw_transcription": "hello",
+            "translation": "",
+            "target_lang": "",
+            "num_samples": 9600,
+            "sample_rate": 16000,
+            "audio": wav,
+        },
+        {
+            "row_key": "k2",
+            "id": "shared-doc-999",
+            "lang": "en_us",
+            "split": "test",
+            "transcription": "hello",
+            "raw_transcription": "hello",
+            "translation": "",
+            "target_lang": "",
+            "num_samples": 9600,
+            "sample_rate": 16000,
+            "audio": wav,
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), leak_dir / "leak.parquet")
+    with pytest.raises(ReleaseError) as exc_info:
+        index_corpus(get_adapter("fleurs"), leak_dir, tmp_path / "idx_leak")
+    assert exc_info.value.code == "corpus_split_leak"
+
+    # 2. Street geolocation train task within 1 km of test task MUST fail indexing.
+    geo_leak = tmp_path / "geo_leak"
+    _write_geo_parquet(geo_leak, inject_close_leak=True)
+    with pytest.raises(ReleaseError) as geo_exc:
+        index_corpus(get_adapter("street_geolocation"), geo_leak, tmp_path / "geo_idx_leak")
+    assert geo_exc.value.code == "corpus_geo_leak"
+
+    # 3. Public-label leakage: reference matching a group's public label value MUST fail!
+    label_leak = tmp_path / "label_leak"
+    label_leak.mkdir()
+    bad_rows = [
+        {
+            "row_key": "k3",
+            "id": "doc-3",
+            "lang": "en_us",
+            "split": "train",
+            "transcription": "en_us",  # equals public label language="en_us"!
+            "raw_transcription": "en_us",
+            "translation": "",
+            "target_lang": "",
+            "num_samples": 9600,
+            "sample_rate": 16000,
+            "audio": wav,
+        }
+    ]
+    pq.write_table(pa.Table.from_pylist(bad_rows), label_leak / "bad.parquet")
+    with pytest.raises(ReleaseError) as lbl_exc:
+        index_corpus(get_adapter("fleurs"), label_leak, tmp_path / "idx_lbl_leak")
+    assert lbl_exc.value.code == "corpus_label_leak"
+
+
+# --- 3. Render guarantees (EXIF strip, 32-bit float WAV, no silent resample, >50 MP refused) -
+
+
+def test_render_audio_image_exif_strip_and_bounds() -> None:
+    policy = RenderPolicy()
+
+    # 32-bit float WAV with LIST/INFO chunk -> clean 16-bit PCM mono 16 kHz WAV with LIST stripped.
+    raw_f32 = _make_float32_wav(sample_rate=16000, duration_s=0.6, channels=1, include_list_chunk=True)
+    assert b"SECRET_TITLE" in raw_f32
+    aud = render_audio(raw_f32, policy)
+    assert aud.kind == "audio" and aud.mime_type == "audio/wav"
+    assert aud.sample_rate == 16000
+    assert b"SECRET_TITLE" not in aud.data
+    assert b"LIST" not in aud.data
+    wf, sr, frames = parse_wav_mono_float32(aud.data)
+    assert sr == 16000 and frames == 9600 and wf.dtype == np.float32
+
+    # Non-16kHz refused (never silently resampled).
+    raw_8k = _make_float32_wav(sample_rate=8000, duration_s=0.6, channels=1)
+    with pytest.raises(TaskUnavailable, match="sample rate"):
+        render_audio(raw_8k, policy)
+
+    # Stereo refused when mono required (never silently remixed).
+    raw_stereo = _make_float32_wav(sample_rate=16000, duration_s=0.6, channels=2)
+    with pytest.raises(TaskUnavailable, match="channel count"):
+        render_audio(raw_stereo, policy)
+
+    # Too short (<0.5s) refused.
+    raw_short = _make_float32_wav(sample_rate=16000, duration_s=0.1, channels=1)
+    with pytest.raises(TaskUnavailable, match="duration"):
+        render_audio(raw_short, policy)
+
+    # JPEG with GPS EXIF -> EXIF completely stripped by render_page, render_crop, render_panorama_view.
+    gps_jpg = _make_jpeg_with_gps_exif(256, 128, secret_tag="GPS_SECRET_TAG")
+    page_media, scale, _size = render_page(gps_jpg, policy)
+    assert scale == 1.0
+    assert b"GPS_SECRET_TAG" not in page_media.data
+    assert len(Image.open(io.BytesIO(page_media.data)).getexif()) == 0
+
+    crop_media, crop_size = render_crop(gps_jpg, [10, 10, 110, 60], policy)
+    assert crop_media.mime_type == "image/png" and crop_size == (100, 50)
+    assert b"GPS_SECRET_TAG" not in crop_media.data
+
+    pano_media = render_panorama_view(
+        gps_jpg, heading_deg=90.0, pitch_deg=5.0, fov_deg=75.0, policy=policy
+    )
+    assert pano_media.mime_type == "image/jpeg"
+    assert b"GPS_SECRET_TAG" not in pano_media.data
+    assert len(Image.open(io.BytesIO(pano_media.data)).getexif()) == 0
+
+    # Source > max_source_megapixels refused.
+    tiny_policy = RenderPolicy(max_page_megapixels=0.01, max_source_megapixels=0.02)
+    with pytest.raises(TaskUnavailable, match="max_source_megapixels"):
+        render_page(gps_jpg, tiny_policy)
+
+
+# --- 4. Storage: RangeFile (206-only, Content-Range, ETag, SSRF, no URL leak) & RowGroupCache -
+
+
+def test_storage_range_file_integrity_ssrf_and_no_url_leak() -> None:
+    secret_url = "https://storage.example.com/bucket/secret.parquet?X-Amz-Signature=TOPSECRET999"
+    secret_token = "Bearer ULTRA_SECRET_TOKEN_XYZ"
+    payload = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    public_resolver = lambda _host, _port: ["93.184.216.34"]
+
+    # SSRF checks (Opus N3)
+    with pytest.raises(CorpusUnavailable) as exc_http:
+        validate_remote_url("http://storage.example.com/obj", resolver=public_resolver)
+    assert "storage.example.com" not in str(exc_http.value)
+
+    for bad_url in (
+        "https://169.254.169.254/latest/meta-data",
+        "https://127.0.0.1/admin",
+        "https://10.0.0.5/internal",
+        "https://[::1]/local",
+    ):
+        with pytest.raises(CorpusUnavailable) as exc_ip:
+            validate_remote_url(bad_url)
+        assert bad_url not in str(exc_ip.value)
+
+    # DNS resolving to private IP refused!
+    with pytest.raises(CorpusUnavailable):
+        validate_remote_url("https://rebind.example.com/x", resolver=lambda _h, _p: ["10.1.2.3"])
+
+    # 200 instead of 206 refused (and does NOT retry, and NEVER leaks URL/token).
+    calls_200 = 0
+
+    def fetch_200(_url: str, _hdrs: dict[str, str]) -> RangeResponse:
+        nonlocal calls_200
+        calls_200 += 1
+        return RangeResponse(
+            status=200,
+            headers={"Content-Range": f"bytes 0-9/{len(payload)}", "ETag": '"etag1"'},
+            body=payload[:10],
+        )
+
+    rf_200 = RangeFile(
+        secret_url,
+        size=len(payload),
+        etag='"etag1"',
+        headers={"Authorization": secret_token},
+        fetcher=fetch_200,
+        resolver=public_resolver,
+        backoff_seconds=0.0,
+    )
+    with pytest.raises(CorpusUnavailable) as err200:
+        rf_200.read(10)
+    assert calls_200 == 1
+    assert "TOPSECRET999" not in str(err200.value)
+    assert "ULTRA_SECRET_TOKEN_XYZ" not in str(err200.value)
+
+    # Wrong Content-Range refused.
+    rf_bad_cr = RangeFile(
+        secret_url,
+        size=len(payload),
+        etag='"etag1"',
+        fetcher=lambda _u, _h: RangeResponse(
+            status=206,
+            headers={"Content-Range": f"bytes 0-9/{len(payload) + 1}", "ETag": '"etag1"'},
+            body=payload[:10],
+        ),
+        resolver=public_resolver,
+        backoff_seconds=0.0,
+    )
+    with pytest.raises(CorpusUnavailable):
+        rf_bad_cr.read(10)
+
+    # Changed ETag refused (no retry).
+    etag_calls = 0
+
+    def fetch_bad_etag(_u: str, _h: dict[str, str]) -> RangeResponse:
+        nonlocal etag_calls
+        etag_calls += 1
+        return RangeResponse(
+            status=206,
+            headers={"Content-Range": f"bytes 0-9/{len(payload)}", "ETag": '"CHANGED"'},
+            body=payload[:10],
+        )
+
+    rf_etag = RangeFile(
+        secret_url,
+        size=len(payload),
+        etag='"etag1"',
+        fetcher=fetch_bad_etag,
+        resolver=public_resolver,
+        backoff_seconds=0.0,
+    )
+    with pytest.raises(CorpusUnavailable):
+        rf_etag.read(10)
+    assert etag_calls == 1
+
+    # Short body refused.
+    rf_short = RangeFile(
+        secret_url,
+        size=len(payload),
+        etag='"etag1"',
+        fetcher=lambda _u, _h: RangeResponse(
+            status=206,
+            headers={"Content-Range": f"bytes 0-9/{len(payload)}", "ETag": '"etag1"'},
+            body=payload[:5],
+        ),
+        resolver=public_resolver,
+        backoff_seconds=0.0,
+    )
+    with pytest.raises(CorpusUnavailable):
+        rf_short.read(10)
+
+    # Transient OSError retries 3x and succeeds on 3rd attempt.
+    attempts = 0
+
+    def fetch_flaky(_u: str, hdrs: dict[str, str]) -> RangeResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OSError("transient disconnect")
+        assert hdrs["If-Match"] == '"etag1"'
+        return RangeResponse(
+            status=206,
+            headers={"Content-Range": f"bytes 0-9/{len(payload)}", "ETag": '"etag1"'},
+            body=payload[:10],
+        )
+
+    rf_ok = RangeFile(
+        secret_url,
+        size=len(payload),
+        etag='"etag1"',
+        fetcher=fetch_flaky,
+        resolver=public_resolver,
+        backoff_seconds=0.0,
+    )
+    assert rf_ok.read(10) == payload[:10]
+    assert attempts == 3
+
+
+def test_row_group_cache_leased_eviction_and_20_thread_single_flight() -> None:
+    cache = RowGroupCache(max_bytes=100, max_cold_loads=2, wait_timeout=0.15)
+
+    # 1. Leased entry survives LRU eviction; unleased entry is evicted; full leases time out -> 503.
+    lease_a = cache.acquire(("k", "a"), lambda: ("A", 60))
+    lease_b = cache.acquire(("k", "b"), lambda: ("B", 40))
+    lease_b.close()  # b is now unleased, a is still leased
+
+    # Loading c (40 bytes) evicts unleased b, keeps leased a!
+    lease_c = cache.acquire(("k", "c"), lambda: ("C", 40))
+    assert lease_a.value == "A" and lease_c.value == "C"
+
+    # Both a (60) and c (40) are leased -> cache full; requesting d (20) times out with 503 corpus_cache_busy.
+    with pytest.raises(CorpusUnavailable) as busy:
+        cache.acquire(("k", "d"), lambda: ("D", 20))
+    assert busy.value.status == 503 and busy.value.code == "corpus_cache_busy"
+    lease_a.close()
+    lease_c.close()
+
+    # 2. 20 concurrent threads requesting the same key trigger EXACTLY ONE load.
+    sf_cache = RowGroupCache(max_bytes=1024, max_cold_loads=2, wait_timeout=5.0)
+    load_count = 0
+    load_lock = threading.Lock()
+    barrier = threading.Barrier(20)
+
+    def slow_loader() -> tuple[str, int]:
+        nonlocal load_count
+        with load_lock:
+            load_count += 1
+        time.sleep(0.05)
+        return "SINGLE_FLIGHT_VALUE", 64
+
+    def worker(_i: int) -> str:
+        barrier.wait()
+        with sf_cache.acquire(("shared", 0), slow_loader) as lease:
+            return str(lease.value)
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(worker, range(20)))
+    assert results == ["SINGLE_FLIGHT_VALUE"] * 20
+    assert load_count == 1
+
+
+# --- 5. CorpusReleases E2E + Table 2.9 reference withholding + CLI ---------------------------
+
+
+def test_corpus_releases_e2e_table_2_9_withholding_and_cli(tmp_path: Path) -> None:
+    # Build & seal both FLEURS and Street Geolocation via CLI!
+    fleurs_src = tmp_path / "fleurs_src"
+    _write_fleurs_parquet(fleurs_src, rows_per_lang=3)
+    fleurs_idx = tmp_path / "fleurs_idx"
+    fleurs_bundle = tmp_path / "fleurs_bundle"
+
+    assert corpora_cli_main(["index", "--adapter", "fleurs", "--root", str(fleurs_src), "--out", str(fleurs_idx)]) == 0
+    assert (
+        corpora_cli_main(
+            [
+                "seal",
+                "--index-dir",
+                str(fleurs_idx),
+                "--root",
+                str(fleurs_src),
+                "--out",
+                str(fleurs_bundle),
+                "--name",
+                "fleurs_asr",
+            ]
+        )
+        == 0
+    )
+    assert corpora_cli_main(["verify", "--bundle", str(fleurs_bundle), "--hosted"]) == 0
+    assert is_corpus_bundle(fleurs_bundle / "suite")
+
+    # Copy shards beside source_root (or use a combined root) so CorpusAccess(root=...) serves both.
+    combined = tmp_path / "fleurs_served"
+    combined.mkdir()
+    for p in fleurs_src.glob("*.parquet"):
+        (combined / p.name).write_bytes(p.read_bytes())
+    (combined / "shards").mkdir()
+    for p in (fleurs_idx / "shards").glob("*.sqlite.gz"):
+        (combined / "shards" / p.name).write_bytes(p.read_bytes())
+
+    # 1. Verifier that intentionally raises with the reference string inside its exception message!
+    def leaky_verifier(record: PredictionRecord) -> Decision:
+        raise RuntimeError(f"CRASH LEAKING REF: {record.reference}")
+
+    releases = CorpusReleases(
+        [(fleurs_bundle / "environment", fleurs_bundle / "suite")],
+        access=CorpusAccess(root=combined),
+        verifier=exact_match,
+        verify_hosted_license=True,
+    )
+    try:
+        app = FastAPI()
+        app.include_router(ors_router(releases))  # type: ignore[arg-type]
+        client = TestClient(app)
+
+        # Discovery outputs MUST NOT contain any reference transcript!
+        disc_blobs = [
+            json.dumps(client.get("/list_environments").json()),
+            json.dumps(client.get("/fleurs_asr/splits").json()),
+            json.dumps(client.post("/fleurs_asr/task_groups", json={"split": "train"}).json()),
+            json.dumps(client.post("/fleurs_asr/task", json={"split": "train", "index": 0}).json()),
+            json.dumps(client.get("/fleurs_asr/tools").json()),
+        ]
+        for blob in disc_blobs:
+            assert "SECRET_TRANSCRIPT" not in blob
+
+        # Stale snapshot handle refused with 400!
+        sid_bad = client.post("/create_session").text.split("data: ")[1].splitlines()[0]
+        r_stale = client.post(
+            "/create",
+            headers={"X-Session-ID": sid_bad},
+            json={"env_name": "fleurs_asr", "task_spec": "000000000000.train.kn_in.transcription.0"},
+        )
+        assert r_stale.status_code == 400
+
+        # Open episode via real ORS routes, inspect prompt (media first, audio marker, no reference).
+        sid = client.post("/create_session").text.split("data: ")[1].splitlines()[0]
+        r_create = client.post(
+            "/create",
+            headers={"X-Session-ID": sid},
+            json={"env_name": "fleurs_asr", "split": "train", "index": 0},
+        )
+        assert r_create.status_code == 200
+        blocks = client.get("/fleurs_asr/prompt", headers={"X-Session-ID": sid}).json()
+        assert "SECRET_TRANSCRIPT" not in json.dumps(blocks)
+        decoded = from_wire(blocks)
+        assert len(decoded) == 2
+        assert decoded[0].kind == "audio"  # media first
+        assert isinstance(decoded[1], str)
+
+        # Submit wrong answer -> graded FAILED (reward 0.0), world_state has NO reference!
+        r_call = client.post(
+            "/fleurs_asr/call",
+            headers={"X-Session-ID": sid},
+            json={"name": "submit_answer", "input": {"answer": "wrong"}, "task_id": "t1"},
+        )
+        assert r_call.status_code == 200
+        assert "SECRET_TRANSCRIPT" not in r_call.text
+        term_payload = _parse_sse_call_json(r_call.text)
+        assert term_payload["ok"] is True
+        assert term_payload["output"]["reward"] == 0.0
+        prov = term_payload["output"]["metadata"]["futureagi_grading"]["provenance"]
+        assert set(prov.keys()) <= {
+            "environment",
+            "suite",
+            "snapshot",
+            "handle",
+            "split",
+            "verifier",
+            "world_state",
+            "attribution",
+        }
+        assert "reference" not in json.dumps(prov)
+
+        # Table 2.9 Row 2: open_episode MUST still work even when `answers` table is DROPPED from shard!
+        rel_obj = releases._releases["fleurs_asr"]
+        shard0 = rel_obj.document.shards[0]
+        raw_gz = (combined / shard0.path).read_bytes()
+        stripped_db = tmp_path / "no_answers.sqlite"
+        stripped_db.write_bytes(gzip.decompress(raw_gz))
+        conn = sqlite3.connect(stripped_db)
+        conn.execute("DROP TABLE answers")
+        conn.commit()
+        conn.close()
+        rel_obj.shard_path_overrides[shard0.sha256] = stripped_db
+        ep_no_ans = releases.open_episode("fleurs_asr", split="train", index=0, task=None)
+        assert len(ep_no_ans.observe().blocks) == 2
+        ep_no_ans.close()
+        rel_obj.shard_path_overrides.clear()
+
+        # Table 2.9 Row 3: verifier raising with reference in message -> ERRORED / verifier_failed with FIXED text!
+        releases_leaky = CorpusReleases(
+            [(fleurs_bundle / "environment", fleurs_bundle / "suite")],
+            access=CorpusAccess(root=combined),
+            verifier=leaky_verifier,
+        )
+        try:
+            ep_err = releases_leaky.open_episode("fleurs_asr", split="train", index=0, task=None)
+            ep_err.set_answer("anything")
+            dec = releases_leaky.grade(ep_err)
+            assert dec.status is Status.ERRORED
+            assert dec.failure_code == "verifier_failed"
+            assert dec.failure_detail == "the corpus verifier failed"
+            assert "SECRET_TRANSCRIPT" not in (dec.failure_detail or "")
+            assert "SECRET_TRANSCRIPT" not in json.dumps(dec.provenance)
+            ep_err.close()
+        finally:
+            releases_leaky.close()
+    finally:
+        releases.close()
+
+    # Street Geolocation E2E: look() tool, EXIF GPS stripped, /episode_log clean, post-grade attribution only!
+    geo_src = tmp_path / "geo_src"
+    _write_geo_parquet(geo_src, inject_close_leak=False)
+    geo_idx = tmp_path / "geo_idx"
+    geo_bundle = tmp_path / "geo_bundle"
+    assert corpora_cli_main(["index", "--adapter", "street_geolocation", "--root", str(geo_src), "--out", str(geo_idx)]) == 0
+    assert (
+        corpora_cli_main(
+            [
+                "seal",
+                "--index-dir",
+                str(geo_idx),
+                "--root",
+                str(geo_src),
+                "--out",
+                str(geo_bundle),
+                "--name",
+                "street_geo",
+            ]
+        )
+        == 0
+    )
+    geo_served = tmp_path / "geo_served"
+    geo_served.mkdir()
+    for p in geo_src.glob("*.parquet"):
+        (geo_served / p.name).write_bytes(p.read_bytes())
+    (geo_served / "shards").mkdir()
+    for p in (geo_idx / "shards").glob("*.sqlite.gz"):
+        (geo_served / "shards" / p.name).write_bytes(p.read_bytes())
+
+    geo_suite, _, _ = load_corpus_suite(geo_bundle / "suite", verify_hosted_license=True)
+    assert geo_suite.corpus.cost_mode == "multiply"
+    assert geo_suite.corpus.hide_task_identity is True
+
+    geo_rel = CorpusReleases(
+        [(geo_bundle / "environment", geo_bundle / "suite")],
+        access=CorpusAccess(root=geo_served),
+        verifier=exact_match,
+    )
+    try:
+        app = FastAPI()
+        app.include_router(ors_router(geo_rel))  # type: ignore[arg-type]
+        client = TestClient(app)
+
+        sid = client.post("/create_session").text.split("data: ")[1].splitlines()[0]
+        assert client.post(
+            "/create",
+            headers={"X-Session-ID": sid},
+            json={"env_name": "street_geo", "split": "train", "index": 0},
+        ).status_code == 200
+
+        # Initial prompt has EXIF stripped and NO contributor credit yet.
+        prompt_blocks = client.get("/street_geo/prompt", headers={"X-Session-ID": sid}).json()
+        assert "SECRET_CONTRIB" not in json.dumps(prompt_blocks)
+        p_parts = from_wire(prompt_blocks)
+        assert b"GPS_SECRET" not in p_parts[0].data
+
+        # Call look(heading_deg, pitch_deg, fov_deg) -> returns new EXIF-stripped JPEG view.
+        look_res = client.post(
+            "/street_geo/call",
+            headers={"X-Session-ID": sid},
+            json={
+                "name": "look",
+                "input": {"heading_deg": 120.0, "pitch_deg": 0.0, "fov_deg": 80.0},
+                "task_id": "look-1",
+            },
+        )
+        assert look_res.status_code == 200
+        look_data = _parse_sse_call_json(look_res.text)
+        assert look_data["ok"] is True
+        look_parts = from_wire(look_data["output"]["blocks"])
+        img_parts = [p for p in look_parts if not isinstance(p, str)]
+        assert len(img_parts) == 1 and img_parts[0].mime_type == "image/jpeg"
+        assert b"GPS_SECRET" not in img_parts[0].data
+
+        # /episode_log contains tool name & args ONLY (zero reference/contributor).
+        ep_log = client.get("/episode_log", headers={"X-Session-ID": sid}).json()
+        assert ep_log["rows"] == [
+            {"tool": "look", "arguments": {"heading_deg": 120.0, "pitch_deg": 0.0, "fov_deg": 80.0}}
+        ]
+        assert "SECRET_CONTRIB" not in json.dumps(ep_log)
+
+        # Submit accurate lat/lon -> PASSED (reward 1.0) and contributor attribution appears ONLY post-grade!
+        fin_res = client.post(
+            "/street_geo/call",
+            headers={"X-Session-ID": sid},
+            json={"name": "submit_answer", "input": {"answer": "37.775, -122.419"}, "task_id": "fin-1"},
+        )
+        fin_data = _parse_sse_call_json(fin_res.text)
+        assert fin_data["output"]["reward"] == 1.0
+        prov = fin_data["output"]["metadata"]["futureagi_grading"]["provenance"]
+        assert prov["attribution"] == "SECRET_CONTRIB_ALICE"
+    finally:
+        geo_rel.close()
+
+
+# --- 6. License allowlist, Nayana non-commercial hosted refusal, & repo compliance -----------
+
+
+def test_license_allowlist_and_nayana_byo_only_compliance(tmp_path: Path) -> None:
+    # UNVERIFIED always refused at seal (both hosted and BYO).
+    unverified = CorpusLicense(
+        spdx="UNVERIFIED", commercial_use=False, text_sha256="a" * 64, attribution="Unknown"
+    )
+    for hosted in (True, False):
+        with pytest.raises(ReleaseError) as exc:
+            validate_license(unverified, hosted=hosted)
+        assert exc.value.code == "corpus_license_unverified"
+
+    # Nayana adapter is CC-BY-NC-4.0, commercial_use=False -> refused for hosted, allowed for BYO.
+    nayana = get_adapter("nayana_ocr")
+    lic = nayana.license()
+    assert lic.spdx == "CC-BY-NC-4.0" and lic.commercial_use is False
+    with pytest.raises(ReleaseError) as hosted_exc:
+        validate_license(lic, hosted=True)
+    assert hosted_exc.value.code == "corpus_license_not_hostable"
+    validate_license(lic, hosted=False)  # BYO allowed
+
+    # Sarvam adapter is Apache-2.0, evaluation_only=True.
+    sarvam = get_adapter("sarvam_ocr")
+    assert sarvam.evaluation_only is True
+    validate_license(sarvam.license(), hosted=True)
+
+    # document-split-v1 keeps all pages of the same document in the same deterministic split.
+    assert document_split_v1("synthetic-doc-alpha", seed=0) == document_split_v1(
+        "synthetic-doc-alpha", seed=0
+    )
+    # Test sealing synthetic in-memory Parquet through nayana_ocr adapter: hosted=True MUST fail!
+    synth_dir = tmp_path / "synth_byo_only"
+    synth_dir.mkdir()
+    img = _make_jpeg_with_gps_exif(64, 64)
+    # Build enough distinct synthetic docs to span train & test deterministically.
+    rows = [
+        {
+            "row_key": f"synth-r-{i}",
+            "page_id": f"synth-doc-{i}_p001",
+            "document_id": f"synth-doc-{i}",
+            "language": "en",
+            "text": f"synthetic text {i}",
+            "box": [4.0, 4.0, 40.0, 40.0],
+            "region_id": "0",
+            "image": img,
+        }
+        for i in range(40)
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), synth_dir / "synth.parquet")
+    idx_dir = tmp_path / "synth_idx"
+    rep = index_corpus(nayana, synth_dir, idx_dir)
+    blind, _ = select_blind_handles(
+        rep.document, index_dir=idx_dir, source_root=synth_dir, adapter=nayana, max_blind=5
+    )
+
+    # Attempting to seal with hosted=True MUST fail with corpus_license_not_hostable!
+    with pytest.raises(ReleaseError) as seal_exc:
+        seal_corpus_suite(
+            tmp_path / "hosted_out",
+            name="byo_test_corpus",
+            environment_digest="sha256:" + ("1" * 64),
+            corpus_doc=rep.document,
+            license_info=nayana.license(),
+            verifier_id="exact_match.v1",
+            blind_handles=blind,
+            proofs={"engine": "corpus_index", "document_overlap": 0, "blind_load_failures": 0},
+            attribution_text=nayana.attribution_markdown(),
+            hosted=True,
+        )
+    assert seal_exc.value.code == "corpus_license_not_hostable"
+
+    # Sealing with hosted=False (BYO) succeeds and loads when verify_hosted_license=False,
+    # while load_corpus_suite(..., verify_hosted_license=True) still refuses it!
+    byo_suite = tmp_path / "byo_out"
+    seal_corpus_suite(
+        byo_suite,
+        name="byo_test_corpus",
+        environment_digest="sha256:" + ("1" * 64),
+        corpus_doc=rep.document,
+        license_info=nayana.license(),
+        verifier_id="exact_match.v1",
+        blind_handles=blind,
+        proofs={"engine": "corpus_index", "document_overlap": 0, "blind_load_failures": 0},
+        attribution_text=nayana.attribution_markdown(),
+        hosted=False,
+    )
+    load_corpus_suite(byo_suite, verify_hosted_license=False)
+    with pytest.raises(ReleaseError) as load_exc:
+        load_corpus_suite(byo_suite, verify_hosted_license=True)
+    assert load_exc.value.code == "corpus_license_not_hostable"
+
+    # Repo compliance guard: ZERO Nayana manifests, fixtures, or data files exist in repo!
+    repo_root = Path(__file__).resolve().parents[2]
+    for path in repo_root.rglob("*nayana*"):
+        if ".git" in path.parts or ".venv" in path.parts or "__pycache__" in path.parts:
+            continue
+        assert path.name == "nayana_ocr.py", f"unexpected Nayana file in repo: {path}"
