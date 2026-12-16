@@ -229,10 +229,12 @@ def test_bench_releases_ors_full_lifecycle_and_world_state_on_wire(tmp_path: Pat
 
         assert client.get("/list_environments").json() == ["wordle"]
         splits = client.get("/wordle/splits").json()
-        assert splits == [{"name": "test", "type": "test"}]
+        assert {"name": "train", "type": "train"} in splits
+        assert {"name": "test", "type": "test"} in splits
 
         tasks_resp = client.post("/wordle/tasks", json={"split": "test"}).json()
-        assert "wordle-crane-1" in tasks_resp["tasks"]
+        assert "wordle-049" in tasks_resp["tasks"]
+        assert all("crane" not in t.lower() for t in tasks_resp["tasks"])
 
         tools_resp = client.get("/wordle/tools").json()
         tool_names = [t["name"] for t in tools_resp["tools"]]
@@ -241,7 +243,7 @@ def test_bench_releases_ors_full_lifecycle_and_world_state_on_wire(tmp_path: Pat
 
         sid = _parse_sse_task_id(client.post("/create_session").text)
         headers = {"X-Session-ID": sid}
-        assert client.post("/create", headers=headers, json={"env_name": "wordle", "task_spec": "wordle-crane-1"}).status_code == 200
+        assert client.post("/create", headers=headers, json={"env_name": "wordle", "task_spec": "wordle-049"}).status_code == 200
 
         prompt_blocks = client.get("/wordle/prompt", headers=headers).json()
         assert prompt_blocks and "Wordle" in prompt_blocks[0]["text"]

@@ -816,10 +816,17 @@ jobs:
               tests/harness/test_track_d_designworld_and_eval_card.py \
               tests/harness/test_corpora_verdict.py \
               tests/harness/test_corpora_latex.py \
+              tests/harness/test_geoguesser_full.py \
+              tests/harness/test_multilingual_c9.py \
+              tests/harness/test_desktop_cua_tasks.py \
               tests/harness/test_license_texts.py \
               tests/harness/test_document_verifier.py \
               tests/environments/test_watercolour.py \
+              tests/environments/test_designworld_six_editors.py \
               tests/bench/test_distinct_uid_shell.py \
+              tests/bench/test_portsim_v3_v5.py \
+              tests/bench/test_airops_crews_pax.py \
+              tests/bench/test_retro_c10.py \
               tests/test_pydantic_floor.py \
               tests/test_hosted_runner.py \
               tests/test_rw1_decision_score.py
@@ -1157,6 +1164,7 @@ jobs:
             tests/bench/test_rubric_judge_probes.py \
             tests/bench/test_lean_harbor.py \
             tests/bench/test_notebook_cells.py \
+            tests/bench/test_wordle_50.py \
             tests/bench/test_harbor_notice_coverage.py \
             tests/test_harbor_contrast_matrix.py \
             tests/harness/test_track_b_cli_harness.py \

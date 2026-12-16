@@ -624,6 +624,16 @@ def verifier_id_of(verifier: Verifier) -> str:
     return str(getattr(verifier, "verifier_id", None) or getattr(verifier, "__name__", "custom"))
 
 
+def street_geolocation_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
+    """Delegate to C5 ``geo_session.street_geolocation_verifier`` (avoids circular import)."""
+    from .geo_session import street_geolocation_verifier as _geo_verifier
+
+    return _geo_verifier(record, **kwargs)
+
+
+street_geolocation_verifier.verifier_id = "street_geolocation_haversine.v1"  # type: ignore[attr-defined]
+
+
 __all__ = [
     "CER_LANGUAGES",
     "DEFAULT_LATLON_PASS_KM",
@@ -649,6 +659,7 @@ __all__ = [
     "normalize_asr_text",
     "normalize_text",
     "ocr_cer_verifier",
+    "street_geolocation_verifier",
     "text_error_rate",
     "verifier_id_of",
 ]
