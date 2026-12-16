@@ -36,6 +36,7 @@ from ..releases import (
     list_files,
     object_digest,
 )
+from .verdict import RewardUnit
 
 # Commercial licenses permitted for Future AGI-hosted system releases.
 COMMERCIAL_HOSTABLE_SPDX: frozenset[str] = frozenset(
@@ -53,7 +54,6 @@ DEFAULT_MAX_ROW_GROUP_BYTES = 256 * 1024 * 1024  # 256 MB
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _GROUP_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 CorpusSplit = Literal["train", "validation", "test"]
-RewardUnit = Literal["script", "cer"]
 
 
 def canonical_json_bytes(obj: Any) -> bytes:

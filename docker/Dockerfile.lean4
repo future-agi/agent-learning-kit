@@ -13,6 +13,7 @@
 # Built once as a sibling template (`alk-lean4-mathlib-<sha>`); never merged into Dockerfile.hosted.
 
 FROM ubuntu:24.04
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV ELAN_HOME=/opt/elan \
     PATH=/opt/elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -246,95 +247,112 @@ if __name__ == "__main__":
     main()
 EOF
 
-RUN set -euxo pipefail; \
-    apt-get update -qq; \
-    apt-get install -y -qq --no-install-recommends \
-      git curl ca-certificates build-essential xz-utils \
-      zstd python3 procps iproute2 iptables tmux >/dev/null; \
-    rm -rf /var/lib/apt/lists/*; \
-    git config --system --add safe.directory '*'; \
-    \
-    # --- Lean 4 toolchain (elan) ---
-    curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-      | sh -s -- -y --default-toolchain "${LEAN_TOOLCHAIN}" --no-modify-path; \
-    \
-    # --- Verifier tools: landrun (Go 1.24.7) + Comparator + lean4export ---
-    curl -sSfL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" | tar -C /tmp -xz; \
-    GOBIN=/usr/local/bin GOPATH=/tmp/gopath GOCACHE=/tmp/gocache \
-      /tmp/go/bin/go install "github.com/zouuup/landrun/cmd/landrun@${LANDRUN_REV}"; \
-    rm -rf /tmp/go /tmp/gopath /tmp/gocache; \
-    \
-    git clone -q https://github.com/leanprover/comparator.git /tmp/comparator; \
-    ( \
-      cd /tmp/comparator; \
-      git checkout -q "${COMPARATOR_REV}"; \
-      sed -i 's/envPass := #\["PATH", "HOME", "LEAN_ABORT_ON_PANIC"\]/envPass := #["PATH", "HOME", "LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"]/; s/envPass := #\["PATH", "HOME", "LEAN_PATH", "LEAN_ABORT_ON_PANIC"\]/envPass := #["PATH", "HOME", "LEAN_PATH", "LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"]/' Main.lean; \
-      test "$(grep -c '"LEAN_NUM_THREADS"' Main.lean)" -eq 2; \
-      echo "${LEAN_TOOLCHAIN}" > lean-toolchain; \
-      lake build lean4export comparator; \
-      install -m 0755 .lake/build/bin/comparator /usr/local/bin/comparator; \
-      install -m 0755 .lake/packages/lean4export/.lake/build/bin/lean4export /usr/local/bin/lean4export; \
-    ); \
-    rm -rf /tmp/comparator; \
-    \
-    # --- Lean project with pinned Mathlib ---
-    mkdir -p /opt/lean-env/.lake/packages; \
-    cd /opt/lean-env; \
-    echo "${LEAN_TOOLCHAIN}" > lean-toolchain; \
-    cp /opt/build/lakefile.lean /opt/build/lake-manifest.json .; \
-    python3 -c 'import json, subprocess; [ (subprocess.run(["git","init","-q",f".lake/packages/{p[\"name\"]}"], check=True), subprocess.run(["git","-C",f".lake/packages/{p[\"name\"]}","remote","add","origin",p["url"]], check=True), subprocess.run(["git","-C",f".lake/packages/{p[\"name\"]}","fetch","-q","--depth","1","origin",p["rev"]], check=True), subprocess.run(["git","-C",f".lake/packages/{p[\"name\"]}","checkout","-q","FETCH_HEAD"], check=True)) for p in json.load(open("lake-manifest.json"))["packages"] ]'; \
-    test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "${MATHLIB_REV}"; \
-    lake exe cache --help >/dev/null 2>&1 || true; \
-    find /opt/elan/toolchains/*/lib -name '*.a' -delete; \
-    rm -f /opt/elan/toolchains/*/lib/libLLVM* /opt/elan/toolchains/*/lib/libclang-cpp*; \
-    apt-get purge -y -qq $(dpkg-query -W -f '${binary:Package}\n' build-essential 'gcc-13*' 'g++-13*' \
-      'cpp-13*' 'libstdc++-13-dev*' 'libgcc-13-dev*' 2>/dev/null) >/dev/null || true; \
-    apt-get autoremove -y -qq >/dev/null || true; \
-    bash /opt/build/fetch_mathlib.sh; \
-    rm -f /opt/lean-env/.lake/packages/mathlib/.lake/build/bin/cache; \
-    \
-    # --- Challenge statements ONLY (sparse checkout of lean/ComparatorChallenges/; NEVER lean/OAI) ---
-    git init -q /tmp/oai && cd /tmp/oai; \
-    git remote add origin https://github.com/openai/math.git; \
-    git config core.sparseCheckout true; \
-    echo "lean/ComparatorChallenges/" > .git/info/sparse-checkout; \
-    git fetch -q --depth 1 --filter=blob:none origin "${OPENAI_MATH_REV}"; \
-    git checkout -q FETCH_HEAD; \
-    test ! -e lean/OAI; \
-    mkdir -p /opt/openai-math/challenges; \
-    cp lean/ComparatorChallenges/*.lean /opt/openai-math/challenges/; \
-    cd / && rm -rf /tmp/oai; \
-    test ! -e /opt/openai-math/OAI; \
-    install -m 0755 /opt/build/pack_submission.py /opt/openai-math/pack_submission.py; \
-    \
-    # --- Agent workspace and unprivileged grader user ---
-    mkdir -p /workspace/.lake; \
-    cp /opt/lean-env/lakefile.lean /opt/lean-env/lake-manifest.json /opt/lean-env/lean-toolchain /workspace/; \
-    ln -s /opt/lean-env/.lake/packages /workspace/.lake/packages; \
-    useradd --uid 2000 --create-home --shell /usr/sbin/nologin grader; \
-    mkdir -p /var/lib/oai-grade && chmod 0711 /var/lib/oai-grade; \
-    \
-    # --- Smoke tests (root + unprivileged grader) ---
-    cd /workspace; \
-    printf 'import Mathlib\n\nexample : (2 : ℕ) + 2 = 4 := by norm_num\n' > Submission.lean; \
-    lake build Submission 2>&1 | grep -E 'Built|error' | grep -v 'Built Submission' | head -20 || true; \
-    echo '-- second build' >> Submission.lean; \
-    lake build Submission 2>&1 | tee /tmp/smoke.log; \
-    if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission'; then \
-      echo "prebuilt Mathlib is incomplete" >&2; exit 1; \
-    fi; \
-    rm -rf Submission.lean .lake/build /tmp/smoke.log; \
-    chmod -R a+rX /opt/elan /opt/lean-env /opt/openai-math; \
-    smoke=$(mktemp -d /var/lib/oai-grade/smoke.XXXX); \
-    cp /opt/lean-env/lakefile.lean /opt/lean-env/lake-manifest.json /opt/lean-env/lean-toolchain "$smoke/"; \
-    mkdir "$smoke/.lake" && ln -s /opt/lean-env/.lake/packages "$smoke/.lake/packages"; \
-    printf 'import Mathlib\n\nexample : (2 : ℕ) + 2 = 4 := by norm_num\n' > "$smoke/Submission.lean"; \
-    chmod 0755 "$smoke" && chown grader "$smoke/.lake"; \
-    (cd "$smoke" && runuser -u grader -- env -i PATH="$(echo /opt/elan/toolchains/*/bin):/usr/bin:/bin" HOME="$smoke" \
-      lake build Submission) 2>&1 | tee /tmp/smoke.log; \
-    if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission' || ! grep -q 'Build completed successfully' /tmp/smoke.log; then \
-      echo "grader user cannot build against prebuilt Mathlib" >&2; exit 1; \
-    fi; \
-    rm -rf "$smoke" /tmp/smoke.log /opt/build /root/.cache
+RUN <<'EOF'
+set -euxo pipefail
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  git curl ca-certificates build-essential xz-utils \
+  zstd python3 procps iproute2 iptables tmux >/dev/null
+rm -rf /var/lib/apt/lists/*
+git config --system --add safe.directory '*'
+
+# --- Lean 4 toolchain (elan) ---
+curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain "${LEAN_TOOLCHAIN}" --no-modify-path
+
+# --- Verifier tools: landrun (Go 1.24.7) + Comparator + lean4export ---
+curl -sSfL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" | tar -C /tmp -xz
+GOBIN=/usr/local/bin GOPATH=/tmp/gopath GOCACHE=/tmp/gocache \
+  /tmp/go/bin/go install "github.com/zouuup/landrun/cmd/landrun@${LANDRUN_REV}"
+rm -rf /tmp/go /tmp/gopath /tmp/gocache
+
+git clone -q https://github.com/leanprover/comparator.git /tmp/comparator
+(
+  cd /tmp/comparator
+  git checkout -q "${COMPARATOR_REV}"
+  sed -i 's/envPass := #\["PATH", "HOME", "LEAN_ABORT_ON_PANIC"\]/envPass := #["PATH", "HOME", "LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"]/; s/envPass := #\["PATH", "HOME", "LEAN_PATH", "LEAN_ABORT_ON_PANIC"\]/envPass := #["PATH", "HOME", "LEAN_PATH", "LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"]/' Main.lean
+  test "$(grep -c '"LEAN_NUM_THREADS"' Main.lean)" -eq 2
+  echo "${LEAN_TOOLCHAIN}" > lean-toolchain
+  lake build lean4export comparator
+  install -m 0755 .lake/build/bin/comparator /usr/local/bin/comparator
+  install -m 0755 .lake/packages/lean4export/.lake/build/bin/lean4export /usr/local/bin/lean4export
+)
+rm -rf /tmp/comparator
+
+# --- Lean project with pinned Mathlib ---
+mkdir -p /opt/lean-env/.lake/packages
+cd /opt/lean-env
+echo "${LEAN_TOOLCHAIN}" > lean-toolchain
+cp /opt/build/lakefile.lean /opt/build/lake-manifest.json .
+python3 - <<'PY'
+import json
+import subprocess
+
+with open("lake-manifest.json", encoding="utf-8") as fh:
+    packages = json.load(fh)["packages"]
+
+for pkg in packages:
+    pkg_dir = f".lake/packages/{pkg['name']}"
+    subprocess.run(["git", "init", "-q", pkg_dir], check=True)
+    subprocess.run(["git", "-C", pkg_dir, "remote", "add", "origin", pkg["url"]], check=True)
+    subprocess.run(["git", "-C", pkg_dir, "fetch", "-q", "--depth", "1", "origin", pkg["rev"]], check=True)
+    subprocess.run(["git", "-C", pkg_dir, "checkout", "-q", "FETCH_HEAD"], check=True)
+PY
+test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "${MATHLIB_REV}"
+lake exe cache --help >/dev/null 2>&1 || true
+find /opt/elan/toolchains/*/lib -name '*.a' -delete
+rm -f /opt/elan/toolchains/*/lib/libLLVM* /opt/elan/toolchains/*/lib/libclang-cpp*
+apt-get purge -y -qq $(dpkg-query -W -f '${binary:Package}\n' build-essential 'gcc-13*' 'g++-13*' \
+  'cpp-13*' 'libstdc++-13-dev*' 'libgcc-13-dev*' 2>/dev/null) >/dev/null || true
+apt-get autoremove -y -qq >/dev/null || true
+bash /opt/build/fetch_mathlib.sh
+rm -f /opt/lean-env/.lake/packages/mathlib/.lake/build/bin/cache
+
+# --- Challenge statements ONLY (sparse checkout of lean/ComparatorChallenges/; NEVER lean/OAI) ---
+git init -q /tmp/oai && cd /tmp/oai
+git remote add origin https://github.com/openai/math.git
+git config core.sparseCheckout true
+echo "lean/ComparatorChallenges/" > .git/info/sparse-checkout
+git fetch -q --depth 1 --filter=blob:none origin "${OPENAI_MATH_REV}"
+git checkout -q FETCH_HEAD
+test ! -e lean/OAI
+mkdir -p /opt/openai-math/challenges
+cp lean/ComparatorChallenges/*.lean /opt/openai-math/challenges/
+cd / && rm -rf /tmp/oai
+test ! -e /opt/openai-math/OAI
+install -m 0755 /opt/build/pack_submission.py /opt/openai-math/pack_submission.py
+
+# --- Agent workspace and unprivileged grader user ---
+mkdir -p /workspace/.lake
+cp /opt/lean-env/lakefile.lean /opt/lean-env/lake-manifest.json /opt/lean-env/lean-toolchain /workspace/
+ln -s /opt/lean-env/.lake/packages /workspace/.lake/packages
+useradd --uid 2000 --create-home --shell /usr/sbin/nologin grader
+mkdir -p /var/lib/oai-grade && chmod 0711 /var/lib/oai-grade
+
+# --- Smoke tests (root + unprivileged grader) ---
+cd /workspace
+printf 'import Mathlib\n\nexample : (2 : ℕ) + 2 = 4 := by norm_num\n' > Submission.lean
+lake build Submission 2>&1 | grep -E 'Built|error' | grep -v 'Built Submission' | head -20 || true
+echo '-- second build' >> Submission.lean
+lake build Submission 2>&1 | tee /tmp/smoke.log
+if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission'; then
+  echo "prebuilt Mathlib is incomplete" >&2
+  exit 1
+fi
+rm -rf Submission.lean .lake/build /tmp/smoke.log
+chmod -R a+rX /opt/elan /opt/lean-env /opt/openai-math
+smoke=$(mktemp -d /var/lib/oai-grade/smoke.XXXX)
+cp /opt/lean-env/lakefile.lean /opt/lean-env/lake-manifest.json /opt/lean-env/lean-toolchain "$smoke/"
+mkdir "$smoke/.lake" && ln -s /opt/lean-env/.lake/packages "$smoke/.lake/packages"
+printf 'import Mathlib\n\nexample : (2 : ℕ) + 2 = 4 := by norm_num\n' > "$smoke/Submission.lean"
+chmod 0755 "$smoke" && chown grader "$smoke/.lake"
+(cd "$smoke" && runuser -u grader -- env -i PATH="$(echo /opt/elan/toolchains/*/bin):/usr/bin:/bin" HOME="$smoke" \
+  lake build Submission) 2>&1 | tee /tmp/smoke.log
+if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission' || ! grep -q 'Build completed successfully' /tmp/smoke.log; then
+  echo "grader user cannot build against prebuilt Mathlib" >&2
+  exit 1
+fi
+rm -rf "$smoke" /tmp/smoke.log /opt/build /root/.cache
+EOF
 
 WORKDIR /workspace

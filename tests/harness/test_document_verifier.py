@@ -688,32 +688,40 @@ def test_fp10_malformed_document_json_fails_closed(tmp_path: Path) -> None:
     assert "malformed document JSON" in v.reason
 
 
-def test_fp11_nan_and_inf_coordinates_fail_closed(tmp_path: Path) -> None:
+def test_fp11_nan_and_inf_coordinates_score_zero_measured(tmp_path: Path) -> None:
+    """P1-1: non-finite coordinates in a sealed agent document are measured 0.0, NEVER unmeasured."""
     ref = load_builtin_fixtures()[0].document
     nan_doc = copy.deepcopy(ref)
     nan_doc["elements"][0]["x"] = float("nan")
-    arts_nan = SurfaceArtifacts(document=nan_doc, files=(), root=tmp_path, problem="")
-    v_nan = verify_document({}, arts_nan, ref)
-    assert v_nan.measured is False and v_nan.passed is False and v_nan.score is None
+    v_nan = verify_document({}, _make_artifacts(tmp_path / "nan", nan_doc), ref)
+    assert v_nan.measured is True and v_nan.passed is False and v_nan.score == 0.0
+    assert v_nan.reason == "agent_document_invalid"
+    assert v_nan.breakdown == {"error": "agent_document_invalid"}
 
     inf_doc = copy.deepcopy(ref)
     inf_doc["elements"][0]["y"] = float("inf")
-    arts_inf = SurfaceArtifacts(document=inf_doc, files=(), root=tmp_path, problem="")
-    v_inf = verify_document({}, arts_inf, ref)
-    assert v_inf.measured is False and v_inf.passed is False and v_inf.score is None
+    v_inf = verify_document({}, _make_artifacts(tmp_path / "inf", inf_doc), ref)
+    assert v_inf.measured is True and v_inf.passed is False and v_inf.score == 0.0
+    assert v_inf.reason == "agent_document_invalid"
+    assert v_inf.breakdown == {"error": "agent_document_invalid"}
 
 
-def test_fp12_negative_dimensions_and_bad_opacity_fail_closed(tmp_path: Path) -> None:
+def test_fp12_negative_dimensions_and_bad_opacity_score_zero_measured(tmp_path: Path) -> None:
+    """P1-1: negative dimensions / invalid opacity in agent doc are measured 0.0, NEVER unmeasured."""
     ref = load_builtin_fixtures()[0].document
     neg_doc = copy.deepcopy(ref)
     neg_doc["elements"][0]["width"] = -50.0
     v_neg = verify_document({}, _make_artifacts(tmp_path / "neg", neg_doc), ref)
-    assert v_neg.measured is False and v_neg.passed is False and v_neg.score is None
+    assert v_neg.measured is True and v_neg.passed is False and v_neg.score == 0.0
+    assert v_neg.reason == "agent_document_invalid"
+    assert v_neg.breakdown == {"error": "agent_document_invalid"}
 
     bad_op = copy.deepcopy(ref)
     bad_op["elements"][0]["opacity"] = 1.5
     v_op = verify_document({}, _make_artifacts(tmp_path / "op", bad_op), ref)
-    assert v_op.measured is False and v_op.passed is False and v_op.score is None
+    assert v_op.measured is True and v_op.passed is False and v_op.score == 0.0
+    assert v_op.reason == "agent_document_invalid"
+    assert v_op.breakdown == {"error": "agent_document_invalid"}
 
 
 def test_fp13_element_spam_dilutes_structure_and_cannot_pass(tmp_path: Path) -> None:
@@ -742,7 +750,8 @@ def test_fp13_element_spam_dilutes_structure_and_cannot_pass(tmp_path: Path) -> 
         assert len(v.breakdown["unmatched"]) == 400
 
 
-def test_fp14_huge_element_count_exceeding_dos_cap_fails_closed(tmp_path: Path) -> None:
+def test_fp14_huge_element_count_exceeding_dos_cap_scores_zero_measured(tmp_path: Path) -> None:
+    """P1-1: exceeding MAX_ELEMENTS in a sealed agent doc is measured 0.0, NEVER unmeasured."""
     ref = load_builtin_fixtures()[0].document
     huge = {
         **ref,
@@ -751,10 +760,11 @@ def test_fp14_huge_element_count_exceeding_dos_cap_fails_closed(tmp_path: Path) 
             for i in range(MAX_ELEMENTS + 1)
         ],
     }
-    arts = SurfaceArtifacts(document=huge, files=(), root=tmp_path, problem="")
+    arts = _make_artifacts(tmp_path / "huge", huge)
     v = verify_document({}, arts, ref)
-    assert v.measured is False and v.passed is False and v.score is None
-    assert "exceeds limit" in v.reason
+    assert v.measured is True and v.passed is False and v.score == 0.0
+    assert v.reason == "agent_document_invalid"
+    assert v.breakdown == {"error": "agent_document_invalid"}
 
 
 def test_fp15_inverted_z_order_penalizes_order_term(tmp_path: Path) -> None:
@@ -899,3 +909,157 @@ def test_fp20_invalid_spec_version_mode_or_threshold_fails_closed(tmp_path: Path
 
     v_zero_thresh = verify_document({"pass_threshold": 0.0}, arts, ref)
     assert v_zero_thresh.measured is False and v_zero_thresh.passed is False and v_zero_thresh.score is None
+
+
+# ----------------------------------------- Gate G0 remediation regressions (P1-1, P2-1, P2-2, P2-3)
+
+
+def test_p1_1_off_canvas_text_is_clamped_and_measured_accurately(tmp_path: Path) -> None:
+    """P1-1: off-canvas text bars (x > width or y > height) clamp cleanly and stay measured."""
+    ref = load_builtin_fixtures()[0].document
+    w = ref["width"]
+    h = ref["height"]
+
+    # Case A: perfect doc + extra text element parked below/right of canvas -> measured (~0.88)
+    for label, tx, ty in (
+        ("below_canvas", 40, h + 5),
+        ("right_of_canvas", w + 5, 40),
+        ("bottom_right_off", w + 50, h + 50),
+    ):
+        extra = copy.deepcopy(ref)
+        extra["elements"].append(
+            {
+                "id": f"off_{label}",
+                "kind": "text",
+                "x": tx,
+                "y": ty,
+                "width": 200,
+                "height": 40,
+                "text": "Off-canvas text",
+                "font_size": 32,
+                "color": "#111111",
+            }
+        )
+        v = verify_document({}, _make_artifacts(tmp_path / label, extra), ref)
+        assert v.measured is True, f"{label} must be measured, got reason={v.reason!r}"
+        assert v.score is not None and 0.80 < v.score < 0.99
+
+    # Case B: only an off-canvas text element (missing target elements) -> measured failure
+    only_off = {
+        **ref,
+        "elements": [
+            {
+                "id": "only_off",
+                "kind": "text",
+                "x": w + 5,
+                "y": h + 5,
+                "width": 200,
+                "height": 40,
+                "text": "Parked off canvas",
+                "font_size": 32,
+                "color": "#111111",
+            }
+        ],
+    }
+    v_only = verify_document({}, _make_artifacts(tmp_path / "only_off", only_off), ref)
+    assert v_only.measured is True
+    assert v_only.passed is False
+    assert v_only.score is not None and v_only.score < 0.20
+
+
+def test_p1_1_agent_schema_and_value_faults_are_measured_zero_not_unmeasured(
+    tmp_path: Path,
+) -> None:
+    """P1-1 & P3: bad color, bad kind, huge coord 1e300, and string 'false' booleans score 0.0 measured."""
+    ref = load_builtin_fixtures()[0].document
+
+    cases: list[tuple[str, dict[str, Any]]] = []
+
+    bad_color = copy.deepcopy(ref)
+    bad_color["elements"][0]["fill"] = "not-a-valid-css-color"
+    cases.append(("bad_fill_color", bad_color))
+
+    bad_kind = copy.deepcopy(ref)
+    bad_kind["elements"][0]["kind"] = "video"
+    cases.append(("bad_kind", bad_kind))
+
+    huge_coord = copy.deepcopy(ref)
+    huge_coord["elements"][0]["x"] = 1e300
+    cases.append(("huge_coord_1e300", huge_coord))
+
+    str_bool_visible = copy.deepcopy(ref)
+    str_bool_visible["elements"][0]["visible"] = "false"
+    cases.append(("string_bool_visible", str_bool_visible))
+
+    str_bool_flip = copy.deepcopy(ref)
+    str_bool_flip["elements"][0]["flip_x"] = "false"
+    cases.append(("string_bool_flip_x", str_bool_flip))
+
+    for label, mutated in cases:
+        v = verify_document({}, _make_artifacts(tmp_path / label, mutated), ref)
+        assert v.measured is True, f"{label}: agent fault must stay measured"
+        assert v.passed is False, f"{label}: agent fault must fail"
+        assert v.score == 0.0, f"{label}: agent fault must score 0.0"
+        assert v.reason == "agent_document_invalid", f"{label}: unexpected reason {v.reason!r}"
+        assert v.breakdown == {"error": "agent_document_invalid"}
+
+
+def test_p2_1_reason_never_leaks_reference_values_or_raw_exception_strings(
+    tmp_path: Path,
+) -> None:
+    """P2-1: reference faults stay unmeasured AND never leak reference values into verdict.reason."""
+    ref = load_builtin_fixtures()[0].document
+    arts = _make_artifacts(tmp_path / "ok", ref)
+
+    secret_sentinel = "TARGET-SECRET-BG"
+    bad_ref = {**ref, "background": secret_sentinel}
+    v = verify_document({}, arts, bad_ref)
+    assert v.measured is False
+    assert v.passed is False
+    assert v.score is None
+    assert secret_sentinel not in v.reason
+    assert "ValueError" in v.reason
+    assert secret_sentinel in v.operator_detail
+
+
+def test_p2_2_unsealed_in_memory_document_without_files_is_unmeasured(tmp_path: Path) -> None:
+    """P2-2: grading requires sealed document.json in artifacts.files; files=() returns measured=False."""
+    ref = load_builtin_fixtures()[0].document
+    unsealed = SurfaceArtifacts(document=ref, files=(), root=tmp_path, problem="")
+    v = verify_document({}, unsealed, ref)
+    assert v.measured is False
+    assert v.passed is False
+    assert v.score is None
+    assert "sealed document" in v.reason
+
+
+def test_p2_3_record_document_grade_preserves_non_dict_episode_and_handles_cycles(
+    tmp_path: Path,
+) -> None:
+    """P2-3: _record_document_grade never clobbers list-valued episode tables or raises on cycles."""
+    fixture = load_builtin_fixtures()[0]
+    ref = fixture.document
+    arts = _make_artifacts(tmp_path / "p2_3", ref)
+    st = SurfaceTask(
+        category="core_workflow",
+        document={"kind": "world_table"},
+        verifiers=["document"],
+        verifier_specs=[{"name": "design_doc", "kind": "document"}],
+    )
+
+    # 1. List-valued world table named "episode" must stay intact
+    rows = [{"id": 1, "status": "open"}, {"id": 2, "status": "closed"}]
+    ws_table: dict[str, Any] = {"episode": rows}
+    sg_table = grade_surface(st, world_state=ws_table, surface_artifacts=arts, reference_document=ref)
+    assert sg_table.report["verifiers"][0]["measured"] is True
+    assert sg_table.report["verifiers"][0]["passed"] is True
+    assert ws_table["episode"] is rows
+    assert ws_table["episode"] == [{"id": 1, "status": "open"}, {"id": 2, "status": "closed"}]
+
+    # 2. Circular reference in world_state must not raise inside _record_document_grade
+    ws_cycle: dict[str, Any] = {}
+    ws_cycle["self"] = ws_cycle
+    sg_cycle = grade_surface(st, world_state=ws_cycle, surface_artifacts=arts, reference_document=ref)
+    assert sg_cycle.report["verifiers"][0]["measured"] is True
+    assert sg_cycle.report["verifiers"][0]["passed"] is True
+    assert "episode" not in ws_cycle

@@ -443,11 +443,16 @@ class BenchmarkSpec:
 
     def task_ids(self) -> tuple[str, ...]:
         """Return canonical ordered held-out test task IDs (strictly disjoint from train)."""
-        target_count = (
-            self.default_splits.test
-            if self.default_splits.test > 0
-            else self.upstream_total_tasks
-        )
+        # Preserve Phase 1 held-out task_ids() counts for pre-FineEnvs legacy benchmarks so
+        # existing sealed selections and pass-rate denominators never silently shrink (P2-5).
+        if self.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
+            target_count = self.upstream_total_tasks
+        else:
+            target_count = (
+                self.default_splits.test
+                if self.default_splits.test > 0
+                else self.upstream_total_tasks
+            )
         seen: set[str] = set()
         ordered: list[str] = []
         for tid in self.reference_tasks:
@@ -3023,7 +3028,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             ),
             upstream="huggingface.co/datasets/LiteFold/RetroEnv-Curated",
             upstream_url="https://huggingface.co/datasets/LiteFold/RetroEnv-Curated",
-            license="Apache-2.0",
+            license="CC-BY-4.0",
             default_revision="v1.0.0",
             latest_revision="v1.0.0",
             available_revisions=(
@@ -3041,10 +3046,10 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             upstream_total_tasks=13800,
             default_splits=BenchmarkSplits(train=13200, test=600),
             access_status="coming_soon",
-            access_label="Coming soon · Apache-2.0",
+            access_label="Coming soon · CC-BY-4.0",
             access_note=(
                 "Retrosynthesis runner wired with 3 reference tasks; full 13,800-task "
-                "curated pack (13,200 train / 600 eval: val150+core150+heldout300) "
+                "CC-BY-4.0 curated pack (13,200 train / 600 eval: val150+core150+heldout300) "
                 "requires a sealed release bundle on disk."
             ),
             default_runtime_config={"max_turns": 32, "timeout_seconds": 120},
@@ -3082,7 +3087,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             ),
             upstream="huggingface.co/datasets/FineEnvs/PortSimEnv",
             upstream_url="https://huggingface.co/datasets/FineEnvs/PortSimEnv",
-            license="Apache-2.0",
+            license="CC-BY-SA-4.0",
             default_revision="v3.0.0",
             latest_revision="v3.0.0",
             available_revisions=(
@@ -3100,11 +3105,11 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             upstream_total_tasks=1100,
             default_splits=BenchmarkSplits(train=1050, test=50),
             access_status="coming_soon",
-            access_label="Coming soon · Apache-2.0",
+            access_label="Coming soon · CC-BY-SA-4.0",
             access_note=(
                 "Discrete-event runner wired with 3 reference tasks; full 1,100-task "
-                "PortSimEnv dock-v1 pack (1,050 train / 50 eval) requires a sealed "
-                "release bundle on disk."
+                "PortSimEnv dock-v1 pack (1,050 train / 50 eval; CC-BY-SA-4.0 Barcelona call data) "
+                "requires a sealed release bundle on disk."
             ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
@@ -5138,12 +5143,13 @@ def validate_catalog_entry_backed(
                 f"+{spec.default_splits.validation}={spec.default_splits.total}) "
                 f"!= upstream_total_tasks ({spec.upstream_total_tasks})"
             )
-        id_total = len(spec.task_ids()) + len(spec.train_task_ids())
-        if id_total > spec.upstream_total_tasks:
-            raise BenchError(
-                f"catalog_unbacked_entry: {spec.id!r} task_ids()+train_task_ids() "
-                f"({id_total}) exceeds upstream_total_tasks ({spec.upstream_total_tasks})"
-            )
+        if spec.id not in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
+            id_total = len(spec.task_ids()) + len(spec.train_task_ids())
+            if id_total > spec.upstream_total_tasks:
+                raise BenchError(
+                    f"catalog_unbacked_entry: {spec.id!r} task_ids()+train_task_ids() "
+                    f"({id_total}) exceeds upstream_total_tasks ({spec.upstream_total_tasks})"
+                )
 
     if spec.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
         return

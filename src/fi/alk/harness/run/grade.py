@@ -1188,8 +1188,11 @@ def _dom_check(
 _MAX_WORLD_STATE_BYTES = 64 * 1024
 
 
-def _json_utf8_len(payload: Any) -> int:
-    return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+def _json_utf8_len(payload: Any) -> int | None:
+    try:
+        return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 def _record_document_grade(
@@ -1201,23 +1204,41 @@ def _record_document_grade(
     """Attach ``document_grade`` under ``world_state['episode']`` within the 64 KiB cap."""
     if not isinstance(world_state, dict) or not breakdown:
         return
-    raw_episode = world_state.get("episode")
     had_episode = "episode" in world_state
+    raw_episode = world_state.get("episode")
     prev_episode = raw_episode
-    if isinstance(raw_episode, dict):
+    if not had_episode or raw_episode is None:
+        episode: dict[str, Any] = {}
+        world_state["episode"] = episode
+    elif isinstance(raw_episode, dict):
         episode = raw_episode
     elif isinstance(raw_episode, Mapping):
         episode = dict(raw_episode)
         world_state["episode"] = episode
     else:
-        episode = {}
-        world_state["episode"] = episode
+        # Never clobber a non-mapping world table named "episode" (e.g. list of table rows).
+        return
 
     had_prev = "document_grade" in episode
     prev_grade = episode.get("document_grade")
+
+    def _restore() -> None:
+        if had_prev:
+            episode["document_grade"] = prev_grade
+        else:
+            episode.pop("document_grade", None)
+        if not had_episode and not episode:
+            world_state.pop("episode", None)
+        elif had_episode and not isinstance(prev_episode, dict):
+            world_state["episode"] = prev_episode
+
     full_payload = dict(breakdown)
     episode["document_grade"] = full_payload
-    if _json_utf8_len(world_state) <= max_bytes:
+    ws_len = _json_utf8_len(world_state)
+    if ws_len is None:
+        _restore()
+        return
+    if ws_len <= max_bytes:
         return
 
     # Trim per-element detail first while keeping aggregate terms/gate/counts.
@@ -1229,29 +1250,28 @@ def _record_document_grade(
     compact_payload["elements_truncated"] = True
     compact_payload["elements_count"] = len(full_payload.get("elements") or ())
     episode["document_grade"] = compact_payload
-    if _json_utf8_len(world_state) <= max_bytes:
+    ws_len = _json_utf8_len(world_state)
+    if ws_len is None:
+        _restore()
+        return
+    if ws_len <= max_bytes:
         return
 
     # Fall back to a minimal truncation sentinel if world_state is near the 64 KiB ceiling.
+    full_bytes = _json_utf8_len(full_payload)
     sentinel = {
         "truncated": True,
-        "bytes": _json_utf8_len(full_payload),
+        "bytes": full_bytes if full_bytes is not None else 0,
         "total": full_payload.get("total"),
         "reward_version": full_payload.get("reward_version"),
     }
     episode["document_grade"] = sentinel
-    if _json_utf8_len(world_state) <= max_bytes:
+    ws_len = _json_utf8_len(world_state)
+    if ws_len is not None and ws_len <= max_bytes:
         return
 
-    # World state itself already exhausts the 64 KiB cap: restore cleanly without exceeding it.
-    if had_prev:
-        episode["document_grade"] = prev_grade
-    else:
-        episode.pop("document_grade", None)
-    if not had_episode and not episode:
-        world_state.pop("episode", None)
-    elif had_episode and not isinstance(prev_episode, dict):
-        world_state["episode"] = prev_episode
+    # World state itself already exhausts the 64 KiB cap or is non-serializable: restore cleanly.
+    _restore()
 
 
 def _evaluate_one_surface_spec(
@@ -1634,7 +1654,7 @@ def _evaluate_one_surface_spec(
                 "passed": False,
                 "measured": False,
                 "weight": weight,
-                "reason": f"document verifier error: {type(exc).__name__}: {exc}",
+                "reason": f"document verifier error: {type(exc).__name__}",
             }
         measured = bool(getattr(verdict, "measured", False))
         passed = bool(getattr(verdict, "passed", False)) if measured else False

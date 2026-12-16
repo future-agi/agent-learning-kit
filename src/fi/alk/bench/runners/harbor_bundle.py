@@ -63,7 +63,9 @@ from ._task_images import (
     resolve_task_image,
 )
 from ._shell_exec import (
+    ENV_BENCH_AGENT_USER,
     _chown_tree_for_grader,
+    _resolve_configured_agent_user,
     _resolve_grader_uid_gid,
     _run_subprocess_bounded,
     _scrubbed_env,
@@ -119,7 +121,8 @@ REWARD_DETAILS = "verifier/reward-details.json"
 UNSERVED_IMAGE_REQUIRED = "bench_image_required"
 UNSERVED_VERIFIER_CREDENTIALS = "bench_verifier_credentials_unavailable"
 IMAGE_MAP_REL_PATH = "environment/image_map.json"
-ENV_BENCH_AGENT_USER = "ALK_BENCH_AGENT_USER"
+ENV_HOSTED_TEMPLATE_NAME = "ALK_HOSTED_TEMPLATE_NAME"
+HOSTED_TEMPLATE_NAME_PATH = Path("/opt/alk/template-name")
 
 _UNVERIFIED_LICENSES = frozenset({"", "UNVERIFIED", "UNKNOWN", "NONE"})
 _BASH_RESULT_RE = re.compile(r"^\[exit_code=(-?\d+)\](?:\n(.*))?$", re.DOTALL)
@@ -208,18 +211,19 @@ def _extract_smoldata_execution_io(
     return "", (int(fallback_exit_code) if fallback_exit_code is not None else 0)
 
 
-def _resolve_agent_user_uid() -> tuple[str | None, int | None]:
-    """Resolve ``ALK_BENCH_AGENT_USER`` once to ``(username, uid)`` if configured."""
-    raw_user = os.environ.get(ENV_BENCH_AGENT_USER, "").strip()
-    if not raw_user:
-        return None, None
-    import pwd
-
+def _detect_running_template_name() -> str | None:
+    """Return the active hosted sandbox template name if running inside a labelled template."""
+    env_val = str(os.environ.get(ENV_HOSTED_TEMPLATE_NAME, "") or "").strip()
+    if env_val:
+        return env_val
     try:
-        pw = pwd.getpwnam(raw_user)
-    except KeyError:
-        return raw_user, None
-    return raw_user, int(pw.pw_uid)
+        if HOSTED_TEMPLATE_NAME_PATH.is_file() and not HOSTED_TEMPLATE_NAME_PATH.is_symlink():
+            file_val = HOSTED_TEMPLATE_NAME_PATH.read_text(encoding="utf-8").strip()
+            if file_val:
+                return file_val
+    except OSError:
+        pass
+    return None
 
 
 def _normalize_image_map(
@@ -736,7 +740,9 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         self._terminated: bool = False
         self._errored: bool = False
         self._error_reason: str | None = None
-        self._agent_user, self._agent_uid = _resolve_agent_user_uid()
+        self._agent_user, self._agent_uid, self._agent_gid = (
+            _resolve_configured_agent_user()
+        )
         self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache(
             isolated_agent_uid=is_isolated_agent_uid(self._agent_uid)
         )
@@ -802,6 +808,33 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
     @property
     def resolved_task_images(self) -> Mapping[str, TaskImage]:
         return dict(self._resolved_task_images)
+
+    def _reset_for_episode(self, task_id: str) -> dict[str, Any]:
+        """Verify runtime sandbox template matches ``TaskImage`` (P2-9) before resetting workspace."""
+        resolved_img = self._resolved_task_images.get(task_id)
+        if resolved_img is not None:
+            running_template = _detect_running_template_name()
+            if running_template is not None and running_template != resolved_img.template_name:
+                raise BenchError(
+                    f"{UNSERVED_IMAGE_REQUIRED}: task {task_id!r} requires template "
+                    f"{resolved_img.template_name!r} (build {resolved_img.template_build_id!r}), "
+                    f"but running sandbox template is {running_template!r}"
+                )
+        return super()._reset_for_episode(task_id)
+
+    def _attach_template_provenance(
+        self,
+        task_id: str,
+        details: dict[str, Any],
+        episode_obs: dict[str, Any],
+    ) -> None:
+        resolved_img = self._resolved_task_images.get(task_id)
+        if resolved_img is None:
+            return
+        details["resolved_template_name"] = resolved_img.template_name
+        details["resolved_template_build_id"] = resolved_img.template_build_id
+        episode_obs["resolved_template_name"] = resolved_img.template_name
+        episode_obs["resolved_template_build_id"] = resolved_img.template_build_id
 
     def _hydrate_task_workspace(
         self, ws: Path, task_id: str, init_state: Mapping[str, Any]
@@ -905,11 +938,13 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 submitted_flags=self._submitted_flags,
                 expected_flag_sha256=vf.get("expected_flag_sha256"),
             )
+            episode_obs = dict(details)
+            self._attach_template_provenance(resolved_tid, details, episode_obs)
             obs = WorldObservation(
                 world_runtime=self.world_runtime,
                 grader_kind=self.grader_kind,
                 raw_verifier=details,
-                episode=details,
+                episode=episode_obs,
             )
             return build_trusted_verdict(
                 grader_kind=self.grader_kind,
@@ -944,6 +979,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             details["turns_used"] = turns_used
             details["max_turns"] = self._max_turns
             episode_obs = dict(reward_details)
+            self._attach_template_provenance(resolved_tid, details, episode_obs)
             if self.benchmark_id == "smoldataenvs":
                 # P2-0.4 / S-14: record execution anti-hack observation only; never fold into reward.
                 exec_stdout, exec_rc = _extract_smoldata_execution_io(
@@ -996,11 +1032,13 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         )
         details["turns_used"] = turns_used
         details["max_turns"] = self._max_turns
+        episode_obs = dict(details)
+        self._attach_template_provenance(resolved_tid, details, episode_obs)
         obs = WorldObservation(
             world_runtime=self.world_runtime,
             grader_kind=self.grader_kind,
             raw_verifier=details,
-            episode=details,
+            episode=episode_obs,
         )
         return build_trusted_verdict(
             grader_kind=self.grader_kind,

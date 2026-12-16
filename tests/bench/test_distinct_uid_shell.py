@@ -426,3 +426,98 @@ def test_resolve_user_uid_gid_uses_pwd_getpwnam(monkeypatch: pytest.MonkeyPatch)
         lambda name: SimpleNamespace(pw_uid=2100, pw_gid=2100) if name == "svc-agent-0" else (_ for _ in ()).throw(KeyError(name)),
     )
     assert _resolve_user_uid_gid("svc-agent-0") == (2100, 2100)
+
+
+def test_harbor_bundle_distinct_agent_user_sets_uid_gid_chowns_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2: HarborBundleTaskRunner uses _resolve_configured_agent_user, sets uid+gid, chowns, and fails closed."""
+    from fi.alk.bench.runners import harbor_bundle as hb_mod
+    from fi.alk.bench.runners.harbor_bundle import HarborBundleTaskRunner
+
+    # Build a minimal Harbor task directory
+    tdir = tmp_path / "suite" / "h-uid-1"
+    (tdir / "environment").mkdir(parents=True)
+    (tdir / "tests").mkdir(parents=True)
+    (tdir / "task.toml").write_text(
+        'schema_version = "1.4"\n[task]\nname = "demo/h-uid-1"\n', encoding="utf-8"
+    )
+    (tdir / "instruction.md").write_text("Verify Harbor UID isolation.\n", encoding="utf-8")
+    (tdir / "environment" / "app.txt").write_text("hello\n", encoding="utf-8")
+    (tdir / "tests" / "test.sh").write_text(
+        "#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n", encoding="utf-8"
+    )
+
+    # No duplicate _resolve_agent_user_uid helper in harbor_bundle
+    assert not hasattr(hb_mod, "_resolve_agent_user_uid")
+    assert hb_mod.ENV_BENCH_AGENT_USER is ENV_BENCH_AGENT_USER
+
+    # Unknown ALK_BENCH_AGENT_USER fails closed with BenchError (never returns (user, None))
+    monkeypatch.setattr(
+        se_mod,
+        "_resolve_user_uid_gid",
+        lambda u: (_ for _ in ()).throw(KeyError(u)),
+    )
+    monkeypatch.setenv(ENV_BENCH_AGENT_USER, "no-such-harbor-agent")
+    with pytest.raises(BenchError, match="ALK_BENCH_AGENT_USER"):
+        HarborBundleTaskRunner(
+            benchmark_id="custom-harbor-uid",
+            upstream_source_path=tmp_path / "suite",
+        )
+
+    # Configured distinct user sets all three (_agent_user, _agent_uid, _agent_gid),
+    # invokes workspace chown on reset + write_file, and passes run_as_user on bash.
+    agent_uid = os.getuid() + 101
+    agent_gid = os.getgid() + 101
+    monkeypatch.setenv(ENV_BENCH_AGENT_USER, "svc-agent-0")
+    monkeypatch.setattr(
+        se_mod,
+        "_resolve_user_uid_gid",
+        lambda u: (agent_uid, agent_gid) if u == "svc-agent-0" else (_ for _ in ()).throw(KeyError(u)),
+    )
+
+    chown_calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(
+        cs_mod,
+        "_chown_tree",
+        lambda root, uid, gid: chown_calls.append((Path(root), uid, gid)),
+    )
+
+    seen_run_as_users: list[str | None] = []
+    orig_run = cs_mod._run_subprocess_bounded
+
+    def _spy_run(argv: Any, **kwargs: Any) -> Any:
+        seen_run_as_users.append(kwargs.get("run_as_user"))
+        kwargs["run_as_user"] = None
+        return orig_run(argv, **kwargs)
+
+    monkeypatch.setattr(cs_mod, "_run_subprocess_bounded", _spy_run)
+
+    runner = HarborBundleTaskRunner(
+        benchmark_id="custom-harbor-uid",
+        upstream_source_path=tmp_path / "suite",
+    )
+    try:
+        assert runner._agent_user == "svc-agent-0"
+        assert runner._agent_uid == agent_uid
+        assert runner._agent_gid == agent_gid
+        assert runner._warm_cache.isolated_agent_uid is True
+        assert runner._warm_cache.enabled is True
+
+        runner.reset("h-uid-1")
+        ws = runner.workspace_dir
+        assert ws is not None
+        assert chown_calls[-1] == (ws, agent_uid, agent_gid)
+
+        bash_res = runner.call_tool("bash", {"command": "echo harbor-ok"})
+        assert bash_res["error"] is False
+        assert "harbor-ok" in bash_res["result"]
+        assert seen_run_as_users[-1] == "svc-agent-0"
+
+        chown_before_write = len(chown_calls)
+        wres = runner.call_tool("write_file", {"path": "out/result.txt", "content": "ok\n"})
+        assert wres["error"] is False
+        assert len(chown_calls) == chown_before_write + 1
+        assert chown_calls[-1] == (ws.resolve() / "out", agent_uid, agent_gid)
+    finally:
+        runner.close()

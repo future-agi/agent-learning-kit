@@ -13,9 +13,14 @@ and ``doc.py`` (Apache-2.0) with three deliberate engineering adaptations:
    decoded via Pillow, and when absent (unless ``require_render=True``) both attempt and
    reference are rendered through the same deterministic 256 px Pillow renderer so the visual
    term remains calibrated.
-3. **Fail-closed on every error path.** Missing/malformed document JSON, artifact SHA-256 or
-   size mismatch, path traversal, unreadable PNG render, missing/invalid reference, or non-finite
-   coordinates always return ``DocumentVerdict(measured=False, passed=False, score=None, ...)``.
+3. **Fail-closed on integrity/reference errors; measure agent faults as 0.0.** Missing/corrupt
+   sealed artifacts, SHA-256 or size mismatch, tampered in-memory vs sealed JSON, path traversal,
+   unreadable required renders, or invalid reference/spec configuration return
+   ``DocumentVerdict(measured=False, passed=False, score=None, ...)``. Schema/value faults inside
+   the agent's own sealed document (bad color string, unknown ``kind``, non-finite or out-of-range
+   coordinates, invalid element structure, or exceeding ``max_elements``) return
+   ``DocumentVerdict(measured=True, passed=False, score=0.0, reason="agent_document_invalid", ...)``
+   so an agent cannot turn its own failures into unmeasured/dropped samples.
    Additionally, native vector shape-to-shape pairs (used by ALK's Apache-2.0 fixtures) score on
    shape family + Lab fill similarity while cross-kind shape/image pairs preserve upstream's
    ``0.2`` penalty.
@@ -50,6 +55,8 @@ SUPPORTED_REWARD_VERSIONS = frozenset({"v1", "v2", "v3"})
 DEFAULT_PASS_THRESHOLD = 0.80
 MAX_ELEMENTS = 2000
 MAX_CANVAS_DIM = 10000.0
+MAX_ELEMENT_COORD = 1_000_000.0
+MAX_LINE_HEIGHT = 1000.0
 
 
 @dataclass(frozen=True)
@@ -436,9 +443,27 @@ class DocumentVerdict:
     score: float | None
     reason: str
     breakdown: Mapping[str, Any] = field(default_factory=dict)
+    operator_detail: str = ""
+
+
+class _ArtifactIntegrityError(ValueError):
+    """Internal error for artifact sealing, digest, size, or path-containment violations."""
 
 
 # --------------------------------------------------------------- validation
+
+
+def _strict_bool(
+    value: Any,
+    *,
+    field_name: str,
+    default: bool | None = None,
+) -> bool | None:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"non-boolean value for {field_name!r}")
 
 
 def _finite_float(
@@ -497,7 +522,10 @@ def _parse_crop(raw: Any) -> tuple[float, float, float, float] | None:
 def _parse_element(raw: Any, index: int, *, is_reference: bool) -> Element:
     if not isinstance(raw, Mapping):
         raise ValueError(f"element[{index}] must be an object")
-    kind = str(raw.get("kind") or "").strip().lower()
+    raw_kind = raw.get("kind")
+    if not isinstance(raw_kind, str):
+        raise ValueError(f"element[{index}] kind must be a string")
+    kind = raw_kind.strip().lower()
     if kind not in ("text", "image", "shape"):
         raise ValueError(f"element[{index}] has unsupported kind {kind!r}")
 
@@ -506,6 +534,13 @@ def _parse_element(raw: Any, index: int, *, is_reference: bool) -> Element:
     y = _finite_float(raw.get("y"), field_name="y", default=0.0)
     width = _finite_float(raw.get("width"), field_name="width")
     height = _finite_float(raw.get("height"), field_name="height")
+    if (
+        abs(x) > MAX_ELEMENT_COORD
+        or abs(y) > MAX_ELEMENT_COORD
+        or width > MAX_ELEMENT_COORD
+        or height > MAX_ELEMENT_COORD
+    ):
+        raise ValueError(f"element[{index}] coordinates or dimensions exceed limit")
     shape_type = str(raw.get("shape") or "rect").strip().lower() if kind == "shape" else ""
 
     if width < 0.0 or height < 0.0:
@@ -521,9 +556,9 @@ def _parse_element(raw: Any, index: int, *, is_reference: bool) -> Element:
     if opacity < 0.0 or opacity > 1.0:
         raise ValueError(f"element[{index}] opacity out of range [0, 1]")
 
-    visible = bool(raw.get("visible", True))
-    flip_x = bool(raw.get("flip_x", False))
-    flip_y = bool(raw.get("flip_y", False))
+    visible = bool(_strict_bool(raw.get("visible"), field_name="visible", default=True))
+    flip_x = bool(_strict_bool(raw.get("flip_x"), field_name="flip_x", default=False))
+    flip_y = bool(_strict_bool(raw.get("flip_y"), field_name="flip_y", default=False))
 
     crop = _parse_crop(raw.get("crop"))
     if kind != "image" and crop is not None:
@@ -556,23 +591,25 @@ def _parse_element(raw: Any, index: int, *, is_reference: bool) -> Element:
         font_family = str(raw.get("font_family") or "")
         raw_fs = raw.get("font_size")
         font_size = _finite_float(raw_fs, field_name="font_size", default=48.0)
-        if font_size <= 0.0:
-            raise ValueError(f"element[{index}] text font_size must be positive")
+        if font_size <= 0.0 or font_size > MAX_ELEMENT_COORD:
+            raise ValueError(f"element[{index}] text font_size out of range")
         # Support both upstream `color` and ALK `alk.design-document.v1` `fill` on text elements.
         raw_color = raw.get("color")
         if raw_color is None or raw_color == "":
             raw_color = raw.get("fill")
         color = _parse_optional_color(raw_color, default="#000000")
-        bold = bool(raw.get("bold", False))
-        italic = bool(raw.get("italic", False))
+        bold = bool(_strict_bool(raw.get("bold"), field_name="bold", default=False))
+        italic = bool(_strict_bool(raw.get("italic"), field_name="italic", default=False))
         align = str(raw.get("align") or "left").strip().lower()
         line_height = _finite_float(raw.get("line_height"), field_name="line_height", default=1.0)
-        if line_height <= 0.0:
-            raise ValueError(f"element[{index}] line_height must be positive")
+        if line_height <= 0.0 or line_height > MAX_LINE_HEIGHT:
+            raise ValueError(f"element[{index}] line_height out of range")
         letter_spacing = _finite_float(
             raw.get("letter_spacing"), field_name="letter_spacing", default=0.0
         )
-        uppercase = bool(raw.get("uppercase", False))
+        if abs(letter_spacing) > MAX_ELEMENT_COORD:
+            raise ValueError(f"element[{index}] letter_spacing out of range")
+        uppercase = bool(_strict_bool(raw.get("uppercase"), field_name="uppercase", default=False))
         raw_runs = raw.get("runs")
         if raw_runs is not None:
             if not isinstance(raw_runs, Sequence) or isinstance(raw_runs, (str, bytes)):
@@ -583,8 +620,8 @@ def _parse_element(raw: Any, index: int, *, is_reference: bool) -> Element:
                     raise ValueError(f"element[{index}].runs[{r_idx}] must be an object")
                 r_text = str(r.get("text") or "")
                 r_color = _parse_optional_color(r.get("color"), default="") or None
-                r_bold = None if r.get("bold") is None else bool(r.get("bold"))
-                r_italic = None if r.get("italic") is None else bool(r.get("italic"))
+                r_bold = _strict_bool(r.get("bold"), field_name="runs.bold", default=None)
+                r_italic = _strict_bool(r.get("italic"), field_name="runs.italic", default=None)
                 parsed_runs.append(
                     TextRun(text=r_text, color=r_color, bold=r_bold, italic=r_italic)
                 )
@@ -1152,11 +1189,17 @@ def _render_doc_rgb(
                 draw.text((x0, y0), text_val, fill=t_rgba)
                 # Draw a soft underline/block proxy scaled to font_size so 256px SSIM responds
                 # to text placement and color even when default bitmap glyph size is small.
+                # Clamp to canvas bounds and skip fully off-canvas text bars (same as shapes).
                 bar_h = max(1, round(el.font_size * sy * 0.35))
-                draw.rectangle(
-                    [x0, y0, min(img_w, x1), min(img_h, y0 + bar_h)],
-                    fill=(tr, tg, tb, round(ta * alpha_mul * 180)),
-                )
+                bar_x0 = max(0, min(img_w, x0))
+                bar_y0 = max(0, min(img_h, y0))
+                bar_x1 = max(0, min(img_w, x1))
+                bar_y1 = max(0, min(img_h, y0 + bar_h))
+                if bar_x0 < bar_x1 and bar_y0 < bar_y1:
+                    draw.rectangle(
+                        [bar_x0, bar_y0, bar_x1, bar_y1],
+                        fill=(tr, tg, tb, round(ta * alpha_mul * 180)),
+                    )
 
         if abs(el.angle) > 0.01:
             cx = (x0 + x1) / 2.0
@@ -1381,13 +1424,25 @@ def grade_documents(
 # --------------------------------------------------------- artifact verification
 
 
-def _unmeasured(reason: str) -> DocumentVerdict:
+def _unmeasured(reason: str, *, operator_detail: str = "") -> DocumentVerdict:
     return DocumentVerdict(
         measured=False,
         passed=False,
         score=None,
         reason=reason,
         breakdown={},
+        operator_detail=operator_detail,
+    )
+
+
+def _agent_invalid(*, operator_detail: str = "") -> DocumentVerdict:
+    return DocumentVerdict(
+        measured=True,
+        passed=False,
+        score=0.0,
+        reason="agent_document_invalid",
+        breakdown={"error": "agent_document_invalid"},
+        operator_detail=operator_detail,
     )
 
 
@@ -1398,32 +1453,33 @@ def _read_verified_artifact(
     max_bytes: int,
 ) -> bytes:
     """Resolve, size-check, and SHA-256 verify a single sealed ``ArtifactFile``."""
-    role = str(getattr(art_file, "role", "") or "unknown")
+    raw_role = str(getattr(art_file, "role", "") or "unknown").strip().lower()
+    role = raw_role if raw_role in ("document", "render", "final_screen", "native_svg") else "artifact"
     rel_path = str(getattr(art_file, "path", "") or "").strip()
     expected_sha = str(getattr(art_file, "sha256", "") or "").strip().lower()
     expected_size = getattr(art_file, "size", None)
     if not rel_path:
-        raise ValueError(f"artifact path missing for role={role}")
+        raise _ArtifactIntegrityError(f"artifact path missing for role={role}")
     if not expected_sha or len(expected_sha) != 64:
-        raise ValueError(f"artifact digest missing for role={role}")
+        raise _ArtifactIntegrityError(f"artifact digest missing for role={role}")
 
     root_resolved = root.resolve()
     target = (root_resolved / rel_path).resolve()
     try:
         target.relative_to(root_resolved)
     except ValueError as exc:
-        raise ValueError(f"artifact path escapes root for role={role}") from exc
+        raise _ArtifactIntegrityError(f"artifact path escapes root for role={role}") from exc
     if not target.is_file():
-        raise ValueError(f"artifact file missing for role={role}")
+        raise _ArtifactIntegrityError(f"artifact file missing for role={role}")
 
     data = target.read_bytes()
     if len(data) > max_bytes:
-        raise ValueError(f"artifact exceeds byte cap for role={role}")
+        raise _ArtifactIntegrityError(f"artifact exceeds byte cap for role={role}")
     if expected_size is not None and int(expected_size) != len(data):
-        raise ValueError(f"artifact size mismatch for role={role}")
+        raise _ArtifactIntegrityError(f"artifact size mismatch for role={role}")
     actual_sha = hashlib.sha256(data).hexdigest()
     if actual_sha != expected_sha:
-        raise ValueError(f"artifact digest mismatch for role={role}")
+        raise _ArtifactIntegrityError(f"artifact digest mismatch for role={role}")
     return data
 
 
@@ -1478,15 +1534,21 @@ def verify_document(
             spec_map.get("mode") or reference.get("mode") or "reference"
         ).strip().lower()
         if mode not in CONFIGS:
-            return _unmeasured(f"unsupported scoring mode: {mode!r}")
+            return _unmeasured("unsupported scoring mode", operator_detail=f"mode={mode!r}")
 
         raw_version = spec_map.get("reward_version")
         if raw_version is None:
             raw_version = reference.get("reward_version", DEFAULT_REWARD_VERSION)
-        reward_version_label, _ = _resolve_reward_version(raw_version)
+        try:
+            reward_version_label, _ = _resolve_reward_version(raw_version)
+        except ValueError as exc:
+            return _unmeasured("unsupported reward_version", operator_detail=str(exc))
 
         raw_threshold = spec_map.get("pass_threshold", DEFAULT_PASS_THRESHOLD)
-        pass_threshold = _finite_float(raw_threshold, field_name="pass_threshold")
+        try:
+            pass_threshold = _finite_float(raw_threshold, field_name="pass_threshold")
+        except ValueError as exc:
+            return _unmeasured("invalid pass_threshold", operator_detail=str(exc))
         if pass_threshold <= 0.0 or pass_threshold > 1.0:
             return _unmeasured("pass_threshold must be in (0, 1]")
 
@@ -1494,13 +1556,39 @@ def verify_document(
         if isinstance(raw_max_elements, bool) or not isinstance(raw_max_elements, int) or raw_max_elements < 1:
             return _unmeasured("invalid max_elements")
 
-        allow_empty_ref = bool(spec_map.get("allow_empty_reference", False))
-        target_doc = parse_document(
-            reference,
-            is_reference=True,
-            max_elements=raw_max_elements,
-            allow_empty_reference=allow_empty_ref,
-        )
+        try:
+            allow_empty_ref = bool(
+                _strict_bool(
+                    spec_map.get("allow_empty_reference"),
+                    field_name="allow_empty_reference",
+                    default=False,
+                )
+            )
+            require_render = bool(
+                _strict_bool(
+                    spec_map.get("require_render"),
+                    field_name="require_render",
+                    default=False,
+                )
+            )
+        except ValueError as exc:
+            return _unmeasured(
+                f"invalid document verifier spec: {type(exc).__name__}",
+                operator_detail=str(exc),
+            )
+
+        try:
+            target_doc = parse_document(
+                reference,
+                is_reference=True,
+                max_elements=raw_max_elements,
+                allow_empty_reference=allow_empty_ref,
+            )
+        except (TypeError, ValueError) as exc:
+            return _unmeasured(
+                f"invalid reference document: {type(exc).__name__}",
+                operator_detail=str(exc),
+            )
 
         # Inspect sealed artifact files (verify SHA-256 + size + path containment).
         files = tuple(getattr(artifacts, "files", ()) or ())
@@ -1511,38 +1599,51 @@ def verify_document(
         render_file = next((f for f in files if getattr(f, "role", None) == "render"), None)
 
         in_memory_doc = getattr(artifacts, "document", None)
-        raw_attempt_doc: Mapping[str, Any] | None = None
-
-        if doc_file is not None:
-            if root_path is None:
-                return _unmeasured("artifact root missing for sealed document")
+        if doc_file is None:
+            return _unmeasured("sealed document artifact missing")
+        if root_path is None:
+            return _unmeasured("artifact root missing for sealed document")
+        try:
             doc_bytes = _read_verified_artifact(
                 root_path, doc_file, max_bytes=MAX_DOCUMENT_BYTES
             )
+        except _ArtifactIntegrityError as exc:
+            return _unmeasured(str(exc))
+
+        try:
+            parsed_disk = json.loads(doc_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return _unmeasured(
+                f"malformed document JSON: {type(exc).__name__}",
+                operator_detail=str(exc),
+            )
+        if not isinstance(parsed_disk, Mapping):
+            return _agent_invalid(operator_detail="sealed document JSON must be an object")
+        if in_memory_doc is not None:
+            if not isinstance(in_memory_doc, Mapping):
+                return _unmeasured("in-memory document payload malformed")
             try:
-                parsed_disk = json.loads(doc_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                return _unmeasured(f"malformed document JSON: {type(exc).__name__}")
-            if not isinstance(parsed_disk, Mapping):
-                return _unmeasured("sealed document JSON must be an object")
-            if in_memory_doc is not None:
-                if not isinstance(in_memory_doc, Mapping):
-                    return _unmeasured("in-memory document payload malformed")
                 disk_canon = json.dumps(parsed_disk, sort_keys=True, separators=(",", ":"))
                 mem_canon = json.dumps(in_memory_doc, sort_keys=True, separators=(",", ":"))
-                if disk_canon != mem_canon:
-                    return _unmeasured("document payload does not match sealed document digest")
-            raw_attempt_doc = parsed_disk
-        else:
-            if not isinstance(in_memory_doc, Mapping):
-                return _unmeasured("submitted document missing or malformed")
-            raw_attempt_doc = in_memory_doc
+            except (TypeError, ValueError) as exc:
+                return _unmeasured(
+                    f"in-memory document serialization failed: {type(exc).__name__}",
+                    operator_detail=str(exc),
+                )
+            if disk_canon != mem_canon:
+                return _unmeasured("document payload does not match sealed document digest")
+        raw_attempt_doc = parsed_disk
 
-        attempt_doc = parse_document(
-            raw_attempt_doc,
-            is_reference=False,
-            max_elements=raw_max_elements,
-        )
+        # Faults in the agent's own sealed document are measured failures (score=0.0),
+        # NEVER unmeasured/dropped infrastructure errors (P1-1 / INV-1).
+        try:
+            attempt_doc = parse_document(
+                raw_attempt_doc,
+                is_reference=False,
+                max_elements=raw_max_elements,
+            )
+        except (TypeError, ValueError) as exc:
+            return _agent_invalid(operator_detail=f"{type(exc).__name__}: {exc}")
 
         # Visual render preparation (always verify render file if present!).
         cfg = CONFIGS[mode]
@@ -1554,27 +1655,41 @@ def verify_document(
         blank_pixels: np.ndarray | None = None
         render_source = "none"
 
-        require_render = bool(spec_map.get("require_render", False))
         render_bytes: bytes | None = None
         if render_file is not None:
             if root_path is None:
                 return _unmeasured("artifact root missing for sealed render")
-            render_bytes = _read_verified_artifact(
-                root_path, render_file, max_bytes=MAX_PNG_BYTES
-            )
+            try:
+                render_bytes = _read_verified_artifact(
+                    root_path, render_file, max_bytes=MAX_PNG_BYTES
+                )
+            except _ArtifactIntegrityError as exc:
+                return _unmeasured(str(exc))
             try:
                 attempt_pixels = _decode_png_rgb(render_bytes, size=render_size)
             except Exception as exc:  # noqa: BLE001
-                return _unmeasured(f"unreadable render artifact: {type(exc).__name__}")
+                return _unmeasured(
+                    f"unreadable render artifact: {type(exc).__name__}",
+                    operator_detail=str(exc),
+                )
         elif require_render:
             return _unmeasured("required render artifact missing")
 
-        target_png_bytes = _load_target_png_bytes(spec_map, reference)
+        try:
+            target_png_bytes = _load_target_png_bytes(spec_map, reference)
+        except ValueError as exc:
+            return _unmeasured(
+                f"invalid target render: {type(exc).__name__}",
+                operator_detail=str(exc),
+            )
         if target_png_bytes is not None:
             try:
                 target_pixels = _decode_png_rgb(target_png_bytes, size=render_size)
             except Exception as exc:  # noqa: BLE001
-                return _unmeasured(f"unreadable target render: {type(exc).__name__}")
+                return _unmeasured(
+                    f"unreadable target render: {type(exc).__name__}",
+                    operator_detail=str(exc),
+                )
 
         if attempt_pixels is not None and target_pixels is not None:
             blank_pixels = _blank_rgb(target_doc.background, size=render_size)
@@ -1628,7 +1743,10 @@ def verify_document(
             breakdown=breakdown,
         )
     except Exception as exc:  # noqa: BLE001
-        return _unmeasured(f"document verification failed: {type(exc).__name__}: {exc}")
+        return _unmeasured(
+            f"document verification failed: {type(exc).__name__}",
+            operator_detail=f"{type(exc).__name__}: {exc}",
+        )
 
 
 __all__ = [

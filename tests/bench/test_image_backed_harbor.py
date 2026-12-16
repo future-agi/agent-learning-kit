@@ -29,8 +29,10 @@ from fi.alk.bench.runners._task_images import (
     parse_required_image,
     resolve_task_image,
 )
+from fi.alk.bench.runners import harbor_bundle as hb_mod
 from fi.alk.bench.runners.harbor_bundle import (
     ENV_BENCH_AGENT_USER,
+    ENV_HOSTED_TEMPLATE_NAME,
     IMAGE_MAP_REL_PATH,
     SMOLDATAENVS_MIT_UPSTREAM_LICENSE,
     UNSERVED_IMAGE_REQUIRED,
@@ -421,15 +423,77 @@ def test_harbor_bundle_activates_warm_cache_under_distinct_agent_uid(
         r_iso.close()
 
 
-# --- Dockerfile.lean4 pins & no-OAI check --------------------------------------------
+# --- P2-9: Runtime template verification & provenance recording ----------------------
+
+
+def test_harbor_runtime_template_verification_and_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-9: mismatch between running template and TaskImage refuses with bench_image_required; match records provenance."""
+    suite_dir = tmp_path / "suite"
+    _write_harbor_task(
+        suite_dir,
+        "lean-task-1",
+        toml_body=(
+            'schema_version = "1.4"\n'
+            "[environment]\n"
+            f'docker_image = "{_LEAN4_PINNED}"\n'
+        ),
+        test_sh="#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n",
+    )
+    runner = HarborBundleTaskRunner(
+        benchmark_id="openai-math-test",
+        upstream_source_path=suite_dir,
+        image_map={
+            _LEAN4_PINNED: {
+                "template_name": "alk-lean4-mathlib-v1",
+                "template_build_id": "build-lean4-abc",
+            }
+        },
+    )
+    try:
+        # 1. Mismatch via ALK_HOSTED_TEMPLATE_NAME -> refuses with BenchError(bench_image_required)
+        monkeypatch.setenv(ENV_HOSTED_TEMPLATE_NAME, "alk-hosted-default")
+        with pytest.raises(BenchError, match=UNSERVED_IMAGE_REQUIRED):
+            runner.open_episode("lean-task-1")
+
+        # 2. Mismatch via /opt/alk/template-name file when env var unset -> refuses too
+        monkeypatch.delenv(ENV_HOSTED_TEMPLATE_NAME, raising=False)
+        tpl_file = tmp_path / "template-name"
+        tpl_file.write_text("alk-hosted-default\n", encoding="utf-8")
+        monkeypatch.setattr(hb_mod, "HOSTED_TEMPLATE_NAME_PATH", tpl_file)
+        with pytest.raises(BenchError, match=UNSERVED_IMAGE_REQUIRED):
+            runner.open_episode("lean-task-1")
+
+        # 3. Matching template -> runs, grades, and records template provenance in verdict
+        monkeypatch.setenv(ENV_HOSTED_TEMPLATE_NAME, "alk-lean4-mathlib-v1")
+        ep = runner.open_episode("lean-task-1")
+        verdict = ep.grade()
+        ep.close()
+        assert verdict["passed"] is True
+        assert verdict["reward"] == 1.0
+        assert verdict["details"]["resolved_template_name"] == "alk-lean4-mathlib-v1"
+        assert verdict["details"]["resolved_template_build_id"] == "build-lean4-abc"
+        ep_prov = verdict["world_state"]["episode"]
+        assert ep_prov["resolved_template_name"] == "alk-lean4-mathlib-v1"
+        assert ep_prov["resolved_template_build_id"] == "build-lean4-abc"
+    finally:
+        runner.close()
+
+
+# --- Dockerfile.lean4 pins, buildability & no-OAI check ------------------------------
 
 
 def test_dockerfile_lean4_pins_and_excludes_oai_reference_proofs() -> None:
+    import re
+    import subprocess
+
     df_path = _REPO_ROOT / "docker" / "Dockerfile.lean4"
     assert df_path.is_file()
     text = df_path.read_text(encoding="utf-8")
     for required in (
         "FROM ubuntu:24.04",
+        'SHELL ["/bin/bash", "-o", "pipefail", "-c"]',
         "leanprover/lean4:v4.34.1",
         "d13f23b723b8a846827a245b89c10fc7d3f11612",
         "d03acab154d269c06e60e4de7e4cc85deebff94b",
@@ -440,6 +504,65 @@ def test_dockerfile_lean4_pins_and_excludes_oai_reference_proofs() -> None:
         "test ! -e lean/OAI",
     ):
         assert required in text, f"Dockerfile.lean4 missing required pin/guard: {required!r}"
+
+    # SHELL directive must appear immediately after FROM ubuntu:24.04 so pipefail works in bash
+    assert 'FROM ubuntu:24.04\nSHELL ["/bin/bash", "-o", "pipefail", "-c"]' in text
+    assert "python3 -c " not in text, "Use a heredoc instead of fragile inline python3 -c"
+
+    # Extract and ast.parse every embedded Python heredoc (COPY <<'EOF' *.py and python3 - <<'PY')
+    py_blocks: list[tuple[str, str]] = []
+    for match in re.finditer(
+        r"COPY <<'([A-Z0-9_]+)'\s+(\S+\.py)\n(.*?)\n\1(?:\n|$)",
+        text,
+        re.DOTALL,
+    ):
+        py_blocks.append((match.group(2), match.group(3)))
+    for idx, match in enumerate(
+        re.finditer(
+            r"python3\s+-\s+<<'([A-Z0-9_]+)'\n(.*?)\n\1(?:\n|$)",
+            text,
+            re.DOTALL,
+        )
+    ):
+        py_blocks.append((f"python3_heredoc_{idx}", match.group(2)))
+
+    assert len(py_blocks) >= 2, f"Expected >=2 embedded Python blocks, found {[b[0] for b in py_blocks]}"
+    for label, src in py_blocks:
+        ast.parse(src, filename=label)
+
+    # Validate embedded lake-manifest.json is valid JSON
+    json_match = re.search(
+        r"COPY <<'([A-Z0-9_]+)'\s+/opt/build/lake-manifest\.json\n(.*?)\n\1(?:\n|$)",
+        text,
+        re.DOTALL,
+    )
+    assert json_match is not None
+    manifest = json.loads(json_match.group(2))
+    assert any(p["name"] == "mathlib" for p in manifest["packages"])
+
+    # Validate embedded bash heredocs (fetch_mathlib.sh + RUN <<'EOF') pass `bash -n`
+    sh_blocks: list[tuple[str, str]] = []
+    for match in re.finditer(
+        r"COPY <<'([A-Z0-9_]+)'\s+(\S+\.sh)\n(.*?)\n\1(?:\n|$)",
+        text,
+        re.DOTALL,
+    ):
+        sh_blocks.append((match.group(2), match.group(3)))
+    for idx, match in enumerate(
+        re.finditer(r"^RUN <<'([A-Z0-9_]+)'\n(.*?)\n\1(?:\n|$)", text, re.DOTALL | re.MULTILINE)
+    ):
+        sh_blocks.append((f"RUN_heredoc_{idx}", match.group(2)))
+
+    assert len(sh_blocks) >= 2, f"Expected >=2 embedded bash blocks, found {[b[0] for b in sh_blocks]}"
+    for label, script in sh_blocks:
+        proc = subprocess.run(
+            ["bash", "-n"],
+            input=script,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"bash -n failed for {label}: {proc.stderr}"
 
 
 # --- INV-6 AST scan: no runner invokes docker & src/ never imports mimo_to_harbor ----

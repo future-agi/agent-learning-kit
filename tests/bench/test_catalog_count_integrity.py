@@ -11,6 +11,7 @@ import pytest
 from fi.alk.bench._errors import BenchError
 from fi.alk.bench.public_benchmarks import (
     _LEGACY_TEST_ONLY_TOTAL_IDS,
+    _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS,
     BenchmarkSplits,
     BenchmarkSpec,
     export_public_benchmark_catalog,
@@ -55,13 +56,24 @@ def test_catalog_backed_counts_and_export_guard() -> None:
             assert spec.access_note and spec.access_note.strip(), (
                 f"{spec.id!r} with access_status={spec.access_status!r} must have non-empty access_note"
             )
-        if spec.id in _LEGACY_TEST_ONLY_TOTAL_IDS:
+        if spec.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS or spec.id in _LEGACY_TEST_ONLY_TOTAL_IDS:
             assert len(spec.task_ids()) == spec.upstream_total_tasks
         else:
             assert len(spec.task_ids()) + len(spec.train_task_ids()) <= spec.upstream_total_tasks, (
                 f"{spec.id!r}: task_ids ({len(spec.task_ids())}) + train_task_ids "
                 f"({len(spec.train_task_ids())}) > upstream_total_tasks ({spec.upstream_total_tasks})"
             )
+
+    # P2-5: legacy Phase 1 benchmarks must NOT silently shrink their held-out task_ids() counts
+    for legacy_id, expected_count in (
+        ("tau2-bench-retail", 114),
+        ("tau2-bench-airline", 50),
+        ("toolbench-g1-g3", 180),
+        ("reasoning-core-symbolic", 200),
+        ("endless-terminals", 100),
+        ("swe-rebench-v2", 300),
+    ):
+        assert len(get_public_benchmark(legacy_id).task_ids()) == expected_count, legacy_id
 
     exported = export_public_benchmark_catalog()
     assert exported["schema_version"] == "futureagi.public-benchmark-catalog.v1"
@@ -161,6 +173,8 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert portsim.upstream_total_tasks == 1100
     assert portsim.default_splits == BenchmarkSplits(train=1050, test=50)
     assert portsim.category == "operations"
+    assert portsim.license == "CC-BY-SA-4.0"
+    assert "CC-BY-SA-4.0" in portsim.access_label
 
     airops = get_public_benchmark("airops")
     assert airops.upstream == "huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv"
@@ -171,6 +185,8 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert retro.upstream == "huggingface.co/datasets/LiteFold/RetroEnv-Curated"
     assert retro.upstream_total_tasks == 13800
     assert retro.default_splits == BenchmarkSplits(train=13200, test=600)
+    assert retro.license == "CC-BY-4.0"
+    assert "CC-BY-4.0" in retro.access_label
 
     smol = get_public_benchmark("smoldataenvs")
     assert smol.upstream == "huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train"

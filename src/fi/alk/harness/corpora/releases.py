@@ -55,6 +55,7 @@ from .storage import (
 )
 from .verdict import (
     PredictionRecord,
+    RewardUnit,
     Verifier,
     error_unit_for,
     exact_match,
@@ -119,6 +120,7 @@ class _CorpusDoor:
         snapshot: str,
         image_size: tuple[int, int] | None,
         raw_panorama: bytes | None = None,
+        reward_unit: RewardUnit = "script",
     ) -> None:
         self.task = task
         self.handle = handle
@@ -129,6 +131,7 @@ class _CorpusDoor:
         self.snapshot = snapshot
         self.image_size = image_size
         self._raw_panorama = raw_panorama
+        self.reward_unit: RewardUnit = reward_unit
         self.log = _CorpusActionLog()
         self.episode_log_snapshot: dict[str, Any] | None = None
 
@@ -441,6 +444,7 @@ class CorpusReleases(Served):
                 snapshot=rel.document.snapshot,
                 image_size=img_size,
                 raw_panorama=raw_media if rel.adapter.name == "street_geolocation" else None,
+                reward_unit=rel.suite.corpus.reward_unit,
             )
             return Episode(
                 episode_id=uuid.uuid4().hex,
@@ -476,9 +480,20 @@ class CorpusReleases(Served):
             )
             reference = {"lat": reference["lat"], "lon": reference["lon"]}
 
-        err_unit = task.metadata.get("error_unit")
-        if err_unit not in ("cer", "wer"):
-            err_unit = error_unit_for(task.language) if task.family == "transcription" else None
+        reward_unit = door.reward_unit
+        if task.family == "transcription":
+            if reward_unit == "cer":
+                err_unit: str | None = error_unit_for(task.language, reward_unit=reward_unit)
+            else:
+                raw_unit = task.metadata.get("error_unit")
+                err_unit = (
+                    raw_unit
+                    if raw_unit in ("cer", "wer")
+                    else error_unit_for(task.language, reward_unit=reward_unit)
+                )
+        else:
+            raw_unit = task.metadata.get("error_unit")
+            err_unit = raw_unit if raw_unit in ("cer", "wer") else None
         norm = str(task.metadata.get("normalization") or "nfc-whitespace.v1")
 
         record = PredictionRecord(
@@ -489,7 +504,8 @@ class CorpusReleases(Served):
             answer=str(episode.answer or ""),
             kind=answer_row.kind,  # type: ignore[arg-type]
             reference=reference,
-            error_unit=err_unit,
+            error_unit=err_unit,  # type: ignore[arg-type]
+            reward_unit=reward_unit,
             normalization=norm,
             image_size=door.image_size,
             metadata={"split": task.split},

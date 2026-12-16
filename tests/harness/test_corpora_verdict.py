@@ -232,3 +232,130 @@ def test_corpus_summary_reward_unit_manifest_roundtrip(tmp_path: Path) -> None:
 
     loaded_suite, _, _ = load_corpus_suite(suite_dir, verify_hosted_license=True)
     assert loaded_suite.corpus.reward_unit == "cer"
+
+
+def test_corpus_releases_threads_reward_unit_cer_into_kannada_grading(tmp_path: Path) -> None:
+    """P2-8: sealed reward_unit='cer' threads through CorpusReleases into PredictionRecord & Kannada CER grading."""
+    import json
+    import struct
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fi.alk.harness.corpora import CorpusAccess, CorpusReleases, index_corpus
+    from fi.alk.harness.corpora import manifest as manifest_mod
+    from fi.alk.harness.corpora import verdict as verdict_mod
+    from fi.alk.harness.terminal_verdict import Decision, Status
+
+    # Single source of truth for RewardUnit (no duplicate Literal definition in manifest.py)
+    assert manifest_mod.RewardUnit is verdict_mod.RewardUnit
+
+    # Build a minimal valid float32 WAV + Kannada (kn_in) FLEURS Parquet
+    sample_rate = 16000
+    n_frames = 8000
+    t = np.linspace(0.0, 0.5, n_frames, dtype=np.float32)
+    pcm = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype("<f4").tobytes()
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 3, 1, sample_rate, sample_rate * 4, 4, 32)
+    data_chunk = struct.pack("<4sI", b"data", len(pcm)) + pcm
+    wav_bytes = struct.pack("<4sI4s", b"RIFF", 4 + len(fmt) + len(data_chunk), b"WAVE") + fmt + data_chunk
+
+    ref_kn = "ಬೆಂಗಳೂರು ನಗರ"
+    pred_kn = "ಬೆಂಗಳೂರ ನಗರ"  # 1 character deleted in first word
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "row_key": "kn_in:test:1",
+                    "id": "1",
+                    "lang": "kn_in",
+                    "split": "test",
+                    "transcription": ref_kn,
+                    "raw_transcription": ref_kn,
+                    "translation": "",
+                    "target_lang": "",
+                    "num_samples": n_frames,
+                    "sample_rate": sample_rate,
+                    "audio": wav_bytes,
+                }
+            ]
+        ),
+        src_dir / "fleurs_kn.parquet",
+    )
+
+    idx_dir = tmp_path / "idx"
+    adapter = get_adapter("fleurs")
+    report = index_corpus(adapter, src_dir, idx_dir)
+    doc = report.document
+    assert report.total_tasks >= 1
+
+    env_dir = tmp_path / "env"
+    env_dir.mkdir()
+    env_digest = "sha256:" + ("2" * 64)
+    (env_dir / "release.json").write_text(
+        json.dumps({"name": "fleurs_kn_cer_env", "digest": env_digest}),
+        encoding="utf-8",
+    )
+
+    suite_dir = tmp_path / "suite"
+    seal_corpus_suite(
+        suite_dir,
+        name="fleurs_kn_cer_suite",
+        environment_digest=env_digest,
+        corpus_doc=doc,
+        license_info=adapter.license(),
+        verifier_id="cer_check.v1",
+        blind_handles=[],
+        proofs={"engine": "corpus_index", "document_overlap": 0, "blind_load_failures": 0},
+        attribution_text=adapter.license().attribution,
+        hosted=True,
+        reward_unit="cer",
+    )
+
+    served_root = tmp_path / "served"
+    served_root.mkdir()
+    (served_root / "fleurs_kn.parquet").write_bytes((src_dir / "fleurs_kn.parquet").read_bytes())
+    (served_root / "shards").mkdir()
+    for p in (idx_dir / "shards").glob("*.sqlite.gz"):
+        (served_root / "shards" / p.name).write_bytes(p.read_bytes())
+
+    observed_records: list[PredictionRecord] = []
+
+    def _cer_verifier(record: PredictionRecord) -> Decision:
+        observed_records.append(record)
+        rate, unit = text_error_rate(
+            record.answer,
+            str(record.reference),
+            record.language,
+            reward_unit=record.reward_unit,
+        )
+        assert unit == "cer"
+        return Decision(status=Status.PASSED, score=max(0.0, 1.0 - rate))
+
+    releases = CorpusReleases(
+        [(env_dir, suite_dir)],
+        access=CorpusAccess(root=served_root),
+        verifier=_cer_verifier,
+        verify_hosted_license=True,
+    )
+    try:
+        ep = releases.open_episode("fleurs_kn_cer_env", split="test", index=0, task=None)
+        ep.set_answer(pred_kn)
+        decision = releases.grade(ep)
+    finally:
+        releases.close()
+
+    assert len(observed_records) == 1
+    rec = observed_records[0]
+    assert rec.language == "kn_in"
+    assert rec.reward_unit == "cer"
+    assert rec.error_unit == "cer"
+    assert rec.effective_error_unit() == "cer"
+    assert decision.status is Status.PASSED
+    assert decision.score == pytest.approx(1.0 - 1.0 / len(ref_kn))
+    ep_obs = decision.provenance["world_state"]["episode"]
+    assert ep_obs["reward_unit"] == "cer"
+    assert ep_obs["error_unit"] == "cer"
