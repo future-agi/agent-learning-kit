@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from requests import Response
 
-from fi._alk_internal.api.auth import APIKeyAuth, ResponseHandler
+from fi._alk_internal.api.auth import APIKeyAuth, ResponseHandler, _decode_error_body
 from fi._alk_internal.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status, _STATUS_MAP
 from fi.evals.templates import EvalTemplate
@@ -19,6 +19,7 @@ from fi.evals.types import BatchRunResult, EvalResult, _exception_failure
 from fi._alk_internal.utils.errors import (
     EvaluationBadRequestError,
     EvaluationBatchDenied,
+    EvaluationHTTPError,
     EvaluationRefused,
     InvalidAuthError,
     InvalidValueType,
@@ -135,6 +136,62 @@ def _optional_str(value: Any) -> Optional[str]:
     return None if value is None else str(value)
 
 
+def _error_code(value: Any) -> Optional[str]:
+    """The server's typed failure code, kept only when it is a non-empty string."""
+    return value if isinstance(value, str) and value else None
+
+
+def _present_eval_id(value: Any) -> Optional[str]:
+    """An eval_id, kept only when it is a string that is not blank (as TypeScript checks it)."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _row_state(record: Any) -> str:
+    """Whether a result record is "failed", "completed" or "incomplete".
+
+    The same fields the TypeScript SDK reads: a record failed when ``failure``
+    is True, ``passed`` is False, ``status`` or ``eval_status`` is "failed", or
+    it has a non-empty ``error_message``. A record with any of those fields
+    present but malformed is "incomplete".
+    """
+    if not isinstance(record, dict):
+        return "incomplete"
+    if (
+        ("eval_status" in record and record["eval_status"] not in ("completed", "failed"))
+        or ("failure" in record and not isinstance(record["failure"], bool))
+        or ("passed" in record and not isinstance(record["passed"], bool))
+        or ("status" in record and record["status"] not in ("completed", "passed", "failed"))
+        or (record.get("error_message") is not None and not isinstance(record["error_message"], str))
+    ):
+        return "incomplete"
+    if (
+        record.get("failure") is True
+        or record.get("passed") is False
+        or record.get("status") == "failed"
+        or record.get("eval_status") == "failed"
+        or record.get("error_message")
+    ):
+        return "failed"
+    return "completed"
+
+
+def _failed_row_error_code(record: Dict[str, Any], parent: Any) -> Optional[str]:
+    """A row's error_code, read from its own record and only when the row failed.
+
+    The row failed when it, or the group it is listed in, is marked failed, and
+    neither is malformed. A row that did not fail never carries a code.
+    """
+    states = (_row_state(parent), _row_state(record))
+    if "incomplete" in states or "failed" not in states:
+        return None
+    return _error_code(record.get("error_code"))
+
+
+def _body_error_code(body: Any) -> Optional[str]:
+    """The top-level ``error_code`` of a decoded error reply body, if it has a usable one."""
+    return _error_code(body.get("error_code")) if isinstance(body, dict) else None
+
+
 # The message of the backend's JSON error (HTTP 400) for an unknown eval_id.
 # The error envelope carries no code specific to this case, so the message is matched.
 _EVALUATION_NOT_FOUND = "Evaluation not found."
@@ -160,6 +217,22 @@ def _http_failure(response: Any, code: Any) -> str:
     if not content_type:
         return f"HTTP {code} (no content-type)"
     return f"HTTP {code} (content-type {content_type})"
+
+
+def _error_body(response: Any) -> Any:
+    """An HTTP error response's decoded JSON body; None when it cannot be decoded."""
+    return _decode_error_body(response)
+
+
+def _error_details(response: Any, body: Any) -> tuple[Optional[str], Optional[str]]:
+    """An HTTP error response's (content type, server error code); None when absent."""
+    content_type = str((getattr(response, "headers", None) or {}).get("Content-Type") or "").strip()
+    code = body.get("code") if isinstance(body, dict) else None
+    return content_type or None, code if isinstance(code, str) else None
+
+
+# The message of every failed result read. The response body is never part of it.
+_RESULT_READ_FAILED = "Could not read the evaluation result"
 
 
 class _InvalidEvalResponse(ValueError):
@@ -198,39 +271,66 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
 
     @classmethod
     def _handle_error(cls, response: Response) -> None:
-        cls._raise_if_batch_denied(response)
+        body = _error_body(response)
+        cls._raise_if_batch_denied(response, body)
+        cls._raise_http_error(response, body)
+
+    @classmethod
+    def _raise_http_error(
+        cls, response: Response, body: Any, message: Optional[str] = None
+    ) -> None:
+        """Raise the typed error for an HTTP error status.
+
+        403 raises InvalidAuthError; 400 EvaluationBadRequestError; another 4xx
+        but a 408 timeout EvaluationRefused; any other status EvaluationHTTPError.
+        Each HTTP error carries the status, content type and server error code.
+        A given ``message`` replaces the default one, which quotes the response.
+        """
         if response.status_code == 403:
             raise InvalidAuthError()
+        content_type, code = _error_details(response, body)
+        server_error_code = _body_error_code(body)
         if response.status_code == 400:
             raise EvaluationBadRequestError(
-                "Evaluation failed with a 400 Bad Request. Please check your "
-                "input data and evaluation configuration. "
-                f"Response: {response.text}"
+                message
+                or (
+                    "Evaluation failed with a 400 Bad Request. Please check your "
+                    "input data and evaluation configuration. "
+                    f"Response: {response.text}"
+                ),
+                content_type=content_type,
+                code=code,
+                server_error_code=server_error_code,
             )
         # Any other 4xx but a 408 timeout is the server refusing the request.
         if 400 <= response.status_code < 500 and response.status_code != 408:
             raise EvaluationRefused(
-                f"Error in evaluation: {response.status_code}, response: {response.text}",
+                message
+                or f"Error in evaluation: {response.status_code}, response: {response.text}",
                 status_code=response.status_code,
+                content_type=content_type,
+                code=code,
+                server_error_code=server_error_code,
             )
-        raise Exception(
-            f"Error in evaluation: {response.status_code}, response: {response.text}"
+        raise EvaluationHTTPError(
+            message
+            or f"Error in evaluation: {response.status_code}, response: {response.text}",
+            status_code=response.status_code,
+            content_type=content_type,
+            code=code,
         )
 
     @classmethod
-    def _raise_if_batch_denied(cls, response: Response) -> None:
+    def _raise_if_batch_denied(cls, response: Response, body: Any) -> None:
         """Raise EvaluationBatchDenied when the response reports a stopped batch.
 
-        The response reports items that already ran in ``completed_results`` and
+        ``body`` is the response's decoded JSON body (None when unreadable). The
+        response reports items that already ran in ``completed_results`` and
         the first item that did not run in ``failed_index``. For 402 and 429,
         any ``completed_results`` list (including empty) stops retries; for any
         other status, a non-empty list stops retries so already-run items are
         kept and never resent.
         """
-        try:
-            body = response.json()
-        except ValueError:
-            return
         if not isinstance(body, dict):
             return
         completed_results = body.get("completed_results")
@@ -261,6 +361,7 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
             code=body.get("code"),
             completed_results=completed_results,
             failed_index=failed_index,
+            server_error_code=_error_code(body.get("error_code")),
         )
 
     @classmethod
@@ -307,7 +408,10 @@ class EvalResponseHandler(ResponseHandler[BatchRunResult, None]):
                         ),
                         error_localizer=evaluation.get("error_localizer"),
                         skipped_step=evaluation.get("skipped_step"),
-                        refusal_code=evaluation.get("error_code"),
+                        refusal_code=_error_code(evaluation.get("error_code")),
+                        # Only a failed row carries a code, from its own record.
+                        # Its group is `result` (a flat row is its own group).
+                        error_code=_failed_row_error_code(evaluation, result),
                     )
                 )
 
@@ -328,8 +432,11 @@ class _AsyncAckResponseHandler(EvalResponseHandler):
         for group in groups if isinstance(groups, list) else []:
             entries = group.get("evaluations", [group]) if isinstance(group, dict) else [None]
             for entry in entries if isinstance(entries, list) else [None]:
-                if not isinstance(entry, dict) or not isinstance(entry.get("eval_id"), str):
-                    rows.append(None)
+                if not isinstance(entry, dict) or _present_eval_id(entry.get("eval_id")) is None:
+                    # An entry without an eval_id is never polled; it keeps its own code and name.
+                    code = _error_code(entry.get("error_code")) if isinstance(entry, dict) else None
+                    entry_name = entry.get("name") if isinstance(entry, dict) and isinstance(entry.get("name"), str) else ""
+                    rows.append(EvalResult(name=entry_name, runtime=0, error_code=code) if (code or entry_name) else None)
                     continue
                 rows.append(EvalResult(
                     name=entry.get("name") if isinstance(entry.get("name"), str) else "",
@@ -688,6 +795,7 @@ class Evaluator(APIKeyAuth):
                             runtime=0,
                             status_code=denial.status_code,
                             poll_failure="request_error",
+                            error_code=denial.server_error_code,
                         )
                         for _ in range(refused)
                     )
@@ -697,6 +805,7 @@ class Evaluator(APIKeyAuth):
                     failed_inputs.append(input_case)
                     # Only a server refusal carries its HTTP status.
                     status = exc.status_code if isinstance(exc, EvaluationRefused) else None
+                    code = exc.server_error_code if isinstance(exc, EvaluationRefused) else None
                     if isinstance(exc, InvalidAuthError):
                         status = 403
                     all_results.append(
@@ -709,6 +818,7 @@ class Evaluator(APIKeyAuth):
                             poll_failure=(
                                 "invalid" if isinstance(exc, _InvalidEvalResponse) else _exception_failure(exc)
                             ),
+                            error_code=code,
                         )
                     )
 
@@ -769,8 +879,8 @@ class Evaluator(APIKeyAuth):
         unread: Dict[int, str] = {}
         for index, row in enumerate(accepted):
             names[index] = getattr(row, "name", None) or eval_name
-            eval_id = getattr(row, "eval_id", None)
-            if eval_id and eval_id.strip():
+            eval_id = _present_eval_id(getattr(row, "eval_id", None))
+            if eval_id is not None:
                 pending[index] = eval_id
                 last_status[index] = "pending"
             else:
@@ -780,6 +890,7 @@ class Evaluator(APIKeyAuth):
                     reason="EVALUATION_RESULT_INVALID: async acknowledgement is missing an eval_id.",
                     poll_failure="invalid",
                     runtime=0,
+                    error_code=getattr(row, "error_code", None),
                 )
 
         delay = _ASYNC_POLL_FIRST_DELAY
@@ -931,6 +1042,12 @@ class Evaluator(APIKeyAuth):
                 eval_id=str(record.get("eval_id") or eval_id),
                 model=_optional_str(record.get("model")),
                 status_code=status_code,
+                # Only the row's own record carries its code: never the poll
+                # result around it (a row without a record has no code).
+                error_code=(
+                    _error_code(inner.get("error_code"))
+                    if isinstance(inner, dict) else None
+                ),
             ), None
         except Exception as exc:
             return status, EvalResult(
@@ -949,6 +1066,13 @@ class Evaluator(APIKeyAuth):
 
         For a higher-level handle that understands the status envelope
         and can be awaited, see :py:meth:`get_execution`.
+
+        A non-2xx response raises the error the evaluation request raises for
+        that status: ``InvalidAuthError`` for 403, otherwise an
+        ``EvaluationHTTPError`` (``EvaluationBadRequestError`` for 400,
+        ``EvaluationRefused`` for another 4xx but 408) carrying the status,
+        the content type and the server's error code. Its message is fixed and
+        never includes the response body.
         """
         url = f"{self._base_url}/{Routes.get_eval_result.value}"
         response = self.request(
@@ -959,8 +1083,11 @@ class Evaluator(APIKeyAuth):
                 timeout=self._default_timeout,
             ),
         )
-        if getattr(response, "status_code", 200) >= 400:
-            EvalInfoResponseHandler._handle_error(response)
+        if not 200 <= response.status_code < 300:
+            # A result read submits nothing, so no batch-denial check applies.
+            EvalResponseHandler._raise_http_error(
+                response, _error_body(response), message=_RESULT_READ_FAILED
+            )
 
         return response.json()
 
@@ -1113,7 +1240,8 @@ class Evaluator(APIKeyAuth):
                 error_localizer_enabled=raw_result.get("error_localizer_enabled"),
                 error_localizer=raw_result.get("error_localizer"),
                 skipped_step=raw_result.get("skipped_step"),
-                refusal_code=raw_result.get("error_code") or raw_result.get("refusal_code"),
+                refusal_code=_error_code(raw_result.get("error_code")) or _error_code(raw_result.get("refusal_code")),
+                error_code=_error_code(raw_result.get("error_code")),
             )
             error_localizer = raw_result.get("error_localizer")
         # else: raw_result is a human-readable string like "Evaluation is

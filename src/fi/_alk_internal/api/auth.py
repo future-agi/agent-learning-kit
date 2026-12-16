@@ -68,6 +68,30 @@ _RAISE_AT_ONCE = (
 )
 
 
+_UNSET = object()
+
+
+def _decode_error_body(response: Any) -> Any:
+    """Decode an HTTP error response's JSON body at most once.
+
+    Returns ``None`` when the body is not valid JSON or exceeds the parser's
+    nesting limit, caching the result on the response so both the retry check
+    and the response handler share one decode.
+    """
+    cached = getattr(response, "_fi_decoded_error_body", _UNSET)
+    if cached is not _UNSET:
+        return cached
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        body = None
+    try:
+        setattr(response, "_fi_decoded_error_body", body)
+    except Exception:
+        pass
+    return body
+
+
 def _declares_no_progress(response: Any) -> bool:
     """True only for a 500 whose JSON body says that no item of the request ran.
 
@@ -79,10 +103,7 @@ def _declares_no_progress(response: Any) -> bool:
     """
     if getattr(response, "status_code", None) != 500:
         return False
-    try:
-        body = response.json()
-    except ValueError:
-        return False
+    body = _decode_error_body(response)
     if not isinstance(body, dict):
         return False
     if "completed_results" not in body or "failed_index" not in body:
