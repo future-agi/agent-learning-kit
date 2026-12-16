@@ -186,3 +186,41 @@ def test_autoeval_preserves_passing_behavior_when_metrics_succeed() -> None:
     assert res.passed is True
     assert res.errors == []
     assert len(res.metric_results) == 2
+
+
+@pytest.mark.parametrize("failure", ["raises", "returns_failed"])
+def test_autoeval_one_failed_framework_eval_fails_despite_pass_rate(failure) -> None:
+    """Five passing framework evals and one that failed meet 0.8, but must not pass."""
+
+    class _PassingEval:
+        def evaluate(self, inputs):
+            return EvalResult(eval_name="_PassingFrameworkEval", score=1.0)
+
+    class _FailingEval:
+        def evaluate(self, inputs):
+            if failure == "raises":
+                raise RuntimeError("judge unavailable")
+            return EvalResult(
+                eval_name="_FailingFrameworkEval", status="failed", error="judge unavailable"
+            )
+
+    register_eval_class("_PassingFrameworkEval", _PassingEval)
+    register_eval_class("_FailingFrameworkEval", _FailingEval)
+    pipeline = AutoEvalPipeline.from_config(
+        AutoEvalConfig(
+            name="framework_mix",
+            evaluations=[EvalConfig(name="_PassingFrameworkEval") for _ in range(5)]
+            + [EvalConfig(name="_FailingFrameworkEval")],
+            scanners=[],
+            execution_mode="blocking",
+            global_pass_rate=0.8,
+        )
+    )
+
+    res = pipeline.evaluate({"response": "hello"})
+
+    assert res.passed is False
+    assert any(
+        "_FailingFrameworkEval" in err and "judge unavailable" in err for err in res.errors
+    )
+    assert res.summary["errors"] == res.errors
