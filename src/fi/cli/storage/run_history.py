@@ -101,7 +101,10 @@ class RunHistory:
 
         # Calculate statistics
         total = len(results.eval_results)
-        valid_results = [r for r in results.eval_results if not is_error_result(r)]
+        valid_results = [
+            r for r in results.eval_results
+            if not is_error_result(r) and r.poll_failure is None
+        ]
         successful = len(valid_results)
         failed = total - successful
 

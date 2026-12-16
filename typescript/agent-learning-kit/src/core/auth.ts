@@ -8,8 +8,10 @@ import {
     RateLimitError,
     ServerError,
     ServiceUnavailableError,
+    UnsafeRedirectError,
 } from "./errors.js";
 import { BoundedExecutor } from "./executor.js";
+import { displayOrigin, isRedirectStatus, locationHeader, originOf, sameOriginTarget } from "./redirects.js";
 import { RequestConfig } from "./types.js";
 
 /**
@@ -18,8 +20,12 @@ import { RequestConfig } from "./types.js";
 export abstract class ResponseHandler<T = any, U = any> {
     static readonly _classifyRejectedResponse: boolean = false;
 
-    static parse<T, U>(response: AxiosResponse, handlerClass: typeof ResponseHandler): T | U {
-        const status = response?.status;
+    static parse<T, U>(
+        response: AxiosResponse,
+        handlerClass: typeof ResponseHandler,
+        capturedStatus?: unknown
+    ): T | U {
+        const status = capturedStatus !== undefined ? capturedStatus : response?.status;
         if (!response || status !== 200) {
             handlerClass._handleError(response, status);
         }
@@ -94,6 +100,15 @@ function failedBeforeSend(error: unknown): boolean {
     );
 }
 
+// Redirects are followed by HttpClient itself, never by axios (see
+// redirects.ts). Methods whose body is sent again on a 301/302/307/308 hop:
+const BODY_RESENDING_METHODS = new Set(["PUT", "DELETE"]);
+
+function withoutContentType(headers?: Record<string, string>): Record<string, string> | undefined {
+    if (!headers) return headers;
+    return Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== "content-type"));
+}
+
 export interface HttpClientConfig {
     baseUrl?: string;
     defaultHeaders?: Record<string, string>;
@@ -111,12 +126,15 @@ export class HttpClient {
     protected readonly _defaultTimeout: number;
     private readonly _defaultRetryAttempts: number;
     private readonly _defaultRetryDelay: number;
+    // scheme+host+port of baseUrl; null (every redirect refused) if unparseable.
+    private readonly _origin: string | null;
 
     constructor(config: HttpClientConfig = {}) {
         this._baseUrl = (config.baseUrl || getBaseUrl()).replace(/\/$/, "");
         this._defaultTimeout = config.timeout || DEFAULT_SETTINGS.TIMEOUT;
         this._defaultRetryAttempts = config.retryAttempts || 3;
         this._defaultRetryDelay = config.retryDelay || 1000;
+        this._origin = originOf(this._baseUrl);
 
         this._axiosInstance = axios.create({
             baseURL: this._baseUrl,
@@ -126,7 +144,12 @@ export class HttpClient {
                 "User-Agent": "@future-agi/agent-learning-kit",
                 ...config.defaultHeaders,
             },
-            maxRedirects: 5,
+            // axios never follows a redirect; _send follows same-origin ones.
+            // maxRedirects is honoured only by the Node http adapter (fetch and
+            // xhr follow redirects themselves), so the adapter is pinned too and
+            // a host-level axios.defaults.adapter cannot override it.
+            adapter: "http",
+            maxRedirects: 0,
             validateStatus: () => true,
         });
 
@@ -178,12 +201,12 @@ export class HttpClient {
         return this._executor.submit(async () => {
             for (let attempt = 0; attempt < retryAttempts; attempt++) {
                 try {
-                    const response = await this._axiosInstance.request(requestConfig);
+                    const { response, status } = await this._send(requestConfig, isWrite);
                     if (responseHandler) {
-                        return ResponseHandler.parse(response, responseHandler);
+                        return ResponseHandler.parse(response, responseHandler, status);
                     }
-                    if (response.status >= 400 || (isWrite && response.status >= 300)) {
-                        ResponseHandler._handleError(response);
+                    if (typeof status === "number" && (status >= 400 || (isWrite && status >= 300))) {
+                        ResponseHandler._handleError(response, status);
                     }
                     return response;
                 } catch (caught) {
@@ -212,6 +235,7 @@ export class HttpClient {
                         error instanceof DatasetNotFoundError ||
                         error instanceof InvalidAuthError ||
                         Boolean((error as any)?.__nonRetryable) ||
+                        error instanceof UnsafeRedirectError ||
                         (hasCaughtStatus && caughtStatus === 401)
                     ) {
                         throw error;
@@ -230,6 +254,63 @@ export class HttpClient {
             }
             throw new Error("Unexpected end of retry loop");
         });
+    }
+
+    /**
+     * Sends one attempt and follows redirects that stay on the client's own
+     * origin. A hop to another origin (an https -> http downgrade included) is
+     * refused before anything is sent to it. A PUT/DELETE with a body is not
+     * re-sent on a 301/302/307/308; a 303 turns it into a GET without the body.
+     * POST/PATCH redirects are returned unfollowed and surface as errors.
+     * `requestConfig` is never mutated, so a retry starts from the original URL.
+     */
+    private async _send(
+        requestConfig: any,
+        isWrite: boolean
+    ): Promise<{ response: AxiosResponse; status: unknown }> {
+        let hopConfig = requestConfig;
+        let currentUrl = this._absoluteUrl(String(requestConfig.url ?? ""));
+        for (let hops = 0; ; hops++) {
+            const response = await this._axiosInstance.request(hopConfig);
+            const status = response?.status;
+            const location = isRedirectStatus(status) ? locationHeader(response) : undefined;
+            if (isWrite || location === undefined) {
+                return { response, status };
+            }
+            // Refuses an unparseable, cross-origin or over-the-cap target.
+            const target = sameOriginTarget(status as number, location, currentUrl, this._origin, hops);
+            const method = String(hopConfig.method || "GET").toUpperCase();
+            const toGet = status === 303 && method !== "GET" && method !== "HEAD";
+            const hasBody = hopConfig.data !== undefined && hopConfig.data !== null;
+            if (!toGet && hasBody && BODY_RESENDING_METHODS.has(method)) {
+                throw new UnsafeRedirectError(
+                    `Refused to follow an HTTP ${status} redirect of a ${method} within ${displayOrigin(target)}: ` +
+                        `the request body would be sent again.`,
+                    status,
+                    displayOrigin(target)
+                );
+            }
+            // The Location carries its own query string, so params are dropped.
+            hopConfig = { ...hopConfig, url: target.href, params: undefined };
+            if (toGet) {
+                hopConfig.method = "GET";
+                hopConfig.data = undefined;
+                hopConfig.headers = withoutContentType(hopConfig.headers);
+            }
+            currentUrl = target.href;
+        }
+    }
+
+    // Same rule as axios: an absolute (or protocol-relative) url ignores baseURL.
+    private _absoluteUrl(url: string): string {
+        if (/^([a-z][a-z\d+\-.]*:)?\/\//i.test(url)) {
+            try {
+                return new URL(url, this._baseUrl).href;
+            } catch {
+                return url;
+            }
+        }
+        return url ? `${this._baseUrl}/${url.replace(/^\/+/, "")}` : this._baseUrl;
     }
 
     async close(): Promise<void> {

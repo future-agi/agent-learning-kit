@@ -11,6 +11,8 @@ beforeEach(() => {
     previousSwitch = process.env.AGENT_LEARNING_DISABLE_CLOUD_REGISTRY;
     delete process.env.AGENT_LEARNING_DISABLE_CLOUD_REGISTRY;
     __clearRegistryCache();
+    // The registry fetches through a private axios.create() instance.
+    (axios.create as jest.Mock).mockReturnValue(axios);
     get.mockReset().mockResolvedValue({ data: { result: registry } });
 });
 afterEach(() => {
