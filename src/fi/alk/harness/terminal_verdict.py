@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+import math
 from typing import Any, Mapping, Protocol, Sequence, TypeVar
 
 from .judge import INCONCLUSIVE, UNMEASURED
@@ -89,6 +90,8 @@ class Decision:
     sub_goals: Mapping[str, bool | None] | None = None
     # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
     operator_detail: str | None = None
+    # Graded score in [0, 1] when the verifier measured one. None keeps today's binary behaviour.
+    score: float | None = None
 
     @property
     def graded(self) -> bool:
@@ -303,6 +306,11 @@ def reward_for(decision: Decision) -> float | None:
     infrastructure fault must reach the trainer through an error channel so the sample can be
     dropped; scoring it 0 would train against behaviour that was never judged wrong.
     """
+    if decision.status in (Status.PASSED, Status.FAILED) and decision.score is not None:
+        raw = float(decision.score)
+        if not math.isfinite(raw):
+            return None
+        return max(0.0, min(1.0, raw))
     if decision.status is Status.PASSED:
         return REWARD_PASS
     if decision.status is Status.FAILED:

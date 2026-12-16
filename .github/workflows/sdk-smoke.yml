@@ -815,7 +815,8 @@ jobs:
               tests/harness/test_track_d_artifacts_and_render.py \
               tests/harness/test_track_d_designworld_and_eval_card.py \
               tests/test_pydantic_floor.py \
-              tests/test_hosted_runner.py
+              tests/test_hosted_runner.py \
+              tests/test_rw1_decision_score.py
             echo "::endgroup::"
           done
 
