@@ -64,9 +64,13 @@ BENCHMARK_WORLD_RUNTIMES = frozenset(
         WORLD_RUNTIME_VERIFIABLE_REASONING,
         WORLD_RUNTIME_CONTAINER_SHELL,
         WORLD_RUNTIME_SWE_REPO_PATCH,
+        WORLD_RUNTIME_HARBOR_BUNDLE,
+        WORLD_RUNTIME_RETRO_SYNTHESIS,
+        WORLD_RUNTIME_DISCRETE_EVENT_OPS,
+        WORLD_RUNTIME_STATEFUL_GAME,
     }
 )
-# Wave 0 reserved world runtimes (added to BENCHMARK_WORLD_RUNTIMES as each Wave 1 runner lands).
+# Wave 1 promoted world runtimes (kept for backwards-compatible introspection).
 RESERVED_BENCHMARK_WORLD_RUNTIMES = frozenset(
     {
         WORLD_RUNTIME_HARBOR_BUNDLE,

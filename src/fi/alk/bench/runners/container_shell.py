@@ -78,6 +78,7 @@ from ..tau_world_sealing import (
     safe_task_slug,
 )
 from ._harbor_task import _load_harbor_upstream_tasks
+from ._warm_workspace import WorkspaceTemplateCache
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ GRADER_KIND_CTF_FLAG = "ctf_flag_verifier"
 
 _VERIFIER_PATH_GUARD_PATTERNS = (
     re.compile(r"alk_shell_verifier_", re.IGNORECASE),
+    re.compile(r"alk_bench_wstmpl_", re.IGNORECASE),
     re.compile(r"verifier/tests/test_outputs\.py", re.IGNORECASE),
     re.compile(r"VERIFIER_DIR", re.IGNORECASE),
     re.compile(r"TEST_DIR", re.IGNORECASE),
@@ -2717,6 +2719,7 @@ class ContainerShellTaskRunner:
         self._terminated: bool = False
         self._errored: bool = False
         self._error_reason: str | None = None
+        self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache()
 
     def _compute_suite_digest(self) -> str:
         """Compute canonical SHA-256 over ALL task specs + world_init + verifier ground truth."""
@@ -2769,9 +2772,14 @@ class ContainerShellTaskRunner:
     def close(self) -> None:
         self._episode_active = False
         self._cleanup_workspace()
+        self._warm_cache.close()
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
             self._temp_dir = None
+
+    def set_warm_workspaces(self, enabled: bool) -> None:
+        self._warm_cache.close()
+        self._warm_cache = WorkspaceTemplateCache(enabled=enabled)
 
     # --- BenchmarkRunnerProtocol Methods ---------------------------------------------
 
@@ -2855,13 +2863,11 @@ class ContainerShellTaskRunner:
         os.chmod(ws, 0o700)
         init_state = self._world_inits.get(task_id) or {}
         try:
-            _hydrate_workspace(
+            self._warm_cache.materialize(
                 ws,
-                starter_files=init_state.get("starter_files") or {},
-                starter_binary_files_b64=init_state.get("starter_binary_files_b64")
-                or {},
-                starter_sqlite_sql=init_state.get("starter_sqlite_sql") or {},
-                git_commits=init_state.get("git_commits") or (),
+                task_id=task_id,
+                world_init=init_state,
+                hydrate=lambda d: self._hydrate_task_workspace(d, task_id, init_state),
             )
         except Exception:
             _force_rmtree(ws)
@@ -2888,6 +2894,18 @@ class ContainerShellTaskRunner:
             "max_turns": self._max_turns,
             "command_timeout_seconds": self._command_timeout_seconds,
         }
+
+    def _hydrate_task_workspace(
+        self, ws: Path, task_id: str, init_state: Mapping[str, Any]
+    ) -> None:
+        _ = task_id
+        _hydrate_workspace(
+            ws,
+            starter_files=init_state.get("starter_files") or {},
+            starter_binary_files_b64=init_state.get("starter_binary_files_b64") or {},
+            starter_sqlite_sql=init_state.get("starter_sqlite_sql") or {},
+            git_commits=init_state.get("git_commits") or (),
+        )
 
     def _remaining_episode_timeout(self) -> float:
         if self._episode_started_monotonic is None:

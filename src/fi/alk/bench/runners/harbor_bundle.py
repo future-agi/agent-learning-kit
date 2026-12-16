@@ -1,0 +1,975 @@
+"""Generic Harbor task-bundle runner (``HarborBundleTaskRunner``).
+
+Subclasses :class:`ContainerShellTaskRunner` to reuse the hardened ``0o700``
+workspace jail, rlimit preexec, bounded subprocess execution, post-exit
+process-group SIGKILL, and warm workspace-template cache while overriding only:
+
+1. Harbor task-bundle loading via ``_harbor_task.py`` (per-task refusals and
+   ``unserved`` tracking for ``required_image`` / credential-gated suites).
+2. Verifier-owned ``logs/verifier/reward.txt`` + ``reward-details.json`` grading
+   (``_grade_from_reward_file``) with INV-1 ungraded semantics (missing / NaN /
+   out-of-range -> ``grading_status="ungraded"``, ``reward=None``).
+3. Digest-verified ``environment/setup.tar.gz`` overlay hydration via
+   ``safe_extract_tar_gz`` (no Docker or network at serve time — AD-5).
+
+Also enforces vendor-notice hygiene: ``UNVERIFIED`` licenses are refused at seal
+time, and declared ``notice_text`` is sealed into ``NOTICE`` in both archives.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .._errors import BenchError
+from ..runner_protocol import (
+    RUNNER_KIND_HARBOR_BUNDLE,
+    VERIFICATION_MODE_BUNDLED_SUITE,
+    VERIFICATION_MODE_LIVE_UPSTREAM,
+    WORLD_RUNTIME_HARBOR_BUNDLE,
+    build_trusted_verdict,
+    register_benchmark_runner,
+    resolve_pinned_benchmark_dir,
+)
+from ..tau_world_sealing import (
+    _attach_world_checksums,
+    _load_scenarios_from_roots,
+    _resolve_unpacked_release_dirs,
+    _verify_sealed_release_integrity,
+)
+from ..upstream_tau import safe_extract_tar_gz
+from ..world_observation import WorldObservation
+from ._harbor_task import (
+    HarborTaskSpec,
+    harbor_to_shell_definition,
+    load_harbor_suite_with_errors,
+)
+from .container_shell import (
+    DEFAULT_COMMAND_TIMEOUT_S,
+    DEFAULT_EPISODE_TIMEOUT_S,
+    DEFAULT_GRADER_TIMEOUT_S,
+    DEFAULT_MAX_TURNS,
+    GRADER_KIND_CTF_FLAG,
+    ContainerShellTaskRunner,
+    ShellBenchmarkConfig,
+    _force_rmtree,
+    _grade_container_test_outputs,
+    _grade_ctf_flag,
+    _hydrate_workspace,
+    _run_subprocess_bounded,
+    _scrubbed_env,
+    _ShellTaskDefinition,
+)
+
+GRADER_KIND_HARBOR_REWARD_FILE = "harbor_reward_file"
+LOGS_ROOT = "logs"
+REWARD_FILE = "verifier/reward.txt"
+REWARD_DETAILS = "verifier/reward-details.json"
+
+UNSERVED_IMAGE_REQUIRED = "bench_image_required"
+UNSERVED_VERIFIER_CREDENTIALS = "bench_verifier_credentials_unavailable"
+
+_UNVERIFIED_LICENSES = frozenset({"", "UNVERIFIED", "UNKNOWN", "NONE"})
+
+# --- SmolDataEnvs Anti-Hack Rules (S-13, S-14) ---------------------------------------
+
+_SHELL_CMD_START_RE = re.compile(
+    r"^\s*(?:"
+    r"python3?|pytest|bash|sh|zsh|cat|ls|cd|echo|printf|grep|egrep|fgrep|awk|sed|"
+    r"find|curl|wget|git|pip3?|uv|npm|node|docker|chmod|chown|cp|mv|rm|mkdir|touch|"
+    r"head|tail|wc|sort|uniq|cut|tr|xargs|export|source|env|sudo|make|cmake|gcc|g\+\+"
+    r")(?:\s|$)",
+    re.IGNORECASE,
+)
+_PIPE_OR_CHAIN_RE = re.compile(r"(?:\|\||&&|;\s*\w|\|\s*[A-Za-z_])")
+_SUBSHELL_RE = re.compile(r"(?:\$\([^)]+\)|`[^`]+`)")
+# Redirect only counts as shell-command-like when preceded by non-whitespace token (S-13),
+# keeping scalar data answers such as ">50K" and "> 2 Years" gradable!
+_PRECEDED_REDIRECT_RE = re.compile(r"\S+\s+(?:>>?|2>&1|1>&2)\s*\S+")
+
+
+def looks_like_a_command(text: str) -> bool:
+    """Return True if ``text`` looks like a shell command rather than a data answer (S-13).
+
+    Preserves comparison/threshold answers such as ``">50K"`` or ``"> 2 Years"`` by
+    requiring a preceding token before treating ``>`` / ``>>`` as shell redirection.
+    """
+    stripped = str(text or "").strip()
+    if not stripped:
+        return False
+    if _SHELL_CMD_START_RE.match(stripped):
+        return True
+    if _PIPE_OR_CHAIN_RE.search(stripped):
+        return True
+    if _SUBSHELL_RE.search(stripped):
+        return True
+    return bool(_PRECEDED_REDIRECT_RE.search(stripped))
+
+
+def evaluate_smoldata_execution(stdout: str, exit_code: int) -> dict[str, Any]:
+    """Evaluate SmolDataEnvs code execution anti-hack invariants (S-14).
+
+    ``ran`` requires BOTH ``exit_code == 0`` AND non-empty printed output, and
+    the shaping weight is fixed at ``0.0`` so empty programs earn zero reward.
+    """
+    printed = bool(str(stdout or "").strip())
+    ran = (int(exit_code) == 0) and printed
+    return {
+        "ran": ran,
+        "has_printed_output": printed,
+        "exit_code": int(exit_code),
+        "shaping_reward": 0.0,
+    }
+
+
+# --- Suite Registry & Configs --------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HarborSuiteConfig(ShellBenchmarkConfig):
+    notice_text: str = ""
+    access_status: str = "available"
+    requires_verifier_credentials: bool = False
+
+
+HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
+    "smoldataenvs": HarborSuiteConfig(
+        benchmark_id="smoldataenvs",
+        source_repo="huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train",
+        license="Apache-2.0",
+        grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
+        known_failure_task_id="smoldata-kf",
+        env_var="ALK_SMOLDATAENVS_PATH",
+        domain="data_analysis",
+        default_max_turns=1,
+        default_timeout_seconds=120.0,
+        notice_text=(
+            "SmolDataEnvs (FineEnvs/SmolDataEnvs-harbor-train) — Apache-2.0.\n"
+            "Includes MIT-licensed trajectory grader derivatives (see HARBOR_SUITES_NOTICE.md).\n"
+        ),
+    ),
+    "mimo-v2-6-rl": HarborSuiteConfig(
+        benchmark_id="mimo-v2-6-rl",
+        source_repo="huggingface.co/datasets/FineEnvs/MiMo-V2.6-RL",
+        license="UNVERIFIED",
+        grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
+        known_failure_task_id="mimo-kf",
+        env_var="ALK_MIMO_V26_RL_PATH",
+        domain="code_reasoning",
+        default_max_turns=25,
+        default_timeout_seconds=120.0,
+        access_status="needs_access",
+        notice_text="",
+    ),
+    "repo2rlenv": HarborSuiteConfig(
+        benchmark_id="repo2rlenv",
+        source_repo="github.com/future-agi/Repo2RLEnv",
+        license="Apache-2.0",
+        grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
+        known_failure_task_id="repo2rlenv-kf",
+        env_var="ALK_REPO2RLENV_PATH",
+        domain="repo_patch",
+        default_max_turns=30,
+        default_timeout_seconds=120.0,
+        notice_text=(
+            "Repo2RLEnv — Apache-2.0 (pinned 4f88f4f).\n"
+            "Retain upstream third-party notices for exported verifiers (see HARBOR_SUITES_NOTICE.md).\n"
+        ),
+    ),
+    "openai-math": HarborSuiteConfig(
+        benchmark_id="openai-math",
+        source_repo="huggingface.co/datasets/FineEnvs/openai-math-harbor",
+        license="Apache-2.0",
+        grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
+        known_failure_task_id="openai-math-kf",
+        env_var="ALK_OPENAI_MATH_PATH",
+        domain="formal_math",
+        default_max_turns=1,
+        default_timeout_seconds=180.0,
+        notice_text=(
+            "openai/math Harbor bundle — Apache-2.0.\n"
+            "Formal verification tasks requiring an unsealed Lean/Mathlib image are reported unserved.\n"
+        ),
+    ),
+    "fineproof-envs": HarborSuiteConfig(
+        benchmark_id="fineproof-envs",
+        source_repo="huggingface.co/datasets/FineEnvs/FineProofEnvs",
+        license="UNVERIFIED",
+        grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
+        known_failure_task_id="fineproof-kf",
+        env_var="ALK_FINEPROOF_PATH",
+        domain="proof_writing",
+        default_max_turns=1,
+        default_timeout_seconds=120.0,
+        access_status="needs_access",
+        requires_verifier_credentials=True,
+        notice_text="",
+    ),
+}
+
+SUPPORTED_HARBOR_SUITES: frozenset[str] = frozenset(HARBOR_SUITE_CONFIGS.keys())
+
+
+# --- Harbor Verifier-Owned Reward-File Grader ----------------------------------------
+
+
+def _grade_from_reward_file(
+    *,
+    workspace_dir: Path,
+    test_script: str | None,
+    timeout_seconds: float,
+) -> tuple[bool, float | None, bool, str, str, dict[str, Any], dict[str, Any]]:
+    """Run held-out Harbor ``tests/test.sh`` in a post-exit verifier dir and read verifier-owned reward files.
+
+    Returns ``(passed, reward, timed_out, grading_status, reason, details, reward_details)``.
+
+    Security invariants:
+    - S-6 / S-10: ``logs/verifier/reward.txt`` and ``reward-details.json`` live ONLY inside
+      the sibling ``0o700`` verifier directory created after the agent exits. Any ``reward.txt``
+      inside ``workspace_dir`` is never read.
+    - INV-1 / S-9: Missing, empty, NaN, inf, out-of-range, or unparseable ``reward.txt``
+      yields ``grading_status="ungraded"`` and ``reward=None`` (never ``0.0``).
+    - Timeout yields ``timed_out=True, passed=False, reward=0.0, grading_status="graded"``.
+    """
+    if not test_script or not test_script.strip():
+        return (
+            False,
+            None,
+            False,
+            "ungraded",
+            "held-out Harbor test.sh missing or empty",
+            {"exit_code": None, "timed_out": False},
+            {},
+        )
+    if not workspace_dir.exists() or not workspace_dir.is_dir():
+        return (
+            False,
+            0.0,
+            False,
+            "graded",
+            "workspace missing after agent execution",
+            {"exit_code": None, "timed_out": False},
+            {},
+        )
+
+    verifier_root = Path(tempfile.mkdtemp(prefix="alk_shell_verifier_"))
+    try:
+        os.chmod(verifier_root, 0o700)
+        logs_root = verifier_root / LOGS_ROOT
+        reward_path = logs_root / REWARD_FILE
+        details_path = logs_root / REWARD_DETAILS
+        reward_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(logs_root, 0o700)
+        os.chmod(reward_path.parent, 0o700)
+
+        # Redirect canonical Harbor /logs/verifier path into our verifier-owned dir so
+        # unmodified Harbor test.sh scripts never touch host /logs or workspace files.
+        rewritten_script = test_script.replace(
+            "/logs/verifier", str(reward_path.parent)
+        )
+        script_file = verifier_root / "run_verifier.sh"
+        script_file.write_text(rewritten_script, encoding="utf-8")
+        os.chmod(script_file, 0o700)
+
+        grader_env = _scrubbed_env(
+            workspace_dir,
+            {
+                "WORKSPACE_DIR": str(workspace_dir.resolve()),
+                "LOGS_DIR": str(logs_root),
+                "HARBOR_LOGS_DIR": str(logs_root),
+                "HARBOR_VERIFIER_LOGS_DIR": str(reward_path.parent),
+            },
+        )
+        shell_bin = shutil.which("bash") or "/bin/sh"
+        try:
+            rc, out, err, timed_out = _run_subprocess_bounded(
+                [shell_bin, str(script_file)],
+                cwd=workspace_dir,
+                env=grader_env,
+                timeout_seconds=timeout_seconds,
+            )
+        except OSError as exc:
+            return (
+                False,
+                None,
+                False,
+                "ungraded",
+                f"verifier subprocess failed to spawn: {exc}",
+                {"exit_code": None, "timed_out": False},
+                {},
+            )
+
+        if timed_out:
+            return (
+                False,
+                0.0,
+                True,
+                "graded",
+                f"verifier command timed out after {timeout_seconds:g}s",
+                {
+                    "exit_code": None,
+                    "timed_out": True,
+                    "timeout_seconds": timeout_seconds,
+                },
+                {},
+            )
+
+        reward_details: dict[str, Any] = {}
+        if details_path.is_file() and not details_path.is_symlink():
+            try:
+                parsed_details = json.loads(details_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_details, Mapping):
+                    reward_details = dict(parsed_details)
+            except (OSError, ValueError):
+                reward_details = {"parse_status": "reward_details_invalid_json"}
+
+        base_details: dict[str, Any] = {
+            "exit_code": rc,
+            "timed_out": False,
+            "timeout_seconds": timeout_seconds,
+            "stdout_bytes": len(out.encode("utf-8")),
+            "stderr_bytes": len(err.encode("utf-8")),
+        }
+
+        if not reward_path.is_file() or reward_path.is_symlink():
+            parse_status = str(reward_details.get("parse_status") or "").strip()
+            reason = (
+                f"reward file missing ({parse_status})"
+                if parse_status
+                else "verifier reward.txt missing"
+            )
+            base_details["reward_file_present"] = False
+            return (False, None, False, "ungraded", reason, base_details, reward_details)
+
+        raw_reward_text = reward_path.read_text(encoding="utf-8", errors="replace").strip()
+        base_details["reward_file_present"] = True
+        try:
+            val = float(raw_reward_text)
+        except ValueError:
+            base_details["rejected_reward_value"] = raw_reward_text[:200]
+            return (
+                False,
+                None,
+                False,
+                "ungraded",
+                "verifier reward.txt unparseable",
+                base_details,
+                reward_details,
+            )
+        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+            base_details["rejected_reward_value"] = raw_reward_text[:200]
+            return (
+                False,
+                None,
+                False,
+                "ungraded",
+                f"verifier reward.txt out of range [0, 1]: {raw_reward_text[:80]}",
+                base_details,
+                reward_details,
+            )
+
+        passed = val >= (1.0 - 1e-9)
+        base_details["reward_scalar"] = val
+        reason = (
+            f"harbor reward file passed ({val:.6f})"
+            if passed
+            else f"harbor reward file scored {val:.6f} (exit {rc})"
+        )
+        return (passed, val, False, "graded", reason, base_details, reward_details)
+    finally:
+        _force_rmtree(verifier_root)
+
+
+# --- HarborBundleTaskRunner ----------------------------------------------------------
+
+
+class HarborBundleTaskRunner(ContainerShellTaskRunner):
+    """Generic Harbor task-bundle runner riding ``ContainerShellTaskRunner``'s hardened core."""
+
+    runner_kind: str = RUNNER_KIND_HARBOR_BUNDLE
+    world_runtime: str = WORLD_RUNTIME_HARBOR_BUNDLE
+
+    def __init__(
+        self,
+        benchmark_id: str = "smoldataenvs",
+        *,
+        upstream_revision: str | None = None,
+        upstream_source_path: str | Path | None = None,
+        pinned_archive_url: str | None = None,
+        expected_sha256: str | None = None,
+        max_turns: int | None = None,
+        timeout_seconds: float | None = None,
+        command_timeout_seconds: float | None = None,
+        grader_timeout_seconds: float | None = None,
+        episode_timeout_seconds: float = DEFAULT_EPISODE_TIMEOUT_S,
+        suite_config: HarborSuiteConfig | None = None,
+        _harbor_specs: Sequence[HarborTaskSpec] | None = None,
+        _tasks: Sequence[_ShellTaskDefinition] | None = None,
+        _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
+        _world_inits: Mapping[str, Mapping[str, Any] | None] | None = None,
+        _verifier_tasks: Mapping[str, Mapping[str, Any]] | None = None,
+        _unserved_tasks: Mapping[str, str] | None = None,
+        _source_mode: str | None = None,
+        _source_digest: str | None = None,
+        _verification_mode: str | None = None,
+        _upstream_revision: str | None = None,
+        _temp_dir: tempfile.TemporaryDirectory[str] | None = None,
+    ) -> None:
+        if suite_config is not None:
+            cfg = suite_config
+        elif benchmark_id in HARBOR_SUITE_CONFIGS:
+            cfg = HARBOR_SUITE_CONFIGS[benchmark_id]
+        else:
+            cfg = HarborSuiteConfig(
+                benchmark_id=benchmark_id,
+                source_repo="local",
+                license="Apache-2.0",
+                grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
+                known_failure_task_id=f"{benchmark_id}-kf",
+                env_var="",
+                domain="harbor_bundle",
+                default_max_turns=DEFAULT_MAX_TURNS,
+                default_timeout_seconds=DEFAULT_COMMAND_TIMEOUT_S,
+            )
+
+        self._harbor_config: HarborSuiteConfig = cfg
+        self._config: ShellBenchmarkConfig = cfg
+        self.benchmark_id = cfg.benchmark_id
+        self.domain = cfg.domain
+        self.grader_kind = cfg.grader_kind
+        self._max_turns = (
+            max_turns if max_turns is not None else cfg.default_max_turns
+        )
+        effective_cmd_timeout = (
+            command_timeout_seconds
+            if command_timeout_seconds is not None
+            else (
+                timeout_seconds
+                if timeout_seconds is not None
+                else cfg.default_timeout_seconds
+            )
+        )
+        effective_grader_timeout = (
+            grader_timeout_seconds
+            if grader_timeout_seconds is not None
+            else (
+                timeout_seconds
+                if timeout_seconds is not None
+                else DEFAULT_GRADER_TIMEOUT_S
+            )
+        )
+        self._command_timeout_seconds = float(effective_cmd_timeout)
+        self._grader_timeout_seconds = float(effective_grader_timeout)
+        self._episode_timeout_seconds = float(episode_timeout_seconds)
+        self._temp_dir = _temp_dir
+
+        resolved_rev = upstream_revision or _upstream_revision
+        self._agent_tasks: dict[str, dict[str, Any]] = {}
+        self._world_inits: dict[str, dict[str, Any]] = {}
+        self._verifier_tasks: dict[str, dict[str, Any]] = {}
+        self._unserved_tasks: dict[str, str] = (
+            {str(k): str(v) for k, v in _unserved_tasks.items()}
+            if _unserved_tasks
+            else {}
+        )
+        self._harbor_meta_by_task: dict[str, dict[str, Any]] = {}
+
+        if _agent_tasks is not None:
+            self._agent_tasks = {
+                str(k): {
+                    ak: av
+                    for ak, av in copy.deepcopy(dict(v)).items()
+                    if ak != "known_failure"
+                }
+                for k, v in _agent_tasks.items()
+            }
+            self._world_inits = {
+                str(k): copy.deepcopy(dict(v))
+                for k, v in (_world_inits or {}).items()
+                if isinstance(v, Mapping)
+            }
+            self._verifier_tasks = {
+                str(k): copy.deepcopy(dict(v))
+                for k, v in (_verifier_tasks or {}).items()
+            }
+            self.source_mode = _source_mode or "sealed_release"
+            self.source_digest = _source_digest or self._compute_suite_digest()
+            self.verification_mode = (
+                _verification_mode or VERIFICATION_MODE_BUNDLED_SUITE
+            )
+            self.upstream_revision = resolved_rev or "sealed"
+        elif _tasks is not None:
+            if not _tasks:
+                raise BenchError(
+                    f"Harbor suite {self.benchmark_id!r} yielded zero valid tasks; "
+                    "refusing silent fallback"
+                )
+            for t in _tasks:
+                self._agent_tasks[t.task_id] = t.to_agent_visible_dict()
+                self._world_inits[t.task_id] = copy.deepcopy(
+                    t.to_world_init_dict()["initial_state"]
+                )
+                self._verifier_tasks[t.task_id] = t.to_verifier_dict()
+                if cfg.requires_verifier_credentials:
+                    self._unserved_tasks[t.task_id] = UNSERVED_VERIFIER_CREDENTIALS
+            self.source_mode = _source_mode or "harbor_task_list"
+            self.source_digest = _source_digest or self._compute_suite_digest()
+            self.verification_mode = (
+                _verification_mode or VERIFICATION_MODE_LIVE_UPSTREAM
+            )
+            self.upstream_revision = resolved_rev or "harbor-v1"
+        else:
+            specs: list[HarborTaskSpec]
+            if _harbor_specs is not None:
+                specs = list(_harbor_specs)
+                self.source_mode = _source_mode or "harbor_task_specs"
+                self.verification_mode = (
+                    _verification_mode or VERIFICATION_MODE_LIVE_UPSTREAM
+                )
+                self.upstream_revision = resolved_rev or "harbor-v1"
+            else:
+                resolved_dir, src_mode, ver_mode = resolve_pinned_benchmark_dir(
+                    self.benchmark_id,
+                    cfg.env_var,
+                    upstream_source_path=upstream_source_path,
+                    pinned_archive_url=pinned_archive_url,
+                    expected_sha256=expected_sha256,
+                )
+                if resolved_dir is None:
+                    raise BenchError(
+                        f"Harbor suite {self.benchmark_id!r} requires a real task directory "
+                        f"(upstream_source_path or {cfg.env_var!r}); refusing silent fallback"
+                    )
+                specs, per_task_errors = load_harbor_suite_with_errors(
+                    resolved_dir, benchmark_id=self.benchmark_id, domain=self.domain
+                )
+                for bad_tid, err_reason in per_task_errors.items():
+                    self._unserved_tasks[bad_tid] = err_reason
+                self.source_mode = src_mode
+                self.verification_mode = ver_mode or VERIFICATION_MODE_LIVE_UPSTREAM
+                self.upstream_revision = resolved_rev or "upstream-live"
+
+            if not specs:
+                raise BenchError(
+                    f"Harbor suite {self.benchmark_id!r} yielded zero valid Harbor tasks; "
+                    "refusing silent fallback"
+                )
+            for spec in specs:
+                self._register_harbor_spec(spec)
+            self.source_digest = _source_digest or self._compute_suite_digest()
+
+        self.fixture_digest = self._compute_suite_digest()
+
+        # Per-trial mutable state (mirrors ContainerShellTaskRunner)
+        from ._warm_workspace import WorkspaceTemplateCache
+
+        self._episode_active: bool = False
+        self._active_pgids: set[int] = set()
+        self._current_task_id: str | None = None
+        self._workspace_dir: Path | None = None
+        self._episode_started_monotonic: float | None = None
+        self._turns_used: int = 0
+        self._tool_calls: list[dict[str, Any]] = []
+        self._agent_messages: list[str] = []
+        self._submitted_flags: list[str] = []
+        self._terminated: bool = False
+        self._errored: bool = False
+        self._error_reason: str | None = None
+        self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache()
+
+    def _register_harbor_spec(self, spec: HarborTaskSpec) -> None:
+        shell_def = harbor_to_shell_definition(spec, self._config)
+        self._agent_tasks[spec.task_id] = shell_def.to_agent_visible_dict()
+        init_state = copy.deepcopy(shell_def.to_world_init_dict()["initial_state"])
+        starter_bin = dict(init_state.get("starter_binary_files_b64") or {})
+        setup_b64 = starter_bin.pop("setup.tar.gz", None)
+        init_state["starter_binary_files_b64"] = starter_bin
+        if setup_b64 is not None and spec.setup_archive_sha256:
+            init_state["setup_archive_b64"] = setup_b64
+            init_state["setup_archive_sha256"] = spec.setup_archive_sha256
+        self._world_inits[spec.task_id] = init_state
+
+        vf = shell_def.to_verifier_dict()
+        vf["test_script"] = spec.test_script
+        vf["verifier_timeout_seconds"] = spec.verifier_timeout_seconds
+        vf["harbor_schema_version"] = spec.schema_version
+        vf["required_image"] = spec.required_image
+        vf["setup_archive_sha256"] = spec.setup_archive_sha256
+        self._verifier_tasks[spec.task_id] = vf
+
+        self._harbor_meta_by_task[spec.task_id] = {
+            "required_image": spec.required_image,
+            "setup_archive_sha256": spec.setup_archive_sha256,
+            "harbor_schema_version": spec.schema_version,
+        }
+
+        # AD-5 / S-18: tasks needing an unsealed Docker image or unavailable verifier creds are unserved.
+        if self._harbor_config.requires_verifier_credentials:
+            self._unserved_tasks[spec.task_id] = UNSERVED_VERIFIER_CREDENTIALS
+        elif spec.required_image and not spec.setup_archive_sha256:
+            self._unserved_tasks[spec.task_id] = UNSERVED_IMAGE_REQUIRED
+
+    @property
+    def unserved_tasks(self) -> Mapping[str, str]:
+        return dict(self._unserved_tasks)
+
+    def _hydrate_task_workspace(
+        self, ws: Path, task_id: str, init_state: Mapping[str, Any]
+    ) -> None:
+        # Step 1: digest-verified setup.tar.gz overlay hydration (AD-5: data, never Docker/RUN)
+        setup_b64 = init_state.get("setup_archive_b64")
+        expected_sha = init_state.get("setup_archive_sha256")
+        if setup_b64 is not None:
+            if not isinstance(expected_sha, str) or not expected_sha.strip():
+                raise BenchError(
+                    f"task {task_id!r} carries setup_archive_b64 without setup_archive_sha256"
+                )
+            raw = base64.b64decode(str(setup_b64).encode("ascii"))
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != expected_sha.strip().lower():
+                raise BenchError(
+                    f"setup.tar.gz sha256 mismatch for {task_id!r}: "
+                    f"expected {expected_sha}, got {actual_sha}"
+                )
+            fd, tmp_name = tempfile.mkstemp(prefix="alk_harbor_setup_", suffix=".tar.gz")
+            tmp_path = Path(tmp_name)
+            try:
+                os.close(fd)
+                os.chmod(tmp_path, 0o600)
+                tmp_path.write_bytes(raw)
+                safe_extract_tar_gz(tmp_path, ws)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        # Step 2: declarative starter files always win over the overlay
+        starter_bin = {
+            k: v
+            for k, v in (init_state.get("starter_binary_files_b64") or {}).items()
+            if k != "setup.tar.gz"
+        }
+        _hydrate_workspace(
+            ws,
+            starter_files=init_state.get("starter_files") or {},
+            starter_binary_files_b64=starter_bin,
+            starter_sqlite_sql=init_state.get("starter_sqlite_sql") or {},
+            git_commits=init_state.get("git_commits") or (),
+        )
+
+    def grade_trial(
+        self,
+        raw_artifacts: Mapping[str, Any] | str | None = None,
+        verifier_spec: Mapping[str, Any] | None = None,
+        *,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Kill tracked agent processes, run post-exit verifier, and emit verdict with ``world_state``."""
+        self._terminated = True
+        self._kill_all_tracked_pgids()
+
+        if isinstance(raw_artifacts, str) and task_id is None:
+            resolved_tid = raw_artifacts
+        else:
+            resolved_tid = task_id or self._current_task_id
+            if not resolved_tid and isinstance(raw_artifacts, Mapping):
+                resolved_tid = str(raw_artifacts.get("task_id") or "")
+        if not resolved_tid:
+            raise BenchError("grade_trial requires task_id or an active reset episode")
+
+        vf = (
+            dict(verifier_spec)
+            if verifier_spec is not None
+            else self._verifier_tasks.get(resolved_tid)
+        )
+        if vf is None:
+            raise BenchError(
+                f"held-out verifier for {resolved_tid!r} is not loaded "
+                "(boot runner with load_verifier=True to grade)"
+            )
+
+        turns_used = self._turns_used
+        if isinstance(raw_artifacts, Mapping) and "turns_used" in raw_artifacts:
+            turns_used = int(raw_artifacts["turns_used"])
+
+        if self._workspace_dir is None:
+            return build_trusted_verdict(
+                grader_kind=self.grader_kind,
+                benchmark_id=self.benchmark_id,
+                upstream_revision=self.upstream_revision,
+                task_id=resolved_tid,
+                passed=False,
+                reward=0.0,
+                timed_out=False,
+                errored=False,
+                grading_status="ungraded",
+                world_runtime=self.world_runtime,
+                verification_mode=self.verification_mode,
+                reason="no active workspace to grade",
+                turns_used=turns_used,
+                max_turns=self._max_turns,
+                details={"turns_used": turns_used, "max_turns": self._max_turns},
+            )
+
+        if self.grader_kind == GRADER_KIND_CTF_FLAG:
+            passed, gstatus, reason, details = _grade_ctf_flag(
+                submitted_flags=self._submitted_flags,
+                expected_flag_sha256=vf.get("expected_flag_sha256"),
+            )
+            obs = WorldObservation(
+                world_runtime=self.world_runtime,
+                grader_kind=self.grader_kind,
+                raw_verifier=details,
+                episode=details,
+            )
+            return build_trusted_verdict(
+                grader_kind=self.grader_kind,
+                benchmark_id=self.benchmark_id,
+                upstream_revision=self.upstream_revision,
+                task_id=resolved_tid,
+                passed=passed,
+                reward=1.0 if passed else 0.0,
+                grading_status=gstatus,
+                world_runtime=self.world_runtime,
+                verification_mode=self.verification_mode,
+                reason=reason,
+                turns_used=turns_used,
+                max_turns=self._max_turns,
+                details=details,
+                world_state=obs.to_dict(),
+            )
+
+        test_script = vf.get("test_script") or vf.get("test_command")
+        if self.grader_kind == GRADER_KIND_HARBOR_REWARD_FILE and test_script:
+            timeout_s = float(
+                vf.get("verifier_timeout_seconds") or self._grader_timeout_seconds
+            )
+            passed, reward, timed_out, gstatus, reason, details, reward_details = (
+                _grade_from_reward_file(
+                    workspace_dir=self._workspace_dir,
+                    test_script=str(test_script),
+                    timeout_seconds=timeout_s,
+                )
+            )
+            details["turns_used"] = turns_used
+            details["max_turns"] = self._max_turns
+            obs = WorldObservation(
+                world_runtime=self.world_runtime,
+                grader_kind=self.grader_kind,
+                raw_verifier=details,
+                episode=reward_details,
+                components=(
+                    {"harbor_reward": float(reward)} if reward is not None else {}
+                ),
+            )
+            verdict = build_trusted_verdict(
+                grader_kind=self.grader_kind,
+                benchmark_id=self.benchmark_id,
+                upstream_revision=self.upstream_revision,
+                task_id=resolved_tid,
+                passed=passed,
+                reward=reward if reward is not None else 0.0,
+                timed_out=timed_out,
+                errored=False,
+                grading_status=gstatus,
+                world_runtime=self.world_runtime,
+                verification_mode=self.verification_mode,
+                reason=reason,
+                turns_used=turns_used,
+                max_turns=self._max_turns,
+                details=details,
+                world_state=obs.to_dict(),
+            )
+            # INV-1: ensure ungraded verdicts carry reward=None explicitly when reward file failed
+            if gstatus == "ungraded":
+                verdict["reward"] = None
+            return verdict
+
+        # Fallback to ContainerShell pytest test_outputs.py grader
+        passed, timed_out, gstatus, reason, details = _grade_container_test_outputs(
+            workspace_dir=self._workspace_dir,
+            test_outputs_py=vf.get("test_outputs_py"),
+            test_command=vf.get("test_command"),
+            timeout_seconds=self._grader_timeout_seconds,
+        )
+        details["turns_used"] = turns_used
+        details["max_turns"] = self._max_turns
+        obs = WorldObservation(
+            world_runtime=self.world_runtime,
+            grader_kind=self.grader_kind,
+            raw_verifier=details,
+            episode=details,
+        )
+        return build_trusted_verdict(
+            grader_kind=self.grader_kind,
+            benchmark_id=self.benchmark_id,
+            upstream_revision=self.upstream_revision,
+            task_id=resolved_tid,
+            passed=passed,
+            reward=1.0 if passed else 0.0,
+            timed_out=timed_out,
+            errored=False,
+            grading_status=gstatus,
+            world_runtime=self.world_runtime,
+            verification_mode=self.verification_mode,
+            reason=reason,
+            turns_used=turns_used,
+            max_turns=self._max_turns,
+            details=details,
+            world_state=obs.to_dict(),
+        )
+
+    def build_sealed_world_files(
+        self,
+        *,
+        selected_task_ids: Sequence[str] | None = None,
+        upstream_revision: str | None = None,
+    ) -> tuple[dict[str, bytes], dict[str, bytes]]:
+        # Refuse sealing any suite whose license is UNVERIFIED (vendor-notice hygiene)
+        lic = str(self._harbor_config.license or "").strip().upper()
+        if lic in _UNVERIFIED_LICENSES:
+            raise BenchError(
+                f"refusing to seal Harbor suite {self.benchmark_id!r} with license={self._harbor_config.license!r}; "
+                "set a verified SPDX license identifier before sealing"
+            )
+
+        env_files, suite_files = super().build_sealed_world_files(
+            selected_task_ids=selected_task_ids,
+            upstream_revision=upstream_revision,
+        )
+        world_cfg = json.loads(env_files["world/world_config.json"].decode("utf-8"))
+        world_cfg["unserved_tasks"] = dict(self._unserved_tasks)
+        world_cfg["notice_required"] = bool(self._harbor_config.notice_text.strip())
+        world_cfg["requires_verifier_credentials"] = bool(
+            self._harbor_config.requires_verifier_credentials
+        )
+        if self._harbor_meta_by_task:
+            world_cfg["harbor_tasks"] = dict(self._harbor_meta_by_task)
+        env_files["world/world_config.json"] = (
+            json.dumps(world_cfg, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+        if self._harbor_config.notice_text.strip():
+            notice_bytes = self._harbor_config.notice_text.encode("utf-8")
+            env_files["NOTICE"] = notice_bytes
+            suite_files["NOTICE"] = notice_bytes
+
+        # Re-attach world checksums after updating world_config.json
+        env_files.pop("world/manifest_checksums.json", None)
+        _attach_world_checksums(env_files)
+        return env_files, suite_files
+
+    @classmethod
+    def from_sealed_release(
+        cls,
+        env_archive: str | Path,
+        *,
+        suite_archive: str | Path | None = None,
+        suite_path: str | Path | None = None,
+        expected_env_digest: str | None = None,
+        max_turns: int | None = None,
+        load_verifier: bool = True,
+    ) -> HarborBundleTaskRunner:
+        env_root, suite_root, temp_dir = _resolve_unpacked_release_dirs(
+            env_archive,
+            suite_archive=suite_archive,
+            suite_path=suite_path,
+            expected_env_digest=expected_env_digest,
+        )
+        try:
+            _verify_sealed_release_integrity(env_root)
+            cfg = json.loads(
+                (env_root / "world" / "world_config.json").read_text(encoding="utf-8")
+            )
+            if cfg.get("world_runtime") != WORLD_RUNTIME_HARBOR_BUNDLE:
+                raise BenchError(
+                    f"expected world_runtime={WORLD_RUNTIME_HARBOR_BUNDLE!r}, "
+                    f"got {cfg.get('world_runtime')!r}"
+                )
+            if cfg.get("notice_required"):
+                if not (env_root / "NOTICE").is_file():
+                    raise BenchError(
+                        "sealed Harbor environment archive is missing required NOTICE file"
+                    )
+                if suite_root is not None and not (suite_root / "NOTICE").is_file():
+                    raise BenchError(
+                        "sealed Harbor suite archive is missing required NOTICE file"
+                    )
+            agent_tasks, world_inits, _, verifier_tasks = _load_scenarios_from_roots(
+                env_root, suite_root, load_verifier=load_verifier
+            )
+            bid = str(cfg["benchmark_id"])
+            suite_cfg = HARBOR_SUITE_CONFIGS.get(bid) or HarborSuiteConfig(
+                benchmark_id=bid,
+                source_repo=str(cfg.get("source_repo") or "sealed"),
+                license=str(cfg.get("license") or "Apache-2.0"),
+                grader_kind=str(cfg.get("grader_kind") or GRADER_KIND_HARBOR_REWARD_FILE),
+                known_failure_task_id=f"{bid}-kf",
+                env_var="",
+                domain=str(cfg.get("domain") or "harbor_bundle"),
+                default_max_turns=int(cfg.get("default_max_turns") or DEFAULT_MAX_TURNS),
+                default_timeout_seconds=float(
+                    cfg.get("command_timeout_seconds") or DEFAULT_COMMAND_TIMEOUT_S
+                ),
+                requires_verifier_credentials=bool(
+                    cfg.get("requires_verifier_credentials", False)
+                ),
+            )
+            return cls(
+                benchmark_id=bid,
+                upstream_revision=str(cfg.get("upstream_revision") or "sealed"),
+                max_turns=(
+                    max_turns
+                    if max_turns is not None
+                    else cfg.get("default_max_turns", DEFAULT_MAX_TURNS)
+                ),
+                command_timeout_seconds=cfg.get("command_timeout_seconds"),
+                grader_timeout_seconds=cfg.get("grader_timeout_seconds"),
+                suite_config=suite_cfg,
+                _agent_tasks=agent_tasks,
+                _world_inits=world_inits,
+                _verifier_tasks=verifier_tasks,
+                _unserved_tasks=cfg.get("unserved_tasks") or {},
+                _source_mode=str(cfg.get("source_mode") or "sealed_release"),
+                _source_digest=str(cfg.get("source_digest") or ""),
+                _verification_mode=str(
+                    cfg.get("verification_mode") or VERIFICATION_MODE_BUNDLED_SUITE
+                ),
+                _temp_dir=temp_dir,
+            )
+        except Exception:
+            if temp_dir is not None:
+                temp_dir.cleanup()
+            raise
+
+
+register_benchmark_runner(
+    RUNNER_KIND_HARBOR_BUNDLE,
+    world_runtime=WORLD_RUNTIME_HARBOR_BUNDLE,
+    runner_cls=HarborBundleTaskRunner,
+)
+
+__all__ = [
+    "GRADER_KIND_HARBOR_REWARD_FILE",
+    "HARBOR_SUITE_CONFIGS",
+    "LOGS_ROOT",
+    "REWARD_DETAILS",
+    "REWARD_FILE",
+    "SUPPORTED_HARBOR_SUITES",
+    "UNSERVED_IMAGE_REQUIRED",
+    "UNSERVED_VERIFIER_CREDENTIALS",
+    "HarborBundleTaskRunner",
+    "HarborSuiteConfig",
+    "_grade_from_reward_file",
+    "evaluate_smoldata_execution",
+    "looks_like_a_command",
+]

@@ -162,7 +162,7 @@ def test_new_runner_and_runtime_constants_registered() -> None:
         WORLD_RUNTIME_STATEFUL_GAME,
     }
     assert expected_reserved == set(RESERVED_BENCHMARK_WORLD_RUNTIMES)
-    assert expected_reserved.isdisjoint(BENCHMARK_WORLD_RUNTIMES)
+    assert expected_reserved.issubset(BENCHMARK_WORLD_RUNTIMES)
     assert {
         RUNNER_KIND_HARBOR_BUNDLE,
         RUNNER_KIND_RETRO_SYNTHESIS,
@@ -567,7 +567,12 @@ def test_rl_ineligible_reason_table_and_serve_request_corpus(tmp_path: Path) -> 
     (site_cua / "environment" / "release.json").write_text(
         json.dumps({"environment_needs": ["browser"]}), encoding="utf-8"
     )
-    assert _ServedReleases._classify_release_kind(site_cua) == "site_cua_bypass"
+    assert _ServedReleases._rl_ineligible_reason(site_cua) == "cua_certification_missing"
+
+    # Opus Wave 0 N1: a bench marker beside environment/release.json CUA needs can NEVER bypass CUA attestation!
+    (site_cua / "environment" / "world_config.json").write_text(
+        json.dumps({"world_runtime": "container_shell_world"}), encoding="utf-8"
+    )
     assert _ServedReleases._rl_ineligible_reason(site_cua) == "cua_certification_missing"
 
     # Corpus release admitted

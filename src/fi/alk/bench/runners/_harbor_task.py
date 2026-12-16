@@ -433,7 +433,7 @@ def load_harbor_task_dir(
     )
 
 
-def _discover_harbor_task_dirs(root: Path) -> list[Path]:
+def _discover_harbor_candidate_dirs(root: Path, *, require_valid_markers: bool = True) -> list[Path]:
     candidate_roots = [root / "tasks", root]
     task_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
@@ -442,6 +442,8 @@ def _discover_harbor_task_dirs(root: Path) -> list[Path]:
             continue
         for child in sorted(base.iterdir()):
             if not child.is_dir() or child.name.startswith("."):
+                continue
+            if child.name == "tasks" and base == root:
                 continue
             resolved = child.resolve()
             if resolved in seen_dirs:
@@ -456,10 +458,48 @@ def _discover_harbor_task_dirs(root: Path) -> list[Path]:
                 or (child / "verifier" / "flag.sha256").is_file()
                 or (child / "verifier" / "flag.json").is_file()
             )
-            if has_instruction and has_tests:
+            has_any_marker = (
+                has_instruction
+                or has_tests
+                or (child / "task.toml").exists()
+                or (child / "task.toml").is_symlink()
+                or (child / "environment").exists()
+                or (child / "tests").exists()
+                or (child / "verifier").exists()
+            )
+            if (has_instruction and has_tests) if require_valid_markers else has_any_marker:
                 seen_dirs.add(resolved)
                 task_dirs.append(child)
     return task_dirs
+
+
+def _discover_harbor_task_dirs(root: Path) -> list[Path]:
+    return _discover_harbor_candidate_dirs(root, require_valid_markers=True)
+
+
+def load_harbor_suite_with_errors(
+    root: Path,
+    *,
+    benchmark_id: str,
+    domain: str,
+) -> tuple[list[HarborTaskSpec], dict[str, str]]:
+    """Load Harbor task directories under ``root``, collecting per-task refusals.
+
+    Returns ``(valid_specs, errors_by_task_id)`` where ``errors_by_task_id`` maps
+    each refused task directory name to ``"<code>: <message>"`` (fixing Opus P2-5b
+    so one malformed task does not abort loading an entire suite).
+    """
+    task_dirs = _discover_harbor_candidate_dirs(Path(root), require_valid_markers=False)
+    valid: list[HarborTaskSpec] = []
+    errors: dict[str, str] = {}
+    for tdir in task_dirs:
+        try:
+            valid.append(
+                load_harbor_task_dir(tdir, benchmark_id=benchmark_id, domain=domain)
+            )
+        except HarborTaskError as exc:
+            errors[tdir.name] = f"{exc.code}: {exc.message}"
+    return valid, errors
 
 
 def load_harbor_suite(
@@ -467,8 +507,14 @@ def load_harbor_suite(
     *,
     benchmark_id: str,
     domain: str,
+    skip_invalid: bool = False,
 ) -> list[HarborTaskSpec]:
     """Load all Harbor task directories under ``root`` (or ``root/tasks``)."""
+    if skip_invalid:
+        valid, _ = load_harbor_suite_with_errors(
+            root, benchmark_id=benchmark_id, domain=domain
+        )
+        return valid
     task_dirs = _discover_harbor_task_dirs(Path(root))
     return [
         load_harbor_task_dir(tdir, benchmark_id=benchmark_id, domain=domain)
@@ -596,5 +642,6 @@ __all__ = [
     "_load_harbor_upstream_tasks",
     "harbor_to_shell_definition",
     "load_harbor_suite",
+    "load_harbor_suite_with_errors",
     "load_harbor_task_dir",
 ]
