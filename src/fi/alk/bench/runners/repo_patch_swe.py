@@ -67,13 +67,10 @@ import json
 import logging
 import os
 import re
-import resource
 import secrets
 import shlex
 import shutil
-import signal
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -104,17 +101,24 @@ from ..tau_world_sealing import (
     _write_reproducible_tar_gz,
     safe_task_slug,
 )
-from .container_shell import _chown_tree_for_grader, _resolve_grader_uid_gid
+from ._shell_exec import (
+    MAX_SUBPROCESS_FSIZE_BYTES as MAX_SUBPROCESS_FSIZE_BYTES,
+    MAX_SUBPROCESS_NOFILE as MAX_SUBPROCESS_NOFILE,
+    MAX_SUBPROCESS_NPROC_LINUX as MAX_SUBPROCESS_NPROC_LINUX,
+    MAX_TOOL_OUTPUT_BYTES as MAX_TOOL_OUTPUT_BYTES,
+    _chown_tree as _chown_tree,
+    _chown_tree_for_grader,
+    _kill_pgid,
+    _make_rlimit_preexec as _make_rlimit_preexec,
+    _resolve_grader_uid_gid,
+    _run_subprocess_bounded,
+)
 
 logger = logging.getLogger(__name__)
 
 # --- Constants & Benchmark Configs ---------------------------------------------------
 
-MAX_TOOL_OUTPUT_BYTES = 65_536
 MAX_VIEW_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB file size cap
-MAX_SUBPROCESS_FSIZE_BYTES = 64 * 1024 * 1024
-MAX_SUBPROCESS_NOFILE = 256
-MAX_SUBPROCESS_NPROC_LINUX = 512
 
 DEFAULT_COMMAND_TIMEOUT_S = 30.0
 DEFAULT_TEST_TIMEOUT_S = 30.0
@@ -407,41 +411,6 @@ def _force_rmtree(path: Path) -> None:
     shutil.rmtree(path, onerror=_on_error)
 
 
-def _kill_pgid(pgid: int) -> None:
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _make_rlimit_preexec(timeout_seconds: float) -> Callable[[], None]:
-    cpu_limit = max(2, int(timeout_seconds) + 2)
-
-    def _apply_limits() -> None:
-        limits: list[tuple[int, int]] = [
-            (resource.RLIMIT_CPU, cpu_limit),
-            (resource.RLIMIT_FSIZE, MAX_SUBPROCESS_FSIZE_BYTES),
-            (resource.RLIMIT_NOFILE, MAX_SUBPROCESS_NOFILE),
-        ]
-        if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_NPROC"):
-            limits.append((resource.RLIMIT_NPROC, MAX_SUBPROCESS_NPROC_LINUX))
-        for res_kind, target in limits:
-            try:
-                soft, hard = resource.getrlimit(res_kind)
-                if hard == resource.RLIM_INFINITY:
-                    new_soft = target
-                    new_hard = target
-                else:
-                    new_soft = min(target, hard)
-                    new_hard = hard
-                if soft == resource.RLIM_INFINITY or new_soft <= hard:
-                    resource.setrlimit(res_kind, (new_soft, new_hard))
-            except (OSError, ValueError):
-                continue
-
-    return _apply_limits
-
-
 def _scrubbed_repo_env(
     home_dir: Path,
     *,
@@ -474,137 +443,6 @@ def _scrubbed_repo_env(
                 continue
             env[key_str] = str(v)
     return env
-
-
-def _run_subprocess_bounded(
-    argv: Sequence[str],
-    *,
-    cwd: Path,
-    env: Mapping[str, str],
-    timeout_seconds: float,
-    max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES,
-    tracked_pgids: set[int] | None = None,
-    stdin_bytes: bytes | None = None,
-    pass_fds: Sequence[int] = (),
-    close_parent_fds: Sequence[int] = (),
-    grader_user: str | None = None,
-) -> tuple[int | None, str, str, bool]:
-    """Run subprocess in its own session with rlimits, streaming output caps, and process-group SIGKILL cleanup."""
-    popen_extra: dict[str, Any] = {}
-    if grader_user is not None:
-        uid, gid = _resolve_grader_uid_gid(grader_user)
-        if os.geteuid() != uid or os.getegid() != gid:
-            popen_extra["user"] = uid
-            popen_extra["group"] = gid
-            popen_extra["extra_groups"] = []
-    try:
-        proc = subprocess.Popen(
-            list(argv),
-            cwd=str(cwd),
-            env=dict(env),
-            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            preexec_fn=_make_rlimit_preexec(timeout_seconds),
-            pass_fds=tuple(pass_fds),
-            **popen_extra,
-        )
-    finally:
-        for fd in close_parent_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    pgid = proc.pid
-    if tracked_pgids is not None:
-        tracked_pgids.add(pgid)
-
-    stdout_buf = bytearray()
-    stderr_buf = bytearray()
-    truncated_flags = [False, False]
-    cap_killed = threading.Event()
-
-    def _drain(stream: Any, buf: bytearray, flag_idx: int) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                chunk = stream.read(4096)
-                if not chunk:
-                    break
-                remaining = (max_output_bytes + 1) - len(buf)
-                if remaining > 0:
-                    buf.extend(chunk[:remaining])
-                if len(buf) > max_output_bytes:
-                    truncated_flags[flag_idx] = True
-                    cap_killed.set()
-                    _kill_pgid(pgid)
-                    break
-        except OSError:
-            return
-        finally:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-    t_out = threading.Thread(
-        target=_drain, args=(proc.stdout, stdout_buf, 0), daemon=True
-    )
-    t_err = threading.Thread(
-        target=_drain, args=(proc.stderr, stderr_buf, 1), daemon=True
-    )
-    t_out.start()
-    t_err.start()
-
-    if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.flush()
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
-    timed_out = False
-    returncode: int | None = None
-    try:
-        returncode = proc.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_pgid(pgid)
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    finally:
-        # Single E2B microVM per run with shared UID inside the sandbox; killpg
-        # cleans up the command process group (a fork()+setsid() child can escape
-        # killpg). Linux RLIMIT_NPROC is a fork cap, not OS-user isolation; same-UID
-        # bash can read installed package source unless deployed with a separate
-        # unprivileged agent UID or per-tool container.
-        _kill_pgid(pgid)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if tracked_pgids is not None:
-            tracked_pgids.discard(pgid)
-
-    def _format_stream(buf: bytearray, was_truncated: bool) -> str:
-        raw_text = bytes(buf[:max_output_bytes]).decode("utf-8", errors="replace")
-        if was_truncated:
-            return f"{raw_text}\n... [truncated at {max_output_bytes} bytes; process terminated]"
-        return raw_text
-
-    out_str = _format_stream(stdout_buf, truncated_flags[0])
-    err_str = _format_stream(stderr_buf, truncated_flags[1])
-    if cap_killed.is_set() and not timed_out:
-        returncode = returncode if returncode not in (None, 0) else 1
-    return (None if timed_out else returncode), out_str, err_str, timed_out
 
 
 def _init_isolated_git_repo(

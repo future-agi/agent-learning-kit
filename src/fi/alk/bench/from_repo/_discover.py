@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .._errors import BenchError
-from ..runners.container_shell import _SAFE_GIT_ARGS, _run_subprocess_bounded
+from ..runners._shell_exec import _run_subprocess_bounded
+from ..runners.container_shell import _SAFE_GIT_ARGS
 
 MAX_SOURCE_FILES = 25
 MIN_PROBLEM_STATEMENT_CHARS = 10
