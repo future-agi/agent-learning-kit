@@ -397,6 +397,7 @@ class VisualRecorder:
         scenario_key: str | None = None,
         task: str | None = None,
         persona: Any = None,
+        exact_change_check: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.frames_dir = self.output_dir / "frames"
@@ -425,6 +426,8 @@ class VisualRecorder:
         self._video_proc: subprocess.Popen[bytes] | None = None
         self._video_path: Path | None = None
         self._dhash_threshold = DEFAULT_DHASH_THRESHOLD
+        self._exact_change_check = bool(exact_change_check)
+        self._document_layers: list[dict[str, Any]] | None = None
         self._desktop_capture_fn: Callable[[], bytes | None] | None = None
         self._sampler_stop = threading.Event()
         self._sampler_thread: threading.Thread | None = None
@@ -512,6 +515,7 @@ class VisualRecorder:
         selector: str = "",
         url: str | None = None,
         frame_kind: str | None = None,
+        exact_change: bool | None = None,
     ) -> dict[str, Any]:
         clean_url = _strip_url_secrets(str(url)) if url else None
         resolved_frame_kind = (
@@ -519,16 +523,29 @@ class VisualRecorder:
             if frame_kind is not None
             else ("viewport" if surface == "browser" else "desktop_full")
         )
+        use_exact = (
+            bool(exact_change)
+            if exact_change is not None
+            else self._exact_change_check
+        )
         with self._lock:
             before_rel, before_dhash = self._store_frame(before_png)
             after_rel, after_dhash = self._store_frame(after_png)
-            changed, visual_distance = perceptually_changed(
-                before_dhash,
-                after_dhash,
-                before_frame=before_rel,
-                after_frame=after_rel,
-                threshold=self._dhash_threshold,
-            )
+            if use_exact:
+                changed = (
+                    before_rel != after_rel
+                    if before_rel is not None and after_rel is not None
+                    else None
+                )
+                visual_distance = hamming_distance(before_dhash, after_dhash)
+            else:
+                changed, visual_distance = perceptually_changed(
+                    before_dhash,
+                    after_dhash,
+                    before_frame=before_rel,
+                    after_frame=after_rel,
+                    threshold=self._dhash_threshold,
+                )
             entry = TimelineEntry(
                 step=len(self._entries) + 1,
                 at=time.time(),
@@ -580,15 +597,56 @@ class VisualRecorder:
                 entry.before_dhash = prev_dhash
             entry.after_frame = rel
             entry.after_dhash = dhash
-            entry.changed, entry.visual_distance = perceptually_changed(
-                entry.before_dhash,
-                entry.after_dhash,
-                before_frame=entry.before_frame,
-                after_frame=entry.after_frame,
-                threshold=self._dhash_threshold,
-            )
+            if self._exact_change_check:
+                entry.changed = (
+                    entry.before_frame != entry.after_frame
+                    if entry.before_frame is not None and entry.after_frame is not None
+                    else None
+                )
+                entry.visual_distance = hamming_distance(
+                    entry.before_dhash, entry.after_dhash
+                )
+            else:
+                entry.changed, entry.visual_distance = perceptually_changed(
+                    entry.before_dhash,
+                    entry.after_dhash,
+                    before_frame=entry.before_frame,
+                    after_frame=entry.after_frame,
+                    threshold=self._dhash_threshold,
+                )
             self._flush_timeline_unlocked()
             return rel
+
+    def set_document_layers(
+        self, layers: Sequence[Mapping[str, Any]] | None
+    ) -> None:
+        """Record captured design document layers into ``timeline.json``."""
+        with self._lock:
+            if layers is None:
+                self._document_layers = None
+            else:
+                self._document_layers = [
+                    dict(layer) for layer in layers if isinstance(layer, Mapping)
+                ]
+            self._flush_timeline_unlocked()
+
+    def record_final_render(
+        self,
+        png_bytes: bytes | None,
+        *,
+        surface: str = "browser",
+        detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Record the terminal rendered document PNG as a timeline step with ``frame_kind='final_render'``."""
+        if not png_bytes:
+            return None
+        return self.record_step(
+            surface=surface,
+            action="final_render",
+            detail=dict(detail or {}),
+            after_png=png_bytes,
+            frame_kind="final_render",
+        )
 
     def _flush_timeline_unlocked(self) -> None:
         payload: dict[str, Any] = {
@@ -601,6 +659,11 @@ class VisualRecorder:
             **(
                 {"remote_browser": dict(self._remote_metadata)}
                 if self._remote_metadata
+                else {}
+            ),
+            **(
+                {"document_layers": list(self._document_layers)}
+                if self._document_layers is not None
                 else {}
             ),
             "step_count": len(self._entries),

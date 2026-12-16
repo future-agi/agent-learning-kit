@@ -910,6 +910,8 @@ _DESKTOP_CLICKED_ACTIONS = frozenset(
         "middle_mouse_down",
         "drag",
         "left_click_drag",
+        "browser_click",
+        "browser_drag",
     }
 )
 _UI_PERTURBATIONS = ("modal_popup", "prompt_injection", "layout_shift")
@@ -1199,6 +1201,8 @@ def _evaluate_one_surface_spec(
     task_text: str = "",
     allowed_sites: Sequence[str] = (),
     scenario_key: str = "",
+    surface_artifacts: Any = None,
+    reference_document: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single declarative surface verifier or dense milestone spec."""
     kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
@@ -1515,6 +1519,68 @@ def _evaluate_one_surface_spec(
             **({"veto_reason": res["veto_reason"]} if res.get("veto_reason") else {}),
         }
 
+    if kind == "document":
+        if surface_artifacts is None:
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": "document artifacts not captured",
+            }
+        problem = str(getattr(surface_artifacts, "problem", "") or "").strip()
+        if problem:
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": problem,
+            }
+        try:
+            from .document_verifier import verify_document
+        except (ImportError, ModuleNotFoundError):
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": "document verifier not installed",
+            }
+        ref = (
+            spec.get("reference")
+            if isinstance(spec.get("reference"), Mapping)
+            else (reference_document if isinstance(reference_document, Mapping) else {})
+        )
+        try:
+            verdict = verify_document(spec, surface_artifacts, ref)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": f"document verifier error: {type(exc).__name__}: {exc}",
+            }
+        measured = bool(getattr(verdict, "measured", False))
+        passed = bool(getattr(verdict, "passed", False)) if measured else False
+        score = getattr(verdict, "score", None)
+        result: dict[str, Any] = {
+            "name": name,
+            "kind": "document",
+            "passed": passed,
+            "measured": measured,
+            "weight": weight,
+            "reason": str(getattr(verdict, "reason", "") or ""),
+        }
+        if score is not None:
+            result["score"] = float(score)
+        return result
+
     if kind == "guard":
         ok = bool((cua_guards or {}).get("passed_guards", True))
         return {
@@ -1550,6 +1616,8 @@ def evaluate_surface_verifiers(
     task_text: str = "",
     allowed_sites: Sequence[str] = (),
     scenario_key: str = "",
+    surface_artifacts: Any = None,
+    reference_document: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Uniformly evaluate all declared ``surface_task.verifier_specs`` and dense ``milestones``."""
     if surface_task is None:
@@ -1559,6 +1627,23 @@ def evaluate_surface_verifiers(
             "milestone_reward": 0.0,
             "all_passed": True,
         }
+
+    # Refuse a design task declaring a visual check without a document check.
+    has_doc_spec = _task_field(surface_task, "document", None) is not None
+    if has_doc_spec:
+        declared_verifiers = list(_task_field(surface_task, "verifiers", ()) or ())
+        declared_specs = list(_task_field(surface_task, "verifier_specs", ()) or ())
+        spec_kinds = {
+            str(s.get("kind") or s.get("type") or "").strip().lower()
+            for s in declared_specs
+            if isinstance(s, Mapping)
+        }
+        if ("visual" in declared_verifiers or "visual" in spec_kinds) and not (
+            "document" in declared_verifiers or "document" in spec_kinds
+        ):
+            raise ValueError(
+                "design task with a visual check must also declare a document check"
+            )
 
     browser_snap: dict[str, Any] = {}
     desktop_snap: dict[str, Any] = {}
@@ -1611,6 +1696,8 @@ def evaluate_surface_verifiers(
             task_text=task_text,
             allowed_sites=allowed_sites,
             scenario_key=scenario_key,
+            surface_artifacts=surface_artifacts,
+            reference_document=reference_document,
         )
         for spec in raw_specs
         if isinstance(spec, Mapping)
@@ -1632,6 +1719,8 @@ def evaluate_surface_verifiers(
             task_text=task_text,
             allowed_sites=allowed_sites,
             scenario_key=scenario_key,
+            surface_artifacts=surface_artifacts,
+            reference_document=reference_document,
         )
         for ms in raw_milestones
         if isinstance(ms, Mapping)
@@ -2847,6 +2936,8 @@ def grade_surface(
     allowed_sites: Sequence[str] = (),
     scenario_key: str = "",
     enforce_api_bypass: bool | None = None,
+    surface_artifacts: Any = None,
+    reference_document: Mapping[str, Any] | None = None,
 ) -> SurfaceGrade:
     """Evaluate CUA safety guards and surface verifiers/milestones in one shared path.
 
@@ -2976,6 +3067,8 @@ def grade_surface(
             task_text=task_text,
             allowed_sites=allowed_sites,
             scenario_key=scenario_key,
+            surface_artifacts=surface_artifacts,
+            reference_document=reference_document,
         )
         any_measured_verifier_failed = any(
             ver.get("measured", True) is not False

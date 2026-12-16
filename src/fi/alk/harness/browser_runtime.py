@@ -655,6 +655,7 @@ def _world_desktop_environment(
             start_browser=needs_desktop_browser,
             first_page=desktop_first_page,
             spki_pin=site_tls.spki_pin,
+            app=cfg.desktop.app,
             egress_proxy=proxy,
             uid=uid,
             gid=gid,

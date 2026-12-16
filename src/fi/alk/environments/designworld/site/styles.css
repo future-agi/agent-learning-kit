@@ -1,0 +1,310 @@
+:root {
+  --bg-app: #e5e7eb;
+  --bg-chrome: #ffffff;
+  --bg-panel: #f8fafc;
+  --fg-primary: #0f172a;
+  --fg-muted: #475569;
+  --border-color: #cbd5e1;
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --topbar-height: 48px;
+  --panel-width: 240px;
+}
+
+/* Skin 1: Figma */
+html[data-skin="figma"] {
+  --bg-app: #e5e5e5;
+  --bg-chrome: #2c2c2c;
+  --bg-panel: #ffffff;
+  --fg-primary: #1e1e1e;
+  --fg-muted: #6e6e6e;
+  --border-color: #e6e6e6;
+  --accent: #0d99ff;
+}
+
+/* Skin 2: Canva */
+html[data-skin="canva"] {
+  --bg-app: #ebecf0;
+  --bg-chrome: #00c4cc;
+  --bg-panel: #ffffff;
+  --fg-primary: #0e1318;
+  --fg-muted: #5c6370;
+  --border-color: #dfe3e8;
+  --accent: #7d2ae8;
+}
+
+/* Skin 3: Slides */
+html[data-skin="slides"] {
+  --bg-app: #f1f3f4;
+  --bg-chrome: #ffffff;
+  --bg-panel: #f8f9fa;
+  --fg-primary: #202124;
+  --fg-muted: #5f6368;
+  --border-color: #dadce0;
+  --accent: #fbbc04;
+  --accent-fg: #202124;
+}
+
+/* Skin 4: PowerPoint */
+html[data-skin="powerpoint"] {
+  --bg-app: #e6e6e6;
+  --bg-chrome: #b7472a;
+  --bg-panel: #f3f2f1;
+  --fg-primary: #323130;
+  --fg-muted: #605e5c;
+  --border-color: #d2d0ce;
+  --accent: #b7472a;
+}
+
+/* Skin 5: Sketch */
+html[data-skin="sketch"] {
+  --bg-app: #ececec;
+  --bg-chrome: #f5f5f5;
+  --bg-panel: #fafafa;
+  --fg-primary: #222222;
+  --fg-muted: #666666;
+  --border-color: #dcdcdc;
+  --accent: #fdad00;
+  --accent-fg: #1a1a1a;
+}
+
+/* Skin 6: Illustrator */
+html[data-skin="illustrator"] {
+  --bg-app: #262626;
+  --bg-chrome: #383838;
+  --bg-panel: #424242;
+  --fg-primary: #f0f0f0;
+  --fg-muted: #b8b8b8;
+  --border-color: #555555;
+  --accent: #ff9a00;
+  --accent-fg: #1c1c1c;
+}
+
+html[data-theme="dark"] {
+  --bg-app: #111827;
+  --bg-chrome: #1f2937;
+  --bg-panel: #1e293b;
+  --fg-primary: #f1f5f9;
+  --fg-muted: #94a3b8;
+  --border-color: #334155;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg-app);
+  color: var(--fg-primary);
+  overflow: hidden;
+}
+
+.editor-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--topbar-height);
+  padding: 0 12px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-color);
+  gap: 12px;
+}
+
+html[data-skin="figma"] .topbar,
+html[data-skin="canva"] .topbar,
+html[data-skin="powerpoint"] .topbar,
+html[data-skin="illustrator"] .topbar {
+  color: #ffffff;
+}
+
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.brand-name {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.task-title {
+  opacity: 0.85;
+}
+
+.tool-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tool-btn,
+.mini-btn {
+  border: 1px solid var(--border-color);
+  background: var(--bg-panel);
+  color: var(--fg-primary);
+  border-radius: 4px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tool-btn.active {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
+.save-status {
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+.workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.left-panel,
+.right-panel {
+  width: var(--panel-width);
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-color);
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.right-panel {
+  border-right: none;
+  border-left: 1px solid var(--border-color);
+}
+
+.panel-heading {
+  margin: 0 0 8px 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--fg-muted);
+}
+
+.asset-list,
+.layer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.asset-item,
+.layer-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  background: transparent;
+  color: var(--fg-primary);
+}
+
+.layer-item.selected {
+  border-color: var(--accent);
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.stage-viewport {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 20px;
+}
+
+.canvas-frame {
+  position: relative;
+  background: #ffffff;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
+  outline: none;
+  user-select: none;
+}
+
+.canvas-el {
+  position: absolute;
+  box-sizing: border-box;
+  transform-origin: center center;
+  cursor: move;
+}
+
+.canvas-el.selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.canvas-el-circle {
+  border-radius: 50%;
+}
+
+.canvas-el-text {
+  white-space: pre-wrap;
+  line-height: 1.2;
+  padding: 2px;
+}
+
+.canvas-el-image {
+  background: #cbd5e1;
+  border: 1px dashed #64748b;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: #334155;
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.field-row input {
+  width: 130px;
+  padding: 4px 6px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-primary);
+  font-size: 12px;
+}
+
+.order-buttons {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}

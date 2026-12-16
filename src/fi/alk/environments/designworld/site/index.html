@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en" data-pending="0" data-skin="figma" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DesignWorld Editor</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="editor-shell" class="editor-shell">
+    <header class="topbar" role="banner">
+      <div class="brand-group">
+        <span id="brand-name" class="brand-name">DesignWorld</span>
+        <span id="task-title" class="task-title">Untitled Design</span>
+      </div>
+      <div class="tool-strip" role="toolbar" aria-label="Editor tools">
+        <button id="tool-select" type="button" class="tool-btn active" data-tool="select">Select</button>
+        <button id="tool-rect" type="button" class="tool-btn" data-tool="rect">Rectangle</button>
+        <button id="tool-circle" type="button" class="tool-btn" data-tool="circle">Circle</button>
+        <button id="tool-text" type="button" class="tool-btn" data-tool="text">Text</button>
+        <button id="tool-undo" type="button" class="tool-btn" data-action="undo">Undo</button>
+        <button id="tool-redo" type="button" class="tool-btn" data-action="redo">Redo</button>
+        <button id="tool-delete" type="button" class="tool-btn" data-action="delete">Delete</button>
+      </div>
+      <div class="status-group">
+        <span id="save-status" class="save-status">Saved</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="left-panel" aria-label="Layers and Assets">
+        <section class="panel-section">
+          <h2 class="panel-heading">Assets</h2>
+          <ul id="asset-list" class="asset-list"></ul>
+        </section>
+        <section class="panel-section">
+          <h2 class="panel-heading">Layers</h2>
+          <ul id="layer-list" class="layer-list"></ul>
+        </section>
+      </aside>
+
+      <main class="stage-viewport" aria-label="Design Canvas">
+        <div id="canvas-frame" class="canvas-frame" tabindex="0"></div>
+      </main>
+
+      <aside class="right-panel" aria-label="Inspector">
+        <section class="panel-section">
+          <h2 class="panel-heading">Canvas</h2>
+          <label class="field-row">
+            <span>Background</span>
+            <input id="prop-bg" type="text" value="#ffffff">
+          </label>
+        </section>
+        <section id="element-inspector" class="panel-section">
+          <h2 class="panel-heading">Selection</h2>
+          <label class="field-row"><span>X</span><input id="prop-x" type="number" step="1"></label>
+          <label class="field-row"><span>Y</span><input id="prop-y" type="number" step="1"></label>
+          <label class="field-row"><span>W</span><input id="prop-w" type="number" step="1"></label>
+          <label class="field-row"><span>H</span><input id="prop-h" type="number" step="1"></label>
+          <label class="field-row"><span>Angle</span><input id="prop-angle" type="number" step="1"></label>
+          <label class="field-row"><span>Opacity</span><input id="prop-opacity" type="number" step="0.05" min="0" max="1"></label>
+          <label class="field-row"><span>Fill</span><input id="prop-fill" type="text"></label>
+          <label class="field-row"><span>Text</span><input id="prop-text" type="text"></label>
+          <label class="field-row"><span>Font Size</span><input id="prop-font-size" type="number" step="1" min="6" max="500"></label>
+          <div class="order-buttons">
+            <button id="btn-forward" type="button" class="mini-btn">Bring Forward</button>
+            <button id="btn-backward" type="button" class="mini-btn">Send Backward</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+  <script src="/store.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>

@@ -378,6 +378,7 @@ class ModelSurfacePolicy:
         self._max_history_screenshots = max(1, int(max_history_screenshots))
         self._timeout_seconds = float(timeout_seconds)
         self._messages: list[dict[str, Any]] = []
+        self._pinned_images: set[tuple[int, int]] = set()
         self._pending_tool_call_ids: list[str] = []
         self._initialized = False
         self.tokens = 0
@@ -401,13 +402,17 @@ class ModelSurfacePolicy:
         return "\n\n".join(p for p in parts if p)
 
     def _trim_screenshot_history(self) -> None:
-        """Retain only the most recent `self._max_history_screenshots` image parts in `self._messages`."""
+        """Retain only the most recent `self._max_history_screenshots` non-pinned image parts."""
         image_positions: list[tuple[int, int]] = []
         for msg_idx, msg in enumerate(self._messages):
             content = msg.get("content")
             if isinstance(content, list):
                 for part_idx, part in enumerate(content):
-                    if isinstance(part, Mapping) and part.get("type") == "image_url":
+                    if (
+                        isinstance(part, Mapping)
+                        and part.get("type") == "image_url"
+                        and (msg_idx, part_idx) not in self._pinned_images
+                    ):
                         image_positions.append((msg_idx, part_idx))
         excess = len(image_positions) - self._max_history_screenshots
         if excess <= 0:
@@ -424,7 +429,8 @@ class ModelSurfacePolicy:
         task: dict[str, Any],
         tools: Sequence[PublicTool],
     ) -> PolicyTurn:
-        if not self._initialized:
+        first_turn = not self._initialized
+        if first_turn:
             self._messages.append(
                 {"role": "system", "content": self._build_system_prompt(task)}
             )
@@ -444,14 +450,18 @@ class ModelSurfacePolicy:
                 )
             self._pending_tool_call_ids = []
 
+        screenshot_only = (
+            str(task.get("observation") or "full").strip().lower() == "screenshot"
+        )
         url = str(observation.get("url") or "")
         viewport = observation.get("viewport") or {}
-        a11y_tree = observation.get("a11y_tree") or []
+        a11y_tree = [] if screenshot_only else (observation.get("a11y_tree") or [])
         summary_lines = [
             f"Step: {observation.get('step', 0)}",
-            f"URL: {url or '(none)'}",
             f"Viewport: {viewport.get('width', '?')}x{viewport.get('height', '?')}",
         ]
+        if not screenshot_only:
+            summary_lines.insert(1, f"URL: {url or '(none)'}")
         if a11y_tree:
             summary_lines.append(
                 "Accessibility tree: " + json.dumps(a11y_tree[:100], default=str)[:4000]
@@ -459,6 +469,19 @@ class ModelSurfacePolicy:
         content_parts: list[dict[str, Any]] = [
             {"type": "text", "text": "\n".join(summary_lines)}
         ]
+        pinned_local_indices: list[int] = []
+        if first_turn:
+            ref_b64 = task.get("reference_png_b64")
+            if not ref_b64 and isinstance(task.get("reference_png"), (bytes, bytearray)):
+                ref_b64 = base64.b64encode(bytes(task["reference_png"])).decode("ascii")
+            if isinstance(ref_b64, str) and ref_b64:
+                pinned_local_indices.append(len(content_parts))
+                content_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{ref_b64}"},
+                    }
+                )
         png = observation.get("screenshot_png")
         if isinstance(png, (bytes, bytearray)) and png:
             b64 = base64.b64encode(bytes(png)).decode("ascii")
@@ -468,6 +491,9 @@ class ModelSurfacePolicy:
                     "image_url": {"url": f"data:image/png;base64,{b64}"},
                 }
             )
+        msg_idx = len(self._messages)
+        for part_idx in pinned_local_indices:
+            self._pinned_images.add((msg_idx, part_idx))
         self._messages.append({"role": "user", "content": content_parts})
         self._trim_screenshot_history()
 
@@ -718,19 +744,33 @@ class EndpointSurfacePolicy:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
 
+        step_num = int(observation.get("step", 0))
+        screenshot_only = (
+            str(task.get("observation") or "full").strip().lower() == "screenshot"
+        )
+        task_payload: dict[str, Any] = {
+            "instruction": str(task.get("instruction") or ""),
+            "start_url": task.get("start_url"),
+            "surface": str(task.get("surface") or "browser"),
+        }
+        if step_num == 0:
+            ref_b64 = task.get("reference_png_b64")
+            if not ref_b64 and isinstance(task.get("reference_png"), (bytes, bytearray)):
+                ref_b64 = base64.b64encode(bytes(task["reference_png"])).decode("ascii")
+            if isinstance(ref_b64, str) and ref_b64:
+                task_payload["reference_png_b64"] = ref_b64
+
         payload = {
             "protocol": CUA_TURN_PROTOCOL,
             "episode_id": self._episode_id,
-            "step": int(observation.get("step", 0)),
-            "task": {
-                "instruction": str(task.get("instruction") or ""),
-                "start_url": task.get("start_url"),
-                "surface": str(task.get("surface") or "browser"),
-            },
+            "step": step_num,
+            "task": task_payload,
             "observation": {
                 "screenshot_png_b64": png_b64,
                 "url": str(observation.get("url") or ""),
-                "a11y_tree": list(observation.get("a11y_tree") or []),
+                "a11y_tree": []
+                if screenshot_only
+                else list(observation.get("a11y_tree") or []),
                 "viewport": dict(
                     observation.get("viewport") or {"width": 1280, "height": 800}
                 ),
@@ -862,15 +902,63 @@ def _surface_task_dict(
     *,
     conversation_scenario: Any = None,
     has_desktop: bool = False,
+    bundle_dir: Any = None,
 ) -> dict[str, Any]:
     raw_task = getattr(scenario, "surface_task", None)
     if raw_task is None and conversation_scenario is not None:
         raw_task = getattr(conversation_scenario, "surface_task", None)
-    start_url: str | None = None
-    if isinstance(raw_task, Mapping):
-        start_url = raw_task.get("start_url")
-    elif raw_task is not None:
-        start_url = getattr(raw_task, "start_url", None)
+
+    def _st_field(name: str, default: Any = None) -> Any:
+        if raw_task is None:
+            return default
+        val = (
+            raw_task.get(name, default)
+            if isinstance(raw_task, Mapping)
+            else getattr(raw_task, name, default)
+        )
+        return default if val is None else val
+
+    start_url: str | None = _st_field("start_url", None)
+    observation_mode = str(_st_field("observation", "full") or "full").strip().lower()
+    max_steps = _st_field("max_steps", None)
+    max_seconds = _st_field("max_seconds", None)
+    reference_image = _st_field("reference_image", None)
+    reference_png_b64: str | None = None
+    if (
+        isinstance(reference_image, str)
+        and reference_image.strip()
+        and bundle_dir is not None
+    ):
+        cleaned = reference_image.strip()
+        if cleaned not in (".", "..") and not any(
+            ch in cleaned for ch in ("/", "\\", "\0")
+        ):
+            from pathlib import Path
+
+            base = Path(bundle_dir) / "scenarios"
+            if base.is_dir():
+                for key in (
+                    getattr(scenario, "source_scenario_key", None),
+                    getattr(scenario, "scenario_key", None),
+                    getattr(scenario, "name", None),
+                ):
+                    if not isinstance(key, str) or not key.strip():
+                        continue
+                    folder = (base / key).resolve()
+                    try:
+                        folder.relative_to(base.resolve())
+                    except ValueError:
+                        continue
+                    target = (folder / cleaned).resolve()
+                    try:
+                        target.relative_to(folder)
+                    except ValueError:
+                        continue
+                    if target.is_file():
+                        reference_png_b64 = base64.b64encode(
+                            target.read_bytes()
+                        ).decode("ascii")
+                        break
 
     presented_fields = getattr(scenario, "presented_fields", None)
     presented_instruction = (
@@ -905,11 +993,19 @@ def _surface_task_dict(
             instruction = candidate.strip()
             break
 
-    return {
+    result: dict[str, Any] = {
         "instruction": instruction,
         "start_url": start_url,
         "surface": "desktop" if has_desktop else "browser",
+        "observation": observation_mode,
     }
+    if max_steps is not None:
+        result["max_steps"] = int(max_steps)
+    if max_seconds is not None:
+        result["max_seconds"] = int(max_seconds)
+    if reference_png_b64:
+        result["reference_png_b64"] = reference_png_b64
+    return result
 
 
 def _episode_transcript(
@@ -1005,6 +1101,17 @@ class SurfaceAgentCallRunner:
             scenario,
             conversation_scenario=conversation_scenario,
             has_desktop=has_desktop,
+            bundle_dir=self._context.bundle_dir,
+        )
+        effective_max_steps = (
+            int(task["max_steps"])
+            if task.get("max_steps") is not None
+            else self._max_steps
+        )
+        effective_deadline_s = (
+            float(task["max_seconds"])
+            if task.get("max_seconds") is not None
+            else self._deadline_s
         )
         executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
         policy = self._policy_factory(scenario)
@@ -1040,8 +1147,8 @@ class SurfaceAgentCallRunner:
                 executor,
                 task=task,
                 tools=tools,
-                max_steps=self._max_steps,
-                deadline_s=self._deadline_s,
+                max_steps=effective_max_steps,
+                deadline_s=effective_deadline_s,
             )
             transcript = _episode_transcript(task, episode)
         except CallAborted as exc:

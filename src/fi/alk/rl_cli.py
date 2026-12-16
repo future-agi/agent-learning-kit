@@ -105,6 +105,29 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=None, help="Seconds to wait with --wait.")
 
     p = sub.add_parser(
+        "eval-card",
+        parents=[common],
+        help="Build a futureagi.eval-card.v1 JSON or Markdown card from an evaluation and/or local episodes.",
+    )
+    p.add_argument("--evaluation", dest="evaluation_id", default=None, help="Platform evaluation ID.")
+    p.add_argument("--episodes", default=None, help="Optional local JSON/JSONL file of episode records.")
+    p.add_argument("--out", default=None, help="Destination file path (.json or .md).")
+    p.add_argument("--format", choices=("json", "markdown"), default="json")
+    p.add_argument("--env", dest="environment", default="", help="Environment name.")
+    p.add_argument("--version", default="1.0", help="Environment version.")
+    p.add_argument("--model", dest="model_name", default=None, help="Model or checkpoint label.")
+    p.add_argument("--planned", type=int, default=None, help="Planned trial count.")
+    p.add_argument("--alk-commit", default="")
+    p.add_argument("--platform-commit", default="")
+    p.add_argument("--template-reference", default="")
+    p.add_argument("--environment-digest", default="")
+    p.add_argument("--suite-digest", default="")
+    p.add_argument("--reward-definition", default="")
+    p.add_argument("--checkpoint-sha256", default="")
+    p.add_argument("--verifier-id", default="")
+    p.add_argument("--public-exposure", default="held_out_private")
+
+    p = sub.add_parser(
         "finish",
         parents=[common, policy],
         help="Mark a labelled training run finished; with a model endpoint, also score its checkpoint.",
@@ -209,6 +232,54 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
         if args.wait:
             return trainer.wait_for_evaluation(args.evaluation_id, timeout=args.timeout, **sdk)
         return trainer.evaluation(args.evaluation_id, **sdk)
+    if command == "eval-card":
+        from pathlib import Path
+
+        from .harness.eval_card import (
+            build_eval_card,
+            load_episode_records,
+            write_eval_card,
+        )
+
+        if not args.evaluation_id and not args.episodes:
+            raise trainer.TrainerError("give --evaluation <id> and/or --episodes <path>")
+        evaluation_obj = (
+            trainer.evaluation(args.evaluation_id, **sdk)
+            if args.evaluation_id
+            else None
+        )
+        episode_rows = (
+            load_episode_records(Path(args.episodes)) if args.episodes else None
+        )
+        env_name = args.environment or (
+            str(evaluation_obj.get("environment") or "")
+            if isinstance(evaluation_obj, dict)
+            else ""
+        )
+        card = build_eval_card(
+            env=env_name or "unknown",
+            version=args.version,
+            evaluation=evaluation_obj if isinstance(evaluation_obj, dict) else None,
+            episodes=episode_rows,
+            model_name=args.model_name,
+            planned=args.planned,
+            alk_commit=args.alk_commit,
+            platform_commit=args.platform_commit,
+            template_reference=args.template_reference,
+            environment_digest=args.environment_digest,
+            suite_digest=args.suite_digest,
+            reward_definition=args.reward_definition,
+            checkpoint_sha256=args.checkpoint_sha256,
+            verifier_id=args.verifier_id,
+            public_exposure=args.public_exposure,
+        )
+        if args.out:
+            write_eval_card(
+                card,
+                Path(args.out),
+                markdown=(args.format == "markdown"),
+            )
+        return card
     if command == "finish":
         if not args.policy_base_url:
             return trainer.finish_training_run(args.environment, args.training_run, checkpoint=args.checkpoint, **sdk)

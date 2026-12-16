@@ -432,7 +432,18 @@ class DesktopSession:
         token: str | None = None,
         log: ActionLog | None = None,
         recorder: VisualRecorder | None = None,
+        app: str = "",
+        design_width: int = 1080,
+        design_height: int = 1080,
     ) -> None:
+        cleaned_app = str(app or "").strip().lower()
+        if cleaned_app not in ("", "inkscape"):
+            raise ValueError(
+                f"unsupported desktop app {app!r}; expected '' or 'inkscape'"
+            )
+        self.app = cleaned_app
+        self.design_width = max(1, int(design_width))
+        self.design_height = max(1, int(design_height))
         self.work_dir = Path(work_dir)
         self.desktop_dir = self.work_dir / "desktop"
         self.workspace_dir = self.desktop_dir / "workspace"
@@ -469,6 +480,7 @@ class DesktopSession:
         self._atspi_proc: subprocess.Popen[bytes] | None = None
         self._wm_proc: subprocess.Popen[bytes] | None = None
         self._terminal_proc: subprocess.Popen[bytes] | None = None
+        self._app_proc: subprocess.Popen[bytes] | None = None
         self._vnc_proc: subprocess.Popen[bytes] | None = None
         self._vnc_port: int | None = None
         self._vnc_auth_file: Path | None = None
@@ -675,7 +687,11 @@ class DesktopSession:
             env = self._x11_env(daemon=True)
             openbox = shutil.which("openbox")
             if openbox:
-                self._wm_proc = subprocess.Popen([openbox], **self._popen_kwargs(env))
+                ob_cmd = [openbox]
+                if self.app == "inkscape":
+                    rc_path = self._write_no_terminal_openbox_config()
+                    ob_cmd.extend(["--config-file", str(rc_path)])
+                self._wm_proc = subprocess.Popen(ob_cmd, **self._popen_kwargs(env))
                 time.sleep(0.25)
             xsetroot = shutil.which("xsetroot")
             if xsetroot:
@@ -749,6 +765,8 @@ class DesktopSession:
                     spki_pin=self._spki_pin,
                 )
                 self.browser.start()
+            elif self.app == "inkscape":
+                self._launch_inkscape_app()
             else:
                 self._launch_workspace_terminal()
 
@@ -756,6 +774,130 @@ class DesktopSession:
         except BaseException:
             self.close()
             raise
+
+    def _write_no_terminal_openbox_config(self) -> Path:
+        """Write an Openbox rc.xml + menu.xml with no terminal entries (prevents hand-editing SVG)."""
+        ob_dir = self.desktop_dir / "openbox"
+        ob_dir.mkdir(parents=True, exist_ok=True)
+        menu_path = ob_dir / "menu.xml"
+        rc_path = ob_dir / "rc.xml"
+        menu_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<openbox_menu>\n"
+            '  <menu id="root-menu" label="DesignWorld">\n'
+            '    <item label="Inkscape">\n'
+            '      <action name="Execute"><command>inkscape</command></action>\n'
+            "    </item>\n"
+            "  </menu>\n"
+            "</openbox_menu>\n",
+            encoding="utf-8",
+        )
+        rc_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<openbox_config>\n"
+            "  <menu>\n"
+            f"    <file>{menu_path}</file>\n"
+            "  </menu>\n"
+            "  <applications>\n"
+            '    <application class="*">\n'
+            "      <maximized>yes</maximized>\n"
+            "    </application>\n"
+            "  </applications>\n"
+            "</openbox_config>\n",
+            encoding="utf-8",
+        )
+        return rc_path
+
+    def _clear_inkscape_settings(self) -> None:
+        """Delete saved Inkscape preferences, caches, and recent-files history before launch/reset."""
+        for base in (self.workspace_dir, self.desktop_dir):
+            for rel in (
+                ".config/inkscape",
+                ".cache/inkscape",
+                ".local/share/recently-used.xbel",
+            ):
+                target = base / rel
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.exists():
+                    target.unlink(missing_ok=True)
+
+    def _write_blank_design_svg(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        filename: str = "design.svg",
+    ) -> Path:
+        """Create a fresh blank SVG canvas of the task's dimensions inside ``self.workspace_dir``."""
+        w = max(1, int(width if width is not None else self.design_width))
+        h = max(1, int(height if height is not None else self.design_height))
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        svg_path = self.workspace_dir / filename
+        svg_content = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+            f'viewBox="0 0 {w} {h}">\n'
+            f'  <rect id="background" x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>\n'
+            "</svg>\n"
+        )
+        svg_path.write_text(svg_content, encoding="utf-8")
+        if self._uid is not None and self._gid is not None and can_drop_privileges():
+            safe_chown(svg_path, self._uid, self._gid)
+        return svg_path
+
+    def _launch_inkscape_app(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        """Clear Inkscape settings, create blank ``design.svg``, launch Inkscape, and maximize."""
+        if self._app_proc is not None:
+            _kill_proc_group(self._app_proc)
+            self._app_proc = None
+        if self._display_num is None or self.start_browser:
+            return
+        self._clear_inkscape_settings()
+        svg_path = self._write_blank_design_svg(width=width, height=height)
+        inkscape = shutil.which("inkscape")
+        if not inkscape:
+            logger.warning("desktop: inkscape binary not found; skipping launch")
+            return
+        app_env = self._x11_env(daemon=False)
+        try:
+            self._app_proc = subprocess.Popen(
+                [inkscape, str(svg_path)],
+                **self._popen_kwargs(app_env),
+            )
+        except OSError as exc:
+            logger.warning("desktop: inkscape launch skipped: %s", exc)
+            return
+        wmctrl = shutil.which("wmctrl")
+        if wmctrl:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if self._app_proc.poll() is not None:
+                    break
+                try:
+                    done = subprocess.run(
+                        [wmctrl, "-r", "Inkscape", "-b", "add,maximized_vert,maximized_horz"],
+                        timeout=1.5,
+                        check=False,
+                        **self._run_as_agent_kwargs(app_env),
+                    )
+                    if done.returncode == 0:
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.25)
+
+    def app_exit_status(self) -> int | None:
+        """Return managed desktop app process status: ``None`` running, ``>=0`` clean exit, ``<0`` signal crash."""
+        proc = self._app_proc
+        if proc is None:
+            return None
+        return proc.poll()
 
     def _launch_workspace_terminal(self) -> None:
         """Launch a fresh Workspace Terminal in ``self.workspace_dir`` for desktop-only worlds."""
@@ -1717,6 +1859,9 @@ class DesktopSession:
         """Clean ALL workspace files (including dotfiles), close agent windows, clear clipboard,
         release held modifier keys, restart desktop-only terminal, reset browser context, and clear action logs."""
         with self._action_lock:
+            if self._app_proc is not None:
+                _kill_proc_group(self._app_proc)
+                self._app_proc = None
             if self._terminal_proc is not None:
                 _kill_proc_group(self._terminal_proc)
                 self._terminal_proc = None
@@ -1738,7 +1883,10 @@ class DesktopSession:
             if self.browser is not None:
                 self.browser.reset()
             elif not self.start_browser:
-                self._launch_workspace_terminal()
+                if self.app == "inkscape":
+                    self._launch_inkscape_app()
+                else:
+                    self._launch_workspace_terminal()
             with self._lock:
                 self._actions.clear()
 
@@ -1794,6 +1942,7 @@ class DesktopSession:
             self.browser.close()
             self.browser = None
         for proc in (
+            self._app_proc,
             self._terminal_proc,
             self._vnc_proc,
             self._wm_proc,
@@ -1802,6 +1951,7 @@ class DesktopSession:
             self._xvfb_proc,
         ):
             _kill_proc_group(proc)
+        self._app_proc = None
         self._terminal_proc = None
         self._vnc_proc = None
         if self._vnc_auth_file is not None:

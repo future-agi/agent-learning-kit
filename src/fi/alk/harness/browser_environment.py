@@ -162,6 +162,7 @@ class DesktopConfig:
     local_world: bool = True
     record_video: bool = True
     enable_vnc: bool = False
+    app: Literal["", "inkscape"] = ""
 
 
 @dataclass(frozen=True)
@@ -1108,6 +1109,27 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
                 reason="invalid_flags",
             )
         )
+    raw_app = raw.get("app", "")
+    if raw_app is None:
+        app_val = ""
+    elif isinstance(raw_app, str):
+        app_val = raw_app.strip().lower()
+    else:
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "desktop_environment.app must be a string ('', or 'inkscape').",
+                reason="invalid_app",
+            )
+        )
+    if app_val not in ("", "inkscape"):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                f"desktop_environment.app {raw_app!r} is unsupported; expected '' or 'inkscape'.",
+                reason="invalid_app",
+            )
+        )
     return DesktopConfig(
         enabled=enabled,
         width=width,
@@ -1115,6 +1137,7 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
         local_world=local_world,
         record_video=record_video,
         enable_vnc=enable_vnc,
+        app=app_val,  # type: ignore[arg-type]
     )
 
 
