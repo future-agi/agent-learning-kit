@@ -91,13 +91,28 @@ class BaseLLMJudgeMetric(BaseMetric[LLMJudgeInputType], ABC):
         if isinstance(self.provider, LiteLLMProvider):
             if not self.provider._supports_schema(self.model):
                 response_format = {"type": "json_object"}
+        usage: Optional[Dict[str, Any]] = None
+        clear_usage = getattr(self.provider, "clear_last_usage", None)
+        if callable(clear_usage):
+            clear_usage()
         try:
-            response_text = self.provider.get_completion(
+            raw_response = self.provider.get_completion(
                 model=self.model,
                 messages=messages,
                 response_format=response_format,
                 **self.provider_kwargs,
             )
+            if isinstance(raw_response, tuple) and len(raw_response) == 2:
+                response_text, tuple_usage = raw_response
+                usage = dict(tuple_usage) if isinstance(tuple_usage, dict) else None
+            else:
+                response_text = raw_response
+                get_usage = getattr(self.provider, "get_last_usage", None)
+                if callable(get_usage):
+                    usage = get_usage()
+                else:
+                    raw_usage = getattr(self.provider, "last_usage", None)
+                    usage = dict(raw_usage) if isinstance(raw_usage, dict) else None
         except Exception as e:
             msg = f"LLM provider failed: {e}"
             return {
@@ -109,12 +124,18 @@ class BaseLLMJudgeMetric(BaseMetric[LLMJudgeInputType], ABC):
 
         try:
             parsed_output = self._parse_response_with_fallback(response_text)
-            return self._normalize_score(parsed_output)
+            normalized = self._normalize_score(parsed_output)
+            if usage is not None and "usage" not in normalized:
+                normalized["usage"] = usage
+            return normalized
         except Exception as e:
             msg = f"Failed to parse or validate LLM response: {e}"
-            return {
+            failed_result: Dict[str, Any] = {
                 "output": None,
                 "status": "failed",
                 "error": msg,
                 "reason": f"Failed to parse or validate LLM response. Raw response: {response_text!r}. Error: {e}",
             }
+            if usage is not None:
+                failed_result["usage"] = usage
+            return failed_result

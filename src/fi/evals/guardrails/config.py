@@ -156,9 +156,12 @@ class GuardrailsConfig:
         rails: Types of rails to enable
         aggregation: How to combine results from multiple models
         categories: Per-category configuration
-        timeout_ms: Timeout for each model in milliseconds
+        timeout_ms: Milliseconds per sequential model, or per parallel batch
         parallel: Whether to run models in parallel
-        max_workers: Maximum parallel workers
+        max_workers: Maximum parallel workers per screening call; also the number
+            of calls to one model still running past their timeout that a
+            Guardrails instance tolerates before refusing new sync calls to that
+            model (other models are unaffected)
         fail_open: If True, allow content when guardrails fail
         fallback_model: Model to use if primary fails
     """

@@ -28,7 +28,6 @@ import json
 import logging
 import re
 import time
-from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -212,6 +211,13 @@ async def simulate(
         logger.warning(
             "source-provisioned scenarios share one isolated Compose project; forcing "
             "concurrency from %s to 1",
+            concurrency,
+        )
+        concurrency = 1
+    elif spoken_to(contract) and concurrency != 1:
+        logger.warning(
+            "voice scenarios share process environment and remote assistant routing; "
+            "forcing concurrency from %s to 1",
             concurrency,
         )
         concurrency = 1
@@ -752,7 +758,7 @@ async def _spoken_to(
     # caller hydration uses record=False, and every remaining call arrived through this call's
     # private webhook. Do not erase that evidence merely because the optional trace is absent.
     if semantic:
-        _keep_world_refusals(semantic, world.calls)
+        _carry_refusal_codes(semantic, world.calls)
         world.calls = semantic
     spoken = str(case.get("transcript") or "")
     # Every track that exists, copied in beside the result so a run is self-contained and the
@@ -959,27 +965,16 @@ def _voice_attempt_should_retry(
     )
 
 
-def _keep_world_refusals(semantic: list[Call], recorded: list[Call]) -> None:
-    """Carry the world's refusal reason onto this attempt's agent-facing calls."""
-    if not any(call.refusal_code for call in recorded):
-        return
-
-    def by_action(calls: list[Call]) -> dict[tuple[str, str], list[Call]]:
-        groups: dict[tuple[str, str], list[Call]] = defaultdict(list)
-        for call in calls:
-            key = call.name, json.dumps(call.arguments, sort_keys=True)
-            groups[key].append(call)
-        return groups
-
-    traced = by_action(semantic)
-    for key, originals in by_action(recorded).items():
-        matches = traced.get(key, [])
-        # Pair retries in order. If an occurrence is missing, its position is unknown.
-        if len(originals) != len(matches):
-            continue
-        for call, original in zip(matches, originals, strict=True):
-            if call.refused and original.refused and original.refusal_code:
-                call.refusal_code = original.refusal_code
+def _carry_refusal_codes(semantic: list[Call], recorded: list[Call]) -> None:
+    """Pair repeated invocations in order, using only this attempt's world evidence."""
+    remaining = list(recorded)
+    for call in semantic:
+        for index, entry in enumerate(remaining):
+            if entry.name == call.name and entry.arguments == call.arguments:
+                remaining.pop(index)
+                if call.refused and entry.refused:
+                    call.refusal_code = entry.refusal_code
+                break
 
 
 def _semantic_calls(path: Path, *, contract: AgentContract | None = None) -> list[Call]:

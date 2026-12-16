@@ -86,6 +86,7 @@ from ..contract import (
     resolve_contract_rule,
     rule_id,
 )
+from ..handler_child import source_isolation_active
 from ..seed_rows import only_seed_rows, primary_key
 from ..source_folder import agent_scope, contract_folder, in_agent_scope
 from ..simulator import (
@@ -1161,6 +1162,14 @@ def world_actor_tools(
             actor = Actor.model_validate({**base, **merged})
         except ValueError as exc:
             return _err(f"Not added: {exc}")
+        from ..call_actor import credential_problem, fields_holding_a_credential
+
+        if leaked := fields_holding_a_credential(actor):
+            return _err(
+                "Not added: "
+                + "; ".join(credential_problem(one) for one in leaked)
+                + "."
+            )
         from ..actors import actor_models
 
         models = actor_models()
@@ -1347,6 +1356,14 @@ def world_actor_tools(
             )
         except ValueError as exc:
             return _err(f"Not noted: {exc}")
+        from ..call_actor import fields_holding_a_credential
+
+        if leaked := fields_holding_a_credential(point):
+            return _err(
+                "Not noted: "
+                + "; ".join(f"{field} holds a credential" for field in leaked)
+                + ". The actor list is replayed as saved, so leave the value out"
+            )
         save_actors(
             destination,
             ActorList(
@@ -1379,7 +1396,11 @@ def _digest(value: Any) -> str:
 
 
 def _blind_checks(
-    root: Path, world_checks: dict[str, str], *, isolated: bool
+    root: Path,
+    world_checks: dict[str, str],
+    *,
+    isolated: bool,
+    isolate_source: bool | None = None,
 ) -> tuple[list[str], dict[str, list[str]]]:
     """Which of these checks cannot fail on the world saved at `root`, and what each kind of
     damage left green.
@@ -1391,7 +1412,7 @@ def _blind_checks(
     """
 
     def _copy(path: Path) -> GeneratedWorld:
-        broken = restore(path)
+        broken = restore(path, isolate_source=isolate_source)
         if isolated:
             # Only ever raised: a copy whose manifest already says isolated stays isolated.
             broken.isolated = True
@@ -2955,6 +2976,7 @@ def world_tools(
     catalogue: Catalogue | None = None,
     native_runtime: bool = False,
     include_site_tools: bool | None = None,
+    isolate_source: bool | None = None,
 ) -> Any:
     """A server exposing the world-building surface for one agent.
 
@@ -2983,11 +3005,16 @@ def world_tools(
     # their own state has no database, and opening one for it would be carrying something unused
     # and describing the world as something it is not.
     named = str(getattr(getattr(contract, "data_store", None), "kind", "") or "")
+    use_source_isolation = (
+        (deferred_runtime or source_isolation_active())
+        if isolate_source is None
+        else bool(isolate_source)
+    )
     # Read once: the tools the world's own handlers serve through the stdio stand-in, which are not the runtime's.
     stood_in_server = _stood_in_servers(contract, source_root)
     stood_in = set(stood_in_server)
     if existing:
-        world = restore(destination)
+        world = restore(destination, isolate_source=use_source_isolation)
     elif native_runtime:
         world = GeneratedWorld(kind="in_process")
         world.runtime_tools = set(contract.tool_names()) - stood_in
@@ -3061,8 +3088,10 @@ def world_tools(
     world.isolated = (
         getattr(world, "isolated", False) or implementation == "environment"
     )
+    if use_source_isolation:
+        world.enable_source_isolation()
     if source_root:
-        world.reach(source_root, contract_folder(contract))
+        world.reach(str(source_root), contract_folder(contract))
     # Restore any previously written simulated-site handlers recorded in tools.json so resuming
     # or amending a pure-browser world keeps its site backend endpoints registered.
     existing_tools_path = destination / "tools.json"
@@ -3204,7 +3233,10 @@ def world_tools(
                 implementation=implementation,
             )
             _blinded, survived = _blind_checks(
-                held, world_checks, isolated=bool(getattr(world, "isolated", False))
+                held,
+                world_checks,
+                isolated=bool(getattr(world, "isolated", False)),
+                isolate_source=use_source_isolation,
             )
         inherited = gaps.get("world_checks") or {}
         cannot_fail = [
@@ -3332,11 +3364,10 @@ def world_tools(
             )
         module = str(args["module"])
         called = str(args["callable"])
-        world.reach(source_root)
+        if source_root:
+            world.reach(str(source_root))
         try:
-            loaded = __import__(module, fromlist=[called])
-            factory = getattr(loaded, called)
-            world.state_object = factory()
+            world.state_object = await asyncio.to_thread(world.load_state, module, called)
         except Exception as raised:
             return _err(
                 f"could not load state with {module}.{called}: "
@@ -3452,7 +3483,7 @@ def world_tools(
                 "Environment creation stops here: provide the repository containing the real "
                 "implementation. The harness will not write a substitute."
             )
-        world.reach(source_root)
+        world.reach(str(source_root))
         # A binding written here wins. The generated shapes cover a plain callable and a method
         # on an object, which is most agents, but no set of shapes covers every framework, and
         # guessing wrong is worse than letting whoever read the code write the two lines.
@@ -3478,7 +3509,9 @@ def world_tools(
         # every scenario after it starts from this same world. Proving a tool works must not cost
         # a record.
         held = world.checkpoint()
-        call = world.call(name, args.get("smoke_arguments") or {})
+        call = await asyncio.to_thread(
+            world.call, name, args.get("smoke_arguments") or {}
+        )
         world.revert(held)
         if (call.ok or call.refused) and name in stood_in:
             # A tool of a stdio server the sandbox can't start, which a function of the agent's own code serves:
@@ -3562,7 +3595,9 @@ def world_tools(
                 "Write the scenario and its expected outcome, then use the live runtime "
                 "check to exercise it through the agent's conversation interface."
             )
-        call = world.call(str(args["tool_name"]), args.get("arguments") or {})
+        call = await asyncio.to_thread(
+            world.call, str(args["tool_name"]), args.get("arguments") or {}
+        )
         if call.refused:
             return _ok(f"refused: {call.error}")
         if not call.ok:
@@ -4127,6 +4162,11 @@ def world_tools(
     async def write_store_ops(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime:
             return _err(NATIVE_RUNTIME_HELP)
+        if use_source_isolation or deferred_runtime:
+            return _err(
+                "Custom store ops cannot be compiled in-process in an isolated or deferred "
+                "authoring session. Use a built-in store engine instead."
+            )
         from .stores import StoreError, supported
         from .stores.written import register_written
 

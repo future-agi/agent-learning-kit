@@ -1378,3 +1378,26 @@ def test_provider_error_redacts_credentials_before_truncation():
     said = _why_it_failed(_done(_session(), result))
     assert "Quota exceeded" in said
     assert "private-password" not in said and "private-key" not in said
+
+
+def test_claude_session_stop_bounds_hanging_disconnect(monkeypatch, caplog):
+    class _HangingDisconnect(_NoProcess):
+        async def disconnect(self):
+            await asyncio.Future()
+
+    monkeypatch.setattr(claude_backend, "ClaudeSDKClient", _HangingDisconnect)
+    monkeypatch.setattr(claude_backend, "_DISCONNECT_TIMEOUT_SECONDS", 0.05)
+    caplog.set_level(logging.WARNING, logger="fi.alk.harness.backends.claude")
+    session = _session()
+
+    async def run():
+        await session.start()
+        started = time.monotonic()
+        await session.stop()
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(run())
+
+    assert elapsed < 1.0
+    assert session._client is None
+    assert "disconnect timed out" in caplog.text

@@ -4839,8 +4839,10 @@ def test_non_livekit_control_has_no_worker_knob_env(tmp_path: Path) -> None:
 
 
 def test_chat_command_runtime_compiles_generic_subprocess_bridge(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    monkeypatch.delenv("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS", raising=False)
+    monkeypatch.setenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", "120")
     source = tmp_path / "source"
     source.mkdir()
     (source / "requirements.txt").write_text("\n", encoding="utf-8")
@@ -4852,20 +4854,15 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
 
     output = tmp_path / "bundle"
-    manifest = author_bundle_v2(
-        source=source,
-        job=_job(
-            connector="auto",
-            metadata={"generic_harness_v1": True},
-        ),
-        authoring=authoring,
-        output=output,
-    )
+    job = _job(connector="auto", metadata={"generic_harness_v1": True})
+    job.agent.config["chat_call_timeout_seconds"] = 600
+    manifest = author_bundle_v2(source=source, job=job, authoring=authoring, output=output)
 
     agent = next(process for process in manifest.processes if process.name == "agent")
     assert agent.source_origin == "bundle"
     assert agent.working_directory == "generated/source/agent"
     assert agent.fixed_port is None
+    assert float(agent.environment["ALK_SUBPROCESS_TIMEOUT_SECONDS"]) == 599
     assert agent.environment["ALK_SUBPROCESS_COMMAND"] == json.dumps(
         [".venv/bin/python", "main.py"]
     )
@@ -4874,6 +4871,58 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
     sealed_contract = json.loads((output / "contract.json").read_text(encoding="utf-8"))
     assert sealed_contract["runtime"]["interface"] == interface
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_command_bridge_serves_a_two_minute_turn(tmp_path: Path, monkeypatch) -> None:
+    import runpy
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    monkeypatch.delenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("ALK_SUBPROCESS_TIMEOUT_SECONDS", raising=False)
+    (tmp_path / "main.py").write_text("import time\ntime.sleep(120)\nprint('ok')\n")
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="command",
+        contract_runtime={"command": ["python", "main.py"]},
+    )
+    agent = next(process for process in plan.processes if process.name == plan.control_service)
+    for key, value in agent.environment.items():
+        monkeypatch.setenv(key, value)
+    bridge = tmp_path / "bridge.py"
+    bridge.write_text(agent.run_command[-1], encoding="utf-8")
+    handler = runpy.run_path(str(bridge))["Handler"]
+
+    # Model the command's elapsed time without making the test wait two minutes.
+    class FakePopen:
+        def __init__(self, argv, **kwargs):
+            self.argv = argv
+            self.pid = 999999
+            self.returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            if timeout is None or timeout < 120:
+                raise subprocess.TimeoutExpired(self.argv, timeout or 0)
+            return "ok\n", ""
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.timeout = 5
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/invoke"
+            with urllib.request.urlopen(url, data=b"{}", timeout=5) as response:
+                assert response.status == 200
+                assert json.load(response) == {"content": "ok"}
+        finally:
+            thread.join()
 
 
 def test_chat_command_temp_file_compiles_without_env_placeholders_and_passes_preflight(
@@ -5072,7 +5121,8 @@ def test_chat_command_without_supported_interface_requires_runtime_repair(
     assert not (output / "contract.json").exists()
 
 
-def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) -> None:
+def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", "180")
     source = tmp_path / "source"
     graph_source = source / "src" / "example" / "graph.py"
     graph_source.parent.mkdir(parents=True)
@@ -5100,6 +5150,7 @@ def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path) 
 
     agent = next(process for process in manifest.processes if process.name == "agent")
     assert agent.environment["ALK_LANGGRAPH_ENTRYPOINT"] == "src/example/graph.py:graph"
+    assert float(agent.environment["ALK_LANGGRAPH_TIMEOUT_SECONDS"]) == 179
     assert agent.fixed_port is None
     assert "ThreadingHTTPServer" in agent.run_command[-1]
     sealed_contract = json.loads((output / "contract.json").read_text())
@@ -7919,6 +7970,90 @@ def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
     assert reseal_scenarios(_authoring(tmp_path)) is None
 
 
+def test_source_transport_reseal_names_the_scenario_and_field_it_stops_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness import folder, source_grounding
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.studio import serialize_environment_snapshot
+
+    monkeypatch.setattr(
+        source_grounding, "_harness_source_judge", lambda *_: (True, True, "")
+    )
+    reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
+    snapshot = json.loads(serialize_environment_snapshot(reviewed))
+    generated = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "generate_scenarios",
+                "snapshot": snapshot,
+                "requested_count": 1,
+                "environment_requirements": {"task": "Track an order"},
+            }
+        ).encode()
+    )["result"]
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    (authoring / "scenarios" / "one" / "scenario.json").write_text(
+        json.dumps(
+            {
+                "name": "one",
+                "instruction": "Open http://127.0.0.1:8080/reset?token=RT4821X",
+                "sub_goals": ["works"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # An older kit sealed replayed text as written.
+    with monkeypatch.context() as older_kit:
+        older_kit.setattr(folder, "refuse_rewriting_replayed_text", lambda *_: None)
+        older_kit.setattr(folder, "clean_scenario_document", lambda document: document)
+        folder.write_folder(
+            folder.read_folder(authoring, "one"), Catalogue(), authoring
+        )
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto"),
+            authoring=authoring,
+            output=authoring / "environment-bundle",
+        )
+    natives = [
+        Scenario.model_validate(item["native"]) for item in generated["scenarios"]
+    ]
+    for native in natives:
+        folder.write_folder(native, Catalogue(), authoring)
+        (authoring / "scenarios" / native.name / "setup.py").unlink()
+        (authoring / "scenarios" / native.name / "ready.py").unlink()
+
+    response = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "reseal_scenarios",
+                "snapshot": snapshot,
+                "authoring_archive_base64": base64.b64encode(
+                    _workspace_archive(authoring)
+                ).decode(),
+                "mode": "existing_environment",
+                "generated_scenario_keys": [item.scenario_key for item in natives],
+            }
+        ).encode()
+    )
+
+    assert response["error"]["code"] == "source_bundle_invalid", response
+    message = response["error"]["message"]
+    assert "'one'" in message and "instruction" in message, message
+    assert "RT4821X" not in json.dumps(response)
+
+
 @pytest.mark.parametrize("authored", [False, True])
 def test_source_transport_reseals_generated_scenarios_in_current_archive(
     tmp_path: Path, authored: bool, monkeypatch: pytest.MonkeyPatch,
@@ -9134,12 +9269,26 @@ def test_plain_node_json_route_reports_completed_tool_rows(tmp_path: Path) -> No
     )
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(100):
+        startup_timeout_s = 15.0
+        deadline = time.monotonic() + startup_timeout_s
+        last_error: OSError | None = None
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                pytest.fail(
+                    f"local Node server exited early with code {server.returncode} "
+                    f"before {base}/health became ready"
+                )
             try:
                 urllib.request.urlopen(base + "/health", timeout=1).read()
                 break
-            except OSError:
+            except OSError as exc:
+                last_error = exc
                 time.sleep(0.05)
+        else:
+            pytest.fail(
+                f"local Node server did not answer {base}/health within "
+                f"{startup_timeout_s:.1f}s (returncode={server.poll()}, last_error={last_error!r})"
+            )
         wrapper = create_chat_wrapper(
             RuntimeInterface(**_NODE_JSON_INTERFACE), base, secret_values={}
         )

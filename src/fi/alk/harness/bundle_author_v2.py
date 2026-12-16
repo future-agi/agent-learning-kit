@@ -202,6 +202,10 @@ class BundleAuthorError(RuntimeError):
         self.reason: FailureReason | None = reason
 
 
+class SealedScenarioRefused(BundleAuthorError):
+    """A scenario's replayed text holds a key or a credential URL, so the suite is not sealed."""
+
+
 class AlembicSchemaUnsupported(BundleAuthorError):
     """Static Alembic AST translation encountered an unsupported construct."""
 
@@ -7487,6 +7491,13 @@ def resolve_environment_plan(
             module_file = run_folder / f"{module}.py"
             if module_file.is_file():
                 _install_root_for(root, run_folder, module_file)
+        if is_command_adapter or is_graph:
+            from .chat_call_runner import _chat_target_timeout_seconds, agent_chat_timeout_seconds
+
+            deadline = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds()
+            key = "ALK_LANGGRAPH_TIMEOUT_SECONDS" if is_graph else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            # Leave time for the bridge to send its response before the caller's deadline.
+            environment[key] = str(deadline - min(1.0, deadline / 10))
         if is_graph:
             environment.update(
                 {
@@ -8664,8 +8675,19 @@ def _copy_scenarios(
             body.get("scenario_key") or body.get("name") or folder.name
         )
         body["scenario_id"] = str(body.get("scenario_id") or "")
+        from .folder import (
+            ScenarioCredentialRefused,
+            clean_scenario_document,
+            refuse_rewriting_replayed_text,
+        )
+
+        try:
+            refuse_rewriting_replayed_text(body, folder.name)
+        except ScenarioCredentialRefused as refused:
+            raise SealedScenarioRefused(str(refused)) from None
         document.write_text(
-            json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            json.dumps(clean_scenario_document(body), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
 
 

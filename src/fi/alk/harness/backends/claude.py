@@ -11,6 +11,7 @@ name rather than implemented here.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -73,6 +74,8 @@ DEFAULT_MODEL = "gemini-3.7-flash"
 
 # The SDK reports its worker tool under either name depending on version, so both are granted.
 DELEGATION_TOOLS = ("Agent", "Task")
+_DISCONNECT_TIMEOUT_SECONDS = 30.0
+
 
 def _can_reach_its_workers(spec: SessionSpec, allowed: list[str]) -> None:
     """Refuse a session whose workers it has no way to call."""
@@ -483,8 +486,17 @@ class ClaudeSession:
 
     async def stop(self) -> None:
         if self._client is not None:
-            await self._client.disconnect()
+            client = self._client
             self._client = None
+            try:
+                await asyncio.wait_for(
+                    client.disconnect(), timeout=_DISCONNECT_TIMEOUT_SECONDS
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning(
+                    "Claude SDK client disconnect timed out after %.1fs; continuing teardown",
+                    _DISCONNECT_TIMEOUT_SECONDS,
+                )
 
     async def send(self, message: str) -> None:
         if self._client is None:

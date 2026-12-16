@@ -1241,6 +1241,136 @@ def test_an_explicit_python_runtime_never_reads_package_json(tmp_path: Path) -> 
     assert _saved_instrumentation(tmp_path, _PYTHON_WITHOUT_READABLE_SOURCE, runtime) == "none"
 
 
+_COMPOSE_SERVICE = "services:\n  agent:\n    build: .\n"
+_TRACED_AGENT = "from fi_instrumentation import register\n"
+_HOSTED_COMPOSE_PROFILE = "fi.alk.harness.hosted_compose_bootstrap._PROFILE_PATH"
+
+
+@pytest.mark.parametrize(
+    ("files", "runtime"),
+    [
+        (
+            {"compose.yml": _COMPOSE_SERVICE},
+            {"execution": "compose", "service": "agent"},
+        ),
+        ({"compose.yaml": _COMPOSE_SERVICE}, {"compose_file": ""}),
+    ],
+    ids=["selected", "found_at_the_root"],
+)
+def test_an_agent_run_as_a_managed_compose_service_is_saved_untraced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    runtime: dict,
+) -> None:
+    """No mark hook reaches a service of managed Compose, so its spans never carry the run's
+    mark. Without managed Compose the process lane runs the service, with the hook. On a
+    hosted machine with the Compose profile a save is untraced without the socket too: the
+    conversation's harness saves where only the build process was given it."""
+    files = {**files, "agent.py": _TRACED_AGENT}
+    monkeypatch.delenv("ALK_COMPOSE_BROKER_SOCKET", raising=False)
+    monkeypatch.delenv("ALK_TRUSTED_COMPOSE_SOCKET", raising=False)
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, tmp_path / "absent.json")
+
+    assert _saved_instrumentation(tmp_path / "process", files, runtime) == "traceai"
+
+    profile = tmp_path / "hosted-compose.json"
+    profile.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, profile)
+
+    assert _saved_instrumentation(tmp_path / "hosted", files, runtime) == "none"
+
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, tmp_path / "absent.json")
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/alk/broker.sock")
+
+    assert _saved_instrumentation(tmp_path / "compose", files, runtime) == "none"
+
+
+@pytest.mark.parametrize(
+    ("files", "runtime", "subfolder"),
+    [
+        (
+            {"compose.yaml": _COMPOSE_SERVICE, "agent.py": _TRACED_AGENT},
+            {
+                "execution": "native",
+                "compose_file": "",
+                "dockerfile": "",
+                "command": ["python", "agent.py"],
+            },
+            None,
+        ),
+        (
+            {"compose.yaml": _COMPOSE_SERVICE, "agents/a/agent.py": _TRACED_AGENT},
+            {"compose_file": ""},
+            "agents/a",
+        ),
+    ],
+    ids=["native", "folder_without_its_own_compose_file"],
+)
+def test_an_agent_managed_compose_does_not_select_keeps_its_traced_label(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, str],
+    runtime: dict,
+    subfolder: str | None,
+) -> None:
+    """Managed Compose runs only the agent it selects: never one saved as native, and for an
+    agent folder only through a Compose file in that folder, not one at the repository root.
+    The same files saved at the root, where the Compose file is found, are untraced."""
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/alk/broker.sock")
+    at_the_root = {"compose_file": ""}
+
+    assert _saved_instrumentation(tmp_path / "root", files, at_the_root) == "none"
+
+    kept = _saved_instrumentation(
+        tmp_path / "kept", files, runtime, subfolder=subfolder
+    )
+
+    assert kept == "traceai"
+
+
+_TRACED = {"@traceai/fi-core": "^1.4.1"}
+_PACKAGES_ROOT = json.dumps({"name": "repo", "workspaces": ["packages/*"]})
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        (
+            {
+                "package.json": _PACKAGES_ROOT,
+                "packages/agent/package.json": _package(_TRACED),
+            },
+            "traceai",
+        ),
+        (
+            {
+                "package.json": _package(_TRACED),
+                "packages/agent/package.json": _package({}),
+            },
+            "none",
+        ),
+    ],
+    ids=["member_declares", "root_is_another_project"],
+)
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["bun", "--cwd", "packages/agent", "run", "start"],
+        ["bun", "run", "--cwd=packages/agent", "start"],
+    ],
+    ids=["cwd", "cwd_joined"],
+)
+def test_a_bun_member_picked_with_cwd_is_read_from_its_own_package_json(
+    tmp_path: Path, files: dict[str, str], expected: str, command: list[str]
+) -> None:
+    """The workdir is the repository root, and Bun starts in the folder --cwd names: that
+    member's package.json is the agent's, not the root's."""
+    runtime = {"language": "bun", "command": command, "workdir": ""}
+
+    assert _saved_instrumentation(tmp_path, files, runtime) == expected
+
+
 def _session_saved(tmp_path: Path, files: dict[str, str], runtime: dict, cached: str) -> str:
     """The save as the save child runs it: with the session's early answer, read before the runtime was known."""
     source = _repository(tmp_path / "source", files)
@@ -1320,3 +1450,138 @@ def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path
         "planner_internal",
         "upper_ckpt",
     )
+
+
+@pytest.mark.parametrize(
+    ("files", "subfolder", "expected"),
+    [
+        (
+            {
+                "package.json": _package({"@traceai/langchain": "^1.0.0"}),
+                "src/main.ts": "export const ok = true;\n",
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "package.json": json.dumps(
+                    {
+                        "workspaces": ["apps/*"],
+                        "dependencies": {"@traceai/fi-core": "^1.0.0"},
+                    }
+                ),
+                "apps/screener/package.json": _package({"@langchain/langgraph": "^1.0.0"}),
+                "apps/screener/src/main.ts": "export const ok = true;\n",
+            },
+            "apps/screener",
+            "traceai",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "export async function setup() {\n"
+                    "  const { register } = await import('@traceai/fi-core');\n"
+                    "  const { LangChainInstrumentation } = await import('@traceai/langchain');\n"
+                    "  return [register, LangChainInstrumentation];\n"
+                    "}\n"
+                ),
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "scripts/helper.py": "import json\n",
+                "src/tracing.ts": "const mod = await import('@traceai/langchain');\n",
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                    "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n"
+                ),
+            },
+            None,
+            "opentelemetry",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                    "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';\n"
+                ),
+            },
+            None,
+            "none",
+        ),
+        (
+            {
+                "src/main.ts": "// await import('@traceai/langchain');\nexport const ok = 1;\n",
+                "src/main.test.ts": "import '@traceai/langchain';\n",
+                "tests/trace.ts": "import '@traceai/fi-core';\n",
+            },
+            None,
+            "none",
+        ),
+        (
+            {"package.json": _package({"@langchain/langgraph": "^1.0.0"}), "src/main.ts": "export {};\n"},
+            None,
+            "none",
+        ),
+    ],
+    ids=[
+        "package_json_traceai",
+        "workspace_hoisted_traceai",
+        "dynamic_import_without_package_json",
+        "dynamic_import_with_stray_python_helper",
+        "otel_sdk_with_http_exporter_in_ts",
+        "otel_sdk_with_grpc_exporter_only_in_ts",
+        "commented_and_test_imports_ignored",
+        "uninstrumented_ts_agent",
+    ],
+)
+def test_detect_script_instrumentation(
+    tmp_path: Path, files: dict[str, str], subfolder: str | None, expected: str
+) -> None:
+    repo = _repository(tmp_path / "repo", files)
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(repo, subfolder=subfolder)
+        == expected
+    )
+
+
+def test_detect_script_instrumentation_keeps_otel_found_before_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_FILES", 2)
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_sdk.ts": "import { NodeSDK } from '@opentelemetry/sdk-node';\n",
+            "b_exp.ts": "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n",
+            "c_extra.ts": "export const x = 1;\n",
+        },
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(repo) == "opentelemetry"
+    )
+
+
+def test_detect_script_instrumentation_enforces_work_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_heavy.ts": "// @traceai/\n" + "/[" * 2_000 + "\n",
+            "b_trace.ts": "import '@traceai/langchain';\n",
+        },
+    )
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "traceai"
+
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_WORK", 2_000)
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "none"

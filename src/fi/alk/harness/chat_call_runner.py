@@ -33,7 +33,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
-from .job import HarnessStage, job_actors_switch
+from .job import HarnessStage, actors_on, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -63,6 +63,7 @@ from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
+from .scenario_clock import record_date_shift
 from .source_folder import contract_folder
 from .usage import (
     UsageDenied,
@@ -1068,6 +1069,7 @@ class HostedChatTarget:
         door: Any = None,
         scenario_variables: Mapping[str, Any] | None = None,
         call_execution_id: str | None = None,
+        include_tools: bool | None = None,
     ) -> None:
         from .chat_transport import filter_request_variables
 
@@ -1077,6 +1079,7 @@ class HostedChatTarget:
         self.world = world
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
+        self._include_tools = include_tools
         self._call_execution_id = _clean_call_execution_id(call_execution_id)
         self._scenario_variables = filter_request_variables(
             interface, dict(scenario_variables or {})
@@ -1174,9 +1177,15 @@ class HostedChatTarget:
                     messages=list(self._messages),
                     new_message=dict(self._messages[-1]),
                     tools=_tools(self._contract)
-                    if self._contract.runtime
-                    and self._contract.runtime.interface
-                    and self._contract.runtime.interface.include_tools
+                    if (
+                        self._include_tools
+                        if self._include_tools is not None
+                        else bool(
+                            self._contract.runtime
+                            and self._contract.runtime.interface
+                            and self._contract.runtime.interface.include_tools
+                        )
+                    )
                     else [],
                     variables=dict(self._scenario_variables),
                 )
@@ -1478,6 +1487,16 @@ async def _drive_conversation(
 class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
+    sends_fixture = False
+
+    @property
+    def sends_starts_with(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
@@ -1516,6 +1535,11 @@ class HostedChatCallRunner:
     ) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
         self._records.started(id(runtime), state)
+
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
 
     async def run(
         self,
@@ -1563,6 +1587,7 @@ class HostedChatCallRunner:
             _scenario_document(self._context.bundle_dir, source_key),
             getattr(self._context.job, "metadata", None),
             source_key,
+            scenario.scenario_key,
         )
         runtime_meta = getattr(runtime, "metadata", None) or {}
         bench_world_runtime = str(runtime_meta.get("world_runtime") or "")
@@ -2038,7 +2063,9 @@ class HostedChatCallRunner:
                     runtime,
                     self._context.evidence_seam,
                     transcript.calls,
-                    worker_names=contract_worker_names(self._context.bundle_dir),
+                    worker_names=contract_worker_names(
+                        self._context.bundle_dir, include_unlabelled=True
+                    ),
                     strict=True,
                     **(
                         {"call_execution_id": call_execution_id}

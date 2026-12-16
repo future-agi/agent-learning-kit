@@ -59,6 +59,7 @@ from .controls import (
 )
 from .folder import EMPTY_READY, EMPTY_SETUP, apply_setup, check_ready, saved_document
 from .grounding import agent_source_root, policy_conflicts, resolve_sources, unresolved
+from .handler_child import source_isolation_active
 from .leaks import TextIndex, leaks
 from .proof_records import ControlResult, LeakRecord, PolicyCheck, SourceResult
 from .scenario import SOURCE_FIXTURE, Scenario
@@ -233,15 +234,24 @@ class Proof:
         """Rules the case does not cite that the judge found its expected outcome may contradict: advice only."""
         return [one for one in self.policy_checks if one.get("conflict") is True and one.get("advisory")]
 
+    @property
+    def unchecked_rules(self) -> list[PolicyCheck]:
+        """Cited rules for which the judge returned no verdict."""
+        return [one for one in self.policy_checks if one["conflict"] is None and not one.get("advisory")]
+
     def advice(self) -> str:
-        """The advisory conflicts in words, "" when none."""
-        if not self.advisories:
-            return ""
-        return (
-            "a model judged that this case may contradict a rule it does not cite (advice, not a hold): "
-            + "; ".join(one["why"] or "contradicted" for one in self.advisories)
-            + ". Read the agent's rules against the case: change the case, or cite the rule that allows it."
-        )
+        """Non-blocking notes about the rule checks, or an empty string when there are none."""
+        notes = []
+        if self.advisories:
+            notes.append(
+                "a model judged that this case may contradict a rule it does not cite (advice, not a hold): "
+                + "; ".join(one["why"] or "contradicted" for one in self.advisories)
+                + ". Read the agent's rules against the case: change the case, or cite the rule that allows it."
+            )
+        if unchecked := self.unchecked_rules:
+            rules = "; ".join(f"{one['ref']} ({one['rule']})" for one in unchecked)
+            notes.append(f"rule conflict not checked: {rules}")
+        return " ".join(notes)
 
     @property
     def ran_controls(self) -> list[ControlResult]:
@@ -377,12 +387,12 @@ class Proof:
                     return BlockedReason.CONTROL_MISSES_CASE_GOAL
             elif any(one.get("failed") is False for one in self.judged_controls):
                 return BlockedReason.NEGATIVE_CONTROL_PASSED
-        if self.conflicts:
-            return BlockedReason.POLICY_CONFLICT
         if self.leaks:
             return BlockedReason.ANSWER_LEAKED
         if self.unresolved_sources:
             return BlockedReason.SOURCE_UNRESOLVED
+        if self.conflicts:
+            return BlockedReason.POLICY_CONFLICT
         if self.deferred or self.postgres_only:
             return BlockedReason.PROOF_DEFERRED
         if self.assumed:
@@ -407,8 +417,20 @@ class Proof:
     def _source_faults(self) -> str:
         """What the case's own text and sources got wrong, checked before any gate: a contradicted rule, a leaked
         answer, a source that does not resolve; "" when none."""
+        faults = []
+        if self.leaks:
+            details = "\n  - ".join(
+                f"{one['who']}: {one['field']} repeats \"{one['excerpt']}\" from {one['grader_field']}"
+                for one in self.leaks
+            )
+            faults.append(f"what the simulated person or the agent sees gives the answer away:\n  - {details}")
+        if self.unresolved_sources:
+            details = "\n  - ".join(
+                f"{one['kind']} {one['ref']}: {one['problem']}" for one in self.unresolved_sources
+            )
+            faults.append(f"a cited source does not resolve:\n  - {details}")
         if self.conflicts:
-            return (
+            faults.append(
                 "a model judged that its expected outcome may contradict a cited rule (a judgment, not a proof):\n  - "
                 + "\n  - ".join(
                     f"possible conflict with {one['ref'] or 'rule'} \"{one['rule']}\": {one['why'] or 'contradicted'}"
@@ -416,18 +438,9 @@ class Proof:
                 )
                 + "\n\nRead the rule against the case. If the case does what the rule says (the rule's worker does the "
                 "work, or the rule does not apply here), make that plain in the case or cite the rule it follows; if "
-                "not, change the case. Left as it is, the case is kept as written with this warning."
+                "not, change the case. If the judgment is the only issue, the case is kept as written with this warning."
             )
-        if self.leaks:
-            return "what the simulated person or the agent sees gives the answer away:\n  - " + "\n  - ".join(
-                f"{one['who']}: {one['field']} repeats \"{one['excerpt']}\" from {one['grader_field']}"
-                for one in self.leaks
-            )
-        if self.unresolved_sources:
-            return "a cited source does not resolve:\n  - " + "\n  - ".join(
-                f"{one['kind']} {one['ref']}: {one['problem']}" for one in self.unresolved_sources
-            )
-        return ""
+        return "\n\n".join(faults)
 
     def why(self) -> str:
         """What to fix, in the order worth fixing it."""
@@ -775,6 +788,8 @@ def _clone_sqlite_world(source_conn: sqlite3.Connection, template: GeneratedWorl
     world.refusals = copy.deepcopy(template.refusals)
     world.source_root = template.source_root
     world.source_subfolder = template.source_subfolder
+    if template.source_isolated:
+        world.enable_source_isolation()
     if template.session:
         world.session = copy.deepcopy(template.session)
     return world
@@ -3062,7 +3077,7 @@ def load_world_actors(world_root: Path) -> list[dict[str, Any]]:
     except (OSError, ValueError) as exc:
         logger.info("actors not read for the proof, so no actor's view is checked: %s", type(exc).__name__)
         return []
-    return [one if isinstance(one, dict) else getattr(one, "model_dump", lambda: {})() for one in loaded or []]
+    return [one.model_dump() for one in loaded.actors]
 
 
 class _WorldProofCache:
@@ -3101,6 +3116,8 @@ class _WorldProofCache:
             self.template.refusal_signature = str(self.manifest.get("refusal_signature") or "")
             self.template.isolated = self.manifest.get("tool_implementation") == "environment"
             self.template.refusals = copy.deepcopy(self.refusals)
+            if source_isolation_active():
+                self.template.enable_source_isolation()
             reached = str(self.manifest.get("source_root") or "")
             if reached:
                 self.template.reach(reached, str(self.manifest.get("source_subfolder") or ""))

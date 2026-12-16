@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -26,6 +27,7 @@ from ..providers.agent import (
     _START,
     _URL_BREAKS,
     _redact,
+    redact_strings,
 )
 from . import bundle_author_v2
 from .authoring_entrypoint import _load_provider_import_profile, agent_source_kind
@@ -45,15 +47,19 @@ from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
 from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
+from .handler_child import source_isolation_scope
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
     ConversationLeaseEnded,
     ConversationTransportError,
+    PENDING_QUESTION,
     PlatformSessionStore,
+    cleaned_pending_question,
     load_conversation_capabilities,
 )
 from .proofs import load_proofs, proof_counts, proof_key
+from .privilege import IsolationUnavailable, disable_dumpable, establish_isolation
 from .progress import (
     AsyncProgressBridge,
     StepAbandonedError,
@@ -93,7 +99,7 @@ _RANGES = {
 }
 # Commands that steer the conversation rather than say something to it.
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
-_PENDING_QUESTION = ".futureagi-pending-question.json"
+_PENDING_QUESTION = PENDING_QUESTION
 _BUILD_FINISHED = ".futureagi-build-finished.json"
 _BUILD_PARKED = (
     "The build is paused until the person answers. End your turn now: say nothing more and "
@@ -841,12 +847,6 @@ class CoordinatorConversation:
             self.opened = True
         return await self.stage.say(message, on_event=on_event)
 
-    async def resume(self, invocation_id: str, on_event: Any | None = None) -> Any:
-        if not self.opened:
-            await _enter(self.stage)
-            self.opened = True
-        return await self.stage.resume_turn(invocation_id, on_event=on_event)
-
     async def interrupt_response(self) -> bool:
         return await self.stage.interrupt_response()
 
@@ -902,9 +902,6 @@ class BuilderConversation:
             said = await (await self._opened(resume=False)).say(message, on_event=on_event)
         self._said = True
         return said
-
-    async def resume(self, invocation_id: str, on_event: Any | None = None) -> Any:
-        return await (await self._opened()).resume_turn(invocation_id, on_event=on_event)
 
     async def interrupt_response(self) -> bool:
         return await self.stage.interrupt_response() if self.stage is not None else False
@@ -994,6 +991,7 @@ class HostedChatRuntime:
         # adds only new or changed endings, not the whole history of them.
         self._endings: dict[str, dict[str, Any]] | None = None
         self._pending_endings: dict[str, dict[str, Any]] = {}
+        self._loose_ending_paths: set[Path] = set()
         self._skipped_endings: set[str] = set()
         # The rebuild command this sandbox runs.
         self._nudge: dict[str, Any] | None = None
@@ -1476,6 +1474,7 @@ class HostedChatRuntime:
             source_root=str(self.source if self.source.is_dir() else ""),
             deferred_runtime=True,
             catalogue=catalogue,
+            isolate_source=True,
         )
         return dict(stage.spec.servers)
 
@@ -1801,8 +1800,11 @@ class HostedChatRuntime:
             held = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
+        from .folder import clean_scenario_document
         from .scenario import Scenario
 
+        # The saved file was cleaned when it was written, so the submission is cleaned the same
+        # way before the two are compared; an unchanged scenario would otherwise read as changed.
         try:
             saved_now = Scenario.model_validate(held).model_dump()
             submitted = Scenario.model_validate(
@@ -1810,21 +1812,36 @@ class HostedChatRuntime:
             ).model_dump()
         except ValueError:
             saved_now, submitted = held, {**held, **change}
+        saved_now, submitted = (
+            clean_scenario_document(saved_now),
+            clean_scenario_document(submitted),
+        )
         if any(
             field in named and submitted.get(field) != saved_now.get(field)
             for field in fields
         ):
             return True
-        persona, before = change.get("persona") or {}, held.get("persona") or {}
+        persona = clean_scenario_document({"persona": change.get("persona") or {}})[
+            "persona"
+        ]
+        before = clean_scenario_document({"persona": held.get("persona") or {}})[
+            "persona"
+        ]
         if whole_persona:
             from .scenario import Persona
 
             def saved(one: dict[str, Any]) -> dict[str, Any]:
-                return Persona.model_validate(one).model_dump(exclude_defaults=True) if one else {}
+                return (
+                    Persona.model_validate(one).model_dump(exclude_defaults=True)
+                    if one
+                    else {}
+                )
 
             try:
                 return saved(persona) != saved(before)
-            except ValueError:  # an unreadable persona is never a safe unattended change
+            except (
+                ValueError
+            ):  # an unreadable persona is never a safe unattended change
                 return True
         return any(
             field in sent and persona.get(field) != before.get(field)
@@ -2003,7 +2020,13 @@ class HostedChatRuntime:
                     return text(f"there is no note {args['resolve']}", error=True)
                 notes.pop(index)
             if str(args.get("note") or "").strip():
-                notes.append({"kind": str(args.get("kind") or "fact"), "note": str(args["note"]).strip()})
+                # The model writes the note from what it has read, and the ledger goes to the platform.
+                notes.append(
+                    {
+                        "kind": str(args.get("kind") or "fact"),
+                        "note": redact_strings(str(args["note"]).strip()),
+                    }
+                )
                 del notes[:-_LEDGER_NOTES]
             await self._keep_ledger(ledger)
             return text(self._ledger_note() or "no notes kept")
@@ -2092,7 +2115,13 @@ class HostedChatRuntime:
             counts = proof_counts(proofs, keys)
             (self.workspace / _BUILD_FINISHED).write_text(
                 json.dumps(
-                    {"scenarios": len(kept), "asked": asked, "note": str(args.get("note") or ""), "proofs": counts}
+                    {
+                        "scenarios": len(kept),
+                        "asked": asked,
+                        # Packed with the workspace, so it is cleaned where it is written.
+                        "note": redact_strings(str(args.get("note") or "")),
+                        "proofs": counts,
+                    }
                 ),
                 encoding="utf-8",
             )
@@ -2443,6 +2472,7 @@ class HostedChatRuntime:
         for _attempt in range(3):
             try:
                 async with self._checkpoint_lock:
+                    self._consolidate_ending_shards()
                     stored = await self.client.checkpoint(self.workspace)
                     digest = str(stored.get("digest") or "")
                     result = (
@@ -2641,7 +2671,7 @@ class HostedChatRuntime:
                     "content": [{"type": "text", "text": "instruction is required"}],
                     "is_error": True,
                 }
-            result = await self.client.adjust(instruction)
+            result = await self.client.adjust(redact_strings(instruction))
             return {
                 "content": [
                     {
@@ -2703,6 +2733,10 @@ class HostedChatRuntime:
                 continue
 
     async def run(self) -> None:
+        with source_isolation_scope():
+            await self._run_loop()
+
+    async def _run_loop(self) -> None:
         await self._restore_provider_sessions()
         if self._control_only():
             await self._restore_coordinator_state()
@@ -3227,10 +3261,31 @@ class HostedChatRuntime:
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
             digest = hashlib.sha256(message_id.encode()).hexdigest()
-            self._write_dotfile(f"{_ENDING_PREFIX}{digest}.json", {message_id: ending})
+            name = f"{_ENDING_PREFIX}{digest}.json"
+            predecessors = []
+            previous = endings.get(message_id)
+            if previous is not None:
+                path = self.workspace / name
+                if path in self._loose_ending_paths:
+                    loose, lineage = self._read_ending_shard(path)
+                    if loose.get(message_id) == previous and lineage:
+                        predecessors.extend(lineage)
+                version = self._ending_version(previous)
+                if version not in predecessors:
+                    predecessors.append(version)
+            self._write_dotfile(
+                name,
+                {
+                    "version": 1,
+                    "predecessors": predecessors,
+                    "endings": {message_id: ending},
+                },
+            )
+            self._loose_ending_paths.add(self.workspace / name)
             self._pending_endings[message_id] = ending
         else:
-            # A workspace checkpoint packs every file. Keep a single archive member.
+            # A stale shard must not shadow this update on the next restart.
+            self._consolidate_ending_shards()
             self._write_dotfile(_TURN_ENDINGS, {**endings, message_id: ending})
         endings[message_id] = ending
         return ending
@@ -3245,19 +3300,77 @@ class HostedChatRuntime:
 
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
         if self._endings is None:
-            endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
+            endings, _ = self._load_turn_endings({})
             if self._control_only():
-                for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-                    endings.update(self._read_ending_file(path))
                 self._pending_endings.update(endings)
             self._endings = endings
         return self._endings
 
-    def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _ending_version(ending: dict[str, Any]) -> str:
+        encoded = json.dumps(ending, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _read_ending_shard(
+        self, path: Path
+    ) -> tuple[dict[str, dict[str, Any]], list[str] | None]:
+        body = self._read_ending_file(path)
+        if isinstance(body, dict) and body.get("version") == 1:
+            lineage = body.get("predecessors")
+            return self._valid_endings(body.get("endings")), lineage if isinstance(
+                lineage, list
+            ) else []
+        return self._valid_endings(body), None
+
+    def _load_turn_endings(
+        self,
+        remote: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[Path]]:
+        endings = self._valid_endings(
+            self._read_ending_file(self.workspace / _TURN_ENDINGS)
+        )
+        endings.update(remote)
+        superseded = []
+        for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+            loose, lineage = self._read_ending_shard(path)
+            if loose:
+                self._loose_ending_paths.add(path)
+            legacy_conflict = False
+            for key, value in loose.items():
+                previous = endings.get(key)
+                if previous is None or value == previous:
+                    endings[key] = value
+                elif lineage is None:
+                    if key in remote:
+                        legacy_conflict = True
+                    else:
+                        endings[key] = value  # legacy workspace: aggregate, then shards
+                elif self._ending_version(previous) in lineage:
+                    endings[key] = value
+            if legacy_conflict:
+                # Old shards have no compare condition. Resolve the conflict on disk
+                # before installing the aggregate: cleanup can be interrupted.
+                self._write_dotfile(path.name, {key: endings[key] for key in loose})
+            if all(key in remote and endings[key] == remote[key] for key in loose):
+                superseded.append(path)
+        return endings, superseded
+
+    def _consolidate_ending_shards(self) -> None:
+        shards = list(self.workspace.glob(f"{_ENDING_PREFIX}*.json"))
+        if shards:
+            # Install the complete history atomically before removing any shard.
+            self._write_dotfile(_TURN_ENDINGS, self._read_turn_endings())
+            for path in shards:
+                path.unlink(missing_ok=True)
+            self._loose_ending_paths.clear()
+
+    def _read_ending_file(self, path: Path) -> Any:
         try:
-            body = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
             return {}
+
+    def _valid_endings(self, body: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(body, dict):
             return {}
         endings: dict[str, dict[str, Any]] = {}
@@ -3393,27 +3506,38 @@ class HostedChatRuntime:
     ) -> None:
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
-        if state == "completed":
-            if self._nudge is not None:
+        repair_marker = False
+        if state not in {"completed", "ended"}:
+            # Older writers could stop after persisting the ending but before its
+            # journal write. Redelivery tells us whether a failed turn was a rebuild.
+            ending = self._read_turn_endings().get(message_id)
+            if ending is not None:
+                if ending["outcome"] == "success":
+                    journal[message_id] = "completed"
+                    self._write_journal(journal)
+                else:
+                    self._journal_unsuccessful(journal, message_id)
+                state = journal[message_id]
+                repair_marker = True
+        if state in {"completed", "ended"}:
+            if state == "completed":
+                replay = {**self._turn_ending(message_id), "replayed": True}
+            else:
+                replay = self._turn_ending(message_id, outcome="failed")
+            if state == "completed" and self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
                     "checkpoint_committed",
                     stage=self.conversation.stage_name,
                     payload=await self._checkpoint(),
                 )
+            elif repair_marker or message_id in self._pending_endings:
+                # Store the recovered pair before acknowledging, without promoting a rebuild.
+                await self._checkpoint()
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={**self._turn_ending(message_id), "replayed": True},
-                acknowledge_through=sequence,
-            )
-            return
-        if state == "ended":
-            # A rebuild turn that did not succeed fails again; nothing of it lands.
-            await self.client.emit(
-                "turn_completed",
-                stage=self.conversation.stage_name,
-                payload=self._turn_ending(message_id, outcome="failed"),
+                payload=replay,
                 acknowledge_through=sequence,
             )
             return
@@ -3422,23 +3546,21 @@ class HostedChatRuntime:
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={"command_message_id": message_id, "ignored": "the build is over"},
+                payload={
+                    "command_message_id": message_id,
+                    "ignored": "the build is over",
+                },
                 acknowledge_through=sequence,
             )
             self._journal_unsuccessful(journal, message_id)
             return
-        resume_invocation_id: str | None = None
         if state == "started":
-            resume_invocation_id = (
-                str(self.client.turn_context.get("active_invocation_id") or "") or None
-            )
-            if self.backend_name != "vertex-gemini":
-                resume_invocation_id = None
-            if resume_invocation_id is None:
-                # Answer once more; the cut-off attempt may already have changed things.
-                journal[message_id] = "retried"
-                self._write_journal(journal)
-                await self._checkpoint()
+            # The turn is never resumed: the session database a new sandbox holds is the cleaned
+            # copy, and a resumed call would run with its masked arguments. Answer once more; the
+            # cut-off attempt may already have changed things.
+            journal[message_id] = "retried"
+            self._write_journal(journal)
+            await self._checkpoint()
         if state == "retried":
             await self.client.emit(
                 "turn_interrupted",
@@ -3469,10 +3591,10 @@ class HostedChatRuntime:
         retry_note = (
             "[Your earlier attempt at this message was cut off when the sandbox restarted. "
             "Tools it called may already have taken effect: check before repeating a change.]\n\n"
-            if state == "started" and resume_invocation_id is None
+            if state == "started"
             else ""
         )
-        invocation_id = resume_invocation_id or f"turn-{uuid.uuid4().hex}"
+        invocation_id = f"turn-{uuid.uuid4().hex}"
         assistant_message_id = str(uuid.uuid4())
         self._turn_acknowledged_through = sequence
         self._tool_names.clear()
@@ -3483,11 +3605,8 @@ class HostedChatRuntime:
         await self.client.emit(
             "turn_started",
             stage=self.conversation.stage_name,
-            invocation_id=resume_invocation_id,
-            payload={
-                "command_message_id": message_id,
-                "resumed": resume_invocation_id is not None,
-            },
+            invocation_id=None,
+            payload={"command_message_id": message_id, "resumed": False},
         )
         emitted_text: list[str] = []
         turn_failures: list[str] = []
@@ -3517,24 +3636,19 @@ class HostedChatRuntime:
                         "stage": self.conversation.stage_name,
                         "command_message_id": message_id,
                     }
-            if resume_invocation_id is None:
-                from .amend import begin_turn
+            from .amend import begin_turn
 
-                begin_turn(self.workspace)
-            turn = (
-                self.conversation.resume(resume_invocation_id, receive)
-                if resume_invocation_id is not None
-                else self.conversation.say(
-                    str(payload.get("content") or "")
-                    if str(payload.get("content") or "").lstrip().startswith("/")
-                    else retry_note
-                    + self._ledger_note()
-                    + self._turn_status_note()
-                    + await self._selection_note(payload)
-                    + str(payload.get("content") or "")
-                    + self._nudge_note(),
-                    receive,
-                )
+            begin_turn(self.workspace)
+            turn = self.conversation.say(
+                str(payload.get("content") or "")
+                if str(payload.get("content") or "").lstrip().startswith("/")
+                else retry_note
+                + self._ledger_note()
+                + self._turn_status_note()
+                + await self._selection_note(payload)
+                + str(payload.get("content") or "")
+                + self._nudge_note(),
+                receive,
             )
             with progress_bridge_factory_scope(self._make_progress_bridge):
                 interrupted_by = await self._turn_until_interrupted(
@@ -4001,7 +4115,9 @@ class HostedChatRuntime:
                 queue.task_done()
 
     async def _run_platform_simulation(self, _args: dict[str, Any]) -> dict[str, Any]:
-        status = await self.client.rerun(self.workspace)
+        async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
+            status = await self.client.rerun(self.workspace)
         return {
             "content": [
                 {
@@ -4107,9 +4223,11 @@ class HostedChatRuntime:
             pending = json.loads(pending_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pending = {}
+        # A restored question was cleaned on its way to the platform, so both sides are cleaned
+        # before they are compared; otherwise a resumed turn would ask the same question twice.
         if (
-            pending.get("question") == question
-            and pending.get("options") == options
+            redact_strings(pending.get("question")) == redact_strings(question)
+            and redact_strings(pending.get("options")) == redact_strings(options)
             and pending.get("message_id")
         ):
             message_id = str(pending["message_id"])
@@ -4127,10 +4245,9 @@ class HostedChatRuntime:
             )
             temporary.replace(pending_path)
         await self._checkpoint()
-        # The model wrote the question and its options. The file above keeps them raw, as asked, so
-        # a resumed turn still matches them; only the event below is cleaned. The raw file still
-        # reaches the platform: the workspace checkpoint archives it (TH-9521), or, in
-        # control-only mode, _checkpoint sends it as coordinator_state instead (TH-9532).
+        # The model wrote the question and its options. The workspace file keeps them as asked;
+        # what leaves the sandbox is cleaned: the event below, the workspace checkpoint's copy of
+        # the file, and, in control-only mode, the coordinator_state _checkpoint sends instead.
         shown_question, *shown_options = _redact([question, *options])
         await self.client.emit(
             "question_requested",
@@ -4407,6 +4524,10 @@ class HostedChatRuntime:
                     path = self.workspace / name
                     if path.is_file():
                         files[name] = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(files.get(_PENDING_QUESTION), dict):
+                    files[_PENDING_QUESTION] = cleaned_pending_question(
+                        files[_PENDING_QUESTION]
+                    )
                 self._read_turn_endings()  # initialize once for a pre-existing workspace
                 new_endings = self._pending_endings.copy()
                 if new_endings:
@@ -4424,9 +4545,25 @@ class HostedChatRuntime:
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
+                self._compact_turn_endings()
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
             return await self.client.checkpoint(self.workspace)
+
+    def _compact_turn_endings(self) -> None:
+        # A concurrent ending may have been recorded while the append was in flight.
+        # Keep its loose file until the coordinator acknowledges it.
+        if self._pending_endings:
+            return
+        endings = self._read_turn_endings()
+        # Pay for rewriting the snapshot only after a proportional batch of new files.
+        if len(self._loose_ending_paths) < max(32, len(endings) // 8):
+            return
+        self._write_dotfile(_TURN_ENDINGS, endings)
+        for path in self._loose_ending_paths:
+            path.unlink(missing_ok=True)
+        self._loose_ending_paths.clear()
 
     def _coordinator_state_key(self) -> dict[str, str]:
         return {
@@ -4440,7 +4577,28 @@ class HostedChatRuntime:
         entries = body.get("entries") or []
         if not entries:
             return
-        files = entries[-1]["files"]
+        # Each entry holds only the endings added since the one before it.
+        endings: dict[str, Any] = {}
+        for entry in entries:
+            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
+            if isinstance(added, dict):
+                endings.update(added)
+        files = dict(entries[-1]["files"])
+        # A missing ending or a proven local replacement can bring its marker along.
+        remote = self._valid_endings(endings)
+        reconciled, superseded = self._load_turn_endings(remote)
+        local_only = {
+            key: value for key, value in reconciled.items() if value != remote.get(key)
+        }
+        if local_only:
+            journal = self._read_journal()
+            terminal = {
+                key: journal[key]
+                for key in local_only
+                if journal.get(key) in {"completed", "ended"}
+            }
+            if terminal:
+                files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
         for name in (_JOURNAL, _PENDING_QUESTION):
             path = self.workspace / name
             if name in files:
@@ -4449,25 +4607,17 @@ class HostedChatRuntime:
                 temporary.replace(path)
             else:
                 path.unlink(missing_ok=True)
-        # Each entry holds only the endings added since the one before it.
-        endings: dict[str, Any] = {}
-        for entry in entries:
-            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
-            if isinstance(added, dict):
-                endings.update(added)
         path = self.workspace / _TURN_ENDINGS
-        if endings:
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(endings), encoding="utf-8")
-            temporary.replace(path)
+        # Install the reconciled snapshot before discarding superseded local shards.
+        self._endings = reconciled
+        self._pending_endings = local_only
+        if self._endings:
+            self._write_dotfile(_TURN_ENDINGS, self._endings)
         else:
             path.unlink(missing_ok=True)
-        # Local records can include an ending whose coordinator append failed.
-        self._endings = None
-        self._pending_endings.clear()
-        for key, value in self._read_turn_endings().items():
-            if endings.get(key) == value:
-                self._pending_endings.pop(key, None)
+        for shard in superseded:
+            shard.unlink(missing_ok=True)
+            self._loose_ending_paths.discard(shard)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:
@@ -4518,6 +4668,9 @@ class HostedChatRuntime:
         temporary.replace(path)
 
 
+logger = logging.getLogger(__name__)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run one hosted ALK conversation")
     parser.add_argument("--job", type=Path, required=True)
@@ -4554,6 +4707,15 @@ async def _run(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        disable_dumpable()
+    except OSError as exc:
+        logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
     args = _parser().parse_args(argv)
     from .grounding import publish_source_root
 

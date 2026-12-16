@@ -199,6 +199,7 @@ jobs:
           set -o pipefail;
           python -m pytest -q -rs -n auto --dist=worksteal
           tests/harness/test_agent_scan.py
+          tests/harness/test_js_scan.py
           tests/harness/test_scan_walk.py
           tests/harness/test_scan_folders.py
           tests/harness/test_scan_document.py
@@ -585,6 +586,9 @@ jobs:
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
         # init presets, plus test_config_and_facades hangs) — track those
         # separately so this gate stays green and meaningful.
+        env:
+          # The transcript-resume test runs a real CLI against a local stub: here it must run, not skip.
+          ALK_RESUME_CLI_REQUIRED: "1"
         shell: bash
         run: |
           for flag in 0 1; do
@@ -603,9 +607,13 @@ jobs:
               tests/test_retell_evidence.py \
               tests/test_retell_webcall_bridge.py \
               tests/harness/test_process_runtime.py \
+              tests/harness/test_compile_postgres.py \
+              tests/harness/test_compile_sqlite.py \
+              tests/harness/test_compile_self_referencing_fk.py \
               tests/harness/test_provider_import.py \
               tests/harness/test_provider_drift.py \
               tests/harness/test_provider_binding_cleaning_rule.py \
+              tests/harness/test_benchmark_provider_proxy.py \
               tests/harness/test_multi_agent_compatibility_references.py \
               tests/harness/test_source_folder.py \
               tests/test_harness_refusals.py \
@@ -619,6 +627,7 @@ jobs:
               tests/harness/test_dispatch_ack.py \
               tests/harness/test_tool_evidence.py \
               tests/harness/test_chat_call_runner.py \
+              tests/harness/test_http_chat_call_runner.py \
               tests/harness/test_actor_runtime.py \
               tests/harness/test_handler_child.py \
               tests/harness/test_handler_host.py \
@@ -633,6 +642,7 @@ jobs:
               tests/test_evals_openai_instrumentor.py \
               tests/test_eval_delegate_fail_closed.py \
               tests/test_eval_metrics_scoring.py \
+              tests/test_bayesian_search_held_out.py \
               tests/test_evaluator_batch_denial.py \
               tests/test_guardrails_fail_closed.py \
               tests/test_scanner_pipeline_fail_closed.py \
@@ -661,6 +671,11 @@ jobs:
               tests/harness/test_contract_tools_subfolder.py \
               tests/harness/test_native_workspace.py \
               tests/harness/test_secret_paths.py \
+              tests/harness/test_secret_cleaning_files.py \
+              tests/harness/test_contract_tool_seams.py \
+              tests/telemetry/test_telemetry_ledger.py \
+              tests/test_dashboard_telemetry.py \
+              tests/harness/test_native_authoring.py \
               tests/harness/test_import_roots.py \
               tests/harness/test_source_data_invariants_folder.py \
               tests/harness/test_hosted_authoring_entrypoint.py \
@@ -718,6 +733,7 @@ jobs:
               tests/harness/test_newer_python_syntax.py \
               tests/harness/test_crewai_reference.py \
               tests/harness/test_langchain_reference.py \
+              tests/harness/test_js_scan.py \
               tests/harness/test_scan_walk.py \
               tests/harness/test_browser_scan_cut.py \
               tests/harness/test_save_child.py \
@@ -741,6 +757,7 @@ jobs:
               tests/test_bump_deployment_values.py \
               tests/test_release_workflow.py \
               tests/test_e2b_template_build_id.py \
+              tests/test_docker_build_inputs.py \
               tests/test_release_pr_step.py \
               tests/test_source_scenarios.py \
               tests/test_reviewed_design_sources.py \
@@ -1013,6 +1030,14 @@ jobs:
           python -m pytest -q -rs tests/harness/test_world_database_role.py \
             -k "judge_snapshot_clone or off_slot_judge_on_real_postgres or what_an_agent_does_to_its_own_role or role_settings_neither_refuse" | tee pytest.out
           ! grep -qi "skipped" pytest.out
+      - name: Run real Postgres seed compiler and runtime flows
+        shell: bash
+        env:
+          ALK_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_compile_postgres.py | tee seed-pytest.out
+          ! grep -qi "skipped" seed-pytest.out
 
   kit-tests:
     # Final gate for the sharded suites (preserving exact required check names and
@@ -1075,6 +1100,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest -q -rs --color=no \
+            tests/harness/test_benchmark_provider_proxy.py \
             tests/harness/test_benchmark_user_agent_runtime.py \
             tests/test_bench.py \
             tests/test_bench_artifact_in.py \
@@ -1144,6 +1170,50 @@ jobs:
             tests/test_evals_otel_redirects.py::test_zipkin_trace_export_does_not_follow_a_redirect \
             tests/test_evals_otel_redirects.py::test_a_zipkin_exporter_that_opts_in_follows_the_redirect | tee zipkin.out
           ! grep -q "skipped" zipkin.out
+
+  # The hosted image installs the SDK that uv.lock pins, with the CLI that wheel bundles, which is
+  # the CLI that resumes a stored transcript there. The job above installs the newest SDK instead.
+  locked-sdk-resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ALK_RESUME_CLI_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.12.9"
+      - name: Install what uv.lock pins
+        run: >-
+          uv export --frozen --no-dev --no-emit-project
+          --extra livekit --extra harness-ui --extra harness-stores --extra hosted-tracing
+          --output-file "$RUNNER_TEMP/alk-requirements.txt"
+          && python -m pip install -r "$RUNNER_TEMP/alk-requirements.txt"
+          && python -m pip install --no-deps .
+          && python -m pip install pytest pytest-asyncio
+      - name: Check the SDK is the locked one, and find its CLI
+        run: |
+          python - <<'PY'
+          import os, pathlib, tomllib
+          import claude_agent_sdk
+          locked = next(
+              one["version"]
+              for one in tomllib.loads(pathlib.Path("uv.lock").read_text())["package"]
+              if one["name"] == "claude-agent-sdk"
+          )
+          assert claude_agent_sdk.__version__ == locked, (claude_agent_sdk.__version__, locked)
+          cli = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"ALK_RESUME_CLI_PATH={cli}\n")
+          PY
+      - name: Resume a mirrored transcript with the locked SDK's CLI
+        run: >-
+          python -m pytest -q
+          tests/harness/test_hosted_conversation.py
+          -k "mirrored or real_cli or empty_store or nothing_left_to_mirror"
 
   before-push-scripts:
     # The tests of scripts/check_new_tests_in_ci.py and scripts/before_push.py. They build

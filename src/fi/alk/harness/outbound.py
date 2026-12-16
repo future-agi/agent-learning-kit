@@ -71,7 +71,7 @@ from pydantic import (
 from fi.simulate.results.futureagi import MAX_TARGET_LATENCY_TURNS
 
 from ..providers.agent import _log_redacted, _redact_text
-from .job import FailureDomain, HarnessStage
+from .job import FailureCause, FailureDomain, HarnessStage
 
 logger = logging.getLogger(__name__)
 
@@ -927,6 +927,7 @@ class TerminalEventFailure(TerminalFailure):
 
     retryable: bool | None = None
     details: dict[str, Any] | None = None
+    cause: FailureCause | None = None
 
 
 class ScenarioCounts(BaseModel):
@@ -2715,6 +2716,14 @@ class TargetMetrics(BaseModel):
     provider_end_reason: str | None = Field(default=None, min_length=1, max_length=255)
 
 
+class SkillUsage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instrumented: bool
+    observed: list[str] | None = None
+    source: Literal["otel_spans"] = "otel_spans"
+
+
 class CallSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2728,6 +2737,7 @@ class CallSummary(BaseModel):
     # The agent under test's own provider-reported figures (`provider`, `usage`, `cost_cents`,
     # `latency`), never the simulator's.
     target_metrics: dict[str, Any] | None = None
+    skill_usage: SkillUsage | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
@@ -2788,6 +2798,7 @@ _LATER_CALL_FIELDS = frozenset(
     {
         "stop_reason",
         "target_metrics",
+        "skill_usage",
         "duplicate_commits",
         "policy_calls",
         "policy_attempted_calls",
@@ -2815,7 +2826,7 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
     if "benchmark_verdict" not in draft.model_fields_set:
         body.pop("benchmark_verdict", None)
     if draft.failure is not None:
-        for name in ("retryable", "details"):
+        for name in ("retryable", "details", "cause"):
             if name not in draft.failure.model_fields_set:
                 body["failure"].pop(name, None)
 

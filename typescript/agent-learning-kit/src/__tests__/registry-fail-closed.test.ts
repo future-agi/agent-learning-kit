@@ -66,7 +66,7 @@ describe('W04 registry fail-closed', () => {
         const request = jest.spyOn(evaluator, 'request').mockResolvedValue({ eval_results: [{ output: 1 }] });
         await expect(evaluator.evaluate('no_required_keys', { output: 'x' })).rejects.toThrow('REGISTRY_INVALID');
         expect(request).not.toHaveBeenCalled();
-        expect((await evaluator.evaluate('fixture', { response: 'x' })).eval_results[0]?.output).toBe(1);
+        expect((await evaluator.evaluate('fixture', { response: 'x' }, { isAsync: false })).eval_results[0]?.output).toBe(1);
         expect(request).toHaveBeenCalledTimes(1);
         expect(JSON.stringify(request.mock.calls[0])).toContain('"inputs":{"output":["x"]}');
     });

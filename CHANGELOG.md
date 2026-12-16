@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Unified hosted E2B template (`Dockerfile.hosted`, `scripts/e2b-template.py`):
+  - Folded the Desktop CUA X11/AT-SPI runtime packages and `/opt/alk/desktop-runtime` marker directly into
+    `Dockerfile.hosted` (stripping `utempter`'s setgid bit during image hardening) and deleted the separate
+    `Dockerfile.hosted.desktop` image and `--surface` / `--base-image` publisher flags.
+  - Every published `alk-hosted-*` E2B template now certifies Browser CUA and Desktop CUA (including a live
+    `DesktopSession` screenshot + D-Bus smoke check and `desktop-no-utmp-setgid`) out of the box with no
+    separate desktop template pin required in Platform or deployment.
 - Pure PEP 420 `fi` namespace packaging and OpenTelemetry `SpanProcessor._on_ending` support (`fi._alk_internal`,
   `fi.evals.errors`, `fi.evals.otel.processors.base`):
   - Removed root `src/fi/__init__.py` and relocated ALK's internal HTTP/utility helpers from `fi.api` and `fi.utils`
@@ -468,6 +475,11 @@ All notable release changes for Agent Learning Kit are tracked here.
   a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
   changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
   `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- World seeding no longer fails with `seed_order_invalid` when a seeded table has a foreign key to
+  itself, such as `parent_id` or `manager_id`. The Postgres and SQLite compilers now insert that
+  table's rows so each row follows the rows it references in the same table, using every such key.
+  Rows that reference each other in a cycle are still refused with `seed_order_invalid`, naming the
+  table and only the rows in the cycle. Cycles between different tables are refused as before.
 - In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
   second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
   history sent the model a conversation with no assistant turns, and that conversation was the one graded.

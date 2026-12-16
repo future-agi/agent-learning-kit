@@ -75,11 +75,9 @@ def _source_root(destination: Path, explicit: str = "") -> str:
     metadata = destination / "session.json"
     if metadata.exists():
         try:
-            import json
-
-            return str(
-                json.loads(metadata.read_text(encoding="utf-8")).get("source") or ""
-            )
+            session = json.loads(metadata.read_text(encoding="utf-8"))
+            if isinstance(session, dict) and isinstance(session.get("source"), str):
+                return session["source"]
         except (OSError, ValueError):
             pass
     return ""
@@ -594,7 +592,6 @@ async def _environment(args: argparse.Namespace) -> int:
         elif args.action == "reset":
             environment = reset(destination)
         else:
-            source_path = args.path
             bundle_value = str(getattr(args, "bundle", "") or "")
             if bundle_value:
                 from .bundle import BundleError, load_bundle
@@ -622,6 +619,14 @@ async def _environment(args: argparse.Namespace) -> int:
                     )
                     return 1
                 source_path = str(bundled_source)
+            else:
+                source_path = _source_root(destination, args.path or "")
+                if not source_path.strip():
+                    print(
+                        "No source recorded. Supply --path or --bundle for environment up.",
+                        file=sys.stderr,
+                    )
+                    return 1
             # Resuming a saved environment must use the same repository/runtime decision as the
             # autonomous and hosted paths.  In particular, a submitted Compose runtime may name
             # a repository-local env file that is intentionally replaced by job-scoped values.
@@ -634,7 +639,11 @@ async def _environment(args: argparse.Namespace) -> int:
 
     print(f"environment: {environment.project}")
     print(f"services:    {', '.join(environment.services)}")
-    print(f"ready in:    {environment.provision_seconds:.3f}s")
+    if args.action == "status":
+        print(f"state: {'running' if environment.running else 'stopped'}")
+        print(f"last provisioned in: {environment.provision_seconds:.3f}s")
+    else:
+        print(f"ready in:    {environment.provision_seconds:.3f}s")
     for name, value in sorted(environment.overrides.items()):
         print(f"set:         {name}={value}")
     return 0
@@ -2369,7 +2378,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     environment.add_argument("action", choices=("up", "status", "reset", "down"))
     environment.add_argument(
-        "--path", default="", help="agent repository (required for up)"
+        "--path", default="", help="agent repository for up (defaults to the session's recorded source)"
     )
     environment.add_argument(
         "--bundle",

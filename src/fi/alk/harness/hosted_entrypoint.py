@@ -85,10 +85,12 @@ from .hosted_scheduler import (
     WorldProvisioner,
     _domain_for,
 )
+from .agent_skills import job_skills
 from .job import (
     CUA_ENDPOINT,
     ArtifactLevel,
     ExecutionMode,
+    FailureCause,
     FailureDomain,
     HarnessArtifactPolicy,
     HarnessFailure,
@@ -109,6 +111,7 @@ from .process_runtime import (
     ProcessRuntimeError,
     ProcessRuntimeProvider,
     RuntimeEndpoint,
+    build_output_path,
     hosted_user_resolution,
 )
 from .judge import judge_sub_goal as _judge_sub_goal
@@ -681,7 +684,7 @@ def load_build_output(work_directory: Path) -> dict[str, Any]:
     """`write_build_output` (process_runtime.py) writes `<work_directory>/artifacts/build.json`.
     Read fresh each call — cheap, and the row counts are immutable after baseline freeze, so
     re-reading is simpler than a cache invalidation story for the same modest cost."""
-    path = work_directory / "artifacts" / "build.json"
+    path = build_output_path(work_directory)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -955,7 +958,7 @@ def _default_build_call_runner(
     the contract itself calls it "a follow-up, not shipped with this text")."""
     connector = context.job.agent.connector.lower()
     modality = _bundle_contract_modality(context.bundle_dir)
-    if connector == "retell_chat":
+    if connector in {"retell_chat", "http", "chat_endpoint"}:
         from .chat_worker import IsolatedChatCallRunner
 
         return IsolatedChatCallRunner(adapter, context)
@@ -1825,6 +1828,9 @@ class OutboundAdapter:
             target_metrics = getattr(receipt.call, "target_metrics", None)
             if target_metrics:
                 call["target_metrics"] = target_metrics
+            skill_usage = getattr(receipt.call, "skill_usage", None)
+            if skill_usage:
+                call["skill_usage"] = dict(skill_usage)
             duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
             if duplicate_commits:
                 call["duplicate_commits"] = duplicate_commits
@@ -2195,7 +2201,7 @@ class OutboundAdapter:
         transcript/recording.  Previously the adapter only uploaded a log when an event was
         rejected, so every otherwise-successful complete manifest was deterministically rejected.
         """
-        build_path = work_directory / "build.json"
+        build_path = build_output_path(work_directory)
         build = (
             build_path.read_bytes()
             if build_path.is_file()
@@ -2915,6 +2921,7 @@ async def run_job(
         message: str,
         retryable: bool | None = None,
         details: dict | None = None,
+        cause: FailureCause | None = None,
     ) -> int:
         # routed through `_finish` -- terminal event first, pool close (bounded) after, for
         # every pre-run failure branch too, not just the post-run ones `_finish` already covered.
@@ -2928,6 +2935,8 @@ async def run_job(
             failure["retryable"] = retryable
         if details is not None:
             failure["details"] = details
+        if cause is not None:
+            failure["cause"] = cause.value
         return await _finish(HarnessStage.FAILED, failure=failure, complete=True)
 
     try:
@@ -3197,6 +3206,7 @@ async def run_job(
                 code=_section_2f_code(exc.code),
                 message=message,
                 details=details,
+                cause=exc.cause,
             )
         except Exception as exc:  # noqa: BLE001 - genuinely untyped -> infrastructure is the honest default
             if adapter.is_fenced:
@@ -3532,6 +3542,8 @@ async def run_job(
                 _judge_sub_goals_jointly,
                 agent_instructions=_agent_instructions(job, bundle_dir),
             ),
+            skills=job_skills(work_directory),
+            instrumentation=_bundle_contract_value(bundle_dir, "instrumentation"),
             worker_processes=_worker_processes(bundle_dir),
             worker_names=contract_worker_names(bundle_dir),
             benchmark_release_path=benchmark_release_path,
@@ -3540,6 +3552,7 @@ async def run_job(
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
             rl_attempt=rl_attempt,
+            pinned_clock=_composed_from_release(bundle_dir),
         )
         result: RunResult = await scheduler.run(scenarios)
 

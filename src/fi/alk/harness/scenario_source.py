@@ -35,7 +35,11 @@ from ..providers.agent import AgentBuildError, _redact, build_authored_agent
 from . import outbound as ob
 from .catalogue import CATALOGUE, NO_OVERLAY, SubGoal
 from .contract import AgentContract
-from .framework_detection import FrameworkFolders, detect_framework
+from .framework_detection import (
+    FrameworkFolders,
+    contract_framework_language,
+    detect_framework,
+)
 from .job import FailureDomain, SourceKind
 from .scenario import SurfaceTask
 from .scenario_dates import (
@@ -324,7 +328,7 @@ class _CompiledScenario:
     sub_goals: tuple[_CompiledSubGoal, ...]
     setup: Callable[[Any], object]
     ready: Callable[[Any], object]
-    requires_tool_evidence: bool = True
+    needs_tool_action: bool = True
     # Who this person is and what they came for, as the platform's own persona record. Read off the
     # same document and sent at pre-allocation, so a call can be read on the platform without the
     # scenario file beside it. Presentation only: nothing in the scheduler looks at it.
@@ -347,6 +351,15 @@ class _CompiledScenario:
     surface_task: SurfaceTask | None = None
     # Hardcoded calendar dates already in the past as of the run date (empty when none).
     stale_dates: tuple[StaleDateWarning, ...] = ()
+    # Starts and pre-run threads are sent unmoved; only voice also sends the fixture.
+    starts_with: dict[str, Any] | None = None
+    pre_run: list[dict[str, Any]] | None = None
+    voice_fixture: dict[str, Any] | None = None
+
+    @property
+    def requires_tool_evidence(self) -> bool:
+        """Whether the scenario as authored needs captured tools."""
+        return self.needs_tool_action and not self.starts_with
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -696,7 +709,7 @@ def load_one(
     # sub-goal also needs a tool action to hold.
     coverage = body.get("coverage")
     overlay = str(coverage.get("overlay") or "") if isinstance(coverage, dict) else ""
-    requires_tool_evidence = bool(
+    needs_tool_action = bool(
         set(solution_tools) & (declared_tools or set())
     ) and any(
         _needs_a_tool_action(
@@ -704,9 +717,6 @@ def load_one(
         )
         for goal in sub_goals
     )
-    if body.get("starts_with"):
-        # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
-        requires_tool_evidence = False
 
     raw_surface_task = body.get("surface_task")
     surface_task: SurfaceTask | None = None
@@ -722,7 +732,7 @@ def load_one(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
         sub_goals=tuple(sub_goals),
-        requires_tool_evidence=requires_tool_evidence,
+        needs_tool_action=needs_tool_action,
         setup=setup,
         ready=ready,
         presented=_presented(
@@ -747,6 +757,9 @@ def load_one(
             reference_date=reference_date,
             world_has_clock=world_has_clock,
         ),
+        starts_with=body.get("starts_with"),
+        pre_run=body.get("pre_run"),
+        voice_fixture=body.get("fixture"),
     )
 
 
@@ -925,17 +938,22 @@ class BundleScenarioSource:
     def __init__(self, *, framework_folders: FrameworkFolders | None = None) -> None:
         self._framework_folders = framework_folders
 
-    async def _detect_framework(self) -> dict[str, Any] | None:
+    async def _detect_framework(self, *, language: str = "auto") -> dict[str, Any] | None:
         folders = self._framework_folders
         if folders is None:
             return None
         # The framework is only a label: a failure here must never cost the document.
         try:
+            kwargs: dict[str, Any] = {
+                "repo_root": folders.repo_root,
+                "package_dir": folders.package_dir,
+            }
+            if language != "auto":
+                kwargs["language"] = language
             return await asyncio.to_thread(
                 detect_framework,
                 folders.folder,
-                repo_root=folders.repo_root,
-                package_dir=folders.package_dir,
+                **kwargs,
             )
         except Exception as exc:
             logger.warning("framework detection failed: class=%s", type(exc).__name__)
@@ -1000,11 +1018,20 @@ class BundleScenarioSource:
         authored_agent = None
         source_kind = getattr(getattr(job, "source", None), "kind", None)
         if source_kind in (SourceKind.GITHUB, SourceKind.ARCHIVE):
-            framework = await self._detect_framework()
+            contract_text: str | None = None
+            try:
+                contract_text = (bundle_dir / "contract.json").read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                contract_text = None
+            framework = await self._detect_framework(
+                language=contract_framework_language(contract_text)
+            )
             try:
                 folders = self._framework_folders
                 authored_agent = authored_agent_document(
-                    (bundle_dir / "contract.json").read_text(encoding="utf-8"),
+                    contract_text
+                    if contract_text is not None
+                    else (bundle_dir / "contract.json").read_text(encoding="utf-8"),
                     subfolder=job.source.subfolder,
                     framework=framework,
                     source=folders.repo_root if folders is not None else None,

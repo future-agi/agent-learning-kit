@@ -49,6 +49,7 @@ from fi.simulate.agent.wrappers.http_events import (
 from fi.simulate.agent.wrappers.http_stream import HTTPStreamSpec
 
 from ..providers.agent import _redact
+from ..providers.secret_shapes import credential_in, credential_named_arg_values_refusal
 from .observations import HttpObservation
 
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
@@ -2697,6 +2698,12 @@ def _saved_record(path: Path) -> dict[str, Any]:
     return {READING_RECORD: saved[READING_RECORD]}
 
 
+class ContractCredentialRefused(ValueError):
+    """A contract that holds a credential in a field kept exactly as written; it is not saved.
+
+    The message names each field, never its value, since the value is the secret."""
+
+
 def write_contract(
     contract: AgentContract,
     destination: Path,
@@ -2717,7 +2724,15 @@ def write_contract(
 
     ``shape``, when given, is applied to what is written and the contract saved before it (an
     edit's save keeps the saved file's shape, with no new empty fields).
+
+    A contract with a credential in a field kept exactly as written (`_credential_problems`) is
+    refused with ``ContractCredentialRefused`` before anything is written, so the contract
+    already saved stays as it was. `validate_contract` names the same problems, but not every
+    writer calls it (a runtime repair, the data-store promotion), and every writer comes here.
     """
+    problems = _credential_problems(contract, saved_contract(destination))
+    if problems:
+        raise ContractCredentialRefused("contract not saved: " + " ".join(problems))
     body = contract.model_dump()
     places: list[tuple[Any, Any, Any, str]] = []
     for name in FREE_TEXT:
@@ -2865,12 +2880,100 @@ def validate_tool_workflow(contract: AgentContract) -> None:
     )
 
 
+_KEPT_AS_WRITTEN_ADVICE = (
+    "A tool's example values and endpoints, and the runtime, dependency and data store fields, "
+    "are kept as written, so give the agent the secret through its settings and use a "
+    "placeholder here."
+)
+
+
+def _credentials_held(contract: AgentContract) -> list[tuple[str, Any, str]]:
+    """Credentials in the fields that are stored and sent on exactly as written: a tool's values
+    and endpoints, the runtime, dependency and data store fields.
+
+    They are refused here rather than cleaned: the world answers with `arg_values`, the tool
+    proxy calls `endpoint` and the runtime starts as written, so a masked copy would break them. This runs in
+    `validate_contract` so a failed amend leaves the held contract as it was. A value is never
+    echoed back, since it is the secret."""
+    held: list[tuple[str, Any, str]] = []
+    for tool in contract.tools:
+        for arg, values in tool.arg_values.items():
+            where = f"tools[{tool.name}].arg_values.{arg}"
+            if credential_named_arg_values_refusal(arg, values):
+                problem = (
+                    f"{where} holds a credential: the argument's name says so, and it lists values. "
+                    "Leave its values out, since the agent's settings carry the secret."
+                )
+                held.append((where, values, problem))
+            elif credential_in(values):
+                problem = f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}"
+                held.append((where, values, problem))
+    for entry in contract.tool_entrypoints:
+        if credential_in(entry.endpoint):
+            where = f"tool_entrypoints[{entry.tool}].endpoint"
+            problem = f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}"
+            held.append((where, entry.endpoint, problem))
+    kept: dict[str, Any] = {}
+    if contract.runtime is not None:
+        # One entry per part, so a value an older contract holds in one part does not stop a
+        # change to another.
+        for field, value in contract.runtime.model_dump().items():
+            if field in ("interface", "tool_service") and value is not None:
+                kept.update(
+                    {f"runtime.{field}.{part}": one for part, one in value.items()}
+                )
+            else:
+                kept[f"runtime.{field}"] = value
+    for group in ("dependencies", "runtime_dependencies"):
+        for dependency in getattr(contract, group):
+            kept[f"{group}[{dependency.name}].reached"] = (
+                dependency.reached.model_dump()
+            )
+    if contract.data_store is not None:
+        kept["data_store"] = contract.data_store.model_dump()
+    held.extend(
+        (where, value, f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}")
+        for where, value in kept.items()
+        if credential_in(value)
+        # A password is often the word after its flag, which only the whole command line shows.
+        or (where.endswith(".command") and credential_in(" ".join(value)))
+    )
+    return held
+
+
+def _credential_problems(
+    contract: AgentContract, saved: AgentContract | None = None
+) -> list[str]:
+    """Why the contract may not be saved. A value the `saved` contract already holds in the same
+    field is not refused again, so a contract saved by an older kit can still be changed."""
+    known = [
+        (where, value)
+        for where, value, _ in (_credentials_held(saved) if saved else [])
+    ]
+    return [
+        problem
+        for where, value, problem in _credentials_held(contract)
+        if (where, value) not in known
+    ]
+
+
+def saved_contract(folder: Path) -> AgentContract | None:
+    """The contract saved in `folder`, or None when there is none that can be read."""
+    try:
+        text = (Path(folder) / CONTRACT_FILE).read_text(encoding="utf-8")
+        return AgentContract.model_validate_json(text)
+    except (OSError, ValueError):
+        return None
+
+
 MOST_WORKERS = 100
 MOST_PROMPT_PARTS = 100
 LARGEST_WORKER_INSTRUCTIONS = 64 * 1024
 
 
-def validate_contract(contract: AgentContract) -> list[str]:
+def validate_contract(
+    contract: AgentContract, *, saved: AgentContract | None = None
+) -> list[str]:
     """Structural problems that make a contract unusable downstream.
 
     Deliberately narrow. This cannot tell whether the model read the agent correctly, only
@@ -2980,6 +3083,7 @@ def validate_contract(contract: AgentContract) -> list[str]:
                 problems.append(
                     f"tool[{tool.name}]:refusal-status-not-an-http-error:{refusal.status}"
                 )
+    problems.extend(_credential_problems(contract, saved))
     # Conversational agents may expose no tools. Zero-argument tools are also legitimate;
     # cardinality alone is not evidence that authoring omitted something.
     if not contract.real_use_cases:

@@ -42,6 +42,8 @@ SIMULATE_COMMANDS = {
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # Use LiteLLM's bundled pricing map unless the caller selected another source.
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     args = list(argv) if argv is not None else sys.argv[1:]
     if not args:
         return _help()
@@ -744,7 +746,9 @@ def _eval_cli(args: Sequence[str]) -> int:
 
     try:
         command = get_command(app)
-        command.main(
+        # With standalone_mode=False, Click returns the code of a raised Exit
+        # (typer.Exit) instead of raising it, so the return value is the exit code.
+        rv = command.main(
             args=list(args),
             prog_name="agent-learn eval-cli",
             standalone_mode=False,
@@ -758,7 +762,7 @@ def _eval_cli(args: Sequence[str]) -> int:
             return int(exit_code) if isinstance(exit_code, int) else 1
         print(f"agent-learn eval-cli: {exc}", file=sys.stderr)
         return 1
-    return 0
+    return int(rv) if isinstance(rv, int) else 0
 
 
 def _run(args: Sequence[str]) -> int:
@@ -1958,7 +1962,14 @@ def _run_live_lane_manifest(
             },
         }
         if verdict == "void":
-            row["failure_layer"] = "lane_infra"
+            layers = {
+                repeat["failure_layer"] for repeat in block.get("per_repeat") or []
+                if isinstance(repeat, Mapping) and repeat.get("failure_layer")
+            } or {"lane_infra"}
+            if len(layers) == 1:
+                row["failure_layer"] = next(iter(layers))
+            else:
+                row["failure_layers"] = sorted(layers)
         scenario_rows.append(row)
         for finding in lane_payload.get("findings") or []:
             if isinstance(finding, Mapping):
@@ -5610,6 +5621,7 @@ _CONTRACT_FINDING_TOKENS = (
     "simulation_contract_invalid", "cast_role_unknown", "counterpart_misclassified",
     "objective_guards_missing", "world_kind_unsupported", "tool_mock_level_undeclared",
     "tool_mock_replay_missing", "tool_mock_live_unkeyed", "world_kind_refusal",
+    "no_evaluator_wired",
 )
 
 
@@ -5625,7 +5637,11 @@ def _contract_finding_from_error(message: str) -> dict:
         "type": token,
         "level": "error",
         "reason": message.splitlines()[0] if message else token,
-        "remediation": "see the simulation contract docs (agent-learn simulation validate)",
+        "remediation": (
+            "pass a cell_scorer to fi.alk.practice.run_practice_loop"
+            if token == "no_evaluator_wired"
+            else "see the simulation contract docs (agent-learn simulation validate)"
+        ),
     }
 
 
@@ -7074,10 +7090,17 @@ def _runs_sync(telemetry: Any, ledger: Any, parsed: Any) -> int:
     targets: List[Dict[str, Any]] = []
     if parsed.queued:
         synced_map = ledger.read_cursor()["synced"]
+        # A run forgotten whole (`runs forget --run`) is never sent.
+        forgotten = {
+            run_id
+            for run_id, tomb in _runs_tombstoned(telemetry, ledger).items()
+            if "*" in (tomb.get("redacted_fields") or [])
+        }
         targets = [
             row
             for row in _runs_rows(telemetry, ledger)
             if synced_map.get(str(row.get("run_id"))) not in _sync.ROW_SENT_STATES
+            and str(row.get("run_id")) not in forgotten
         ]
         if not targets:
             print("nothing queued — every row is already synced (no-op).")
@@ -7100,6 +7123,24 @@ def _runs_sync(telemetry: Any, ledger: Any, parsed: Any) -> int:
             print(
                 f"= already synced  run {run_id}  ({result['channel']}) — "
                 "re-sync is a no-op (idempotent by content address)"
+            )
+        elif (
+            result["status"] == "refused" and result.get("reason") == "row_not_cleaned"
+        ):
+            # The metadata row itself is held back: it was written by an older kit and still
+            # holds a credential today's cleaner removes. It stays queued, refused each time.
+            print(f"✗ sync REFUSED  run {run_id}")
+            print(
+                "  this row holds a credential an older kit did not remove, so "
+                "nothing was sent."
+            )
+            print(
+                "  it stays in your ledger and is refused again on every "
+                "`runs sync --queued`; your run is unaffected."
+            )
+            print(
+                "  to stop that, forget this run (a tombstone is appended; the row is not "
+                f"sent again): agent-learn runs forget {run_id[:8]} --run"
             )
         elif result["status"] == "refused":
             print(f"✗ content sync REFUSED  run {run_id}")
