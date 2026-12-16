@@ -57,7 +57,7 @@
         "fill": "#1c1917",
         "asset_id": "",
         "text": "Design Systems Workshop",
-        "font_family": "sans-serif",
+        "font_family": "Inter",
         "font_size": 56
       },
       {
@@ -72,7 +72,7 @@
         "fill": "#57534e",
         "asset_id": "",
         "text": "Hands-on typography, grids, and vector components",
-        "font_family": "sans-serif",
+        "font_family": "Inter",
         "font_size": 32
       },
       {
