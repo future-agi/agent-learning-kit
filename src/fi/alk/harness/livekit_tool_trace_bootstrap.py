@@ -17,6 +17,12 @@ absent), this isolation flip is a no-op and ``run()`` behaves exactly as the lib
 it. Simulation mode also disables the worker's own load shedding (it never reports itself
 ``WS_FULL``) -- intended, since the harness routes each world to exactly one worker, but an
 operator reading worker logs should know that report is suppressed by design, not a bug.
+
+Third responsibility: in livekit-agents, an ``agent_name`` written in code takes precedence
+over ``LIVEKIT_AGENT_NAME``, whereas ALK dispatches each world's calls to the rendered
+per-world ``LIVEKIT_AGENT_NAME``. Whenever ``LIVEKIT_AGENT_NAME`` is present, the same
+``AgentServer.run`` wrapper overrides ``_agent_name`` (and its source marker) before ``run()``
+registers the worker.
 """
 
 from __future__ import annotations
@@ -381,8 +387,76 @@ def _apply_worker_isolation(server: Any, env: Mapping[str, str]) -> str:
     return mode
 
 
+def _apply_dispatch_name(server: Any, env: Mapping[str, str]) -> str:
+    """Override a hardcoded LiveKit ``agent_name`` with the harness-assigned
+    ``LIVEKIT_AGENT_NAME``.
+
+    In livekit-agents, an explicit ``agent_name=...`` in code (via
+    ``@server.rtc_session(agent_name=...)`` or ``WorkerOptions(agent_name=...)``)
+    beats ``LIVEKIT_AGENT_NAME``. ALK dispatches every test call to the rendered
+    per-world ``LIVEKIT_AGENT_NAME``, so leaving a hardcoded name in place causes
+    every dispatch to go unacknowledged.
+
+    Uses the same ``hasattr``-then-reread guards as ``_apply_worker_isolation``:
+    never creates attributes the wheel shape did not declare, never raises, and
+    never logs env values (mode only).
+    """
+    name = env.get("LIVEKIT_AGENT_NAME", "").strip()
+    if not name:
+        return "noop"
+    try:
+        has_name = hasattr(server, "_agent_name")
+        current = server._agent_name if has_name else None
+    except Exception:  # noqa: BLE001 - dispatch override must never break the worker
+        has_name = False
+        current = None
+    if not has_name:
+        _WORKER_ISOLATION_LOGGER.warning(
+            "livekit agent_name override could not be applied to this worker "
+            "(unsupported livekit-agents version or worker shape)"
+        )
+        return "unsupported"
+    if current == name:
+        return "noop"
+
+    try:
+        server._agent_name = name
+    except Exception:  # noqa: BLE001, S110 - dispatch override must never break the worker
+        pass
+
+    try:
+        landed = getattr(server, "_agent_name", None) == name
+    except Exception:  # noqa: BLE001 - dispatch override must never break the worker
+        landed = False
+    if not landed:
+        _WORKER_ISOLATION_LOGGER.warning(
+            "livekit agent_name override could not be applied to this worker "
+            "(unsupported livekit-agents version or worker shape)"
+        )
+        return "unsupported"
+
+    # Update the source marker too so livekit-agents 1.8.x's `livekit.toml` fallback
+    # cannot replace `_agent_name` (and 1.5.x reflects that the name came from env).
+    try:
+        if hasattr(server, "_agent_name_source"):
+            server._agent_name_source = "override"
+    except Exception:  # noqa: BLE001, S110 - dispatch override must never break the worker
+        pass
+    try:
+        if hasattr(server, "_agent_name_is_env"):
+            server._agent_name_is_env = True
+    except Exception:  # noqa: BLE001, S110 - dispatch override must never break the worker
+        pass
+
+    _WORKER_ISOLATION_LOGGER.info("livekit agent_name override applied: mode=override")
+    return "override"
+
+
 def _install_worker_isolation() -> None:
-    if not os.environ.get("FI_WORKER_HEALTH_PORT", "").strip():
+    if not (
+        os.environ.get("FI_WORKER_HEALTH_PORT", "").strip()
+        or os.environ.get("LIVEKIT_AGENT_NAME", "").strip()
+    ):
         # Local, unmanaged runs (no harness env at all) leave `run()` behaving exactly
         # as the library defines it -- no wrapper is installed for them.
         return
@@ -405,6 +479,7 @@ def _install_worker_isolation() -> None:
         # Re-derive from `os.environ` here (not a closed-over value) so the check is
         # live at call time too, not just at import time -- cheap, and keeps this
         # wrapper inert if the module is ever imported outside the harness.
+        _apply_dispatch_name(self, os.environ)
         _apply_worker_isolation(self, os.environ)
         return await original_run(self, *args, **kwargs)
 
