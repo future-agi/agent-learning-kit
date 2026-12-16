@@ -6300,3 +6300,193 @@ def test_google_generative_ai_api_key_allowed_in_runtime_repair() -> None:
         {"agent": ["GOOGLE_GENERATIVE_AI_API_KEY"]},
         frozenset(),
     )
+
+
+@pytest.mark.parametrize("agent_workdir", ["", "agent"])
+def test_validate_runtime_plan_patch_rejects_cross_process_requirements_file(
+    tmp_path, agent_workdir: str
+) -> None:
+    from fi.alk.harness.contract import RuntimeToolService
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    agent_dir = tmp_path / agent_workdir if agent_workdir else tmp_path
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    (agent_dir / "requirements-extra.txt").write_text("httpx>=0.27\n", encoding="utf-8")
+    tools_dir = tmp_path / "tools-api"
+    tools_dir.mkdir()
+    (tools_dir / "server.py").write_text("print('tools')\n", encoding="utf-8")
+    (tools_dir / "requirements.txt").write_text("pydantic==2.10.4\n", encoding="utf-8")
+
+    base_runtime = Runtime(
+        language="python",
+        execution="native",
+        workdir=agent_workdir,
+        command=["python", "agent.py"],
+        tool_service=RuntimeToolService(
+            command=["python", "server.py"],
+            workdir="tools-api",
+            port=8001,
+            url_environment="TOOLS_API_URL",
+        ),
+    )
+    contract = AgentContract(
+        name="demo",
+        modality="voice",
+        runtime=base_runtime,
+    )
+
+    cross_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=base_runtime.model_copy(
+            update={"requirements_files": ["tools-api/requirements.txt"]}
+        ),
+        evidence_paths=("tools-api/requirements.txt",),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Erroneously attach sibling tool-service requirements to agent.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_requirements_cross_process"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            cross_patch,
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+
+    own_req = (
+        f"{agent_workdir}/requirements-extra.txt"
+        if agent_workdir
+        else "requirements-extra.txt"
+    )
+    own_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=base_runtime.model_copy(update={"requirements_files": [own_req]}),
+        evidence_paths=(own_req,),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Attach requirements manifest under the agent process's own root.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        own_patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+    assert repaired.runtime is not None
+    assert repaired.runtime.requirements_files == [own_req]
+
+
+def test_validate_runtime_plan_patch_rejects_compose_sibling_requirements_file(
+    tmp_path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (tmp_path / "requirements.txt").write_text("httpx>=0.27\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    sibling = tmp_path / "tools-api"
+    sibling.mkdir()
+    (sibling / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    (sibling / "requirements.txt").write_text("pydantic==2.10.4\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: .\n"
+        "  tools-api:\n"
+        "    build:\n"
+        "      context: ./tools-api\n",
+        encoding="utf-8",
+    )
+    base_runtime = Runtime(
+        language="python",
+        execution="compose",
+        compose_file="docker-compose.yml",
+        service="agent",
+        additional_services=["tools-api"],
+    )
+    contract = AgentContract(name="demo", modality="voice", runtime=base_runtime)
+    cross_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=base_runtime.model_copy(
+            update={"requirements_files": ["tools-api/requirements.txt"]}
+        ),
+        evidence_paths=("tools-api/requirements.txt",),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Erroneously attach sibling compose service requirements.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_requirements_cross_process"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            cross_patch,
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("diag_code", "hang_in"),
+    [
+        ("generated_runtime_plan_invalid", "say"),
+        ("chat_ingress_failed", "aexit"),
+    ],
+)
+def test_request_runtime_plan_patch_times_out_hanging_stage(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, diag_code: str, hang_in: str
+) -> None:
+    import asyncio
+    import time
+
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    (tmp_path / "agent.py").write_text("print('hello')\n", encoding="utf-8")
+    contract = AgentContract(
+        name="demo",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "agent.py"],
+        ),
+    )
+
+    class HangingStage:
+        def __init__(self, spec, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            if hang_in == "aexit":
+                await asyncio.Future()
+
+        async def say(self, briefing, *, on_event=None):
+            if hang_in == "say":
+                await asyncio.Future()
+
+    monkeypatch.setattr(runtime_repair, "Stage", HangingStage)
+    if hang_in == "aexit":
+        monkeypatch.setenv("ALK_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS", "0.05")
+    else:
+        monkeypatch.delenv("ALK_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS", raising=False)
+        monkeypatch.setattr(
+            runtime_repair, "RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS", 0.05
+        )
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="runtime",
+        code=diag_code,
+        message="stalled repair test",
+    )
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="runtime_repair_attempt_timeout"):
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(tmp_path, contract, (diagnostic,))
+        )
+    assert time.monotonic() - started < 1.0
