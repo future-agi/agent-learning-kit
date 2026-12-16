@@ -3,6 +3,8 @@
 Each adapter is an optional extra and imports its trainer lazily:
 
 * ``fi.alk.trainer_adapters.trl``: an ``environment_factory`` class for TRL's ``GRPOTrainer`` (``trainer-trl``).
+* ``fi.alk.trainer_adapters.trl_sft``: ``sft_dataset``, ``AssistantOnlySFTCollator``, and ``build_sft_config``
+  for TRL's ``SFTTrainer`` (``trainer-sft``).
 * ``fi.alk.trainer_adapters.verl``: an agent loop and a group-advantage estimator for veRL (``trainer-verl``).
 * ``fi.alk.trainer_adapters.tinker``: a ``MessageEnv`` and an ``EnvGroupBuilder`` for the Tinker cookbook
   (``trainer-tinker``).
@@ -40,10 +42,18 @@ from .rewards import subgoal_mean
 from .tinker_path_b import RecordingSamplingClient, TinkerPathB
 from .tito import TokenTrace, branches_from_calls
 from .trl_async import FutureAgiAsyncRolloutLoop
+from .trl_sft import (
+    AssistantOnlySFTCollator,
+    SFTConfigBundle,
+    SFTDataset,
+    build_sft_config,
+    sft_dataset,
+)
 
 __all__ = [
     "DEFAULT_MAX_CONCURRENT_SESSIONS",
     "ORG_SESSION_LIMIT",
+    "AssistantOnlySFTCollator",
     "Dropped",
     "FutureAgiAsyncRolloutLoop",
     "PathBEpisode",
@@ -51,14 +61,18 @@ __all__ = [
     "PolicyCaptureProxy",
     "RecordingSamplingClient",
     "RunStopped",
+    "SFTConfigBundle",
+    "SFTDataset",
     "SessionGate",
     "TaskDifficulty",
     "TinkerPathB",
     "TokenTrace",
     "branches_from_calls",
     "build_grpo_batch",
+    "build_sft_config",
     "classify",
     "difficulty_report",
     "make_path_b_rollout_func",
+    "sft_dataset",
     "subgoal_mean",
 ]

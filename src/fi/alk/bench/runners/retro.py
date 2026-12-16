@@ -3,9 +3,13 @@
 Implements ``BenchmarkRunnerProtocol`` for RetroEnv-style multi-step retrosynthesis
 planning with:
 
-- Lazy optional ``rdkit`` integration (``bench-chem`` extra; clean ``BenchError``
-  when RDKit is explicitly required and not installed, plus a deterministic
-  offline chemistry oracle for bundled suites and unit tests).
+- Hard runtime ``rdkit`` dependency (``bench-chem`` extra; ``require_rdkit_runtime=True``
+  by default so ``RetroSynthesisRunner`` raises ``BenchError`` at construction when RDKit
+  is absent, and the seal-time/test-only string-similarity fallback is unreachable on
+  any graded path).
+- Sealed serving-index ``rdkit_version`` pinning: if the serving RDKit version differs
+  from the sealed ``rdkit_version``, the runner rebuilds its canonical indices rather
+  than trusting a stale index.
 - Dual reaction library split: ``library`` (all reactions, grader-only) vs.
   ``tool_library`` (``visible=True`` reactions only, exposed to agent tools).
 - Explicit, fail-closed per-task train-reaction masking (S-12, fixing D2):
@@ -29,13 +33,16 @@ Known Reward Exploit Advisory (Track A R-5 / RW-5):
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import hashlib
 import importlib
 import json
+import logging
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -61,6 +68,22 @@ from ..tau_world_sealing import (
 from ..world_observation import WorldObservation
 
 GRADER_KIND_RETRO_ROUTE = "retro_route_verifier"
+RETRO_SERVING_INDEX_SCHEMA = "futureagi.retro-serving-index.v1"
+
+logger = logging.getLogger(__name__)
+_IN_GRADED_PATH: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_retro_in_graded_path", default=False
+)
+
+
+@contextlib.contextmanager
+def _graded_path_guard() -> Iterator[None]:
+    """Mark execution as inside a graded serving path where string-similarity fallbacks are forbidden."""
+    token = _IN_GRADED_PATH.set(True)
+    try:
+        yield
+    finally:
+        _IN_GRADED_PATH.reset(token)
 
 DEFAULT_MAX_TOOL_CALLS = 32
 MAX_SEARCH_RESULTS = 20
@@ -96,11 +119,11 @@ KNOWN_REWARD_EXPLOIT_ADVISORY: Mapping[str, Any] = {
 _STEREO_RE = re.compile(r"@@?|[/\\]")
 
 
-# --- Lazy RDKit Integration ----------------------------------------------------------
+# --- RDKit Integration (Hard Runtime Dependency for Served Rewards) ------------------
 
 
 def rdkit_available() -> bool:
-    """Return True if optional ``rdkit`` (``bench-chem`` extra) is importable."""
+    """Return True if ``rdkit`` (``bench-chem`` extra) is importable."""
     try:
         importlib.import_module("rdkit.Chem")
         return True
@@ -108,8 +131,18 @@ def rdkit_available() -> bool:
         return False
 
 
+def rdkit_version() -> str | None:
+    """Return the installed ``rdkit.__version__`` string, or ``None`` if RDKit is unavailable."""
+    try:
+        mod = importlib.import_module("rdkit")
+        ver = getattr(mod, "__version__", None)
+        return str(ver) if ver else None
+    except ImportError:
+        return None
+
+
 def require_rdkit() -> Any:
-    """Lazily import ``rdkit.Chem`` or raise a clear ``BenchError``."""
+    """Import ``rdkit.Chem`` or raise a clear ``BenchError``."""
     try:
         return importlib.import_module("rdkit.Chem")
     except ImportError as exc:
@@ -120,11 +153,16 @@ def require_rdkit() -> Any:
 
 
 def canonical_smiles(smiles: str, *, use_rdkit: bool = False, strip_stereo: bool = False) -> str:
-    """Canonicalize a SMILES string using RDKit when enabled/available, else deterministic fallback."""
+    """Canonicalize a SMILES string using RDKit (required on graded paths).
+
+    The ``use_rdkit=False`` regex fallback is reserved for seal-time and unit-test
+    callers only and raises ``BenchError`` if reached from any graded path.
+    """
     cleaned = str(smiles or "").strip()
     if not cleaned:
         return ""
-    if use_rdkit:
+    in_graded = _IN_GRADED_PATH.get()
+    if use_rdkit or in_graded:
         chem = require_rdkit()
         mol = chem.MolFromSmiles(cleaned)
         if mol is None:
@@ -135,6 +173,12 @@ def canonical_smiles(smiles: str, *, use_rdkit: bool = False, strip_stereo: bool
         mol = chem.MolFromSmiles(cleaned)
         if mol is not None:
             return str(chem.MolToSmiles(mol, isomericSmiles=not strip_stereo, canonical=True))
+    # shortcut: string-similarity fallback, seal-time and tests only, never a served reward
+    if _IN_GRADED_PATH.get():
+        raise BenchError(
+            "retro_smiles_fallback_forbidden_on_graded_path: "
+            "regex SMILES fallback is unreachable on graded paths; install bench-chem (rdkit)"
+        )
     return _STEREO_RE.sub("", cleaned) if strip_stereo else cleaned
 
 
@@ -154,32 +198,60 @@ def _char_ngrams(text: str, n: int = 3) -> set[str]:
     return {padded[i : i + n] for i in range(len(padded) - n + 1)}
 
 
+def _trigram_similarity(smiles_a: str, smiles_b: str) -> float:
+    # shortcut: string-similarity fallback, seal-time and tests only, never a served reward
+    if _IN_GRADED_PATH.get():
+        raise BenchError(
+            "retro_trigram_fallback_forbidden_on_graded_path: "
+            "string-similarity fallback is unreachable on graded paths; install bench-chem (rdkit)"
+        )
+    ga = _char_ngrams(smiles_a)
+    gb = _char_ngrams(smiles_b)
+    union = ga | gb
+    return float(len(ga & gb) / len(union)) if union else 0.0
+
+
+def _morgan_fingerprint(mol: Any) -> Any:
+    try:
+        fp_gen = importlib.import_module("rdkit.Chem.rdFingerprintGenerator")
+        gen = fp_gen.GetMorganGenerator(radius=2, fpSize=1024)
+        return gen.GetFingerprint(mol)
+    except (ImportError, AttributeError):
+        all_chem = importlib.import_module("rdkit.Chem.AllChem")
+        return all_chem.GetMorganFingerprintAsBitVect(mol, 2, nBits=1024)
+
+
 def tanimoto_similarity(smiles_a: str, smiles_b: str, *, use_rdkit: bool = False) -> float:
-    """Compute Morgan-fingerprint Tanimoto similarity (with deterministic n-gram fallback)."""
+    """Compute Morgan-fingerprint Tanimoto similarity (RDKit required on graded paths).
+
+    The ``use_rdkit=False`` trigram fallback is reserved for seal-time and unit-test
+    callers only and raises ``BenchError`` if reached from any graded path.
+    """
     a = str(smiles_a or "").strip()
     b = str(smiles_b or "").strip()
     if not a or not b:
         return 0.0
     if a == b:
         return 1.0
-    if use_rdkit or rdkit_available():
+    must_use_rdkit = bool(use_rdkit or _IN_GRADED_PATH.get())
+    if must_use_rdkit or rdkit_available():
         try:
             chem = require_rdkit()
             data_structs = importlib.import_module("rdkit.DataStructs")
-            all_chem = importlib.import_module("rdkit.Chem.AllChem")
             ma = chem.MolFromSmiles(a)
             mb = chem.MolFromSmiles(b)
-            if ma is not None and mb is not None:
-                fa = all_chem.GetMorganFingerprintAsBitVect(ma, 2, nBits=1024)
-                fb = all_chem.GetMorganFingerprintAsBitVect(mb, 2, nBits=1024)
+            if ma is None or mb is None:
+                if must_use_rdkit:
+                    return 0.0
+            else:
+                fa = _morgan_fingerprint(ma)
+                fb = _morgan_fingerprint(mb)
                 return float(data_structs.TanimotoSimilarity(fa, fb))
         except Exception:
-            if use_rdkit:
+            if must_use_rdkit:
                 raise
-    ga = _char_ngrams(a)
-    gb = _char_ngrams(b)
-    union = ga | gb
-    return float(len(ga & gb) / len(union)) if union else 0.0
+    # shortcut: string-similarity fallback, seal-time and tests only, never a served reward
+    return _trigram_similarity(a, b)
 
 
 # --- Reaction Library & Data Models --------------------------------------------------
@@ -201,6 +273,9 @@ class ReactionRecord:
     @property
     def key(self) -> str:
         return free_key(self.product, self.reactants)
+
+    def canonical_key(self, *, use_rdkit: bool = False) -> str:
+        return free_key(self.product, self.reactants, use_rdkit=use_rdkit)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -241,18 +316,45 @@ class ReactionLibrary:
         *,
         visible_only: bool = False,
         min_template_count: int = MIN_TEMPLATE_COUNT,
+        use_rdkit: bool = False,
+        precomputed_keys: Sequence[str] | None = None,
     ) -> None:
         self._min_template_count = int(min_template_count)
+        self._use_rdkit = bool(use_rdkit)
         self._records: tuple[ReactionRecord, ...] = tuple(
             r for r in records if (not visible_only or r.visible)
         )
         self._by_key: dict[str, list[ReactionRecord]] = {}
+        self._record_keys: tuple[str, ...] = ()
+        if precomputed_keys is not None and len(precomputed_keys) == len(self._records):
+            keys: list[str] = []
+            for rec, rk in zip(self._records, precomputed_keys, strict=True):
+                s_rk = str(rk)
+                keys.append(s_rk)
+                self._by_key.setdefault(s_rk, []).append(rec)
+            self._record_keys = tuple(keys)
+        else:
+            self.rebuild_index(use_rdkit=self._use_rdkit)
+
+    def rebuild_index(self, *, use_rdkit: bool | None = None) -> None:
+        """Recompute canonical reaction keys and lookup index using the active chemistry runtime."""
+        if use_rdkit is not None:
+            self._use_rdkit = bool(use_rdkit)
+        self._by_key = {}
+        keys: list[str] = []
         for rec in self._records:
-            self._by_key.setdefault(rec.key, []).append(rec)
+            rk = rec.canonical_key(use_rdkit=self._use_rdkit)
+            keys.append(rk)
+            self._by_key.setdefault(rk, []).append(rec)
+        self._record_keys = tuple(keys)
 
     @property
     def records(self) -> tuple[ReactionRecord, ...]:
         return self._records
+
+    @property
+    def record_keys(self) -> tuple[str, ...]:
+        return self._record_keys
 
     def support(
         self,
@@ -260,8 +362,13 @@ class ReactionLibrary:
         reactants: Sequence[str],
         *,
         exclude: frozenset[str] = frozenset(),
+        use_rdkit: bool | None = None,
     ) -> dict[str, Any]:
-        rk = free_key(product, reactants)
+        rk = free_key(
+            product,
+            reactants,
+            use_rdkit=self._use_rdkit if use_rdkit is None else bool(use_rdkit),
+        )
         if rk in exclude:
             return {"supported": False, "count": 0, "reason": "no_matching_precedent"}
         matches = [
@@ -285,27 +392,28 @@ class ReactionLibrary:
         near_duplicate_smiles: Sequence[str] = (),
         near_duplicate_threshold: float = NEAR_DUPLICATE_THRESHOLD,
         limit: int = MAX_SEARCH_RESULTS,
+        use_rdkit: bool | None = None,
     ) -> list[dict[str, Any]]:
+        use_rk = self._use_rdkit if use_rdkit is None else bool(use_rdkit)
         capped = max(1, min(int(limit), MAX_SEARCH_RESULTS))
         scored: list[tuple[float, ReactionRecord]] = []
-        for rec in self._records:
-            rk = rec.key
+        for rec, rk in zip(self._records, self._record_keys, strict=True):
             if rk in exclude_keys:
                 continue
             if ("reaction", rk) in leakage_keys:
                 continue
-            if ("molecule", canonical_smiles(rec.product, strip_stereo=True)) in leakage_keys:
+            if ("molecule", canonical_smiles(rec.product, use_rdkit=use_rk, strip_stereo=True)) in leakage_keys:
                 continue
             if rec.scaffold_group_key and ("scaffold", rec.scaffold_group_key) in leakage_keys:
                 continue
             if rec.patent_id and ("patent", rec.patent_id) in leakage_keys:
                 continue
             if any(
-                tanimoto_similarity(rec.product, banned) >= near_duplicate_threshold
+                tanimoto_similarity(rec.product, banned, use_rdkit=use_rk) >= near_duplicate_threshold
                 for banned in near_duplicate_smiles
             ):
                 continue
-            sim = tanimoto_similarity(query_smiles, rec.product)
+            sim = tanimoto_similarity(query_smiles, rec.product, use_rdkit=use_rk)
             scored.append((sim, rec))
         scored.sort(key=lambda item: (-item[0], item[1].product))
         return [
@@ -337,14 +445,14 @@ class _RetroTaskDefinition:
     expected_verdict: str = "pass"
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def resolved_masked_keys(self) -> tuple[str, ...]:
+    def resolved_masked_keys(self, *, use_rdkit: bool = False) -> tuple[str, ...]:
         keys = set(self.masked_reaction_keys)
         for route in self.reference_routes:
             for step in route.get("steps") or ():
                 prod = str(step.get("product") or "")
                 reacts = [str(r) for r in (step.get("reactants") or ())]
                 if prod and reacts:
-                    keys.add(free_key(prod, reacts))
+                    keys.add(free_key(prod, reacts, use_rdkit=use_rdkit))
         return tuple(sorted(keys))
 
     def to_agent_visible_dict(self, benchmark_id: str) -> dict[str, Any]:
@@ -375,13 +483,13 @@ class _RetroTaskDefinition:
             "metadata": copy.deepcopy(dict(self.metadata)),
         }
 
-    def to_verifier_dict(self) -> dict[str, Any]:
+    def to_verifier_dict(self, *, use_rdkit: bool = False) -> dict[str, Any]:
         return {
             "task_id": self.task_id,
             "target_smiles": self.target_smiles,
             "constraints": copy.deepcopy(dict(self.constraints)),
             "reference_routes": [copy.deepcopy(r) for r in self.reference_routes],
-            "masked_reaction_keys": list(self.resolved_masked_keys()),
+            "masked_reaction_keys": list(self.resolved_masked_keys(use_rdkit=use_rdkit)),
             "mask_policy": self.mask_policy,
             "leakage_keys": [list(pair) for pair in self.leakage_keys],
             "near_duplicate_smiles": list(self.near_duplicate_smiles),
@@ -668,10 +776,35 @@ def _score_retro_routes(
     grader_library: ReactionLibrary,
     reference_routes: Sequence[Mapping[str, Any]],
 ) -> tuple[float, dict[str, Any]]:
-    """Score submitted routes using the published RetroEnv weighted reward + caps."""
-    target_canon = canonical_smiles(target_smiles, strip_stereo=True)
+    """Score submitted routes using the published RetroEnv weighted reward + caps.
+
+    Runs strictly inside ``_graded_path_guard()`` so RDKit is enforced and the
+    seal-time/test-only string-similarity fallback is unreachable on graded paths.
+    """
+    with _graded_path_guard():
+        require_rdkit()
+        return _score_retro_routes_guarded(
+            routes,
+            target_smiles=target_smiles,
+            stock_set=stock_set,
+            constraints=constraints,
+            grader_library=grader_library,
+            reference_routes=reference_routes,
+        )
+
+
+def _score_retro_routes_guarded(
+    routes: Sequence[Mapping[str, Any]],
+    *,
+    target_smiles: str,
+    stock_set: frozenset[str],
+    constraints: Mapping[str, Any],
+    grader_library: ReactionLibrary,
+    reference_routes: Sequence[Mapping[str, Any]],
+) -> tuple[float, dict[str, Any]]:
+    target_canon = canonical_smiles(target_smiles, use_rdkit=True, strip_stereo=True)
     excluded = {
-        canonical_smiles(s, strip_stereo=True)
+        canonical_smiles(s, use_rdkit=True, strip_stereo=True)
         for s in (constraints.get("excluded_stock") or ())
         if str(s).strip()
     }
@@ -689,7 +822,11 @@ def _score_retro_routes(
                 else min(min_known_depth, len(rsteps))
             )
             keys = {
-                free_key(str(s.get("product") or ""), [str(r) for r in (s.get("reactants") or ())])
+                free_key(
+                    str(s.get("product") or ""),
+                    [str(r) for r in (s.get("reactants") or ())],
+                    use_rdkit=True,
+                )
                 for s in rsteps
                 if s.get("product") and s.get("reactants")
             }
@@ -732,7 +869,7 @@ def _score_retro_routes(
             route_summaries.append({"valid": False, "reason": "empty_steps"})
             continue
 
-        root_prod = canonical_smiles(str(steps[0].get("product") or ""), strip_stereo=True)
+        root_prod = canonical_smiles(str(steps[0].get("product") or ""), use_rdkit=True, strip_stereo=True)
         on_target = bool(root_prod and root_prod == target_canon)
         if on_target:
             any_on_target = True
@@ -744,19 +881,22 @@ def _score_retro_routes(
         for step in steps:
             if not isinstance(step, Mapping):
                 continue
-            prod = canonical_smiles(str(step.get("product") or ""), strip_stereo=True)
+            prod = canonical_smiles(str(step.get("product") or ""), use_rdkit=True, strip_stereo=True)
+            raw_reacts = [str(r) for r in (step.get("reactants") or ()) if str(r).strip()]
             reacts = [
-                canonical_smiles(str(r), strip_stereo=True)
-                for r in (step.get("reactants") or ())
-                if str(r).strip()
+                canonical_smiles(r, use_rdkit=True, strip_stereo=True)
+                for r in raw_reacts
             ]
-            if not prod or not reacts:
+            if not prod or not raw_reacts:
                 continue
             produced.add(prod)
             all_reactants.extend(reacts)
-            rk = free_key(prod, reacts)
+            if any(not r for r in reacts):
+                # Invalid SMILES in reactants cannot match a valid library reaction or stock leaf.
+                continue
+            rk = free_key(prod, reacts, use_rdkit=True)
             route_keys.add(rk)
-            sup = grader_library.support(prod, reacts)
+            sup = grader_library.support(prod, reacts, use_rdkit=True)
             if sup.get("supported"):
                 supported_steps += 1
 
@@ -911,7 +1051,7 @@ class RetroSynthesisRunner:
         max_turns: int | None = None,
         max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
         near_duplicate_threshold: float = NEAR_DUPLICATE_THRESHOLD,
-        require_rdkit_runtime: bool = False,
+        require_rdkit_runtime: bool = True,
         reactions: Sequence[ReactionRecord] | None = None,
         stock: Sequence[str] | None = None,
         _tasks: Sequence[_RetroTaskDefinition] | None = None,
@@ -921,10 +1061,21 @@ class RetroSynthesisRunner:
         _source_mode: str = "bundled_reference_suite",
         _verification_mode: str = VERIFICATION_MODE_BUNDLED_SUITE,
         _temp_dir: tempfile.TemporaryDirectory[str] | None = None,
+        _sealed_rdkit_version: str | None = None,
+        _index_rebuilt: bool = False,
+        _index_rebuild_reason: str | None = None,
+        _precomputed_visible_keys: Sequence[str] | None = None,
+        _precomputed_stock: Sequence[str] | None = None,
     ) -> None:
         if require_rdkit_runtime:
             require_rdkit()
         self._require_rdkit = bool(require_rdkit_runtime)
+        self.runtime_rdkit_version: str | None = rdkit_version()
+        self.sealed_rdkit_version: str | None = (
+            _sealed_rdkit_version if _sealed_rdkit_version is not None else self.runtime_rdkit_version
+        )
+        self.index_rebuilt: bool = bool(_index_rebuilt)
+        self.index_rebuild_reason: str | None = _index_rebuild_reason
         self.benchmark_id = str(benchmark_id)
         self.domain = "retrosynthesis"
         self.grader_kind = GRADER_KIND_RETRO_ROUTE
@@ -947,14 +1098,30 @@ class RetroSynthesisRunner:
             stock_list = list(stock)
             task_defs = list(_tasks) if _tasks is not None else []
 
+        self._raw_stock: tuple[str, ...] = tuple(str(s) for s in stock_list if str(s).strip())
         self._reactions: tuple[ReactionRecord, ...] = tuple(rxn_list)
-        self._library = ReactionLibrary(self._reactions, visible_only=False)
-        self._tool_library = ReactionLibrary(self._reactions, visible_only=True)
-        self._stock_set: frozenset[str] = frozenset(
-            canonical_smiles(s, use_rdkit=self._require_rdkit, strip_stereo=True)
-            for s in stock_list
-            if str(s).strip()
+        self._library = ReactionLibrary(
+            self._reactions, visible_only=False, use_rdkit=self._require_rdkit
         )
+        self._tool_library = ReactionLibrary(
+            self._reactions,
+            visible_only=True,
+            use_rdkit=self._require_rdkit,
+            precomputed_keys=_precomputed_visible_keys,
+        )
+        if _precomputed_stock is not None:
+            self._stock_set: frozenset[str] = frozenset(
+                str(s) for s in _precomputed_stock if str(s).strip()
+            )
+        else:
+            self._stock_set = frozenset(
+                c
+                for c in (
+                    canonical_smiles(s, use_rdkit=self._require_rdkit, strip_stereo=True)
+                    for s in self._raw_stock
+                )
+                if c
+            )
 
         self._agent_tasks: dict[str, dict[str, Any]] = {}
         self._world_inits: dict[str, dict[str, Any]] = {}
@@ -975,7 +1142,9 @@ class RetroSynthesisRunner:
                     "target_smiles": td.target_smiles,
                     "constraints": copy.deepcopy(dict(td.constraints)),
                 }
-                self._verifier_tasks[td.task_id] = td.to_verifier_dict()
+                self._verifier_tasks[td.task_id] = td.to_verifier_dict(
+                    use_rdkit=self._require_rdkit
+                )
 
         self.source_digest = self._compute_digest()
         self.fixture_digest = self.source_digest
@@ -1003,6 +1172,43 @@ class RetroSynthesisRunner:
             separators=(",", ":"),
         ).encode("utf-8")
         return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    def rebuild_index(self, *, reason: str = "manual_rebuild") -> None:
+        """Rebuild canonical stock and reaction indices using the active RDKit runtime."""
+        if self._require_rdkit:
+            require_rdkit()
+        self.runtime_rdkit_version = rdkit_version()
+        self._library.rebuild_index(use_rdkit=self._require_rdkit)
+        self._tool_library.rebuild_index(use_rdkit=self._require_rdkit)
+        self._stock_set = frozenset(
+            c
+            for c in (
+                canonical_smiles(s, use_rdkit=self._require_rdkit, strip_stereo=True)
+                for s in self._raw_stock
+            )
+            if c
+        )
+        self.index_rebuilt = True
+        self.index_rebuild_reason = reason
+
+    @staticmethod
+    def _serving_index_digest(
+        *,
+        rdkit_ver: str | None,
+        visible_reaction_keys: Sequence[str],
+        stock_canonical: Sequence[str],
+    ) -> str:
+        payload = json.dumps(
+            {
+                "schema_version": RETRO_SERVING_INDEX_SCHEMA,
+                "rdkit_version": rdkit_ver,
+                "visible_reaction_keys": list(visible_reaction_keys),
+                "stock_canonical": list(stock_canonical),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return "sha256:" + hashlib.sha256(payload).hexdigest()
 
     @property
     def turns_used(self) -> int:
@@ -1081,7 +1287,7 @@ class RetroSynthesisRunner:
                 prod = str(step.get("product") or "")
                 reacts = [str(r) for r in (step.get("reactants") or ())]
                 if prod and reacts:
-                    masked.add(free_key(prod, reacts))
+                    masked.add(free_key(prod, reacts, use_rdkit=self._require_rdkit))
         self._active_masked_keys = frozenset(masked)
         self._active_leakage_keys = frozenset(
             (str(pair[0]), str(pair[1]))
@@ -1376,9 +1582,26 @@ class RetroSynthesisRunner:
             "max_tool_calls": self._max_tool_calls,
             "default_max_turns": self._max_turns,
             "near_duplicate_threshold": self._near_duplicate_threshold,
+            "rdkit_version": self.runtime_rdkit_version,
         }
         env_files["world/world_config.json"] = (
             json.dumps(world_cfg, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        stock_canonical = sorted(self._stock_set)
+        visible_keys = list(self._tool_library.record_keys)
+        serving_index = {
+            "schema_version": RETRO_SERVING_INDEX_SCHEMA,
+            "rdkit_version": self.runtime_rdkit_version,
+            "visible_reaction_keys": visible_keys,
+            "stock_canonical": stock_canonical,
+            "index_digest": self._serving_index_digest(
+                rdkit_ver=self.runtime_rdkit_version,
+                visible_reaction_keys=visible_keys,
+                stock_canonical=stock_canonical,
+            ),
+        }
+        env_files["world/serving_index.json"] = (
+            json.dumps(serving_index, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
         _attach_world_checksums(env_files)
 
@@ -1456,6 +1679,7 @@ class RetroSynthesisRunner:
             "fixture_digest": self.fixture_digest,
             "verification_mode": self.verification_mode,
             "upstream_revision": upstream_revision or self.upstream_revision,
+            "rdkit_version": self.runtime_rdkit_version,
         }
         rel_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
         env_tar = out / "environment_release.tar.gz"
@@ -1498,7 +1722,10 @@ class RetroSynthesisRunner:
         expected_env_digest: str | None = None,
         max_turns: int | None = None,
         load_verifier: bool = True,
+        require_rdkit_runtime: bool = True,
     ) -> RetroSynthesisRunner:
+        if require_rdkit_runtime:
+            require_rdkit()
         env_root, suite_root, temp_dir = _resolve_unpacked_release_dirs(
             env_archive,
             suite_archive=suite_archive,
@@ -1529,7 +1756,59 @@ class RetroSynthesisRunner:
             agent_tasks, world_inits, _, verifier_tasks = _load_scenarios_from_roots(
                 env_root, suite_root, load_verifier=load_verifier
             )
-            return cls(
+
+            # Check sealed serving_index.json and rdkit_version parity:
+            # if runtime RDKit version differs from sealed rdkit_version, rebuild index rather than trusting stale data.
+            current_rdkit = rdkit_version()
+            index_path = env_root / "world" / "serving_index.json"
+            sealed_rdkit: str | None = cfg.get("rdkit_version")
+            precomputed_visible_keys: list[str] | None = None
+            precomputed_stock: list[str] | None = None
+            index_rebuilt = False
+            index_rebuild_reason: str | None = None
+
+            if index_path.is_file():
+                idx_data = json.loads(index_path.read_text(encoding="utf-8"))
+                sealed_rdkit = idx_data.get("rdkit_version") or sealed_rdkit
+                vis_keys = idx_data.get("visible_reaction_keys")
+                stk_canon = idx_data.get("stock_canonical")
+                expected_idx_digest = cls._serving_index_digest(
+                    rdkit_ver=sealed_rdkit,
+                    visible_reaction_keys=vis_keys or (),
+                    stock_canonical=stk_canon or (),
+                )
+                if sealed_rdkit != current_rdkit:
+                    index_rebuilt = True
+                    index_rebuild_reason = (
+                        f"rdkit_version_mismatch:{sealed_rdkit}->{current_rdkit}"
+                    )
+                    logger.warning(
+                        "RetroEnv sealed rdkit_version=%s differs from serving rdkit_version=%s; "
+                        "rebuilding serving index",
+                        sealed_rdkit,
+                        current_rdkit,
+                    )
+                elif idx_data.get("index_digest") != expected_idx_digest:
+                    index_rebuilt = True
+                    index_rebuild_reason = "serving_index_digest_mismatch"
+                    logger.warning(
+                        "RetroEnv serving_index.json digest mismatch; rebuilding serving index"
+                    )
+                elif isinstance(vis_keys, list) and isinstance(stk_canon, list):
+                    precomputed_visible_keys = [str(k) for k in vis_keys]
+                    precomputed_stock = [str(s) for s in stk_canon]
+                else:
+                    index_rebuilt = True
+                    index_rebuild_reason = "serving_index_malformed"
+            else:
+                index_rebuilt = True
+                index_rebuild_reason = (
+                    f"rdkit_version_mismatch:{sealed_rdkit}->{current_rdkit}"
+                    if sealed_rdkit and sealed_rdkit != current_rdkit
+                    else "serving_index_missing"
+                )
+
+            runner = cls(
                 benchmark_id=str(cfg["benchmark_id"]),
                 upstream_revision=str(cfg.get("upstream_revision") or "sealed"),
                 toolset=str(cfg.get("toolset") or "full"),  # type: ignore[arg-type]
@@ -1538,6 +1817,7 @@ class RetroSynthesisRunner:
                 near_duplicate_threshold=float(
                     cfg.get("near_duplicate_threshold") or NEAR_DUPLICATE_THRESHOLD
                 ),
+                require_rdkit_runtime=require_rdkit_runtime,
                 reactions=reactions,
                 stock=stock_list,
                 _agent_tasks=agent_tasks,
@@ -1548,7 +1828,15 @@ class RetroSynthesisRunner:
                     cfg.get("verification_mode") or VERIFICATION_MODE_BUNDLED_SUITE
                 ),
                 _temp_dir=temp_dir,
+                _sealed_rdkit_version=sealed_rdkit,
+                _index_rebuilt=index_rebuilt,
+                _index_rebuild_reason=index_rebuild_reason,
+                _precomputed_visible_keys=precomputed_visible_keys,
+                _precomputed_stock=precomputed_stock,
             )
+            if index_rebuilt:
+                runner.rebuild_index(reason=index_rebuild_reason or "rdkit_version_mismatch")
+            return runner
         except Exception:
             if temp_dir is not None:
                 temp_dir.cleanup()
@@ -1617,14 +1905,18 @@ __all__ = [
     "NEAR_DUPLICATE_THRESHOLD",
     "OFF_TARGET_CAP",
     "RETRO_REWARD_WEIGHTS",
+    "RETRO_SERVING_INDEX_SCHEMA",
     "ReactionLibrary",
     "ReactionRecord",
     "RetroSynthesisEpisode",
     "RetroSynthesisRunner",
     "_RetroTaskDefinition",
+    "_graded_path_guard",
+    "_trigram_similarity",
     "canonical_smiles",
     "free_key",
     "rdkit_available",
+    "rdkit_version",
     "require_rdkit",
     "tanimoto_similarity",
 ]
