@@ -809,20 +809,34 @@ def test_p1_1_ipykernel_connection_file_in_runtime_dir_and_chowned_to_agent(
     class _RecordingKM:
         def __init__(self, kernel_name: str = "python3") -> None:
             self.kernel_name = kernel_name
+            self.cache_ports: bool = True  # matches jupyter_client 8.9.1 default
             self.connection_file: str = ""
             self.kernel = None
             self.alive = True
             self._client = _NoOpClient()
+            self._written_inode: int | None = None
 
         def write_connection_file(self) -> None:
             assert self.connection_file, "connection_file must be set before write_connection_file()"
             p = Path(self.connection_file)
             p.write_text('{"ip": "127.0.0.1"}\n', encoding="utf-8")
             os.chmod(p, 0o644)
+            self._written_inode = p.stat().st_ino
             events.append(("write_connection_file", p))
 
         def start_kernel(self, **kwargs: Any) -> None:
             p = Path(self.connection_file)
+            # Model jupyter_client 8.9.1 LocalProvisioner._reconcile_connection_info:
+            # when cache_ports is left True, port reassignment unlinks the chowned file
+            # and recreates a control-owned 0o600 inode unreadable by svc-agent-0.
+            if self.cache_ports:
+                p.unlink()
+                p.write_text('{"ip": "127.0.0.1", "reassigned": true}\n', encoding="utf-8")
+                os.chmod(p, 0o600)
+                raise PermissionError(
+                    f"reconcile overwrote agent-owned {p} because cache_ports=True"
+                )
+            assert p.stat().st_ino == self._written_inode
             mode = stat.S_IMODE(p.stat().st_mode)
             events.append(("start_kernel", p, mode, kwargs.get("user"), kwargs.get("group")))
 

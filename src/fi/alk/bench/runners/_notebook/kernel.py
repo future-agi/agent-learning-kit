@@ -309,6 +309,11 @@ class IpykernelSession:
         )
         conn_path = runtime_dir / "kernel.json"
         km = km_cls(kernel_name="python3")
+        # C13 / P1-1: Disable jupyter_client port caching BEFORE write_connection_file() so
+        # LocalProvisioner.pre_launch() does not assign new ports during start_kernel(),
+        # which otherwise triggers _reconcile_connection_info() to unlink the agent-owned
+        # kernel.json and rewrite a control-owned 0o600 file unreadable by svc-agent-0.
+        km.cache_ports = False
         km.connection_file = str(conn_path)
         self._connection_file = conn_path
         try:
