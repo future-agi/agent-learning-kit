@@ -530,3 +530,105 @@ def test_cua_episode_privacy_never_leaks_reference_or_artifact_paths_to_trainer(
     assert "document.json" not in trainer_visible
     assert "artifacts" not in trainer_visible
     assert "document verifier not installed" not in trainer_visible
+
+    # P2-D6: Reference coordinates and background also absent from serialized terminal status!
+    from dataclasses import asdict
+
+    terminal_status_json = json.dumps(
+        {
+            "decision": asdict(decision),
+            "reward": reward_for(decision),
+        },
+        default=str,
+    )
+    for secret_token in ("SUPER_SECRET_REFERENCE_TEXT_XYZ", "secret_el_999", "777", "888", "#123456"):
+        assert secret_token not in terminal_status_json
+        assert secret_token not in trainer_visible
+
+
+def test_p2_d3_wait_pending_error_and_svg_save_unsettled_problem(tmp_path: Path) -> None:
+    """P2-D3: _wait_pending_zero returns False on eval error; svg_file sets problem if save unsettled."""
+    from fi.alk.harness.surface_artifacts import _wait_pending_zero
+
+    class _ExplodingBrowser:
+        def evaluate_isolated(self, _expr: str) -> Any:
+            raise RuntimeError("CDP disconnected")
+
+    assert _wait_pending_zero(_ExplodingBrowser(), 0.2) is False
+
+    ws = tmp_path / "ws_unsettled"
+    ws.mkdir()
+    (ws / "design.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
+
+    class _NoopSaveDesktop:
+        workspace_dir = ws
+
+        def app_exit_status(self) -> int | None:
+            return None  # app still running
+
+        def execute_action(self, _act: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}  # does not touch design.svg
+
+    arts = capture_document(
+        {"kind": "svg_file", "path": "design.svg", "save_wait_seconds": 0.1},
+        world=None,
+        browser=None,
+        desktop=_NoopSaveDesktop(),
+        output=tmp_path / "out_unsettled",
+    )
+    assert "did not settle" in arts.problem
+    assert arts.document is None
+
+
+def test_p2_d6_cua_episode_grade_cleans_up_ephemeral_temp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-D6: CuaEpisode.grade() cleans up ephemeral alk-cua-artifacts-* temp dirs in finally."""
+    import tempfile
+
+    created_dirs: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def _tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        d = real_mkdtemp(*args, **kwargs)
+        created_dirs.append(Path(d))
+        return d
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _tracking_mkdtemp)
+
+    class _Browser:
+        width = 1280
+        height = 800
+
+        def screenshot(self) -> bytes:
+            return _PNG_1X1
+
+        def evaluate_isolated(self, _expr: str) -> str:
+            return "0"
+
+    class _World:
+        def __init__(self) -> None:
+            self.browser_session = _Browser()
+            self.calls: list[Any] = []
+
+        def state(self) -> dict[str, Any]:
+            return {"design_documents": []}
+
+    st = SurfaceTask(
+        category="core_workflow",
+        document={"kind": "world_table", "table": "design_documents"},
+        verifiers=["document"],
+        verifier_specs=[{"name": "design_doc", "kind": "document"}],
+    )
+    sc = Scenario(name="cleanup_test", instruction="test", surface_task=st)
+    ep = CuaEpisode(
+        episode_id="ep-clean",
+        scenario=sc,
+        world=_World(),
+        mode="browser",
+        trajectory_dir=None,  # forces mkdtemp
+        run_setup=False,
+    )
+    ep.grade()
+    assert len(created_dirs) == 1
+    assert not created_dirs[0].exists()

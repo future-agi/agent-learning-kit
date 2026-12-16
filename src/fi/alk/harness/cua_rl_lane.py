@@ -18,6 +18,7 @@ import copy
 import json
 import logging
 import random
+import shutil
 import tempfile
 import threading
 import uuid
@@ -154,8 +155,8 @@ def _scenario_max_steps(scenario: _CompiledScenario | Scenario, default: int) ->
     if st is not None:
         raw = _surface_task_attr(st, "max_steps", None)
         if raw is not None:
-            return max(1, int(raw))
-    return max(1, int(default))
+            return max(1, min(1000, int(raw)))
+    return max(1, min(1000, int(default)))
 
 
 class CuaEpisode:
@@ -834,47 +835,54 @@ class CuaEpisode:
 
             surface_artifacts: SurfaceArtifacts | None = None
             reference_document: Mapping[str, Any] | None = None
-            if self._document_spec is not None:
-                artifacts_dir = (
-                    (self._trajectory_dir / "artifacts")
-                    if self._trajectory_dir is not None
-                    else Path(tempfile.mkdtemp(prefix="alk-cua-artifacts-"))
-                )
-                surface_artifacts = capture_document(
-                    self._document_spec,
-                    world=self.world,
-                    browser=self._browser_session(),
-                    desktop=self._desktop_session()
-                    if self.mode == "desktop"
-                    else None,
-                    output=artifacts_dir,
-                )
-                self._captured_artifacts = surface_artifacts
-                reference_document = self._extract_reference_document()
+            ephemeral_artifacts_dir: Path | None = None
+            try:
+                if self._document_spec is not None:
+                    if self._trajectory_dir is not None:
+                        artifacts_dir = self._trajectory_dir / "artifacts"
+                    else:
+                        ephemeral_artifacts_dir = Path(
+                            tempfile.mkdtemp(prefix="alk-cua-artifacts-")
+                        )
+                        artifacts_dir = ephemeral_artifacts_dir
+                    surface_artifacts = capture_document(
+                        self._document_spec,
+                        world=self.world,
+                        browser=self._browser_session(),
+                        desktop=self._desktop_session()
+                        if self.mode == "desktop"
+                        else None,
+                        output=artifacts_dir,
+                    )
+                    self._captured_artifacts = surface_artifacts
+                    reference_document = self._extract_reference_document()
 
-            egress_log = (
-                self._egress_proxy.requests_log()
-                if self._egress_proxy is not None
-                and hasattr(self._egress_proxy, "requests_log")
-                else None
-            )
-            surface_grade = grade_surface(
-                self.surface_task,
-                browser=self._browser_session(),
-                desktop=self._desktop_session() if self.mode == "desktop" else None,
-                world=self.world,
-                world_diff=world_diff,
-                world_state=world_state,
-                egress_log=egress_log,
-                claimed_done=False,
-                state_passed=bool(sub_goals) and all(g.held is True for g in sub_goals),
-                timeline_steps=self._timeline_steps,
-                transcript="",
-                visual_evaluator=self._visual_evaluator,
-                pre_browser_snap=self._pre_dom_snap,
-                surface_artifacts=surface_artifacts,
-                reference_document=reference_document,
-            )
+                egress_log = (
+                    self._egress_proxy.requests_log()
+                    if self._egress_proxy is not None
+                    and hasattr(self._egress_proxy, "requests_log")
+                    else None
+                )
+                surface_grade = grade_surface(
+                    self.surface_task,
+                    browser=self._browser_session(),
+                    desktop=self._desktop_session() if self.mode == "desktop" else None,
+                    world=self.world,
+                    world_diff=world_diff,
+                    world_state=world_state,
+                    egress_log=egress_log,
+                    claimed_done=False,
+                    state_passed=bool(sub_goals) and all(g.held is True for g in sub_goals),
+                    timeline_steps=self._timeline_steps,
+                    transcript="",
+                    visual_evaluator=self._visual_evaluator,
+                    pre_browser_snap=self._pre_dom_snap,
+                    surface_artifacts=surface_artifacts,
+                    reference_document=reference_document,
+                )
+            finally:
+                if ephemeral_artifacts_dir is not None:
+                    shutil.rmtree(ephemeral_artifacts_dir, ignore_errors=True)
             self._last_guards = dict(surface_grade.guards)
 
             for ver in surface_grade.report.get("verifiers") or ():

@@ -60,20 +60,31 @@ def _encode_jpeg_stripped(pil_image: Any, quality: int) -> bytes:
     return buf.getvalue()
 
 
-def _open_image(raw_image: bytes) -> Any:
+def _open_image(raw_image: bytes, policy: RenderPolicy) -> Any:
+    """Open image header lazily, enforce megapixel cap BEFORE pixel decode, never mutate PIL globals."""
     from PIL import Image
 
-    # Disable decompression bomb exception up to our explicit policy check so we raise TaskUnavailable cleanly.
-    prev_max = Image.MAX_IMAGE_PIXELS
     try:
-        Image.MAX_IMAGE_PIXELS = None
         img = Image.open(io.BytesIO(raw_image))
-        img.load()
-        return img
+    except Image.DecompressionBombError as exc:
+        raise TaskUnavailable(
+            f"source image exceeds max_source_megapixels ({policy.max_source_megapixels})"
+        ) from exc
     except Exception as exc:
         raise TaskUnavailable(f"unreadable source image: {exc}") from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_max
+
+    w, h = img.size
+    _check_source_megapixels(w, h, policy)
+
+    try:
+        img.load()
+        return img
+    except Image.DecompressionBombError as exc:
+        raise TaskUnavailable(
+            f"source image exceeds max_source_megapixels ({policy.max_source_megapixels})"
+        ) from exc
+    except Exception as exc:
+        raise TaskUnavailable(f"unreadable source image: {exc}") from exc
 
 
 def _checked_media(
@@ -108,9 +119,8 @@ def render_crop(
     """Crop pixel box ``[x0, y0, x1, y1]`` and encode as lossless metadata-stripped PNG."""
     if len(box) != 4:
         raise TaskUnavailable(f"crop box must have 4 coordinates, got {len(box)}")
-    img = _open_image(raw_image)
+    img = _open_image(raw_image, policy)
     w, h = img.size
-    _check_source_megapixels(w, h, policy)
     x0, y0, x1, y1 = (round(float(v)) for v in box)
     x0 = max(0, min(w, x0))
     y0 = max(0, min(h, y0))
@@ -134,9 +144,8 @@ def render_page(
     """
     from PIL import Image
 
-    img = _open_image(raw_image)
+    img = _open_image(raw_image, policy)
     w, h = img.size
-    _check_source_megapixels(w, h, policy)
     max_pixels = policy.max_page_megapixels * 1_000_000.0
     scale = 1.0
     if w * h > max_pixels:
@@ -150,10 +159,15 @@ def render_page(
 
 
 def _read_wav_header_channels_and_rate(raw: bytes) -> tuple[int, int]:
-    """Read raw channel count and sample rate from RIFF WAV fmt chunk before decoding."""
+    """Read raw channel count and sample rate from RIFF WAV fmt chunk before decoding.
+
+    Rejects WAV files with duplicate ``fmt `` chunks so policy check and decoder always
+    inspect the exact same single ``fmt `` chunk.
+    """
     if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise TaskUnavailable("invalid WAV header: expected RIFF/WAVE")
     pos = 12
+    result: tuple[int, int] | None = None
     while pos + 8 <= len(raw):
         chunk_id = raw[pos : pos + 4]
         chunk_size = struct.unpack_from("<I", raw, pos + 4)[0]
@@ -161,11 +175,17 @@ def _read_wav_header_channels_and_rate(raw: bytes) -> tuple[int, int]:
         data_end = data_start + chunk_size
         if data_end > len(raw):
             raise TaskUnavailable("truncated WAV chunk")
-        if chunk_id == b"fmt " and chunk_size >= 16:
+        if chunk_id == b"fmt ":
+            if result is not None:
+                raise TaskUnavailable("invalid WAV: duplicate fmt chunk")
+            if chunk_size < 16:
+                raise TaskUnavailable("invalid WAV: short fmt chunk")
             _fmt, channels, sample_rate = struct.unpack_from("<HHI", raw, data_start)
-            return int(channels), int(sample_rate)
+            result = (int(channels), int(sample_rate))
         pos = data_end + (chunk_size & 1)
-    raise TaskUnavailable("incomplete WAV: missing fmt chunk")
+    if result is None:
+        raise TaskUnavailable("incomplete WAV: missing fmt chunk")
+    return result
 
 
 def encode_pcm16_wav(samples_float32: np.ndarray, sample_rate: int) -> bytes:
@@ -242,9 +262,8 @@ def render_panorama_view(
     """Render a perspective-cropped view from an equirectangular street panorama, stripping EXIF GPS."""
     from PIL import Image
 
-    img = _open_image(raw_image).convert("RGB")
+    img = _open_image(raw_image, policy).convert("RGB")
     w, h = img.size
-    _check_source_megapixels(w, h, policy)
 
     fov = max(20.0, min(120.0, float(fov_deg)))
     pitch = max(-60.0, min(60.0, float(pitch_deg)))
@@ -272,14 +291,16 @@ def render_panorama_view(
 
 
 class RenderCache:
-    """Thread-safe byte-bounded LRU cache for rendered ``Media`` objects."""
+    """Thread-safe byte-bounded LRU cache for rendered ``Media`` objects (preserving image_size)."""
 
     def __init__(self, max_bytes: int | None = None) -> None:
         if max_bytes is None:
             max_bytes = int(os.environ.get("ALK_CORPUS_RENDER_BYTES", DEFAULT_RENDER_CACHE_BYTES))
         self._max_bytes = max(1, int(max_bytes))
         self._lock = threading.Lock()
-        self._entries: OrderedDict[tuple[Any, ...], Media] = OrderedDict()
+        self._entries: OrderedDict[tuple[Any, ...], tuple[Media, tuple[int, int] | None]] = (
+            OrderedDict()
+        )
         self._bytes = 0
 
     @property
@@ -287,13 +308,17 @@ class RenderCache:
         with self._lock:
             return self._bytes
 
-    def get_or_render(self, key: tuple[Any, ...], fn: Callable[[], Media]) -> Media:
+    def get_or_render_with_size(
+        self,
+        key: tuple[Any, ...],
+        fn: Callable[[], tuple[Media, tuple[int, int] | None]],
+    ) -> tuple[Media, tuple[int, int] | None]:
         with self._lock:
             hit = self._entries.get(key)
             if hit is not None:
                 self._entries.move_to_end(key)
                 return hit
-        rendered = fn()
+        rendered, img_size = fn()
         size = len(rendered.data)
         with self._lock:
             if key in self._entries:
@@ -301,11 +326,15 @@ class RenderCache:
                 return self._entries[key]
             if size <= self._max_bytes:
                 while self._entries and self._bytes + size > self._max_bytes:
-                    _old_k, old_v = self._entries.popitem(last=False)
+                    _old_k, (old_v, _old_sz) = self._entries.popitem(last=False)
                     self._bytes -= len(old_v.data)
-                self._entries[key] = rendered
+                self._entries[key] = (rendered, img_size)
                 self._bytes += size
-        return rendered
+        return rendered, img_size
+
+    def get_or_render(self, key: tuple[Any, ...], fn: Callable[[], Media]) -> Media:
+        media, _sz = self.get_or_render_with_size(key, lambda: (fn(), None))
+        return media
 
 
 __all__ = [

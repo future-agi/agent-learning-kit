@@ -427,6 +427,7 @@ class VisualRecorder:
         self._video_path: Path | None = None
         self._dhash_threshold = DEFAULT_DHASH_THRESHOLD
         self._exact_change_check = bool(exact_change_check)
+        self._step_exact_sha256: dict[int, tuple[str | None, str | None]] = {}
         self._document_layers: list[dict[str, Any]] | None = None
         self._desktop_capture_fn: Callable[[], bytes | None] | None = None
         self._sampler_stop = threading.Event()
@@ -531,12 +532,17 @@ class VisualRecorder:
         with self._lock:
             before_rel, before_dhash = self._store_frame(before_png)
             after_rel, after_dhash = self._store_frame(after_png)
+            before_sha = hashlib.sha256(before_png).hexdigest() if before_png else None
+            after_sha = hashlib.sha256(after_png).hexdigest() if after_png else None
             if use_exact:
-                changed = (
-                    before_rel != after_rel
-                    if before_rel is not None and after_rel is not None
-                    else None
-                )
+                # Compute exact byte-level change directly from raw PNG SHA-256 so hitting the
+                # disk frame cap (where before_rel/after_rel become None) never turns changed into None!
+                if before_sha is not None and after_sha is not None:
+                    changed: bool | None = before_sha != after_sha
+                elif before_rel is not None and after_rel is not None:
+                    changed = before_rel != after_rel
+                else:
+                    changed = None
                 visual_distance = hamming_distance(before_dhash, after_dhash)
             else:
                 changed, visual_distance = perceptually_changed(
@@ -565,6 +571,7 @@ class VisualRecorder:
                 frame_kind=resolved_frame_kind,
             )
             self._entries.append(entry)
+            self._step_exact_sha256[entry.step] = (before_sha, after_sha)
             if action != "sample":
                 self._last_non_sample_at = time.monotonic()
             self._flush_timeline_unlocked()
@@ -581,28 +588,37 @@ class VisualRecorder:
             entry = self._entries[idx]
             prev_rel: str | None = None
             prev_dhash: str | None = None
+            prev_sha: str | None = None
             for earlier in reversed(self._entries[:idx]):
-                if (
-                    earlier.after_frame is not None
-                    and earlier.frame_kind == entry.frame_kind
-                ):
+                if earlier.frame_kind != entry.frame_kind:
+                    continue
+                e_sha = self._step_exact_sha256.get(earlier.step, (None, None))[1]
+                if earlier.after_frame is not None or e_sha is not None:
                     prev_rel = earlier.after_frame
                     prev_dhash = earlier.after_dhash
+                    prev_sha = e_sha
                     break
             rel, dhash = self._store_frame(after_png)
-            if rel is None:
+            after_sha = hashlib.sha256(after_png).hexdigest()
+            cur_before_sha = self._step_exact_sha256.get(entry.step, (None, None))[0]
+            if cur_before_sha is None and prev_sha is not None:
+                cur_before_sha = prev_sha
+            self._step_exact_sha256[entry.step] = (cur_before_sha, after_sha)
+            if rel is None and not self._exact_change_check:
                 return None
             if entry.before_frame is None and prev_rel is not None:
                 entry.before_frame = prev_rel
                 entry.before_dhash = prev_dhash
-            entry.after_frame = rel
+            if rel is not None:
+                entry.after_frame = rel
             entry.after_dhash = dhash
             if self._exact_change_check:
-                entry.changed = (
-                    entry.before_frame != entry.after_frame
-                    if entry.before_frame is not None and entry.after_frame is not None
-                    else None
-                )
+                if cur_before_sha is not None:
+                    entry.changed = cur_before_sha != after_sha
+                elif entry.before_frame is not None and entry.after_frame is not None:
+                    entry.changed = entry.before_frame != entry.after_frame
+                else:
+                    entry.changed = None
                 entry.visual_distance = hamming_distance(
                     entry.before_dhash, entry.after_dhash
                 )

@@ -424,16 +424,10 @@ class CorpusReleases(Served):
             policy = rel.document.render
             render_key = (rel.document.snapshot, group_index, ordinal, policy.digest())
 
-            image_size_box: list[tuple[int, int] | None] = [None]
-
-            def _do_render():
-                media_obj, img_size = rel.adapter.render_observation(
-                    indexed_task, raw_media, policy
-                )
-                image_size_box[0] = img_size
-                return media_obj
-
-            media_obj = self._render_cache.get_or_render(render_key, _do_render)
+            media_obj, img_size = self._render_cache.get_or_render_with_size(
+                render_key,
+                lambda: rel.adapter.render_observation(indexed_task, raw_media, policy),
+            )
             media_block = to_wire(media_obj)
             text_block = {"type": "text", "text": indexed_task.prompt}
 
@@ -445,7 +439,7 @@ class CorpusReleases(Served):
                 policy=policy,
                 identity=rel.identity,
                 snapshot=rel.document.snapshot,
-                image_size=image_size_box[0],
+                image_size=img_size,
                 raw_panorama=raw_media if rel.adapter.name == "street_geolocation" else None,
             )
             return Episode(

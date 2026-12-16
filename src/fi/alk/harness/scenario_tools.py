@@ -1330,7 +1330,7 @@ def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) 
             *(
                 "  - "
                 + (
-                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell))
+                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell, strict=False))
                     or "any cell"
                 )
                 + f" x{n}"
@@ -3770,7 +3770,7 @@ def _surface_scenario_problems(
                     problems.append(
                         "surface_browser_unavailable: desktop-only contract has no browser "
                         "or declared site, so scenario cannot instruct the agent to use "
-                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, or pcmanfm instead."
+                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, pcmanfm, or inkscape instead."
                     )
         if unseeded := _unseeded_surface_files(scenario, catalogue=catalogue):
             problems.append(
@@ -5875,12 +5875,12 @@ def scenario_tools(
         if taken[cell] < dealt["cells"].get(cell, 0):
             return ""
         free = [
-            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one))
+            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one, strict=False))
             for one, n in sorted(dealt["cells"].items())
             if taken[one] < n
         ]
         return (
-            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell))} is not a cell of deal "
+            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell, strict=False))} is not a cell of deal "
             f"{deal} with room left. Place it on one that is: "
             + ("; ".join(free) or "none is left")
         )
@@ -8780,7 +8780,11 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
             "DESKTOP SANDBOX APPS (ONLY these applications are installed in this desktop "
             "sandbox — never instruct the agent to open any other app):"
         ]
-        for app in installed_apps(has_browser_site=has_browser_site):
+        desktop_app_name = str(getattr(surface, "app", "") or "")
+        for app in installed_apps(
+            has_browser_site=has_browser_site,
+            app=desktop_app_name or "inkscape",
+        ):
             app_lines.append(f"  - {app.label} (`{app.binary}`): {app.how}")
         app_lines.append(
             "  NOT INSTALLED: Firefox, Google Chrome, office suites, email clients, IDEs. "

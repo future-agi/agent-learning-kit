@@ -179,7 +179,7 @@ async def run_surface_episode(
                 status = "deadline_exceeded"
                 break
             except CallAborted as exc:
-                raise _attach_spent(exc)
+                raise _attach_spent(exc) from exc
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -760,21 +760,24 @@ class EndpointSurfacePolicy:
             if isinstance(ref_b64, str) and ref_b64:
                 task_payload["reference_png_b64"] = ref_b64
 
+        obs_payload: dict[str, Any] = {
+            "screenshot_png_b64": png_b64,
+            "a11y_tree": []
+            if screenshot_only
+            else list(observation.get("a11y_tree") or []),
+            "viewport": dict(
+                observation.get("viewport") or {"width": 1280, "height": 800}
+            ),
+        }
+        if not screenshot_only:
+            obs_payload["url"] = str(observation.get("url") or "")
+
         payload = {
             "protocol": CUA_TURN_PROTOCOL,
             "episode_id": self._episode_id,
             "step": step_num,
             "task": task_payload,
-            "observation": {
-                "screenshot_png_b64": png_b64,
-                "url": str(observation.get("url") or ""),
-                "a11y_tree": []
-                if screenshot_only
-                else list(observation.get("a11y_tree") or []),
-                "viewport": dict(
-                    observation.get("viewport") or {"width": 1280, "height": 800}
-                ),
-            },
+            "observation": obs_payload,
             "last_results": list(observation.get("last_results") or []),
             "tools": [
                 {

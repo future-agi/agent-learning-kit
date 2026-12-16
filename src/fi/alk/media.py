@@ -59,7 +59,11 @@ def parse_wav_mono_float32(raw: bytes) -> tuple[Any, int, int]:
         data_end = data_start + chunk_size
         if data_end > len(raw):
             raise MediaError("truncated WAV chunk")
-        if chunk_id == b"fmt " and chunk_size >= 16:
+        if chunk_id == b"fmt ":
+            if audio_format is not None:
+                raise MediaError("invalid WAV: duplicate fmt chunk")
+            if chunk_size < 16:
+                raise MediaError("invalid WAV: short fmt chunk")
             audio_format, channels, sample_rate, _, _, bits_per_sample = struct.unpack_from(
                 "<HHIIHH", raw, data_start
             )
@@ -263,11 +267,39 @@ def _to_wire_with_size(
             detail["sha256"] = hashlib.sha256(raw).hexdigest()
             detail["bytes"] = len(raw)
             out["detail"] = detail
-            return out, len(raw)
+            extra_detail = {
+                k: v for k, v in raw_detail.items() if k not in (AUDIO_DETAIL_KEY, "sha256", "bytes")
+            }
+            extra_bytes = 0
+            if extra_detail:
+                try:
+                    extra_bytes = len(
+                        json.dumps(extra_detail, separators=(",", ":"), default=str).encode("utf-8")
+                    )
+                except Exception as exc:
+                    raise MediaError("text block detail is not JSON-serializable") from exc
+            total_block_bytes = len(raw) + extra_bytes
+            if total_block_bytes > max_media_bytes:
+                raise MediaError(
+                    f"text block exceeds MAX_MEDIA_BYTES ({total_block_bytes} > {max_media_bytes})"
+                )
+            return out, total_block_bytes
         if isinstance(raw_detail, Mapping) and "data" in raw_detail and raw_detail["data"] is not None:
             raise MediaError(
                 f"text block detail may not carry raw 'data'; use detail.{AUDIO_DETAIL_KEY} for audio"
             )
+        if raw_detail is not None:
+            try:
+                detail_size = len(
+                    json.dumps(raw_detail, separators=(",", ":"), default=str).encode("utf-8")
+                )
+            except Exception as exc:
+                raise MediaError("text block detail is not JSON-serializable") from exc
+            if detail_size > max_media_bytes:
+                raise MediaError(
+                    f"text block detail exceeds MAX_MEDIA_BYTES ({detail_size} > {max_media_bytes})"
+                )
+            return out, detail_size
         return out, 0
 
     # Unknown block types: refuse any block carrying raw media data (e.g. {"type": "audio", "data": ...})

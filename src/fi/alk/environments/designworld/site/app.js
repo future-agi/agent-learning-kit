@@ -26,12 +26,12 @@
   const propFontSize = document.getElementById("prop-font-size");
 
   const SKIN_LABELS = {
-    figma: "Figma",
-    canva: "Canva",
-    slides: "Slides",
-    powerpoint: "PowerPoint",
-    sketch: "Sketch",
-    illustrator: "Illustrator",
+    figma: "Vector Studio",
+    canva: "Canvas Studio",
+    slides: "Slide Studio",
+    powerpoint: "Deck Studio",
+    sketch: "Artboard Studio",
+    illustrator: "Path Studio",
   };
 
   function applyQuerySkin() {

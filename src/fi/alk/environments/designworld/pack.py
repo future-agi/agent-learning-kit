@@ -77,6 +77,22 @@ def estimate_text_box(
     )
 
 
+def _finite_num(value: Any, fallback: float, field: str) -> float:
+    if value is None:
+        return float(fallback)
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid non-finite number for {field}")
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"Invalid non-finite number for {field}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid non-finite number for {field}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"Invalid non-finite number for {field}")
+    return num
+
+
 def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
     """Pure Python 12-operation reducer matching ``site/store.js``."""
     nxt: dict[str, Any] = copy.deepcopy(dict(doc))
@@ -91,14 +107,12 @@ def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
                 "id": eid,
                 "kind": "shape",
                 "shape": str(op.get("shape") or "rect"),
-                "x": float(op.get("x", 0)),
-                "y": float(op.get("y", 0)),
-                "width": max(1.0, float(op.get("width", 120))),
-                "height": max(1.0, float(op.get("height", 80))),
-                "angle": float(op.get("angle", 0)),
-                "opacity": 1.0
-                if op.get("opacity") is None
-                else max(0.0, min(1.0, float(op["opacity"]))),
+                "x": _finite_num(op.get("x"), 0.0, "x"),
+                "y": _finite_num(op.get("y"), 0.0, "y"),
+                "width": max(1.0, _finite_num(op.get("width"), 120.0, "width")),
+                "height": max(1.0, _finite_num(op.get("height"), 80.0, "height")),
+                "angle": _finite_num(op.get("angle"), 0.0, "angle"),
+                "opacity": max(0.0, min(1.0, _finite_num(op.get("opacity"), 1.0, "opacity"))),
                 "fill": str(op.get("fill") or "#3b82f6"),
                 "asset_id": "",
                 "text": "",
@@ -111,29 +125,28 @@ def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
     if kind == "add_text":
         eid = _next_element_id(elements, op.get("id"))
         text_val = str(op.get("text") or "")
-        font_size = max(6.0, float(op.get("font_size", 32)))
+        font_size = max(6.0, _finite_num(op.get("font_size"), 32.0, "font_size"))
         font_family = str(op.get("font_family") or "sans-serif")
+        lh = _finite_num(op.get("line_height"), DEFAULT_LINE_HEIGHT, "line_height")
         est_w, est_h = estimate_text_box(
             text_val,
             font_size,
-            line_height=float(op.get("line_height", DEFAULT_LINE_HEIGHT)),
+            line_height=lh if lh > 0 else DEFAULT_LINE_HEIGHT,
         )
         elements.append(
             {
                 "id": eid,
                 "kind": "text",
-                "x": float(op.get("x", 0)),
-                "y": float(op.get("y", 0)),
-                "width": max(1.0, float(op["width"]))
+                "x": _finite_num(op.get("x"), 0.0, "x"),
+                "y": _finite_num(op.get("y"), 0.0, "y"),
+                "width": max(1.0, _finite_num(op.get("width"), est_w, "width"))
                 if op.get("width") is not None
                 else est_w,
-                "height": max(1.0, float(op["height"]))
+                "height": max(1.0, _finite_num(op.get("height"), est_h, "height"))
                 if op.get("height") is not None
                 else est_h,
-                "angle": float(op.get("angle", 0)),
-                "opacity": 1.0
-                if op.get("opacity") is None
-                else max(0.0, min(1.0, float(op["opacity"]))),
+                "angle": _finite_num(op.get("angle"), 0.0, "angle"),
+                "opacity": max(0.0, min(1.0, _finite_num(op.get("opacity"), 1.0, "opacity"))),
                 "fill": str(op.get("fill") or "#0f172a"),
                 "asset_id": "",
                 "text": text_val,
@@ -149,14 +162,12 @@ def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
             {
                 "id": eid,
                 "kind": "image",
-                "x": float(op.get("x", 0)),
-                "y": float(op.get("y", 0)),
-                "width": max(1.0, float(op.get("width", 200))),
-                "height": max(1.0, float(op.get("height", 200))),
-                "angle": float(op.get("angle", 0)),
-                "opacity": 1.0
-                if op.get("opacity") is None
-                else max(0.0, min(1.0, float(op["opacity"]))),
+                "x": _finite_num(op.get("x"), 0.0, "x"),
+                "y": _finite_num(op.get("y"), 0.0, "y"),
+                "width": max(1.0, _finite_num(op.get("width"), 200.0, "width")),
+                "height": max(1.0, _finite_num(op.get("height"), 200.0, "height")),
+                "angle": _finite_num(op.get("angle"), 0.0, "angle"),
+                "opacity": max(0.0, min(1.0, _finite_num(op.get("opacity"), 1.0, "opacity"))),
                 "fill": "",
                 "asset_id": str(op.get("asset_id") or ""),
                 "text": "",
@@ -170,38 +181,40 @@ def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
         idx = _find_index(elements, op.get("id"))
         if idx >= 0:
             if op.get("dx") is not None or op.get("dy") is not None:
-                elements[idx]["x"] = float(elements[idx].get("x", 0)) + float(
-                    op.get("dx", 0)
+                elements[idx]["x"] = _finite_num(elements[idx].get("x"), 0.0, "x") + _finite_num(
+                    op.get("dx"), 0.0, "dx"
                 )
-                elements[idx]["y"] = float(elements[idx].get("y", 0)) + float(
-                    op.get("dy", 0)
+                elements[idx]["y"] = _finite_num(elements[idx].get("y"), 0.0, "y") + _finite_num(
+                    op.get("dy"), 0.0, "dy"
                 )
             else:
                 if op.get("x") is not None:
-                    elements[idx]["x"] = float(op["x"])
+                    elements[idx]["x"] = _finite_num(op.get("x"), 0.0, "x")
                 if op.get("y") is not None:
-                    elements[idx]["y"] = float(op["y"])
+                    elements[idx]["y"] = _finite_num(op.get("y"), 0.0, "y")
         return nxt
 
     if kind == "resize":
         idx = _find_index(elements, op.get("id"))
         if idx >= 0:
             if op.get("width") is not None:
-                elements[idx]["width"] = max(1.0, float(op["width"]))
+                elements[idx]["width"] = max(1.0, _finite_num(op.get("width"), 1.0, "width"))
             if op.get("height") is not None:
-                elements[idx]["height"] = max(1.0, float(op["height"]))
+                elements[idx]["height"] = max(1.0, _finite_num(op.get("height"), 1.0, "height"))
         return nxt
 
     if kind == "rotate":
         idx = _find_index(elements, op.get("id"))
         if idx >= 0:
-            elements[idx]["angle"] = float(op.get("angle", 0))
+            elements[idx]["angle"] = _finite_num(op.get("angle"), 0.0, "angle")
         return nxt
 
     if kind == "set_opacity":
         idx = _find_index(elements, op.get("id"))
         if idx >= 0:
-            elements[idx]["opacity"] = max(0.0, min(1.0, float(op.get("opacity", 1.0))))
+            elements[idx]["opacity"] = max(
+                0.0, min(1.0, _finite_num(op.get("opacity"), 1.0, "opacity"))
+            )
         return nxt
 
     if kind == "set_fill":
@@ -217,14 +230,15 @@ def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
             if op.get("text") is not None:
                 el["text"] = str(op["text"])
             if op.get("font_size") is not None:
-                el["font_size"] = max(6.0, float(op["font_size"]))
+                el["font_size"] = max(6.0, _finite_num(op.get("font_size"), 24.0, "font_size"))
             if op.get("font_family") is not None:
                 el["font_family"] = str(op["font_family"])
             if op.get("auto_box", True) is not False and el.get("kind") == "text":
+                lh = _finite_num(op.get("line_height"), DEFAULT_LINE_HEIGHT, "line_height")
                 est_w, est_h = estimate_text_box(
                     str(el.get("text") or ""),
-                    float(el.get("font_size") or 24),
-                    line_height=float(op.get("line_height", DEFAULT_LINE_HEIGHT)),
+                    _finite_num(el.get("font_size"), 24.0, "font_size"),
+                    line_height=lh if lh > 0 else DEFAULT_LINE_HEIGHT,
                 )
                 el["width"] = est_w
                 el["height"] = est_h
@@ -233,7 +247,8 @@ def apply_op(doc: Mapping[str, Any], op: Mapping[str, Any]) -> dict[str, Any]:
     if kind == "reorder":
         idx = _find_index(elements, op.get("id"))
         if idx >= 0:
-            target = max(0, min(len(elements) - 1, int(op.get("index", idx))))
+            raw_idx = int(math.trunc(_finite_num(op.get("index"), float(idx), "index")))
+            target = max(0, min(len(elements) - 1, raw_idx))
             item = elements.pop(idx)
             elements.insert(target, item)
         return nxt

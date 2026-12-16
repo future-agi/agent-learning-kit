@@ -168,20 +168,45 @@ def exact_match(record: PredictionRecord) -> Decision:
         )
 
     if record.kind == "boxes":
+        if record.reference is None:
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
         try:
-            pred_obj = json.loads(record.answer)
             ref_obj = (
                 json.loads(record.reference)
                 if isinstance(record.reference, str)
                 else record.reference
             )
-            return Decision(status=Status.PASSED if pred_obj == ref_obj else Status.FAILED)
-        except ValueError:
+        except (ValueError, TypeError):
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
+        if not isinstance(ref_obj, (list, dict)):
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
+        try:
+            pred_obj = json.loads(record.answer)
+        except (ValueError, TypeError):
             return Decision(status=Status.FAILED)
+        return Decision(status=Status.PASSED if pred_obj == ref_obj else Status.FAILED)
 
+    if record.reference is None:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
     fold = record.kind in ("choice", "label")
     pred_norm = normalize_text(str(record.answer or ""), case_fold=fold)
-    ref_norm = normalize_text(str(record.reference or ""), case_fold=fold)
+    ref_norm = normalize_text(str(record.reference), case_fold=fold)
     return Decision(status=Status.PASSED if pred_norm == ref_norm else Status.FAILED)
 
 

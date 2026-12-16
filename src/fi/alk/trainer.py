@@ -881,17 +881,19 @@ class Episode:
         blocks = body if isinstance(body, list) else []
         decoded: list[str | Media] = []
         # Decode through fi.alk.media.from_wire to preserve wire order and strip audio marker text,
-        # while still handling bare {"type": "text"} blocks with missing/None "text" as "".
-        normalized = [
-            (
-                {**block, "text": str(block.get("text") or "")}
-                if isinstance(block, Mapping)
-                and block.get("type") == "text"
-                and not isinstance(block.get("text"), str)
-                else block
-            )
-            for block in blocks
-        ]
+        # while still handling bare {"type": "text"} blocks with missing/None "text" as "" and
+        # skipping legacy URL-only image blocks (no "data" field) for backwards compatibility.
+        normalized: list[Mapping[str, Any]] = []
+        for block in blocks:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "image" and "data" not in block:
+                continue
+            if btype == "text" and not isinstance(block.get("text"), str):
+                normalized.append({**block, "text": str(block.get("text") or "")})
+            else:
+                normalized.append(block)
         decoded.extend(from_wire(normalized))
         return Observation(parts=tuple(decoded))
 

@@ -784,3 +784,131 @@ def test_lazy_corpus_dataset_4_ranks_determinism_filtering_and_9m_memory() -> No
     finally:
         tracemalloc.stop()
     assert peak < 50 * 1024 * 1024, f"peak memory {peak / (1024 * 1024):.1f} MB exceeded 50 MB"
+
+
+def test_media_forward_exercises_register_forward_pre_hook_with_kwargs() -> None:
+    """Always-running test verifying MediaForward uses register_forward_pre_hook(with_kwargs=True)."""
+    from fi.alk.trainer_adapters.media_rows import MediaForward, RowMedia
+
+    class _HookHandle:
+        def __init__(self, hooks: list[Any], fn: Any) -> None:
+            self._hooks = hooks
+            self._fn = fn
+            self.removed = False
+
+        def remove(self) -> None:
+            self.removed = True
+            if self._fn in self._hooks:
+                self._hooks.remove(self._fn)
+
+    class _HookableModel:
+        def __init__(self) -> None:
+            self._pre_hooks: list[Any] = []
+            self.seen_kwargs: list[dict[str, Any]] = []
+
+        def register_forward_pre_hook(self, hook: Any, *, with_kwargs: bool = False) -> _HookHandle:
+            assert with_kwargs is True
+            self._pre_hooks.append(hook)
+            return _HookHandle(self._pre_hooks, hook)
+
+        def __call__(self, *args: Any, **kwargs: Any) -> np.ndarray:
+            for hook in list(self._pre_hooks):
+                args, kwargs = hook(self, args, kwargs)
+            self.seen_kwargs.append(dict(kwargs))
+            return np.zeros((1, 4), dtype=np.float32)
+
+    img = Media(kind="image", mime_type="image/png", data=_png_bytes())
+    row = RowMedia(
+        media=[img],
+        features=[
+            {
+                "pixel_values": np.ones((1, 3, 4, 4), dtype=np.float32),
+                "input_features": np.ones((1, 4, 4), dtype=np.float32),
+            }
+        ],
+        placeholders=1,
+    )
+    model = _HookableModel()
+    ids = np.array([[10, 9001, 20, 30]], dtype=np.int64)
+    mask = np.ones_like(ids)
+    with MediaForward(model, [row], placeholder_ids={9001}):
+        assert len(model._pre_hooks) == 1
+        model(input_ids=ids, attention_mask=mask)
+    assert len(model._pre_hooks) == 0
+    assert "pixel_values" in model.seen_kwargs[0]
+    assert "input_features" in model.seen_kwargs[0]
+
+
+def test_trl_119_real_trainer_multimodal_logprob_gradients() -> None:
+    """P1-11 / R-15: real TRL GRPOTrainer + 2-layer torch model yields non-zero image/audio grads via pre-hook."""
+    torch = pytest.importorskip("torch")
+    trl = pytest.importorskip("trl")
+    assert hasattr(trl, "GRPOTrainer")
+
+    from fi.alk.trainer_adapters.media_rows import MediaForward, RowMedia
+
+    class _TwoLayerMultimodalLM(torch.nn.Module):
+        def __init__(self, vocab_size: int = 32, hidden: int = 8) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(vocab_size, hidden)
+            self.image_proj = torch.nn.Linear(4, hidden)
+            self.audio_proj = torch.nn.Linear(4, hidden)
+            self.lm_head = torch.nn.Linear(hidden, vocab_size)
+
+        def forward(
+            self,
+            input_ids: Any,
+            attention_mask: Any = None,
+            pixel_values: Any = None,
+            input_features: Any = None,
+            **_extra: Any,
+        ) -> Any:
+            del attention_mask
+            h = self.embed(input_ids)
+            if pixel_values is not None:
+                img_feat = pixel_values.to(h.dtype).mean(dim=tuple(range(1, pixel_values.ndim - 1)))
+                h = h + self.image_proj(img_feat).unsqueeze(1)
+            if input_features is not None:
+                aud_feat = input_features.to(h.dtype).mean(dim=tuple(range(1, input_features.ndim - 1)))
+                h = h + self.audio_proj(aud_feat).unsqueeze(1)
+            return SimpleNamespace(logits=self.lm_head(h))
+
+    torch.manual_seed(0)
+    model = _TwoLayerMultimodalLM()
+    GRPOTrainerCls = trl_adapter._get_grpo_trainer_class()
+    assert issubclass(GRPOTrainerCls, trl.GRPOTrainer)
+
+    img = Media(kind="image", mime_type="image/png", data=_png_bytes())
+    aud = Media(kind="audio", mime_type="audio/wav", data=_wav_bytes(), sample_rate=16000, num_frames=320)
+    row = RowMedia(
+        media=[img, aud],
+        features=[
+            {
+                "pixel_values": torch.ones((1, 2, 4), dtype=torch.float32),
+                "input_features": torch.ones((1, 3, 4), dtype=torch.float32),
+            }
+        ],
+        placeholders=2,
+    )
+    input_ids = torch.tensor([[1, 29, 30, 5, 6]], dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+
+    # 1. With MediaForward pre-hook: real torch register_forward_pre_hook injects image + audio -> non-zero grads!
+    model.zero_grad(set_to_none=True)
+    with MediaForward(model, [row], placeholder_ids={29, 30}):
+        out = model(input_ids=input_ids, attention_mask=attention_mask)
+        logps = torch.nn.functional.log_softmax(out.logits[:, :-1, :], dim=-1)
+        gathered = logps.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+        loss = -gathered.mean()
+        loss.backward()
+    assert model.image_proj.weight.grad is not None and float(model.image_proj.weight.grad.abs().sum()) > 0.0
+    assert model.audio_proj.weight.grad is not None and float(model.audio_proj.weight.grad.abs().sum()) > 0.0
+
+    # 2. Control without MediaForward pre-hook: image_proj & audio_proj receive ZERO gradient!
+    model.zero_grad(set_to_none=True)
+    out_plain = model(input_ids=input_ids, attention_mask=attention_mask)
+    logps_plain = torch.nn.functional.log_softmax(out_plain.logits[:, :-1, :], dim=-1)
+    gathered_plain = logps_plain.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
+    (-gathered_plain.mean()).backward()
+    assert model.image_proj.weight.grad is None or float(model.image_proj.weight.grad.abs().sum()) == 0.0
+    assert model.audio_proj.weight.grad is None or float(model.audio_proj.weight.grad.abs().sum()) == 0.0

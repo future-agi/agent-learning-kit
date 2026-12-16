@@ -852,18 +852,25 @@ class DesktopSession:
         width: int | None = None,
         height: int | None = None,
     ) -> None:
-        """Clear Inkscape settings, create blank ``design.svg``, launch Inkscape, and maximize."""
+        """Clear Inkscape settings, create blank ``design.svg``, launch Inkscape, and maximize.
+
+        Raises ``WorldUnavailable`` (INV-5) if Inkscape cannot be found or fails to start so
+        a blank ``design.svg`` is never silently graded as 0.0.
+        """
+        from .world.errors import WorldUnavailable
+
         if self._app_proc is not None:
             _kill_proc_group(self._app_proc)
             self._app_proc = None
         if self._display_num is None or self.start_browser:
             return
-        self._clear_inkscape_settings()
-        svg_path = self._write_blank_design_svg(width=width, height=height)
         inkscape = shutil.which("inkscape")
         if not inkscape:
-            logger.warning("desktop: inkscape binary not found; skipping launch")
-            return
+            raise WorldUnavailable(
+                "inkscape binary not found; Inkscape desktop episode is unavailable"
+            )
+        self._clear_inkscape_settings()
+        svg_path = self._write_blank_design_svg(width=width, height=height)
         app_env = self._x11_env(daemon=False)
         try:
             self._app_proc = subprocess.Popen(
@@ -871,8 +878,10 @@ class DesktopSession:
                 **self._popen_kwargs(app_env),
             )
         except OSError as exc:
-            logger.warning("desktop: inkscape launch skipped: %s", exc)
-            return
+            svg_path.unlink(missing_ok=True)
+            raise WorldUnavailable(
+                f"inkscape failed to launch; Inkscape desktop episode is unavailable: {exc}"
+            ) from exc
         wmctrl = shutil.which("wmctrl")
         if wmctrl:
             deadline = time.monotonic() + 8.0
@@ -891,6 +900,13 @@ class DesktopSession:
                 except Exception:  # noqa: BLE001
                     break
                 time.sleep(0.25)
+        if self._app_proc.poll() is not None and self._app_proc.returncode != 0:
+            rc = self._app_proc.returncode
+            self._app_proc = None
+            svg_path.unlink(missing_ok=True)
+            raise WorldUnavailable(
+                f"inkscape exited immediately during launch (code {rc}); episode is unavailable"
+            )
 
     def app_exit_status(self) -> int | None:
         """Return managed desktop app process status: ``None`` running, ``>=0`` clean exit, ``<0`` signal crash."""

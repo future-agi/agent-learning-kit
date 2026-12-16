@@ -131,7 +131,7 @@ class RenderPolicy(_Strict):
     """Sealed deterministic rendering parameters so every server yields identical pixels/samples."""
 
     max_page_megapixels: float = Field(default=4.0, gt=0.0, le=50.0)
-    max_source_megapixels: float = Field(default=50.0, gt=0.0)
+    max_source_megapixels: float = Field(default=50.0, gt=0.0, le=100.0)
     page_jpeg_quality: int = Field(default=90, ge=50, le=100)
     audio_sample_rate: int = Field(default=16_000, gt=0)
     audio_channels: int = Field(default=1, ge=1, le=2)

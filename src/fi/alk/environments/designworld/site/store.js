@@ -9,9 +9,24 @@
     return JSON.parse(JSON.stringify(doc));
   }
 
+  function toFiniteNumber(val, fallback, fieldName) {
+    if (val === undefined || val === null) {
+      return fallback;
+    }
+    if (typeof val === "boolean" || (typeof val === "string" && val.trim() === "")) {
+      throw new Error("Invalid non-finite number for " + String(fieldName || "field"));
+    }
+    const num = Number(val);
+    if (!Number.isFinite(num)) {
+      throw new Error("Invalid non-finite number for " + String(fieldName || "field"));
+    }
+    return num;
+  }
+
   function measureTextBox(text, fontSize, fontFamily, lineHeight) {
-    const lh = typeof lineHeight === "number" && lineHeight > 0 ? lineHeight : DEFAULT_LINE_HEIGHT;
-    const size = Math.max(6, Number(fontSize) || 24);
+    const lhVal = toFiniteNumber(lineHeight, DEFAULT_LINE_HEIGHT, "line_height");
+    const lh = lhVal > 0 ? lhVal : DEFAULT_LINE_HEIGHT;
+    const size = Math.max(6, toFiniteNumber(fontSize, 24, "font_size"));
     const lines = String(text || "").split("\n");
     let maxWidth = 0;
     let ctx = null;
@@ -95,12 +110,12 @@
         id: id,
         kind: "shape",
         shape: String(op.shape || "rect"),
-        x: Number(op.x || 0),
-        y: Number(op.y || 0),
-        width: Math.max(1, Number(op.width || 120)),
-        height: Math.max(1, Number(op.height || 80)),
-        angle: Number(op.angle || 0),
-        opacity: op.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(op.opacity))),
+        x: toFiniteNumber(op.x, 0, "x"),
+        y: toFiniteNumber(op.y, 0, "y"),
+        width: Math.max(1, toFiniteNumber(op.width, 120, "width")),
+        height: Math.max(1, toFiniteNumber(op.height, 80, "height")),
+        angle: toFiniteNumber(op.angle, 0, "angle"),
+        opacity: Math.max(0, Math.min(1, toFiniteNumber(op.opacity, 1, "opacity"))),
         fill: String(op.fill || "#3b82f6"),
         asset_id: "",
         text: "",
@@ -113,18 +128,24 @@
     if (kind === "add_text") {
       const id = nextId(next.elements, op.id);
       const textVal = String(op.text || "");
-      const fontSize = Math.max(6, Number(op.font_size || 32));
+      const fontSize = Math.max(6, toFiniteNumber(op.font_size, 32, "font_size"));
       const fontFamily = String(op.font_family || "sans-serif");
       const box = measureTextBox(textVal, fontSize, fontFamily, op.line_height);
       next.elements.push({
         id: id,
         kind: "text",
-        x: Number(op.x || 0),
-        y: Number(op.y || 0),
-        width: op.width !== undefined ? Math.max(1, Number(op.width)) : box.width,
-        height: op.height !== undefined ? Math.max(1, Number(op.height)) : box.height,
-        angle: Number(op.angle || 0),
-        opacity: op.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(op.opacity))),
+        x: toFiniteNumber(op.x, 0, "x"),
+        y: toFiniteNumber(op.y, 0, "y"),
+        width:
+          op.width !== undefined && op.width !== null
+            ? Math.max(1, toFiniteNumber(op.width, box.width, "width"))
+            : box.width,
+        height:
+          op.height !== undefined && op.height !== null
+            ? Math.max(1, toFiniteNumber(op.height, box.height, "height"))
+            : box.height,
+        angle: toFiniteNumber(op.angle, 0, "angle"),
+        opacity: Math.max(0, Math.min(1, toFiniteNumber(op.opacity, 1, "opacity"))),
         fill: String(op.fill || "#0f172a"),
         asset_id: "",
         text: textVal,
@@ -139,12 +160,12 @@
       next.elements.push({
         id: id,
         kind: "image",
-        x: Number(op.x || 0),
-        y: Number(op.y || 0),
-        width: Math.max(1, Number(op.width || 200)),
-        height: Math.max(1, Number(op.height || 200)),
-        angle: Number(op.angle || 0),
-        opacity: op.opacity === undefined ? 1 : Math.max(0, Math.min(1, Number(op.opacity))),
+        x: toFiniteNumber(op.x, 0, "x"),
+        y: toFiniteNumber(op.y, 0, "y"),
+        width: Math.max(1, toFiniteNumber(op.width, 200, "width")),
+        height: Math.max(1, toFiniteNumber(op.height, 200, "height")),
+        angle: toFiniteNumber(op.angle, 0, "angle"),
+        opacity: Math.max(0, Math.min(1, toFiniteNumber(op.opacity, 1, "opacity"))),
         fill: "",
         asset_id: String(op.asset_id || ""),
         text: "",
@@ -157,12 +178,20 @@
     if (kind === "move") {
       const idx = findIndexById(next.elements, op.id);
       if (idx >= 0) {
-        if (op.dx !== undefined || op.dy !== undefined) {
-          next.elements[idx].x = Number(next.elements[idx].x || 0) + Number(op.dx || 0);
-          next.elements[idx].y = Number(next.elements[idx].y || 0) + Number(op.dy || 0);
+        const hasDx = op.dx !== undefined && op.dx !== null;
+        const hasDy = op.dy !== undefined && op.dy !== null;
+        if (hasDx || hasDy) {
+          next.elements[idx].x =
+            toFiniteNumber(next.elements[idx].x, 0, "x") + toFiniteNumber(op.dx, 0, "dx");
+          next.elements[idx].y =
+            toFiniteNumber(next.elements[idx].y, 0, "y") + toFiniteNumber(op.dy, 0, "dy");
         } else {
-          if (op.x !== undefined) next.elements[idx].x = Number(op.x);
-          if (op.y !== undefined) next.elements[idx].y = Number(op.y);
+          if (op.x !== undefined && op.x !== null) {
+            next.elements[idx].x = toFiniteNumber(op.x, 0, "x");
+          }
+          if (op.y !== undefined && op.y !== null) {
+            next.elements[idx].y = toFiniteNumber(op.y, 0, "y");
+          }
         }
       }
       return next;
@@ -171,8 +200,12 @@
     if (kind === "resize") {
       const idx = findIndexById(next.elements, op.id);
       if (idx >= 0) {
-        if (op.width !== undefined) next.elements[idx].width = Math.max(1, Number(op.width));
-        if (op.height !== undefined) next.elements[idx].height = Math.max(1, Number(op.height));
+        if (op.width !== undefined && op.width !== null) {
+          next.elements[idx].width = Math.max(1, toFiniteNumber(op.width, 1, "width"));
+        }
+        if (op.height !== undefined && op.height !== null) {
+          next.elements[idx].height = Math.max(1, toFiniteNumber(op.height, 1, "height"));
+        }
       }
       return next;
     }
@@ -180,7 +213,7 @@
     if (kind === "rotate") {
       const idx = findIndexById(next.elements, op.id);
       if (idx >= 0) {
-        next.elements[idx].angle = Number(op.angle || 0);
+        next.elements[idx].angle = toFiniteNumber(op.angle, 0, "angle");
       }
       return next;
     }
@@ -188,7 +221,10 @@
     if (kind === "set_opacity") {
       const idx = findIndexById(next.elements, op.id);
       if (idx >= 0) {
-        next.elements[idx].opacity = Math.max(0, Math.min(1, Number(op.opacity)));
+        next.elements[idx].opacity = Math.max(
+          0,
+          Math.min(1, toFiniteNumber(op.opacity, 1, "opacity"))
+        );
       }
       return next;
     }
@@ -205,9 +241,13 @@
       const idx = findIndexById(next.elements, op.id);
       if (idx >= 0) {
         const el = next.elements[idx];
-        if (op.text !== undefined) el.text = String(op.text);
-        if (op.font_size !== undefined) el.font_size = Math.max(6, Number(op.font_size));
-        if (op.font_family !== undefined) el.font_family = String(op.font_family);
+        if (op.text !== undefined && op.text !== null) el.text = String(op.text);
+        if (op.font_size !== undefined && op.font_size !== null) {
+          el.font_size = Math.max(6, toFiniteNumber(op.font_size, 24, "font_size"));
+        }
+        if (op.font_family !== undefined && op.font_family !== null) {
+          el.font_family = String(op.font_family);
+        }
         if (op.auto_box !== false && el.kind === "text") {
           const box = measureTextBox(el.text, el.font_size, el.font_family, op.line_height);
           el.width = box.width;
@@ -220,7 +260,8 @@
     if (kind === "reorder") {
       const idx = findIndexById(next.elements, op.id);
       if (idx >= 0) {
-        const target = Math.max(0, Math.min(next.elements.length - 1, Number(op.index)));
+        const rawIdx = Math.trunc(toFiniteNumber(op.index, idx, "index"));
+        const target = Math.max(0, Math.min(next.elements.length - 1, rawIdx));
         const item = next.elements.splice(idx, 1)[0];
         next.elements.splice(target, 0, item);
       }

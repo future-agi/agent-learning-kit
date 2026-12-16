@@ -163,6 +163,8 @@ class DesktopConfig:
     record_video: bool = True
     enable_vnc: bool = False
     app: Literal["", "inkscape"] = ""
+    design_width: int = 1080
+    design_height: int = 1080
 
 
 @dataclass(frozen=True)
@@ -1130,6 +1132,28 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
                 reason="invalid_app",
             )
         )
+    doc_meta = metadata.get("document") if isinstance(metadata.get("document"), Mapping) else None
+    raw_dw = raw.get("design_width", doc_meta.get("width") if isinstance(doc_meta, Mapping) else 1080)
+    raw_dh = raw.get("design_height", doc_meta.get("height") if isinstance(doc_meta, Mapping) else 1080)
+    if raw_dw is None:
+        raw_dw = 1080
+    if raw_dh is None:
+        raw_dh = 1080
+    if (
+        isinstance(raw_dw, bool)
+        or isinstance(raw_dh, bool)
+        or not isinstance(raw_dw, int)
+        or not isinstance(raw_dh, int)
+        or not (1 <= raw_dw <= 16384)
+        or not (1 <= raw_dh <= 16384)
+    ):
+        raise SitesProblem(
+            _failure(
+                DESKTOP_CONFIG_INVALID,
+                "desktop_environment design_width/design_height must be integers between 1 and 16384.",
+                reason="invalid_design_dimensions",
+            )
+        )
     return DesktopConfig(
         enabled=enabled,
         width=width,
@@ -1138,6 +1162,8 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
         record_video=record_video,
         enable_vnc=enable_vnc,
         app=app_val,  # type: ignore[arg-type]
+        design_width=raw_dw,
+        design_height=raw_dh,
     )
 
 

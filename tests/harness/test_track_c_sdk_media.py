@@ -72,10 +72,34 @@ def test_media_wire_refuses_unknown_blocks_with_data_and_bounds_others() -> None
     with pytest.raises(MediaError, match="MAX_MEDIA_BYTES"):
         validate_wire_blocks([huge_custom])
 
+    # P2-C1: Text block detail payloads are also counted toward the 6 MB MAX_MEDIA_BYTES cap!
+    huge_text_detail = {"type": "text", "text": "ok", "detail": {"blob": "Z" * (MAX_MEDIA_BYTES + 100)}}
+    with pytest.raises(MediaError, match="MAX_MEDIA_BYTES"):
+        validate_wire_blocks([huge_text_detail])
+
+    half_text_detail = {"type": "text", "text": "ok", "detail": {"blob": "Z" * (MAX_MEDIA_BYTES // 2 + 100)}}
+    with pytest.raises(MediaError, match="MAX_MEDIA_BYTES"):
+        validate_wire_blocks([half_text_detail, half_text_detail])
+
     # Two medium custom blocks together exceeding cap are also refused.
     half_custom = {"type": "axtree", "payload": "B" * (MAX_MEDIA_BYTES // 2 + 100)}
     with pytest.raises(MediaError, match="MAX_MEDIA_BYTES"):
         validate_wire_blocks([half_custom, half_custom])
+
+    # P1-12: Episode._parse_prompt / _parse_observation skips legacy URL-only image blocks
+    # cleanly while still enforcing strict base64 validation when "data" is present.
+    assert (
+        sync_sdk.Episode._parse_prompt(
+            [
+                {"type": "text", "text": "Part A."},
+                {"type": "image", "url": "https://example.com/legacy.png"},
+                {"type": "text", "text": "Part B."},
+            ]
+        )
+        == "Part A.\n\nPart B."
+    )
+    with pytest.raises(MediaError):
+        sync_sdk.Episode._parse_prompt([{"type": "image", "data": ""}])
 
     # Valid text, image, and text+detail.futureagi_audio still pass cleanly.
     png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16

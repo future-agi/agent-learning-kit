@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
 
 from ..ors_adapter import OrsError
@@ -42,7 +43,14 @@ DEFAULT_INDEX_CACHE_BYTES = 512 * 1024 * 1024  # 512 MB disk
 DEFAULT_GROUP_CACHE_BYTES = 1024 * 1024 * 1024  # 1 GiB memory
 DEFAULT_COLD_LOADS = 2
 DEFAULT_LEASE_WAIT_SECONDS = 30.0
+DEFAULT_REQUEST_DEADLINE_SECONDS = 30.0
+MAX_RANGE_READ_BYTES = 64 * 1024 * 1024  # 64 MiB cap on RangeFile.read(-1)
+DEFAULT_MAX_SHARD_BYTES = 256 * 1024 * 1024  # 256 MiB max compressed shard fetch
+DEFAULT_MAX_SHARD_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB max decompressed shard
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+_CROSS_HOST_ALLOWED_HEADERS: frozenset[str] = frozenset(
+    {"range", "if-match", "accept", "accept-encoding"}
+)
 
 
 class CorpusUnavailable(OrsError):
@@ -100,8 +108,16 @@ def _is_forbidden_ip(ip_str: str) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_forbidden_ip(str(addr.ipv4_mapped)):
+            return True
+        if addr.sixtofour is not None and _is_forbidden_ip(str(addr.sixtofour)):
+            return True
+        if addr.teredo is not None and any(_is_forbidden_ip(str(inner)) for inner in addr.teredo):
+            return True
     return bool(
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
@@ -118,8 +134,10 @@ def _default_dns_resolver(host: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos]
 
 
-def validate_remote_url(url: str, *, resolver: ResolverFn | None = None) -> None:
-    """Enforce ``https://``-only and block private/loopback/link-local IPs after DNS resolution (Opus N3)."""
+def _validate_and_resolve_remote_url(
+    url: str, *, resolver: ResolverFn | None = None
+) -> tuple[str, int, str]:
+    """Validate ``https://`` and public-only IPs once, returning ``(host, port, pinned_ip)``."""
     parsed = urlparse(url)
     if parsed.scheme.lower() != "https":
         raise CorpusUnavailable("corpus remote URL refused", code="corpus_url_refused")
@@ -136,9 +154,9 @@ def validate_remote_url(url: str, *, resolver: ResolverFn | None = None) -> None
     else:
         if _is_forbidden_ip(host):
             raise CorpusUnavailable("corpus remote URL refused", code="corpus_url_refused")
-        return
+        return host, port, host
 
-    # Resolve hostname and deny if ANY returned IP is non-public.
+    # Resolve hostname and deny if ANY returned IP is non-global/forbidden.
     resolve_fn = resolver or _default_dns_resolver
     try:
         ips = resolve_fn(host, port)
@@ -146,6 +164,46 @@ def validate_remote_url(url: str, *, resolver: ResolverFn | None = None) -> None
         raise CorpusUnavailable("corpus remote host unreachable", code="corpus_unavailable") from exc
     if not ips or any(_is_forbidden_ip(ip) for ip in ips):
         raise CorpusUnavailable("corpus remote URL refused", code="corpus_url_refused")
+    return host, port, str(ips[0])
+
+
+def validate_remote_url(url: str, *, resolver: ResolverFn | None = None) -> None:
+    """Enforce ``https://``-only and block non-global/private/CGNAT/loopback IPs after DNS resolution."""
+    _validate_and_resolve_remote_url(url, resolver=resolver)
+
+
+class _PinnedIPNetworkBackend(httpcore.SyncBackend):
+    """Sync network backend that dials only pre-validated IPs, eliminating DNS rebinding."""
+
+    def __init__(self, pinned_ips: Mapping[tuple[str, int], str]) -> None:
+        self._pinned_ips = dict(pinned_ips)
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        pinned = self._pinned_ips.get((host.lower(), int(port)))
+        if pinned is None:
+            raise CorpusUnavailable("corpus remote URL refused", code="corpus_url_refused")
+        return super().connect_tcp(
+            host=pinned,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+class _PinnedIPTransport(httpx.HTTPTransport):
+    """``httpx.HTTPTransport`` pinning TCP connects to validated IPs while keeping TLS SNI and Host."""
+
+    def __init__(self, pinned_ips: Mapping[tuple[str, int], str], **kwargs: Any) -> None:
+        super().__init__(trust_env=False, **kwargs)
+        self._pool._network_backend = _PinnedIPNetworkBackend(pinned_ips)  # type: ignore[attr-defined]
 
 
 @dataclass(frozen=True)
@@ -156,32 +214,119 @@ class RangeResponse:
 
 
 FetcherFn = Callable[[str, Mapping[str, str]], RangeResponse]
+TransportFactoryFn = Callable[[Mapping[tuple[str, int], str]], httpx.BaseTransport]
 
 
-def _default_http_fetch(url: str, headers: Mapping[str, str]) -> RangeResponse:
-    # Follow redirects manually so Authorization headers are stripped on cross-host redirects
-    # and every redirect target is re-validated against SSRF rules.
+def _default_http_fetch(
+    url: str,
+    headers: Mapping[str, str],
+    *,
+    expected_status: int | tuple[int, ...] | None = None,
+    expected_content_range: tuple[int, int, int] | None = None,
+    expected_etag: str | None = None,
+    max_bytes: int | None = None,
+    deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+    resolver: ResolverFn | None = None,
+    transport_factory: TransportFactoryFn | None = None,
+) -> RangeResponse:
+    # Stream responses, validate status/Content-Range/ETag/Content-Length before reading body bytes,
+    # pin validated IPs per hop to eliminate DNS rebinding, strip all custom/auth headers on
+    # cross-host redirects, and enforce an overall wall-clock deadline + hard byte ceiling.
     current_url = url
-    orig_host = urlparse(url).hostname
-    with httpx.Client(follow_redirects=False, timeout=30.0) as client:
-        for _ in range(5):
-            validate_remote_url(current_url)
-            req_headers = dict(headers)
-            if urlparse(current_url).hostname != orig_host:
-                req_headers = {
-                    k: v for k, v in req_headers.items() if k.lower() != "authorization"
-                }
-            resp = client.get(current_url, headers=req_headers)
+    orig_host = (urlparse(url).hostname or "").lower()
+    deadline = time.monotonic() + max(0.05, float(deadline_seconds))
+    allowed_statuses: tuple[int, ...] | None = (
+        (expected_status,) if isinstance(expected_status, int) else expected_status
+    )
+
+    for _ in range(5):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CorpusUnavailable("corpus storage request timed out")
+
+        hop_host, hop_port, pinned_ip = _validate_and_resolve_remote_url(
+            current_url, resolver=resolver
+        )
+        req_headers = dict(headers)
+        if hop_host.lower() != orig_host:
+            req_headers = {
+                k: v for k, v in req_headers.items() if k.lower() in _CROSS_HOST_ALLOWED_HEADERS
+            }
+
+        pinned_map = {(hop_host.lower(), hop_port): pinned_ip}
+        transport = (
+            transport_factory(pinned_map)
+            if transport_factory is not None
+            else _PinnedIPTransport(pinned_map)
+        )
+        with (
+            httpx.Client(
+                transport=transport,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(remaining),
+            ) as client,
+            client.stream("GET", current_url, headers=req_headers) as resp,
+        ):
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location")
                 if not loc:
                     break
                 current_url = str(resp.url.join(loc))
                 continue
+
+            resp_headers = dict(resp.headers)
+            if allowed_statuses is not None and resp.status_code not in allowed_statuses:
+                msg = (
+                    "corpus range request rejected"
+                    if allowed_statuses == (206,)
+                    else "corpus shard fetch rejected"
+                )
+                raise CorpusUnavailable(msg)
+
+            if expected_content_range is not None:
+                cr = _header_ci(resp_headers, "Content-Range")
+                if not cr:
+                    raise CorpusUnavailable("corpus response missing Content-Range")
+                match = _CONTENT_RANGE_RE.match(cr.strip())
+                if not match:
+                    raise CorpusUnavailable("corpus response malformed Content-Range")
+                r_start, r_end, r_total = (
+                    int(match.group(1)),
+                    int(match.group(2)),
+                    int(match.group(3)),
+                )
+                if (r_start, r_end, r_total) != expected_content_range:
+                    raise CorpusUnavailable("corpus response Content-Range mismatch")
+
+            if expected_etag is not None:
+                resp_etag = _header_ci(resp_headers, "ETag")
+                if not resp_etag or _normalize_etag(resp_etag) != _normalize_etag(expected_etag):
+                    raise CorpusUnavailable("corpus object ETag mismatch")
+
+            if max_bytes is not None:
+                cl_raw = _header_ci(resp_headers, "Content-Length")
+                if cl_raw is not None:
+                    try:
+                        cl = int(cl_raw.strip())
+                    except ValueError as exc:
+                        raise CorpusUnavailable("corpus response invalid Content-Length") from exc
+                    if cl < 0 or cl > max_bytes:
+                        raise CorpusUnavailable("corpus response exceeds byte limit")
+
+            buf = bytearray()
+            chunk_size = 16384 if max_bytes is None else min(16384, max(1024, max_bytes + 1))
+            for chunk in resp.iter_bytes(chunk_size=chunk_size):
+                if time.monotonic() > deadline:
+                    raise CorpusUnavailable("corpus storage request timed out")
+                if max_bytes is not None and len(buf) + len(chunk) > max_bytes:
+                    raise CorpusUnavailable("corpus response exceeds byte limit")
+                buf.extend(chunk)
+
             return RangeResponse(
                 status=resp.status_code,
-                headers=dict(resp.headers),
-                body=resp.content,
+                headers=resp_headers,
+                body=bytes(buf),
             )
     raise CorpusUnavailable("corpus storage redirect limit exceeded")
 
@@ -215,16 +360,21 @@ class RangeFile(io.RawIOBase):
         resolver: ResolverFn | None = None,
         max_retries: int = 3,
         backoff_seconds: float = 0.25,
+        max_read_bytes: int = MAX_RANGE_READ_BYTES,
+        timeout_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
     ) -> None:
         super().__init__()
         self._url = url
         self._size = int(size)
         self._etag = etag
         self._headers = dict(headers) if isinstance(headers, Mapping) else {}
+        self._custom_fetcher = fetcher
         self._fetcher = fetcher or _default_http_fetch
         self._resolver = resolver
         self._max_retries = max(1, int(max_retries))
         self._backoff = float(backoff_seconds)
+        self._max_read_bytes = max(1, int(max_read_bytes))
+        self._timeout_seconds = float(timeout_seconds)
         self._pos = 0
 
     def readable(self) -> bool:
@@ -251,7 +401,6 @@ class RangeFile(io.RawIOBase):
         return self._pos
 
     def _fetch_range(self, start: int, end_inclusive: int) -> bytes:
-        validate_remote_url(self._url, resolver=self._resolver)
         expected_len = end_inclusive - start + 1
         req_headers = {
             **self._headers,
@@ -260,10 +409,25 @@ class RangeFile(io.RawIOBase):
         if self._etag:
             req_headers["If-Match"] = self._etag
 
+        if self._custom_fetcher is not None:
+            validate_remote_url(self._url, resolver=self._resolver)
+
         last_transport_err: Exception | None = None
         for attempt in range(self._max_retries):
             try:
-                resp = self._fetcher(self._url, req_headers)
+                if self._custom_fetcher is not None:
+                    resp = self._custom_fetcher(self._url, req_headers)
+                else:
+                    resp = _default_http_fetch(
+                        self._url,
+                        req_headers,
+                        expected_status=206,
+                        expected_content_range=(start, end_inclusive, self._size),
+                        expected_etag=self._etag,
+                        max_bytes=expected_len,
+                        deadline_seconds=self._timeout_seconds,
+                        resolver=self._resolver,
+                    )
             except CorpusUnavailable:
                 raise
             except (httpx.HTTPError, OSError, TimeoutError) as exc:
@@ -319,7 +483,7 @@ class RangeFile(io.RawIOBase):
         if self._pos >= self._size:
             return b""
         if size is None or size < 0:
-            want = self._size - self._pos
+            want = min(self._size - self._pos, self._max_read_bytes)
         else:
             want = min(size, self._size - self._pos)
         if want <= 0:
@@ -360,17 +524,32 @@ def fetch_shard_bytes(
     *,
     fetcher: FetcherFn | None = None,
     resolver: ResolverFn | None = None,
+    max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+    timeout_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
 ) -> bytes:
-    """Fetch compressed shard bytes and verify exact SHA-256 against manifest."""
+    """Fetch compressed shard bytes with bounded streaming and verify exact SHA-256 against manifest."""
+    if shard.size > max_shard_bytes:
+        raise CorpusUnavailable("corpus shard exceeds byte limit")
     local = access.resolve_local(shard.path)
     if local is not None:
+        if local.stat().st_size != shard.size:
+            raise CorpusUnavailable("corpus shard size mismatch")
         data = local.read_bytes()
     else:
         url = access.resolve_url(shard.path)
-        validate_remote_url(url, resolver=resolver)
-        fetch_fn = fetcher or _default_http_fetch
         try:
-            resp = fetch_fn(url, dict(access.headers))
+            if fetcher is not None:
+                validate_remote_url(url, resolver=resolver)
+                resp = fetcher(url, dict(access.headers))
+            else:
+                resp = _default_http_fetch(
+                    url,
+                    dict(access.headers),
+                    expected_status=(200, 206),
+                    max_bytes=min(shard.size, max_shard_bytes),
+                    deadline_seconds=timeout_seconds,
+                    resolver=resolver,
+                )
         except CorpusUnavailable:
             raise
         except Exception as exc:
@@ -387,6 +566,19 @@ def fetch_shard_bytes(
     return data
 
 
+def _decompress_gzip_bounded(compressed: bytes, *, max_bytes: int) -> bytes:
+    out = bytearray()
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as gz:
+        while True:
+            chunk = gz.read(65536)
+            if not chunk:
+                break
+            if len(out) + len(chunk) > max_bytes:
+                raise CorpusUnavailable("corpus shard exceeds uncompressed size limit")
+            out.extend(chunk)
+    return bytes(out)
+
+
 class ShardDiskCache:
     """Disk-backed LRU cache of verified, decompressed SQLite shards keyed by shard SHA-256."""
 
@@ -395,10 +587,12 @@ class ShardDiskCache:
         cache_dir: Path | None = None,
         *,
         max_bytes: int | None = None,
+        max_uncompressed_bytes: int = DEFAULT_MAX_SHARD_UNCOMPRESSED_BYTES,
     ) -> None:
         if max_bytes is None:
             max_bytes = int(os.environ.get("ALK_CORPUS_INDEX_BYTES", DEFAULT_INDEX_CACHE_BYTES))
         self._max_bytes = max(1, int(max_bytes))
+        self._max_uncompressed_bytes = max(1, int(max_uncompressed_bytes))
         self._owned_tmp: tempfile.TemporaryDirectory[str] | None = None
         if cache_dir is None:
             self._owned_tmp = tempfile.TemporaryDirectory(prefix="alk-corpus-shards-")
@@ -428,9 +622,17 @@ class ShardDiskCache:
         if actual != shard.sha256:
             raise CorpusUnavailable("corpus shard sha256 mismatch")
         try:
-            raw_sqlite = gzip.decompress(compressed) if compressed[:2] == b"\x1f\x8b" else compressed
+            raw_sqlite = (
+                _decompress_gzip_bounded(compressed, max_bytes=self._max_uncompressed_bytes)
+                if compressed[:2] == b"\x1f\x8b"
+                else compressed
+            )
+        except CorpusUnavailable:
+            raise
         except OSError as exc:
             raise CorpusUnavailable("corpus shard corrupt gzip") from exc
+        if len(raw_sqlite) > self._max_uncompressed_bytes:
+            raise CorpusUnavailable("corpus shard exceeds uncompressed size limit")
 
         dest = self._dir / f"{key}.sqlite"
         size = len(raw_sqlite)
@@ -627,6 +829,10 @@ __all__ = [
     "DEFAULT_GROUP_CACHE_BYTES",
     "DEFAULT_INDEX_CACHE_BYTES",
     "DEFAULT_LEASE_WAIT_SECONDS",
+    "DEFAULT_MAX_SHARD_BYTES",
+    "DEFAULT_MAX_SHARD_UNCOMPRESSED_BYTES",
+    "DEFAULT_REQUEST_DEADLINE_SECONDS",
+    "MAX_RANGE_READ_BYTES",
     "CorpusAccess",
     "CorpusUnavailable",
     "FetcherFn",

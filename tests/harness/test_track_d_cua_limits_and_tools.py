@@ -400,6 +400,7 @@ def test_surface_agent_policies_preserve_reference_and_screenshot_mode() -> None
     asyncio.run(ep_policy.act(obs1, task=task, tools=BROWSER_CUA_TOOLS))
     assert captured_payloads[0]["task"]["reference_png_b64"] == ref_b64
     assert captured_payloads[0]["observation"]["a11y_tree"] == []
+    assert "url" not in captured_payloads[0]["observation"]  # P2-D4: screenshot mode omits URL!
     assert "reference_png_b64" not in captured_payloads[1]["task"]
 
     # 2. ModelSurfacePolicy: pinned target image survives screenshot trimming
@@ -547,3 +548,21 @@ def test_browser_session_pointer_and_press_cdp_internal_false(tmp_path: Path) ->
     assert sent[0][1]["type"] == "mouseWheel"
     assert sent[0][1]["deltaY"] == -120.0
     assert sent[0][2] is False
+
+
+def test_p2_d2_reference_image_png_only_and_p2_d4_raw_dict_step_clamp() -> None:
+    """P2-D2: reference_image rejects non-.png like scenario.json; P2-D4: raw-dict max_steps clamped."""
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+
+    from fi.alk.harness.cua_rl_lane import _scenario_max_steps
+
+    assert SurfaceTask(category="core_workflow", reference_image="target.png").reference_image == "target.png"
+    for bad in ("scenario.json", "target.jpg", ".hidden.png", "../target.png", "sub/target.png"):
+        with pytest.raises(ValidationError):
+            SurfaceTask(category="core_workflow", reference_image=bad)
+
+    assert _scenario_max_steps(SimpleNamespace(surface_task={"max_steps": 99999}), 30) == 1000
+    assert _scenario_max_steps(SimpleNamespace(surface_task={"max_steps": 0}), 30) == 1
+    assert _scenario_max_steps(SimpleNamespace(surface_task={"max_steps": 250}), 30) == 250

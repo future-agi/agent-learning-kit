@@ -559,7 +559,7 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,cua-render]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
@@ -568,7 +568,7 @@ jobs:
         # which the handler host imports.
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,cua-render]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'

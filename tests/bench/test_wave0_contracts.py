@@ -605,3 +605,263 @@ def test_rl_ineligible_reason_table_and_serve_request_corpus(tmp_path: Path) -> 
         encoding="utf-8",
     )
     assert _ServedReleases._rl_ineligible_reason(cua) == "verifier_missing"
+
+
+# --- Cross-family INV gate tests (MASTER_PLAN §7.1 / P1-16) --------------------------------------
+
+
+def test_ungraded_is_null_across_all_families(tmp_path: Path) -> None:
+    """INV-1: Ungraded / errored / unmeasured outcomes yield reward=None (NEVER 0.0) across all families."""
+    from fi.alk.harness.corpora.verdict import PredictionRecord, exact_match
+    from fi.alk.harness.eval_card import summarize_episodes
+    from fi.alk.harness.hosted_scheduler import SubGoalResult
+    from fi.alk.harness.run.grade import grade_surface
+    from fi.alk.harness.scenario import SurfaceTask
+    from fi.alk.harness.surface_artifacts import DESIGN_DOCUMENT_SCHEMA, SurfaceArtifacts
+    from fi.alk.harness.terminal_verdict import decide, reward_for
+
+    # 1. Core terminal_verdict + rewards: every non-graded ERRORED verdict maps to reward=None.
+    for code in ("evidence_unmeasured", "verifier_failed", "world_unavailable", "aborted"):
+        dec = Decision(status=Status.ERRORED, failure_code=code, failure_detail="unmeasured")
+        assert dec.graded is False
+        assert reward_for(dec) is None
+
+    # 2. Corpus family: malformed reference -> Status.ERRORED -> reward_for is None.
+    for bad_rec in (
+        PredictionRecord(
+            task="t-ll", family="geo", language=None, script=None,
+            answer="12.3, 45.6", kind="latlon", reference="invalid-coords",
+        ),
+        PredictionRecord(
+            task="t-box", family="ocr", language="en", script=None,
+            answer="[]", kind="boxes", reference="{not-json",
+        ),
+        PredictionRecord(
+            task="t-txt", family="transcription", language="en", script=None,
+            answer="", kind="text", reference=None,
+        ),
+    ):
+        dec = exact_match(bad_rec)
+        assert dec.status is Status.ERRORED
+        assert dec.graded is False
+        assert reward_for(dec) is None
+
+    # 3. DesignWorld / CUA family: missing document verifier -> measured=False -> decide() -> reward=None.
+    arts = SurfaceArtifacts(
+        document={"schema_version": DESIGN_DOCUMENT_SCHEMA, "elements": []},
+        files=(),
+        root=tmp_path,
+        problem="",
+    )
+    surface_task = SurfaceTask(
+        category="core_workflow",
+        document={"kind": "world_table"},
+        verifiers=["document"],
+        verifier_specs=[{"name": "design_doc", "kind": "document"}],
+    )
+    sg = grade_surface(surface_task, surface_artifacts=arts)
+    assert sg.report["verifiers"][0]["measured"] is False
+    cua_dec = decide(
+        [SubGoalResult(name="design_doc", held=None, reason="document verifier not installed", judged=False)]
+    )
+    assert cua_dec.status is Status.ERRORED
+    assert reward_for(cua_dec) is None
+
+    # 4. Eval card reporting: {reward: None, passed: False} is ungraded; 0 graded -> mean is None.
+    row_mixed, cov_mixed = summarize_episodes(
+        [{"reward": 1.0}, {"reward": 0.0}, {"reward": None, "passed": False}]
+    )
+    assert row_mixed["runs"] == 2
+    assert row_mixed["mean"] == 0.5
+    assert cov_mixed["graded"] == 2
+
+    row_empty, cov_empty = summarize_episodes([{"reward": None, "passed": False}])
+    assert row_empty["runs"] == 0
+    assert row_empty["mean"] is None
+    assert cov_empty["graded"] == 0
+
+
+def test_env_archive_has_no_verifier_state(tmp_path: Path) -> None:
+    """INV-2: Agent-visible env specs, public records, and world_state never contain verifier/solution state."""
+    from fi.alk.harness.corpora.verdict import PredictionRecord
+
+    # 1. Harbor task directory: tests/ and solution/ never enter starter_files or agent-visible dict.
+    tdir = _write_minimal_harbor_task(tmp_path / "inv2_harbor", name="inv2-task")
+    (tdir / "tests" / "f2p.json").write_text(
+        json.dumps(["tests/test_secret_inv2.py::test_hidden_gold"]), encoding="utf-8"
+    )
+    (tdir / "solution" / "gold.txt").write_text("SECRET_GOLD_PATCH_INV2", encoding="utf-8")
+    spec = load_harbor_task_dir(tdir, benchmark_id="smoldataenvs", domain="data_analysis")
+    assert not any(
+        k.startswith(("tests/", "solution/")) or "gold.txt" in k or "test.sh" in k
+        for k in spec.starter_files
+    )
+    cfg = SHELL_BENCHMARK_CONFIGS["terminal-bench-2"]
+    agent_blob = json.dumps(harbor_to_shell_definition(spec, cfg).to_agent_visible_dict())
+    for secret in ("SECRET_GOLD_PATCH_INV2", "test_hidden_gold", "fail_to_pass", "withheld_solution_sha256"):
+        assert secret not in agent_blob
+
+    # 2. Corpus PredictionRecord: reference is repr=False and absent from public episode & WorldObservation.
+    rec = PredictionRecord(
+        task="snap.test.g.0",
+        family="transcription",
+        language="en",
+        script="Latn",
+        answer="hello",
+        kind="text",
+        reference="SUPER_SECRET_CORPUS_REFERENCE_INV2",
+    )
+    pub_blob = json.dumps(
+        {
+            "repr": repr(rec),
+            "episode": rec.to_public_episode_dict(),
+            "world_obs": rec.to_world_observation().to_dict(),
+        }
+    )
+    assert "SUPER_SECRET_CORPUS_REFERENCE_INV2" not in pub_blob
+
+    # 3. WorldObservation / build_trusted_verdict scrubs verifier/solution keys from world_state.
+    verdict = build_trusted_verdict(
+        grader_kind="harbor_reward_file",
+        benchmark_id="smoldataenvs",
+        upstream_revision="rev1",
+        task_id="inv2-task",
+        world_runtime=WORLD_RUNTIME_HARBOR_BUNDLE,
+        verification_mode="live_upstream",
+        passed=True,
+        turns_used=1,
+        max_turns=1,
+        world_state=WorldObservation(
+            world_runtime=WORLD_RUNTIME_HARBOR_BUNDLE,
+            grader_kind="harbor_reward_file",
+            episode={
+                "verifier_script": "SECRET_VERIFIER_SCRIPT",
+                "gold_solution": "SECRET_GOLD_SOLUTION",
+                "expected_flag": "SECRET_EXPECTED_FLAG",
+            },
+        ).to_dict(),
+    )
+    ws_blob = json.dumps(verdict["world_state"])
+    for secret in ("SECRET_VERIFIER_SCRIPT", "SECRET_GOLD_SOLUTION", "SECRET_EXPECTED_FLAG"):
+        assert secret not in ws_blob
+
+
+def test_unavailable_is_unserved_not_failed(tmp_path: Path) -> None:
+    """INV-5: Infrastructure/app unavailability is unserved/ungraded (HTTP 503 / ERRORED), NEVER FAILED (0.0)."""
+    from fi.alk.harness.bundle_releases import TaskUnavailable
+    from fi.alk.harness.corpora.storage import CorpusUnavailable
+    from fi.alk.harness.eval_card import summarize_episodes
+    from fi.alk.harness.surface_artifacts import capture_document
+    from fi.alk.harness.terminal_verdict import reward_for
+    from fi.alk.harness.world.errors import WorldUnavailable
+
+    # 1. CorpusUnavailable is HTTP 503 (unserved), distinct from graded failure.
+    err_c = CorpusUnavailable("corpus storage unavailable")
+    assert err_c.status == 503
+    assert isinstance(TaskUnavailable("task unavailable"), Exception)
+    assert isinstance(WorldUnavailable("app unavailable"), Exception)
+
+    # 2. Desktop app signal crash (-11) in capture_document sets problem (unmeasured), never FAILED 0.0.
+    ws = tmp_path / "ws_inv5"
+    ws.mkdir()
+    (ws / "design.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
+
+    class _CrashedDesktop:
+        workspace_dir = ws
+
+        def app_exit_status(self) -> int:
+            return -11
+
+    arts = capture_document(
+        {"kind": "svg_file", "path": "design.svg"},
+        world=None,
+        browser=None,
+        desktop=_CrashedDesktop(),
+        output=tmp_path / "out_inv5",
+    )
+    assert arts.problem and arts.document is None
+
+    # 3. Eval card tallies unavailable episodes under coverage.ungraded, never as 0.0.
+    row, cov = summarize_episodes(
+        [{"status": "unavailable", "reward": None, "passed": False, "ungraded_reason": "inkscape_missing"}]
+    )
+    assert row["runs"] == 0
+    assert row["mean"] is None
+    assert cov["ungraded"] == {"inkscape_missing": 1}
+
+    # 4. Terminal verdict ERRORED (infra unavailability) yields reward=None.
+    unavail_dec = Decision(
+        status=Status.ERRORED, failure_code="world_unavailable", failure_detail="app failed to launch"
+    )
+    assert reward_for(unavail_dec) is None
+
+
+def test_runners_never_invoke_docker() -> None:
+    """INV-6: AST scan — no module under bench/runners/ or harness/corpora/ imports or invokes Docker."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[2]
+    scan_roots = (
+        repo_root / "src" / "fi" / "alk" / "bench" / "runners",
+        repo_root / "src" / "fi" / "alk" / "harness" / "corpora",
+    )
+    forbidden_binaries = {"docker", "docker-compose", "podman", "nerdctl"}
+    forbidden_exec_names = {
+        "Popen",
+        "run",
+        "call",
+        "check_call",
+        "check_output",
+        "system",
+        "popen",
+        "which",
+        "_run_subprocess_bounded",
+    }
+
+    scanned = 0
+    violations: list[str] = []
+    for root in scan_roots:
+        assert root.is_dir(), f"missing scan root {root}"
+        for py_path in sorted(root.rglob("*.py")):
+            scanned += 1
+            rel = py_path.relative_to(repo_root).as_posix()
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if any(p in ("docker", "_docker", "podman") for p in parts):
+                            violations.append(f"{rel}:{node.lineno}: forbidden import {alias.name!r}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    parts = mod.split(".")
+                    if any(p in ("docker", "_docker", "podman") for p in parts):
+                        violations.append(f"{rel}:{node.lineno}: forbidden import from {mod!r}")
+                    for alias in node.names:
+                        if alias.name in ("docker", "_docker", "podman"):
+                            violations.append(
+                                f"{rel}:{node.lineno}: forbidden import {alias.name!r} from {mod!r}"
+                            )
+                elif isinstance(node, ast.Call):
+                    func_name = ""
+                    if isinstance(node.func, ast.Name):
+                        func_name = node.func.id
+                    elif isinstance(node.func, ast.Attribute):
+                        func_name = node.func.attr
+                    if func_name not in forbidden_exec_names or not node.args:
+                        continue
+                    first_arg = node.args[0]
+                    cmd_str: str | None = None
+                    if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                        cmd_str = first_arg.value.strip().split()[0] if first_arg.value.strip() else ""
+                    elif isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
+                        head = first_arg.elts[0]
+                        if isinstance(head, ast.Constant) and isinstance(head.value, str):
+                            cmd_str = head.value.strip()
+                    if cmd_str and Path(cmd_str).name.lower() in forbidden_binaries:
+                        violations.append(
+                            f"{rel}:{node.lineno}: invokes forbidden container binary {cmd_str!r}"
+                        )
+
+    assert scanned >= 10, f"expected >= 10 scanned runner/corpus modules, got {scanned}"
+    assert not violations, "INV-6 Docker invocation violations:\n" + "\n".join(violations)

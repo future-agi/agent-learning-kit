@@ -655,7 +655,10 @@ def _write_artifact(
 
 
 def _wait_pending_zero(browser: Any, timeout_seconds: float) -> bool:
-    """Poll ``document.documentElement.getAttribute('data-pending')`` until ``"0"`` (or absent)."""
+    """Poll ``document.documentElement.getAttribute('data-pending')`` until ``"0"`` (or absent).
+
+    Returns ``False`` (unsettled/problem) if evaluating the browser attribute raises an error.
+    """
     eval_fn = getattr(browser, "evaluate_isolated", None)
     if not callable(eval_fn):
         return True
@@ -665,7 +668,7 @@ def _wait_pending_zero(browser: Any, timeout_seconds: float) -> bool:
         try:
             val = eval_fn(expr)
         except Exception:  # noqa: BLE001
-            return True
+            return False
         if val is None or str(val).strip() in ("", "0", "false"):
             return True
         if time.monotonic() >= deadline:
@@ -899,26 +902,49 @@ def capture_document(
                 problem=f"svg_file path {rel_svg!r} escapes workspace",
             )
 
-        # If the desktop app is still running, trigger Escape + Ctrl+S and wait briefly for save.
+        # If the desktop app is still running, trigger Escape + Ctrl+S and wait up to 2.0s for save.
         if (
             exit_status is None
             and desktop is not None
             and callable(getattr(desktop, "execute_action", None))
             and spec.get("trigger_save", True)
         ):
-            before_mtime = svg_path.stat().st_mtime if svg_path.is_file() else None
+            before_stat = svg_path.stat() if svg_path.is_file() else None
+            before_mtime_ns = before_stat.st_mtime_ns if before_stat is not None else None
+            before_size = before_stat.st_size if before_stat is not None else None
             try:
                 desktop.execute_action({"action": "key", "key": "Escape"})
                 desktop.execute_action({"action": "key", "key": "Ctrl+s"})
-            except Exception:  # noqa: BLE001
-                # Best-effort trigger; file existence/mtime check below handles fallback cleanly.
-                before_mtime = None
-            wait_s = float(spec.get("save_wait_seconds", 0.5))
+            except Exception as exc:  # noqa: BLE001
+                return SurfaceArtifacts(
+                    document=None,
+                    files=tuple(files),
+                    root=output,
+                    problem=f"svg save trigger failed: {type(exc).__name__}: {exc}",
+                )
+            wait_s = float(spec.get("save_wait_seconds", DEFAULT_PENDING_TIMEOUT_SECONDS))
             deadline = time.monotonic() + max(0.0, wait_s)
-            while time.monotonic() < deadline:
-                if svg_path.is_file() and svg_path.stat().st_mtime != before_mtime:
+            settled = False
+            while True:
+                if svg_path.is_file():
+                    cur_stat = svg_path.stat()
+                    if (
+                        before_mtime_ns is None
+                        or cur_stat.st_mtime_ns != before_mtime_ns
+                        or cur_stat.st_size != before_size
+                    ):
+                        settled = True
+                        break
+                if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
+            if not settled:
+                return SurfaceArtifacts(
+                    document=None,
+                    files=tuple(files),
+                    root=output,
+                    problem=f"svg save did not settle after {wait_s:g}s",
+                )
 
         if not svg_path.is_file():
             # Agent deleted the file or never saved -> measured as empty document.

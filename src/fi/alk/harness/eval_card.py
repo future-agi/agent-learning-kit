@@ -47,18 +47,41 @@ def _ungraded_code(record: Mapping[str, Any]) -> str:
 
 
 def _extract_graded_score(record: Mapping[str, Any]) -> float | None:
-    """Return numeric reward/score for a graded episode, or ``None`` if ungraded."""
-    if record.get("usable") is False or record.get("measured") is False:
+    """Return numeric reward/score for a graded episode, or ``None`` if ungraded (INV-1)."""
+    if (
+        record.get("usable") is False
+        or record.get("measured") is False
+        or record.get("graded") is False
+    ):
         return None
     status = str(record.get("status") or "").strip().lower()
-    if status in ("unmeasured", "errored", "aborted", "cancelled", "canceled", "unavailable"):
+    if status in (
+        "unmeasured",
+        "ungraded",
+        "errored",
+        "aborted",
+        "cancelled",
+        "canceled",
+        "unavailable",
+        "dropped",
+    ):
         return None
+    grading_status = str(record.get("grading_status") or "").strip().lower()
+    if grading_status and grading_status != "graded":
+        return None
+
+    has_numeric_key = "reward" in record or "score" in record
     for key in ("reward", "score"):
         val = record.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
             return float(val)
+    if has_numeric_key:
+        # Explicit reward=None / score=None / NaN is ALWAYS ungraded (never coerced to 0.0 via passed=False).
+        return None
+
     if isinstance(record.get("passed"), bool):
-        return 1.0 if record["passed"] else 0.0
+        if grading_status == "graded" or record.get("graded") is True or status in ("passed", "failed"):
+            return 1.0 if record["passed"] else 0.0
     return None
 
 
@@ -83,8 +106,13 @@ def summarize_episodes(
 
     graded_n = len(graded_scores)
     total_planned = int(planned) if planned is not None else (graded_n + sum(ungraded_counts.values()))
-    mean = round(sum(graded_scores) / graded_n, 4) if graded_n > 0 else 0.0
-    lo, hi = wilson_ci95(mean, graded_n)
+    if graded_n > 0:
+        mean: float | None = round(sum(graded_scores) / graded_n, 4)
+        lo, hi = wilson_ci95(mean, graded_n)
+        ci95: list[float] | None = [lo, hi]
+    else:
+        mean = None
+        ci95 = None
     coverage_rate = round((graded_n / total_planned), 4) if total_planned > 0 else 0.0
     complete = total_planned > 0 and coverage_rate >= MIN_COMPLETE_COVERAGE
 
@@ -92,7 +120,7 @@ def summarize_episodes(
         "name": str(model_name),
         "runs": graded_n,
         "mean": mean,
-        "ci95": [lo, hi],
+        "ci95": ci95,
     }
     coverage = {
         "planned": total_planned,
@@ -180,16 +208,24 @@ def build_eval_card(
         elif eval_planned > eval_graded:
             ungraded_map = {"ungraded": eval_planned - eval_graded}
 
-        if evaluation.get("mean_reward") is not None:
-            mean = round(float(evaluation["mean_reward"]), 4)
-        elif evaluation.get("pass_rate") is not None:
-            mean = round(float(evaluation["pass_rate"]), 4)
-        elif evaluation.get("passed") is not None and eval_graded > 0:
-            mean = round(float(evaluation["passed"]) / float(eval_graded), 4)
+        if eval_graded <= 0:
+            mean = None
+            ci95 = None
         else:
-            mean = 0.0
+            if evaluation.get("mean_reward") is not None:
+                mean = round(float(evaluation["mean_reward"]), 4)
+            elif evaluation.get("pass_rate") is not None:
+                mean = round(float(evaluation["pass_rate"]), 4)
+            elif evaluation.get("passed") is not None:
+                mean = round(float(evaluation["passed"]) / float(eval_graded), 4)
+            else:
+                mean = None
+            if mean is not None:
+                lo, hi = wilson_ci95(mean, eval_graded)
+                ci95 = [lo, hi]
+            else:
+                ci95 = None
 
-        lo, hi = wilson_ci95(mean, eval_graded)
         coverage_rate = round((eval_graded / eval_planned), 4) if eval_planned > 0 else 0.0
         complete = eval_planned > 0 and coverage_rate >= MIN_COMPLETE_COVERAGE
         coverage = {
@@ -208,7 +244,7 @@ def build_eval_card(
                 "name": m_name,
                 "runs": eval_graded,
                 "mean": mean,
-                "ci95": [lo, hi],
+                "ci95": ci95,
             }
         )
         if not environment_digest and evaluation.get("environment_digest"):
@@ -287,12 +323,16 @@ def render_eval_card_markdown(card: Mapping[str, Any]) -> str:
     for row in card.get("models") or ():
         if not isinstance(row, Mapping):
             continue
-        ci = row.get("ci95") or [0.0, 0.0]
-        lo = float(ci[0]) if len(ci) >= 1 else 0.0
-        hi = float(ci[1]) if len(ci) >= 2 else 0.0
+        mean_val = row.get("mean")
+        ci = row.get("ci95")
+        mean_str = f"{float(mean_val):.4f}" if isinstance(mean_val, (int, float)) else "N/A"
+        if isinstance(ci, Sequence) and len(ci) >= 2 and all(isinstance(v, (int, float)) for v in ci[:2]):
+            ci_str = f"[{float(ci[0]):.4f}, {float(ci[1]):.4f}]"
+        else:
+            ci_str = "N/A"
         lines.append(
             f"| `{row.get('name', '')}` | {int(row.get('runs') or 0)} | "
-            f"{float(row.get('mean') or 0.0):.4f} | [{lo:.4f}, {hi:.4f}] |"
+            f"{mean_str} | {ci_str} |"
         )
     lines.append("")
 

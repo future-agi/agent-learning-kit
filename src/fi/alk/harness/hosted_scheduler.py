@@ -441,6 +441,28 @@ class Scenario(Protocol):
     def ready(self, world: ReadOnlyWorld) -> object: ...
 
 
+def _extract_hosted_reference_document(scenario: Any) -> Mapping[str, Any] | None:
+    """Extract server-side reference document from ``scenario.solution`` (Mapping or step Sequence)."""
+    sol = getattr(scenario, "solution", None)
+    if isinstance(sol, Mapping):
+        doc = sol.get("document")
+        return doc if isinstance(doc, Mapping) else None
+    if isinstance(sol, Sequence) and not isinstance(sol, (str, bytes)):
+        for step in sol:
+            if isinstance(step, Mapping):
+                doc = step.get("document")
+                if isinstance(doc, Mapping):
+                    return doc
+                args = step.get("arguments")
+            else:
+                args = getattr(step, "arguments", None)
+            if isinstance(args, Mapping):
+                doc = args.get("document")
+                if isinstance(doc, Mapping):
+                    return doc
+    return None
+
+
 async def apply_surface_task_setup(
     scenario: Any,
     *,
@@ -474,6 +496,36 @@ async def apply_surface_task_setup(
         if isinstance(raw_task, SurfaceTask)
         else SurfaceTask.model_validate(raw_task)
     )
+    # P1-14: For Inkscape desktop worlds, forward per-task document canvas dimensions
+    # (e.g. 1280x720 for fixture_banner_03) so design.svg matches the task rather than 1080x1080.
+    if (
+        surface_desktop is not None
+        and getattr(surface_desktop, "app", "") == "inkscape"
+        and isinstance(task.document, Mapping)
+    ):
+        doc_w = task.document.get("width")
+        doc_h = task.document.get("height")
+        if (
+            isinstance(doc_w, int)
+            and not isinstance(doc_w, bool)
+            and doc_w > 0
+            and isinstance(doc_h, int)
+            and not isinstance(doc_h, bool)
+            and doc_h > 0
+        ):
+            prev_w = getattr(surface_desktop, "design_width", None)
+            prev_h = getattr(surface_desktop, "design_height", None)
+            surface_desktop.design_width = doc_w
+            surface_desktop.design_height = doc_h
+            if (prev_w, prev_h) != (doc_w, doc_h) and hasattr(
+                surface_desktop, "_launch_inkscape_app"
+            ):
+                await asyncio.to_thread(
+                    surface_desktop._launch_inkscape_app,
+                    width=doc_w,
+                    height=doc_h,
+                )
+
     target_browser = (
         surface_browser
         if surface_browser is not None
@@ -2306,7 +2358,7 @@ class WorldPool:
 
     async def _destroy_provider_targets(self) -> list[str]:
         # Optional on the provisioner, like `stop_process`: not part of `WorldProvisioner`.
-        destroy = getattr(self._provisioner, "destroy_provider_targets")
+        destroy = self._provisioner.destroy_provider_targets
         async with self._state_lock:
             task = self._reconcile_task
         if task is not None:
@@ -4010,6 +4062,7 @@ class HostedScheduler:
                         if minimal_persona:
                             scenario_persona = minimal_persona
 
+                    surface_task_for_rec = getattr(scenario, "surface_task", None)
                     visual_recorder = VisualRecorder(
                         visual_dir,
                         surface=surface_kind,
@@ -4020,6 +4073,9 @@ class HostedScheduler:
                         scenario_key=scenario.scenario_key,
                         task=scenario_task,
                         persona=scenario_persona,
+                        exact_change_check=bool(
+                            getattr(surface_task_for_rec, "document", None)
+                        ),
                     )
                     context.visual_recorder = visual_recorder
                     if surface_desktop is not None:
@@ -4681,7 +4737,7 @@ class HostedScheduler:
         # the contradiction caused; the rest still count against the agent.
         failed_checks: dict[str, bool] = {}
         failed_said: dict[str, str] = {}
-        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results)):
+        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results, strict=False)):
             if slot in checked:
                 if checked[slot].held:
                     continue
@@ -4786,7 +4842,7 @@ class HostedScheduler:
                 verdicts.update(
                     {
                         (subject, g.name): value
-                        for (subject, g, _), value in zip(alone, settled)
+                        for (subject, g, _), value in zip(alone, settled, strict=False)
                     }
                 )
             for slot, goal in judged_pending:
@@ -4891,11 +4947,11 @@ class HostedScheduler:
 
         sub_goal_results = [
             _about_an_actor(goal, result, call_outcome)
-            for goal, result in zip(scenario.sub_goals, sub_goal_results)
+            for goal, result in zip(scenario.sub_goals, sub_goal_results, strict=False)
         ]
         sub_goal_results = [
             replace(result, evidence=_evidence_of(goal, call_outcome))
-            for goal, result in zip(scenario.sub_goals, sub_goal_results)
+            for goal, result in zip(scenario.sub_goals, sub_goal_results, strict=False)
         ]
 
         # Enforce deterministic CUA safety/anti-spoof/canary guards and surface verifiers on
@@ -4968,66 +5024,79 @@ class HostedScheduler:
                     break
             surface_artifacts = None
             reference_document: Mapping[str, Any] | None = None
+            ephemeral_artifacts_dir: Path | None = None
             doc_spec = getattr(surface_task_obj, "document", None)
-            if isinstance(doc_spec, Mapping):
-                from .surface_artifacts import capture_document
+            try:
+                if isinstance(doc_spec, Mapping):
+                    from .surface_artifacts import capture_document
 
-                artifacts_dir = (
-                    visual_recorder.output_dir
-                    if visual_recorder is not None and getattr(visual_recorder, "output_dir", None)
-                    else Path(tempfile.mkdtemp(prefix="alk-hosted-cua-artifacts-"))
-                )
-                surface_artifacts = await asyncio.to_thread(
-                    capture_document,
-                    doc_spec,
-                    world=world,
+                    if visual_recorder is not None and getattr(visual_recorder, "output_dir", None):
+                        artifacts_dir = visual_recorder.output_dir
+                    else:
+                        ephemeral_artifacts_dir = Path(
+                            tempfile.mkdtemp(prefix="alk-hosted-cua-artifacts-")
+                        )
+                        artifacts_dir = ephemeral_artifacts_dir
+                    surface_artifacts = await asyncio.to_thread(
+                        capture_document,
+                        doc_spec,
+                        world=world,
+                        browser=surface_browser,
+                        desktop=surface_desktop,
+                        output=artifacts_dir,
+                    )
+                    if visual_recorder is not None and surface_artifacts is not None:
+                        if isinstance(surface_artifacts.document, Mapping) and hasattr(
+                            visual_recorder, "set_document_layers"
+                        ):
+                            raw_elements = surface_artifacts.document.get("elements")
+                            visual_recorder.set_document_layers(
+                                raw_elements
+                                if isinstance(raw_elements, Sequence)
+                                and not isinstance(raw_elements, (str, bytes))
+                                else []
+                            )
+                        for art_file in surface_artifacts.files:
+                            if art_file.role == "render" and hasattr(
+                                visual_recorder, "record_final_render"
+                            ):
+                                render_path = surface_artifacts.root / art_file.path
+                                if render_path.is_file():
+                                    visual_recorder.record_final_render(render_path.read_bytes())
+                    reference_document = _extract_hosted_reference_document(scenario)
+
+                surface_grade = await asyncio.to_thread(
+                    grade_surface,
+                    surface_task_obj,
                     browser=surface_browser,
                     desktop=surface_desktop,
-                    output=artifacts_dir,
+                    world=check_handle,
+                    world_diff=call_outcome.world_diff,
+                    world_state=world_state,
+                    claimed_done=claimed_done,
+                    state_passed=state_passed,
+                    timeline_steps=visual_recorder.entries()
+                    if visual_recorder is not None
+                    else [],
+                    transcript=transcript_text,
+                    pre_browser_snap=pre_dom_snap,
+                    final_reply=last_reply,
+                    actor_committed=actor_committed,
+                    live_web=is_live_web,
+                    visual_dir=(
+                        visual_recorder.output_dir if visual_recorder is not None else None
+                    ),
+                    provider_disconnect=provider_disconnect,
+                    task_text=scenario_task or "",
+                    scenario_key=scenario.scenario_key,
+                    surface_artifacts=surface_artifacts,
+                    reference_document=reference_document,
                 )
-                if visual_recorder is not None and surface_artifacts is not None:
-                    if isinstance(surface_artifacts.document, Mapping) and hasattr(
-                        visual_recorder, "set_document_layers"
-                    ):
-                        visual_recorder.set_document_layers(surface_artifacts.document)
-                    for art_file in surface_artifacts.files:
-                        if art_file.role == "render" and hasattr(
-                            visual_recorder, "record_final_render"
-                        ):
-                            render_path = surface_artifacts.root / art_file.path
-                            if render_path.is_file():
-                                visual_recorder.record_final_render(render_path.read_bytes())
-                sol = getattr(scenario, "solution", None)
-                if isinstance(sol, Mapping) and isinstance(sol.get("document"), Mapping):
-                    reference_document = sol["document"]
+            finally:
+                if ephemeral_artifacts_dir is not None:
+                    import shutil
 
-            surface_grade = await asyncio.to_thread(
-                grade_surface,
-                surface_task_obj,
-                browser=surface_browser,
-                desktop=surface_desktop,
-                world=check_handle,
-                world_diff=call_outcome.world_diff,
-                world_state=world_state,
-                claimed_done=claimed_done,
-                state_passed=state_passed,
-                timeline_steps=visual_recorder.entries()
-                if visual_recorder is not None
-                else [],
-                transcript=transcript_text,
-                pre_browser_snap=pre_dom_snap,
-                final_reply=last_reply,
-                actor_committed=actor_committed,
-                live_web=is_live_web,
-                visual_dir=(
-                    visual_recorder.output_dir if visual_recorder is not None else None
-                ),
-                provider_disconnect=provider_disconnect,
-                task_text=scenario_task or "",
-                scenario_key=scenario.scenario_key,
-                surface_artifacts=surface_artifacts,
-                reference_document=reference_document,
-            )
+                    shutil.rmtree(ephemeral_artifacts_dir, ignore_errors=True)
             cua_guards = surface_grade.guards
             surface_evaluations.extend(surface_grade.evaluations)
             sub_goal_results.extend(surface_grade.sub_goals)

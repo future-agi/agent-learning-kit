@@ -120,7 +120,7 @@ def _write_fleurs_parquet(root: Path, *, rows_per_lang: int = 4) -> Path:
     records: list[dict[str, Any]] = []
     doc_counter = 100
     for split in ("train", "validation", "test"):
-        for i in range(rows_per_lang):
+        for _i in range(rows_per_lang):
             doc_id = str(doc_counter)
             doc_counter += 1
             for lang in langs:
@@ -929,9 +929,480 @@ def test_license_allowlist_and_nayana_byo_only_compliance(tmp_path: Path) -> Non
         load_corpus_suite(byo_suite, verify_hosted_license=True)
     assert load_exc.value.code == "corpus_license_not_hostable"
 
-    # Repo compliance guard: ZERO Nayana manifests, fixtures, or data files exist in repo!
+    # Repo compliance guard (P2-C6): scan BOTH filenames AND file contents across shipped
+    # fixtures/manifests/data for Nayana or non-commercial (CC-BY-NC) corpus releases!
     repo_root = Path(__file__).resolve().parents[2]
+    skip_dirs = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
     for path in repo_root.rglob("*nayana*"):
-        if ".git" in path.parts or ".venv" in path.parts or "__pycache__" in path.parts:
+        if any(part in skip_dirs for part in path.parts):
             continue
         assert path.name == "nayana_ocr.py", f"unexpected Nayana file in repo: {path}"
+
+    # Scan all shipped JSON/YAML/TOML/MD/SQL/Parquet manifests & fixtures for CC-BY-NC corpus data.
+    # (Code files implementing the license allowlist itself are excluded.)
+    allowed_nc_files = {
+        "manifest.py",
+        "nayana_ocr.py",
+        "test_track_c_corpora.py",
+    }
+    for root_dir in (repo_root / "src", repo_root / "tests", repo_root / "fixtures"):
+        if not root_dir.exists():
+            continue
+        for path in root_dir.rglob("*"):
+            if not path.is_file() or any(part in skip_dirs for part in path.parts):
+                continue
+            if path.name in allowed_nc_files:
+                continue
+            if path.suffix.lower() in {".json", ".yaml", ".yml", ".toml", ".txt", ".csv"}:
+                content = path.read_text(encoding="utf-8", errors="ignore")
+                assert "CC-BY-NC" not in content.upper(), (
+                    f"unexpected non-commercial CC-BY-NC license reference in shipped file: {path}"
+                )
+                assert "nayana" not in content.lower(), (
+                    f"unexpected Nayana dataset reference in shipped fixture/manifest: {path}"
+                )
+
+
+def test_p0_4_streaming_rejects_oversized_200_and_206_before_buffering(tmp_path: Path) -> None:
+    """P0-4 + P2-C5: streaming fetch refuses 64 MiB HTTP 200 and oversized 206 BEFORE buffering >64 KiB."""
+    import gzip
+    import hashlib
+    import time
+
+    import httpx
+
+    from fi.alk.harness.corpora.manifest import IndexShard
+    from fi.alk.harness.corpora.storage import (
+        ShardDiskCache,
+        _default_http_fetch,
+        fetch_shard_bytes,
+    )
+
+    public_resolver = lambda _h, _p: ["93.184.216.34"]  # noqa: E731
+    total_stream_bytes = 64 * 1024 * 1024  # 64 MiB
+
+    class _Counting64MiBStream(httpx.SyncByteStream):
+        def __init__(self, chunk_size: int = 8192) -> None:
+            self.bytes_yielded = 0
+            self._chunk_size = chunk_size
+
+        def __iter__(self):
+            remaining = total_stream_bytes
+            chunk = b"X" * self._chunk_size
+            while remaining > 0:
+                n = min(self._chunk_size, remaining)
+                self.bytes_yielded += n
+                remaining -= n
+                yield chunk[:n]
+
+    # 1. HTTP 200 with 64 MiB streaming body MUST be refused BEFORE reading a single byte!
+    stream_200 = _Counting64MiBStream()
+
+    class _Transport200(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={}, stream=stream_200, request=request)
+
+    with pytest.raises(CorpusUnavailable):
+        _default_http_fetch(
+            "https://storage.example.com/big.parquet",
+            {"Range": "bytes=0-15"},
+            expected_status=206,
+            expected_content_range=(0, 15, total_stream_bytes),
+            max_bytes=16,
+            resolver=public_resolver,
+            transport_factory=lambda _pinned: _Transport200(),
+        )
+    assert stream_200.bytes_yielded == 0
+
+    # 2. HTTP 206 with valid Content-Range but no Content-Length and a 64 MiB body MUST abort <= 64 KiB!
+    stream_oversized_206 = _Counting64MiBStream(chunk_size=8192)
+
+    class _TransportOversized206(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={"Content-Range": f"bytes 0-15/{total_stream_bytes}"},
+                stream=stream_oversized_206,
+                request=request,
+            )
+
+    with pytest.raises(CorpusUnavailable, match="byte limit"):
+        _default_http_fetch(
+            "https://storage.example.com/big.parquet",
+            {"Range": "bytes=0-15"},
+            expected_status=206,
+            expected_content_range=(0, 15, total_stream_bytes),
+            max_bytes=16,
+            resolver=public_resolver,
+            transport_factory=lambda _pinned: _TransportOversized206(),
+        )
+    assert stream_oversized_206.bytes_yielded <= 65536
+
+    # 3. HTTP 206 with oversized Content-Length header MUST abort BEFORE reading any bytes!
+    stream_cl = _Counting64MiBStream()
+
+    class _TransportOversizedCL(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Range": f"bytes 0-15/{total_stream_bytes}",
+                    "Content-Length": str(total_stream_bytes),
+                },
+                stream=stream_cl,
+                request=request,
+            )
+
+    with pytest.raises(CorpusUnavailable, match="byte limit"):
+        _default_http_fetch(
+            "https://storage.example.com/big.parquet",
+            {"Range": "bytes=0-15"},
+            expected_status=206,
+            expected_content_range=(0, 15, total_stream_bytes),
+            max_bytes=16,
+            resolver=public_resolver,
+            transport_factory=lambda _pinned: _TransportOversizedCL(),
+        )
+    assert stream_cl.bytes_yielded == 0
+
+    # 4. RangeFile.read(-1) is capped at max_read_bytes (default 64 MiB).
+    seen_ranges: list[str] = []
+
+    def _cap_fetcher(_u: str, hdrs: dict[str, str]) -> RangeResponse:
+        seen_ranges.append(hdrs["Range"])
+        return RangeResponse(
+            status=206,
+            headers={"Content-Range": "bytes 0-31/1000"},
+            body=b"A" * 32,
+        )
+
+    rf_cap = RangeFile(
+        "https://storage.example.com/big.parquet",
+        size=1000,
+        fetcher=_cap_fetcher,
+        resolver=public_resolver,
+        max_read_bytes=32,
+    )
+    assert len(rf_cap.read(-1)) == 32
+    assert seen_ranges == ["bytes=0-31"]
+
+    # 5. Overall request deadline stops a slow-drip server cleanly.
+    class _SlowDripStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(100):
+                time.sleep(0.03)
+                yield b"a"
+
+    class _SlowTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={"Content-Range": "bytes 0-99/100"},
+                stream=_SlowDripStream(),
+                request=request,
+            )
+
+    with pytest.raises(CorpusUnavailable, match="timed out"):
+        _default_http_fetch(
+            "https://storage.example.com/slow.parquet",
+            {"Range": "bytes=0-99"},
+            expected_status=206,
+            expected_content_range=(0, 99, 100),
+            max_bytes=100,
+            deadline_seconds=0.06,
+            resolver=public_resolver,
+            transport_factory=lambda _pinned: _SlowTransport(),
+        )
+
+    # 6. fetch_shard_bytes refuses shard exceeding max_shard_bytes; ShardDiskCache bounds gzip bomb.
+    bomb_raw = b"\x00" * (2 * 1024 * 1024)  # 2 MiB uncompressed
+    bomb_gz = gzip.compress(bomb_raw, compresslevel=9)
+    bomb_sha = hashlib.sha256(bomb_gz).hexdigest()
+    shard = IndexShard(
+        group=0, first=0, count=1, path="shards/bomb.sqlite.gz", size=len(bomb_gz), sha256=bomb_sha
+    )
+    with pytest.raises(CorpusUnavailable, match="byte limit"):
+        fetch_shard_bytes(
+            CorpusAccess(base_url="https://storage.example.com"),
+            shard,
+            max_shard_bytes=len(bomb_gz) - 1,
+            resolver=public_resolver,
+        )
+    disk_cache = ShardDiskCache(tmp_path / "shard_cache", max_uncompressed_bytes=64 * 1024)
+    with pytest.raises(CorpusUnavailable, match="uncompressed"):
+        disk_cache.get_or_load(shard, lambda: bomb_gz)
+
+
+def test_p1_9_p1_10_ssrf_cgnat_ip_pinning_and_cross_host_header_strip() -> None:
+    """P1-9 + P1-10 + P2-C5: CGNAT blocked, DNS rebinding pinned to first IP, custom headers stripped."""
+    import httpx
+
+    from fi.alk.harness.corpora.storage import _default_http_fetch
+
+    # P1-10: CGNAT 100.64.0.0/10 (including Alibaba metadata 100.100.100.200) and multicast blocked!
+    for bad in (
+        "https://100.100.100.200/latest/meta-data",
+        "https://100.64.0.1/internal",
+        "https://224.0.0.1/mcast",
+        "https://[::ffff:100.100.100.200]/mapped",
+    ):
+        with pytest.raises(CorpusUnavailable):
+            validate_remote_url(bad)
+
+    with pytest.raises(CorpusUnavailable):
+        validate_remote_url(
+            "https://cgnat.example.com/obj",
+            resolver=lambda _h, _p: ["100.100.100.200"],
+        )
+
+    # P1-9: Rebinding resolver (call 1 -> public IP, call 2 -> 127.0.0.1):
+    # _default_http_fetch MUST resolve only ONCE and pin that exact public IP on the transport!
+    resolve_calls = 0
+
+    def _rebinding_resolver(_host: str, _port: int) -> list[str]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return ["93.184.216.34"] if resolve_calls == 1 else ["127.0.0.1"]
+
+    pinned_seen: list[dict[tuple[str, int], str]] = []
+
+    class _RecordingTransport(httpx.BaseTransport):
+        def __init__(self, pinned_map: dict[tuple[str, int], str]) -> None:
+            pinned_seen.append(dict(pinned_map))
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={"Content-Range": "bytes 0-3/4"},
+                content=b"ABCD",
+                request=request,
+            )
+
+    resp = _default_http_fetch(
+        "https://rebind.example.com/data.parquet",
+        {"Range": "bytes=0-3"},
+        expected_status=206,
+        expected_content_range=(0, 3, 4),
+        max_bytes=4,
+        resolver=_rebinding_resolver,
+        transport_factory=lambda pinned: _RecordingTransport(dict(pinned)),
+    )
+    assert resp.body == b"ABCD"
+    assert resolve_calls == 1
+    assert pinned_seen == [{("rebind.example.com", 443): "93.184.216.34"}]
+
+    # P2-C5: Cross-host redirect strips ALL custom auth/access headers (not just Authorization)
+    # and validates + pins the redirect target!
+    seen_req_headers: list[tuple[str, dict[str, str]]] = []
+    hop_pins: list[dict[tuple[str, int], str]] = []
+
+    class _RedirectTransport(httpx.BaseTransport):
+        def __init__(self, pinned_map: dict[tuple[str, int], str]) -> None:
+            hop_pins.append(dict(pinned_map))
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seen_req_headers.append((request.url.host, {k.lower(): v for k, v in request.headers.items()}))
+            if request.url.host == "hub.example.com":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://cdn.other-host.example/object.parquet"},
+                    request=request,
+                )
+            return httpx.Response(
+                206,
+                headers={"Content-Range": "bytes 0-3/4"},
+                content=b"WXYZ",
+                request=request,
+            )
+
+    redir_resp = _default_http_fetch(
+        "https://hub.example.com/file.parquet",
+        {
+            "Range": "bytes=0-3",
+            "Authorization": "Bearer TOPSECRET",
+            "X-Api-Key": "KEY_SECRET",
+            "Cookie": "session=SECRET",
+            "X-Custom-Token": "CUSTOM_SECRET",
+        },
+        expected_status=206,
+        expected_content_range=(0, 3, 4),
+        max_bytes=4,
+        resolver=lambda h, _p: ["93.184.216.34"] if h == "hub.example.com" else ["93.184.216.35"],
+        transport_factory=lambda pinned: _RedirectTransport(dict(pinned)),
+    )
+    assert redir_resp.body == b"WXYZ"
+    assert len(seen_req_headers) == 2
+    assert seen_req_headers[0][0] == "hub.example.com"
+    assert seen_req_headers[1][0] == "cdn.other-host.example"
+    cdn_hdrs = seen_req_headers[1][1]
+    assert cdn_hdrs.get("range") == "bytes=0-3"
+    for secret_hdr in ("authorization", "x-api-key", "cookie", "x-custom-token"):
+        assert secret_hdr not in cdn_hdrs
+    assert hop_pins == [
+        {("hub.example.com", 443): "93.184.216.34"},
+        {("cdn.other-host.example", 443): "93.184.216.35"},
+    ]
+
+    # Cross-host redirect to private/CGNAT IP MUST be blocked!
+    with pytest.raises(CorpusUnavailable):
+        _default_http_fetch(
+            "https://hub.example.com/file.parquet",
+            {"Range": "bytes=0-3"},
+            expected_status=206,
+            resolver=lambda h, _p: ["93.184.216.34"] if h == "hub.example.com" else ["100.100.100.200"],
+            transport_factory=lambda pinned: _RedirectTransport(dict(pinned)),
+        )
+
+
+def test_p0_5_pil_decompression_bomb_rejected_from_header_without_mutating_global() -> None:
+    """P0-5: 30000x30000 PNG bomb rejected from header in <50ms without mutating Image.MAX_IMAGE_PIXELS."""
+    import time
+    import zlib
+
+    from PIL import Image
+    from pydantic import ValidationError
+
+    def _make_png_bomb(w: int, h: int) -> bytes:
+        def _chunk(ctype: bytes, data: bytes) -> bytes:
+            body = ctype + data
+            return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        idat = zlib.compress(b"\x00" * 32)
+        return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+    orig_max = Image.MAX_IMAGE_PIXELS
+    bomb_30k = _make_png_bomb(30_000, 30_000)
+    policy = RenderPolicy(max_source_megapixels=50.0, max_page_megapixels=4.0)
+
+    t0 = time.monotonic()
+    with pytest.raises(TaskUnavailable, match="max_source_megapixels"):
+        render_page(bomb_30k, policy)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"bomb header rejection took {elapsed_ms:.1f}ms (must be <50ms)"
+    assert Image.MAX_IMAGE_PIXELS == orig_max
+
+    # Also test an image below PIL's default bomb threshold (10000x10000 = 100 MP) rejected by policy
+    # BEFORE img.load() is called!
+    bomb_10k = _make_png_bomb(10_000, 10_000)
+    t1 = time.monotonic()
+    with pytest.raises(TaskUnavailable, match="max_source_megapixels"):
+        render_crop(bomb_10k, [0, 0, 100, 100], policy)
+    assert (time.monotonic() - t1) * 1000.0 < 50.0
+    assert Image.MAX_IMAGE_PIXELS == orig_max
+
+    # RenderPolicy.max_source_megapixels has hard upper bound <= 100.0.
+    with pytest.raises(ValidationError):
+        RenderPolicy(max_source_megapixels=100.1)
+
+
+def test_p2_c2_wav_duplicate_fmt_chunk_rejected() -> None:
+    """P2-C2: WAV with duplicate fmt chunks is rejected by both render_audio and parse_wav_mono_float32."""
+    from fi.alk.media import MediaError
+
+    fmt1 = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 16000, 32000, 2, 16)
+    fmt2 = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 2, 48000, 192000, 4, 16)
+    pcm = np.zeros(16000, dtype="<i2").tobytes()
+    data_chunk = struct.pack("<4sI", b"data", len(pcm)) + pcm
+    riff_size = 4 + len(fmt1) + len(fmt2) + len(data_chunk)
+    dup_wav = struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE") + fmt1 + fmt2 + data_chunk
+
+    with pytest.raises(TaskUnavailable, match="duplicate fmt"):
+        render_audio(dup_wav, RenderPolicy())
+    with pytest.raises(MediaError, match="duplicate fmt"):
+        parse_wav_mono_float32(dup_wav)
+
+
+def test_p2_c3_exact_match_malformed_boxes_and_none_text_reference_ungraded() -> None:
+    """P2-C3: malformed boxes ref -> ERRORED (ungraded), None text ref + empty answer -> ERRORED."""
+    bad_boxes_rec = PredictionRecord(
+        task="t1", family="ocr", language="en", script=None,
+        answer="[[0,0,1,1]]", kind="boxes", reference="{not-valid-json",
+    )
+    dec_boxes = exact_match(bad_boxes_rec)
+    assert dec_boxes.status == Status.ERRORED
+
+    none_boxes_rec = PredictionRecord(
+        task="t2", family="ocr", language="en", script=None,
+        answer="[]", kind="boxes", reference=None,
+    )
+    assert exact_match(none_boxes_rec).status == Status.ERRORED
+
+    none_text_rec = PredictionRecord(
+        task="t3", family="transcription", language="en", script=None,
+        answer="", kind="text", reference=None,
+    )
+    assert exact_match(none_text_rec).status == Status.ERRORED
+
+
+def test_p2_c4_render_cache_hit_preserves_image_size(tmp_path: Path) -> None:
+    """P2-C4: second open_episode hitting RenderCache preserves door.image_size."""
+    from fi.alk.harness.corpora.render import RenderCache
+
+    src_dir = tmp_path / "sarvam_src"
+    src_dir.mkdir()
+    img_bytes = _make_jpeg_with_gps_exif(240, 160)
+    rows = [
+        {
+            "row_key": f"sv-r-{i}",
+            "page_id": f"sv-doc-{i}_p001",
+            "document_id": f"sv-doc-{i}",
+            "language": "en",
+            "text": f"text {i}",
+            "box": [10.0, 10.0, 110.0, 90.0],
+            "region_id": "0",
+            "image": img_bytes,
+        }
+        for i in range(40)
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), src_dir / "sarvam.parquet")
+    adapter = get_adapter("sarvam_ocr")
+    idx_dir = tmp_path / "sv_idx"
+    rep = index_corpus(adapter, src_dir, idx_dir)
+    blind, _ = select_blind_handles(
+        rep.document, index_dir=idx_dir, source_root=src_dir, adapter=adapter, max_blind=4
+    )
+    bundle_dir = tmp_path / "sv_bundle"
+    assert (
+        corpora_cli_main(
+            [
+                "seal",
+                "--index-dir",
+                str(idx_dir),
+                "--root",
+                str(src_dir),
+                "--out",
+                str(bundle_dir),
+                "--name",
+                "sarvam_cache_test",
+            ]
+        )
+        == 0
+    )
+    env_dir = bundle_dir / "environment"
+    suite_dir = bundle_dir / "suite"
+    combined = tmp_path / "sv_combined"
+    combined.mkdir()
+    (combined / "sarvam.parquet").write_bytes((src_dir / "sarvam.parquet").read_bytes())
+    (combined / "shards").mkdir()
+    for p in (idx_dir / "shards").glob("*.sqlite.gz"):
+        (combined / "shards" / p.name).write_bytes(p.read_bytes())
+
+    cache = RenderCache()
+    releases = CorpusReleases(
+        [(env_dir, suite_dir)],
+        access=CorpusAccess(root=combined),
+        render_cache=cache,
+        verify_hosted_license=True,
+    )
+    try:
+        ep1 = releases.open_episode("sarvam_cache_test", split="test", index=0, task=None)
+        ep2 = releases.open_episode("sarvam_cache_test", split="test", index=0, task=None)
+        try:
+            assert ep1.door.image_size is not None
+            assert ep2.door.image_size == ep1.door.image_size
+        finally:
+            ep1.release()
+            ep2.release()
+    finally:
+        releases.close()

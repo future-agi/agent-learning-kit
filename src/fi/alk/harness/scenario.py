@@ -487,10 +487,12 @@ class SurfaceTask(BaseModel):
         if (
             not cleaned
             or cleaned in (".", "..")
+            or cleaned.startswith(".")
             or any(ch in cleaned for ch in ("/", "\\", "\0"))
+            or not cleaned.lower().endswith(".png")
         ):
             raise ValueError(
-                f"surface_task.reference_image {value!r} must be a plain filename"
+                f"surface_task.reference_image {value!r} must be a plain .png filename"
             )
         return cleaned
 
@@ -1913,7 +1915,7 @@ def _predictable(code: str) -> bool:
         return code in _WEAK_CODES
     if len(set(code)) <= 2:
         return True
-    steps = {ord(later) - ord(earlier) for earlier, later in zip(code, code[1:])}
+    steps = {ord(later) - ord(earlier) for earlier, later in zip(code, code[1:], strict=False)}
     if steps in ({1}, {-1}):
         return True
     return code in _WEAK_CODES
@@ -1964,7 +1966,7 @@ def planted_secret_problems(scenario: Scenario) -> list[str]:
 
     written = scenario.model_dump_json().encode()
     found = [
-        name for name, pattern in zip(_PATTERN_NAMES, SECRET_CONTENT_PATTERNS) if pattern.search(written)
+        name for name, pattern in zip(_PATTERN_NAMES, SECRET_CONTENT_PATTERNS, strict=False) if pattern.search(written)
     ]
     if not found:
         return []
@@ -2313,7 +2315,7 @@ def keyword_problems(scenarios: list[Scenario]) -> list[str]:
             "note, not a filter"
         )
 
-    crowded = [one.name for one, words in zip(scenarios, used) if len(set(words)) > 5]
+    crowded = [one.name for one, words in zip(scenarios, used, strict=False) if len(set(words)) > 5]
     if crowded:
         problems.append("more than 5 keywords on: " + ", ".join(sorted(crowded)[:5]))
     return problems
