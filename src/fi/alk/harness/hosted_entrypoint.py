@@ -3616,16 +3616,26 @@ async def run_job(
 def _all_errored_failure(result: RunResult) -> dict[str, Any] | None:
     """Return a FAILED terminal payload when every receipt in ``result`` errored.
 
-    Takes the first receipt's ``domain``/``code``/``message``, falling back to
-    ``infrastructure`` / ``all_trials_errored`` when no receipt carries a failure.
+    Takes the ``domain``/``code``/``message`` of the first receipt failure in the environment or agent domain,
+    else of the first failure (as the scheduler's own abort prefers them over infrastructure, so the job's domain
+    does not depend on scenario order), falling back to ``infrastructure`` / ``all_trials_errored`` when no
+    receipt carries a failure.
     """
     if not result.receipts or not all(
         receipt.status == "errored" for receipt in result.receipts
     ):
         return None
+    failures = [
+        receipt.failure for receipt in result.receipts if receipt.failure is not None
+    ]
     first_failure = next(
-        (receipt.failure for receipt in result.receipts if receipt.failure is not None),
-        None,
+        (
+            failure
+            for failure in failures
+            if failure.domain
+            in {FailureDomain.ENVIRONMENT.value, FailureDomain.AGENT.value}
+        ),
+        failures[0] if failures else None,
     )
     return {
         "domain": first_failure.domain

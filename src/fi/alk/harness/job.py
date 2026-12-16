@@ -472,6 +472,23 @@ def provider_owns_tool_execution(job: Any) -> bool:
     }
 
 
+def provider_records_run_tools(provider_metadata: Mapping[str, Any] | None) -> bool:
+    """`provider_owns_tool_execution`, read from the provider records a bundle was built with instead of from the
+    job: an import, a lifecycle, or a connect-only agent on a managed connector. The two must agree, so a
+    certify-only that has only the records reads the tools as the build's job did; change them together."""
+    records = provider_metadata or {}
+    connect_only = records.get("provider_connect_only")
+    return (
+        isinstance(records.get("provider_import"), dict)
+        or isinstance(records.get("provider_lifecycle"), dict)
+        or (
+            isinstance(connect_only, dict)
+            and str(connect_only.get("connector") or "").strip().lower()
+            in PROVIDER_MANAGED_CONNECTORS
+        )
+    )
+
+
 class ArtifactLevel(str, Enum):
     METADATA_ONLY = "metadata-only"
     TRACES = "traces"
@@ -1282,4 +1299,5 @@ __all__ = [
     "SourceVisibility",
     "WebsiteSource",
     "provider_owns_tool_execution",
+    "provider_records_run_tools",
 ]

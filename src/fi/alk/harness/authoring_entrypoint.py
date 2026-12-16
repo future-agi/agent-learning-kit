@@ -848,7 +848,6 @@ def _certify_only(args: argparse.Namespace) -> int:
     """
     from .authoring_runtime_validation import (
         RuntimeValidationError,
-        require_certified_provider_import,
         stamp_certified_bundle_rl_eligibility,
         validate_and_repair,
         validate_once,
@@ -859,7 +858,6 @@ def _certify_only(args: argparse.Namespace) -> int:
     source = args.source.resolve()
     output = args.output.resolve()
     bundle_output = args.bundle_output.resolve()
-    prior_provider_metadata = _read_prior_provider_metadata(output)
     report_path = output / CERTIFY_REPORT
     rl_serve_path = output / RL_SERVE_FILE
     try:
@@ -873,6 +871,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(
             "environment", f"Certify-only could not clear stale files: {_one_line(exc)}"
         ) from exc
+    # Read only once the one-shot credential is gone: an unreadable prior manifest stops the run here.
+    prior_provider_metadata = _read_prior_provider_metadata(output)
     try:
         job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -1016,8 +1016,6 @@ def _certify_only(args: argparse.Namespace) -> int:
         stamp_certified_bundle_rl_eligibility(
             output, rl_eligible=False, rl_blocked_reason=rl_blocked_reason
         )
-    if prior_provider_metadata:
-        require_certified_provider_import(output, prior_provider_metadata)
     if getattr(args, "prove_scenarios", False):
         _prove_scenarios(
             output,

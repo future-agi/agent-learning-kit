@@ -1208,25 +1208,6 @@ def _reseal_bundle_manifest(
 PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
 
 
-def provider_records_run_tools(provider_metadata: Mapping[str, Any] | None) -> bool:
-    """Whether the provider records a bundle was built with say a managed provider runs its tools, as
-    `provider_owns_tool_execution` read the build's job: an import, a lifecycle, or a connect-only agent on a
-    managed connector. Any other connect-only agent (an HTTP or chat endpoint) keeps its own tools."""
-    from .job import PROVIDER_MANAGED_CONNECTORS
-
-    records = provider_metadata or {}
-    connect_only = records.get("provider_connect_only")
-    return (
-        isinstance(records.get("provider_import"), dict)
-        or isinstance(records.get("provider_lifecycle"), dict)
-        or (
-            isinstance(connect_only, dict)
-            and str(connect_only.get("connector") or "").strip().lower()
-            in PROVIDER_MANAGED_CONNECTORS
-        )
-    )
-
-
 def seal_provider_metadata(
     bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
 ) -> Any:
@@ -1243,33 +1224,6 @@ def seal_provider_metadata(
     if not missing:
         return manifest
     return _reseal_bundle_manifest(bundle, metadata_updates=missing)
-
-
-def _reseal_certified_bundle_and_update_records(
-    authoring: Path,
-    certified_bundle: Path,
-    *,
-    metadata_updates: Mapping[str, Any],
-) -> Any:
-    """Re-seal ``certified-bundle/`` and sync ``bundle_digest`` in validation/evidence records."""
-    sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=metadata_updates)
-    artifact_root = authoring / "generic-harness"
-    for record_path in (
-        authoring / "runtime-validation.json",
-        artifact_root / "runtime-evidence.json",
-    ):
-        if not record_path.is_file():
-            continue
-        try:
-            doc = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(doc, dict) and "bundle_digest" in doc:
-            doc["bundle_digest"] = sealed.digest
-            record_path.write_text(
-                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-    return sealed
 
 
 def stamp_certified_bundle_rl_eligibility(
@@ -1297,32 +1251,23 @@ def stamp_certified_bundle_rl_eligibility(
             meta_updates["rl_blocked_reason"] = rl_blocked_reason
     elif "rl_blocked_reason" in bundle_v2.load_bundle_v2(certified_bundle).metadata:
         meta_updates["rl_blocked_reason"] = None
-    _reseal_certified_bundle_and_update_records(
-        authoring, certified_bundle, metadata_updates=meta_updates
-    )
-    return certified_bundle
-
-
-def require_certified_provider_import(
-    authoring: Path,
-    prior_provider_metadata: Mapping[str, Any],
-) -> None:
-    """Refuse a certify-only whose prior bundle recorded a provider import the certified bundle ends without.
-
-    Validation seals the prior records in before it issues the certificate (`seal_provider_metadata`); the
-    certified bundle is never resealed afterwards. The prior manifest is trusted because the platform only sends
-    its own environment's kept one.
-    """
-    if not isinstance(prior_provider_metadata.get("provider_import"), dict):
-        return
-    certified_bundle = authoring / "generic-harness" / "certified-bundle"
-    if not certified_bundle.is_dir() or not isinstance(
-        bundle_v2.load_bundle_v2(certified_bundle).metadata.get("provider_import"), dict
+    sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
+    for record_path in (
+        authoring / "runtime-validation.json",
+        artifact_root / "runtime-evidence.json",
     ):
-        raise RuntimeValidationError(
-            "environment",
-            "provider_import_missing_after_certify: certified bundle is missing provider_import metadata",
-        )
+        if not record_path.is_file():
+            continue
+        try:
+            doc = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and "bundle_digest" in doc:
+            doc["bundle_digest"] = sealed.digest
+            record_path.write_text(
+                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+    return certified_bundle
 
 
 def record_proven_input_files(
@@ -2669,7 +2614,12 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
+    from .job import (
+        ProviderExecutionMode,
+        SourceKind,
+        provider_owns_tool_execution,
+        provider_records_run_tools,
+    )
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
