@@ -32,8 +32,8 @@ from fi.alk.harness.browser_environment import (
     desktop_config,
 )
 from fi.alk.harness.desktop_apps import (
+    DESKTOP_APPS,
     INKSCAPE_APP,
-    OPTIONAL_DESKTOP_APPS,
     installed_apps,
 )
 from fi.alk.harness.desktop_door import DesktopSession
@@ -361,7 +361,7 @@ def test_inkscape_desktop_config_apps_and_session_helpers(tmp_path: Path) -> Non
     with pytest.raises(SitesProblem):
         desktop_config({"desktop_environment": {"enabled": True, "app": 123}})
 
-    assert INKSCAPE_APP in OPTIONAL_DESKTOP_APPS
+    assert INKSCAPE_APP in DESKTOP_APPS
     assert INKSCAPE_APP in installed_apps(has_browser_site=False, app="inkscape")
 
     sess = DesktopSession(tmp_path, start_browser=False, app="inkscape", design_width=800, design_height=600)

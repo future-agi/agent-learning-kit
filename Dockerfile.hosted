@@ -22,9 +22,9 @@ RUN apt-get update \
       redis-server slirp4netns socat uidmap xz-utils \
       xvfb openbox x11vnc xauth xdotool scrot x11-utils wmctrl xclip \
       at-spi2-core python3-gi gir1.2-atspi-2.0 dbus-x11 python3-tk \
-      xterm mousepad pcmanfm fonts-dejavu-core \
+      xterm mousepad pcmanfm inkscape fontconfig fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/* \
-    && command -v Xvfb && command -v xdotool && command -v xauth && command -v x11vnc
+    && command -v Xvfb && command -v xdotool && command -v xauth && command -v x11vnc && command -v inkscape
 
 COPY --from=node20 /usr/local/bin/node /opt/node20/bin/node
 COPY --from=node20 /usr/local/lib/node_modules/npm /opt/node20/lib/node_modules/npm
@@ -157,7 +157,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
       --extra livekit --extra harness-browser --extra harness-ui --extra harness-stores --extra hosted-tracing \
-      --extra documents --extra environment-inputs \
+      --extra documents --extra environment-inputs --extra port-envs \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python --no-deps 'traceai-google-adk==0.1.5' \
@@ -171,6 +171,51 @@ RUN cd /opt/mcp-servers/filesystem \
     && npm22 ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && chmod -R a-w /opt/mcp-servers
 
+# Pinned open-source coding CLI harnesses for Path B multi-harness RL (Codex, OpenCode,
+# Mini-SWE-Agent), installed from committed lockfiles and kept off the global PATH
+# (fi.alk.harness.cli_harness.HARNESSES invokes them by absolute path).
+# OQ-L1 (Legal Compliance): proprietary Claude Code is NOT baked into the default image.
+# Keep ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0 for any redistributed image.
+ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0
+COPY cli-harnesses/package.json cli-harnesses/package-lock.json /opt/cli-harnesses/npm/
+COPY cli-harnesses/mini-swe-agent.txt /opt/cli-harnesses/mini-swe-agent.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    cd /opt/cli-harnesses/npm \
+    && npm22 ci --omit=dev --ignore-scripts --no-audit --no-fund \
+    && install -d -o root -g root -m 0755 /opt/cli-harnesses/codex/bin /opt/cli-harnesses/opencode/bin \
+    && printf '#!/bin/sh\nexec /opt/node22/bin/node /opt/cli-harnesses/npm/node_modules/@openai/codex/bin/codex.js "$@"\n' \
+       > /opt/cli-harnesses/codex/bin/codex \
+    && chmod 0555 /opt/cli-harnesses/codex/bin/codex \
+    && test -f /opt/cli-harnesses/npm/node_modules/opencode-linux-x64-baseline/bin/opencode \
+    && chmod 0555 /opt/cli-harnesses/npm/node_modules/opencode-linux-x64-baseline/bin/opencode \
+    && ln -s /opt/cli-harnesses/npm/node_modules/opencode-linux-x64-baseline/bin/opencode \
+       /opt/cli-harnesses/opencode/bin/opencode \
+    && python3.12 -m venv /opt/cli-harnesses/mini-swe-agent \
+    && UV_LINK_MODE=copy uv pip install --python /opt/cli-harnesses/mini-swe-agent/bin/python \
+       --require-hashes -r /opt/cli-harnesses/mini-swe-agent.txt \
+    && test -x /opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent \
+    && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" = "1" ]; then \
+         install -d -o root -g root -m 0755 /opt/cli-harnesses/claude-code-npm /opt/cli-harnesses/claude-code/bin \
+         && cd /opt/cli-harnesses/claude-code-npm \
+         && npm22 install --omit=dev --ignore-scripts --no-audit --no-fund --no-save \
+            @anthropic-ai/claude-code@2.1.270 \
+         && test -f /opt/cli-harnesses/claude-code-npm/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
+         && chmod 0555 /opt/cli-harnesses/claude-code-npm/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
+         && ln -s /opt/cli-harnesses/claude-code-npm/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
+            /opt/cli-harnesses/claude-code/bin/claude; \
+       fi \
+    && /opt/alk-venv/bin/python -c 'import json, os, pathlib; \
+       m = { \
+         "codex": {"version": "0.154.0", "binary": "/opt/cli-harnesses/codex/bin/codex"}, \
+         "opencode": {"version": "1.18.31", "binary": "/opt/cli-harnesses/opencode/bin/opencode"}, \
+         "mini-swe-agent": {"version": "2.4.6", "binary": "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent"}, \
+       }; \
+       (m.__setitem__("claude-code", {"version": "2.1.270", "binary": "/opt/cli-harnesses/claude-code/bin/claude"}) \
+         if os.environ.get("ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE") == "1" else None); \
+       pathlib.Path("/opt/alk/cli-harnesses.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")' \
+    && chmod 0444 /opt/alk/cli-harnesses.json \
+    && chmod -R a+rX,a-w /opt/cli-harnesses
+
 # Pre-installed React/Vite frontend template for `build_site_bundle`: baked with locked
 # dependencies so authoring builds run completely offline with zero runtime npm egress.
 COPY src/fi/alk/harness/url_gym/frontend_template/ /opt/url-gym-frontend-template/
@@ -182,7 +227,7 @@ ENV ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template
 # Daytona's direct-image builder can reuse an image when only build-context
 # files change.  Bump this source revision whenever guest code changes so a
 # hosted test cannot silently execute an older installed ALK.
-ARG ALK_HOSTED_SOURCE_REVISION=20261215-unified-desktop-runtime
+ARG ALK_HOSTED_SOURCE_REVISION=20261216-fineenvs-port
 LABEL io.futureagi.alk-source-revision="${ALK_HOSTED_SOURCE_REVISION}"
 # The build id a reading records (made_by.build_id). It travels with the image, so a template or
 # snapshot made from this image later can't stamp another commit on it. The default above fails

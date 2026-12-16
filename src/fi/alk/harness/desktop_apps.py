@@ -20,6 +20,13 @@ class DesktopApp:
     needs_browser_site: bool = False
 
 
+INKSCAPE_APP = DesktopApp(
+    label="Inkscape vector editor",
+    binary="inkscape",
+    how="already open at start on Inkscape design worlds (`inkscape design.svg`)",
+    needs_browser_site=False,
+)
+
 DESKTOP_APPS: tuple[DesktopApp, ...] = (
     DesktopApp(
         label="Chromium web browser",
@@ -53,18 +60,11 @@ DESKTOP_APPS: tuple[DesktopApp, ...] = (
         how="launch from Workspace Terminal (`pcmanfm`) or the application menu",
         needs_browser_site=False,
     ),
+    INKSCAPE_APP,
 )
 
-# Opt-in desktop apps launched via `DesktopConfig.app`; promoted into `DESKTOP_APPS`
-# once A-D8 adds the binary to `Dockerfile.hosted` (maintaining static parity in Wave 1).
-INKSCAPE_APP = DesktopApp(
-    label="Inkscape vector editor",
-    binary="inkscape",
-    how="already open at start on Inkscape design worlds (`inkscape design.svg`)",
-    needs_browser_site=False,
-)
-
-OPTIONAL_DESKTOP_APPS: tuple[DesktopApp, ...] = (INKSCAPE_APP,)
+# Opt-in desktop apps not yet promoted into `DESKTOP_APPS`.
+OPTIONAL_DESKTOP_APPS: tuple[DesktopApp, ...] = ()
 
 
 _APP_ACTION_VERB = r"(?:open|launch|start|run|use|click|switch\s+to|in)"

@@ -47,7 +47,16 @@ DEFAULT_TEMPLATE_NAME = "alk-hosted-production"
 DEFAULT_CPU_COUNT = 4
 DEFAULT_MEMORY_MB = 8192
 DEFAULT_DISK_GB = 10
+DEFAULT_REQUIRED_FREE_DISK_GB = 4
 DEFAULT_CERTIFICATION_TTL_SECONDS = 900
+CLI_HARNESSES_MANIFEST_PATH = "/opt/alk/cli-harnesses.json"
+OPEN_SOURCE_CLI_HARNESSES: tuple[str, ...] = ("codex", "opencode", "mini-swe-agent")
+ALL_KNOWN_CLI_HARNESSES: tuple[str, ...] = (
+    "codex",
+    "opencode",
+    "mini-swe-agent",
+    "claude-code",
+)
 
 PLATFORM_BOOTSTRAP_COMMAND = (
     "install -d -o svc-control -g svc-control -m 0700 "
@@ -94,6 +103,7 @@ class CertificationResult:
     sandbox_id: str
     disk_gb: int
     checks: tuple[str, ...]
+    free_disk_kib: int = 0
 
 
 def _run(
@@ -174,6 +184,32 @@ def _assert_clean_checkout(repo: Path, *, allow_dirty: bool) -> bool:
             "or pass --allow-dirty for an explicit local experiment"
         )
     return bool(dirty)
+
+
+def _resolve_expected_build_id(
+    *,
+    expected_build_id: str | None,
+    image_reference: str | None,
+    template_reference: str | None,
+    default_build_id: str | None,
+) -> str:
+    """Resolve the /opt/alk/build-id content certification must enforce.
+
+    When certifying an externally supplied --image-reference or --template-reference,
+    --expected-build-id is strictly required so an old image cannot silently pass.
+    """
+    explicit = (expected_build_id or "").strip()
+    if image_reference or template_reference:
+        if not explicit:
+            raise SystemExit(
+                "--expected-build-id is required when using --image-reference "
+                "or --template-reference"
+            )
+        return explicit
+    resolved = explicit or (default_build_id or "").strip()
+    if not resolved:
+        raise SystemExit("expected build id must not be empty")
+    return resolved
 
 
 def _image_revision(source_revision: str, *, dirty: bool) -> str:
@@ -257,6 +293,54 @@ with tempfile.TemporaryDirectory() as d:
         session.start()
         assert session.screenshot()[:8] == b"\\x89PNG\\r\\n\\x1a\\n"
         assert session.dbus_address
+    finally:
+        session.close()
+PY""",
+        ),
+        (
+            "inkscape-roundtrip",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, subprocess, tempfile
+from fi.alk.harness.desktop_door import DesktopSession
+from fi.alk.harness.surface_artifacts import parse_svg
+
+ver = subprocess.run(["inkscape", "--version"], capture_output=True, text=True, check=True)
+assert "Inkscape" in ver.stdout, ver.stdout
+
+fixture = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240">'
+    '<rect id="box1" x="20" y="30" width="120" height="80" fill="#2563eb"/>'
+    '<text id="lbl1" x="40" y="150" font-size="24">ALK</text>'
+    '</svg>'
+)
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d)
+    src_svg = root / "in.svg"
+    out_svg = root / "out.svg"
+    src_svg.write_text(fixture, encoding="utf-8")
+    subprocess.run(
+        ["inkscape", str(src_svg), "--export-plain-svg", f"--export-filename={out_svg}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    doc = parse_svg(out_svg.read_text(encoding="utf-8"), workspace_dir=root)
+    assert doc["schema_version"] == "alk.design-document.v1"
+    assert doc["width"] == 320.0 and doc["height"] == 240.0
+    assert any(el["kind"] == "shape" for el in doc["elements"])
+    assert any(el["kind"] == "text" and "ALK" in el["text"] for el in doc["elements"])
+
+    session = DesktopSession(
+        root / "session",
+        start_browser=False,
+        app="inkscape",
+        design_width=320,
+        design_height=240,
+    )
+    try:
+        session.start()
+        assert session.screenshot()[:8] == b"\\x89PNG\\r\\n\\x1a\\n"
+        assert session.app_exit_status() is None
     finally:
         session.close()
 PY""",
@@ -510,7 +594,75 @@ if present:
     raise SystemExit("forbidden heavyweight ML packages: " + ", ".join(present))
 PY""",
         ),
+        (
+            "port-python-imports",
+            """/opt/alk-venv/bin/python - <<'PY'
+import defusedxml.ElementTree as DefusedET
+import numpy as np
+import pyarrow as pa
+from PIL import Image
+from rdkit import Chem
+
+mol = Chem.MolFromSmiles("CCO")
+assert mol is not None and mol.GetNumAtoms() == 3
+tbl = pa.table({"x": pa.array([1, 2, 3])})
+assert tbl.num_rows == 3
+img = Image.new("RGB", (4, 4), (10, 20, 30))
+assert img.size == (4, 4)
+arr = np.arange(4, dtype=np.float32)
+assert float(arr.sum()) == 6.0
+root = DefusedET.fromstring(b"<svg width='10' height='10'/>")
+assert root.attrib["width"] == "10"
+PY""",
+        ),
     ]
+    checks.append(
+        (
+            "page-render",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, subprocess, tempfile
+
+html = (
+    '<!doctype html><html><body>'
+    '<canvas id="c" width="64" height="64"></canvas>'
+    '<script>'
+    'const c = document.getElementById("c");'
+    'const gl = c.getContext("webgl") || c.getContext("experimental-webgl");'
+    'if (!gl) throw new Error("no webgl context");'
+    'gl.clearColor(0.2, 0.6, 0.9, 1.0);'
+    'gl.clear(gl.COLOR_BUFFER_BIT);'
+    '</script></body></html>'
+)
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d)
+    in_html = root / "in.html"
+    out_png = root / "out.png"
+    in_html.write_text(html, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            "/opt/alk-venv/bin/python",
+            "-m",
+            "fi.alk.harness.page_render",
+            str(in_html),
+            str(out_png),
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--webgl",
+            "--canvas",
+            "#c",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+    data = out_png.read_bytes()
+    assert data[:8] == b"\\x89PNG\\r\\n\\x1a\\n" and len(data) > 64
+PY""",
+        )
+    )
     checks.append(
         (
             # The kit's browser for browser agents (Dockerfile.hosted): any service user can run it,
@@ -699,6 +851,133 @@ trap - EXIT
 """.strip()
 
 
+def _verify_build_id_matches(sandbox: Any, expected_build_id: str) -> None:
+    """Verify /opt/alk/build-id matches expected_build_id verbatim and no source overlay is set."""
+    expected = str(expected_build_id or "").strip()
+    if not expected:
+        raise ValueError("expected_build_id must be a non-empty string")
+    _sandbox_command(
+        sandbox,
+        'test -z "${ALK_HOSTED_SOURCE_OVERLAY:-}"',
+        label="build-id-matches-no-overlay",
+    )
+    raw = sandbox.files.read("/opt/alk/build-id", user="svc-control")
+    if isinstance(raw, (bytes, bytearray)):
+        actual = raw.decode("utf-8", errors="replace").strip()
+    else:
+        actual = str(raw).strip()
+    if actual != expected:
+        raise RuntimeError(
+            f"certification failed [build-id-matches]: /opt/alk/build-id={actual!r}, "
+            f"expected {expected!r}"
+        )
+    print(f"CERTIFIED build-id-matches {actual}")
+
+
+def _verify_cli_harnesses(sandbox: Any) -> list[str]:
+    """Certify installed Path B CLI harnesses offline as svc-agent against /opt/alk/cli-harnesses.json."""
+    _sandbox_command(
+        sandbox,
+        (
+            f"test -f {CLI_HARNESSES_MANIFEST_PATH} && "
+            f"test ! -L {CLI_HARNESSES_MANIFEST_PATH} && "
+            f"test \"$(stat -c '%a:%U' {CLI_HARNESSES_MANIFEST_PATH})\" = 444:root && "
+            "test -d /opt/cli-harnesses && "
+            "! find /opt/cli-harnesses ! -type l -perm /0222 | grep -q ."
+        ),
+        label="cli-harnesses-manifest-and-readonly",
+    )
+    raw_manifest = sandbox.files.read(CLI_HARNESSES_MANIFEST_PATH, user="svc-control")
+    if isinstance(raw_manifest, (bytes, bytearray)):
+        manifest_text = raw_manifest.decode("utf-8")
+    else:
+        manifest_text = str(raw_manifest)
+    try:
+        manifest = json.loads(manifest_text)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"certification failed [cli-harnesses-manifest]: invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(manifest, dict):
+        raise RuntimeError(
+            "certification failed [cli-harnesses-manifest]: manifest must be a JSON object"
+        )
+    missing_oss = [name for name in OPEN_SOURCE_CLI_HARNESSES if name not in manifest]
+    if missing_oss:
+        raise RuntimeError(
+            "certification failed [cli-harnesses-manifest]: missing required open-source "
+            f"CLI harnesses: {', '.join(missing_oss)}"
+        )
+
+    labels: list[str] = ["cli-harnesses-manifest-and-readonly"]
+    for name in sorted(manifest):
+        if name not in ALL_KNOWN_CLI_HARNESSES:
+            raise RuntimeError(
+                f"certification failed [cli-harnesses-manifest]: unknown harness {name!r}"
+            )
+        entry = manifest[name]
+        if not isinstance(entry, dict):
+            raise RuntimeError(
+                f"certification failed [cli-harness-{name}]: manifest entry must be an object"
+            )
+        binary = str(entry.get("binary") or "").strip()
+        version = str(entry.get("version") or "").strip()
+        if not version or not re.fullmatch(
+            r"/opt/cli-harnesses/[a-zA-Z0-9._/+-]+", binary
+        ):
+            raise RuntimeError(
+                f"certification failed [cli-harness-{name}]: invalid manifest entry {entry!r}"
+            )
+        label = f"cli-harness-{name}"
+        _sandbox_command(
+            sandbox,
+            (
+                f'test -x "{binary}" && test ! -w "{binary}" && '
+                'h="$(mktemp -d /tmp/alk-cli-cert.XXXXXX)" && '
+                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" --version && '
+                'rm -rf "$h"'
+            ),
+            label=label,
+            user="svc-agent",
+        )
+        labels.append(label)
+
+    if "claude-code" not in manifest:
+        print(
+            "SKIPPED cli-harness-claude-code (proprietary opt-in harness not in manifest; OQ-L1)"
+        )
+    return labels
+
+
+def _verify_disk_free(
+    sandbox: Any,
+    *,
+    required_free_disk_gb: int = DEFAULT_REQUIRED_FREE_DISK_GB,
+) -> int:
+    """Verify /work has at least required_free_disk_gb GiB of AVAILABLE free space (df -Pk col 4)."""
+    free_path = "/tmp/futureagi-certification-disk-free-kib"
+    _sandbox_command(
+        sandbox,
+        f"df -Pk /work | awk 'NR == 2 {{print $4}}' > {free_path}",
+        label="disk-free",
+    )
+    free_output = sandbox.files.read(free_path, user="svc-control")
+    if isinstance(free_output, (bytes, bytearray)):
+        free_text = free_output.decode("utf-8")
+    else:
+        free_text = str(free_output)
+    free_kib = int(free_text.strip())
+    required_kib = required_free_disk_gb * 1024 * 1024
+    free_gb = free_kib // (1024 * 1024)
+    if free_kib < required_kib:
+        raise RuntimeError(
+            f"certification failed [disk-free]: {free_kib} KiB ({free_gb} GiB) available "
+            f"in /work, {required_kib} KiB ({required_free_disk_gb} GiB) required"
+        )
+    print(f"CERTIFIED disk-free {free_gb} GiB available ({free_kib} KiB)")
+    return free_kib
+
+
 def certify_template(
     *,
     reference: str,
@@ -707,6 +986,8 @@ def certify_template(
     api_key: str,
     ttl_seconds: int,
     required_disk_gb: int,
+    expected_build_id: str,
+    required_free_disk_gb: int = DEFAULT_REQUIRED_FREE_DISK_GB,
     compose_profile: bool = False,
 ) -> CertificationResult:
     from e2b import Sandbox
@@ -768,6 +1049,9 @@ def certify_template(
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
             _sandbox_command(sandbox, command, label=label, user=_base_check_user(label))
             checks.append(label)
+        _verify_build_id_matches(sandbox, expected_build_id)
+        checks.append("build-id-matches")
+        checks.extend(_verify_cli_harnesses(sandbox))
         _sandbox_command(
             sandbox,
             (
@@ -833,6 +1117,10 @@ def certify_template(
                 f"{required_disk_gb} GiB required"
             )
         checks.append("disk-capacity")
+        free_disk_kib = _verify_disk_free(
+            sandbox, required_free_disk_gb=required_free_disk_gb
+        )
+        checks.append("disk-free")
         sandbox_id = str(sandbox.sandbox_id)
     finally:
         sandbox.kill()
@@ -850,6 +1138,7 @@ def certify_template(
         sandbox_id=sandbox_id,
         disk_gb=disk_gb,
         checks=tuple(checks),
+        free_disk_kib=free_disk_kib,
     )
 
 
@@ -896,6 +1185,14 @@ def _parser() -> argparse.ArgumentParser:
         help="Existing immutable template-name:build-id; skips E2B template build",
     )
     parser.add_argument(
+        "--expected-build-id",
+        help=(
+            "Exact /opt/alk/build-id value required during certification "
+            "(required with --image-reference or --template-reference; defaults to "
+            "the built image revision when building from this checkout)"
+        ),
+    )
+    parser.add_argument(
         "--template-name",
         default=None,
         help="E2B template name (defaults to E2B_TEMPLATE_NAME / alk-hosted-production)",
@@ -906,6 +1203,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--cpu-count", type=int, default=DEFAULT_CPU_COUNT)
     parser.add_argument("--memory-mb", type=int, default=DEFAULT_MEMORY_MB)
     parser.add_argument("--required-disk-gb", type=int, default=DEFAULT_DISK_GB)
+    parser.add_argument(
+        "--required-free-disk-gb",
+        type=int,
+        default=DEFAULT_REQUIRED_FREE_DISK_GB,
+    )
     parser.add_argument(
         "--certification-ttl-seconds",
         type=int,
@@ -940,9 +1242,16 @@ def main() -> int:
     dirty = _assert_clean_checkout(repo, allow_dirty=args.allow_dirty)
     # Set only when this run builds the image: a given image or template keeps its own.
     image_revision: str | None = None
+    expected_build_id = _resolve_expected_build_id(
+        expected_build_id=args.expected_build_id,
+        image_reference=args.image_reference,
+        template_reference=args.template_reference,
+        default_build_id=_image_revision(source_revision, dirty=dirty),
+    )
     image_tag = args.image_tag or source_revision
 
     print(f"ALK_SOURCE_REVISION={source_revision}")
+    print(f"EXPECTED_BUILD_ID={expected_build_id}")
     print(f"DOCKERFILE={dockerfile}")
     print(f"CATALOG={catalog_path}")
     print(f"IMAGE_REPOSITORY={args.image_repository}")
@@ -951,6 +1260,7 @@ def main() -> int:
     print(f"E2B_CPU_COUNT={args.cpu_count}")
     print(f"E2B_MEMORY_MB={args.memory_mb}")
     print(f"REQUIRED_DISK_GB={args.required_disk_gb}")
+    print(f"REQUIRED_FREE_DISK_GB={args.required_free_disk_gb}")
 
     if args.dry_run:
         print("DRY_RUN ok: validated checkout, Dockerfile, catalog, and release inputs")
@@ -1022,6 +1332,8 @@ def main() -> int:
         api_key=api_key,
         ttl_seconds=args.certification_ttl_seconds,
         required_disk_gb=args.required_disk_gb,
+        expected_build_id=expected_build_id,
+        required_free_disk_gb=args.required_free_disk_gb,
     )
 
     output = args.output or repo / "dist" / f"e2b-template-{source_revision}.json"
@@ -1029,6 +1341,7 @@ def main() -> int:
     release = {
         "schema_version": "futureagi.e2b-template-release.v1",
         "alk_source_revision": source_revision,
+        "expected_build_id": expected_build_id,
         "image_tag": image_tag_value,
         "image_digest": image_digest,
         "image_reference": image_reference,
@@ -1039,6 +1352,7 @@ def main() -> int:
         "cpu_count": args.cpu_count,
         "memory_mb": args.memory_mb,
         "verified_disk_gb": certification.disk_gb,
+        "verified_free_disk_kib": certification.free_disk_kib,
         "catalog_sha256": hashlib.sha256(catalog_path.read_bytes()).hexdigest(),
         "certification_checks": list(certification.checks),
         "certification_sandbox_id": certification.sandbox_id,

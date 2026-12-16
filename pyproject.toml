@@ -36,6 +36,7 @@ classifiers = [
 dependencies = [
   "claude-agent-sdk>=0.2.140,<0.3",
   "cryptography>=43",
+  "defusedxml>=0.7.1",
   "fi-instrumentation-otel>=0.1.16",
   "gepa>=0.0.17",
   # 2.8 imports newer otel semconv than the livekit-agents pin allows
@@ -113,13 +114,15 @@ trainer-tinker = ["tinker-cookbook==0.8.0; python_version >= '3.11'"]
 # Optional domain/corpus environment extras (separable so rdkit/ortools stay opt-in).
 bench-chem = ["rdkit==2026.3.6"]
 bench-or = ["ortools==9.15.6755"]
-corpora = ["pyarrow>=21,<27", "pillow>=12"]
-cua-render = ["pillow>=12"]
+corpora = ["pyarrow>=21,<27", "numpy>=1.26.4", "pillow>=12"]
+cua-render = ["pillow>=12", "defusedxml>=0.7.1"]
 # Aggregate installed in the hosted runtime image (deliberately excludes seal-only bench-or).
 port-envs = [
   "rdkit==2026.3.6",
   "pyarrow>=21,<27",
+  "numpy>=1.26.4",
   "pillow>=12",
+  "defusedxml>=0.7.1",
 ]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
