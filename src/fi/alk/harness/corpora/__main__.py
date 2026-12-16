@@ -1,4 +1,4 @@
-"""CLI for offline corpus preparation: ``python -m fi.alk.harness.corpora repack|index|seal|verify``."""
+"""CLI for offline corpus preparation: ``python -m fi.alk.harness.corpora prep|repack|index|seal|verify``."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .adapters import ADAPTERS, get_adapter
 from .index import index_corpus, repack_parquet
+from .prep import PREP_ADAPTERS, prepare_fleurs, prepare_nayana
 from .manifest import (
     DEFAULT_MAX_ROW_GROUP_BYTES,
     MAX_BLIND_TASKS,
@@ -54,6 +55,29 @@ def _write_minimal_corpus_environment(env_dir: Path, *, name: str, adapter_name:
         json.dumps(release_payload, indent=2) + "\n", encoding="utf-8"
     )
     return digest
+
+
+def _cmd_prep(args: argparse.Namespace) -> int:
+    if args.adapter == "fleurs":
+        summary = prepare_fleurs(
+            args.raw,
+            args.out,
+            languages=args.languages,
+            splits=args.splits,
+            row_group_size=args.row_group_size,
+        )
+    elif args.adapter == "nayana_ocr":
+        summary = prepare_nayana(
+            args.raw,
+            args.out,
+            languages=args.languages,
+            split_seed=args.seed,
+            row_group_size=args.row_group_size,
+        )
+    else:
+        raise ValueError(f"Unsupported prep adapter: {args.adapter!r}")
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
 
 
 def _cmd_repack(args: argparse.Namespace) -> int:
@@ -180,6 +204,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Offline Parquet repack, metadata-only SQLite indexing, sealing, and verification.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_prep = sub.add_parser(
+        "prep",
+        help="Convert raw FLEURS or Nayana (BYO) Parquet files into ALK adapter-schema Parquet files.",
+    )
+    p_prep.add_argument("--adapter", required=True, choices=sorted(PREP_ADAPTERS))
+    p_prep.add_argument("--raw", required=True)
+    p_prep.add_argument("--out", required=True)
+    p_prep.add_argument("--languages", nargs="+", default=None)
+    p_prep.add_argument("--splits", nargs="+", default=None)
+    p_prep.add_argument("--seed", type=int, default=42)
+    p_prep.add_argument("--row-group-size", type=int, default=64)
+    p_prep.set_defaults(func=_cmd_prep)
 
     p_repack = sub.add_parser("repack", help="Rewrite Parquet sources into small row groups.")
     p_repack.add_argument("--root", required=True)
