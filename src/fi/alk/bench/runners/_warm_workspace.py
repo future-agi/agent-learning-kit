@@ -65,9 +65,13 @@ def is_isolated_agent_uid(agent_uid: int | None = None) -> bool:
 
     Never inferred from environment variables such as ``ALK_PROCESS_ISOLATION`` because
     ``ContainerShellTaskRunner`` runs agent bash commands under the runner's own UID unless
-    a concrete ``agent_uid`` is explicitly wired and differs from ``os.getuid()``.
+    a concrete ``agent_uid`` is explicitly wired (e.g. via ``ALK_BENCH_AGENT_USER``) and
+    differs from ``os.getuid()``.
     """
-    return agent_uid is not None and int(agent_uid) != os.getuid()
+    if agent_uid is None or isinstance(agent_uid, bool):
+        return False
+    uid = int(agent_uid)
+    return uid >= 0 and uid != os.getuid()
 
 
 def _parse_int_env(name: str, default: int) -> int:

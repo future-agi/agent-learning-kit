@@ -17,12 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..runners.container_shell import (
-    _SAFE_GIT_ARGS,
-    _force_rmtree,
-    _run_subprocess_bounded,
-    _scrubbed_env,
-)
+from ..runners._shell_exec import _run_subprocess_bounded, _scrubbed_env
+from ..runners.container_shell import _SAFE_GIT_ARGS, _force_rmtree
 from ._discover import RepoCandidate
 
 POST_FIX_RUNS = 3

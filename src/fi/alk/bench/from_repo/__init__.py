@@ -142,6 +142,10 @@ def _verify_emitted_oracle_test_sh(task_dir: Path, *, timeout_seconds: float) ->
         env = dict(os.environ)
         env["ALK_VERIFIER_LOG_DIR"] = str(logs)
         env["PYTHON"] = sys.executable
+        # R5-P2-1: place both canaries first during oracle admission so stateful F2P tasks
+        # fail deterministically instead of leaking past a lucky random canary order.
+        # Grading environments NEVER set this variable.
+        env["ALK_VERIFIER_CANARY_ORDER"] = "first"
         try:
             proc = subprocess.run(
                 ["bash", str(test_sh)],
@@ -228,6 +232,8 @@ def generate_tasks(request: RepoTaskRequest, *, runner: Any = None) -> RepoTaskR
             benchmark_id=request.benchmark_id,
             verifier_timeout_seconds=repaired.effective_timeout_seconds,
         )
+        # Test-only bypass (FF-6): unit tests that inject a mock `runner` skip the subprocess
+        # oracle test.sh check; production callers leave runner=None so every task is verified.
         if runner is None and not _verify_emitted_oracle_test_sh(
             task_dir, timeout_seconds=repaired.effective_timeout_seconds
         ):

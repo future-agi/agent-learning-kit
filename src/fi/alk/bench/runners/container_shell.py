@@ -41,13 +41,10 @@ import json
 import logging
 import os
 import re
-import resource
 import secrets
 import shutil
-import signal
 import sqlite3
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -78,17 +75,29 @@ from ..tau_world_sealing import (
     safe_task_slug,
 )
 from ._harbor_task import _load_harbor_upstream_tasks
+from ._shell_exec import (
+    ENV_BENCH_AGENT_USER as ENV_BENCH_AGENT_USER,
+    MAX_SUBPROCESS_FSIZE_BYTES as MAX_SUBPROCESS_FSIZE_BYTES,
+    MAX_SUBPROCESS_NOFILE as MAX_SUBPROCESS_NOFILE,
+    MAX_SUBPROCESS_NPROC_LINUX as MAX_SUBPROCESS_NPROC_LINUX,
+    MAX_TOOL_OUTPUT_BYTES as MAX_TOOL_OUTPUT_BYTES,
+    _chown_tree as _chown_tree,
+    _chown_tree_for_grader as _chown_tree_for_grader,
+    _kill_pgid as _kill_pgid,
+    _make_rlimit_preexec as _make_rlimit_preexec,
+    _resolve_configured_agent_user,
+    _resolve_grader_uid_gid as _resolve_grader_uid_gid,
+    _resolve_user_uid_gid as _resolve_user_uid_gid,
+    _run_subprocess_bounded as _run_subprocess_bounded,
+    _scrubbed_env as _scrubbed_env,
+)
 from ._warm_workspace import WorkspaceTemplateCache, is_isolated_agent_uid
 
 logger = logging.getLogger(__name__)
 
 # --- Constants & Benchmark Registry Metadata -----------------------------------------
 
-MAX_TOOL_OUTPUT_BYTES = 65_536  # 64 KiB streaming cap per stdout/stderr stream
 MAX_READ_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB cap for read_file
-MAX_SUBPROCESS_FSIZE_BYTES = 64 * 1024 * 1024  # 64 MiB RLIMIT_FSIZE
-MAX_SUBPROCESS_NOFILE = 256
-MAX_SUBPROCESS_NPROC_LINUX = 512
 
 DEFAULT_COMMAND_TIMEOUT_S = 30.0
 DEFAULT_GRADER_TIMEOUT_S = 30.0
@@ -337,232 +346,6 @@ def _force_rmtree(path: Path) -> None:
     except OSError:
         pass
     shutil.rmtree(path, onerror=_on_error)
-
-
-def _kill_pgid(pgid: int) -> None:
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def _make_rlimit_preexec(timeout_seconds: float) -> Callable[[], None]:
-    """Build a POSIX ``preexec_fn`` enforcing CPU, file-size, open-file, and Linux proc limits."""
-    cpu_limit = max(2, int(timeout_seconds) + 2)
-
-    def _apply_limits() -> None:
-        limits: list[tuple[int, int]] = [
-            (resource.RLIMIT_CPU, cpu_limit),
-            (resource.RLIMIT_FSIZE, MAX_SUBPROCESS_FSIZE_BYTES),
-            (resource.RLIMIT_NOFILE, MAX_SUBPROCESS_NOFILE),
-        ]
-        if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_NPROC"):
-            limits.append((resource.RLIMIT_NPROC, MAX_SUBPROCESS_NPROC_LINUX))
-        for res_kind, target in limits:
-            try:
-                soft, hard = resource.getrlimit(res_kind)
-                if hard == resource.RLIM_INFINITY:
-                    new_soft = target
-                    new_hard = target
-                else:
-                    new_soft = min(target, hard)
-                    new_hard = hard
-                if soft == resource.RLIM_INFINITY or new_soft <= hard:
-                    resource.setrlimit(res_kind, (new_soft, new_hard))
-            except (OSError, ValueError):
-                continue
-
-    return _apply_limits
-
-
-def _scrubbed_env(
-    workspace_dir: Path, extra: Mapping[str, str] | None = None
-) -> dict[str, str]:
-    venv_bin = str(Path(sys.executable).parent)
-    py_bin = str(Path(sys.executable).resolve().parent)
-    path_parts = [venv_bin]
-    if py_bin != venv_bin:
-        path_parts.append(py_bin)
-    path_parts.extend(["/usr/local/bin", "/usr/bin", "/bin"])
-    base_path = ":".join(path_parts)
-    env: dict[str, str] = {
-        "PATH": base_path,
-        "HOME": str(workspace_dir),
-        "TMPDIR": str(workspace_dir),
-        "WORKSPACE": str(workspace_dir),
-        "LC_ALL": "C.UTF-8",
-        "LANG": "C.UTF-8",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONNOUSERSITE": "1",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-    }
-    if extra:
-        for k, v in extra.items():
-            key_str = str(k)
-            if key_str in {
-                "PYTHONPATH",
-                "PYTHONSTARTUP",
-                "VIRTUAL_ENV",
-                "VERIFIER_DIR",
-                "TEST_DIR",
-            } or key_str.startswith("ALK_"):
-                continue
-            env[key_str] = str(v)
-    return env
-
-
-def _resolve_grader_uid_gid(grader_user: str) -> tuple[int, int]:
-    import pwd
-
-    pw = pwd.getpwnam(grader_user)
-    return int(pw.pw_uid), int(pw.pw_gid)
-
-
-def _chown_tree_for_grader(root: Path, uid: int, gid: int) -> None:
-    """Transfer a workspace or verifier tree to ``(uid, gid)`` without following symlinks."""
-    if os.geteuid() == uid and os.getegid() == gid:
-        return
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        os.lchown(dirpath, uid, gid)
-        for name in dirnames:
-            p = Path(dirpath) / name
-            if not p.is_symlink():
-                os.lchown(p, uid, gid)
-        for name in filenames:
-            p = Path(dirpath) / name
-            if not p.is_symlink():
-                os.lchown(p, uid, gid)
-
-
-def _run_subprocess_bounded(
-    argv: Sequence[str],
-    *,
-    cwd: Path,
-    env: Mapping[str, str],
-    timeout_seconds: float,
-    max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES,
-    tracked_pgids: set[int] | None = None,
-    stdin_bytes: bytes | None = None,
-    pass_fds: Sequence[int] = (),
-    close_parent_fds: Sequence[int] = (),
-    grader_user: str | None = None,
-) -> tuple[int | None, str, str, bool]:
-    """Run subprocess in its own session with rlimits, streaming output caps, and process-group SIGKILL cleanup."""
-    popen_extra: dict[str, Any] = {}
-    if grader_user is not None:
-        uid, gid = _resolve_grader_uid_gid(grader_user)
-        if os.geteuid() != uid or os.getegid() != gid:
-            popen_extra["user"] = uid
-            popen_extra["group"] = gid
-            popen_extra["extra_groups"] = []
-    try:
-        proc = subprocess.Popen(
-            list(argv),
-            cwd=str(cwd),
-            env=dict(env),
-            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            preexec_fn=_make_rlimit_preexec(timeout_seconds),
-            pass_fds=tuple(pass_fds),
-            **popen_extra,
-        )
-    finally:
-        for fd in close_parent_fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    pgid = proc.pid
-    if tracked_pgids is not None:
-        tracked_pgids.add(pgid)
-
-    stdout_buf = bytearray()
-    stderr_buf = bytearray()
-    truncated_flags = [False, False]
-    cap_killed = threading.Event()
-
-    def _drain(stream: Any, buf: bytearray, flag_idx: int) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                chunk = stream.read(4096)
-                if not chunk:
-                    break
-                remaining = (max_output_bytes + 1) - len(buf)
-                if remaining > 0:
-                    buf.extend(chunk[:remaining])
-                if len(buf) > max_output_bytes:
-                    truncated_flags[flag_idx] = True
-                    cap_killed.set()
-                    _kill_pgid(pgid)
-                    break
-        except OSError:
-            return
-        finally:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-    t_out = threading.Thread(
-        target=_drain, args=(proc.stdout, stdout_buf, 0), daemon=True
-    )
-    t_err = threading.Thread(
-        target=_drain, args=(proc.stderr, stderr_buf, 1), daemon=True
-    )
-    t_out.start()
-    t_err.start()
-
-    if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.flush()
-        except OSError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
-    timed_out = False
-    returncode: int | None = None
-    try:
-        returncode = proc.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_pgid(pgid)
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    finally:
-        # Single E2B microVM per run with shared UID inside the sandbox; killpg
-        # cleans up the command process group (a fork()+setsid() child can escape
-        # killpg). Linux RLIMIT_NPROC is a fork cap, not OS-user isolation; same-UID
-        # bash can read installed package source unless deployed with a separate
-        # unprivileged agent UID or per-tool container.
-        _kill_pgid(pgid)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if tracked_pgids is not None:
-            tracked_pgids.discard(pgid)
-
-    def _format_stream(buf: bytearray, was_truncated: bool) -> str:
-        raw_text = bytes(buf[:max_output_bytes]).decode("utf-8", errors="replace")
-        if was_truncated:
-            return f"{raw_text}\n... [truncated at {max_output_bytes} bytes; process terminated]"
-        return raw_text
-
-    out_str = _format_stream(stdout_buf, truncated_flags[0])
-    err_str = _format_stream(stderr_buf, truncated_flags[1])
-    if cap_killed.is_set() and not timed_out:
-        returncode = returncode if returncode not in (None, 0) else 1
-    return (None if timed_out else returncode), out_str, err_str, timed_out
 
 
 def _sqlite_safe_authorizer(
@@ -2755,6 +2538,12 @@ class ContainerShellTaskRunner:
 
         self.fixture_digest = self._compute_suite_digest()
 
+        # Resolve distinct agent OS user once at construction (default None locally;
+        # e.g. "svc-agent-0" in hosted E2B via ALK_BENCH_AGENT_USER).
+        self._agent_user, self._agent_uid, self._agent_gid = (
+            _resolve_configured_agent_user()
+        )
+
         # Per-trial mutable state
         self._episode_active: bool = False
         self._active_pgids: set[int] = set()
@@ -2769,7 +2558,7 @@ class ContainerShellTaskRunner:
         self._errored: bool = False
         self._error_reason: str | None = None
         self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache(
-            isolated_agent_uid=is_isolated_agent_uid()
+            isolated_agent_uid=is_isolated_agent_uid(self._agent_uid)
         )
 
     def _compute_suite_digest(self) -> str:
@@ -2837,7 +2626,12 @@ class ContainerShellTaskRunner:
         self, enabled: bool, *, isolated_agent_uid: bool | None = None
     ) -> None:
         self._warm_cache.close()
-        iso = is_isolated_agent_uid() if isolated_agent_uid is None else bool(isolated_agent_uid)
+        agent_uid = getattr(self, "_agent_uid", None)
+        iso = (
+            is_isolated_agent_uid(agent_uid)
+            if isolated_agent_uid is None
+            else bool(isolated_agent_uid)
+        )
         self._warm_cache = WorkspaceTemplateCache(enabled=enabled, isolated_agent_uid=iso)
 
     # --- BenchmarkRunnerProtocol Methods ---------------------------------------------
@@ -2928,6 +2722,12 @@ class ContainerShellTaskRunner:
                 world_init=init_state,
                 hydrate=lambda d: self._hydrate_task_workspace(d, task_id, init_state),
             )
+            # Transfer hydrated workspace to the distinct agent UID only after template
+            # capture completes; verifier paths stay strictly outside ws with 0o700 control ownership.
+            agent_uid = getattr(self, "_agent_uid", None)
+            agent_gid = getattr(self, "_agent_gid", None)
+            if agent_uid is not None and agent_gid is not None:
+                _chown_tree(ws, agent_uid, agent_gid)
         except Exception:
             _force_rmtree(ws)
             raise
@@ -3023,6 +2823,7 @@ class ContainerShellTaskRunner:
                 env=env,
                 timeout_seconds=effective_timeout,
                 tracked_pgids=self._active_pgids,
+                run_as_user=getattr(self, "_agent_user", None),
             )
         except OSError as exc:
             return f"Error executing command: {exc}", True, {}
@@ -3089,8 +2890,18 @@ class ContainerShellTaskRunner:
         except _PathJailError as exc:
             return f"Error: {exc}", True, {"path_jail_violation": True}
         try:
+            ws_root = self._workspace_dir.resolve()
+            top_new_dir: Path | None = None
+            cur = target.parent
+            while cur != ws_root and not cur.exists():
+                top_new_dir = cur
+                cur = cur.parent
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+            agent_uid = getattr(self, "_agent_uid", None)
+            agent_gid = getattr(self, "_agent_gid", None)
+            if agent_uid is not None and agent_gid is not None:
+                _chown_tree(top_new_dir or target, agent_uid, agent_gid)
         except OSError as exc:
             return f"Error writing file: {exc}", True, {}
         return f"Wrote {len(content.encode('utf-8'))} bytes to {raw_path}", False, {}
