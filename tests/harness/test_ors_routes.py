@@ -1022,7 +1022,7 @@ def test_u39_create_unknown_weighted_reward_refused_before_open() -> None:
         headers={"X-Session-ID": sid},
     )
     assert resp.status_code == 400
-    assert resp.json()["detail"].startswith("unknown_weighted_reward")
+    assert resp.json()["detail"].startswith("weighted_reward_invalid")
     assert releases.opened == []
     assert releases.armed == []
 
@@ -1109,7 +1109,7 @@ def test_u43_batch_create_good_and_unknown_weighted_reward() -> None:
     results = resp.json()["results"]
     assert results[0]["ok"] is True
     assert results[1]["ok"] is False
-    assert "unknown_weighted_reward" in results[1]["error"]
+    assert "weighted_reward_invalid" in results[1]["error"]
     assert len(releases.armed) == 1
 
 

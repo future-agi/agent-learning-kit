@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 
@@ -79,15 +80,76 @@ def test_u4_sub_goal_serialization_omits_defaults():
 
 
 def test_u5_save_catalogue_and_sealer_dump_omit_defaults(tmp_path: Path):
-    catalogue = Catalogue(sub_goals=[SubGoal(name="a", what="w", judged=VALID_JUDGED)])
-    save_catalogue(catalogue, tmp_path)
-    saved_text = (tmp_path / "sub_goals.json").read_text()
+    catalogue = Catalogue(sub_goals=[SubGoal(name="a", what="w", judged=VALID_JUDGED)], suite_evals=[])
+    explicit_defaults = Catalogue(
+        sub_goals=[SubGoal(name="a", what="w", judged=VALID_JUDGED, weight=1.0, role="")],
+        suite_evals=[],
+    )
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    save_catalogue(catalogue, dir_a)
+    save_catalogue(explicit_defaults, dir_b)
+    saved_bytes = (dir_a / "sub_goals.json").read_bytes()
+    explicit_saved_bytes = (dir_b / "sub_goals.json").read_bytes()
+    saved_text = saved_bytes.decode("utf-8")
     assert '"weight"' not in saved_text
     assert '"role"' not in saved_text
+    assert saved_bytes == explicit_saved_bytes
 
-    sealer_text = json.dumps(catalogue.model_dump(mode="json"))
-    assert '"weight"' not in sealer_text
-    assert '"role"' not in sealer_text
+    expected_saved_payload = {
+        "sub_goals": [
+            {
+                "name": "a",
+                "what": "w",
+                "check": "",
+                "judged": VALID_JUDGED,
+                "output": "pass_fail",
+                "overlay": "",
+                "actor": "",
+                "reference": "",
+                "observed": "",
+                "verifier": "",
+                "comparison": "",
+                "scope": "",
+                "applicability": "",
+                "covers_rules": [],
+            }
+        ],
+        "suite_evals": [],
+    }
+    expected_saved_bytes = json.dumps(expected_saved_payload, indent=2).encode("utf-8")
+    assert saved_bytes == expected_saved_bytes
+    assert hashlib.sha256(saved_bytes).hexdigest() == hashlib.sha256(expected_saved_bytes).hexdigest()
+
+    expected_sealer_payload = {
+        "sub_goals": [
+            {
+                "name": "a",
+                "what": "w",
+                "check": "",
+                "judged": VALID_JUDGED,
+                "output": "pass_fail",
+                "overlay": "",
+                "actor": "",
+                "reference": "",
+                "observed": "",
+                "verifier": "",
+                "comparison": "",
+                "scope": "",
+                "applicability": "",
+                "subject": "task",
+                "covers_rules": [],
+            }
+        ],
+        "suite_evals": [],
+    }
+    sealer_bytes = json.dumps(catalogue.model_dump(mode="json")).encode("utf-8")
+    explicit_sealer_bytes = json.dumps(explicit_defaults.model_dump(mode="json")).encode("utf-8")
+    expected_sealer_bytes = json.dumps(expected_sealer_payload).encode("utf-8")
+    assert b'"weight"' not in sealer_bytes
+    assert b'"role"' not in sealer_bytes
+    assert sealer_bytes == explicit_sealer_bytes == expected_sealer_bytes
+    assert hashlib.sha256(sealer_bytes).hexdigest() == hashlib.sha256(expected_sealer_bytes).hexdigest()
 
 
 def test_u6_authored_sub_goal_repair_preserves_and_clears():

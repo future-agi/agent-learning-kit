@@ -1520,65 +1520,64 @@ def test_rewards_weighted_reward_contract_and_drop_rate(caplog) -> None:
     )
     assert weighted_reward(good) == 0.4
 
-    # Missing block or contract-error reasons raise TrainerError (never silently dropped).
-    for bad_res in (
-        EpisodeResult(reward=1.0, graded=True, status="passed"),
-        EpisodeResult(
+    # Missing block (weighted_reward_detail is None) raises distinct older-server message.
+    missing_block = EpisodeResult(reward=1.0, graded=True, status="passed")
+    assert missing_block.weighted_reward_detail is None
+    with pytest.raises(TrainerError) as missing_exc:
+        weighted_reward(missing_block)
+    assert missing_exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
+    assert drop_reason(missing_exc.value) is None
+    assert (
+        str(missing_exc.value)
+        == "the server returned no weighted reward block; the platform or sandbox is older than this feature"
+    )
+
+    # Contract-error reasons with a returned block raise TrainerError with the reason message.
+    for reason in ("not_supported", "train_only", "score_invalid"):
+        bad_res = EpisodeResult(
             reward=1.0,
             graded=True,
             status="passed",
             weighted_reward=None,
             weighted_reward_definition=WEIGHTED_REWARD_V1,
-            weighted_reward_reason="not_supported",
-        ),
-        EpisodeResult(
-            reward=1.0,
-            graded=True,
-            status="passed",
-            weighted_reward=None,
-            weighted_reward_definition=WEIGHTED_REWARD_V1,
-            weighted_reward_reason="train_only",
-        ),
-        EpisodeResult(
-            reward=1.0,
-            graded=True,
-            status="passed",
-            weighted_reward=None,
-            weighted_reward_definition=WEIGHTED_REWARD_V1,
-            weighted_reward_reason="score_invalid",
-        ),
-        EpisodeResult(
-            reward=1.0,
-            graded=True,
-            status="passed",
-            weighted_reward=None,
-            weighted_reward_definition=WEIGHTED_REWARD_V1,
-            weighted_reward_reason="computation_failed",
-        ),
-    ):
+            weighted_reward_reason=reason,
+            weighted_reward_detail={
+                "definition": WEIGHTED_REWARD_V1,
+                "value": None,
+                "reason": reason,
+            },
+        )
         with pytest.raises(TrainerError) as exc:
             weighted_reward(bad_res)
         assert exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
         assert drop_reason(exc.value) is None
+        assert f"this episode carries no weighted reward ({reason})" in str(exc.value)
 
-    # Unusable returns None; baseline_unreadable logs a throttled drop-rate warning and returns None.
+    # Unusable returns None; baseline_unreadable and computation_failed log throttled warnings and return None.
     assert weighted_reward(EpisodeResult(reward=None, graded=False, status="errored")) is None
-    _reset_weighted_drop_stats()
-    for _ in range(3):
-        assert weighted_reward(good) == 0.4
-    baseline_drop = EpisodeResult(
-        reward=1.0,
-        graded=True,
-        status="passed",
-        weighted_reward=None,
-        weighted_reward_definition=WEIGHTED_REWARD_V1,
-        weighted_reward_reason="baseline_unreadable",
-    )
-    with caplog.at_level(logging.WARNING, logger="fi.alk.trainer_adapters.rewards"):
-        assert weighted_reward(baseline_drop) is None
-        # Subsequent drops below the throttle interval do not emit one log line per sample.
-        for _ in range(10):
-            assert weighted_reward(baseline_drop) is None
-    warn_msgs = [rec.getMessage() for rec in caplog.records if "baseline_unreadable" in rec.getMessage()]
-    assert len(warn_msgs) == 1
-    assert "1/4 (25.0%)" in warn_msgs[0]
+    for drop_kind in ("baseline_unreadable", "computation_failed"):
+        caplog.clear()
+        _reset_weighted_drop_stats()
+        for _ in range(3):
+            assert weighted_reward(good) == 0.4
+        drop_res = EpisodeResult(
+            reward=1.0,
+            graded=True,
+            status="passed",
+            weighted_reward=None,
+            weighted_reward_definition=WEIGHTED_REWARD_V1,
+            weighted_reward_reason=drop_kind,
+            weighted_reward_detail={
+                "definition": WEIGHTED_REWARD_V1,
+                "value": None,
+                "reason": drop_kind,
+            },
+        )
+        with caplog.at_level(logging.WARNING, logger="fi.alk.trainer_adapters.rewards"):
+            assert weighted_reward(drop_res) is None
+            # Subsequent drops below the throttle interval do not emit one log line per sample.
+            for _ in range(10):
+                assert weighted_reward(drop_res) is None
+        warn_msgs = [rec.getMessage() for rec in caplog.records if drop_kind in rec.getMessage()]
+        assert len(warn_msgs) == 1
+        assert f"weighted_reward {drop_kind} drop rate: 1/4 (25.0%)" in warn_msgs[0]

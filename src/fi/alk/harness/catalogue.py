@@ -30,11 +30,11 @@ CATALOGUE = "sub_goals.json"
 WEIGHT_MIN, WEIGHT_MAX = 1.0, 5.0
 ROLES = ("", "progress", "guard")
 WEIGHT_ROLE_TOOL_NOTE = (
-    " `weight` (1 to 5, default 1) is how much this sub-goal counts, against the scenario's other sub-goals, "
-    "in the optional weighted training reward; leave it out unless one outcome clearly matters more. `role` is "
-    "`guard` for a sub-goal the agent must never fail (it earns no credit and zeroes that reward when it fails) "
-    "and `progress` for a judged sub-goal that grades a rule but is something to achieve; leave it empty "
-    "otherwise, since the role of a sub-goal with a check is measured."
+    " Optional fields for weighted training rewards (omit both on standard builds; defaults are `weight=1` and "
+    "empty `role`): `weight` (1 to 5, default 1) sets relative priority only when explicitly authoring "
+    "weighted-reward priorities; `role` (`guard` or `progress`, default empty) overrides the derived role only "
+    "when explicitly needed (`guard` earns no credit and zeroes the weighted reward on failure; `progress` earns "
+    "weighted credit)."
 )
 
 class SubGoal(BaseModel):

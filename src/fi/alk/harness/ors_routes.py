@@ -199,7 +199,7 @@ def ors_router(
         if asked not in KNOWN_WEIGHTED_REWARDS:
             raise HTTPException(
                 status_code=400,
-                detail=f"unknown_weighted_reward: supported: {', '.join(sorted(KNOWN_WEIGHTED_REWARDS))}",
+                detail=f"weighted_reward_invalid: supported: {', '.join(sorted(KNOWN_WEIGHTED_REWARDS))}",
             )
         return asked
 
