@@ -309,11 +309,11 @@ describe('public API regression pins (expected GREEN on the baseline too)', () =
     ]);
     expect(compact(fn.type, source)).toBe('Promise<BatchRunResult>');
     expect(interfaceOptions('EvaluateOptions')).toEqual([
-      'customEvalName', 'errorLocalizer', 'evalConfig', 'isAsync', 'modelName', 'platform', 'timeout', 'traceEval',
+      'customEvalName', 'errorLocalizer', 'evalConfig', 'isAsync', 'modelName', 'platform', 'pollTimeout', 'timeout', 'traceEval',
     ]);
     expect(interfaceOptions('EvaluatorConfig')).toEqual([
       'fiApiKey', 'fiBaseUrl', 'fiSecretKey', 'langfuseHost', 'langfusePublicKey', 'langfuseSecretKey',
-      'maxQueue', 'maxWorkers', 'timeout',
+      'maxQueue', 'maxWorkers', 'pollTimeout', 'timeout',
     ]);
   });
 });

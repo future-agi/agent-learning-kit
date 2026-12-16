@@ -64,10 +64,12 @@ describe('Evaluator', () => {
             }]
         };
 
-        it('should perform a successful evaluation', async () => {
+        // These cases cover the blocking request; the default async-and-poll
+        // path is covered in evaluator-async-default.test.ts.
+        it('should perform a successful blocking evaluation with isAsync=false', async () => {
             mockRequest.mockResolvedValue(mockBatchResult);
 
-            const result = await evaluator.evaluate('factual_accuracy', mockInputs, { modelName: 'test-model' });
+            const result = await evaluator.evaluate('factual_accuracy', mockInputs, { modelName: 'test-model', isAsync: false });
 
             expect(mockRequest).toHaveBeenCalledTimes(1);
 
@@ -85,7 +87,9 @@ describe('Evaluator', () => {
                     is_async: false,
                     error_localizer: false
                 },
-                timeout: NaN
+                timeout: NaN,
+                retry_attempts: 1,
+                headers: { 'Idempotency-Key': expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i) },
             });
             expect(typeof callArgs[1]).toBe('function');
             expect(result).toEqual({
@@ -105,7 +109,7 @@ describe('Evaluator', () => {
             mockRequest.mockResolvedValue(mockBatchResult);
             const singleInput = { query: "q1", response: "r1" };
 
-            await evaluator.evaluate('factual_accuracy', singleInput, { modelName: 'test-model' });
+            await evaluator.evaluate('factual_accuracy', singleInput, { modelName: 'test-model', isAsync: false });
 
             expect(mockRequest).toHaveBeenCalledWith(
                 expect.objectContaining({
@@ -185,7 +189,7 @@ describe('Evaluator', () => {
         it.each(evalNames)('should construct payload for %s', async (evalName) => {
             mockRequest.mockResolvedValue(dummyBatchResult);
 
-            await evaluator.evaluate(evalName, { input: 'example', query: 'example', response: 'example' }, { modelName: 'test-model' });
+            await evaluator.evaluate(evalName, { input: 'example', query: 'example', response: 'example' }, { modelName: 'test-model', isAsync: false });
 
             expect(mockRequest).toHaveBeenCalledWith(
                 expect.objectContaining({

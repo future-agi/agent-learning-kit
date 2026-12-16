@@ -122,10 +122,23 @@ console.log(finished.status, finished.result);
 const later = await evaluator.getExecution(execution.id);
 ```
 
-`submit()` takes one template. `evaluate()` with `isAsync: true` still resolves
-to a `BatchRunResult`, never to a pollable handle: a row that is still pending
-comes back as `EVALUATION_RESULT_INVALID` with no `eval_id`, and the batch
-`status` is `'incomplete'`. Use `submit()` for async runs.
+When `isAsync` is omitted, every `evaluate()` call, a single row included, is
+sent once as an async evaluation and each row is polled. All rows of the call
+share one deadline, `pollTimeout` seconds (default 600), which you can set on the
+client (`new Evaluator({ pollTimeout })`) or per call (`{ pollTimeout }`). Rows
+are returned in input order. A row still running at the deadline comes back
+failed with no output, its `eval_id`, and a reason starting with
+`EVALUATION_INCOMPLETE: timed out after <N> seconds`; fetch it later by passing
+that `eval_id` to `getExecution()`. Nothing is sent again. `isAsync: false` is
+one blocking request. Every call sends a new `Idempotency-Key` header on its
+POST; polls carry none.
+
+`isAsync: true` submits once and does not poll. `evaluate()` still returns a
+`BatchRunResult`, not a handle: a pending row comes back as
+`EVALUATION_RESULT_INVALID` with no `eval_id` and the batch status is
+`'incomplete'`. If you need the SDK
+to give you a pollable handle, use `submit()` for that template instead and
+call `wait()` as shown above.
 
 ### Local Evaluation (Offline)
 
