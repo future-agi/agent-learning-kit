@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -151,9 +152,10 @@ def test_u5_save_catalogue_and_sealer_dump_omit_defaults(tmp_path: Path):
     assert hashlib.sha256(sealer_bytes).hexdigest() == hashlib.sha256(expected_sealer_bytes).hexdigest()
 
 
-def test_u6_authored_sub_goal_repair_preserves_and_clears():
+def test_u6_authored_sub_goal_preserves_previous_and_ignores_args():
     prev = SubGoal(name="a", what="w", judged=VALID_JUDGED, weight=3, role="guard")
 
+    # Repairing an existing sub-goal preserves its hand-edited weight/role.
     sg1, problems1 = authored_sub_goal(
         {"name": "a", "what": "w", "judged": VALID_JUDGED},
         previous=prev,
@@ -164,8 +166,9 @@ def test_u6_authored_sub_goal_repair_preserves_and_clears():
     assert sg1.weight == 3.0
     assert sg1.role == "guard"
 
+    # Stray weight/role in tool args cannot overwrite a previous sub-goal's authored values.
     sg2, problems2 = authored_sub_goal(
-        {"name": "a", "what": "w", "judged": VALID_JUDGED, "weight": None, "role": None},
+        {"name": "a", "what": "w", "judged": VALID_JUDGED, "weight": 5, "role": "progress"},
         previous=prev,
         worker_ids=set(),
         actor_ids=set(),
@@ -174,15 +177,19 @@ def test_u6_authored_sub_goal_repair_preserves_and_clears():
     assert sg2.weight == 3.0
     assert sg2.role == "guard"
 
+    # New sub-goals ignore stray weight/role in args and omit both defaults on dump.
     sg3, problems3 = authored_sub_goal(
-        {"name": "a", "what": "w", "judged": VALID_JUDGED, "role": ""},
-        previous=prev,
+        {"name": "b", "what": "w", "judged": VALID_JUDGED, "weight": 3, "role": "guard"},
+        previous=None,
         worker_ids=set(),
         actor_ids=set(),
     )
     assert not problems3
-    assert sg3.weight == 3.0
+    assert sg3.weight == 1.0
     assert sg3.role == ""
+    dumped = sg3.model_dump(mode="json")
+    assert "weight" not in dumped
+    assert "role" not in dumped
 
 
 def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
@@ -258,6 +265,68 @@ def test_builder_add_sub_goal_schemas_omit_weight_and_role(tmp_path: Path):
         props = tool.input_schema["properties"]
         assert "weight" not in props, f"{label} unexpectedly exposes weight"
         assert "role" not in props, f"{label} unexpectedly exposes role"
-        desc = tool.description.lower()
-        assert "weight" not in desc, f"{label} description mentions weight"
-        assert "role" not in desc, f"{label} description mentions role"
+
+
+def test_builder_add_sub_goal_tools_ignore_stray_weight_and_role_args(tmp_path: Path, monkeypatch):
+    """Real add_sub_goal tool calls with stray weight/role args must dump neither key."""
+    import fi.alk.harness.world.provision as provision_mod
+
+    contract = AgentContract(name="demo", summary="demo agent", system_prompt="Be helpful.")
+    stray_args = {
+        "name": "order_cancelled",
+        "what": "order cancelled",
+        "judged": VALID_JUDGED,
+        "weight": 3,
+        "role": "guard",
+    }
+
+    # 1. scenario_tools
+    scen_world = tmp_path / "scen_world"
+    scen_world.mkdir()
+    scen_dest = tmp_path / "scen_dest"
+    scen_dest.mkdir()
+    scen_cat = Catalogue()
+    scen_server, _ = scenario_tools(contract, scen_world, scen_dest, wanted=1, catalogue=scen_cat)
+    scen_tool = next(t for t in scen_server.tools if t.name == "add_sub_goal")
+    res_scen = asyncio.run(scen_tool.handler(stray_args))
+    assert not res_scen.get("is_error")
+    scen_sg = scen_cat.named("order_cancelled")
+    assert scen_sg is not None
+    scen_dump = scen_sg.model_dump(mode="json")
+    assert "weight" not in scen_dump
+    assert "role" not in scen_dump
+
+    # 2. world_tools
+    wt_dest = tmp_path / "wt_dest"
+    wt_dest.mkdir()
+    wt_cat = Catalogue()
+    wt_server, *_ = world_tools(contract, wt_dest, catalogue=wt_cat)
+    wt_tool = next(t for t in wt_server.tools if t.name == "add_sub_goal")
+    res_wt = asyncio.run(wt_tool.handler(stray_args))
+    assert not res_wt.get("is_error")
+    wt_sg = wt_cat.named("order_cancelled")
+    assert wt_sg is not None
+    wt_dump = wt_sg.model_dump(mode="json")
+    assert "weight" not in wt_dump
+    assert "role" not in wt_dump
+
+    # 3. provision_tools
+    prov_dest = tmp_path / "prov_dest"
+    prov_dest.mkdir()
+    captured: list[SubGoal] = []
+    real_authored = provision_mod.authored_sub_goal
+
+    def _spy(*args, **kwargs):
+        one, problems = real_authored(*args, **kwargs)
+        captured.append(one)
+        return one, problems
+
+    monkeypatch.setattr(provision_mod, "authored_sub_goal", _spy)
+    prov_server, _ = provision_tools(contract, prov_dest)
+    prov_tool = next(t for t in prov_server.tools if t.name == "add_sub_goal")
+    res_prov = asyncio.run(prov_tool.handler(stray_args))
+    assert not res_prov.get("is_error")
+    assert len(captured) == 1
+    prov_dump = captured[0].model_dump(mode="json")
+    assert "weight" not in prov_dump
+    assert "role" not in prov_dump

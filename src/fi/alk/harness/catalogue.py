@@ -516,15 +516,9 @@ def authored_sub_goal(
     else:
         raise ValueError("covers_rules must be a list of rule ids or rule texts")
 
-    # Left out, or sent as null (the tool schema makes every optional field nullable): keep what a repair had.
-    if args.get("weight") is not None:
-        weight = args["weight"]  # the field validator refuses a non-number or one out of range
-    else:
-        weight = previous.weight if previous is not None else 1.0
-    if args.get("role") is not None:
-        role = str(args["role"])  # "" clears an authored role
-    else:
-        role = previous.role if previous is not None else ""
+    # Builder tool calls never author weight or role; carry forward only what a hand-edited catalogue already had.
+    weight = previous.weight if previous is not None else 1.0
+    role = previous.role if previous is not None else ""
 
     sub_goal = SubGoal(
         name=str(args.get("name") or ""),
