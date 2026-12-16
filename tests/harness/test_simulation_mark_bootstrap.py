@@ -1267,36 +1267,13 @@ print(json.dumps({}))
         assert secret not in result.stderr
 
 
-# Every request any `requests` session sends is kept and answered in the process, so nothing
-# touches the network: the collector answers with the redirect under test, any other host with 200.
+# A real loopback collector and sink run in the test process so `requests` is never
+# monkeypatched (newer `fi-instrumentation-otel` rejects patched `HTTPAdapter.send`).
 REDIRECTING_COLLECTOR = """
-import io
-import urllib.parse
-
 import requests
-import requests.adapters
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
-requested = []
-
-def answer(adapter, request, **kwargs):
-    host = urllib.parse.urlsplit(request.url).hostname
-    requested.append((request.method, host, {k.lower(): v for k, v in request.headers.items()}))
-    response = requests.Response()
-    response.status_code = 200
-    if host == "collector.test":
-        response.status_code = int(os.environ["REDIRECT_STATUS"])
-        response.headers["Location"] = "http://elsewhere.test:4318/v1/traces"
-    response.reason = "stand-in"
-    response.url = request.url
-    response.request = request
-    response.raw = io.BytesIO(b"")
-    response._content = b""
-    return response
-
-requests.adapters.HTTPAdapter.send = answer
 
 memory = InMemorySpanExporter()
 provider = TracerProvider()
@@ -1305,8 +1282,11 @@ with provider.get_tracer("agent").start_as_current_span("turn"):
     pass
 spans = memory.get_finished_spans()
 
+def drain():
+    return requests.get(os.environ["REDIRECT_DRAIN_URL"], timeout=5).json()
+
 def exported(exporter):
-    del requested[:]
+    drain()
     try:
         result = exporter.export(spans)
     except Exception as error:
@@ -1316,15 +1296,19 @@ def exported(exporter):
     return {
         "done": done,
         "requested": [
-            [method, host, headers.get("x-api-key"), headers.get("x-secret-key")]
-            for method, host, headers in requested
+            [method, target, headers.get("x-api-key"), headers.get("x-secret-key")]
+            for method, target, headers in drain()
         ],
     }
 
 # The control: a plain session follows the same redirect with a custom header on it.
-del requested[:]
-requests.Session().post("http://collector.test:4318/v1/traces", headers={"x-team": "a"})
-control = [[host, headers.get("x-team")] for _method, host, headers in requested]
+drain()
+requests.Session().post(
+    os.environ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"],
+    headers={"x-team": "a"},
+    timeout=5,
+)
+control = [[target, headers.get("x-team")] for _method, target, headers in drain()]
 """
 
 
@@ -1332,7 +1316,90 @@ control = [[host, headers.get("x-team")] for _method, host, headers in requested
 def test_a_redirect_from_the_collector_never_carries_the_ingest_key(
     tmp_path: Path, status: int
 ) -> None:
-    script = REDIRECTING_COLLECTOR + """
+    import http.server
+    import threading
+
+    recorded: list[tuple[str, str, dict[str, str]]] = []
+    lock = threading.Lock()
+
+    class ElsewhereHandler(http.server.BaseHTTPRequestHandler):
+        def _handle(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            with lock:
+                recorded.append(
+                    (
+                        self.command,
+                        "elsewhere.test",
+                        {k.lower(): v for k, v in self.headers.items()},
+                    )
+                )
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        do_GET = _handle
+        do_POST = _handle
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    elsewhere_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ElsewhereHandler)
+    elsewhere_port = elsewhere_server.server_address[1]
+
+    class CollectorHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/__drain":
+                with lock:
+                    payload = json.dumps(recorded).encode("utf-8")
+                    recorded.clear()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self._redirect()
+
+        def do_POST(self) -> None:
+            self._redirect()
+
+        def _redirect(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            with lock:
+                recorded.append(
+                    (
+                        self.command,
+                        "collector.test",
+                        {k.lower(): v for k, v in self.headers.items()},
+                    )
+                )
+            self.send_response(status)
+            self.send_header("Location", f"http://127.0.0.1:{elsewhere_port}/v1/traces")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    collector_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CollectorHandler)
+    collector_port = collector_server.server_address[1]
+    threads = [
+        threading.Thread(target=elsewhere_server.serve_forever, daemon=True),
+        threading.Thread(target=collector_server.serve_forever, daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+
+    script = (
+        REDIRECTING_COLLECTOR
+        + """
 from fi_instrumentation.otel import HTTPSpanExporter
 
 print(json.dumps({
@@ -1342,9 +1409,23 @@ print(json.dumps({
     "traceai_http": exported(HTTPSpanExporter()),
 }))
 """
-    result = _export_run(
-        tmp_path, script, {"FI_BASE_URL": COLLECTOR, "REDIRECT_STATUS": str(status)}
     )
+    try:
+        result = _export_run(
+            tmp_path,
+            script,
+            {
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"http://127.0.0.1:{collector_port}/v1/traces",
+                "FI_BASE_URL": f"http://127.0.0.1:{collector_port}",
+                "REDIRECT_DRAIN_URL": f"http://127.0.0.1:{collector_port}/__drain",
+                "REDIRECT_STATUS": str(status),
+            },
+        )
+    finally:
+        collector_server.shutdown()
+        elsewhere_server.shutdown()
+        collector_server.server_close()
+        elsewhere_server.server_close()
     reported = _reported(result)
 
     # The stand-in follows redirects as a real server would, custom headers and all.
@@ -1444,6 +1525,9 @@ class Bare:
     def __init__(self, headers):
         self.headers = dict(headers)
 
+    def close(self):
+        pass
+
 base = Http.__init__
 
 @functools.wraps(base)
@@ -1452,22 +1536,36 @@ def swapped(self, *args, **kwargs):
     self._session = Bare(self._session.headers)
 
 Http.__init__ = swapped
-exporter = HTTPSpanExporter()
-print(json.dumps({
-    "bare": isinstance(exporter._session, Bare),
-    "headers": sent(exporter),
-    "session": {name.lower(): value for name, value in exporter._session.headers.items()},
-}))
+try:
+    exporter = HTTPSpanExporter()
+except Exception as exc:
+    print(json.dumps({
+        "refused_by_traceai": True,
+        "error_type": type(exc).__name__,
+    }))
+else:
+    print(json.dumps({
+        "refused_by_traceai": False,
+        "bare": isinstance(exporter._session, Bare),
+        "headers": sent(exporter),
+        "session": {name.lower(): value for name, value in exporter._session.headers.items()},
+    }))
 """
     result = _export_run(tmp_path, script, {"FI_BASE_URL": COLLECTOR})
     reported = _reported(result)
 
-    assert reported["bare"] is True
-    for held in ("headers", "session"):
-        assert reported[held].get("x-api-key") == "", held
-        assert reported[held].get("x-secret-key") == "", held
-        assert not {"ingest-key", "ingest-secret"} & set(reported[held].values()), held
-    assert result.stderr.count(FAILED) == 1
+    if reported["refused_by_traceai"]:
+        assert reported["error_type"] in {
+            "UnsupportedOTLPExporterError",
+            "UnsupportedFutureAGIEndpointError",
+        }
+    else:
+        assert reported["bare"] is True
+        for held in ("headers", "session"):
+            assert reported[held].get("x-api-key") == "", held
+            assert reported[held].get("x-secret-key") == "", held
+            assert not {"ingest-key", "ingest-secret"} & set(reported[held].values()), held
+        assert result.stderr.count(FAILED) == 1
     for secret in ("ingest-key", "ingest-secret", "customer-key", "customer-secret"):
         assert secret not in result.stderr
 
