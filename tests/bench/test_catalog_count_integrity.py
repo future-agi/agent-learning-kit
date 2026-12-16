@@ -215,12 +215,23 @@ def test_planted_unbacked_available_spec_fails_loudly() -> None:
     with pytest.raises(BenchError, match="catalog_unbacked_entry"):
         export_public_benchmark_catalog(extra_benchmarks=[planted_unbacked])
 
-    # 2. Wordle flipped to 'available' before 50 words are backed MUST fail today,
-    #    and MUST pass once 50 tasks are backed (Wave P2-2 / sealed manifest).
-    wordle_available = dataclasses.replace(base, access_status="available")
+    # 2. Wordle now backs all 50 upstream words (40 train / 10 test) and passes
+    #    backed-count integrity directly; flipping an unsealed coming_soon spec
+    #    (portsim: 3 bundled vs 1,100 upstream) to 'available' MUST still fail
+    #    unless backed by a sealed manifest count.
+    validate_catalog_entry_backed(base)
+    assert base.access_status == "available"
+    assert len(base.task_ids()) == 10
+    assert len(base.train_task_ids()) == 40
+    assert base.task_ids() == tuple(f"wordle-{i:03d}" for i in range(41, 51))
+    assert base.train_task_ids() == tuple(f"wordle-{i:03d}" for i in range(1, 41))
+
+    portsim_available = dataclasses.replace(
+        get_public_benchmark("portsim"), access_status="available"
+    )
     with pytest.raises(BenchError, match="catalog_unbacked_entry"):
-        validate_catalog_entry_backed(wordle_available)
-    validate_catalog_entry_backed(wordle_available, sealed_manifest_counts={"wordle": 50})
+        validate_catalog_entry_backed(portsim_available)
+    validate_catalog_entry_backed(portsim_available, sealed_manifest_counts={"portsim": 1100})
 
     # 3. Split arithmetic mismatch on an 'available' spec fails loudly
     bad_splits = dataclasses.replace(
