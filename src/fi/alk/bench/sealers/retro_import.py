@@ -446,6 +446,14 @@ def validate_retro_manifest_counts(
         for split_name, variant_counts in summary_manifest.items():
             if not isinstance(variant_counts, Mapping):
                 continue
+            explicit_tasks = variant_counts.get("tasks")
+            if isinstance(explicit_tasks, int) and not isinstance(explicit_tasks, bool):
+                obs_total = observed_split_counts.get(str(split_name), 0)
+                if obs_total != explicit_tasks:
+                    errors.append(
+                        f"observed split {split_name}={obs_total} != manifest summary.{split_name}.tasks={explicit_tasks}"
+                    )
+                continue
             int_vals = [
                 int(v)
                 for v in variant_counts.values()
