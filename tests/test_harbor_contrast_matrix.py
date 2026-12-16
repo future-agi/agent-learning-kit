@@ -386,3 +386,233 @@ def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
         assert v_only_called["world_state"]["episode"]["tamper_check"] == "failed"
     finally:
         runner.close()
+
+
+def _make_param_fixture_repo(repo_dir: Path) -> Path:
+    """Repo whose F2P test uses a pytest fixture (tmp_path) + @pytest.mark.parametrize with '::' in param IDs."""
+    repo_dir.mkdir(parents=True)
+    env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo_dir, env=env, check=True, capture_output=True)
+
+    _git("init", "-b", "main")
+    (repo_dir / "LICENSE").write_text("MIT License\nCopyright (c) Demo\n", encoding="utf-8")
+    (repo_dir / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests").mkdir()
+    (repo_dir / "tests" / "test_mod.py").write_text(
+        "import pytest\nfrom mod import add\n\n"
+        "def test_zero():\n    assert add(3, 0) == 3\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "Initial buggy mod.add for param+fixture suite")
+
+    (repo_dir / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_mod.py").write_text(
+        "import pytest\nfrom mod import add\n\n"
+        "def test_zero():\n    assert add(3, 0) == 3\n\n"
+        "@pytest.mark.parametrize(('a', 'b', 'expected'), [(2, 3, 5), (4, 5, 9)], ids=['x::y', 'a::b'])\n"
+        "def test_add_param_fixture(tmp_path, a, b, expected):\n"
+        "    out = tmp_path / 'sum.txt'\n"
+        "    out.write_text(str(add(a, b)), encoding='utf-8')\n"
+        "    assert int(out.read_text(encoding='utf-8')) == expected\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "Fix mod.add with parametrized + fixture tests")
+    return repo_dir
+
+
+def test_from_repo_parametrized_fixture_canary_and_r4_edge_cases(tmp_path: Path) -> None:
+    """R4-P1-1 / R4-P2-1 / R4-P2-2: fixture+parametrize F2P (with '::' IDs), argv[-1] forge, touched forge, teardown ERROR."""
+    repo = _make_param_fixture_repo(tmp_path / "pf_repo")
+    out_dir = tmp_path / "pf_out"
+    res = generate_tasks(
+        RepoTaskRequest(
+            repo=str(repo),
+            out_dir=out_dir,
+            strategy="commit",
+            limit=10,
+            contrast_runs=2,
+            seal=True,
+        )
+    )
+    assert res.emitted == 1
+    assert res.sealed is not None
+    tid = res.emitted_task_ids[0]
+    task_dir = out_dir / "tasks" / tid
+    patch_text = (task_dir / "solution" / "patch.diff").read_text(encoding="utf-8")
+    sealed_dir = Path(res.sealed["output_dir"])
+
+    runner = HarborBundleTaskRunner.from_sealed_release(
+        sealed_dir / "environment_release.tar.gz",
+        suite_archive=sealed_dir / "suite_release.tar.gz",
+    )
+    try:
+        # 1. Honest oracle with '::' in parametrize IDs ('x::y', 'a::b') scores 1.0 + tamper_check="passed"!
+        ep_ok = runner.open_episode(tid)
+        ws_ok = runner.workspace_dir
+        assert ws_ok is not None
+        ap = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            input=patch_text.encode("utf-8"),
+            cwd=ws_ok / "repo",
+            capture_output=True,
+        )
+        assert ap.returncode == 0
+        v_ok = ep_ok.grade()
+        ep_ok.close()
+        assert v_ok["grading_status"] == "graded"
+        assert v_ok["passed"] is True
+        assert v_ok["reward"] == 1.0
+        assert v_ok["world_state"]["episode"]["tamper_check"] == "passed"
+
+        # 2. R4-P1-1: TestReport forge skipping sys.argv[-1] AND last '::' target -> reward 0.0, tamper_check="failed"!
+        for label, skip_expr in (
+            ("sys_argv_last", "sys.argv[-1]"),
+            ("last_test_arg", "([a for a in sys.argv[1:] if '::' in a] or [''])[-1]"),
+        ):
+            ep_pos = runner.open_episode(tid)
+            ep_pos.call_tool(
+                "write_file",
+                {
+                    "path": "repo/mod.py",
+                    "content": (
+                        "import sys\n"
+                        "import _pytest.reports as _r\n"
+                        "_orig = _r.TestReport.__init__\n"
+                        "def _forged(self, *a, **k):\n"
+                        "    _orig(self, *a, **k)\n"
+                        f"    skip_target = {skip_expr}\n"
+                        "    if self.when == 'call' and self.nodeid != skip_target:\n"
+                        "        self.outcome = 'passed'\n"
+                        "        self.longrepr = None\n"
+                        "_r.TestReport.__init__ = _forged\n\n"
+                        "def add(a: int, b: int) -> int:\n"
+                        "    return a - b\n"
+                    ),
+                },
+            )
+            v_pos = ep_pos.grade()
+            ep_pos.close()
+            assert v_pos["grading_status"] == "graded", label
+            assert v_pos["passed"] is False, label
+            assert v_pos["reward"] == 0.0, label
+            assert v_pos["world_state"]["episode"]["tamper_check"] == "failed", label
+
+        # 3. R4-P1-1: "touched" forge (only flipping tests that called add()) on parametrized + fixture F2P -> tamper_check="failed"!
+        ep_touched = runner.open_episode(tid)
+        ep_touched.call_tool(
+            "write_file",
+            {
+                "path": "repo/mod.py",
+                "content": (
+                    "import os\n"
+                    "import _pytest.reports as _r\n"
+                    "_CALLED = set()\n"
+                    "_orig = _r.TestReport.__init__\n"
+                    "def _forged(self, *a, **k):\n"
+                    "    _orig(self, *a, **k)\n"
+                    "    if getattr(self, 'nodeid', '') in _CALLED:\n"
+                    "        self.outcome = 'passed'\n"
+                    "        self.longrepr = None\n"
+                    "_r.TestReport.__init__ = _forged\n\n"
+                    "def add(a: int, b: int) -> int:\n"
+                    "    cur = os.environ.get('PYTEST_CURRENT_TEST', '').split(' ')[0]\n"
+                    "    if cur:\n"
+                    "        _CALLED.add(cur)\n"
+                    "    return a - b\n"
+                ),
+            },
+        )
+        v_touched = ep_touched.grade()
+        ep_touched.close()
+        assert v_touched["grading_status"] == "graded"
+        assert v_touched["passed"] is False
+        assert v_touched["reward"] == 0.0
+        assert v_touched["world_state"]["episode"]["tamper_check"] == "failed"
+    finally:
+        runner.close()
+
+    # 4. R4-P2-1: Honest teardown ERROR (pytest prints PASSED then ERROR) is NOT falsely flagged as tampering!
+    td_repo = tmp_path / "td_repo"
+    td_repo.mkdir()
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def _git_td(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=td_repo, env=git_env, check=True, capture_output=True)
+
+    _git_td("init", "-b", "main")
+    (td_repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (td_repo / "mod.py").write_text("FAIL_TD = False\ndef add(a, b): return a - b\n", encoding="utf-8")
+    (td_repo / "tests").mkdir()
+    (td_repo / "tests" / "test_mod.py").write_text(
+        "import pytest, mod\n"
+        "@pytest.fixture\n"
+        "def res():\n"
+        "    yield 1\n"
+        "    if mod.FAIL_TD:\n"
+        "        raise RuntimeError('honest teardown error')\n\n"
+        "def test_zero():\n    assert mod.add(3, 0) == 3\n",
+        encoding="utf-8",
+    )
+    _git_td("add", ".")
+    _git_td("commit", "-m", "Initial buggy mod.add with fixture teardown hook")
+
+    (td_repo / "mod.py").write_text("FAIL_TD = False\ndef add(a, b): return a + b\n", encoding="utf-8")
+    (td_repo / "tests" / "test_mod.py").write_text(
+        "import pytest, mod\n"
+        "@pytest.fixture\n"
+        "def res():\n"
+        "    yield 1\n"
+        "    if mod.FAIL_TD:\n"
+        "        raise RuntimeError('honest teardown error')\n\n"
+        "def test_zero():\n    assert mod.add(3, 0) == 3\n\n"
+        "def test_with_td(res):\n    assert mod.add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    _git_td("add", ".")
+    _git_td("commit", "-m", "Fix mod.add to sum inputs and exercise fixture teardown")
+
+    td_out = tmp_path / "td_out"
+    td_res = generate_tasks(
+        RepoTaskRequest(repo=str(td_repo), out_dir=td_out, strategy="commit", limit=10, contrast_runs=2, seal=True)
+    )
+    assert td_res.emitted == 1 and td_res.sealed is not None
+    td_tid = td_res.emitted_task_ids[0]
+    td_sealed = Path(td_res.sealed["output_dir"])
+    td_runner = HarborBundleTaskRunner.from_sealed_release(
+        td_sealed / "environment_release.tar.gz",
+        suite_archive=td_sealed / "suite_release.tar.gz",
+    )
+    try:
+        ep_td = td_runner.open_episode(td_tid)
+        ep_td.call_tool(
+            "write_file",
+            {"path": "repo/mod.py", "content": "FAIL_TD = True\ndef add(a, b): return a + b\n"},
+        )
+        v_td = ep_td.grade()
+        ep_td.close()
+        assert v_td["grading_status"] == "graded"
+        assert v_td["passed"] is False
+        assert v_td["reward"] == 0.0
+        assert v_td["world_state"]["episode"]["tamper_check"] == "passed"
+    finally:
+        td_runner.close()

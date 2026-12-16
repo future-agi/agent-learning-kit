@@ -58,14 +58,16 @@ ENV_CACHE_DISABLE = "ALK_BENCH_WS_CACHE_DISABLE"
 
 DEFAULT_CACHE_MAX_TASKS = 32
 DEFAULT_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
-ENV_PROCESS_ISOLATION = "ALK_PROCESS_ISOLATION"
 
 
 def is_isolated_agent_uid(agent_uid: int | None = None) -> bool:
-    """Return True iff agent commands execute under a distinct OS UID from the runner."""
-    if agent_uid is not None:
-        return int(agent_uid) != os.getuid()
-    return os.environ.get(ENV_PROCESS_ISOLATION, "").strip().lower() == "required"
+    """Return True ONLY when agent commands execute under a concrete OS UID != runner UID.
+
+    Never inferred from environment variables such as ``ALK_PROCESS_ISOLATION`` because
+    ``ContainerShellTaskRunner`` runs agent bash commands under the runner's own UID unless
+    a concrete ``agent_uid`` is explicitly wired and differs from ``os.getuid()``.
+    """
+    return agent_uid is not None and int(agent_uid) != os.getuid()
 
 
 def _parse_int_env(name: str, default: int) -> int:
@@ -498,7 +500,6 @@ __all__ = [
     "ENV_CACHE_DISABLE",
     "ENV_CACHE_MAX_BYTES",
     "ENV_CACHE_MAX_TASKS",
-    "ENV_PROCESS_ISOLATION",
     "WorkspaceTemplateCache",
     "is_isolated_agent_uid",
 ]

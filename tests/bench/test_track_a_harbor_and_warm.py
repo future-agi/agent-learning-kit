@@ -253,13 +253,46 @@ def test_warm_workspace_never_creates_scratch_dir_during_slow_hydration(tmp_path
 def test_r3_p1_2_same_uid_bypasses_warm_cache_while_isolated_uid_populates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R3-P1-2: same-UID local mode bypasses cache population so sibling workspace poisoning never persists."""
+    """R3-P1-2 / R4-P1-2: same-UID mode (even with ALK_PROCESS_ISOLATION=required!) bypasses warm cache."""
     import os as _os
 
     monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
     assert is_isolated_agent_uid() is False
+    # R4-P1-2: ALK_PROCESS_ISOLATION=required MUST NOT enable warm caching because
+    # container_shell runs agent bash under the runner's UID unless a concrete agent_uid != getuid() is wired!
+    monkeypatch.setenv("ALK_PROCESS_ISOLATION", "required")
+    assert is_isolated_agent_uid() is False
     assert is_isolated_agent_uid(agent_uid=_os.getuid()) is False
     assert is_isolated_agent_uid(agent_uid=_os.getuid() + 1) is True
+
+    # Verify real ContainerShellTaskRunner stays cache-disabled even under ALK_PROCESS_ISOLATION=required!
+    task = _ShellTaskDefinition(
+        task_id="hosted-same-uid-1",
+        benchmark_id="terminal-bench-2",
+        split="test",
+        domain="cli_systems",
+        prompt="check",
+        starter_files={"app.py": "VALUE = 0\n"},
+        test_outputs_py="def test_ok():\n    assert True\n",
+    )
+    runner = ContainerShellTaskRunner(benchmark_id="terminal-bench-2", _tasks=[task])
+    try:
+        assert runner._warm_cache.enabled is False
+        runner.reset("hosted-same-uid-1")
+        ws_r0 = runner.workspace_dir
+        assert ws_r0 is not None
+        # Sibling poisons episode 0 workspace; episode 1 must still be clean cold hydration with 0 cache hits!
+        (ws_r0 / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+        (ws_r0 / "PLANTED.txt").write_text("poisoned\n", encoding="utf-8")
+        runner.reset("hosted-same-uid-1")
+        ws_r1 = runner.workspace_dir
+        assert ws_r1 is not None
+        assert len(runner._warm_cache) == 0
+        assert runner._warm_cache.hits == 0
+        assert (ws_r1 / "app.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+        assert not (ws_r1 / "PLANTED.txt").exists()
+    finally:
+        runner.close()
 
     # (a) Default same-UID cache is disabled and bypasses cache population:
     # even if a sibling poisons workspace_dir during hydration, episode 2 gets a clean cold hydration.
