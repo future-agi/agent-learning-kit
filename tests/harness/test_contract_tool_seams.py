@@ -362,6 +362,8 @@ def test_save_checker_propagates_provider_owned_tools_in_both_modes(
         tools=[{"name": "emit_expense_alert", "args": [], "returns": "dict"}],
         tool_entrypoints=[],
     )
+    # The agent needs no settings: without an answer the check asks before it saves.
+    payload["runtime"]["required_environment"] = {"agent": []}
     checker = SaveChecker(source_root=repo, scan_root=repo, subfolder=None, mode=mode)
 
     async def _run() -> tuple[Any, Any]:
@@ -1073,8 +1075,12 @@ def test_declare_tool_restores_tool_entrypoints_when_contract_validation_fails(
             tool_entrypoints=existing,
         )
     )
-    declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
-    monkeypatch.setattr(contract_mod, "validate_contract", lambda _c: ["synthetic-invalid"])
+    declare = _declare_tool_from_suite(
+        contract, out, repo, require_tool_entrypoints=True
+    )
+    monkeypatch.setattr(
+        contract_mod, "validate_contract", lambda _c, saved=None: ["synthetic-invalid"]
+    )
 
     result = asyncio.run(
         declare.handler(

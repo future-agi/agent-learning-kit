@@ -431,7 +431,7 @@ jobs:
         # Unpinned install resolves OpenTelemetry SDK >= 1.40 so real Span.end() -> _on_ending dispatch is exercised.
         run: >-
           python -c "import opentelemetry.sdk.trace as t; assert hasattr(t.SpanProcessor, '_on_ending'), 'expected OTel SDK >= 1.40'"
-          && python -m pytest -q tests/test_otel_and_namespace_packaging.py
+          && python -m pytest -q tests/test_otel_and_namespace_packaging.py tests/test_cli_wheel_packaging.py
       - name: Build and install the wheel in a clean environment
         if: matrix.dependencies == 'newest'
         run: |
@@ -445,6 +445,15 @@ jobs:
           "$RUNNER_TEMP/kit-venv/bin/python" -I -m pytest -q --import-mode=importlib
           "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_default_practice_manifest_uses_committed_routing_table"
           "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_packaged_routing_table_matches_example_bytes"
+      - name: Verify fi.cli and fi.cli.output from the installed wheel outside the checkout
+        if: matrix.dependencies == 'newest'
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -c "from fi.cli.output import format_results, ResultReporter; import fi.cli.main"
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli --help > /dev/null
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli.main --help > /dev/null
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli.main --version
+          "$RUNNER_TEMP/kit-venv/bin/alk" --help > /dev/null
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2, so
@@ -590,6 +599,9 @@ jobs:
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
         # init presets, plus test_config_and_facades hangs) — track those
         # separately so this gate stays green and meaningful.
+        env:
+          # The transcript-resume test runs a real CLI against a local stub: here it must run, not skip.
+          ALK_RESUME_CLI_REQUIRED: "1"
         shell: bash
         run: |
           for flag in 0 1; do
@@ -614,6 +626,7 @@ jobs:
               tests/harness/test_provider_import.py \
               tests/harness/test_provider_drift.py \
               tests/harness/test_provider_binding_cleaning_rule.py \
+              tests/harness/test_benchmark_provider_proxy.py \
               tests/harness/test_multi_agent_compatibility_references.py \
               tests/harness/test_source_folder.py \
               tests/test_harness_refusals.py \
@@ -626,6 +639,7 @@ jobs:
               tests/harness/test_dispatch_ack.py \
               tests/harness/test_tool_evidence.py \
               tests/harness/test_chat_call_runner.py \
+              tests/harness/test_http_chat_call_runner.py \
               tests/harness/test_actor_runtime.py \
               tests/harness/test_handler_child.py \
               tests/harness/test_handler_host.py \
@@ -651,6 +665,7 @@ jobs:
               tests/test_live_mcp_worker_errors.py \
               tests/harness/test_grade.py \
               tests/harness/test_vertex_gemini_backend.py \
+              tests/harness/test_authoring_gateway.py \
               tests/harness/test_claude_workers.py \
               tests/test_harness.py \
               tests/harness/test_runtime_repair.py \
@@ -669,6 +684,11 @@ jobs:
               tests/harness/test_contract_tools_subfolder.py \
               tests/harness/test_native_workspace.py \
               tests/harness/test_secret_paths.py \
+              tests/harness/test_secret_cleaning_files.py \
+              tests/harness/test_contract_tool_seams.py \
+              tests/telemetry/test_telemetry_ledger.py \
+              tests/test_dashboard_telemetry.py \
+              tests/harness/test_native_authoring.py \
               tests/harness/test_import_roots.py \
               tests/harness/test_source_data_invariants_folder.py \
               tests/harness/test_hosted_authoring_entrypoint.py \
@@ -754,6 +774,7 @@ jobs:
               tests/test_bump_deployment_values.py \
               tests/test_release_workflow.py \
               tests/test_e2b_template_build_id.py \
+              tests/test_docker_build_inputs.py \
               tests/test_release_pr_step.py \
               tests/test_source_scenarios.py \
               tests/test_reviewed_design_sources.py \
@@ -1096,6 +1117,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest -q -rs --color=no \
+            tests/harness/test_benchmark_provider_proxy.py \
             tests/harness/test_benchmark_user_agent_runtime.py \
             tests/test_bench.py \
             tests/test_bench_artifact_in.py \
@@ -1165,6 +1187,50 @@ jobs:
             tests/test_evals_otel_redirects.py::test_zipkin_trace_export_does_not_follow_a_redirect \
             tests/test_evals_otel_redirects.py::test_a_zipkin_exporter_that_opts_in_follows_the_redirect | tee zipkin.out
           ! grep -q "skipped" zipkin.out
+
+  # The hosted image installs the SDK that uv.lock pins, with the CLI that wheel bundles, which is
+  # the CLI that resumes a stored transcript there. The job above installs the newest SDK instead.
+  locked-sdk-resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ALK_RESUME_CLI_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: "0.12.9"
+      - name: Install what uv.lock pins
+        run: >-
+          uv export --frozen --no-dev --no-emit-project
+          --extra livekit --extra harness-ui --extra harness-stores --extra hosted-tracing
+          --output-file "$RUNNER_TEMP/alk-requirements.txt"
+          && python -m pip install -r "$RUNNER_TEMP/alk-requirements.txt"
+          && python -m pip install --no-deps .
+          && python -m pip install pytest pytest-asyncio
+      - name: Check the SDK is the locked one, and find its CLI
+        run: |
+          python - <<'PY'
+          import os, pathlib, tomllib
+          import claude_agent_sdk
+          locked = next(
+              one["version"]
+              for one in tomllib.loads(pathlib.Path("uv.lock").read_text())["package"]
+              if one["name"] == "claude-agent-sdk"
+          )
+          assert claude_agent_sdk.__version__ == locked, (claude_agent_sdk.__version__, locked)
+          cli = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"ALK_RESUME_CLI_PATH={cli}\n")
+          PY
+      - name: Resume a mirrored transcript with the locked SDK's CLI
+        run: >-
+          python -m pytest -q
+          tests/harness/test_hosted_conversation.py
+          -k "mirrored or real_cli or empty_store or nothing_left_to_mirror"
 
   before-push-scripts:
     # The tests of scripts/check_new_tests_in_ci.py and scripts/before_push.py. They build

@@ -215,7 +215,24 @@ def _require_scenario_request_variables(scenarios, bundle: Path, job, interface)
         )
 
 
-def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
+def _scenario_requires_tool_evidence(
+    scenario: Any, *, sends_starts_with: bool = True
+) -> bool:
+    """Whether ``scenario`` requires tool evidence under this job's opening-line setting."""
+    if getattr(scenario, "starts_with", None) and not sends_starts_with:
+        return bool(
+            getattr(
+                scenario,
+                "needs_tool_action",
+                getattr(scenario, "requires_tool_evidence", False),
+            )
+        )
+    return bool(getattr(scenario, "requires_tool_evidence", False))
+
+
+def _representative_chat_candidates(
+    scenarios, bundle: Path, *, sends_starts_with: bool = True
+) -> list[Any]:
     """Rank representative scenarios for seal chat verification.
 
     Prefers scenarios that exercise a broad real tool surface while deprioritizing
@@ -228,7 +245,9 @@ def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
     candidates = [
         scenario
         for scenario in scenarios
-        if getattr(scenario, "requires_tool_evidence", False)
+        if _scenario_requires_tool_evidence(
+            scenario, sends_starts_with=sends_starts_with
+        )
     ]
     if not candidates:
         return list(scenarios[:3])
@@ -1202,6 +1221,28 @@ def _reseal_bundle_manifest(
         encoding="utf-8",
     )
     return sealed
+
+
+# What a build records in a bundle's metadata about a provider agent; a certify-only reseal carries each over.
+PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
+
+
+def seal_provider_metadata(
+    bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
+) -> Any:
+    """Seal into ``bundle`` each provider record of ``provider_metadata`` its manifest lacks.
+
+    Done before the runtime evidence is written, so the certificate is issued for the digest that holds them.
+    """
+    missing = {
+        key: dict(value)
+        for key in PROVIDER_METADATA_KEYS
+        if isinstance(value := (provider_metadata or {}).get(key), dict)
+        and not isinstance(manifest.metadata.get(key), dict)
+    }
+    if not missing:
+        return manifest
+    return _reseal_bundle_manifest(bundle, metadata_updates=missing)
 
 
 def stamp_certified_bundle_rl_eligibility(
@@ -2583,6 +2624,7 @@ async def validate_once(
     review=None,
     readiness_only: bool = False,
     preserve_authored: bool = False,
+    provider_metadata: Mapping[str, Any] | None = None,
 ) -> ValidationOutcome:
     """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
@@ -2591,7 +2633,12 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
+    from .job import (
+        ProviderExecutionMode,
+        SourceKind,
+        provider_owns_tool_execution,
+        provider_records_run_tools,
+    )
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
@@ -2621,7 +2668,10 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = provider_owns_tool_execution(job)
+    # A certify-only job may not say how its agent runs; the bundle it reseals does.
+    provider_owned_tools = provider_records_run_tools(
+        provider_metadata
+    ) or provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -2698,13 +2748,19 @@ async def validate_once(
         from . import input_requests
 
         build_input_values = input_requests.sync_non_secret_build_inputs(job, authoring)
+        redactable_build_inputs = {
+            key: value
+            for key, value in build_input_values.items()
+            if len(value) >= outbound._SHORTEST_REDACTABLE_SECRET
+        }
         secrets = _prepare_runtime_work(
             job, work, secrets_path, local_runtime=local_runtime
         )
         raw_secrets = json.loads(secrets.read_text())
-        # Redact both secrets and non-secret build inputs from process evidence so user-supplied
-        # env values never leak into LLM repair prompts.
-        redaction_values = {**build_input_values, **raw_secrets}
+        # Redact both secrets and non-secret build inputs long enough not to be short config
+        # values (e.g. "3") so user-supplied values never leak into LLM repair prompts without
+        # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length.
+        redaction_values = {**redactable_build_inputs, **raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
         validation_error = None
@@ -2718,7 +2774,7 @@ async def validate_once(
             dict.fromkeys(
                 [
                     *(str(value) for value in raw_secrets.values()),
-                    *build_input_values.values(),
+                    *redactable_build_inputs.values(),
                 ]
             )
         )
@@ -3173,6 +3229,9 @@ async def validate_once(
                 )
                 await check_setups(invariants, active)
                 if generic:
+                    manifest = seal_provider_metadata(
+                        bundle, manifest, provider_metadata
+                    )
                     _write_runtime_evidence(
                         job=job,
                         authoring=authoring,
@@ -3217,7 +3276,12 @@ async def validate_once(
                     _require_scenario_request_variables(
                         scenarios, bundle, job, interface
                     )
-                    candidates = _representative_chat_candidates(scenarios, bundle)
+                    from .job import actors_on, job_actors_switch
+
+                    sends_starts_with = actors_on(job_actors_switch(job))
+                    candidates = _representative_chat_candidates(
+                        scenarios, bundle, sends_starts_with=sends_starts_with
+                    )
                     representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
@@ -3226,7 +3290,9 @@ async def validate_once(
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
                     egress_sensitive = True
-                    if getattr(representative, "requires_tool_evidence", False):
+                    if _scenario_requires_tool_evidence(
+                        representative, sends_starts_with=sends_starts_with
+                    ):
                         probe_order = list(candidates[:2])
                         if len(candidates) > 2 and candidates[-1] not in probe_order:
                             probe_order.append(candidates[-1])
@@ -3555,6 +3621,7 @@ async def validate_once(
                     manifest = _reseal_bundle_manifest(
                         bundle, metadata_updates=meta_updates
                     )
+                manifest = seal_provider_metadata(bundle, manifest, provider_metadata)
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,
@@ -4759,9 +4826,19 @@ async def _validate_and_repair(
                         )
                         if status != 0:
                             return 1
-                        return _promote_data_store(
-                            contract, authoring, Path(candidate_dir)
-                        )
+                        from .contract import ContractCredentialRefused
+
+                        try:
+                            return _promote_data_store(
+                                contract, authoring, Path(candidate_dir)
+                            )
+                        except ContractCredentialRefused as refused:
+                            # Names the field, never the value; the contract stays as it was.
+                            print(
+                                f"runtime validation: data store not promoted: {refused}",
+                                flush=True,
+                            )
+                            return 1
                 if generic and _needs_runtime_plan_repair(_active_repair_diagnostics):
                     from .contract import AgentContract
                     from .runtime_repair import request_runtime_plan_patch
@@ -5352,26 +5429,38 @@ async def _validate_and_repair(
                                         )
                                     status = 0
                         elif isinstance(repair_result, RuntimePlanPatch):
-                            apply_runtime_plan_patch(
-                                source,
-                                authoring / "contract.json",
-                                repair_result,
-                                allowed_diagnostic_codes={
-                                    item.code for item in diagnostics
-                                },
-                                available_secret_aliases=available_secret_aliases,
-                                allow_ingress_repair=readiness_only,
-                            )
-                            patch_path = (
-                                authoring
-                                / "generic-harness"
-                                / f"runtime-plan-repair-{decision.sequence}.json"
-                            )
-                            patch_path.write_text(
-                                repair_result.model_dump_json(indent=2) + "\n",
-                                encoding="utf-8",
-                            )
-                            status = 0
+                            from .contract import ContractCredentialRefused
+
+                            try:
+                                apply_runtime_plan_patch(
+                                    source,
+                                    authoring / "contract.json",
+                                    repair_result,
+                                    allowed_diagnostic_codes={
+                                        item.code for item in diagnostics
+                                    },
+                                    available_secret_aliases=available_secret_aliases,
+                                    allow_ingress_repair=readiness_only,
+                                )
+                            except ContractCredentialRefused as refused:
+                                # A failed repair, as a rejected world patch is: the field is
+                                # named, never the value, and the contract stays as it was.
+                                print(
+                                    f"runtime validation: repair rejected: {refused}",
+                                    flush=True,
+                                )
+                                status = 1
+                            else:
+                                patch_path = (
+                                    authoring
+                                    / "generic-harness"
+                                    / f"runtime-plan-repair-{decision.sequence}.json"
+                                )
+                                patch_path.write_text(
+                                    repair_result.model_dump_json(indent=2) + "\n",
+                                    encoding="utf-8",
+                                )
+                                status = 0
                         else:
                             status = repair_result
                     else:

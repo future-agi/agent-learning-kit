@@ -1218,6 +1218,7 @@ class _Facts:
     """What one Python or script file showed: small tuples, never its tokens."""
 
     builds: tuple[tuple[str, int], ...]
+    # A chat model on its own, which the framework check already counts as its framework.
     models: tuple[tuple[str, int], ...]
     found_any: bool
     openai_agents: int
@@ -1248,6 +1249,7 @@ class _Facts:
     is_mcp_server_file: bool = False
     has_llm_or_agent_import: bool = False
     fw_imports: tuple[tuple[str, int], ...] = ()
+    runner_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -3758,6 +3760,7 @@ def _python_facts(
     )
     return _Facts(
         builds=tuple(builds),
+        runner_only=bool(builds) and not scan.has_non_runner_build,
         models=tuple(models),
         found_any=bool(scan.found) or bool(builds),
         openai_agents=openai_agents,
@@ -3920,6 +3923,7 @@ def _keep_js_env(name: str) -> bool:
 
 _NO_SCRIPT_FACTS = _Facts(
     builds=(),
+    runner_only=False,
     models=(),
     found_any=False,
     openai_agents=0,
@@ -4073,6 +4077,7 @@ def _script_facts(
     key_line = parsed.key_line or (parsed.builds[0][1] if parsed.builds else 0)
     return _Facts(
         builds=parsed.builds,
+        runner_only=False,
         models=(),
         found_any=bool(parsed.builds or parsed.invokes or parsed.imports_found),
         # Scoped npm `@openai/agents` is never shadowed by a local Python `agents/` folder.
@@ -4467,6 +4472,10 @@ def _sign(
             ):
                 return "framework"
         return None
+    if facts.runner_only:
+        *folders, name = path.split("/")
+        if _is_test_file(name) or "test" in folders or "tests" in folders:
+            return "graph" if path in graph_files else None
     if _effective_builds(facts, shadowed_openai=shadowed_openai):
         return "framework"
     if path in graph_files:

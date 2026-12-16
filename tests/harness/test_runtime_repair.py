@@ -3914,6 +3914,85 @@ def test_a_program_a_safe_launcher_runs_needs_its_own_evidence(tmp_path, command
         _validate_native(tmp_path, command)
 
 
+def test_a_submitted_patch_holding_a_credential_is_rejected_by_the_tool_naming_the_field(
+    tmp_path, monkeypatch
+):
+    # The model hears "patch rejected" with the field, so it can resubmit with a placeholder,
+    # rather than "accepted" and a refusal only when the patch is applied.
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("# entrypoint\n")
+    contract = AgentContract(agent="support-agent", runtime=Runtime(language="python"))
+    password = "s3cretPass"
+    answers = []
+
+    class SubmittingStage:
+        def __init__(self, spec, **kwargs):
+            self.spec = spec
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, briefing, **kwargs):
+            if "runtime_repair" not in self.spec.servers:
+                return
+            (submit,) = [
+                t
+                for t in self.spec.servers["runtime_repair"].tools
+                if t.name == "submit_runtime_plan_patch"
+            ]
+            answers.append(
+                await submit.handler(
+                    {
+                        "runtime": {
+                            "language": "python",
+                            "workdir": "service",
+                            "install": f"pip install --index-url https://deploy:{password}"
+                            "@pypi.internal.example.com/simple -e .",
+                            "command": ["python", "app.py"],
+                            "interface": {
+                                "kind": "http",
+                                "port": 8080,
+                                "path": "/chat",
+                            },
+                        },
+                        "evidence_paths": ["service/pyproject.toml", "service/app.py"],
+                        "summary": "Run the HTTP service declared by the submitted component.",
+                    }
+                )
+            )
+
+    monkeypatch.setattr(runtime_repair, "Stage", SubmittingStage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="runtime",
+        code="generated_runtime_plan_invalid",
+        message="no runtime plan",
+    )
+
+    # Nothing was accepted, so the repair ends with no patch.
+    with pytest.raises(RuntimeError, match="typed_runtime_plan_patch_not_submitted"):
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(tmp_path, contract, (diagnostic,))
+        )
+    assert answers, "the tool was never called"
+    answer = answers[0]
+    text = answer["content"][0]["text"]
+    assert answer.get("is_error") is True
+    assert text.startswith("patch rejected: ContractCredentialRefused")
+    assert "runtime.install" in text
+    assert password not in text
+
+
 @pytest.mark.parametrize(("config", "refused"), [("pyproject.toml", True), ("langgraph.json", False)])
 def test_a_repair_that_points_langgraph_dev_at_a_file_other_than_its_config_is_refused(tmp_path, config, refused):
     """As a live repair tried it on the deep agents repository: `--config pyproject.toml`."""
@@ -4031,6 +4110,42 @@ def test_a_repair_that_keeps_the_runtimes_reader_keeps_the_saved_instrumentation
     )
 
     assert repaired.instrumentation == "traceai"
+
+
+def test_a_repair_that_moves_the_agent_onto_managed_compose_saves_it_untraced(
+    tmp_path, monkeypatch
+):
+    """Same language, workdir and command: selecting the Compose service alone moves the agent
+    where no mark hook reaches, so the saved label is read again."""
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/alk/broker.sock")
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("from fi_instrumentation import register\n")
+    (tmp_path / "compose.yaml").write_text("services:\n  app:\n    build: service\n")
+    contract = AgentContract(
+        agent="agent",
+        runtime=Runtime(
+            language="python",
+            workdir="service",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+        instrumentation="traceai",
+    )
+    patch = _patch(
+        contract, execution="compose", compose_file="compose.yaml", service="app"
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+
+    assert repaired.runtime.service == "app"
+    assert repaired.instrumentation == "none"
 
 
 def _chatkit_contract(tmp_path):
@@ -6185,3 +6300,193 @@ def test_google_generative_ai_api_key_allowed_in_runtime_repair() -> None:
         {"agent": ["GOOGLE_GENERATIVE_AI_API_KEY"]},
         frozenset(),
     )
+
+
+@pytest.mark.parametrize("agent_workdir", ["", "agent"])
+def test_validate_runtime_plan_patch_rejects_cross_process_requirements_file(
+    tmp_path, agent_workdir: str
+) -> None:
+    from fi.alk.harness.contract import RuntimeToolService
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    agent_dir = tmp_path / agent_workdir if agent_workdir else tmp_path
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    (agent_dir / "requirements-extra.txt").write_text("httpx>=0.27\n", encoding="utf-8")
+    tools_dir = tmp_path / "tools-api"
+    tools_dir.mkdir()
+    (tools_dir / "server.py").write_text("print('tools')\n", encoding="utf-8")
+    (tools_dir / "requirements.txt").write_text("pydantic==2.10.4\n", encoding="utf-8")
+
+    base_runtime = Runtime(
+        language="python",
+        execution="native",
+        workdir=agent_workdir,
+        command=["python", "agent.py"],
+        tool_service=RuntimeToolService(
+            command=["python", "server.py"],
+            workdir="tools-api",
+            port=8001,
+            url_environment="TOOLS_API_URL",
+        ),
+    )
+    contract = AgentContract(
+        name="demo",
+        modality="voice",
+        runtime=base_runtime,
+    )
+
+    cross_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=base_runtime.model_copy(
+            update={"requirements_files": ["tools-api/requirements.txt"]}
+        ),
+        evidence_paths=("tools-api/requirements.txt",),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Erroneously attach sibling tool-service requirements to agent.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_requirements_cross_process"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            cross_patch,
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+
+    own_req = (
+        f"{agent_workdir}/requirements-extra.txt"
+        if agent_workdir
+        else "requirements-extra.txt"
+    )
+    own_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=base_runtime.model_copy(update={"requirements_files": [own_req]}),
+        evidence_paths=(own_req,),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Attach requirements manifest under the agent process's own root.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        own_patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+    assert repaired.runtime is not None
+    assert repaired.runtime.requirements_files == [own_req]
+
+
+def test_validate_runtime_plan_patch_rejects_compose_sibling_requirements_file(
+    tmp_path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (tmp_path / "requirements.txt").write_text("httpx>=0.27\n", encoding="utf-8")
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    sibling = tmp_path / "tools-api"
+    sibling.mkdir()
+    (sibling / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    (sibling / "requirements.txt").write_text("pydantic==2.10.4\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: .\n"
+        "  tools-api:\n"
+        "    build:\n"
+        "      context: ./tools-api\n",
+        encoding="utf-8",
+    )
+    base_runtime = Runtime(
+        language="python",
+        execution="compose",
+        compose_file="docker-compose.yml",
+        service="agent",
+        additional_services=["tools-api"],
+    )
+    contract = AgentContract(name="demo", modality="voice", runtime=base_runtime)
+    cross_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=base_runtime.model_copy(
+            update={"requirements_files": ["tools-api/requirements.txt"]}
+        ),
+        evidence_paths=("tools-api/requirements.txt",),
+        diagnostic_codes=("generated_runtime_plan_invalid",),
+        summary="Erroneously attach sibling compose service requirements.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_requirements_cross_process"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            cross_patch,
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("diag_code", "hang_in"),
+    [
+        ("generated_runtime_plan_invalid", "say"),
+        ("chat_ingress_failed", "aexit"),
+    ],
+)
+def test_request_runtime_plan_patch_times_out_hanging_stage(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, diag_code: str, hang_in: str
+) -> None:
+    import asyncio
+    import time
+
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    (tmp_path / "agent.py").write_text("print('hello')\n", encoding="utf-8")
+    contract = AgentContract(
+        name="demo",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "agent.py"],
+        ),
+    )
+
+    class HangingStage:
+        def __init__(self, spec, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            if hang_in == "aexit":
+                await asyncio.Future()
+
+        async def say(self, briefing, *, on_event=None):
+            if hang_in == "say":
+                await asyncio.Future()
+
+    monkeypatch.setattr(runtime_repair, "Stage", HangingStage)
+    if hang_in == "aexit":
+        monkeypatch.setenv("ALK_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS", "0.05")
+    else:
+        monkeypatch.delenv("ALK_RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS", raising=False)
+        monkeypatch.setattr(
+            runtime_repair, "RUNTIME_REPAIR_ATTEMPT_TIMEOUT_SECONDS", 0.05
+        )
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="runtime",
+        code=diag_code,
+        message="stalled repair test",
+    )
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="runtime_repair_attempt_timeout"):
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(tmp_path, contract, (diagnostic,))
+        )
+    assert time.monotonic() - started < 1.0
