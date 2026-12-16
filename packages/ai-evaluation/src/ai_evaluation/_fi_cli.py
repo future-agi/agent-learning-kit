@@ -15,11 +15,14 @@ from collections.abc import Sequence
 
 from ai_evaluation import MIGRATION_COMMAND
 
-# Arguments that only ask for help or the version. These print the notice and exit 0.
-INFO_ARGS = frozenset({"-h", "--help", "-v", "--version", "help"})
+# A help flag anywhere (`fi run --help`) or a version/help request as the first argument
+# prints the notice and exits 0. Everything else is a real command and exits 1.
+HELP_ARGS = frozenset({"-h", "--help"})
+FIRST_ARG_INFO = frozenset({"-v", "--version", "help"})
 
 NOTICE = (
-    "fi: this command came from the retired 'ai-evaluation' package and no longer runs evaluations.\n"
+    "fi: this command came from the retired 'ai-evaluation' package and no longer runs "
+    "evaluations.\n"
     "'ai-evaluation' has merged into 'agent-learning-kit'. To migrate, run:\n"
     f"  {MIGRATION_COMMAND}\n"
     "and 'pip install --force-reinstall --no-deps futureagi' if futureagi is installed.\n"
@@ -37,7 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     scripts and CI gates that still call ``fi run ...`` fail instead of passing silently.
     """
     args = list(sys.argv[1:] if argv is None else argv)
-    info_only = not args or any(arg in INFO_ARGS for arg in args)
+    info_only = not args or args[0] in FIRST_ARG_INFO or any(arg in HELP_ARGS for arg in args)
     print(NOTICE, file=sys.stdout if info_only else sys.stderr)
     return 0 if info_only else 1
 
