@@ -8308,6 +8308,54 @@ def test_receipt_failure_details_are_masked_before_sending() -> None:
     asyncio.run(scenario())
 
 
+class _ErroredCallRunner:
+    async def run(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise CallAborted(
+            "vapi_target_id_unavailable: missing assistant_id",
+            code="vapi_target_id_unavailable",
+        )
+
+
+def test_run_job_fails_when_only_trial_receipt_errored() -> None:
+    harness = _build_harness(scenarios=[FakeScenario("s1", "id-1", [])])
+    deps = replace(
+        harness.deps, build_call_runner=lambda *_a, **_kw: _ErroredCallRunner()
+    )
+    asyncio.run(he.run_job(harness.job_path, harness.source, harness.output, deps=deps))
+    terminals = harness.transport.terminal_events()
+    assert len(terminals) == 1
+    payload = terminals[0]["payload"]
+    assert payload["stage"] == he.HarnessStage.FAILED.value
+    assert payload["failure"]["code"] == "vapi_target_id_unavailable"
+
+
+def _receipt(status: str, domain: str | None = None, code: str = "") -> SimpleNamespace:
+    failure = (
+        SimpleNamespace(domain=domain, code=code, message=f"{code} happened")
+        if domain
+        else None
+    )
+    return SimpleNamespace(status=status, failure=failure)
+
+
+def test_an_all_errored_run_fails_on_its_environment_or_agent_failure_whatever_the_order() -> None:
+    infrastructure = _receipt("errored", "infrastructure", "world_unreachable")
+    environment = _receipt("errored", "environment", "vapi_target_id_unavailable")
+
+    for receipts in ([infrastructure, environment], [environment, infrastructure]):
+        failure = he._all_errored_failure(SimpleNamespace(receipts=receipts))
+        assert (failure["domain"], failure["code"]) == (
+            "environment",
+            "vapi_target_id_unavailable",
+        )
+
+
+def test_a_run_with_a_passed_and_an_errored_trial_is_not_failed_as_all_errored() -> None:
+    receipts = [_receipt("passed"), _receipt("errored", "environment", "x")]
+
+    assert he._all_errored_failure(SimpleNamespace(receipts=receipts)) is None
+
+
 # --- `scenario_dates`: which dates a scenario's reference fixes have been passed by the run's date ---
 #
 # Every run date here is injected; nothing reads the wall clock.

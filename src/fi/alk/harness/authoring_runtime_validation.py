@@ -1223,6 +1223,28 @@ def _reseal_bundle_manifest(
     return sealed
 
 
+# What a build records in a bundle's metadata about a provider agent; a certify-only reseal carries each over.
+PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
+
+
+def seal_provider_metadata(
+    bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
+) -> Any:
+    """Seal into ``bundle`` each provider record of ``provider_metadata`` its manifest lacks.
+
+    Done before the runtime evidence is written, so the certificate is issued for the digest that holds them.
+    """
+    missing = {
+        key: dict(value)
+        for key in PROVIDER_METADATA_KEYS
+        if isinstance(value := (provider_metadata or {}).get(key), dict)
+        and not isinstance(manifest.metadata.get(key), dict)
+    }
+    if not missing:
+        return manifest
+    return _reseal_bundle_manifest(bundle, metadata_updates=missing)
+
+
 def stamp_certified_bundle_rl_eligibility(
     authoring: Path,
     *,
@@ -2602,6 +2624,7 @@ async def validate_once(
     review=None,
     readiness_only: bool = False,
     preserve_authored: bool = False,
+    provider_metadata: Mapping[str, Any] | None = None,
 ) -> ValidationOutcome:
     """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
@@ -2610,7 +2633,12 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
+    from .job import (
+        ProviderExecutionMode,
+        SourceKind,
+        provider_owns_tool_execution,
+        provider_records_run_tools,
+    )
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
@@ -2640,7 +2668,10 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = provider_owns_tool_execution(job)
+    # A certify-only job may not say how its agent runs; the bundle it reseals does.
+    provider_owned_tools = provider_records_run_tools(
+        provider_metadata
+    ) or provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -3198,6 +3229,9 @@ async def validate_once(
                 )
                 await check_setups(invariants, active)
                 if generic:
+                    manifest = seal_provider_metadata(
+                        bundle, manifest, provider_metadata
+                    )
                     _write_runtime_evidence(
                         job=job,
                         authoring=authoring,
@@ -3587,6 +3621,7 @@ async def validate_once(
                     manifest = _reseal_bundle_manifest(
                         bundle, metadata_updates=meta_updates
                     )
+                manifest = seal_provider_metadata(bundle, manifest, provider_metadata)
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,

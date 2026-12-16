@@ -953,6 +953,7 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
     "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
     "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
+    "vapi_target_id_unavailable": FailureDomain.ENVIRONMENT,
     "state_too_large": FailureDomain.SIMULATOR,
     "call_failed": FailureDomain.INFRASTRUCTURE,
     # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
@@ -983,6 +984,7 @@ _NOT_RUN_AGAIN = frozenset(
         "text_rehearsal_no_reply",
         "text_rehearsal_unsupported_transport",
         "text_rehearsal_call_actors_unsupported",
+        "vapi_target_id_unavailable",
     }
 )
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a

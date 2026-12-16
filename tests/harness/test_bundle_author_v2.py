@@ -3808,6 +3808,141 @@ def test_generic_pipeline_prefers_canonical_world_ir(tmp_path: Path) -> None:
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
 
 
+def test_a_certify_only_certifies_the_bundle_that_holds_the_prior_provider_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+
+    from fi.alk.harness import authoring_entrypoint
+    from fi.alk.harness import authoring_runtime_validation as arv
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "db" / "schema.sql").write_text(
+        "CREATE TABLE users (id TEXT PRIMARY KEY);\n", encoding="utf-8"
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps({"modality": "chat", "tools": []}), encoding="utf-8"
+    )
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source), engine="postgresql"
+    )
+    world = WorldIR.create(source_model_fingerprint=source_model.fingerprint, tables=())
+    (artifact_root / "source-model.json").write_text(
+        source_model.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    (artifact_root / "world-ir.json").write_text(
+        world.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    job = _job(connector="http", metadata={"generic_harness_v1": True})
+    job_path = tmp_path / "job.json"
+    job_path.write_text(job.model_dump_json(), encoding="utf-8")
+    built = author_bundle_v2(
+        source=source, job=job, authoring=authoring, output=tmp_path / "built"
+    )
+    # The manifest the platform sends with a certify: only its provider records are read.
+    lifecycle = {
+        "type": "vapi",
+        "process": built.runtime.control_service,
+        "public_capability": next(
+            name
+            for name, capability in built.capabilities.items()
+            if capability.protocol.value == "http"
+        ),
+        "provision": {"command": ["python", "provider_target.py", "provision"]},
+        "destroy": {"command": ["python", "provider_target.py", "destroy"]},
+    }
+    (authoring / "environment-bundle").mkdir()
+    (authoring / "environment-bundle" / "manifest.json").write_text(
+        json.dumps({"metadata": {"provider_lifecycle": lifecycle}}), encoding="utf-8"
+    )
+
+    async def validated(job, source, authoring, *, validate, **_):
+        # Validation's own order once the runtime checks pass: the prior provider records are sealed in, the
+        # bundle is frozen, and the certificate is issued for that digest.
+        bundle = tmp_path / "validated"
+        manifest = author_bundle_v2(
+            source=source, job=job, authoring=authoring, output=bundle
+        )
+        if prior := validate.keywords.get("provider_metadata"):
+            manifest = arv.seal_provider_metadata(bundle, manifest, prior)
+        shutil.copytree(bundle, artifact_root / "certified-bundle")
+        certificate = HarnessCertification.create(
+            status=CertificationStatus.CERTIFIED,
+            source=CertificationSource(
+                digest=source_fingerprint(source), schema_hash=source_model.fingerprint
+            ),
+            authoring=CertificationAuthoring(
+                contract_hash=_artifact_digest(authoring / "contract.json"),
+                world_ir_hash=world.fingerprint,
+                scenario_set_hash=_artifact_digest(authoring / "scenarios"),
+            ),
+            compiler=CertificationCompiler(
+                version="test-compiler", bundle_digest=manifest.digest
+            ),
+            runtime=CertificationRuntime(snapshot="test", validation_attempts=1),
+            checks=CertificationChecks(
+                static=CheckStatus.PASSED,
+                schema_and_seed=CheckStatus.PASSED,
+                processes=CheckStatus.PASSED,
+                chat_ingress=CheckStatus.PASSED,
+                source_invariants=CheckStatus.PASSED,
+                scenario_setup_ready="1/1",
+                tool_contract="0/0",
+                action_behavior="0/0",
+                reset_equivalence=CheckStatus.PASSED,
+                world_isolation=CheckStatus.PASSED,
+            ),
+            repairs=RepairHistory(
+                decisions=(),
+                results=(),
+                compiler_candidates_used=0,
+                environment_patches_used=0,
+                scenario_patches_used=0,
+            ),
+        )
+        (authoring / "runtime-validation.json").write_text(
+            certificate.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(arv, "validate_and_repair", validated)
+    for name, value in (
+        ("refuse_unusable_folder", False),
+        ("_prune_suite_to_catalogue", ([], {})),
+        ("_refresh_source_facts", []),
+        ("_prepare_source_data_invariants", []),
+        ("_warn_only_source_invariants", False),
+        ("_drop_stale_invariants", []),
+        ("_persist_authored_scenario_count", None),
+        ("_write_rl_serve_data", None),
+    ):
+        monkeypatch.setattr(
+            authoring_entrypoint, name, lambda *_a, _v=value, **_kw: _v
+        )
+
+    # The seal goes through the real gate, which reads the certificate against the bundle it publishes.
+    assert (
+        authoring_entrypoint._certify_only(
+            argparse.Namespace(
+                job=job_path,
+                source=source,
+                output=authoring,
+                bundle_output=tmp_path / "bundle",
+                target_secrets=None,
+                prove_scenarios=False,
+                deadline_at=None,
+                agent_document=None,
+            )
+        )
+        == 0
+    )
+    assert load_bundle_v2(tmp_path / "bundle").metadata["provider_lifecycle"] == lifecycle
+
+
 @pytest.mark.parametrize("source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE])
 def test_generic_pipeline_reuses_the_exact_runtime_certified_bundle(
     tmp_path: Path, source_invariants,
