@@ -63,6 +63,7 @@ from .container_shell import (
     GRADER_KIND_CTF_FLAG,
     ContainerShellTaskRunner,
     ShellBenchmarkConfig,
+    _chown_tree_for_grader,
     _force_rmtree,
     _grade_container_test_outputs,
     _grade_ctf_flag,
@@ -229,6 +230,7 @@ def _grade_from_reward_file(
     workspace_dir: Path,
     test_script: str | None,
     timeout_seconds: float,
+    grader_user: str | None = None,
 ) -> tuple[bool, float | None, bool, str, str, dict[str, Any], dict[str, Any]]:
     """Run held-out Harbor ``tests/test.sh`` in a post-exit verifier dir and read verifier-owned reward files.
 
@@ -282,6 +284,10 @@ def _grade_from_reward_file(
         script_file.write_text(rewritten_script, encoding="utf-8")
         os.chmod(script_file, 0o700)
 
+        if grader_user:
+            _chown_tree_for_grader(workspace_dir, grader_user)
+            _chown_tree_for_grader(verifier_root, grader_user)
+
         grader_env = _scrubbed_env(
             workspace_dir,
             {
@@ -298,6 +304,7 @@ def _grade_from_reward_file(
                 cwd=workspace_dir,
                 env=grader_env,
                 timeout_seconds=timeout_seconds,
+                grader_user=grader_user,
             )
         except OSError as exc:
             return (
@@ -672,6 +679,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         verifier_spec: Mapping[str, Any] | None = None,
         *,
         task_id: str | None = None,
+        grader_user: str | None = None,
     ) -> dict[str, Any]:
         """Kill tracked agent processes, run post-exit verifier, and emit verdict with ``world_state``."""
         self._terminated = True
@@ -758,6 +766,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                     workspace_dir=self._workspace_dir,
                     test_script=str(test_script),
                     timeout_seconds=timeout_s,
+                    grader_user=grader_user,
                 )
             )
             details["turns_used"] = turns_used
@@ -800,6 +809,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             test_outputs_py=vf.get("test_outputs_py"),
             test_command=vf.get("test_command"),
             timeout_seconds=self._grader_timeout_seconds,
+            grader_user=grader_user,
         )
         details["turns_used"] = turns_used
         details["max_turns"] = self._max_turns

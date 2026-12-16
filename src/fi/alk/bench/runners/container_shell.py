@@ -408,6 +408,29 @@ def _scrubbed_env(
     return env
 
 
+def _resolve_grader_uid_gid(grader_user: str) -> tuple[int, int]:
+    import pwd
+
+    pw = pwd.getpwnam(grader_user)
+    return int(pw.pw_uid), int(pw.pw_gid)
+
+
+def _chown_tree_for_grader(root: Path, uid: int, gid: int) -> None:
+    """Transfer a workspace or verifier tree to ``(uid, gid)`` without following symlinks."""
+    if os.geteuid() == uid and os.getegid() == gid:
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        os.lchown(dirpath, uid, gid)
+        for name in dirnames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                os.lchown(p, uid, gid)
+        for name in filenames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                os.lchown(p, uid, gid)
+
+
 def _run_subprocess_bounded(
     argv: Sequence[str],
     *,
@@ -419,8 +442,16 @@ def _run_subprocess_bounded(
     stdin_bytes: bytes | None = None,
     pass_fds: Sequence[int] = (),
     close_parent_fds: Sequence[int] = (),
+    grader_user: str | None = None,
 ) -> tuple[int | None, str, str, bool]:
     """Run subprocess in its own session with rlimits, streaming output caps, and process-group SIGKILL cleanup."""
+    popen_extra: dict[str, Any] = {}
+    if grader_user is not None:
+        uid, gid = _resolve_grader_uid_gid(grader_user)
+        if os.geteuid() != uid or os.getegid() != gid:
+            popen_extra["user"] = uid
+            popen_extra["group"] = gid
+            popen_extra["extra_groups"] = []
     try:
         proc = subprocess.Popen(
             list(argv),
@@ -432,6 +463,7 @@ def _run_subprocess_bounded(
             start_new_session=True,
             preexec_fn=_make_rlimit_preexec(timeout_seconds),
             pass_fds=tuple(pass_fds),
+            **popen_extra,
         )
     finally:
         for fd in close_parent_fds:
@@ -972,6 +1004,7 @@ def _grade_container_test_outputs(
     test_outputs_py: str | None,
     test_command: str | None,
     timeout_seconds: float,
+    grader_user: str | None = None,
 ) -> tuple[bool, bool, str, str, dict[str, Any]]:
     """Execute held-out ``verifier/tests/test_outputs.py`` in a sibling ``0o700`` dir AFTER agent finishes.
 
@@ -1022,6 +1055,11 @@ def _grade_container_test_outputs(
             test_file.write_text(test_outputs_py, encoding="utf-8")
             os.chmod(test_file, 0o600)
 
+        if grader_user is not None:
+            uid, gid = _resolve_grader_uid_gid(grader_user)
+            _chown_tree_for_grader(verifier_root, uid, gid)
+            _chown_tree_for_grader(workspace_dir, uid, gid)
+
         # NEVER export VERIFIER_DIR or TEST_DIR into subprocess environment.
         grader_env = _scrubbed_env(
             workspace_dir,
@@ -1036,6 +1074,7 @@ def _grade_container_test_outputs(
                     cwd=workspace_dir,
                     env=grader_env,
                     timeout_seconds=timeout_seconds,
+                    grader_user=grader_user,
                 )
             except OSError:
                 return (
@@ -1108,6 +1147,7 @@ def _grade_container_test_outputs(
                     stdin_bytes=bootstrap_bytes,
                     pass_fds=(report_w,),
                     close_parent_fds=(report_w,),
+                    grader_user=grader_user,
                 )
             except OSError:
                 t_pipe.join(timeout=1.0)
@@ -2512,6 +2552,11 @@ class ContainerShellEpisode:
         return self._task_id
 
     @property
+    def supports_cli_harness(self) -> bool:
+        """True for shell/Harbor coding tasks; False for CTF flag benchmarks (Track B §8.3)."""
+        return self.grader_kind != GRADER_KIND_CTF_FLAG
+
+    @property
     def workspace_dir(self) -> Path | None:
         return self._runner.workspace_dir
 
@@ -2741,6 +2786,11 @@ class ContainerShellTaskRunner:
         if isinstance(vf, Mapping) and "known_failure" in vf:
             return bool(vf["known_failure"])
         return task_id == self._config.known_failure_task_id
+
+    @property
+    def supports_cli_harness(self) -> bool:
+        """True for shell/Harbor coding tasks; False for CTF flag benchmarks (Track B §8.3)."""
+        return self.grader_kind != GRADER_KIND_CTF_FLAG
 
     @property
     def workspace_dir(self) -> Path | None:
@@ -3240,6 +3290,7 @@ class ContainerShellTaskRunner:
         *,
         task_id: str | None = None,
         artifacts: Mapping[str, Any] | None = None,
+        grader_user: str | None = None,
     ) -> dict[str, Any]:
         """Grade the isolated workspace AFTER the agent finishes and all process groups are killed.
 
@@ -3376,6 +3427,7 @@ class ContainerShellTaskRunner:
                 test_outputs_py=vf.get("test_outputs_py"),
                 test_command=vf.get("test_command"),
                 timeout_seconds=self._grader_timeout_seconds,
+                grader_user=grader_user,
             )
         )
         details["turns_used"] = turns_used

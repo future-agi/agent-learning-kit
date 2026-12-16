@@ -19,14 +19,18 @@ class TokenTrace:
     completion_ids: list[int] = field(default_factory=list)
     logprobs: list[float] = field(default_factory=list)
     mask: list[int] = field(default_factory=list)
+    # Optional Track C multimodal row media attached alongside prompt/environment tokens (X-11).
+    media: list[Any] = field(default_factory=list)
     _missing_logprobs: bool = field(default=False, init=False, repr=False)
     _saw_model: bool = field(default=False, init=False, repr=False)
 
-    def add_prompt(self, ids: Sequence[int]) -> None:
+    def add_prompt(self, ids: Sequence[int], *, row_media: Any = None) -> None:
         """The opening prompt. Only before the first completion token."""
         if self.completion_ids:
             raise ValueError("the prompt comes before any completion token")
         self.prompt_ids.extend(int(i) for i in ids)
+        if row_media is not None:
+            self.media.append(row_media)
 
     def add_model(
         self, ids: Sequence[int], logprobs: Sequence[float] | None = None

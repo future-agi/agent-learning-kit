@@ -1818,7 +1818,7 @@ def dispatch_benchmark_world_trial(
         call_policy_calls = int(driver_result.policy_calls)
         call_policy_attempted_calls = int(driver_result.policy_attempted_calls)
         cli_harness_meta = {
-            "name": driver_result.harness,
+            "harness": driver_result.harness,
             "version": driver_result.version,
             "tool_calls": int(driver_result.tool_calls),
             "stop_reason": driver_result.stop_reason,

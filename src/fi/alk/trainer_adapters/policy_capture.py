@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import http.client
 import json
+import logging
 import re
 import secrets
 import threading
@@ -48,6 +49,7 @@ from .tito import TokenTrace, branches_from_calls
 
 _PATH_MODE_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)(/v1(?:/.*)?)$")
 _CALLS_GET_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)/calls$")
+logger = logging.getLogger(__name__)
 
 _STRIPPED_SAMPLING_FIELDS = frozenset(
     {
@@ -1241,6 +1243,7 @@ def join_path_b_rollouts(
     logprobs: list[list[float]] = []
     env_mask: list[list[int]] = []
     rewards: list[float | None] = []
+    dropped_fractions: list[float] = []
 
     def _emit_episode(ep: Mapping[str, Any]) -> bool:
         if not _is_graded_episode(ep):
@@ -1268,6 +1271,22 @@ def join_path_b_rollouts(
         if best is None:
             return False
 
+        total_trainable = sum(sum(r.mask) for r in rows)
+        kept_trainable = sum(best.mask)
+        dropped_frac = (
+            max(0.0, float(total_trainable - kept_trainable) / float(total_trainable))
+            if total_trainable > 0
+            else 0.0
+        )
+        if dropped_frac > 0.10:
+            logger.warning(
+                "Path B sync rollout dropped %.1f%% of trainable tokens across %d branches "
+                "(episode=%s); use FutureAgiAsyncRolloutLoop to train on all branches.",
+                dropped_frac * 100.0,
+                len(rows),
+                ep.get("episode_id"),
+            )
+
         ep_completion_ids = list(best.completion_ids)
         ep_logprobs = list(best.logprobs)
         ep_env_mask = list(best.mask)
@@ -1282,6 +1301,7 @@ def join_path_b_rollouts(
         logprobs.append(ep_logprobs)
         env_mask.append(ep_env_mask)
         rewards.append(reward)
+        dropped_fractions.append(dropped_frac)
         return True
 
     if expected_tasks is not None:
@@ -1321,6 +1341,9 @@ def join_path_b_rollouts(
         for ep in episode_list:
             _emit_episode(ep)
 
+    join_path_b_rollouts.last_dropped_token_fraction = (  # type: ignore[attr-defined]
+        sum(dropped_fractions) / len(dropped_fractions) if dropped_fractions else 0.0
+    )
     return {
         "prompt_ids": prompt_ids,
         "completion_ids": completion_ids,

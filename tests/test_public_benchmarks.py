@@ -87,6 +87,11 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
         "ctf-security-bench",
         "swe-bench-verified",
         "swe-rebench-v2",
+        "smoldataenvs",
+        "retro-env",
+        "portsim",
+        "airops",
+        "wordle",
     }
     assert "acme-private-support-bench" not in specs
 
@@ -1102,11 +1107,11 @@ def test_cli_public_benchmarks_end_to_end(
         "bfcl-v3-parallel",
         "terminal-bench-2",
     }.issubset(ids)
-    assert len(ids) == 22
+    assert len(ids) == 27
 
     assert cli_main(["bench", "public", "list", "--json"]) == 0
     alias_listed = json.loads(capsys.readouterr().out)
-    assert len(alias_listed["benchmarks"]) == 22
+    assert len(alias_listed["benchmarks"]) == 27
 
     rc = cli_main(
         [

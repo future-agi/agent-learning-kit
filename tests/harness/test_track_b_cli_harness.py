@@ -101,7 +101,7 @@ def test_outbound_call_summary_omits_cli_harness_when_unset() -> None:
     call_with = {
         **base_call,
         "cli_harness": {
-            "name": "claude-code",
+            "harness": "claude-code",
             "version": "2.1.270",
             "tool_calls": 4,
             "stop_reason": "completed",
@@ -121,7 +121,7 @@ def test_outbound_call_summary_omits_cli_harness_when_unset() -> None:
         call=call_with,
         failure=None,
     )
-    assert r_with["call"]["cli_harness"]["name"] == "claude-code"
+    assert r_with["call"]["cli_harness"]["harness"] == "claude-code"
     assert canonical_bytes(r_without) != canonical_bytes(r_with)
     assert OutboundCallSummary.model_validate(r_with["call"]).cli_harness["tool_calls"] == 4
 

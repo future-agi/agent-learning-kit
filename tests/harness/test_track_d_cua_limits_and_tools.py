@@ -360,17 +360,11 @@ def test_exact_change_check_on_document_task_vs_dhash_on_regular_task(
 
 
 def test_surface_agent_policies_preserve_reference_and_screenshot_mode() -> None:
-    # Avoid importing hosted_agent->psycopg if psycopg is absent by checking import cleanly
-    try:
-        from fi.alk.harness.hosted_agent import AgentSpec
-        from fi.alk.harness.surface_agent import (
-            EndpointSurfacePolicy,
-            ModelSurfacePolicy,
-        )
-    except ModuleNotFoundError as exc:
-        if "psycopg" in str(exc):
-            pytest.skip("psycopg not installed in lightweight venv")
-        raise
+    from fi.alk.harness.hosted_agent import AgentSpec
+    from fi.alk.harness.surface_agent import (
+        EndpointSurfacePolicy,
+        ModelSurfacePolicy,
+    )
 
     import httpx
 
@@ -429,7 +423,11 @@ def test_surface_agent_policies_preserve_reference_and_screenshot_mode() -> None
         {"chat": type("Chat", (), {"completions": _FakeCompletions()})()},
     )()
     model_policy = ModelSurfacePolicy(
-        AgentSpec(model="gpt-4o", instructions="Design"),
+        AgentSpec(
+            name="designer",
+            model="vertex_ai/gemini-3.7-flash",
+            instructions="Design",
+        ),
         client=fake_client,
         max_history_screenshots=1,
     )

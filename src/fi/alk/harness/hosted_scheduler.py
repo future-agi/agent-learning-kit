@@ -3314,20 +3314,30 @@ class HostedScheduler:
                     else None
                 )
                 policy_calls_before = (
-                    self._pool.policy_calls(episode) if episode else None
+                    self._pool.policy_calls(episode)
+                    if (episode and self._pool is not None)
+                    else None
                 )
                 policy_attempted_before = (
                     attempted_fn(episode)
                     if (episode and attempted_fn is not None)
                     else None
                 )
-                bench_call_file_path = self._pool.call_file(world_index)
-                if episode:
+                bench_call_file_path = (
+                    self._pool.call_file(world_index)
+                    if self._pool is not None
+                    else None
+                )
+                if episode and bench_call_file_path is not None:
                     bench_call_file_path.parent.mkdir(parents=True, exist_ok=True)
-                call_file = _write_call_file(
-                    bench_call_file_path,
-                    episode,
-                    attempt=attempt_id if attempt_id is not None else current_attempt,
+                call_file = (
+                    _write_call_file(
+                        bench_call_file_path,
+                        episode,
+                        attempt=attempt_id if attempt_id is not None else current_attempt,
+                    )
+                    if bench_call_file_path is not None
+                    else None
                 )
                 driver_for_attempt = self._benchmark_agent_driver
                 plan_max_turns: int | None = None
@@ -4956,6 +4966,41 @@ class HostedScheduler:
                 if isinstance(candidate, str) and candidate.strip():
                     scenario_task = candidate.strip()
                     break
+            surface_artifacts = None
+            reference_document: Mapping[str, Any] | None = None
+            doc_spec = getattr(surface_task_obj, "document", None)
+            if isinstance(doc_spec, Mapping):
+                from .surface_artifacts import capture_document
+
+                artifacts_dir = (
+                    visual_recorder.output_dir
+                    if visual_recorder is not None and getattr(visual_recorder, "output_dir", None)
+                    else Path(tempfile.mkdtemp(prefix="alk-hosted-cua-artifacts-"))
+                )
+                surface_artifacts = await asyncio.to_thread(
+                    capture_document,
+                    doc_spec,
+                    world=world,
+                    browser=surface_browser,
+                    desktop=surface_desktop,
+                    output=artifacts_dir,
+                )
+                if visual_recorder is not None and surface_artifacts is not None:
+                    if isinstance(surface_artifacts.document, Mapping) and hasattr(
+                        visual_recorder, "set_document_layers"
+                    ):
+                        visual_recorder.set_document_layers(surface_artifacts.document)
+                    for art_file in surface_artifacts.files:
+                        if art_file.role == "render" and hasattr(
+                            visual_recorder, "record_final_render"
+                        ):
+                            render_path = surface_artifacts.root / art_file.path
+                            if render_path.is_file():
+                                visual_recorder.record_final_render(render_path.read_bytes())
+                sol = getattr(scenario, "solution", None)
+                if isinstance(sol, Mapping) and isinstance(sol.get("document"), Mapping):
+                    reference_document = sol["document"]
+
             surface_grade = await asyncio.to_thread(
                 grade_surface,
                 surface_task_obj,
@@ -4980,6 +5025,8 @@ class HostedScheduler:
                 provider_disconnect=provider_disconnect,
                 task_text=scenario_task or "",
                 scenario_key=scenario.scenario_key,
+                surface_artifacts=surface_artifacts,
+                reference_document=reference_document,
             )
             cua_guards = surface_grade.guards
             surface_evaluations.extend(surface_grade.evaluations)

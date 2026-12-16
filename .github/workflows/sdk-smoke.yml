@@ -802,6 +802,14 @@ jobs:
               tests/harness/test_observe_adapters.py \
               tests/harness/test_runtime_repair_observed.py \
               tests/harness/test_input_requests_observed.py \
+              tests/harness/test_track_b_protocols_and_relay.py \
+              tests/harness/test_track_b_tito_and_capture.py \
+              tests/harness/test_track_c_sdk_media.py \
+              tests/harness/test_track_c_corpora.py \
+              tests/harness/test_track_c_adapters_and_trl.py \
+              tests/harness/test_track_d_cua_limits_and_tools.py \
+              tests/harness/test_track_d_artifacts_and_render.py \
+              tests/harness/test_track_d_designworld_and_eval_card.py \
               tests/test_pydantic_floor.py \
               tests/test_hosted_runner.py
             echo "::endgroup::"
@@ -1128,6 +1136,11 @@ jobs:
             tests/test_rewardhack_bench.py \
             tests/test_shell_and_swe_benchmarks.py \
             tests/bench/test_wave0_contracts.py \
+            tests/bench/test_track_a_bench_releases.py \
+            tests/bench/test_track_a_harbor_and_warm.py \
+            tests/bench/test_track_a_domains_and_from_repo.py \
+            tests/bench/test_harbor_notice_coverage.py \
+            tests/harness/test_track_b_cli_harness.py \
             tests/test_task_dataset_shipped.py \
             | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
           if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_offline.out" \

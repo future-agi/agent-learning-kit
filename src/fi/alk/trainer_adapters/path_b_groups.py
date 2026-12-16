@@ -59,8 +59,9 @@ def _extract_episode_harness_fields(
 
     cli_meta = ep.get("cli_harness")
     if isinstance(cli_meta, Mapping):
-        if harness is None and cli_meta.get("name") is not None:
-            harness = str(cli_meta["name"])
+        raw_h = cli_meta.get("harness") or cli_meta.get("name")
+        if harness is None and raw_h is not None:
+            harness = str(raw_h)
         if tool_calls is None and cli_meta.get("tool_calls") is not None:
             tool_calls = int(cli_meta["tool_calls"])
         if stop_reason is None and cli_meta.get("stop_reason") is not None:
@@ -72,8 +73,9 @@ def _extract_episode_harness_fields(
             stop_reason = str(call["stop_reason"])
         call_cli = call.get("cli_harness")
         if isinstance(call_cli, Mapping):
-            if harness is None and call_cli.get("name") is not None:
-                harness = str(call_cli["name"])
+            raw_ch = call_cli.get("harness") or call_cli.get("name")
+            if harness is None and raw_ch is not None:
+                harness = str(raw_ch)
             if tool_calls is None and call_cli.get("tool_calls") is not None:
                 tool_calls = int(call_cli["tool_calls"])
             if stop_reason is None and call_cli.get("stop_reason") is not None:

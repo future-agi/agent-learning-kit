@@ -65,6 +65,7 @@ from .tito import TokenTrace
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "futureagi"
+PATH_B_AGENT_NAME = "futureagi_path_b"
 AGENT_LOOP_CONFIG_PATH = str(Path(__file__).with_name("agent_loop_config.yaml"))
 
 
@@ -464,6 +465,124 @@ class FutureAgiAgentLoop(AgentLoopBase):
             if mm_processor_kwargs:
                 output_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
         return AgentLoopOutput(**output_kwargs)
+
+
+@register(PATH_B_AGENT_NAME)
+class FutureAgiPathBAgentLoop(AgentLoopBase):
+    """Path B veRL loop: one hosted run per rollout via ``PathBGroups(size=1)``, emitting the longest exact branch.
+
+    Workers in veRL cannot share a single grouped hosted run across processes, so each rollout starts a
+    1-trial hosted run through ``PathBGroups``. When an episode forks, emits the branch with the most
+    trainable tokens (cut at the end to ``response_length``). Ungraded or dropped episodes are returned
+    fully masked so ``fi_grpo`` excludes them from group mean and std.
+    """
+
+    max_concurrent_sessions: int | None = None
+    sdk_options: dict[str, Any] = {}
+    policy_base_url: str | None = None
+    policy_api_key: str | None = None
+    url_mode: str = "path"
+    harness: dict[str, Any] | None = None
+    proxy: Any = None
+
+    def __init__(
+        self,
+        *args: Any,
+        max_concurrent_sessions: int | None = None,
+        policy_base_url: str | None = None,
+        policy_api_key: str | None = None,
+        url_mode: str | None = None,
+        harness: Mapping[str, Any] | None = None,
+        proxy: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        adv = _configured_adv_estimator(self, kwargs)
+        if adv != "fi_grpo":
+            raise ValueError(
+                f"FutureAgiPathBAgentLoop requires algorithm.adv_estimator='fi_grpo', got {adv!r}."
+            )
+        self.response_length = self.rollout_config.response_length
+        self.policy_base_url = policy_base_url or type(self).policy_base_url
+        self.policy_api_key = policy_api_key or type(self).policy_api_key
+        self.url_mode = url_mode or type(self).url_mode
+        self.harness = dict(harness) if harness is not None else type(self).harness
+        self.proxy = proxy if proxy is not None else type(self).proxy
+        limit = max_concurrent_sessions or self.max_concurrent_sessions
+        if limit is None:
+            limit = sessions_per_worker(
+                getattr(
+                    getattr(self.rollout_config, "agent", None), "num_workers", None
+                )
+            )
+        self.gate = SessionGate.for_process(limit)
+
+    async def run(
+        self, sampling_params: dict[str, Any], **kwargs: Any
+    ) -> AgentLoopOutput:
+        from .path_b_groups import PathBGroups
+
+        info = kwargs.get("extra_info") or {}
+        environment = info["fi_environment"]
+        task = str(info.get("fi_task") or "")
+        harness = info.get("fi_harness") or self.harness
+        groups = PathBGroups(
+            environment,
+            proxy=self.proxy,
+            policy_base_url=info.get("fi_policy_base_url") or self.policy_base_url,
+            policy_api_key=info.get("fi_policy_api_key") or self.policy_api_key,
+            url_mode=str(info.get("fi_url_mode") or self.url_mode),
+            harness=dict(harness) if isinstance(harness, Mapping) else None,
+            sdk_options=dict(self.sdk_options),
+        )
+        ep = None
+        try:
+            async with self.gate.slot():
+                ep = await groups.rollout(task, group=uuid.uuid4().hex, size=1)
+        except Exception as error:
+            classify(error, gate=self.gate)
+
+        best: TokenTrace | None = None
+        reward: float | None = None
+        if ep is not None and ep.drop_reason is None and ep.reward is not None and ep.rows:
+            best = max(ep.rows, key=lambda r: (sum(r.mask), len(r.completion_ids)))
+            if sum(best.mask) > 0:
+                reward = float(ep.reward)
+                self.gate.record_success()
+            else:
+                best = None
+
+        n = self.response_length
+        if best is None or reward is None:
+            pad = getattr(self.tokenizer, "eos_token_id", None) or 0
+            return AgentLoopOutput(
+                prompt_ids=[pad],
+                response_ids=[pad],
+                response_mask=[0],
+                response_logprobs=[0.0],
+                reward_score=0.0,
+                num_turns=1,
+                metrics=AgentLoopMetrics(),
+                extra_fields={
+                    "fi_graded": False,
+                    "fi_drop_reason": getattr(ep, "drop_reason", None),
+                },
+            )
+        logprobs = best.response_logprobs
+        return AgentLoopOutput(
+            prompt_ids=list(best.prompt_ids),
+            response_ids=list(best.completion_ids[:n]),
+            response_mask=list(best.mask[:n]),
+            response_logprobs=list(logprobs[:n]) if logprobs is not None else None,
+            reward_score=reward,
+            num_turns=max(1, int(ep.tool_calls or 1)),
+            metrics=AgentLoopMetrics(),
+            extra_fields={
+                "fi_graded": True,
+                "fi_harness": ep.harness,
+                "fi_branches": len(ep.rows),
+            },
+        )
 
 
 @register_adv_est("fi_grpo")

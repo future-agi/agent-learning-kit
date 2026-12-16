@@ -610,6 +610,25 @@ def _read_episode_log(episode: Episode) -> dict[str, Any]:
     reasons = getattr(door, "sub_goal_reasons", None)
     if isinstance(reasons, Mapping):
         out["sub_goal_reasons"] = dict(reasons)
+    # Track D A-D3: include captured CUA document & artifact digests on `/episode_log`
+    # (internal Platform-only endpoint; never exposed on `/trajectory` to trainers).
+    captured = getattr(episode, "_captured_artifacts", None)
+    if captured is not None:
+        files_meta = [
+            {
+                "role": f.role,
+                "path": f.path,
+                "media_type": f.media_type,
+                "sha256": f.sha256,
+                "size": f.size,
+            }
+            for f in (getattr(captured, "files", None) or ())
+        ]
+        out["cua_document"] = {
+            "document": dict(captured.document) if isinstance(getattr(captured, "document", None), Mapping) else None,
+            "files": files_meta,
+            "problem": str(getattr(captured, "problem", "") or ""),
+        }
     return out
 
 

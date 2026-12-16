@@ -79,6 +79,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--task", dest="tasks", action="append", default=None, help="A task handle; repeat it.")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--parallelism", type=int, default=None)
+    p.add_argument(
+        "--harness",
+        default=None,
+        help="Optional CLI harness spec: 'name', 'name:version', or JSON object.",
+    )
     p.add_argument("--training-run", default=None)
     p.add_argument("--round", type=int, default=None)
     p.add_argument("--checkpoint", default=None)
@@ -97,6 +102,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("checkpoint_id")
     p.add_argument("--mode", choices=("policy_only", "hosted_agent"), required=True)
     p.add_argument("--trials", type=int, default=1)
+    p.add_argument(
+        "--harness",
+        dest="harnesses",
+        action="append",
+        default=None,
+        help="CLI harness to evaluate (repeat for cross-harness transfer): 'name', 'name:version', or JSON object.",
+    )
     p.add_argument("--idempotency-key", default=None)
 
     p = sub.add_parser("eval", parents=[common], help="One held-out evaluation's counts and pass rate.")
@@ -161,6 +173,21 @@ def _need_policy_model(args: argparse.Namespace) -> str:
     return str(args.policy_model)
 
 
+def _parse_harness_arg(raw: str) -> dict[str, Any]:
+    text = raw.strip()
+    if not text:
+        raise trainer.TrainerError("--harness must be non-empty")
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict) or not parsed.get("name"):
+            raise trainer.TrainerError("--harness JSON must be an object with 'name'")
+        return parsed
+    if ":" in text:
+        name, version = text.split(":", 1)
+        return {"name": name.strip(), "version": version.strip()}
+    return {"name": text}
+
+
 def _wait_flags(args: argparse.Namespace) -> None:
     if args.timeout is not None and not args.wait:
         raise trainer.TrainerError("--timeout only applies with --wait")
@@ -205,6 +232,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             tasks=args.tasks,
             trials=args.trials,
             parallelism=args.parallelism,
+            harness=_parse_harness_arg(args.harness) if args.harness else None,
             training_run=args.training_run,
             round=args.round,
             checkpoint=args.checkpoint,
@@ -224,6 +252,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             # The service needs the model name to score a model on its own; a hosted agent declares its own.
             policy_model=_need_policy_model(args) if args.mode == "policy_only" else args.policy_model,
             trials=args.trials,
+            harnesses=[_parse_harness_arg(h) for h in args.harnesses] if args.harnesses else None,
             idempotency_key=args.idempotency_key,
             **sdk,
         )

@@ -52,7 +52,7 @@ import uuid
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 from urllib.parse import quote
 
 import httpx
@@ -1626,6 +1626,7 @@ def start_run(
     tasks: list[str] | None = None,
     trials: int = 1,
     parallelism: int | None = None,
+    harness: Mapping[str, Any] | None = None,
     release_digest: str | None = None,
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
@@ -1666,6 +1667,8 @@ def start_run(
         body["task_specs"] = list(tasks)
     if parallelism is not None:
         body["parallelism"] = parallelism
+    if harness is not None:
+        body["harness"] = dict(harness)
     if release_digest is not None:
         body["release_digest"] = release_digest
     client = _Patient(transport or RequestsTransport())
@@ -2028,6 +2031,7 @@ def start_evaluation(
     policy_api_key: str,
     policy_model: str | None = None,
     trials: int = 1,
+    harnesses: Sequence[Mapping[str, Any]] | None = None,
     agent_prompt: str | None = None,
     idempotency_key: str | None = None,
     base_url: str | None = None,
@@ -2052,6 +2056,8 @@ def start_evaluation(
         "policy": policy,
         "trials": trials,
     }
+    if harnesses is not None:
+        body["harnesses"] = [dict(h) for h in harnesses]
     if agent_prompt is not None:
         body["agent_prompt"] = agent_prompt
     answer = _ask(

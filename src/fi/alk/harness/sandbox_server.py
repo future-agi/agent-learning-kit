@@ -3276,11 +3276,40 @@ class _ServedReleases:
     @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
         from .bundle_releases import BundleReleases
+        from .corpora import CorpusReleases, is_corpus_bundle
+        from .corpora.storage import CorpusAccess
         from .episode_customer import StageCustomer
         from .joint_judge import judge_sub_goals_jointly
+        from .releases import ReleaseError
+
+        env_dir = bundle / "environment"
+        suite_dir = bundle / "suite"
+        if is_corpus_bundle(suite_dir):
+            if request.roster:
+                raise ReleaseError(
+                    "corpus_roster_nonempty",
+                    "corpus releases compute task handles lazily and require an empty roster",
+                )
+            grant = request.corpus
+            if grant is None:
+                access = CorpusAccess(root=bundle)
+            elif grant.urls:
+                access = CorpusAccess(
+                    urls={k: v.get_secret_value() for k, v in grant.urls.items()},
+                    headers={k: v.get_secret_value() for k, v in grant.headers.items()},
+                )
+            elif grant.base_url:
+                access = CorpusAccess(
+                    base_url=grant.base_url,
+                    headers={k: v.get_secret_value() for k, v in grant.headers.items()},
+                )
+            else:
+                access = CorpusAccess(root=bundle)
+            _lock_owner_only(bundle)
+            return CorpusReleases([(env_dir, suite_dir)], access=access)
 
         return BundleReleases(
-            [(bundle / "environment", bundle / "suite")],
+            [(env_dir, suite_dir)],
             rosters={request.environment: request.roster},
             # The trainer's model is the agent; the person it serves is the hosted chat customer.
             customer=StageCustomer.for_scenario,
