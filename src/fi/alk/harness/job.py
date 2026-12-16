@@ -691,6 +691,49 @@ class RemoteBrowserMetadata(BaseModel):
     block_heavy_media: bool = True
 
 
+KNOWN_CLI_HARNESSES = frozenset({"opencode", "claude-code", "codex", "mini-swe-agent"})
+
+
+class CliHarnessPlan(BaseModel):
+    """Typed ``metadata.cli_harness`` plan for Path B multi-harness runs."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    assignments: dict[str, list[str]]
+    max_calls: int = Field(default=17, ge=1, le=100)
+    timeout_seconds: int = Field(default=600, ge=60, le=1800)
+    context_tokens: int = Field(default=131072, ge=8192, le=1048576)
+
+    @field_validator("assignments")
+    @classmethod
+    def _validate_assignments(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        if not value:
+            raise ValueError("cli_harness_assignments_empty")
+        for task_key, names in value.items():
+            if not str(task_key).strip():
+                raise ValueError("cli_harness_task_key_empty")
+            if not names:
+                raise ValueError(f"cli_harness_assignments_empty_for_task: {task_key}")
+            for name in names:
+                if name not in KNOWN_CLI_HARNESSES:
+                    raise ValueError(
+                        f"cli_harness_unknown: {name!r} (expected one of {sorted(KNOWN_CLI_HARNESSES)})"
+                    )
+        return value
+
+    def harness_for(self, task_key: str, trial_index: int = 1) -> str:
+        """Return the assigned CLI harness for ``(task_key, trial_index)`` (1-based)."""
+        names = self.assignments.get(task_key)
+        if not names:
+            raise KeyError(f"no CLI harness assignment for task {task_key!r}")
+        idx = int(trial_index) - 1
+        if idx < 0 or idx >= len(names):
+            raise IndexError(
+                f"trial_index {trial_index} out of bounds for task {task_key!r} ({len(names)} assignments)"
+            )
+        return names[idx]
+
+
 class HarnessJobMetadata(BaseModel):
     """The entries of `HarnessJob.metadata` the SDK reads by name, typed.
 
@@ -726,6 +769,16 @@ class HarnessJobMetadata(BaseModel):
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
     rl_attempt: int | None = Field(default=None, ge=1)
+    # RL path B multi-harness: per-(task, trial) CLI harness plan; requires policy_endpoint.
+    cli_harness: CliHarnessPlan | None = None
+
+    @model_validator(mode="after")
+    def _cli_harness_requires_policy_endpoint(self) -> HarnessJobMetadata:
+        if self.cli_harness is not None and self.policy_endpoint is None:
+            raise ValueError(
+                "cli_harness_requires_policy_endpoint: cli_harness cannot be used without policy_endpoint"
+            )
+        return self
 
 
 def actors_switch(

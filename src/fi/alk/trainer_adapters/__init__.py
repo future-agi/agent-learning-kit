@@ -30,23 +30,32 @@ from ._core import (
     classify,
 )
 from .difficulty import TaskDifficulty, difficulty_report
+from .path_b_groups import PathBEpisode, PathBGroups
 from .policy_capture import (
     PolicyCaptureProxy,
     build_grpo_batch,
     make_path_b_rollout_func,
 )
 from .rewards import subgoal_mean
-from .tito import TokenTrace
+from .tinker_path_b import RecordingSamplingClient, TinkerPathB
+from .tito import TokenTrace, branches_from_calls
+from .trl_async import FutureAgiAsyncRolloutLoop
 
 __all__ = [
     "DEFAULT_MAX_CONCURRENT_SESSIONS",
     "ORG_SESSION_LIMIT",
     "Dropped",
+    "FutureAgiAsyncRolloutLoop",
+    "PathBEpisode",
+    "PathBGroups",
     "PolicyCaptureProxy",
+    "RecordingSamplingClient",
     "RunStopped",
     "SessionGate",
     "TaskDifficulty",
+    "TinkerPathB",
     "TokenTrace",
+    "branches_from_calls",
     "build_grpo_batch",
     "classify",
     "difficulty_report",

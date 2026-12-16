@@ -212,6 +212,10 @@ def test_policy_capture_proxy_rewrites_model_injects_logprobs_and_records_tokens
                 "logprobs": [-0.1, -0.4],
                 "model": "Qwen/Qwen2.5-3B-Instruct",
                 "original_model": "gpt-4o",
+                "complete": True,
+                "has_tools": False,
+                "constrained": False,
+                "finish_reason": None,
             }
             assert rows[1] == {
                 "episode_id": "ep-2",
@@ -223,6 +227,10 @@ def test_policy_capture_proxy_rewrites_model_injects_logprobs_and_records_tokens
                 "logprobs": [-0.1, -0.4],
                 "model": "Qwen/Qwen2.5-3B-Instruct",
                 "original_model": "claude-3-5-sonnet",
+                "complete": True,
+                "has_tools": False,
+                "constrained": False,
+                "finish_reason": None,
             }
 
         jsonl_lines = [json.loads(line) for line in log_file.read_text().splitlines()]
