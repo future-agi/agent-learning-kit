@@ -81,8 +81,10 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--parallelism", type=int, default=None)
     p.add_argument(
         "--harness",
+        dest="harnesses",
+        action="append",
         default=None,
-        help="Optional CLI harness spec: 'name', 'name:version', or JSON object.",
+        help="Optional CLI harness name(s) (repeat or comma-separate, or pass JSON {names, max_calls, timeout_seconds, context_tokens}).",
     )
     p.add_argument("--training-run", default=None)
     p.add_argument("--round", type=int, default=None)
@@ -107,7 +109,7 @@ def _parser() -> argparse.ArgumentParser:
         dest="harnesses",
         action="append",
         default=None,
-        help="CLI harness to evaluate (repeat for cross-harness transfer): 'name', 'name:version', or JSON object.",
+        help="CLI harness to evaluate (repeat or comma-separate, or pass JSON {names, max_calls, timeout_seconds, context_tokens}).",
     )
     p.add_argument("--idempotency-key", default=None)
 
@@ -174,18 +176,49 @@ def _need_policy_model(args: argparse.Namespace) -> str:
 
 
 def _parse_harness_arg(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if not text:
-        raise trainer.TrainerError("--harness must be non-empty")
-    if text.startswith("{"):
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict) or not parsed.get("name"):
-            raise trainer.TrainerError("--harness JSON must be an object with 'name'")
-        return parsed
-    if ":" in text:
-        name, version = text.split(":", 1)
-        return {"name": name.strip(), "version": version.strip()}
-    return {"name": text}
+    return _parse_harness_args([raw])
+
+
+def _parse_harness_args(raw_values: Sequence[str]) -> dict[str, Any]:
+    """Build Platform ``RlHarnessSerializer`` payload ``{names, ...}`` from ``--harness`` args."""
+    names: list[str] = []
+    options: dict[str, Any] = {}
+    for raw in raw_values:
+        text = str(raw).strip()
+        if not text:
+            raise trainer.TrainerError("--harness must be non-empty")
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise trainer.TrainerError(f"--harness invalid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise trainer.TrainerError(
+                    "--harness JSON must be an object with 'names'"
+                )
+            try:
+                normalized = trainer._normalize_harness_payload(parsed)
+            except ValueError as exc:
+                raise trainer.TrainerError(f"--harness {exc}") from exc
+            for n in normalized["names"]:
+                if n not in names:
+                    names.append(n)
+            for key in ("max_calls", "timeout_seconds", "context_tokens"):
+                if key in normalized:
+                    options[key] = normalized[key]
+        else:
+            for part in text.split(","):
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                if cleaned not in names:
+                    names.append(cleaned)
+    if not names:
+        raise trainer.TrainerError("--harness must specify at least one harness name")
+    try:
+        return trainer._normalize_harness_payload({"names": names, **options})
+    except ValueError as exc:
+        raise trainer.TrainerError(f"--harness {exc}") from exc
 
 
 def _wait_flags(args: argparse.Namespace) -> None:
@@ -232,7 +265,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             tasks=args.tasks,
             trials=args.trials,
             parallelism=args.parallelism,
-            harness=_parse_harness_arg(args.harness) if args.harness else None,
+            harness=_parse_harness_args(args.harnesses) if args.harnesses else None,
             training_run=args.training_run,
             round=args.round,
             checkpoint=args.checkpoint,
@@ -252,7 +285,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             # The service needs the model name to score a model on its own; a hosted agent declares its own.
             policy_model=_need_policy_model(args) if args.mode == "policy_only" else args.policy_model,
             trials=args.trials,
-            harnesses=[_parse_harness_arg(h) for h in args.harnesses] if args.harnesses else None,
+            harness=_parse_harness_args(args.harnesses) if args.harnesses else None,
             idempotency_key=args.idempotency_key,
             **sdk,
         )

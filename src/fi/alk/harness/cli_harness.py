@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ logger = logging.getLogger(__name__)
 CLI_HARNESSES_MANIFEST_PATH = Path("/opt/alk/cli-harnesses.json")
 MAX_CLI_SLOTS = 8
 DEFAULT_GRACE_SECONDS = 5.0
+MAX_NATIVE_LOG_STREAM_BYTES = 512 * 1024
 _CLEANUP_TMP_DIRS: tuple[Path, ...] = (
     Path("/tmp"),
     Path("/var/tmp"),
@@ -110,6 +112,7 @@ class HarnessRun:
     transcript: tuple[dict[str, Any], ...] = ()
     native_log: str | None = None
     grader_user: str | None = None
+    error_message: str | None = None
 
 
 class HarnessStartError(RuntimeError):
@@ -552,6 +555,45 @@ def _chown_if_per_user(path: Path, user: str | None) -> None:
     os.lchown(path, pw.pw_uid, pw.pw_gid)
 
 
+def _chown_dir_only_if_per_user(path: Path, user: str | None) -> None:
+    """Chown a single directory (non-recursively) under per-user isolation.
+
+    Used for ``CODEX_HOME`` so ``svc-agent-N`` can write session files in the
+    directory while read-only ``0o444`` config files inside it stay owned by
+    ``svc-control``.
+    """
+    if user is None or isolation_mode() is not IsolationMode.PER_USER:
+        return
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return
+    if os.geteuid() == pw.pw_uid and os.getegid() == pw.pw_gid:
+        return
+    os.lchown(path, pw.pw_uid, pw.pw_gid)
+
+
+def _drain_stream_bounded(stream: Any, buf: bytearray, max_bytes: int) -> None:
+    """Continuously drain ``stream`` into ``buf`` (capped at ``max_bytes``) until EOF."""
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            remaining = max_bytes - len(buf)
+            if remaining > 0:
+                buf.extend(chunk[:remaining])
+    except OSError as exc:
+        logger.debug("cli_harness: stream read failed: %s", exc)
+    finally:
+        try:
+            stream.close()
+        except OSError as exc:
+            logger.debug("cli_harness: stream close failed: %s", exc)
+
+
 class CliHarnessDriver:
     """Drives pinned CLI harnesses on coding benchmark tasks through per-trial PolicyRelay v2."""
 
@@ -649,46 +691,52 @@ class CliHarnessDriver:
         agent_user = f"svc-agent-{slot}"
         grader_user = f"svc-tools-{slot}"
         use_per_user = isolation_mode() is IsolationMode.PER_USER
-        trial_root = Path(
-            tempfile.mkdtemp(
-                prefix=f"cli_trial_s{slot}_",
-                dir=str(self._work_directory) if self._work_directory.is_dir() else None,
-            )
-        )
+        trial_root: Path | None = None
         relay: PolicyRelay | None = None
         try:
-            harness_name = self._resolve_harness_name(scenario)
-            spec = self._harnesses.get(harness_name)
-            if spec is None:
-                raise HarnessStartError(f"unknown CLI harness {harness_name!r}")
-            binary_path = verify_harness_manifest(
-                spec,
-                manifest_path=self._manifest_path,
-                check_binary_exists=self._check_binary_exists,
+            trial_root = Path(
+                tempfile.mkdtemp(
+                    prefix=f"cli_trial_s{slot}_",
+                    dir=str(self._work_directory) if self._work_directory.is_dir() else None,
+                )
             )
-        except HarnessStartError as exc:
-            duration_ms = max(0, int((time.monotonic() - t0) * 1000))
-            shutil.rmtree(trial_root, ignore_errors=True)
-            self._slots.put(slot)
-            return HarnessRun(
-                harness=locals().get("harness_name", "unknown"),
-                version=spec.version if "spec" in locals() and spec is not None else "",
-                stop_reason="exited_nonzero",
-                exit_code=None,
-                policy_calls=0,
-                policy_attempted_calls=0,
-                tool_calls=0,
-                dropped_tools=(),
-                messages=(str(exc),),
-                turns_used=0,
-                failure_code="harness_start_failed",
-                failure_domain="environment",
-                retryable=False,
-                duration_ms=duration_ms,
-                grader_user=grader_user if use_per_user else None,
-            )
+            # P1-6: 0o711 lets svc-agent-N traverse into chowned home/tmp/config subdirs
+            # while keeping directory listing of trial_root (and 0o600 call_file) private.
+            os.chmod(trial_root, 0o711)
 
-        try:
+            harness_name = "unknown"
+            spec: HarnessSpec | None = None
+            try:
+                harness_name = self._resolve_harness_name(scenario)
+                spec = self._harnesses.get(harness_name)
+                if spec is None:
+                    raise HarnessStartError(f"unknown CLI harness {harness_name!r}")
+                binary_path = verify_harness_manifest(
+                    spec,
+                    manifest_path=self._manifest_path,
+                    check_binary_exists=self._check_binary_exists,
+                )
+            except HarnessStartError as exc:
+                duration_ms = max(0, int((time.monotonic() - t0) * 1000))
+                return HarnessRun(
+                    harness=harness_name,
+                    version=spec.version if spec is not None else "",
+                    stop_reason="exited_nonzero",
+                    exit_code=None,
+                    policy_calls=0,
+                    policy_attempted_calls=0,
+                    tool_calls=0,
+                    dropped_tools=(),
+                    messages=(),
+                    turns_used=0,
+                    failure_code="harness_start_failed",
+                    failure_domain="environment",
+                    retryable=False,
+                    duration_ms=duration_ms,
+                    grader_user=grader_user if use_per_user else None,
+                    error_message=str(exc),
+                )
+
             home_dir = trial_root / "home"
             tmp_dir = trial_root / "tmp"
             config_dir = trial_root / "config"
@@ -697,6 +745,7 @@ class CliHarnessDriver:
             config_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
             os.chmod(home_dir, 0o700)
             os.chmod(tmp_dir, 0o700)
+            os.chmod(config_dir, 0o755)
 
             call_file = trial_root / "call_execution_id"
             call_file.write_text(f"{episode_id}\n{attempt_id}\n", encoding="utf-8")
@@ -729,9 +778,11 @@ class CliHarnessDriver:
             )
             plan = spec.launch(launch_ctx)
 
-            # S9: CLI config files are owned by svc-control and mode 0o444 (read-only to agent).
+            # S9: CLI config files are owned by svc-control and mode 0o444 (read-only to agent)
+            # inside 0o755 directories so svc-agent-N can read them.
             for cfg_path, cfg_text in plan.files.items():
                 cfg_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                os.chmod(cfg_path.parent, 0o755)
                 cfg_path.write_text(cfg_text, encoding="utf-8")
                 os.chmod(cfg_path, 0o444)
 
@@ -739,6 +790,14 @@ class CliHarnessDriver:
                 _chown_if_per_user(home_dir, agent_user)
                 _chown_if_per_user(tmp_dir, agent_user)
                 _chown_if_per_user(eff_workspace, agent_user)
+                raw_codex_home = plan.env.get("CODEX_HOME")
+                if raw_codex_home:
+                    codex_home_path = Path(raw_codex_home)
+                    codex_home_path.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    os.chmod(codex_home_path, 0o755)
+                    # Chown CODEX_HOME directory itself so Codex can write session/log files,
+                    # while keeping config.toml inside it owned by svc-control (0o444).
+                    _chown_dir_only_if_per_user(codex_home_path, agent_user)
 
             popen_kwargs: dict[str, Any] = {
                 "cwd": str(eff_workspace),
@@ -768,6 +827,23 @@ class CliHarnessDriver:
                 leaf = None
 
             if proc is not None:
+                # P1-4: drain stdout and stderr continuously in daemon reader threads
+                # into bounded buffers so >64 KiB stream-json output never stalls the child!
+                stdout_buf = bytearray()
+                stderr_buf = bytearray()
+                out_thread = threading.Thread(
+                    target=_drain_stream_bounded,
+                    args=(proc.stdout, stdout_buf, MAX_NATIVE_LOG_STREAM_BYTES),
+                    daemon=True,
+                )
+                err_thread = threading.Thread(
+                    target=_drain_stream_bounded,
+                    args=(proc.stderr, stderr_buf, MAX_NATIVE_LOG_STREAM_BYTES),
+                    daemon=True,
+                )
+                out_thread.start()
+                err_thread.start()
+
                 if plan.stdin is not None and proc.stdin is not None:
                     try:
                         proc.stdin.write(plan.stdin.encode("utf-8"))
@@ -776,14 +852,14 @@ class CliHarnessDriver:
                         pass
                 try:
                     while proc.poll() is None:
-                        if relay.exhausted.is_set():
-                            hit_call_limit = True
+                        if relay.deadline_exceeded.is_set() or time.monotonic() >= deadline:
+                            hit_timeout = True
                             exit_code = _terminate_process_and_leaf(
                                 proc, leaf, grace_seconds=self._grace_seconds
                             )
                             break
-                        if time.monotonic() >= deadline:
-                            hit_timeout = True
+                        if relay.exhausted.is_set():
+                            hit_call_limit = True
                             exit_code = _terminate_process_and_leaf(
                                 proc, leaf, grace_seconds=self._grace_seconds
                             )
@@ -798,21 +874,11 @@ class CliHarnessDriver:
                             leaf.close()
                         except Exception:
                             logger.debug("cli_harness: cgroup leaf close failed on exit", exc_info=True)
-                    for stream in (proc.stdout, proc.stderr):
-                        if stream is not None:
-                            try:
-                                raw = stream.read(256 * 1024)
-                                if raw:
-                                    native_log_parts.append(
-                                        raw.decode("utf-8", errors="replace")
-                                    )
-                            except OSError as exc:
-                                logger.debug("cli_harness: stream read failed: %s", exc)
-                            finally:
-                                try:
-                                    stream.close()
-                                except OSError as exc:
-                                    logger.debug("cli_harness: stream close failed: %s", exc)
+                    out_thread.join(timeout=2.0)
+                    err_thread.join(timeout=2.0)
+                    for buf in (stdout_buf, stderr_buf):
+                        if buf:
+                            native_log_parts.append(buf.decode("utf-8", errors="replace"))
 
             # S7: count calls and tool calls exclusively from the relay's trusted view.
             policy_calls = relay.calls(episode_id, attempt_id)
@@ -863,6 +929,7 @@ class CliHarnessDriver:
                 transcript=transcript,
                 native_log="\n".join(native_log_parts) if native_log_parts else None,
                 grader_user=grader_user if use_per_user else None,
+                error_message=start_error,
             )
         finally:
             if relay is not None:
@@ -876,7 +943,8 @@ class CliHarnessDriver:
                     cleanup_slot_temp_files(slot_uid)
                 except KeyError:
                     pass
-            shutil.rmtree(trial_root, ignore_errors=True)
+            if trial_root is not None:
+                shutil.rmtree(trial_root, ignore_errors=True)
             self._slots.put(slot)
 
 

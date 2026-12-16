@@ -23,7 +23,7 @@ import secrets
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -443,8 +443,28 @@ def stream_upstream_response(
     answer: http.client.HTTPResponse,
     *,
     piece_size: int = _PIECE,
+    scrub_fn: Callable[[str], str] | None = None,
 ) -> None:
-    """Forward ``answer`` status, filtered headers, and body chunks to ``handler``."""
+    """Forward ``answer`` status, filtered headers, and body chunks to ``handler``.
+
+    When ``answer.status >= 400`` and ``scrub_fn`` is provided, the error body is
+    buffered and passed through ``scrub_fn`` so an upstream error response echoing
+    the trainer's API key never leaks it to the agent.
+    """
+    if answer.status >= 400 and scrub_fn is not None:
+        raw_err = answer.read(1024 * 1024)
+        scrubbed = scrub_fn(raw_err.decode("utf-8", errors="replace")).encode("utf-8")
+        handler.send_response(answer.status, answer.reason)
+        for key, value in answer.getheaders():
+            if key.lower() not in _DROPPED_RESPONSE:
+                handler.send_header(key, scrub_fn(value))
+        handler.send_header("content-length", str(len(scrubbed)))
+        handler.send_header("connection", "close")
+        handler.end_headers()
+        handler.wfile.write(scrubbed)
+        handler.wfile.flush()
+        return
+
     handler.send_response(answer.status, answer.reason)
     for key, value in answer.getheaders():
         if key.lower() not in _DROPPED_RESPONSE:
@@ -507,6 +527,8 @@ class PolicyRelay:
         self._tool_args = ToolArgs()
         self._lock = threading.Lock()
         self.exhausted = threading.Event()
+        self.deadline_exceeded = threading.Event()
+        self.exhausted_reason: str | None = None
         self.server = _RelayHTTPServer(("127.0.0.1", 0), _handler(self))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -606,19 +628,26 @@ class PolicyRelay:
             if messages is not None:
                 self._transcripts[key] = list(messages)
 
-    def _reserve_call_slot(self) -> bool:
-        """Atomically reserve one call slot under ``self._limits``; returns False when exhausted."""
+    def _reserve_call_slot(self) -> str | None:
+        """Atomically reserve one call slot under ``self._limits``.
+
+        Returns ``None`` on success, ``"deadline_exceeded"`` if the wall-clock deadline has
+        passed, or ``"call_limit"`` if ``max_calls`` has been reached.
+        """
         if self._limits is None:
-            return True
+            return None
         with self._lock:
-            if (
-                time.monotonic() >= self._limits.deadline
-                or self._reserved_calls >= self._limits.max_calls
-            ):
+            if time.monotonic() >= self._limits.deadline:
+                self.exhausted_reason = "deadline_exceeded"
+                self.deadline_exceeded.set()
                 self.exhausted.set()
-                return False
+                return "deadline_exceeded"
+            if self._reserved_calls >= self._limits.max_calls:
+                self.exhausted_reason = "call_limit"
+                self.exhausted.set()
+                return "call_limit"
             self._reserved_calls += 1
-            return True
+            return None
 
     def episode_attempt(self) -> tuple[str, str] | None:
         try:
@@ -833,13 +862,22 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                 self._refuse(exc.status, exc.code, str(exc), codec=codec)
                 return
 
-            if not relay._reserve_call_slot():
-                self._refuse(
-                    400,
-                    "call_limit_reached",
-                    "policy call limit or trial deadline reached",
-                    codec=codec,
-                )
+            limit_hit = relay._reserve_call_slot()
+            if limit_hit is not None:
+                if limit_hit == "deadline_exceeded":
+                    self._refuse(
+                        400,
+                        "deadline_exceeded",
+                        "trial deadline exceeded",
+                        codec=codec,
+                    )
+                else:
+                    self._refuse(
+                        400,
+                        "call_limit_reached",
+                        "policy call limit reached",
+                        codec=codec,
+                    )
                 return
 
             seq = relay.next_sequence(episode, attempt_id)
@@ -1205,13 +1243,22 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
             # Pass-through routes: /v1/chat/completions, /v1/completions, /v1/responses (hosted),
             # and /v1/embeddings (NOT counted as a policy call — fixes D11).
             is_sampled = route in _SAMPLED_PASSTHROUGH_PATHS
-            if is_sampled and not relay._reserve_call_slot():
-                self._refuse(
-                    400,
-                    "call_limit_reached",
-                    "policy call limit or trial deadline reached",
-                )
-                return
+            if is_sampled:
+                limit_hit = relay._reserve_call_slot()
+                if limit_hit is not None:
+                    if limit_hit == "deadline_exceeded":
+                        self._refuse(
+                            400,
+                            "deadline_exceeded",
+                            "trial deadline exceeded",
+                        )
+                    else:
+                        self._refuse(
+                            400,
+                            "call_limit_reached",
+                            "policy call limit reached",
+                        )
+                    return
 
             started_at = time.monotonic()
             seq = relay.next_sequence(episode, attempt_id)
@@ -1378,7 +1425,7 @@ def _handler(relay: PolicyRelay) -> type[BaseHTTPRequestHandler]:
                                 ended_at=time.monotonic(),
                             ),
                         )
-                    stream_upstream_response(self, answer)
+                    stream_upstream_response(self, answer, scrub_fn=relay._scrub_key)
             except OSError:
                 return
             finally:

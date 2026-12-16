@@ -77,6 +77,8 @@ class HarborTaskSpec:
     withheld_solution_sha256: str | None  # digest only; patch itself is never sealed
     fail_to_pass: tuple[str, ...]
     pass_to_pass: tuple[str, ...]
+    upstream_license_text: str | None = None
+    upstream_notice_text: str | None = None
 
 
 def _validate_harbor_relative_path(rel_path: str) -> Path:
@@ -259,6 +261,23 @@ def load_harbor_task_dir(
     if test_sh.exists() or test_sh.is_symlink():
         test_script = _read_confined_utf8(test_sh, tdir, label="tests/test.sh")
 
+    upstream_license_text: str | None = None
+    ul_path = tdir / "tests" / "UPSTREAM_LICENSE"
+    if ul_path.exists() or ul_path.is_symlink():
+        ul_raw = _read_confined_utf8(ul_path, tdir, label="tests/UPSTREAM_LICENSE").strip()
+        upstream_license_text = ul_raw or None
+
+    upstream_notice_text: str | None = None
+    for un_cand, un_label in (
+        (tdir / "tests" / "UPSTREAM_NOTICE", "tests/UPSTREAM_NOTICE"),
+        (tdir / "UPSTREAM_NOTICE", "UPSTREAM_NOTICE"),
+    ):
+        if un_cand.exists() or un_cand.is_symlink():
+            un_raw = _read_confined_utf8(un_cand, tdir, label=un_label).strip()
+            if un_raw:
+                upstream_notice_text = un_raw
+                break
+
     expected_flag_sha256: str | None = None
     flag_sha = tdir / "verifier" / "flag.sha256"
     flag_json = tdir / "verifier" / "flag.json"
@@ -430,6 +449,8 @@ def load_harbor_task_dir(
         withheld_solution_sha256=_hash_directory_digest(tdir / "solution", tdir),
         fail_to_pass=_load_json_string_list(tdir / "tests" / "f2p.json", tdir),
         pass_to_pass=_load_json_string_list(tdir / "tests" / "p2p.json", tdir),
+        upstream_license_text=upstream_license_text,
+        upstream_notice_text=upstream_notice_text,
     )
 
 

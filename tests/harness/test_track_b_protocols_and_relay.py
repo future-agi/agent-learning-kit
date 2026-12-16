@@ -817,3 +817,93 @@ def test_supported_sdk_prefixes_and_non_policy_strip() -> None:
         }
     )
     assert stripped == {"SAFE_VAR": "1"}
+
+
+def test_chat_stream_flags_malformed_json_and_invalid_utf8_incomplete() -> None:
+    """P1-5: malformed SSE data line or invalid UTF-8 marks stream incomplete (never crashes)."""
+    # 1. Valid chunk, then malformed JSON data line, then valid finish + [DONE] -> complete=False!
+    s1 = ChatStream()
+    s1.feed(
+        b'data: {"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"token_ids":[1,2]}]}\n'
+        b"data: {BROKEN_JSON\n"
+        b'data: {"id":"1","model":"m","choices":[{"index":0,"delta":{},"token_ids":[5],"finish_reason":"stop"}]}\n'
+        b"data: [DONE]\n"
+    )
+    s1.finish()
+    assert s1.complete is False
+
+    # 2. Invalid UTF-8 bytes in SSE stream -> does NOT raise UnicodeDecodeError; complete=False!
+    s2 = ChatStream()
+    s2.feed(b"\xff\xfe\xfd")
+    s2.feed(
+        b'\ndata: {"id":"1","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'
+        b"data: [DONE]\n"
+    )
+    s2.finish()
+    assert s2.complete is False
+
+
+def test_policy_relay_passthrough_error_body_scrubs_trainer_api_key(tmp_path: Path) -> None:
+    """P1-8: passthrough upstream 401 echoing trainer key MUST redact the key before returning."""
+    call_file = tmp_path / "call_id"
+    call_file.write_text("ep-scrub\n1\n", encoding="utf-8")
+
+    class _Echo401Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("content-length") or 0)
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {"error": {"message": f"invalid api key: {TRAINER_KEY}"}}
+            ).encode("utf-8")
+            self.send_response(401)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Echo401Handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    relay = PolicyRelay(
+        f"http://127.0.0.1:{srv.server_address[1]}/v1",
+        TRAINER_KEY,
+        call_file,
+        timeout=5,
+    )
+    try:
+        token = relay.cli_environment()["OPENAI_API_KEY"]
+        st, raw = _http_req(
+            relay.root_url,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": "m", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert st == 401
+        decoded = raw.decode("utf-8")
+        assert TRAINER_KEY not in decoded
+        assert "***" in decoded
+    finally:
+        relay.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_tool_args_cache_is_bounded_lru() -> None:
+    """P2-B4: ToolArgs evicts oldest entries once max_entries is exceeded."""
+    cache = ToolArgs(max_entries=3)
+    cache.remember("tc1", '{"a": 1}')
+    cache.remember("tc2", '{"b": 2}')
+    cache.remember("tc3", '{"c": 3}')
+    assert len(cache) == 3
+    # Touch tc1 so tc2 becomes LRU
+    assert cache.resolve("tc1", {"a": 1}) == '{"a": 1}'
+    cache.remember("tc4", '{"d": 4}')
+    assert len(cache) == 3
+    # tc2 was evicted (re-serialized), tc1 and tc4 remain cached
+    assert cache.resolve("tc1", {"a": 1}) == '{"a": 1}'
+    assert cache.resolve("tc4", {"d": 4}) == '{"d": 4}'
+    assert "tc2" not in cache._raw_by_id

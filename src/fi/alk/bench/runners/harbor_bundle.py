@@ -68,9 +68,38 @@ from .container_shell import (
     _grade_container_test_outputs,
     _grade_ctf_flag,
     _hydrate_workspace,
+    _resolve_grader_uid_gid,
     _run_subprocess_bounded,
     _scrubbed_env,
     _ShellTaskDefinition,
+)
+
+SMOLDATAENVS_MIT_UPSTREAM_LICENSE = (
+    "MIT License\n\n"
+    "Copyright (c) FineEnvs / SmolDataEnvs Contributors\n\n"
+    "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    "of this software and associated documentation files (the \"Software\"), to deal\n"
+    "in the Software without restriction, including without limitation the rights\n"
+    "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+    "copies of the Software, and to permit persons to whom the Software is\n"
+    "furnished to do so, subject to the following conditions:\n\n"
+    "The above copyright notice and this permission notice shall be included in all\n"
+    "copies or substantial portions of the Software.\n\n"
+    "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+    "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+    "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+    "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+    "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+    "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+    "SOFTWARE.\n"
+)
+
+REPO2RLENV_UPSTREAM_NOTICE = (
+    "Repo2RLEnv / SCALER Upstream Notice\n\n"
+    "This bundle includes verifier harness components derived from Repo2RLEnv\n"
+    "(Apache License, Version 2.0, pinned revision 4f88f4f) and retains upstream\n"
+    "third-party notices for exported SCALER verifier code (ByteDance / SCALER,\n"
+    "Apache License, Version 2.0).\n"
 )
 
 GRADER_KIND_HARBOR_REWARD_FILE = "harbor_reward_file"
@@ -142,6 +171,8 @@ class HarborSuiteConfig(ShellBenchmarkConfig):
     notice_text: str = ""
     access_status: str = "available"
     requires_verifier_credentials: bool = False
+    require_upstream_license_in_tests: bool = False
+    require_upstream_notice: bool = False
 
 
 HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
@@ -159,6 +190,7 @@ HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
             "SmolDataEnvs (FineEnvs/SmolDataEnvs-harbor-train) — Apache-2.0.\n"
             "Includes MIT-licensed trajectory grader derivatives (see HARBOR_SUITES_NOTICE.md).\n"
         ),
+        require_upstream_license_in_tests=True,
     ),
     "mimo-v2-6-rl": HarborSuiteConfig(
         benchmark_id="mimo-v2-6-rl",
@@ -187,6 +219,7 @@ HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
             "Repo2RLEnv — Apache-2.0 (pinned 4f88f4f).\n"
             "Retain upstream third-party notices for exported verifiers (see HARBOR_SUITES_NOTICE.md).\n"
         ),
+        require_upstream_notice=True,
     ),
     "openai-math": HarborSuiteConfig(
         benchmark_id="openai-math",
@@ -285,8 +318,9 @@ def _grade_from_reward_file(
         os.chmod(script_file, 0o700)
 
         if grader_user:
-            _chown_tree_for_grader(workspace_dir, grader_user)
-            _chown_tree_for_grader(verifier_root, grader_user)
+            uid, gid = _resolve_grader_uid_gid(grader_user)
+            _chown_tree_for_grader(workspace_dir, uid, gid)
+            _chown_tree_for_grader(verifier_root, uid, gid)
 
         grader_env = _scrubbed_env(
             workspace_dir,
@@ -491,6 +525,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             else {}
         )
         self._harbor_meta_by_task: dict[str, dict[str, Any]] = {}
+        self._suite_upstream_notice_text: str | None = None
 
         if _agent_tasks is not None:
             self._agent_tasks = {
@@ -561,6 +596,11 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 specs, per_task_errors = load_harbor_suite_with_errors(
                     resolved_dir, benchmark_id=self.benchmark_id, domain=self.domain
                 )
+                suite_un = resolved_dir / "UPSTREAM_NOTICE"
+                if suite_un.is_file() and not suite_un.is_symlink():
+                    txt = suite_un.read_text(encoding="utf-8").strip()
+                    if txt:
+                        self._suite_upstream_notice_text = txt
                 for bad_tid, err_reason in per_task_errors.items():
                     self._unserved_tasks[bad_tid] = err_reason
                 self.source_mode = src_mode
@@ -613,6 +653,10 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         vf["harbor_schema_version"] = spec.schema_version
         vf["required_image"] = spec.required_image
         vf["setup_archive_sha256"] = spec.setup_archive_sha256
+        if spec.upstream_license_text is not None:
+            vf["upstream_license_text"] = spec.upstream_license_text
+        if spec.upstream_notice_text is not None:
+            vf["upstream_notice_text"] = spec.upstream_notice_text
         self._verifier_tasks[spec.task_id] = vf
 
         self._harbor_meta_by_task[spec.task_id] = {
@@ -852,10 +896,49 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 "set a verified SPDX license identifier before sealing"
             )
 
+        tids = (
+            [str(t) for t in selected_task_ids]
+            if selected_task_ids is not None
+            else sorted(self._agent_tasks.keys())
+        )
+        # MASTER_PLAN §9: enforce required upstream license/notice texts at seal time!
+        per_task_upstream_licenses: dict[str, bytes] = {}
+        per_task_upstream_notices: dict[str, bytes] = {}
+        for tid in tids:
+            vf = self._verifier_tasks.get(tid, {})
+            if self._harbor_config.require_upstream_license_in_tests:
+                ul = str(vf.get("upstream_license_text") or "").strip()
+                if not ul:
+                    raise BenchError(
+                        f"refusing to seal Harbor suite {self.benchmark_id!r} task {tid!r}: "
+                        "missing required MIT UPSTREAM_LICENSE in tests/ directory"
+                    )
+                per_task_upstream_licenses[tid] = (ul + "\n").encode("utf-8")
+            if self._harbor_config.require_upstream_notice:
+                un = str(
+                    vf.get("upstream_notice_text")
+                    or self._suite_upstream_notice_text
+                    or ""
+                ).strip()
+                if not un:
+                    raise BenchError(
+                        f"refusing to seal Harbor suite {self.benchmark_id!r} task {tid!r}: "
+                        "missing required UPSTREAM_NOTICE alongside exported verifier code"
+                    )
+                per_task_upstream_notices[tid] = (un + "\n").encode("utf-8")
+
         env_files, suite_files = super().build_sealed_world_files(
             selected_task_ids=selected_task_ids,
             upstream_revision=upstream_revision,
         )
+        for tid, ul_bytes in per_task_upstream_licenses.items():
+            suite_files[f"scenarios/{tid}/tests/UPSTREAM_LICENSE"] = ul_bytes
+        if per_task_upstream_licenses:
+            suite_files["UPSTREAM_LICENSE"] = next(iter(per_task_upstream_licenses.values()))
+        for tid, un_bytes in per_task_upstream_notices.items():
+            suite_files[f"scenarios/{tid}/tests/UPSTREAM_NOTICE"] = un_bytes
+        if per_task_upstream_notices:
+            suite_files["UPSTREAM_NOTICE"] = next(iter(per_task_upstream_notices.values()))
         world_cfg = json.loads(env_files["world/world_config.json"].decode("utf-8"))
         world_cfg["unserved_tasks"] = dict(self._unserved_tasks)
         world_cfg["notice_required"] = bool(self._harbor_config.notice_text.strip())
@@ -918,10 +1001,16 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 env_root, suite_root, load_verifier=load_verifier
             )
             bid = str(cfg["benchmark_id"])
+            raw_license = str(cfg.get("license") or "").strip()
+            if raw_license.upper() in _UNVERIFIED_LICENSES:
+                raise BenchError(
+                    f"refusing to load sealed Harbor suite {bid!r} with missing or unverified "
+                    f"license={cfg.get('license')!r}"
+                )
             suite_cfg = HARBOR_SUITE_CONFIGS.get(bid) or HarborSuiteConfig(
                 benchmark_id=bid,
                 source_repo=str(cfg.get("source_repo") or "sealed"),
-                license=str(cfg.get("license") or "Apache-2.0"),
+                license=raw_license,
                 grader_kind=str(cfg.get("grader_kind") or GRADER_KIND_HARBOR_REWARD_FILE),
                 known_failure_task_id=f"{bid}-kf",
                 env_var="",
@@ -972,8 +1061,10 @@ __all__ = [
     "GRADER_KIND_HARBOR_REWARD_FILE",
     "HARBOR_SUITE_CONFIGS",
     "LOGS_ROOT",
+    "REPO2RLENV_UPSTREAM_NOTICE",
     "REWARD_DETAILS",
     "REWARD_FILE",
+    "SMOLDATAENVS_MIT_UPSTREAM_LICENSE",
     "SUPPORTED_HARBOR_SUITES",
     "UNSERVED_IMAGE_REQUIRED",
     "UNSERVED_VERIFIER_CREDENTIALS",

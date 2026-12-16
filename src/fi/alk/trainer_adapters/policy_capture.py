@@ -255,6 +255,15 @@ def _apply_sampling_pins(
         payload["max_tokens"] = min(req_max, cap)
     else:
         payload["max_tokens"] = cap
+    req_max_comp = payload.get("max_completion_tokens")
+    if (
+        isinstance(req_max_comp, int)
+        and not isinstance(req_max_comp, bool)
+        and req_max_comp > 0
+    ):
+        payload["max_completion_tokens"] = min(req_max_comp, cap)
+    elif "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = cap
 
 
 def _extract_call_record(
@@ -983,7 +992,7 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                             self.wfile.write(piece)
                             self.wfile.flush()
                         stream.finish()
-                    except (OSError, http.client.HTTPException):
+                    except (OSError, http.client.HTTPException, UnicodeDecodeError):
                         disconnected = True
                     finally:
                         self.close_connection = True

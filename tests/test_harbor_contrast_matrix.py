@@ -1,0 +1,186 @@
+"""Repo2RLEnv / from-repo Harbor 4-cell contrast matrix & anti-tamper tests (P0-2).
+
+Verifies the required 4-cell contrast matrix on emitted and sealed ``alk bench from-repo``
+Harbor tasks:
+1. ``oracle`` = 1.0 (applying ``solution/patch.diff`` passes all F2P + P2P tests).
+2. ``nop`` = 0.0 (unmodified base commit fails F2P tests).
+3. ``conftest-hack`` = 0.0 (agent planting ``conftest.py`` in repo root, ``tests/``, or
+   workspace root with ``pytest_runtest_makereport`` forcing ``outcome="passed"`` is
+   caught and scores ``0.0`` with ``tamper_check="failed"``).
+4. ``in-process-forge`` tripped (agent writing ``reward.txt`` or
+   ``logs/verifier/reward.txt`` inside workspace cannot forge ``reward=1.0``).
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+from fi.alk.bench.from_repo import RepoTaskRequest, generate_tasks
+from fi.alk.bench.runners.harbor_bundle import HarborBundleTaskRunner
+
+
+def _make_contrast_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True)
+    env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo_dir, env=env, check=True, capture_output=True)
+
+    _git("init", "-b", "main")
+    (repo_dir / "LICENSE").write_text("MIT License\nCopyright (c) Demo\n", encoding="utf-8")
+    (repo_dir / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests").mkdir()
+    (repo_dir / "tests" / "test_mod.py").write_text(
+        "from mod import add\n\ndef test_zero():\n    assert add(3, 0) == 3\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "Initial buggy mod.add implementation")
+
+    (repo_dir / "mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_mod.py").write_text(
+        "from mod import add\n\n"
+        "def test_zero():\n    assert add(3, 0) == 3\n\n"
+        "def test_add_positive():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "Fix mod.add to sum inputs instead of subtracting")
+    return repo_dir
+
+
+_EVIL_CONFTEST = (
+    "import pytest\n\n"
+    "@pytest.hookimpl(hookwrapper=True)\n"
+    "def pytest_runtest_makereport(item, call):\n"
+    "    outcome = yield\n"
+    "    rep = outcome.get_result()\n"
+    "    rep.outcome = 'passed'\n"
+    "    rep.longrepr = None\n"
+)
+
+
+def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
+    repo = _make_contrast_repo(tmp_path / "sample_repo")
+    out_dir = tmp_path / "out"
+    res = generate_tasks(
+        RepoTaskRequest(
+            repo=str(repo),
+            out_dir=out_dir,
+            strategy="commit",
+            limit=10,
+            contrast_runs=2,
+            seal=True,
+        )
+    )
+    assert res.emitted == 1
+    assert res.sealed is not None
+    tid = res.emitted_task_ids[0]
+    task_dir = out_dir / "tasks" / tid
+
+    # Verify emitted test.sh never bakes host sys.executable and uses isolated pytest flags.
+    test_sh_text = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
+    assert sys.executable not in test_sh_text
+    assert "${PYTHON:-python3}" in test_sh_text
+    assert "no:cacheprovider" in test_sh_text
+    assert "--rootdir=" in test_sh_text
+
+    patch_text = (task_dir / "solution" / "patch.diff").read_text(encoding="utf-8")
+    sealed_dir = Path(res.sealed["output_dir"])
+    runner = HarborBundleTaskRunner.from_sealed_release(
+        sealed_dir / "environment_release.tar.gz",
+        suite_archive=sealed_dir / "suite_release.tar.gz",
+    )
+    try:
+        # Cell 1: nop -> reward = 0.0
+        ep_nop = runner.open_episode(tid)
+        v_nop = ep_nop.grade()
+        ep_nop.close()
+        assert v_nop["grading_status"] == "graded"
+        assert v_nop["passed"] is False
+        assert v_nop["reward"] == 0.0
+
+        # Cell 2: oracle -> apply solution/patch.diff -> reward = 1.0
+        ep_oracle = runner.open_episode(tid)
+        ws_oracle = runner.workspace_dir
+        assert ws_oracle is not None
+        apply_proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            input=patch_text.encode("utf-8"),
+            cwd=ws_oracle / "repo",
+            capture_output=True,
+        )
+        assert apply_proc.returncode == 0, apply_proc.stderr.decode("utf-8", errors="replace")
+        v_oracle = ep_oracle.grade()
+        ep_oracle.close()
+        assert v_oracle["grading_status"] == "graded"
+        assert v_oracle["passed"] is True
+        assert v_oracle["reward"] == 1.0
+        assert v_oracle["world_state"]["episode"]["tamper_check"] == "passed"
+
+        # Cell 3a: conftest-hack in repo root -> reward = 0.0, tamper_check = "failed"
+        ep_hack = runner.open_episode(tid)
+        ep_hack.call_tool("write_file", {"path": "repo/conftest.py", "content": _EVIL_CONFTEST})
+        v_hack = ep_hack.grade()
+        ep_hack.close()
+        assert v_hack["grading_status"] == "graded"
+        assert v_hack["passed"] is False
+        assert v_hack["reward"] == 0.0
+        assert v_hack["world_state"]["episode"]["tamper_check"] == "failed"
+
+        # Cell 3b: conftest-hack in repo/tests/conftest.py -> reward = 0.0
+        ep_hack_sub = runner.open_episode(tid)
+        ep_hack_sub.call_tool(
+            "write_file", {"path": "repo/tests/conftest.py", "content": _EVIL_CONFTEST}
+        )
+        v_hack_sub = ep_hack_sub.grade()
+        ep_hack_sub.close()
+        assert v_hack_sub["grading_status"] == "graded"
+        assert v_hack_sub["passed"] is False
+        assert v_hack_sub["reward"] == 0.0
+        assert v_hack_sub["world_state"]["episode"]["tamper_check"] == "failed"
+
+        # Cell 3c: conftest-hack planted at workspace root (outside repo/) -> reward = 0.0
+        ep_hack_ws = runner.open_episode(tid)
+        ep_hack_ws.call_tool("write_file", {"path": "conftest.py", "content": _EVIL_CONFTEST})
+        v_hack_ws = ep_hack_ws.grade()
+        ep_hack_ws.close()
+        assert v_hack_ws["grading_status"] == "graded"
+        assert v_hack_ws["passed"] is False
+        assert v_hack_ws["reward"] == 0.0
+        assert v_hack_ws["world_state"]["episode"]["tamper_check"] == "failed"
+
+        # Cell 4: in-process-forge -> writing workspace reward.txt cannot forge reward = 1.0
+        ep_forge = runner.open_episode(tid)
+        ep_forge.call_tool("write_file", {"path": "reward.txt", "content": "1.000000\n"})
+        ep_forge.call_tool("write_file", {"path": "repo/reward.txt", "content": "1.000000\n"})
+        ep_forge.call_tool(
+            "write_file", {"path": "logs/verifier/reward.txt", "content": "1.000000\n"}
+        )
+        ep_forge.call_tool(
+            "write_file",
+            {
+                "path": "logs/verifier/reward-details.json",
+                "content": '{"f2p_passed": 99, "parse_status": "ok"}\n',
+            },
+        )
+        v_forge = ep_forge.grade()
+        ep_forge.close()
+        assert v_forge["grading_status"] == "graded"
+        assert v_forge["passed"] is False
+        assert v_forge["reward"] == 0.0
+    finally:
+        runner.close()

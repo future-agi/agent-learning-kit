@@ -124,10 +124,18 @@ class FutureAgiAsyncRolloutLoop:
             raise ValueError(
                 "lora_name is not supported by FutureAgiAsyncRolloutLoop until LoRA policy serving is qualified"
             )
-        if sampling is None and proxy is None and groups is None:
-            raise ValueError(
-                "sampling pins are required for multi-harness Path B rollout loops"
-            )
+        if groups is None:
+            if proxy is not None:
+                if getattr(proxy, "_sampling", None) is None:
+                    if sampling is None:
+                        raise ValueError(
+                            "sampling pins are required on passed proxy= for multi-harness Path B rollout loops"
+                        )
+                    proxy._sampling = sampling
+            elif sampling is None:
+                raise ValueError(
+                    "sampling pins are required for multi-harness Path B rollout loops"
+                )
         self._environment = environment
         self._upstream_base_url = upstream_base_url
         self._proxy = proxy
@@ -222,7 +230,7 @@ class FutureAgiAsyncRolloutLoop:
 
         if self._reward_fn is not None:
             custom = self._reward_fn(episode)
-            if custom is None or math.isnan(float(custom)):
+            if custom is None or not math.isfinite(float(custom)):
                 return self._build_rollout_object([], float("nan"), episode)
             final_reward = float(custom)
         else:

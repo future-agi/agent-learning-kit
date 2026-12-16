@@ -725,3 +725,54 @@ def test_tinker_path_b_recording_client_and_masked_ungraded() -> None:
     assert ep1.reward == 1.0 and len(tr1) == 1 and tr1[0].masked is False
     assert ep2.reward is None and tr2[0].masked is True and tr2[0].reward is None
     assert tr2[0].metrics[PARSE_ERROR_MASKED_METRIC_KEY] == 1.0
+
+
+def test_sampling_pins_cap_max_completion_tokens_and_trl_tinker_guards() -> None:
+    """P2-B3 & P2-B4: max_completion_tokens capped; trl_async requires pins on proxy=; Tinker masks NaN/inf."""
+    from fi.alk.trainer_adapters.path_b_groups import PathBEpisode
+    from fi.alk.trainer_adapters.policy_capture import _apply_sampling_pins
+    from fi.alk.trainer_adapters.tinker_path_b import episode_to_tinker_transitions
+
+    # P2-B3: max_completion_tokens is capped with the same max_tokens pin cap!
+    payload: dict[str, Any] = {"max_tokens": 99999, "max_completion_tokens": 99999}
+    _apply_sampling_pins(payload, {"temperature": 0.7, "max_tokens": 1024})
+    assert payload["max_tokens"] == 1024
+    assert payload["max_completion_tokens"] == 1024
+
+    # P2-B4: FutureAgiAsyncRolloutLoop refuses proxy= configured without sampling pins
+    class _FakeUnpinnedProxy:
+        _sampling = None
+
+    with pytest.raises(ValueError, match="sampling"):
+        FutureAgiAsyncRolloutLoop(
+            "endless-terminals",
+            proxy=_FakeUnpinnedProxy(),  # type: ignore[arg-type]
+        )
+
+    # P2-B4: TinkerPathB treats NaN and inf from reward_fn as None (ungraded/masked)
+    ep = PathBEpisode(
+        task="t1",
+        harness="opencode",
+        reward=1.0,
+        rows=branches_from_calls(
+            [
+                {
+                    "call_seq": 1,
+                    "prompt_token_ids": [1, 2],
+                    "completion_token_ids": [3],
+                    "logprobs": [-0.1],
+                }
+            ]
+        ),
+        tool_calls=0,
+        stop_reason="completed",
+        drop_reason=None,
+        episode_id="ep-nan",
+        attempt_id="1",
+    )
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        transitions = episode_to_tinker_transitions(ep, reward_fn=lambda _e, v=bad_val: v)
+        assert len(transitions) == 1
+        assert transitions[0].masked is True
+        assert transitions[0].reward is None
+        assert transitions[0].metrics[PARSE_ERROR_MASKED_METRIC_KEY] == 1.0

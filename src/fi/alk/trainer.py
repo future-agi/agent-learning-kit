@@ -1616,6 +1616,104 @@ def _open_episode(
 # --- "train my model": we run your agent, your model answers its calls -------------------------
 
 
+_HARNESS_ALLOWED_KEYS = frozenset(
+    {"names", "max_calls", "timeout_seconds", "context_tokens"}
+)
+_HARNESS_INT_KEYS = frozenset({"max_calls", "timeout_seconds", "context_tokens"})
+
+
+def _normalize_harness_payload(
+    harness: Mapping[str, Any] | Sequence[str] | str,
+) -> dict[str, Any]:
+    """Validate and normalize a CLI harness spec to match Platform ``RlHarnessSerializer``.
+
+    Platform accepts ONLY ``{names, max_calls, timeout_seconds, context_tokens}``
+    with ``extra="forbid"``.
+    """
+    if isinstance(harness, str):
+        names = [part.strip() for part in harness.split(",") if part.strip()]
+        if not names:
+            raise ValueError("harness names must be a non-empty list of strings")
+        return {"names": names}
+    if isinstance(harness, Mapping):
+        extra = set(harness.keys()) - _HARNESS_ALLOWED_KEYS
+        if extra:
+            raise ValueError(
+                f"unknown harness key(s) {sorted(extra)}; "
+                f"allowed keys are {sorted(_HARNESS_ALLOWED_KEYS)}"
+            )
+        raw_names = harness.get("names")
+        if (
+            not isinstance(raw_names, (list, tuple))
+            or not raw_names
+            or any(not isinstance(n, str) or not n.strip() for n in raw_names)
+        ):
+            raise ValueError("harness['names'] must be a non-empty list of harness names")
+        out: dict[str, Any] = {"names": [n.strip() for n in raw_names]}
+        for key in ("max_calls", "timeout_seconds", "context_tokens"):
+            if key in harness and harness[key] is not None:
+                val = harness[key]
+                if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                    raise ValueError(f"harness[{key!r}] must be a positive integer")
+                out[key] = val
+        return out
+    if isinstance(harness, Sequence):
+        return _normalize_legacy_harnesses(harness)
+    raise ValueError("harness must be a mapping matching {names, max_calls, timeout_seconds, context_tokens}")
+
+
+def _normalize_legacy_harnesses(
+    harnesses: Sequence[str | Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Convert a legacy list of harness names/mappings into a single Platform ``harness`` dict."""
+    if not harnesses:
+        raise ValueError("harnesses must be non-empty")
+    names: list[str] = []
+    options: dict[str, int] = {}
+    for item in harnesses:
+        if isinstance(item, str):
+            for part in item.split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in names:
+                    names.append(cleaned)
+        elif isinstance(item, Mapping):
+            allowed_legacy = _HARNESS_ALLOWED_KEYS | {"name"}
+            extra = set(item.keys()) - allowed_legacy
+            if extra:
+                raise ValueError(
+                    f"unknown harness key(s) {sorted(extra)}; "
+                    f"allowed keys are {sorted(_HARNESS_ALLOWED_KEYS)}"
+                )
+            if "names" in item:
+                raw_names = item["names"]
+                if not isinstance(raw_names, (list, tuple)) or not raw_names:
+                    raise ValueError("harness['names'] must be a non-empty list of strings")
+                for n in raw_names:
+                    if not isinstance(n, str) or not n.strip():
+                        raise ValueError("harness['names'] entries must be non-empty strings")
+                    if n.strip() not in names:
+                        names.append(n.strip())
+            elif "name" in item:
+                raw_name = item["name"]
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    raise ValueError("harness['name'] must be a non-empty string")
+                if raw_name.strip() not in names:
+                    names.append(raw_name.strip())
+            else:
+                raise ValueError("harness mapping must include 'names'")
+            for key in _HARNESS_INT_KEYS:
+                if key in item and item[key] is not None:
+                    val = item[key]
+                    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                        raise ValueError(f"harness[{key!r}] must be a positive integer")
+                    options[key] = val
+        else:
+            raise ValueError("harnesses entries must be strings or mappings")
+    if not names:
+        raise ValueError("harnesses must specify at least one harness name")
+    return _normalize_harness_payload({"names": names, **options})
+
+
 def start_run(
     environment: str,
     *,
@@ -1668,7 +1766,7 @@ def start_run(
     if parallelism is not None:
         body["parallelism"] = parallelism
     if harness is not None:
-        body["harness"] = dict(harness)
+        body["harness"] = _normalize_harness_payload(harness)
     if release_digest is not None:
         body["release_digest"] = release_digest
     client = _Patient(transport or RequestsTransport())
@@ -2031,7 +2129,8 @@ def start_evaluation(
     policy_api_key: str,
     policy_model: str | None = None,
     trials: int = 1,
-    harnesses: Sequence[Mapping[str, Any]] | None = None,
+    harness: Mapping[str, Any] | None = None,
+    harnesses: Sequence[str | Mapping[str, Any]] | None = None,
     agent_prompt: str | None = None,
     idempotency_key: str | None = None,
     base_url: str | None = None,
@@ -2046,6 +2145,8 @@ def start_evaluation(
     evaluation (``evaluation_id``, ``state``); pass its id to ``wait_for_evaluation``. You get counts
     and a pass rate back, never a test task. Keep the model endpoint up until the state is
     ``completed``."""
+    if harness is not None and harnesses is not None:
+        raise ValueError("pass either harness or harnesses, not both")
     policy: dict[str, Any] = {"base_url": policy_base_url, "api_key": policy_api_key}
     if policy_model is not None:
         policy["model"] = policy_model
@@ -2056,8 +2157,10 @@ def start_evaluation(
         "policy": policy,
         "trials": trials,
     }
-    if harnesses is not None:
-        body["harnesses"] = [dict(h) for h in harnesses]
+    if harness is not None:
+        body["harness"] = _normalize_harness_payload(harness)
+    elif harnesses is not None:
+        body["harness"] = _normalize_legacy_harnesses(harnesses)
     if agent_prompt is not None:
         body["agent_prompt"] = agent_prompt
     answer = _ask(

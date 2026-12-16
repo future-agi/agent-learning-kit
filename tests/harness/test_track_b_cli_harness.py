@@ -690,3 +690,425 @@ def test_hosted_scheduler_benchmark_world_writes_call_file_and_applies_policy_ca
     assert receipt.call.policy_attempted_calls == 3
     assert receipt.call.attempt_id == "2.1"
     assert len(emitted_receipts) == 1
+
+
+# ---------------------------------------------------------------------------
+# P0-3: ALK <-> Platform RlHarnessSerializer & RlEvaluationRequestSerializer contract
+# ---------------------------------------------------------------------------
+
+
+def test_rl_cli_and_trainer_harness_wire_contract_matches_platform_serializers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-3: verify exact Platform wire contract for start-run and eval-start."""
+    from fi.alk import rl_cli, trainer
+
+    # Vendored Platform RlHarnessSerializer allowed field set (extra="forbid")
+    platform_rl_harness_fields = {"names", "max_calls", "timeout_seconds", "context_tokens"}
+    captured_requests: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _RecordingTransport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers: dict[str, str] | None = None,
+            json_body: dict[str, Any] | None = None,
+            **_kw: Any,
+        ) -> tuple[int, dict[str, Any]]:
+            del headers
+            captured_requests.append((method, url, dict(json_body or {})))
+            if url.endswith("/runs"):
+                return 200, {"run_id": "run-1", "state": "running", "episodes": []}
+            return 200, {"evaluation_id": "eval-1", "state": "running"}
+
+    transport = _RecordingTransport()
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("FI_POLICY_API_KEY", "pol-key")
+
+    # 1. `alk rl start-run` with repeatable --harness
+    rc1 = rl_cli.main(
+        [
+            "start-run",
+            "endless-terminals",
+            "--policy-base-url",
+            "https://policy.example/v1",
+            "--harness",
+            "claude-code",
+            "--harness",
+            "codex",
+        ],
+        transport=transport,
+    )
+    assert rc1 == 0
+    _, url1, body1 = captured_requests[-1]
+    assert url1.endswith("/runs")
+    assert "harness" in body1 and "harnesses" not in body1
+    assert set(body1["harness"].keys()) <= platform_rl_harness_fields
+    assert body1["harness"] == {"names": ["claude-code", "codex"]}
+
+    # 2. `alk rl start-run` with JSON object containing all 4 Platform fields
+    rc2 = rl_cli.main(
+        [
+            "start-run",
+            "endless-terminals",
+            "--policy-base-url",
+            "https://policy.example/v1",
+            "--harness",
+            '{"names":["opencode"],"max_calls":25,"timeout_seconds":900,"context_tokens":65536}',
+        ],
+        transport=transport,
+    )
+    assert rc2 == 0
+    _, _, body2 = captured_requests[-1]
+    assert set(body2["harness"].keys()) <= platform_rl_harness_fields
+    assert body2["harness"] == {
+        "names": ["opencode"],
+        "max_calls": 25,
+        "timeout_seconds": 900,
+        "context_tokens": 65536,
+    }
+
+    # 3. `alk rl eval-start` sends singular `harness`, NOT plural `harnesses`!
+    rc3 = rl_cli.main(
+        [
+            "eval-start",
+            "endless-terminals",
+            "ckpt-42",
+            "--mode",
+            "hosted_agent",
+            "--policy-base-url",
+            "https://policy.example/v1",
+            "--harness",
+            "claude-code,codex",
+        ],
+        transport=transport,
+    )
+    assert rc3 == 0
+    _, url3, body3 = captured_requests[-1]
+    assert url3.endswith("/evaluations")
+    assert "harness" in body3 and "harnesses" not in body3
+    assert set(body3["harness"].keys()) <= platform_rl_harness_fields
+    assert body3["harness"] == {"names": ["claude-code", "codex"]}
+
+    # 4. SDK trainer.start_evaluation accepts singular harness= AND legacy harnesses=[...] -> singular body["harness"]
+    trainer.start_evaluation(
+        "endless-terminals",
+        "ckpt-42",
+        mode="hosted_agent",
+        policy_base_url="https://policy.example/v1",
+        policy_api_key="pol-key",
+        harnesses=[{"name": "claude-code"}, {"name": "opencode"}],
+        transport=transport,
+    )
+    _, _, body4 = captured_requests[-1]
+    assert "harness" in body4 and "harnesses" not in body4
+    assert body4["harness"] == {"names": ["claude-code", "opencode"]}
+
+    # 5. Unknown keys (like old {"name": ...} or {"version": ...}) are refused upfront!
+    with pytest.raises(ValueError, match="unknown harness key"):
+        trainer.start_run(
+            "endless-terminals",
+            policy_base_url="https://policy.example/v1",
+            policy_api_key="pol-key",
+            harness={"name": "claude-code", "version": "2.1.270"},
+            transport=transport,
+        )
+
+
+# ---------------------------------------------------------------------------
+# P1-4: >64 KiB stdout/stderr pipe draining never stalls the CLI subprocess
+# ---------------------------------------------------------------------------
+
+
+def test_cli_harness_drains_large_stdout_and_stderr_without_stalling(tmp_path: Path) -> None:
+    """P1-4: fake CLI writing 300 KB to stdout + 300 KB to stderr completes cleanly in <2s."""
+    import time
+
+    srv, trainer_url = _start_fake_trainer_for_cli()
+    try:
+        fake_cli = tmp_path / "noisy_cli.py"
+        fake_cli.write_text(
+            "import sys\n"
+            "sys.stdout.write('A' * 307200)\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write('B' * 307200)\n"
+            "sys.stderr.flush()\n",
+            encoding="utf-8",
+        )
+        manifest = tmp_path / "cli-harnesses.json"
+        manifest.write_text(
+            json.dumps({"opencode": {"version": "1.18.31", "binary": str(fake_cli)}}),
+            encoding="utf-8",
+        )
+        spec = HarnessSpec(
+            name="opencode",
+            version="1.18.31",
+            binary=fake_cli,
+            launch=lambda lc: LaunchPlan(
+                argv=(sys.executable, str(lc.binary)),
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(lc.home_dir)},
+            ),
+        )
+        plan = CliHarnessPlan(assignments={"t1": ["opencode"]}, max_calls=2, timeout_seconds=60)
+        driver = CliHarnessDriver(
+            plan,
+            open_relay=lambda cf, lim, translate_responses=True: PolicyRelay(
+                trainer_url,
+                CANARY_TRAINER_KEY,
+                cf,
+                timeout=5,
+                limits=lim,
+                translate_responses=translate_responses,
+            ),
+            work_directory=tmp_path,
+            manifest_path=manifest,
+            harnesses={"opencode": spec},
+            grace_seconds=0.1,
+        )
+        ws = tmp_path / "ws_noisy"
+        ws.mkdir()
+        scenario = SimpleNamespace(
+            scenario_key="t1", source_scenario_key="t1", call_execution_id="ep-noisy", trial_index=1
+        )
+        t0 = time.monotonic()
+        run = driver.for_attempt(scenario, "1")(None, {"instruction": "go"}, workspace_dir=ws)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0, f"CLI stalled on pipe buffer ({elapsed:.2f}s)"
+        assert run.stop_reason == "completed"
+        assert run.exit_code == 0
+        assert run.native_log is not None and "AAA" in run.native_log and "BBB" in run.native_log
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# P1-6: Per-user mode permissions (trial_root 0o711, chowned home/tmp/codex_home, ro config)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_harness_per_user_mode_permissions_and_codex_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-6: trial_root is 0o711, home/tmp/workspace/CODEX_HOME chowned to svc-agent-0, config.toml 0o444."""
+    import stat
+
+    import fi.alk.harness.cli_harness as ch_mod
+    import fi.alk.harness.process_runtime as pr_mod
+    from fi.alk.harness.privilege import IsolationMode
+
+    srv, trainer_url = _start_fake_trainer_for_cli()
+    try:
+        fake_codex = tmp_path / "fake_codex.py"
+        fake_codex.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        manifest = tmp_path / "cli-harnesses.json"
+        manifest.write_text(
+            json.dumps({"codex": {"version": "0.154.0", "binary": str(fake_codex)}}),
+            encoding="utf-8",
+        )
+        chowned_trees: list[tuple[Path, str | None]] = []
+        chowned_dirs_only: list[tuple[Path, str | None]] = []
+        observed_trial_root_mode: list[int] = []
+        observed_cfg_mode: list[int] = []
+
+        monkeypatch.setattr(ch_mod, "isolation_mode", lambda: IsolationMode.PER_USER)
+        monkeypatch.setattr(
+            ch_mod,
+            "_chown_if_per_user",
+            lambda p, u: chowned_trees.append((Path(p), u)),
+        )
+        monkeypatch.setattr(
+            ch_mod,
+            "_chown_dir_only_if_per_user",
+            lambda p, u: chowned_dirs_only.append((Path(p), u)),
+        )
+        monkeypatch.setattr(pr_mod, "_as_declared_user", lambda kw: {k: v for k, v in kw.items() if k != "user"})
+        monkeypatch.setattr(ch_mod, "cleanup_slot_temp_files", lambda _uid: 0)
+
+        def _fake_popen(argv: Any, **kwargs: Any) -> tuple[Any, Any]:
+            codex_home = Path(kwargs["env"]["CODEX_HOME"])
+            trial_root = codex_home.parent.parent
+            observed_trial_root_mode.append(stat.S_IMODE(trial_root.stat().st_mode))
+            observed_cfg_mode.append(stat.S_IMODE((codex_home / "config.toml").stat().st_mode))
+            import subprocess as _sp
+
+            return _sp.Popen([sys.executable, str(fake_codex)], **{k: v for k, v in kwargs.items() if k != "user"}), None
+
+        spec = HarnessSpec(
+            name="codex",
+            version="0.154.0",
+            binary=fake_codex,
+            launch=ch_mod._launch_codex,
+        )
+        plan = CliHarnessPlan(assignments={"t1": ["codex"]}, max_calls=2, timeout_seconds=60)
+        driver = CliHarnessDriver(
+            plan,
+            open_relay=lambda cf, lim, translate_responses=True: PolicyRelay(
+                trainer_url, CANARY_TRAINER_KEY, cf, timeout=5, limits=lim
+            ),
+            work_directory=tmp_path,
+            manifest_path=manifest,
+            harnesses={"codex": spec},
+            popen_fn=_fake_popen,
+            grace_seconds=0.1,
+        )
+        ws = tmp_path / "ws_codex"
+        ws.mkdir()
+        scenario = SimpleNamespace(
+            scenario_key="t1", source_scenario_key="t1", call_execution_id="ep-codex", trial_index=1
+        )
+        run = driver.for_attempt(scenario, "1")(None, {"instruction": "fix"}, workspace_dir=ws)
+        assert run.grader_user == "svc-tools-0"
+        assert observed_trial_root_mode == [0o711]
+        assert observed_cfg_mode == [0o444]
+        agent_chown_names = {p.name for p, u in chowned_trees if u == "svc-agent-0"}
+        assert {"home", "tmp", "ws_codex"} <= agent_chown_names
+        # CODEX_HOME directory chowned non-recursively to svc-agent-0 (config.toml stays svc-control 0o444)
+        assert any(p.name == "codex" and u == "svc-agent-0" for p, u in chowned_dirs_only)
+        # Workspace chowned to svc-tools-0 after exit for grading
+        assert any(p == ws and u == "svc-tools-0" for p, u in chowned_trees)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# P2-B1: Slot & trial_root never leak on IndexError / pre-launch failure
+# ---------------------------------------------------------------------------
+
+
+def test_cli_harness_releases_slot_and_cleans_trial_root_on_index_error(tmp_path: Path) -> None:
+    """P2-B1: trial_index overflow raises IndexError without leaking slot or trial_root."""
+    plan = CliHarnessPlan(assignments={"t1": ["opencode"]}, max_calls=2, timeout_seconds=60)
+    driver = CliHarnessDriver(
+        plan,
+        open_relay=lambda *_a, **_kw: None,  # type: ignore[arg-type,return-value]
+        work_directory=tmp_path,
+        parallelism=1,
+    )
+    assert driver._slots.qsize() == 1
+    bad_scenario = SimpleNamespace(
+        scenario_key="t1", source_scenario_key="t1", call_execution_id="ep-oob", trial_index=99
+    )
+    with pytest.raises(IndexError):
+        driver.run_trial(
+            scenario=bad_scenario,
+            episode_id="ep-oob",
+            attempt_id="1",
+            observation=None,
+            workspace_dir=None,
+        )
+    assert driver._slots.qsize() == 1
+    assert list(tmp_path.glob("cli_trial_s*")) == []
+
+
+# ---------------------------------------------------------------------------
+# P1-7 & P2-B4: Hosted-agent D8 grader_user & structured error_reason (never assistant text)
+# ---------------------------------------------------------------------------
+
+
+def test_benchmark_world_dispatch_resolves_grader_user_for_hosted_agent_and_ignores_assistant_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-7: hosted-agent runs get unprivileged grader_user under PER_USER isolation; P2-B4: error_reason never uses assistant text."""
+    import pwd
+
+    import fi.alk.harness.benchmark_world_dispatch as bwd
+    import fi.alk.harness.privilege as priv_mod
+
+    monkeypatch.setattr(priv_mod, "isolation_mode", lambda: priv_mod.IsolationMode.PER_USER)
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        lambda name: SimpleNamespace(pw_uid=3000, pw_gid=3000)
+        if name == "svc-tools"
+        else (_ for _ in ()).throw(KeyError(name)),
+    )
+    # Hosted-agent run (harness_run=None) STILL gets svc-tools grader_user!
+    resolved = bwd._resolve_benchmark_grader_user(None, world_index=0)
+    assert resolved == "svc-tools"
+
+    # P2-B4: failed HarnessRun with assistant messages does NOT copy assistant text into error_reason!
+    from fi.alk.bench import StatefulGameRunner
+
+    game_runner = StatefulGameRunner(benchmark_id="wordle")
+    seal_dir = tmp_path / "sealed_wordle"
+    try:
+        game_runner.seal_release_bundle(seal_dir)
+        tid = game_runner.list_tasks()[0].task_id
+    finally:
+        game_runner.close()
+
+    def _failing_cli_driver(*_a: Any, **_kw: Any) -> HarnessRun:
+        return HarnessRun(
+            harness="claude-code",
+            version="2.1.270",
+            stop_reason="exited_nonzero",
+            exit_code=1,
+            policy_calls=1,
+            policy_attempted_calls=2,
+            tool_calls=0,
+            dropped_tools=(),
+            messages=("Sure! Here is my assistant reply that must NOT become error_reason.",),
+            turns_used=1,
+            failure_code="trainer_policy_unreachable",
+            failure_domain="trainer",
+            retryable=False,
+        )
+
+    out = bwd.dispatch_benchmark_world_trial(
+        seal_dir,
+        tid,
+        _failing_cli_driver,
+        suite_archive=seal_dir / "suite_release.tar.gz",
+    )
+    receipt = out["receipt"]
+    assert receipt.failure is not None
+    assert "Sure! Here is my assistant reply" not in (receipt.failure.message or "")
+    assert "trainer_policy_unreachable" in (receipt.failure.message or "")
+
+
+# ---------------------------------------------------------------------------
+# P2-B2: Deadline exhaustion reports timeout / deadline_exceeded (NOT call_limit)
+# ---------------------------------------------------------------------------
+
+
+def test_policy_relay_and_cli_harness_report_deadline_exceeded_distinctly(tmp_path: Path) -> None:
+    """P2-B2: expired deadline refuses with code='deadline_exceeded' and sets deadline_exceeded event."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    from fi.alk.harness.policy_relay import CallLimits
+
+    srv, trainer_url = _start_fake_trainer_for_cli()
+    call_file = tmp_path / "call_id"
+    call_file.write_text("ep-dl\n1\n", encoding="utf-8")
+    relay = PolicyRelay(
+        trainer_url,
+        CANARY_TRAINER_KEY,
+        call_file,
+        timeout=5,
+        limits=CallLimits(max_calls=10, deadline=time.monotonic() - 1.0),
+    )
+    try:
+        token = relay.cli_environment()["OPENAI_API_KEY"]
+        req = urllib.request.Request(
+            relay.url + "/chat/completions",
+            data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 400
+        body = json.loads(exc_info.value.read().decode("utf-8"))
+        assert body["error"]["code"] == "deadline_exceeded"
+        assert relay.deadline_exceeded.is_set() is True
+        assert relay.exhausted_reason == "deadline_exceeded"
+    finally:
+        relay.close()
+        srv.shutdown()
+        srv.server_close()

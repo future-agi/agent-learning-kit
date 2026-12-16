@@ -2778,9 +2778,9 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
     )
     async def upload_source(
-        files: list[UploadFile] = File(...),
-        paths: list[str] = Form(...),
-        name: str = Form(default="uploaded-agent"),
+        files: list[UploadFile] = File(...),  # noqa: B008
+        paths: list[str] = Form(...),  # noqa: B008
+        name: str = Form(default="uploaded-agent"),  # noqa: B008
     ) -> UploadedSourceResponse:
         return await sandbox.upload_source(files, paths, name)
 
@@ -2791,8 +2791,8 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
     )
     async def upload_secret_file(
-        file: UploadFile = File(...),
-        environment_name: str = Form(...),
+        file: UploadFile = File(...),  # noqa: B008
+        environment_name: str = Form(...),  # noqa: B008
     ) -> UploadedSecretFileResponse:
         return await sandbox.upload_secret_file(file, environment_name)
 
@@ -3248,16 +3248,11 @@ class _ServedReleases:
         if found_any and not parsed_any:
             return "cua_certification_missing"
 
-        # Read environment/release.json CUA needs BEFORE classifying release kind so a bench
-        # or corpus marker can never bypass CUA attestation (Wave 0 Opus N1).
-        env_release = bundle / "environment" / "release.json"
-        if env_release.is_file():
-            try:
-                rel_doc = json.loads(env_release.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                rel_doc = None
-            if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
-                cua_bundle = True
+        # Read release.json CUA needs (unpacked environment/, bundle root, AND inside
+        # environment_release.tar.gz) BEFORE classifying release kind so a bench or
+        # corpus marker can never bypass CUA attestation (Wave 0 Opus N1 / P2-A1).
+        if cls._release_needs_cua(bundle):
+            cua_bundle = True
 
         release_kind = (
             "cua" if (cua_bundle or cua_requested) else cls._classify_release_kind(bundle)
@@ -3265,6 +3260,53 @@ class _ServedReleases:
         if _RL_REQUIRES_CUA_ATTESTATION.get(release_kind, True) and not cua_attested:
             return "cua_certification_missing"
         return None
+
+    @staticmethod
+    def _release_needs_cua(bundle: Path) -> bool:
+        """Inspect ``release.json`` at ``environment/``, bundle root, and inside ``environment_release.tar.gz``."""
+        import tarfile
+
+        max_release_json_bytes = 2 * 1024 * 1024
+        for rel_path in (bundle / "environment" / "release.json", bundle / "release.json"):
+            if not rel_path.is_file() or rel_path.is_symlink():
+                continue
+            try:
+                with open(rel_path, "rb") as fp:
+                    raw = fp.read(max_release_json_bytes + 1)
+                if len(raw) > max_release_json_bytes:
+                    continue
+                rel_doc = json.loads(raw.decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
+                return True
+
+        env_tar = bundle / "environment_release.tar.gz"
+        if env_tar.is_file() and not env_tar.is_symlink():
+            try:
+                with tarfile.open(env_tar, mode="r:gz") as tf:
+                    checked = 0
+                    for member in tf:
+                        checked += 1
+                        if checked > 5000:
+                            break
+                        norm = member.name.lstrip("./")
+                        if norm not in {"release.json", "environment/release.json"}:
+                            continue
+                        if not member.isfile() or member.size < 0 or member.size > max_release_json_bytes:
+                            continue
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            continue
+                        raw = extracted.read(max_release_json_bytes + 1)
+                        if len(raw) > max_release_json_bytes:
+                            continue
+                        rel_doc = json.loads(raw.decode("utf-8"))
+                        if isinstance(rel_doc, Mapping) and _is_cua_bundle(rel_doc):
+                            return True
+            except (OSError, tarfile.TarError, ValueError):
+                pass
+        return False
 
     @staticmethod
     def _bench_releases(bundle: Path, request: ServeRequest) -> Any:
