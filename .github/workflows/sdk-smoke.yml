@@ -1284,12 +1284,12 @@ jobs:
           uv pip install --system --python "$(command -v python)"
           --extra-index-url https://download.pytorch.org/whl/cpu
           'torch>=2.10.0,<3' '.[trainer-trl,corpora,cua-render]' pytest
-      - name: Run real TRL 1.19 multimodal GRPOTrainer gradient test, failing if skipped
+      - name: Run real TRL 1.19 multimodal & adapter tests, failing if skipped
         shell: bash
         run: |
           set -euo pipefail
           python -m pytest -v -rs \
             tests/harness/test_track_c_adapters_and_trl.py \
-            -k test_trl_119_real_trainer_multimodal_logprob_gradients | tee trl.out
+            tests/trainer_adapters/test_trl.py | tee trl.out
           ! grep -q "skipped" trl.out
           grep -Eq '[1-9][0-9]* passed' trl.out

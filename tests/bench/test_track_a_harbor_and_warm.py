@@ -12,9 +12,9 @@ import pytest
 from fi.alk.bench._errors import BenchError
 from fi.alk.bench.runners._harbor_task import load_harbor_suite_with_errors
 from fi.alk.bench.runners._warm_workspace import (
-    TEMPLATE_DIR_PREFIX,
     WorkspaceTemplateCache,
     _Template,
+    is_isolated_agent_uid,
 )
 from fi.alk.bench.runners.container_shell import (
     ContainerShellTaskRunner,
@@ -78,7 +78,7 @@ def _make_harbor_task(
 def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path: Path) -> None:
     import tempfile as _tempfile
 
-    cache = WorkspaceTemplateCache(max_tasks=2, max_bytes=128 * 1024)
+    cache = WorkspaceTemplateCache(max_tasks=2, max_bytes=128 * 1024, isolated_agent_uid=True)
     try:
         # P0-1: templates are stored strictly in memory — zero cache root or tarballs on disk!
         assert cache.root is None
@@ -96,7 +96,7 @@ def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path:
         assert hydrate_calls == 1
         assert (ws1 / "hello.txt").read_text(encoding="utf-8") == "clean-state"
         # No alk_bench_wstmpl_* dir left behind in tmpdir after miss!
-        assert list(Path(_tempfile.gettempdir()).glob(f"{TEMPLATE_DIR_PREFIX}*")) == []
+        assert list(Path(_tempfile.gettempdir()).glob("alk_bench_wstmpl_*")) == []
         # Mutate ws1 like an agent would
         (ws1 / "agent_dirty.txt").write_text("dirty", encoding="utf-8")
 
@@ -132,7 +132,7 @@ def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path:
         assert len(cache) == 2
 
         # Oversize template (> max_bytes // 4) is never cached (W-6)
-        small_cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024)
+        small_cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024, isolated_agent_uid=True)
         try:
             ws_big = tmp_path / "ws_big"
             ws_big.mkdir()
@@ -158,7 +158,7 @@ def test_warm_workspace_poisoning_impossible_and_preserves_modes_dirs_symlinks(
 ) -> None:
     import os as _os
 
-    cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024)
+    cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024, isolated_agent_uid=True)
     try:
         def _hydrate_rich(d: Path) -> None:
             (d / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
@@ -199,7 +199,7 @@ def test_warm_workspace_never_creates_scratch_dir_during_slow_hydration(tmp_path
     import threading as _threading
     import time as _time
 
-    cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024)
+    cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024, isolated_agent_uid=True)
     seen_during_hydrate: list[Path] = []
     seen_by_watcher: list[Path] = []
     hydrated_target: list[Path] = []
@@ -209,7 +209,7 @@ def test_warm_workspace_never_creates_scratch_dir_during_slow_hydration(tmp_path
     def _watch_tmpdir() -> None:
         tmpdir = Path(_tempfile.gettempdir())
         while not stop_watcher.is_set():
-            found = list(tmpdir.glob(f"{TEMPLATE_DIR_PREFIX}*"))
+            found = list(tmpdir.glob("alk_bench_wstmpl_*"))
             if found:
                 seen_by_watcher.extend(found)
             _time.sleep(0.005)
@@ -222,11 +222,11 @@ def test_warm_workspace_never_creates_scratch_dir_during_slow_hydration(tmp_path
             hydrated_target.append(d)
             (d / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
             seen_during_hydrate.extend(
-                Path(_tempfile.gettempdir()).glob(f"{TEMPLATE_DIR_PREFIX}*")
+                Path(_tempfile.gettempdir()).glob("alk_bench_wstmpl_*")
             )
             _time.sleep(0.08)
             seen_during_hydrate.extend(
-                Path(_tempfile.gettempdir()).glob(f"{TEMPLATE_DIR_PREFIX}*")
+                Path(_tempfile.gettempdir()).glob("alk_bench_wstmpl_*")
             )
 
         ws1 = tmp_path / "ep_miss"
@@ -250,6 +250,75 @@ def test_warm_workspace_never_creates_scratch_dir_during_slow_hydration(tmp_path
         cache.close()
 
 
+def test_r3_p1_2_same_uid_bypasses_warm_cache_while_isolated_uid_populates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-P1-2: same-UID local mode bypasses cache population so sibling workspace poisoning never persists."""
+    import os as _os
+
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    assert is_isolated_agent_uid() is False
+    assert is_isolated_agent_uid(agent_uid=_os.getuid()) is False
+    assert is_isolated_agent_uid(agent_uid=_os.getuid() + 1) is True
+
+    # (a) Default same-UID cache is disabled and bypasses cache population:
+    # even if a sibling poisons workspace_dir during hydration, episode 2 gets a clean cold hydration.
+    same_uid_cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024)
+    assert same_uid_cache.enabled is False
+    calls = 0
+
+    def _hydrate_ep(d: Path) -> None:
+        nonlocal calls
+        calls += 1
+        (d / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+        if calls == 1:
+            # Simulate a same-UID sibling racing into alk_shell_* during episode 0 hydration!
+            (d / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (d / "PLANTED.txt").write_text("poisoned\n", encoding="utf-8")
+
+    try:
+        ws0 = tmp_path / "same_uid_ep0"
+        ws0.mkdir()
+        assert same_uid_cache.materialize(ws0, task_id="t1", world_init={"k": 1}, hydrate=_hydrate_ep) is False
+        assert len(same_uid_cache) == 0
+
+        ws1 = tmp_path / "same_uid_ep1"
+        ws1.mkdir()
+        assert same_uid_cache.materialize(ws1, task_id="t1", world_init={"k": 1}, hydrate=_hydrate_ep) is False
+        assert calls == 2
+        assert same_uid_cache.hits == 0
+        assert (ws1 / "app.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+        assert not (ws1 / "PLANTED.txt").exists()
+    finally:
+        same_uid_cache.close()
+
+    # (b) Isolated-UID mode populates & hits the cache normally.
+    iso_cache = WorkspaceTemplateCache(
+        max_tasks=4, max_bytes=1024 * 1024, isolated_agent_uid=True
+    )
+    assert iso_cache.enabled is True
+    iso_calls = 0
+
+    def _clean_hydrate(d: Path) -> None:
+        nonlocal iso_calls
+        iso_calls += 1
+        (d / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+
+    try:
+        ws_a = tmp_path / "iso_ep0"
+        ws_a.mkdir()
+        assert iso_cache.materialize(ws_a, task_id="t1", world_init={"k": 1}, hydrate=_clean_hydrate) is False
+        assert len(iso_cache) == 1
+        ws_b = tmp_path / "iso_ep1"
+        ws_b.mkdir()
+        assert iso_cache.materialize(ws_b, task_id="t1", world_init={"k": 1}, hydrate=_clean_hydrate) is True
+        assert iso_calls == 1
+        assert iso_cache.hits == 1
+        assert (ws_b / "app.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+    finally:
+        iso_cache.close()
+
+
 def test_template_hit_skips_git_and_sqlite_and_blocks_cache_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -265,6 +334,7 @@ def test_template_hit_skips_git_and_sqlite_and_blocks_cache_path(
         test_outputs_py="def test_ok():\n    assert True\n",
     )
     runner = ContainerShellTaskRunner(benchmark_id="terminal-bench-2", _tasks=[task])
+    runner.set_warm_workspaces(True, isolated_agent_uid=True)
     try:
         from fi.alk.bench.runners import container_shell as cs_mod
 
@@ -287,8 +357,8 @@ def test_template_hit_skips_git_and_sqlite_and_blocks_cache_path(
         assert (ws1 / "app.db").is_file()
         assert (ws1 / "src.txt").read_text(encoding="utf-8") == "v1\n"
 
-        # S-7: bash blocks referencing the warm template cache prefix!
-        blocked = runner.call_tool("bash", {"command": "ls /tmp/alk_bench_wstmpl_abc"})
+        # S-7: bash blocks referencing verifier paths!
+        blocked = runner.call_tool("bash", {"command": "ls /tmp/alk_shell_verifier_abc"})
         assert blocked["error"] is True
         assert "restricted verifier path" in blocked["result"]
 

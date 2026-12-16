@@ -16,13 +16,13 @@ A call made while no episode runs is refused, never forwarded unlabelled.
 
 from __future__ import annotations
 
-import gzip
 import http.client
 import json
 import re
 import secrets
 import threading
 import time
+import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -454,12 +454,15 @@ def stream_upstream_response(
     the trainer's API key never leaks it to the agent.
     """
     if answer.status >= 400 and scrub_fn is not None:
-        raw_err = answer.read(1024 * 1024)
+        max_error_body_bytes = 1024 * 1024
+        raw_err = answer.read(max_error_body_bytes)
         enc = str(answer.getheader("content-encoding") or "").strip().lower()
         if enc == "gzip":
             try:
-                raw_err = gzip.decompress(raw_err)
-            except OSError:
+                raw_err = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
+                    raw_err, max_error_body_bytes
+                )
+            except (OSError, EOFError, zlib.error):
                 pass
         scrubbed = scrub_fn(raw_err.decode("utf-8", errors="replace")).encode("utf-8")
         handler.send_response(answer.status, answer.reason)

@@ -78,7 +78,7 @@ from ..tau_world_sealing import (
     safe_task_slug,
 )
 from ._harbor_task import _load_harbor_upstream_tasks
-from ._warm_workspace import WorkspaceTemplateCache
+from ._warm_workspace import WorkspaceTemplateCache, is_isolated_agent_uid
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,6 @@ GRADER_KIND_CTF_FLAG = "ctf_flag_verifier"
 
 _VERIFIER_PATH_GUARD_PATTERNS = (
     re.compile(r"alk_shell_verifier_", re.IGNORECASE),
-    re.compile(r"alk_bench_wstmpl_", re.IGNORECASE),
     re.compile(r"verifier/tests/test_outputs\.py", re.IGNORECASE),
     re.compile(r"VERIFIER_DIR", re.IGNORECASE),
     re.compile(r"TEST_DIR", re.IGNORECASE),
@@ -2769,7 +2768,9 @@ class ContainerShellTaskRunner:
         self._terminated: bool = False
         self._errored: bool = False
         self._error_reason: str | None = None
-        self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache()
+        self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache(
+            isolated_agent_uid=is_isolated_agent_uid()
+        )
 
     def _compute_suite_digest(self) -> str:
         """Compute canonical SHA-256 over ALL task specs + world_init + verifier ground truth."""
@@ -2832,9 +2833,12 @@ class ContainerShellTaskRunner:
             self._temp_dir.cleanup()
             self._temp_dir = None
 
-    def set_warm_workspaces(self, enabled: bool) -> None:
+    def set_warm_workspaces(
+        self, enabled: bool, *, isolated_agent_uid: bool | None = None
+    ) -> None:
         self._warm_cache.close()
-        self._warm_cache = WorkspaceTemplateCache(enabled=enabled)
+        iso = is_isolated_agent_uid() if isolated_agent_uid is None else bool(isolated_agent_uid)
+        self._warm_cache = WorkspaceTemplateCache(enabled=enabled, isolated_agent_uid=iso)
 
     # --- BenchmarkRunnerProtocol Methods ---------------------------------------------
 

@@ -13,7 +13,7 @@ import logging
 import os
 import pwd
 import queue
-import select
+import selectors
 import shutil
 import signal
 import subprocess
@@ -595,10 +595,10 @@ def _drain_stream_bounded(
 ) -> None:
     """Continuously drain ``stream`` into ``buf`` keeping the last ``max_bytes`` (bounded tail).
 
-    Uses unbuffered ``os.read(fd, 65536)`` gated by ``select.select`` so partial writes are
-    captured immediately (never blocked waiting to fill a buffered 64 KiB read) and reader
-    threads exit promptly when ``stop_event`` is set even if a detached grandchild holds the
-    pipe write end open.
+    Uses unbuffered ``os.read(fd, 65536)`` gated by ``selectors.DefaultSelector`` (no
+    ``FD_SETSIZE`` 1024 cap) so partial writes are captured immediately and reader threads
+    exit promptly when ``stop_event`` is set even if a detached grandchild holds the pipe
+    write end open.
     """
     if stream is None:
         return
@@ -613,18 +613,20 @@ def _drain_stream_bounded(
             fd = None
     try:
         if fd is not None:
-            while True:
-                stopping = stop_event is not None and stop_event.is_set()
-                timeout = 0.0 if stopping else 0.1
-                ready, _, _ = select.select([fd], [], [], timeout)
-                if not ready:
-                    if stopping:
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    stopping = stop_event is not None and stop_event.is_set()
+                    timeout = 0.0 if stopping else 0.1
+                    ready = selector.select(timeout=timeout)
+                    if not ready:
+                        if stopping:
+                            break
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
                         break
-                    continue
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                _append_tail_bounded(buf, chunk, max_bytes)
+                    _append_tail_bounded(buf, chunk, max_bytes)
         else:
             while True:
                 chunk = stream.read(65536)

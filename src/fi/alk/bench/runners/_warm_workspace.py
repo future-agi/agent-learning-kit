@@ -8,8 +8,11 @@ GRPO rollout groups of the same task while preserving strict episode isolation:
 - W-2: Templates hold ONLY agent-visible ``world_init`` state (never verifier
   files, flags, or withheld solutions).
 - W-3: Template tarballs are stored strictly in process memory (never written to
-  the shared tmpdir where a same-UID agent could locate or rewrite them), and
-  their SHA-256 digest is verified before every extract.
+  the shared tmpdir), their SHA-256 digest is verified before every extract, and
+  caching is ONLY enabled when agent commands run under a distinct OS UID from
+  the runner (``isolated_agent_uid=True``). Under same-UID local execution, warm
+  caching defaults OFF and bypasses cache population so a sibling agent reaching
+  an in-flight ``alk_shell_*`` workspace can never poison later episodes.
 - W-4: Extraction validates every member (path confinement, bounded member count
   and bytes, no hardlinks/devices/FIFOs, only workspace-confined relative symlinks)
   while preserving empty directories, safe relative symlinks, and POSIX file modes.
@@ -55,7 +58,14 @@ ENV_CACHE_DISABLE = "ALK_BENCH_WS_CACHE_DISABLE"
 
 DEFAULT_CACHE_MAX_TASKS = 32
 DEFAULT_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB
-TEMPLATE_DIR_PREFIX = "alk_bench_wstmpl_"
+ENV_PROCESS_ISOLATION = "ALK_PROCESS_ISOLATION"
+
+
+def is_isolated_agent_uid(agent_uid: int | None = None) -> bool:
+    """Return True iff agent commands execute under a distinct OS UID from the runner."""
+    if agent_uid is not None:
+        return int(agent_uid) != os.getuid()
+    return os.environ.get(ENV_PROCESS_ISOLATION, "").strip().lower() == "required"
 
 
 def _parse_int_env(name: str, default: int) -> int:
@@ -312,6 +322,7 @@ class WorkspaceTemplateCache:
         max_tasks: int | None = None,
         max_bytes: int | None = None,
         enabled: bool | None = None,
+        isolated_agent_uid: bool = False,
     ) -> None:
         self._max_tasks = (
             _parse_int_env(ENV_CACHE_MAX_TASKS, DEFAULT_CACHE_MAX_TASKS)
@@ -323,6 +334,7 @@ class WorkspaceTemplateCache:
             if max_bytes is None
             else max(0, int(max_bytes))
         )
+        self._isolated_agent_uid = bool(isolated_agent_uid)
         self._enabled = (not _is_disabled_env()) if enabled is None else bool(enabled)
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, _Template] = OrderedDict()
@@ -338,9 +350,14 @@ class WorkspaceTemplateCache:
         return None
 
     @property
+    def isolated_agent_uid(self) -> bool:
+        return self._isolated_agent_uid
+
+    @property
     def enabled(self) -> bool:
         return (
             self._enabled
+            and self._isolated_agent_uid
             and not self._closed
             and self._max_tasks > 0
             and self._max_bytes > 0
@@ -391,12 +408,14 @@ class WorkspaceTemplateCache:
     ) -> bool:
         """Populate ``workspace_dir``. Returns ``True`` on a warm template hit.
 
-        On a miss, hydrates directly into the brand-new ``workspace_dir`` (never
-        creating any discoverable ``alk_bench_wstmpl_*`` scratch directory in the
-        shared tmpdir), archives ``workspace_dir`` into in-memory gzipped tar bytes
-        with a SHA-256 digest, and stores it in the LRU cache if within budget
-        (<= ``max_bytes // 4``). Before every extract on a hit, verifies the SHA-256
-        digest of the in-memory bytes. Any cache/archive error fails open (W-5).
+        Only populates or serves cached templates when ``isolated_agent_uid=True``
+        (agent commands run under a distinct OS UID from the runner). Under same-UID
+        local execution, bypasses cache population and hydrates cold every episode.
+        On an isolated-UID miss, hydrates directly into the brand-new ``workspace_dir``,
+        archives ``workspace_dir`` into in-memory gzipped tar bytes with a SHA-256
+        digest, and stores it in the LRU cache if within budget (<= ``max_bytes // 4``).
+        Before every extract on a hit, verifies the SHA-256 digest of the in-memory
+        bytes. Any cache/archive error fails open (W-5).
         """
         if not self.enabled:
             self.misses += 1
@@ -479,6 +498,7 @@ __all__ = [
     "ENV_CACHE_DISABLE",
     "ENV_CACHE_MAX_BYTES",
     "ENV_CACHE_MAX_TASKS",
-    "TEMPLATE_DIR_PREFIX",
+    "ENV_PROCESS_ISOLATION",
     "WorkspaceTemplateCache",
+    "is_isolated_agent_uid",
 ]

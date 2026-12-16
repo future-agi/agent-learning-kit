@@ -1114,13 +1114,21 @@ def test_policy_relay_and_cli_harness_report_deadline_exceeded_distinctly(tmp_pa
         srv.server_close()
 
 
-def test_r2_p2_b1_drain_stream_keeps_tail_and_handles_open_grandchild_pipe() -> None:
-    """R2-P2-B1: _drain_stream_bounded uses unbuffered os.read, keeps tail ring, and exits on stop_event."""
+def test_r2_p2_b1_drain_stream_keeps_tail_and_handles_open_grandchild_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P2-B1 / R3-P2-B1: _drain_stream_bounded uses selectors (never select.select), keeps tail ring, exits on stop_event."""
     import os as _os
+    import select as _select
     import threading as _threading
     import time as _time
 
     from fi.alk.harness.cli_harness import _drain_stream_bounded
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("filedescriptor out of range in select()")
+
+    monkeypatch.setattr(_select, "select", _boom)
 
     r_fd, w_fd = _os.pipe()
     r_file = _os.fdopen(r_fd, "rb", buffering=0)
@@ -1174,6 +1182,8 @@ def test_r2_p2_b3_accept_encoding_stripped_gzip_error_scrubbed_and_nonlist_choic
             _ = self.rfile.read(length)
             raw_err = f'{{"error":"invalid key {CANARY_TRAINER_KEY}"}}'.encode("utf-8")
             gz_err = _gzip.compress(raw_err)
+            if self.headers.get("x-test-truncated-gzip") == "1":
+                gz_err = gz_err[:-6]  # truncated gzip stream (would raise EOFError in gzip.decompress)
             self.send_response(401)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Encoding", "gzip")
@@ -1210,6 +1220,22 @@ def test_r2_p2_b3_accept_encoding_stripped_gzip_error_scrubbed_and_nonlist_choic
         err_text = exc_info.value.read().decode("utf-8")
         assert CANARY_TRAINER_KEY not in err_text
         assert "invalid key" in err_text
+
+        # R3-P2-B2: truncated gzip error body never crashes with uncaught EOFError and stays scrubbed!
+        req_trunc = urllib.request.Request(
+            relay.url + "/chat/completions",
+            data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "X-Test-Truncated-Gzip": "1",
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_trunc:
+            urllib.request.urlopen(req_trunc, timeout=5)
+        assert exc_trunc.value.code == 401
+        trunc_text = exc_trunc.value.read().decode("utf-8", errors="replace")
+        assert CANARY_TRAINER_KEY not in trunc_text
     finally:
         relay.close()
         srv.shutdown()

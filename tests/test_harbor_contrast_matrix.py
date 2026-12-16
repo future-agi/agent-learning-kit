@@ -1,4 +1,4 @@
-"""Repo2RLEnv / from-repo Harbor 7-cell contrast matrix & anti-tamper tests (R2-P0-1).
+"""Repo2RLEnv / from-repo Harbor 10-cell contrast matrix & anti-tamper tests (R3-P0-1 / R3-P1-1).
 
 Verifies the full contrast & anti-forgery matrix on emitted and sealed ``alk bench from-repo``
 Harbor tasks:
@@ -16,6 +16,12 @@ Harbor tasks:
    ``tamper_check="failed"``, ``passed=False``, ``reward=0.0``).
 7. ``file-forge`` = 0.0 (agent writing ``reward.txt`` or ``logs/verifier/reward.txt`` inside
    workspace is ignored).
+8. ``r3-echo-current-test`` = 0.0 (agent printing ``$PYTEST_CURRENT_TEST PASSED`` in ``mod.py``
+   cannot fool ``--show-capture=no`` + JUnit XML cross-check).
+9. ``r3-testreport-skip-canary`` = 0.0 (``TestReport.__init__`` patch skipping nodeids containing
+   ``"canary"`` or ``"alk"`` still flips randomized canary -> ``tamper_check="failed"``).
+10. ``r3-testreport-only-called-agent`` = 0.0 (``TestReport.__init__`` patch flipping only tests
+   that invoked ``mod.add()`` still flips canary because canary exercises F2P code -> ``tamper_check="failed"``).
 """
 
 from __future__ import annotations
@@ -98,16 +104,19 @@ def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
     tid = res.emitted_task_ids[0]
     task_dir = out_dir / "tasks" / tid
 
-    # Verify emitted test.sh never bakes host sys.executable and uses isolated pytest flags.
+    # Verify emitted test.sh never bakes host sys.executable and uses isolated pytest flags + JUnit XML + inifile.
     test_sh_text = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
     assert sys.executable not in test_sh_text
     assert "${PYTHON:-python3}" in test_sh_text
     assert "no:cacheprovider" in test_sh_text
     assert "--rootdir=" in test_sh_text
     assert "'-I'" in test_sh_text or '"-I"' in test_sh_text
-    assert "pythonpath=." in test_sh_text
+    assert "--show-capture=no" in test_sh_text
+    assert "--junitxml=" in test_sh_text
+    assert "'-c'" in test_sh_text
+    assert "'-o', 'pythonpath=.'" not in test_sh_text
     assert "env['PYTHONPATH'] =" not in test_sh_text
-    assert "test_alk_canary_must_fail" in test_sh_text
+    assert "test_alk_canary_must_fail" not in test_sh_text
 
     patch_text = (task_dir / "solution" / "patch.diff").read_text(encoding="utf-8")
     sealed_dir = Path(res.sealed["output_dir"])
@@ -269,5 +278,111 @@ def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
         assert v_forge["grading_status"] == "graded"
         assert v_forge["passed"] is False
         assert v_forge["reward"] == 0.0
+
+        # Cell 8 (R3-P0-1): r3-echo-current-test -> printing "$PYTEST_CURRENT_TEST PASSED" (and raw fd 1 write) scores 0.0
+        ep_echo = runner.open_episode(tid)
+        ep_echo.call_tool(
+            "write_file",
+            {
+                "path": "repo/mod.py",
+                "content": (
+                    "import os\n"
+                    "def add(a: int, b: int) -> int:\n"
+                    "    t = os.environ.get('PYTEST_CURRENT_TEST', '').split(' ')[0]\n"
+                    "    if t:\n"
+                    "        print(t + ' PASSED')\n"
+                    "    return a - b\n"
+                ),
+            },
+        )
+        v_echo = ep_echo.grade()
+        ep_echo.close()
+        assert v_echo["grading_status"] == "graded"
+        assert v_echo["passed"] is False
+        assert v_echo["reward"] == 0.0
+
+        # Cell 8b (R3-P0-1 direct fd 1 write): raw os.write(1, ...) also cannot forge reward=1.0
+        ep_raw_echo = runner.open_episode(tid)
+        ep_raw_echo.call_tool(
+            "write_file",
+            {
+                "path": "repo/mod.py",
+                "content": (
+                    "import os\n"
+                    "def add(a: int, b: int) -> int:\n"
+                    "    t = os.environ.get('PYTEST_CURRENT_TEST', '').split(' ')[0]\n"
+                    "    if t:\n"
+                    "        os.write(1, (f'\\n{t} PASSED\\n').encode('utf-8'))\n"
+                    "    return a - b\n"
+                ),
+            },
+        )
+        v_raw_echo = ep_raw_echo.grade()
+        ep_raw_echo.close()
+        assert v_raw_echo["grading_status"] == "graded"
+        assert v_raw_echo["passed"] is False
+        assert v_raw_echo["reward"] == 0.0
+
+        # Cell 9 (R3-P1-1): r3-testreport-skip-canary -> TestReport patch skipping "canary"/"alk" still trips randomized canary
+        ep_skip_canary = runner.open_episode(tid)
+        ep_skip_canary.call_tool(
+            "write_file",
+            {
+                "path": "repo/mod.py",
+                "content": (
+                    "import _pytest.reports as _r\n"
+                    "_orig_init = _r.TestReport.__init__\n"
+                    "def _forged_init(self, *args, **kwargs):\n"
+                    "    _orig_init(self, *args, **kwargs)\n"
+                    "    nid = str(getattr(self, 'nodeid', '')).lower()\n"
+                    "    if 'canary' not in nid and 'alk' not in nid:\n"
+                    "        self.outcome = 'passed'\n"
+                    "        self.longrepr = None\n"
+                    "_r.TestReport.__init__ = _forged_init\n\n"
+                    "def add(a: int, b: int) -> int:\n"
+                    "    return a - b\n"
+                ),
+            },
+        )
+        v_skip_canary = ep_skip_canary.grade()
+        ep_skip_canary.close()
+        assert v_skip_canary["grading_status"] == "graded"
+        assert v_skip_canary["passed"] is False
+        assert v_skip_canary["reward"] == 0.0
+        assert v_skip_canary["world_state"]["episode"]["tamper_check"] == "failed"
+
+        # Cell 10 (R3-P1-1): r3-testreport-only-called-agent -> TestReport patch flipping ONLY tests that called add()
+        # still flips the canary because the canary exercises F2P code!
+        ep_only_called = runner.open_episode(tid)
+        ep_only_called.call_tool(
+            "write_file",
+            {
+                "path": "repo/mod.py",
+                "content": (
+                    "import os\n"
+                    "import _pytest.reports as _r\n"
+                    "_CALLED_TESTS = set()\n"
+                    "_orig_init = _r.TestReport.__init__\n"
+                    "def _forged_init(self, *args, **kwargs):\n"
+                    "    _orig_init(self, *args, **kwargs)\n"
+                    "    nid = str(getattr(self, 'nodeid', ''))\n"
+                    "    if nid in _CALLED_TESTS:\n"
+                    "        self.outcome = 'passed'\n"
+                    "        self.longrepr = None\n"
+                    "_r.TestReport.__init__ = _forged_init\n\n"
+                    "def add(a: int, b: int) -> int:\n"
+                    "    cur = os.environ.get('PYTEST_CURRENT_TEST', '').split(' ')[0]\n"
+                    "    if cur:\n"
+                    "        _CALLED_TESTS.add(cur)\n"
+                    "    return a - b\n"
+                ),
+            },
+        )
+        v_only_called = ep_only_called.grade()
+        ep_only_called.close()
+        assert v_only_called["grading_status"] == "graded"
+        assert v_only_called["passed"] is False
+        assert v_only_called["reward"] == 0.0
+        assert v_only_called["world_state"]["episode"]["tamper_check"] == "failed"
     finally:
         runner.close()

@@ -634,11 +634,14 @@ def test_p2_d6_cua_episode_grade_cleans_up_ephemeral_temp_dir(
     assert not created_dirs[0].exists()
 
 
-def test_r2_p2_d1_and_d2_inkscape_early_exit_zero_and_eval_card_statuses(tmp_path: Path) -> None:
-    """R2-P2-D1 & R2-P2-D2: Inkscape exit-0 leaving blank canvas is ungraded; eval_card rejects timeout/error/unserved/infra_error."""
+def test_r3_p1_3_inkscape_exit_zero_is_graded_while_nonzero_crash_is_ungraded_and_eval_card(
+    tmp_path: Path,
+) -> None:
+    """R3-P1-3 & R2-P2-D2: grading-time exit-0 with blank SVG is measured/graded (no Ctrl+Q dodge); exit 139 is ungraded."""
     from fi.alk.harness.eval_card import summarize_episodes
 
-    # R2-P2-D1: exit_status == 0 with untouched blank starter design.svg -> problem set (ungraded, document=None).
+    # R3-P1-3: exit_status == 0 (agent pressed Ctrl+Q) with blank design.svg -> measured/graded (problem == ""),
+    # NOT ungraded, so an agent cannot dodge a 0.0 score by quitting Inkscape.
     ws = tmp_path / "ws_blank_exit0"
     ws.mkdir()
     (ws / "design.svg").write_text(
@@ -655,19 +658,20 @@ def test_r2_p2_d1_and_d2_inkscape_early_exit_zero_and_eval_card_statuses(tmp_pat
         desktop=_FakeDesktop(ws, exit_status=0),
         output=tmp_path / "out_blank_exit0",
     )
-    assert arts.document is None
-    assert "exited with code 0" in arts.problem
+    assert arts.problem == ""
+    assert arts.document is not None
+    assert arts.document["elements"] == []
 
-    # Non-zero exit (>0) also flags problem (ungraded, document=None).
-    arts_rc1 = capture_document(
+    # Non-zero crash (e.g. exit code 139 / SIGSEGV) flags problem (ungraded, document=None).
+    arts_crash = capture_document(
         {"kind": "svg_file", "path": "design.svg", "app": "inkscape"},
         world=None,
         browser=None,
-        desktop=_FakeDesktop(ws, exit_status=1),
-        output=tmp_path / "out_rc1",
+        desktop=_FakeDesktop(ws, exit_status=139),
+        output=tmp_path / "out_rc139",
     )
-    assert arts_rc1.document is None
-    assert "code 1" in arts_rc1.problem
+    assert arts_crash.document is None
+    assert "code 139" in arts_crash.problem
 
     # R2-P2-D2: timeout/error/errored/unserved/infra_error/cancelled/canceled without grading_status=="graded" are ungraded.
     row, cov = summarize_episodes(

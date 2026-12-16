@@ -619,7 +619,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         self.fixture_digest = self._compute_suite_digest()
 
         # Per-trial mutable state (mirrors ContainerShellTaskRunner)
-        from ._warm_workspace import WorkspaceTemplateCache
+        from ._warm_workspace import WorkspaceTemplateCache, is_isolated_agent_uid
 
         self._episode_active: bool = False
         self._active_pgids: set[int] = set()
@@ -633,7 +633,9 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         self._terminated: bool = False
         self._errored: bool = False
         self._error_reason: str | None = None
-        self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache()
+        self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache(
+            isolated_agent_uid=is_isolated_agent_uid()
+        )
 
     def _register_harbor_spec(self, spec: HarborTaskSpec) -> None:
         shell_def = harbor_to_shell_definition(spec, self._config)
