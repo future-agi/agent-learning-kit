@@ -48,13 +48,17 @@ from ..world_observation import WorldObservation
 from ._sim import (
     AIROPS_MAX_TURNS,
     DEFAULT_GAP_K,
+    HIDDEN_PLANNER_TOOLS,
+    MESSAGE_TOOL,
     WATCH_BULLETIN_NOTE,
     AirOpsWorld,
     PortSimWorld,
     export_schedule_state,
+    message_agent_tool_schema,
     score_for_rules,
     uniform_turn_budget,
     validate_reward_version,
+    wind_manifest_metadata,
 )
 
 GRADER_KIND_SIM_SCHEDULE = "discrete_event_schedule_verifier"
@@ -220,7 +224,11 @@ def _bundled_airops_tasks() -> list[tuple[dict[str, Any], dict[str, Any]]]:
     return [(t1, vf1), (t2, vf2)]
 
 
-def _sim_tools_schema(sim_domain: str) -> list[dict[str, Any]]:
+def _sim_tools_schema(
+    sim_domain: str,
+    *,
+    line_agents: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
     tools: list[dict[str, Any]] = [
         {
             "type": "function",
@@ -310,6 +318,8 @@ def _sim_tools_schema(sim_domain: str) -> list[dict[str, Any]]:
                 },
             }
         )
+        if line_agents:
+            tools.append(message_agent_tool_schema(line_agents))
     tools.append(
         {
             "type": "function",
@@ -496,9 +506,34 @@ class DiscreteEventOpsRunner:
     def available_task_ids(self) -> tuple[str, ...]:
         return tuple(self._agent_tasks.keys())
 
+    def _line_agents_for_task(self, task_id: str | None = None) -> list[str]:
+        if self._sim_domain != "portsim":
+            return []
+        if isinstance(self._world, PortSimWorld) and self._world.has_lines:
+            if task_id is None or task_id == self._current_task_id:
+                return self._world.line_firms()
+        tid = task_id or self._current_task_id
+        if tid is not None and tid in self._world_inits:
+            rules = self._world_inits[tid].get("rules") or {}
+            lines_cfg = rules.get("lines")
+            if isinstance(lines_cfg, Mapping):
+                firms = lines_cfg.get("firms") or {}
+                if isinstance(firms, Mapping) and firms:
+                    return sorted(str(k) for k in firms)
+        if tid is None:
+            # Check if any task in this runner has lines firms configured
+            firms_union: set[str] = set()
+            for init_doc in self._world_inits.values():
+                lines_cfg = (init_doc.get("rules") or {}).get("lines")
+                if isinstance(lines_cfg, Mapping) and isinstance(lines_cfg.get("firms"), Mapping):
+                    firms_union.update(str(k) for k in lines_cfg["firms"])
+            if firms_union:
+                return sorted(firms_union)
+        return []
+
     def list_tools(self, task: BenchmarkTaskSpec | None = None) -> list[dict[str, Any]]:
-        _ = task
-        return _sim_tools_schema(self._sim_domain)
+        tid = task.task_id if task is not None else None
+        return _sim_tools_schema(self._sim_domain, line_agents=self._line_agents_for_task(tid))
 
     def _task_spec_for_id(self, task_id: str) -> BenchmarkTaskSpec:
         if task_id not in self._agent_tasks:
@@ -511,7 +546,7 @@ class DiscreteEventOpsRunner:
             split=str(payload.get("split") or "test"),
             prompt=str(payload.get("prompt") or ""),
             domain=self.domain,
-            tools=tuple(self.list_tools()),
+            tools=tuple(self.list_tools(None) if task_id not in self._world_inits else _sim_tools_schema(self._sim_domain, line_agents=self._line_agents_for_task(task_id))),
             metadata=copy.deepcopy(dict(payload.get("metadata") or {})),
             known_failure=bool(vf.get("known_failure", False)),
         )
@@ -580,15 +615,30 @@ class DiscreteEventOpsRunner:
                 output="Error: turn budget exhausted; call finalize_schedule", error=True
             )
 
+        if name in HIDDEN_PLANNER_TOOLS:
+            return EpisodeStepResult(
+                output=f"Error: role_isolated: tool {name!r} is not available to the planner",
+                error=True,
+            )
+
         self._turns_used += 1
         try:
+            if isinstance(self._world, PortSimWorld) and name != MESSAGE_TOOL:
+                self._world.planner_calls += 1
             if name == "get_state":
-                payload = {
+                payload: dict[str, Any] = {
                     "known_task": self._world.known_task(),
                     "schedule_state": export_schedule_state(self._world),
                     "done_watches": self._world.done_watches,
                     "turns_remaining": max(0, self._max_turns - self._turns_used),
                 }
+                if isinstance(self._world, PortSimWorld):
+                    if self._world.has_marine:
+                        payload["marine"] = self._world.marine_snapshot()
+                    if self._world.has_wind:
+                        payload["wind"] = self._world.wind_snapshot()
+                    if self._world.has_lines:
+                        payload["lines"] = self._world.lines_snapshot()
                 return EpisodeStepResult(output=json.dumps(payload), error=False)
             if name == "advance":
                 res = self._world.advance()
@@ -613,6 +663,15 @@ class DiscreteEventOpsRunner:
                     cranes=int(arguments.get("cranes", 1)),
                 )
                 return EpisodeStepResult(output=json.dumps(entry), error=False)
+            if isinstance(self._world, PortSimWorld) and name == MESSAGE_TOOL:
+                reply = self._world.message_agent(
+                    str(arguments.get("agent") or ""),
+                    arguments.get("requests"),
+                )
+                return EpisodeStepResult(
+                    output=json.dumps(reply),
+                    error=bool("error" in reply and not reply.get("replies")),
+                )
             if isinstance(self._world, AirOpsWorld):
                 if name == "reassign_flight":
                     entry = self._world.reassign_flight(
@@ -755,15 +814,24 @@ class DiscreteEventOpsRunner:
             unavoidable=unavoidable,
         )
         passed = bool(charge_split.get("feasible") and score >= PASS_SCORE_THRESHOLD)
+        episode_payload: dict[str, Any] = {
+            "schedule_state": dict(schedule_state),
+            "charge": dict(charge_split),
+            "audit": dict(audit),
+        }
+        if isinstance(self._world, PortSimWorld):
+            if self._world.has_wind:
+                episode_payload["wind_metadata"] = wind_manifest_metadata()
+            if self._world.has_lines:
+                episode_payload["lines"] = self._world.lines_snapshot()
+                episode_payload["line_agent_calls"] = self._world.line_agent_calls
+                episode_payload["planner_calls"] = self._world.planner_calls
+
         obs_scored = WorldObservation(
             world_runtime=self.world_runtime,
             grader_kind=self.grader_kind,
             raw_verifier={"audit": dict(audit), "score": score, "feasible": bool(charge_split.get("feasible"))},
-            episode={
-                "schedule_state": dict(schedule_state),
-                "charge": dict(charge_split),
-                "audit": dict(audit),
-            },
+            episode=episode_payload,
             components={"schedule_score": score},
         )
         return build_trusted_verdict(

@@ -25,9 +25,9 @@ PORTSIM_LEADS: Mapping[str, int] = {
     "priority": 12,
     "crane_outage": 12,
     "gale": 12,
-    "forecast": 12,
-    "tug_outage": 6,
-    "pilot_shortage": 6,
+    "forecast": FREEZE_HOURS,
+    "tug_outage": 24,
+    "pilot_shortage": 24,
     "emergency": 6,
 }
 
@@ -82,6 +82,7 @@ def schedule(
     step_hours: int = BULLETIN_HOURS,
     leads: Mapping[str, int] | None = None,
     horizon_end: int | None = None,
+    extra_hours: Sequence[int] | None = None,
 ) -> list[Watch]:
     """Build deterministic watch schedule with bulletin flooring and lead-time lookup."""
     step = max(1, int(step_hours))
@@ -98,12 +99,15 @@ def schedule(
     for idx, raw_ev in enumerate(raw_events):
         if not isinstance(raw_ev, Mapping):
             continue
-        kind = str(raw_ev.get("kind") or "notice").strip()
-        event_hour = int(raw_ev.get("event_hour", raw_ev.get("hour", 0)))
+        kind = str(raw_ev.get("kind") or raw_ev.get("type") or "notice").strip()
+        event_hour = int(raw_ev.get("event_hour", raw_ev.get("start", raw_ev.get("hour", 0))))
         lead = int(raw_ev.get("lead", lead_table.get(kind, step)))
-        raw_announce = max(0, event_hour - lead)
-        # Floor announcement hour to step boundary (e.g. 6-hour bulletin for PortSim)
-        announce_hour = (raw_announce // step) * step
+        if "announce_hour" in raw_ev:
+            announce_hour = max(0, int(raw_ev["announce_hour"]))
+        else:
+            raw_announce = max(0, event_hour - lead)
+            # Floor announcement hour to step boundary (e.g. 6-hour bulletin for PortSim)
+            announce_hour = (raw_announce // step) * step
         max_hour = max(max_hour, event_hour, announce_hour)
         notice = Notice(
             event_id=str(raw_ev.get("event_id") or f"ev-{idx}"),
@@ -117,16 +121,19 @@ def schedule(
         )
         by_hour.setdefault(announce_hour, []).append(notice)
 
+    watch_hours_set: set[int] = set(range(0, max_hour + 1, step))
+    if extra_hours:
+        for eh in extra_hours:
+            watch_hours_set.add(max(0, int(eh)))
+    for h in by_hour:
+        watch_hours_set.add(h)
+
     watches: list[Watch] = []
-    watch_idx = 0
-    hour = 0
-    while hour <= max_hour:
+    for watch_idx, hour in enumerate(sorted(watch_hours_set)):
         notices = tuple(
             sorted(by_hour.get(hour, ()), key=lambda n: (n.index, n.event_id))
         )
         watches.append(Watch(index=watch_idx, hour=hour, notices=notices))
-        watch_idx += 1
-        hour += step
     return watches
 
 
@@ -151,12 +158,14 @@ def audit_watch_log(
     delivered: Sequence[Mapping[str, Any]],
     *,
     freeze_hours: int = FREEZE_HOURS,
+    untimed_kinds: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Verify every scheduled notice was delivered in order, once, with sufficient lead.
 
     Returns ``{"ok": bool, "problems": list[str]}``. A failed audit makes the episode
     ungraded (S-16), never scored 0.0.
     """
+    untimed = set(untimed_kinds)
     problems: list[str] = []
     expected_ids: list[str] = []
     expected_by_id: dict[str, Notice] = {}
@@ -178,7 +187,11 @@ def audit_watch_log(
         if expected is None:
             problems.append(f"unexpected_notice:{eid}")
             continue
-        if expected.event_hour >= freeze_hours and (expected.event_hour - d_hour) < freeze_hours:
+        if (
+            expected.kind not in untimed
+            and expected.event_hour >= freeze_hours
+            and (expected.event_hour - d_hour) < freeze_hours
+        ):
             problems.append(
                 f"lead_below_freeze:{eid}:event={expected.event_hour}:delivered={d_hour}"
             )
