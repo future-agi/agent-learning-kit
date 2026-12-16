@@ -1268,9 +1268,9 @@ def preserve_certified_bundle_provider_metadata(
 ) -> Path | None:
     """Restore missing ``provider_import`` / ``provider_lifecycle`` metadata on ``certified-bundle/``.
 
-    Trusts the prior manifest in the output directory because the platform only sends one on
-    an actor re-certify of the same bundle row (the re-certify job carries no agent mode to
-    gate on).
+    Trusts the prior manifest in the output directory because the platform only sends one,
+    taken from the environment's own kept sealed bundle, with a certify for an agent that
+    runs as a provider import (the certify job carries no agent mode to gate on here).
 
     Raises ``RuntimeValidationError`` when ``prior_provider_metadata`` carried ``provider_import``
     and the certified bundle ends without it.
