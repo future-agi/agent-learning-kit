@@ -235,6 +235,7 @@ def test_catalog_exposes_all_22_benchmarks_metadata_and_alias() -> None:
             "reasoning_math",
             "coding_swe",
             "terminal_cli",
+            "operations",
         }
         assert isinstance(payload["runner_kind"], str) and payload["runner_kind"]
         assert "world_runtime" in payload

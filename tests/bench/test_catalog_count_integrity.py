@@ -1,0 +1,224 @@
+"""Catalog integrity and registry-agreement CI guards (P2-0.1)."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import pytest
+
+from fi.alk.bench._errors import BenchError
+from fi.alk.bench.public_benchmarks import (
+    _LEGACY_TEST_ONLY_TOTAL_IDS,
+    BenchmarkSplits,
+    BenchmarkSpec,
+    export_public_benchmark_catalog,
+    get_public_benchmark,
+    list_public_benchmarks,
+    validate_catalog_entry_backed,
+)
+from fi.alk.bench.runners.harbor_bundle import HARBOR_SUITE_CONFIGS
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_UPSTREAM_HUB_IDS_FIXTURE = _REPO_ROOT / "tests" / "fixtures" / "upstream_hub_ids.json"
+
+# Explicit allowlist of Harbor suites that intentionally have no public_benchmarks.py
+# BenchmarkSpec entry yet. Adding a new Harbor suite without either adding a catalog
+# entry or updating this frozenset fails CI loudly.
+HARBOR_ONLY_SUITES: frozenset[str] = frozenset(
+    {
+        "mimo-v2-6-rl",
+        "repo2rlenv",
+        "openai-math",
+        "fineproof-envs",
+    }
+)
+
+
+def _load_hub_id_citations() -> dict[str, dict[str, object]]:
+    payload = json.loads(_UPSTREAM_HUB_IDS_FIXTURE.read_text(encoding="utf-8"))
+    assert payload.get("schema_version") == "futureagi.upstream-hub-ids.v1"
+    hub_ids = payload.get("hub_ids")
+    assert isinstance(hub_ids, dict) and hub_ids
+    return hub_ids
+
+
+def test_catalog_backed_counts_and_export_guard() -> None:
+    """Assertion 1: every catalog entry satisfies backed-count integrity and export passes."""
+    specs = list_public_benchmarks()
+    assert specs
+
+    for spec in specs:
+        validate_catalog_entry_backed(spec)
+        if spec.access_status in ("coming_soon", "needs_access"):
+            assert spec.access_note and spec.access_note.strip(), (
+                f"{spec.id!r} with access_status={spec.access_status!r} must have non-empty access_note"
+            )
+        if spec.id in _LEGACY_TEST_ONLY_TOTAL_IDS:
+            assert len(spec.task_ids()) == spec.upstream_total_tasks
+        else:
+            assert len(spec.task_ids()) + len(spec.train_task_ids()) <= spec.upstream_total_tasks, (
+                f"{spec.id!r}: task_ids ({len(spec.task_ids())}) + train_task_ids "
+                f"({len(spec.train_task_ids())}) > upstream_total_tasks ({spec.upstream_total_tasks})"
+            )
+
+    exported = export_public_benchmark_catalog()
+    assert exported["schema_version"] == "futureagi.public-benchmark-catalog.v1"
+    assert len(exported["benchmarks"]) == len(specs)
+
+
+def test_hub_ids_are_cited_in_upstream_fixture() -> None:
+    """Assertion 2: every huggingface.co/datasets/ ID has an exact upstream citation."""
+    citations = _load_hub_id_citations()
+    for hub_id, meta in citations.items():
+        assert hub_id.startswith("huggingface.co/datasets/")
+        assert isinstance(meta.get("source_file"), str) and str(meta["source_file"]).strip()
+        assert isinstance(meta.get("line"), int) and int(meta["line"]) > 0
+        assert isinstance(meta.get("excerpt"), str) and str(meta["excerpt"]).strip()
+
+    seen_hub_ids: set[str] = set()
+    for spec in list_public_benchmarks():
+        if spec.upstream.startswith("huggingface.co/datasets/"):
+            assert spec.upstream in citations, (
+                f"BenchmarkSpec {spec.id!r} cites uncited Hub ID {spec.upstream!r}; "
+                "add verified upstream project.yaml citation to tests/fixtures/upstream_hub_ids.json"
+            )
+            seen_hub_ids.add(spec.upstream)
+
+    for suite_id, cfg in HARBOR_SUITE_CONFIGS.items():
+        if cfg.source_repo.startswith("huggingface.co/datasets/"):
+            assert cfg.source_repo in citations, (
+                f"HARBOR_SUITE_CONFIGS[{suite_id!r}] cites uncited Hub ID {cfg.source_repo!r}; "
+                "add verified upstream project.yaml citation to tests/fixtures/upstream_hub_ids.json"
+            )
+            seen_hub_ids.add(cfg.source_repo)
+
+    # Every committed citation should correspond to an active registry entry (no stale rows).
+    assert set(citations.keys()) == seen_hub_ids
+
+
+def test_harbor_suite_and_catalog_registry_agreement() -> None:
+    """Assertion 3: HARBOR_SUITE_CONFIGS agrees with public_benchmarks.py or is in HARBOR_ONLY_SUITES."""
+    specs_by_id = {spec.id: spec for spec in list_public_benchmarks()}
+
+    actual_harbor_only: set[str] = set()
+    for suite_id, cfg in HARBOR_SUITE_CONFIGS.items():
+        spec = specs_by_id.get(suite_id)
+        if spec is None:
+            actual_harbor_only.add(suite_id)
+            continue
+        assert cfg.license == spec.license, (
+            f"license drift for {suite_id!r}: harbor={cfg.license!r} vs catalog={spec.license!r}"
+        )
+        assert cfg.source_repo == spec.upstream, (
+            f"source_repo/upstream drift for {suite_id!r}: "
+            f"harbor={cfg.source_repo!r} vs catalog={spec.upstream!r}"
+        )
+
+    assert actual_harbor_only == set(HARBOR_ONLY_SUITES), (
+        f"HARBOR_ONLY_SUITES mismatch: actual={sorted(actual_harbor_only)} "
+        f"vs declared={sorted(HARBOR_ONLY_SUITES)}"
+    )
+
+    # Verify the 2 corrected Harbor configs from §2.1
+    assert HARBOR_SUITE_CONFIGS["openai-math"].source_repo == "huggingface.co/datasets/FineEnvs/openai-math"
+    assert HARBOR_SUITE_CONFIGS["openai-math"].license == "Apache-2.0"
+    assert HARBOR_SUITE_CONFIGS["fineproof-envs"].source_repo == "huggingface.co/datasets/FineEnvs/fineproof-envs-train"
+    assert HARBOR_SUITE_CONFIGS["fineproof-envs"].license == "UNVERIFIED"
+    assert HARBOR_SUITE_CONFIGS["fineproof-envs"].access_status == "needs_access"
+
+
+def test_split_arithmetic_and_fineenvs_spec_values() -> None:
+    """Assertion 4: split arithmetic matches upstream_total_tasks and §2.1 values are exact."""
+    for spec in list_public_benchmarks():
+        if spec.id in _LEGACY_TEST_ONLY_TOTAL_IDS:
+            assert spec.default_splits.test == spec.upstream_total_tasks
+        elif spec.access_status == "available" or spec.id in {
+            "wordle",
+            "portsim",
+            "airops",
+            "retro-env",
+            "smoldataenvs",
+        }:
+            assert (
+                spec.default_splits.train
+                + spec.default_splits.test
+                + spec.default_splits.validation
+                == spec.upstream_total_tasks
+            ), (
+                f"{spec.id!r}: splits ({spec.default_splits.train} + {spec.default_splits.test} "
+                f"+ {spec.default_splits.validation}) != upstream_total_tasks ({spec.upstream_total_tasks})"
+            )
+
+    wordle = get_public_benchmark("wordle")
+    assert wordle.upstream == "github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle"
+    assert wordle.upstream_total_tasks == 50
+    assert wordle.default_splits == BenchmarkSplits(train=40, test=10)
+
+    portsim = get_public_benchmark("portsim")
+    assert portsim.upstream == "huggingface.co/datasets/FineEnvs/PortSimEnv"
+    assert portsim.upstream_total_tasks == 1100
+    assert portsim.default_splits == BenchmarkSplits(train=1050, test=50)
+    assert portsim.category == "operations"
+
+    airops = get_public_benchmark("airops")
+    assert airops.upstream == "huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv"
+    assert airops.upstream_total_tasks == 70
+    assert airops.default_splits == BenchmarkSplits(train=44, test=26)
+
+    retro = get_public_benchmark("retro-env")
+    assert retro.upstream == "huggingface.co/datasets/LiteFold/RetroEnv-Curated"
+    assert retro.upstream_total_tasks == 13800
+    assert retro.default_splits == BenchmarkSplits(train=13200, test=600)
+
+    smol = get_public_benchmark("smoldataenvs")
+    assert smol.upstream == "huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train"
+    assert smol.upstream_total_tasks == 5394
+    assert smol.default_splits == BenchmarkSplits(train=5000, test=394)
+
+
+def test_planted_unbacked_available_spec_fails_loudly() -> None:
+    """Negative test: an unbacked 'available' spec fails both validator and catalog export."""
+    base = get_public_benchmark("wordle")
+
+    # 1. Planted unbacked 'available' spec (claims 500 tasks, runner only backs 0/4)
+    planted_unbacked: BenchmarkSpec = dataclasses.replace(
+        base,
+        id="planted-unbacked-bench",
+        upstream_total_tasks=500,
+        default_splits=BenchmarkSplits(train=400, test=100),
+        access_status="available",
+        access_label="Public · MIT",
+    )
+    with pytest.raises(BenchError, match="catalog_unbacked_entry"):
+        validate_catalog_entry_backed(planted_unbacked)
+    with pytest.raises(BenchError, match="catalog_unbacked_entry"):
+        export_public_benchmark_catalog(extra_benchmarks=[planted_unbacked])
+
+    # 2. Wordle flipped to 'available' before 50 words are backed MUST fail today,
+    #    and MUST pass once 50 tasks are backed (Wave P2-2 / sealed manifest).
+    wordle_available = dataclasses.replace(base, access_status="available")
+    with pytest.raises(BenchError, match="catalog_unbacked_entry"):
+        validate_catalog_entry_backed(wordle_available)
+    validate_catalog_entry_backed(wordle_available, sealed_manifest_counts={"wordle": 50})
+
+    # 3. Split arithmetic mismatch on an 'available' spec fails loudly
+    bad_splits = dataclasses.replace(
+        planted_unbacked,
+        id="planted-bad-splits",
+        upstream_total_tasks=100,
+        default_splits=BenchmarkSplits(train=40, test=40),
+    )
+    with pytest.raises(BenchError, match="catalog_unbacked_entry"):
+        validate_catalog_entry_backed(bad_splits)
+
+    # 4. coming_soon without access_note fails loudly
+    missing_note = dataclasses.replace(
+        base,
+        id="planted-no-note",
+        access_status="coming_soon",
+        access_note="",
+    )
+    with pytest.raises(BenchError, match="catalog_unbacked_entry"):
+        validate_catalog_entry_backed(missing_note)
