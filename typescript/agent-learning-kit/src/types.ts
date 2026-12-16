@@ -142,6 +142,13 @@ interface EvalResult {
   reason?: string;
   /** Backend failure message on a failed async poll. Read explicitly; not included in JSON diagnostics. */
   readonly error_message?: string;
+  /**
+   * Typed failure code sent by the server for a failed or refused row, for
+   * callers to branch on the failure type. Set only when the server sends a
+   * non-empty string `error_code`; `undefined` (and absent from the object)
+   * otherwise, including for every row from a server that does not send one.
+   */
+  error_code?: string;
   /** Equivalent blocking-request status for a polled usage denial. */
   status_code?: 402 | 429;
   /** Execution time in seconds */
