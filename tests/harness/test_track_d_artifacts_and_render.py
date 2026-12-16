@@ -395,32 +395,167 @@ def test_parse_svg_and_svg_file_capture_situations(tmp_path: Path) -> None:
     assert "SVG parse failed" in arts_bad_xml.problem
 
 
-# --- A-D3: Missing document_verifier => measured=False (NEVER a pass!) + Privacy check ----------
+# --- A-D3 / D4: document_verifier measures valid docs & stays fail-closed + Privacy check -------
 
 
-def test_missing_document_verifier_is_unmeasured_never_pass_and_visual_without_doc_refused(
+def test_document_verifier_measures_and_a_broken_render_is_unmeasured_never_pass(
     tmp_path: Path,
 ) -> None:
-    arts = SurfaceArtifacts(
-        document={"schema_version": DESIGN_DOCUMENT_SCHEMA, "elements": []},
-        files=(),
-        root=tmp_path,
-        problem="",
-    )
+    from fi.alk.harness.surface_artifacts import ArtifactFile
+
+    ref_doc = {
+        "schema_version": DESIGN_DOCUMENT_SCHEMA,
+        "source": {"kind": "world_table", "app": "figma", "version": "1.0"},
+        "width": 1080,
+        "height": 1080,
+        "background": "#0f172a",
+        "elements": [
+            {
+                "id": "e1",
+                "kind": "shape",
+                "shape": "rect",
+                "x": 80,
+                "y": 90,
+                "width": 920,
+                "height": 220,
+                "angle": 0,
+                "opacity": 1.0,
+                "fill": "#1e3a8a",
+            },
+            {
+                "id": "e2",
+                "kind": "text",
+                "x": 120,
+                "y": 140,
+                "width": 760,
+                "height": 84,
+                "angle": 0,
+                "opacity": 1.0,
+                "fill": "#f8fafc",
+                "text": "OPEN SOURCE SUMMIT",
+                "font_family": "sans-serif",
+                "font_size": 64,
+            },
+        ],
+        "skipped": [],
+    }
     st = SurfaceTask(
         category="core_workflow",
         document={"kind": "world_table"},
         verifiers=["document"],
         verifier_specs=[{"name": "design_doc", "kind": "document"}],
     )
-    sg = grade_surface(st, surface_artifacts=arts)
-    ver = sg.report["verifiers"][0]
-    assert ver["kind"] == "document"
-    assert ver["measured"] is False
-    assert ver["passed"] is False
-    assert ver["reason"] == "document verifier not installed"
 
-    # Dict-form surface_task with document + visual and NO document check is refused
+    # 1. Valid sealed DesignWorld document matching reference -> measured=True, passed=True, score=1.0
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    doc_bytes = json.dumps(ref_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    (valid_dir / "document.json").write_bytes(doc_bytes)
+    arts_ok = SurfaceArtifacts(
+        document=ref_doc,
+        files=(
+            ArtifactFile(
+                role="document",
+                path="document.json",
+                media_type="application/json",
+                sha256=hashlib.sha256(doc_bytes).hexdigest(),
+                size=len(doc_bytes),
+            ),
+        ),
+        root=valid_dir,
+        problem="",
+    )
+    world_state: dict[str, Any] = {}
+    sg_ok = grade_surface(
+        st,
+        world_state=world_state,
+        surface_artifacts=arts_ok,
+        reference_document=ref_doc,
+    )
+    ver_ok = sg_ok.report["verifiers"][0]
+    assert ver_ok["kind"] == "document"
+    assert ver_ok["measured"] is True
+    assert ver_ok["passed"] is True
+    assert ver_ok["score"] == pytest.approx(1.0, abs=1e-4)
+    assert sg_ok.evaluations[0].score == pytest.approx(1.0, abs=1e-4)
+    doc_grade = world_state["episode"]["document_grade"]
+    assert doc_grade["reward_version"] == "v1"
+    assert doc_grade["editor"] == "figma"
+    assert len(doc_grade["elements"]) == 2
+
+    # 2. Missing reference -> fail-closed (measured=False, passed=False, no score)
+    sg_no_ref = grade_surface(st, surface_artifacts=arts_ok, reference_document=None)
+    ver_no_ref = sg_no_ref.report["verifiers"][0]
+    assert ver_no_ref["measured"] is False
+    assert ver_no_ref["passed"] is False
+    assert "score" not in ver_no_ref
+
+    # 3. Missing surface_artifacts -> fail-closed
+    sg_no_arts = grade_surface(st, surface_artifacts=None, reference_document=ref_doc)
+    ver_no_arts = sg_no_arts.report["verifiers"][0]
+    assert ver_no_arts["measured"] is False
+    assert ver_no_arts["passed"] is False
+
+    # 4. Broken/corrupt render PNG -> fail-closed (measured=False, passed=False, NEVER a pass!)
+    bad_render_dir = tmp_path / "bad_render"
+    bad_render_dir.mkdir()
+    (bad_render_dir / "document.json").write_bytes(doc_bytes)
+    bad_png = b"not-a-valid-png-payload"
+    (bad_render_dir / "render.png").write_bytes(bad_png)
+    arts_bad_render = SurfaceArtifacts(
+        document=ref_doc,
+        files=(
+            ArtifactFile(
+                role="document",
+                path="document.json",
+                media_type="application/json",
+                sha256=hashlib.sha256(doc_bytes).hexdigest(),
+                size=len(doc_bytes),
+            ),
+            ArtifactFile(
+                role="render",
+                path="render.png",
+                media_type="image/png",
+                sha256=hashlib.sha256(bad_png).hexdigest(),
+                size=len(bad_png),
+            ),
+        ),
+        root=bad_render_dir,
+        problem="",
+    )
+    sg_bad_render = grade_surface(
+        st, surface_artifacts=arts_bad_render, reference_document=ref_doc
+    )
+    ver_bad_render = sg_bad_render.report["verifiers"][0]
+    assert ver_bad_render["measured"] is False
+    assert ver_bad_render["passed"] is False
+    assert "unreadable render" in ver_bad_render["reason"]
+    assert sg_bad_render.evaluations[0].score is None
+
+    # 5. Forged document.json digest mismatch -> fail-closed
+    arts_bad_digest = SurfaceArtifacts(
+        document=ref_doc,
+        files=(
+            ArtifactFile(
+                role="document",
+                path="document.json",
+                media_type="application/json",
+                sha256="0" * 64,
+                size=len(doc_bytes),
+            ),
+        ),
+        root=valid_dir,
+        problem="",
+    )
+    sg_bad_digest = grade_surface(
+        st, surface_artifacts=arts_bad_digest, reference_document=ref_doc
+    )
+    ver_bad_digest = sg_bad_digest.report["verifiers"][0]
+    assert ver_bad_digest["measured"] is False
+    assert ver_bad_digest["passed"] is False
+    assert "digest mismatch" in ver_bad_digest["reason"]
+
+    # 6. Dict-form surface_task with document + visual and NO document check is still refused
     with pytest.raises(ValueError, match="document check"):
         evaluate_surface_verifiers(
             {
@@ -507,11 +642,10 @@ def test_cua_episode_privacy_never_leaks_reference_or_artifact_paths_to_trainer(
     obs = ep.observe()
     step_rec = ep.step(action_id="a1", tool="browser_click", arguments={"x": 50, "y": 50})
     decision = ep.grade()
-    # Missing document_verifier => unmeasured verdict (Status.ERRORED, evidence_unmeasured) => reward_for() is None
-    assert decision.status is Status.ERRORED
-    assert decision.failure_code == "evidence_unmeasured"
-    assert decision.graded is False
-    assert reward_for(decision) is None
+    # With document_verifier installed, an empty submitted canvas is measured as a real failure (0.0), not unmeasured
+    assert decision.status is Status.FAILED
+    assert decision.graded is True
+    assert reward_for(decision) == 0.0
 
     traj = ep.trajectory()
     trainer_visible = json.dumps(

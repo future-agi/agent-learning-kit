@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -1184,6 +1185,75 @@ def _dom_check(
     }
 
 
+_MAX_WORLD_STATE_BYTES = 64 * 1024
+
+
+def _json_utf8_len(payload: Any) -> int:
+    return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+
+
+def _record_document_grade(
+    world_state: Mapping[str, Any] | None,
+    breakdown: Mapping[str, Any],
+    *,
+    max_bytes: int = _MAX_WORLD_STATE_BYTES,
+) -> None:
+    """Attach ``document_grade`` under ``world_state['episode']`` within the 64 KiB cap."""
+    if not isinstance(world_state, dict) or not breakdown:
+        return
+    raw_episode = world_state.get("episode")
+    had_episode = "episode" in world_state
+    prev_episode = raw_episode
+    if isinstance(raw_episode, dict):
+        episode = raw_episode
+    elif isinstance(raw_episode, Mapping):
+        episode = dict(raw_episode)
+        world_state["episode"] = episode
+    else:
+        episode = {}
+        world_state["episode"] = episode
+
+    had_prev = "document_grade" in episode
+    prev_grade = episode.get("document_grade")
+    full_payload = dict(breakdown)
+    episode["document_grade"] = full_payload
+    if _json_utf8_len(world_state) <= max_bytes:
+        return
+
+    # Trim per-element detail first while keeping aggregate terms/gate/counts.
+    compact_payload = {
+        k: v for k, v in full_payload.items() if k not in ("elements", "unmatched")
+    }
+    compact_payload["elements"] = []
+    compact_payload["unmatched"] = []
+    compact_payload["elements_truncated"] = True
+    compact_payload["elements_count"] = len(full_payload.get("elements") or ())
+    episode["document_grade"] = compact_payload
+    if _json_utf8_len(world_state) <= max_bytes:
+        return
+
+    # Fall back to a minimal truncation sentinel if world_state is near the 64 KiB ceiling.
+    sentinel = {
+        "truncated": True,
+        "bytes": _json_utf8_len(full_payload),
+        "total": full_payload.get("total"),
+        "reward_version": full_payload.get("reward_version"),
+    }
+    episode["document_grade"] = sentinel
+    if _json_utf8_len(world_state) <= max_bytes:
+        return
+
+    # World state itself already exhausts the 64 KiB cap: restore cleanly without exceeding it.
+    if had_prev:
+        episode["document_grade"] = prev_grade
+    else:
+        episode.pop("document_grade", None)
+    if not had_episode and not episode:
+        world_state.pop("episode", None)
+    elif had_episode and not isinstance(prev_episode, dict):
+        world_state["episode"] = prev_episode
+
+
 def _evaluate_one_surface_spec(
     spec: Mapping[str, Any],
     *,
@@ -1569,6 +1639,7 @@ def _evaluate_one_surface_spec(
         measured = bool(getattr(verdict, "measured", False))
         passed = bool(getattr(verdict, "passed", False)) if measured else False
         score = getattr(verdict, "score", None)
+        breakdown = getattr(verdict, "breakdown", None)
         result: dict[str, Any] = {
             "name": name,
             "kind": "document",
@@ -1577,8 +1648,15 @@ def _evaluate_one_surface_spec(
             "weight": weight,
             "reason": str(getattr(verdict, "reason", "") or ""),
         }
-        if score is not None:
-            result["score"] = float(score)
+        if measured and score is not None and not isinstance(score, bool):
+            try:
+                numeric_score = float(score)
+            except (TypeError, ValueError):
+                numeric_score = float("nan")
+            if math.isfinite(numeric_score):
+                result["score"] = max(0.0, min(1.0, numeric_score))
+        if measured and isinstance(breakdown, Mapping) and breakdown:
+            _record_document_grade(world_state, breakdown)
         return result
 
     if kind == "guard":
@@ -3095,12 +3173,23 @@ def grade_surface(
 
         for ver in sv_report.get("verifiers") or ():
             measured = ver.get("measured", True) is not False
+            raw_ver_score = ver.get("score")
+            if not measured:
+                eval_score: float | None = None
+            elif (
+                isinstance(raw_ver_score, (int, float))
+                and not isinstance(raw_ver_score, bool)
+                and math.isfinite(float(raw_ver_score))
+            ):
+                eval_score = max(0.0, min(1.0, float(raw_ver_score)))
+            else:
+                eval_score = 1.0 if ver.get("passed") else 0.0
             evaluations.append(
                 Evaluation(
                     name=str(ver.get("name") or "surface_verifier"),
                     kind="checkpoint",
                     reason=str(ver.get("reason") or ""),
-                    score=(1.0 if ver.get("passed") else 0.0) if measured else None,
+                    score=eval_score,
                     passed=(bool(ver.get("passed")) if measured else None),
                 )
             )
