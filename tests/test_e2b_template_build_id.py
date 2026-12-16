@@ -634,8 +634,10 @@ def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script
     assert "cli-harness-opencode" in labels
     assert "cli-harness-mini-swe-agent" in labels
     assert "cli-harness-claude-code" not in labels
-    # Every harness --version check runs as svc-agent
-    version_runs = [(u, c) for u, c in sb.ran if "--version" in c]
+    # Every harness version/help probe runs as svc-agent
+    version_runs = [
+        (u, c) for u, c in sb.ran if ("--version" in c or "--help" in c)
+    ]
     assert len(version_runs) == 3
     assert all(u == "svc-agent" for u, _ in version_runs)
 

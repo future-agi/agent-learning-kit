@@ -67,7 +67,7 @@ def wordle_feedback(guess: str, target: str) -> list[str]:
     result = ["absent"] * len(t)
     remaining = Counter(t)
     # Pass 1: exact matches
-    for i, (gc, tc) in enumerate(zip(g, t)):
+    for i, (gc, tc) in enumerate(zip(g, t, strict=True)):
         if gc == tc:
             result[i] = "correct"
             remaining[gc] -= 1
