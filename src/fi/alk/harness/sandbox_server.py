@@ -2918,6 +2918,16 @@ class ServeSecret(BaseModel):
     value: SecretStr = Field(min_length=1)
 
 
+class CorpusGrant(BaseModel):
+    """Per-session read access grant for lazy corpus releases (no cloud SDK or bucket keys inside sandbox)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    urls: dict[str, SecretStr] = Field(default_factory=dict)
+    base_url: str | None = None
+    headers: dict[str, SecretStr] = Field(default_factory=dict)
+
+
 class ServeRequest(BaseModel):
     """What Platform tells an RL sandbox to serve: one locked environment, staged on disk.
 
@@ -2945,6 +2955,8 @@ class ServeRequest(BaseModel):
     surface: Literal["chat", "browser", "desktop"] | None = None
     browser_sites: list[str] | None = None
     desktop_environment: dict[str, Any] | bool | None = None
+    # Optional corpus read grant for lazy CorpusReleases (signed URLs or public HTTPS base_url).
+    corpus: CorpusGrant | None = None
 
 
 _CUA_ENVIRONMENT_NEEDS = frozenset({"browser", "desktop"})
@@ -3101,14 +3113,59 @@ class _ServedReleases:
         return served
 
     @staticmethod
-    def _rl_ineligible_reason(
-        bundle: Path, *, surface: str | None = None
-    ) -> str | None:
-        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible.
+    def _classify_release_kind(bundle: Path) -> str:
+        """Classify a staged RL release root for table-driven RL eligibility checks.
 
-        CUA (browser/desktop) bundles fail closed: unless metadata explicitly attests
-        ``rl_eligible: True``, serving is refused with ``cua_certification_missing``.
-        Non-CUA bundles without an ``rl_eligible`` stamp remain unaffected.
+        Returns one of ``"bench"``, ``"corpus"``, or ``"standard"`` (CUA overrides via
+        manifest metadata or explicit request ``surface``).
+        """
+        from ..bench.tau_world_sealing import BENCHMARK_WORLD_RUNTIMES
+
+        for env_meta in (
+            bundle / "environment" / "manifest.json",
+            bundle / "environment" / "world_config.json",
+        ):
+            if not env_meta.is_file():
+                continue
+            try:
+                doc = json.loads(env_meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(doc, Mapping):
+                runtime = doc.get("world_runtime")
+                if isinstance(runtime, str) and runtime in BENCHMARK_WORLD_RUNTIMES:
+                    return "bench"
+
+        suite_json = bundle / "suite" / "suite.json"
+        if suite_json.is_file():
+            try:
+                suite_doc = json.loads(suite_json.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                suite_doc = None
+            if isinstance(suite_doc, Mapping):
+                source = str(suite_doc.get("source") or "").strip().lower()
+                if source == "corpus":
+                    return "corpus"
+                if source == "public_benchmark":
+                    return "bench"
+        return "standard"
+
+    @classmethod
+    def _rl_ineligible_reason(
+        cls, bundle: Path, *, surface: str | None = None
+    ) -> str | None:
+        """Table-driven RL eligibility gate for all release kinds (standard, bench, corpus, CUA).
+
+        Rules:
+        - Any explicit ``rl_eligible: False`` or non-empty ``rl_blocked_reason`` in a bundle-v2
+          manifest blocks serving immediately.
+        - CUA bundles (``environment_needs`` containing ``browser``/``desktop``) and CUA
+          ``surface`` requests fail closed unless a manifest explicitly attests
+          ``rl_eligible: True`` (otherwise ``cua_certification_missing``).
+        - Unparseable bundle-v2 manifests fail closed with ``cua_certification_missing``.
+        - Recognized sealed ``bench`` (``BENCHMARK_WORLD_RUNTIMES`` / ``public_benchmark``),
+          ``corpus`` (``source == "corpus"``), and non-CUA ``standard`` releases are eligible
+          unless blocked by the rules above.
         """
         from .bundle_v2 import BUNDLE_V2_MANIFEST
         from .lane_releases import BUNDLE
@@ -3120,8 +3177,10 @@ class _ServedReleases:
             bundle / "environment" / BUNDLE_V2_MANIFEST,
             bundle / BUNDLE_V2_MANIFEST,
         )
-        cua_requested = isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
-        cua_cert_missing = False
+        cua_requested = (
+            isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        )
+        cua_bundle = False
         cua_attested = False
         parsed_any = False
         found_any = False
@@ -3149,11 +3208,22 @@ class _ServedReleases:
                 return raw_reason.strip()
             if meta.get("rl_eligible") is True:
                 cua_attested = True
-            if _is_cua_bundle(meta) and meta.get("rl_eligible") is not True:
-                cua_cert_missing = True
+            if _is_cua_bundle(meta):
+                cua_bundle = True
+
         if found_any and not parsed_any:
             return "cua_certification_missing"
-        if (cua_cert_missing or cua_requested) and not cua_attested:
+
+        release_kind = (
+            "cua" if (cua_bundle or cua_requested) else cls._classify_release_kind(bundle)
+        )
+        requires_cua_attestation = {
+            "cua": True,
+            "bench": False,
+            "corpus": False,
+            "standard": False,
+        }
+        if requires_cua_attestation.get(release_kind, True) and not cua_attested:
             return "cua_certification_missing"
         return None
 
@@ -3266,6 +3336,18 @@ class _ServedReleases:
 
     def grade(self, episode):
         return self._served().grade(episode)
+
+    def terminal(self, environment: str):
+        getter = getattr(self._served(), "terminal", None)
+        return getter(environment) if callable(getter) else None
+
+    def task_groups(self, environment: str, split: str):
+        served = self._served()
+        getter = getattr(served, "task_groups", None)
+        if callable(getter):
+            return getter(environment, split)
+        handles = served.task_handles(environment, split)
+        return [{"key": split, "labels": {}, "start": 0, "count": len(handles)}]
 
 
 def isolation_state() -> str:

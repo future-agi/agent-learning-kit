@@ -110,6 +110,17 @@ nli = ["transformers>=5.2.0,<6", "torch>=2.10.0,<3"]
 trainer-trl = ["trl==1.19.0; python_version >= '3.11'", "datasets>=3"]
 trainer-verl = ["verl==0.9.0; python_version >= '3.11'"]
 trainer-tinker = ["tinker-cookbook==0.8.0; python_version >= '3.11'"]
+# Optional domain/corpus environment extras (separable so rdkit/ortools stay opt-in).
+bench-chem = ["rdkit==2026.3.6"]
+bench-or = ["ortools==9.15.6755"]
+corpora = ["pyarrow>=21,<27", "pillow>=12"]
+cua-render = ["pillow>=12"]
+# Aggregate installed in the hosted runtime image (deliberately excludes seal-only bench-or).
+port-envs = [
+  "rdkit==2026.3.6",
+  "pyarrow>=21,<27",
+  "pillow>=12",
+]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
 # whatever happens to be in the environment: uv sync removes anything undeclared, so an ad hoc
@@ -235,6 +246,7 @@ markers = [
   "live_a2a: real A2A peer lane (AGENT_LEARNING_LIVE_A2A=1)",
   "live_credentialed: rungs that need real provider credentials (AGENT_LEARNING_LIVE_CREDENTIALED=1 AND creds present)",
   "integration: exercises the real simulation engine end-to-end (credential-free; slower than unit tests)",
+  "live_bench: live GCP VM benchmark / Harbor / domain-oracle integration checks",
 ]
 
 [tool.bandit]

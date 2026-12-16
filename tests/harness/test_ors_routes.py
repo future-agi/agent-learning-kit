@@ -490,11 +490,36 @@ def test_delete_session_forgets_the_id() -> None:
     )
 
 
-@pytest.mark.parametrize("path", ["/num_tasks", "/task", "/task_range"])
-def test_the_unimplemented_conveniences_are_absent_rather_than_broken(path: str) -> None:
-    """Named in the module docstring: a client gets a clean 404, not a half-working route."""
-    client = _client(_Releases())
-    assert client.post(f"/retail-returns{path}").status_code == 404
+def test_lazy_corpus_discovery_routes_serve_indexed_handles() -> None:
+    """`/num_tasks`, `/task`, `/task_range`, and `/task_groups` serve indexed discovery cleanly."""
+    releases = _Releases()
+    handles = releases.task_handles("retail-returns", "train")
+    client = _client(releases)
+    assert client.post("/retail-returns/num_tasks", json={"split": "train"}).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "num_tasks": len(handles),
+    }
+    assert client.post("/retail-returns/task", json={"split": "train", "index": 1}).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "index": 1,
+        "task": handles[1],
+    }
+    assert client.post(
+        "/retail-returns/task_range", json={"split": "train", "start": 0, "end": len(handles)}
+    ).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "start": 0,
+        "end": len(handles),
+        "tasks": handles,
+    }
+    assert client.post("/retail-returns/task_groups", json={"split": "train"}).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "groups": [{"key": "train", "labels": {}, "start": 0, "count": len(handles)}],
+    }
 
 
 # --- the mount on the sandbox app ------------------------------------------------------

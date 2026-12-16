@@ -283,6 +283,8 @@ class Outcome:
     original: Response | None = None
     # Allowlisted upstream response headers to pass back to the agent (e.g. Mcp-Session-Id).
     headers: dict[str, str] = field(default_factory=dict)
+    # Optional multimodal ORS content blocks produced by a tool call (image/audio/text).
+    blocks: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def delay_seconds(self) -> float:

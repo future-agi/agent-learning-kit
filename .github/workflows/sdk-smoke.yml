@@ -1127,6 +1127,7 @@ jobs:
             tests/test_reasoning_and_code_benchmarks.py \
             tests/test_rewardhack_bench.py \
             tests/test_shell_and_swe_benchmarks.py \
+            tests/bench/test_wave0_contracts.py \
             tests/test_task_dataset_shipped.py \
             | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
           if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_offline.out" \

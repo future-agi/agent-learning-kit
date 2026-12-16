@@ -11,12 +11,14 @@ A second FastAPI app would mean a second port to open and a second auth story.
 
 Wire shapes follow the reference implementation (`openreward` 0.1.170), read as source; see
 `ORS_CONFORMANCE.md`. `/ping` is served because the reference client pings every ten seconds for
-a session's whole life and declares the session dead after five failures. Deliberately not
-served: `/num_tasks`, `/task` and `/task_range`, read-only conveniences that the client's normal
-flow never calls (it lists tasks with `/tasks`); add them if a trainer is shown to need them.
+a session's whole life and declares the session dead after five failures. `/num_tasks`, `/task`,
+`/task_range`, and `/task_groups` are served so lazy 12M-scale corpus releases can be addressed by
+index or group without materialising full handle lists over HTTP; `/tasks` and `/task_range` refuse
+responses larger than `MAX_TASK_LIST_HANDLES` (10,000) with 400 `split_too_large`.
 
-The reference redirects a bare path (`/call`, `/tools`, ...) to the default environment, and its
-client uses bare paths unless told an environment name, so those six are redirected here too.
+The reference redirects bare paths (`/call`, `/tools`, ...) to the default environment, and its
+client uses bare paths unless told an environment name, so those discovery and action paths are
+redirected here too.
 """
 
 from __future__ import annotations
@@ -31,11 +33,12 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import ors_adapter
-from .episode_driver import Episode, PublicTool
+from .episode_driver import Episode, PublicTool, TerminalSpec
 from .ors_adapter import OrsError, SessionStore, Split
 from .terminal_verdict import Decision
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+MAX_TASK_LIST_HANDLES = 10_000
 
 
 class Releases(Protocol):
@@ -53,7 +56,11 @@ class Releases(Protocol):
         """The environment's published tools, for `/tools`, which needs no session."""
         ...
 
-    def task_handles(self, environment: str, split: str) -> list[str]: ...
+    def task_handles(self, environment: str, split: str) -> Sequence[str]: ...
+
+    # Optional release extensions (checked via getattr so existing implementations stay valid):
+    # - terminal(environment: str) -> TerminalSpec | None
+    # - task_groups(environment: str, split: str) -> list[dict[str, Any]]
 
     def open_episode(
         self, environment: str, *, split: str | None, index: int | None, task: str | None
@@ -87,13 +94,16 @@ def _shaped(
     fmt: str | None,
     *,
     speech_tool: str | None = ors_adapter._UNSET,
+    terminal: TerminalSpec | None = None,
 ) -> dict[str, Any]:
     """The tools in the asked format; an unknown format is a 400 that lists the supported ones.
 
     ``speech_tool=`` (a name, or None for no conversation) is passed only where an episode is known.
     """
     try:
-        return ors_adapter.tools_response(tools, fmt, speech_tool=speech_tool)
+        return ors_adapter.tools_response(
+            tools, fmt, speech_tool=speech_tool, terminal=terminal
+        )
     except ors_adapter.UnknownToolFormat as exc:
         raise HTTPException(
             status_code=400,
@@ -107,6 +117,17 @@ def _shaped(
 
 class _ListTasks(BaseModel):
     split: str
+
+
+class _TaskAtIndex(BaseModel):
+    split: str
+    index: int
+
+
+class _TaskRange(BaseModel):
+    split: str
+    start: int
+    end: int
 
 
 class _CreateBody(BaseModel):
@@ -291,14 +312,82 @@ def ors_router(
     async def splits(environment: str) -> list[dict[str, Any]]:
         return ors_adapter.splits_response(releases.splits(_environment(environment)))
 
+    def _split_handles(environment: str, split: str) -> Sequence[str]:
+        if split not in [one.name for one in releases.splits(environment)]:
+            raise HTTPException(status_code=400, detail="Invalid split")
+        return releases.task_handles(environment, split)
+
+    def _terminal_for(environment: str) -> TerminalSpec | None:
+        getter = getattr(releases, "terminal", None)
+        if callable(getter):
+            return getter(environment)
+        return None
+
     @router.post("/{environment}/tasks")
     async def tasks(environment: str, body: _ListTasks) -> dict[str, Any]:
         environment = _environment(environment)
-        if body.split not in [one.name for one in releases.splits(environment)]:
-            raise HTTPException(status_code=400, detail="Invalid split")
-        return ors_adapter.tasks_response(
-            environment, releases.task_handles(environment, body.split)
-        )
+        handles = _split_handles(environment, body.split)
+        if len(handles) > MAX_TASK_LIST_HANDLES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"split_too_large: split {body.split!r} has {len(handles)} tasks "
+                    f"(max {MAX_TASK_LIST_HANDLES}); use /task_groups, /task, or /task_range"
+                ),
+            )
+        return ors_adapter.tasks_response(environment, list(handles))
+
+    @router.post("/{environment}/num_tasks")
+    async def num_tasks(environment: str, body: _ListTasks) -> dict[str, Any]:
+        environment = _environment(environment)
+        handles = _split_handles(environment, body.split)
+        return {"env_name": environment, "split": body.split, "num_tasks": len(handles)}
+
+    @router.post("/{environment}/task")
+    async def task_at(environment: str, body: _TaskAtIndex) -> dict[str, Any]:
+        environment = _environment(environment)
+        handles = _split_handles(environment, body.split)
+        if body.index < 0 or body.index >= len(handles):
+            raise HTTPException(status_code=400, detail="Invalid index")
+        return {
+            "env_name": environment,
+            "split": body.split,
+            "index": body.index,
+            "task": handles[body.index],
+        }
+
+    @router.post("/{environment}/task_range")
+    async def task_range(environment: str, body: _TaskRange) -> dict[str, Any]:
+        environment = _environment(environment)
+        handles = _split_handles(environment, body.split)
+        if body.start < 0 or body.end < body.start or body.end > len(handles):
+            raise HTTPException(status_code=400, detail="Invalid range")
+        if body.end - body.start > MAX_TASK_LIST_HANDLES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"split_too_large: requested {body.end - body.start} tasks "
+                    f"(max {MAX_TASK_LIST_HANDLES})"
+                ),
+            )
+        return {
+            "env_name": environment,
+            "split": body.split,
+            "start": body.start,
+            "end": body.end,
+            "tasks": [handles[i] for i in range(body.start, body.end)],
+        }
+
+    @router.post("/{environment}/task_groups")
+    async def task_groups(environment: str, body: _ListTasks) -> dict[str, Any]:
+        environment = _environment(environment)
+        handles = _split_handles(environment, body.split)
+        getter = getattr(releases, "task_groups", None)
+        if callable(getter):
+            groups = list(getter(environment, body.split))
+        else:
+            groups = [{"key": body.split, "labels": {}, "start": 0, "count": len(handles)}]
+        return {"env_name": environment, "split": body.split, "groups": groups}
 
     @router.get("/{environment}/tools")
     async def tools(
@@ -306,7 +395,10 @@ def ors_router(
     ) -> dict[str, Any]:  # noqa: A002
         """Needs no session: the reference client asks before it has one. `format` picks the
         shape (ors, openai, anthropic, mcp); an unknown one is a 400 naming the supported ones."""
-        return _shaped(releases.tools(_environment(environment)), format)
+        environment = _environment(environment)
+        return _shaped(
+            releases.tools(environment), format, terminal=_terminal_for(environment)
+        )
 
     # --- lifecycle ---------------------------------------------------------------------
 
@@ -400,8 +492,14 @@ def ors_router(
     ) -> dict[str, Any]:
         """This environment has one set of tools, so these are the same as `/tools`, plus `speech_tool`: the tool this
         episode speaks to its person through, or null when it has no conversation."""
+        environment = _environment(environment)
         seen = _episode(x_session_id).observe()
-        return _shaped(seen.tools, format, speech_tool=seen.speech_tool)
+        return _shaped(
+            seen.tools,
+            format,
+            speech_tool=seen.speech_tool,
+            terminal=seen.terminal or _terminal_for(environment),
+        )
 
     # --- acting ------------------------------------------------------------------------
 
@@ -509,7 +607,18 @@ def ors_router(
             f"{target}?{request.url.query}" if request.url.query else target, status_code=308
         )
 
-    for path in ("/splits", "/tasks", "/tools", "/task_tools", "/prompt", "/call"):
+    for path in (
+        "/splits",
+        "/tasks",
+        "/num_tasks",
+        "/task",
+        "/task_range",
+        "/task_groups",
+        "/tools",
+        "/task_tools",
+        "/prompt",
+        "/call",
+    ):
         router.add_api_route(
             path, _to_default_environment, methods=["GET", "POST"], include_in_schema=False
         )
