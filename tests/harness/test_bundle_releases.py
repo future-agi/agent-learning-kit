@@ -938,7 +938,7 @@ def test_simulator_failed_returns_decision_parts_pair():
 
 
 def test_u85_provenance_merge_door_wins_only_verifier_merged(monkeypatch, releases):
-    """Amendment P1(b) + c2 Probe 2: door's split and digests always win; only `verifier` merges."""
+    """Door's split and digests always win; only `verifier` merges from decision provenance."""
     from types import SimpleNamespace
 
     from fi.alk.harness import bundle_releases
@@ -1004,59 +1004,19 @@ def test_u85_provenance_merge_door_wins_only_verifier_merged(monkeypatch, releas
         real_ep.close()
 
 
-def test_amendment_p1a_zero_sub_goal_trial_with_score_uses_scored_reward(monkeypatch):
-    """Amendment P1(a): a 0-sub-goal `_Trial` with `decision.score` uses `scored_reward`."""
-    from types import SimpleNamespace
-
-    from fi.alk.harness import bundle_releases
-    from fi.alk.harness.catalogue import Catalogue
-    from fi.alk.harness.terminal_verdict import scored_decision
-
-    door = SimpleNamespace(
-        scenario=SimpleNamespace(sub_goals=[], solution=[], faults=[]),
-        checked=SimpleNamespace(),
-        world=SimpleNamespace(calls=[]),
-        catalogue=Catalogue(),
-        faults=[],
-        door=SimpleNamespace(log=SimpleNamespace(rows=lambda: [])),
-        user_built=False,
-        provenance={"split": "train"},
-        sub_goal_reasons=None,
-        reward_terms=(),
-        reward_unavailable="",
-    )
-    episode = SimpleNamespace(
-        door=door,
-        freeze=lambda: None,
-        observe=lambda: SimpleNamespace(end_reason=EndReason.COMPLETED, messages=[]),
-        transcript=None,
-    )
-    monkeypatch.setattr(
-        bundle_releases,
-        "decide",
-        lambda *a, **kw: scored_decision(False, 0.8, "cer.v1", threshold=0.9),
-    )
-    decision, _ = bundle_releases._decision_parts(episode, _Judge(), None)
-    assert decision.status is Status.FAILED
-    assert decision.weighted is not None
-    assert decision.weighted["value"] == 0.444444
-    assert decision.weighted["reason"] == "partial"
-    assert decision.weighted["score"]["verifier_id"] == "cer.v1"
-
-
-def test_c2_probe1_weighted_reward_exception_preserves_official_decision_opted_in_and_plain(
+def test_weighted_reward_exception_preserves_official_decision_opted_in_and_plain(
     monkeypatch, spoken
 ):
-    """c2 Probe 1: `weighted_reward()` raising must never alter or lose the official Decision."""
+    """An exception inside `weighted_reward()` must never alter or lose the official Decision."""
     from fi.alk.harness import bundle_releases
-    from fi.alk.harness.reward_weighting import SCORE_INVALID, no_value
+    from fi.alk.harness.reward_weighting import COMPUTATION_FAILED, no_value
 
     def boom(**kwargs):
         raise RuntimeError("contract bug in weighted_reward")
 
     monkeypatch.setattr(bundle_releases, "weighted_reward", boom)
 
-    # 1. Opted-in session: official PASSED decision and sub_goals preserved; weighted falls back to score_invalid.
+    # 1. Opted-in session: official PASSED decision and sub_goals preserved; weighted reports computation_failed.
     ep_opt = spoken.open_episode(ENV, split=None, index=None, task=TASK)
     try:
         spoken.arm_weighted_reward(ep_opt, train_only=False)
@@ -1066,7 +1026,7 @@ def test_c2_probe1_weighted_reward_exception_preserves_official_decision_opted_i
         assert decision_opt.status is Status.PASSED
         assert reward_for(decision_opt) == 1.0
         assert decision_opt.sub_goals == {"order_cancelled_as_requested": True}
-        assert decision_opt.weighted == no_value(SCORE_INVALID)
+        assert decision_opt.weighted == no_value(COMPUTATION_FAILED)
     finally:
         ep_opt.close()
 

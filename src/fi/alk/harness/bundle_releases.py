@@ -65,11 +65,10 @@ from .releases import (
 )
 from .reward_weighting import (
     BASELINE_UNREADABLE,
-    SCORE_INVALID,
+    COMPUTATION_FAILED,
     TRAIN_ONLY,
     Term,
     no_value,
-    scored_reward,
     terms_at_open,
     weighted_reward,
 )
@@ -424,27 +423,18 @@ def _decision_parts(
     if trial.reward_terms is not None or trial.reward_unavailable:
         try:
             if trial.reward_terms is not None:
-                if len(trial.reward_terms) == 0 and decision.score is not None:
-                    weighted = scored_reward(
-                        passed=decision.status is Status.PASSED,
-                        score=decision.score,
-                        verifier=decision.score_verifier,
-                        gate=decision.score_gate,
-                        threshold=decision.score_threshold,
-                    )
-                else:
-                    weighted = weighted_reward(
-                        passed=decision.status is Status.PASSED,
-                        off_script=bool(off_script),
-                        duplicates=bool(duplicates),
-                        results=scoped,
-                        terms=trial.reward_terms,
-                    )
+                weighted = weighted_reward(
+                    passed=decision.status is Status.PASSED,
+                    off_script=bool(off_script),
+                    duplicates=bool(duplicates),
+                    results=scoped,
+                    terms=trial.reward_terms,
+                )
             elif trial.reward_unavailable:
                 weighted = no_value(trial.reward_unavailable)
         except Exception:  # noqa: BLE001 - a weighted-reward bug never loses or alters the official decision
             _log.exception("weighted reward computation failed; preserving official decision")
-            weighted = no_value(SCORE_INVALID)
+            weighted = no_value(COMPUTATION_FAILED)
     return replace(decision, sub_goals={result.name: result.held for result in scoped}, weighted=weighted), parts
 
 

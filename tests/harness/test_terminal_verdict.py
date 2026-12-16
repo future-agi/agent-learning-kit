@@ -348,7 +348,7 @@ def test_u82_scored_decision_explicit_passed_and_validation() -> None:
     passed = scored_decision(True, 0.95, "cer.v1", threshold=0.9)
     assert passed.status is Status.PASSED
 
-    # Amendment 1: status comes from explicit `passed`, even without threshold or when score < threshold.
+    # Status comes from explicit `passed`, even without threshold or when score < threshold.
     passed_no_thresh = scored_decision(True, 0.4, "op.v1")
     assert passed_no_thresh.status is Status.PASSED
     assert passed_no_thresh.score_threshold is None

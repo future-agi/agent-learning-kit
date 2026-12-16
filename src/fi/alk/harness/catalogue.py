@@ -29,6 +29,13 @@ from ..providers.secret_shapes import credential_in_check_code
 CATALOGUE = "sub_goals.json"
 WEIGHT_MIN, WEIGHT_MAX = 1.0, 5.0
 ROLES = ("", "progress", "guard")
+WEIGHT_ROLE_TOOL_NOTE = (
+    " `weight` (1 to 5, default 1) is how much this sub-goal counts, against the scenario's other sub-goals, "
+    "in the optional weighted training reward; leave it out unless one outcome clearly matters more. `role` is "
+    "`guard` for a sub-goal the agent must never fail (it earns no credit and zeroes that reward when it fails) "
+    "and `progress` for a judged sub-goal that grades a rule but is something to achieve; leave it empty "
+    "otherwise, since the role of a sub-goal with a check is measured."
+)
 
 class SubGoal(BaseModel):
     """One named thing the agent can be checked on, shared across every scenario that needs it.
@@ -89,10 +96,14 @@ class SubGoal(BaseModel):
             raise ValueError("weight is a number from 1 to 5")
         return value
 
-    @field_validator("role")
+    @field_validator("role", mode="before")
     @classmethod
-    def _known_role(cls, value: str) -> str:
-        value = (value or "").strip().lower()
+    def _known_role(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("role is progress, guard or empty")
+        value = value.strip().lower()
         if value not in ROLES:
             raise ValueError("role is progress, guard or empty")
         return value

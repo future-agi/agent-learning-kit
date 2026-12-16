@@ -66,6 +66,7 @@ from .call_actor import (
     scenario_problems,
 )
 from .catalogue import (
+    WEIGHT_ROLE_TOOL_NOTE,
     worker_subjects_note,
     CONTRACT_SCHEMA,
     NO_OVERLAY,
@@ -5232,13 +5233,7 @@ def scenario_tools(
         + (
             " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades."
         )
-        + (
-            " `weight` (1 to 5, default 1) is how much this sub-goal counts, against the scenario's other sub-goals, "
-            "in the optional weighted training reward; leave it out unless one outcome clearly matters more. `role` is "
-            "`guard` for a sub-goal the agent must never fail (it earns no credit and zeroes that reward when it fails) "
-            "and `progress` for a judged sub-goal that grades a rule but is something to achieve; leave it empty "
-            "otherwise, since the role of a sub-goal with a check is measured."
-        ),
+        + WEIGHT_ROLE_TOOL_NOTE,
         schema(
             {
                 "name": str,

@@ -894,10 +894,85 @@ def test_u83_weighted_block_prefers_sub_goal_block_over_score() -> None:
     assert weighted_block(WEIGHTED_REWARD_DEFINITION, d) == sub_goal_block
 
 
-def test_c2_probe1_weighted_block_exception_preserves_official_reward_opted_in_and_plain(monkeypatch) -> None:
-    """c2 Probe 1: `scored_reward()` raising inside `weighted_block` must preserve official output.reward."""
+def test_zero_sub_goal_with_score_uses_scored_form_through_terminal() -> None:
+    """A 0-sub-goal trial carrying a verifier score uses the scored form for pass and fail, while keeping
+    duplicate-write and off-script hard zeros at 0.0."""
+    from dataclasses import replace
+
+    from fi.alk.harness.reward_weighting import (
+        TRAIN_ONLY,
+        WEIGHTED_REWARD_DEFINITION,
+        no_value,
+        weighted_reward,
+    )
+    from fi.alk.harness.terminal_verdict import scored_decision
+
+    store = SessionStore()
+
+    def run_terminal(decision: Decision) -> dict:
+        session = _new(store)
+        session.weighted_reward = WEIGHTED_REWARD_DEFINITION
+        create_episode(session, _episode())
+        return _result(_terminal(session, grade=lambda ep: decision))["output"]
+
+    # 1. 0 sub-goals + score, failed -> scored form (0.499999), not 0.0 no_progress_sub_goals.
+    fail_w = weighted_reward(passed=False, off_script=False, duplicates=False, results=[], terms=())
+    fail_dec = replace(
+        scored_decision(False, 0.8, "cer.v1", threshold=0.6, provenance={"split": "train"}),
+        weighted=fail_w,
+    )
+    out_fail = run_terminal(fail_dec)
+    assert out_fail["reward"] == 0.0
+    w_fail = out_fail["metadata"][GRADING_FIELD]["weighted_reward"]
+    assert w_fail["value"] == 0.499999
+    assert w_fail["reason"] == "partial"
+    assert w_fail["score"]["verifier_id"] == "cer.v1"
+
+    # 2. 0 sub-goals + score, passed -> scored form (0.75), not flat 1.0.
+    pass_w = weighted_reward(passed=True, off_script=False, duplicates=False, results=[], terms=())
+    pass_dec = replace(
+        scored_decision(True, 0.8, "cer.v1", threshold=0.6, provenance={"split": "train"}),
+        weighted=pass_w,
+    )
+    out_pass = run_terminal(pass_dec)
+    assert out_pass["reward"] == 1.0
+    w_pass = out_pass["metadata"][GRADING_FIELD]["weighted_reward"]
+    assert w_pass["value"] == 0.75
+    assert w_pass["reason"] == "passed"
+    assert w_pass["score"]["verifier_id"] == "cer.v1"
+
+    # 3. 0 sub-goals + score + duplicate write -> 0.0 duplicate_write (never scored partial credit).
+    dup_w = weighted_reward(passed=False, off_script=False, duplicates=True, results=[], terms=())
+    dup_dec = replace(
+        scored_decision(False, 0.8, "cer.v1", threshold=0.9, provenance={"split": "train"}),
+        weighted=dup_w,
+    )
+    w_dup = run_terminal(dup_dec)["metadata"][GRADING_FIELD]["weighted_reward"]
+    assert w_dup["value"] == 0.0
+    assert w_dup["reason"] == "duplicate_write"
+
+    # 4. 0 sub-goals + score + off-script -> 0.0 off_script (never scored partial credit).
+    off_w = weighted_reward(passed=False, off_script=True, duplicates=False, results=[], terms=())
+    off_dec = replace(
+        scored_decision(False, 0.8, "cer.v1", threshold=0.9, provenance={"split": "train"}),
+        weighted=off_w,
+    )
+    w_off = run_terminal(off_dec)["metadata"][GRADING_FIELD]["weighted_reward"]
+    assert w_off["value"] == 0.0
+    assert w_off["reason"] == "off_script"
+
+    # 5. 0 sub-goals + score on test split -> train_only.
+    test_dec = replace(
+        scored_decision(True, 0.8, "cer.v1", threshold=0.6, provenance={"split": "test"}),
+        weighted=pass_w,
+    )
+    assert run_terminal(test_dec)["metadata"][GRADING_FIELD]["weighted_reward"] == no_value(TRAIN_ONLY)
+
+
+def test_weighted_block_exception_preserves_official_reward_opted_in_and_plain(monkeypatch) -> None:
+    """An exception inside `scored_reward()` in `weighted_block` must preserve official output.reward."""
     from fi.alk.harness import ors_adapter
-    from fi.alk.harness.reward_weighting import SCORE_INVALID, WEIGHTED_REWARD_DEFINITION, no_value
+    from fi.alk.harness.reward_weighting import COMPUTATION_FAILED, WEIGHTED_REWARD_DEFINITION, no_value
     from fi.alk.harness.terminal_verdict import scored_decision
 
     def boom(**kwargs):
@@ -906,7 +981,7 @@ def test_c2_probe1_weighted_block_exception_preserves_official_reward_opted_in_a
     monkeypatch.setattr(ors_adapter, "scored_reward", boom)
     dec = scored_decision(True, 0.95, "cer.v1", threshold=0.9, provenance={"split": "train"})
 
-    # 1. Opted-in session: official output.reward == 1.0 preserved, weighted_reward is score_invalid.
+    # 1. Opted-in session: official output.reward == 1.0 preserved, weighted_reward is computation_failed.
     store = SessionStore()
     s_opt = _new(store)
     s_opt.weighted_reward = WEIGHTED_REWARD_DEFINITION
@@ -914,7 +989,7 @@ def test_c2_probe1_weighted_block_exception_preserves_official_reward_opted_in_a
     out_opt = _result(_terminal(s_opt, grade=lambda ep: dec))["output"]
     assert out_opt["reward"] == 1.0
     assert out_opt["metadata"][GRADING_FIELD]["status"] == "passed"
-    assert out_opt["metadata"][GRADING_FIELD]["weighted_reward"] == no_value(SCORE_INVALID)
+    assert out_opt["metadata"][GRADING_FIELD]["weighted_reward"] == no_value(COMPUTATION_FAILED)
 
     # 2. Plain session: official output.reward == 1.0 preserved, no weighted_reward key.
     s_plain = _new(store)

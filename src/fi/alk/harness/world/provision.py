@@ -28,6 +28,7 @@ from ..catalogue import (
     CHECK_RULES,
     CONTRACT_SCHEMA,
     CRITERIA_RULES,
+    WEIGHT_ROLE_TOOL_NOTE,
     authored_sub_goal,
     normalize_covers_rules,
     worker_subjects_note,
@@ -346,13 +347,7 @@ def provision_tools(
             "came into. Leave it empty for a sub-goal about the person's task."
         )
         + worker_subjects_note(contract)
-        + (
-            " `weight` (1 to 5, default 1) is how much this sub-goal counts, against the scenario's other sub-goals, "
-            "in the optional weighted training reward; leave it out unless one outcome clearly matters more. `role` is "
-            "`guard` for a sub-goal the agent must never fail (it earns no credit and zeroes that reward when it fails) "
-            "and `progress` for a judged sub-goal that grades a rule but is something to achieve; leave it empty "
-            "otherwise, since the role of a sub-goal with a check is measured."
-        ),
+        + WEIGHT_ROLE_TOOL_NOTE,
         schema(
             {
                 "name": str,

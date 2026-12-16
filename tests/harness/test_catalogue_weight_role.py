@@ -12,7 +12,6 @@ from fi.alk.harness.catalogue import (
     Catalogue,
     SubGoal,
     authored_sub_goal,
-    load_catalogue,
     save_catalogue,
     validate_sub_goal,
 )
@@ -251,7 +250,15 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
     )
     assert not res_ok.get("is_error")
     assert "g3 added" in res_ok["content"][0]["text"]
-    # provision_tools holds its catalogue in closure until save_environment; verify bad weight errors and doesn't add
+    prov_cat = next(
+        cell.cell_contents
+        for cell in (prov_tool.handler.__closure__ or ())
+        if isinstance(cell.cell_contents, Catalogue)
+    )
+    g3 = prov_cat.named("g3")
+    assert g3 is not None
+    assert g3.weight == 3.0
+    assert g3.role == "guard"
     res_bad = asyncio.run(
         prov_tool.handler(
             {
@@ -263,4 +270,6 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
         )
     )
     assert res_bad.get("is_error")
-    assert load_catalogue(prov_dest).named("g_bad3") is None
+    assert prov_cat.named("g_bad3") is None
+    # Hand-edited sub_goals.json with `"role": null` still loads as empty role.
+    assert SubGoal(name="null_role", what="w", judged=VALID_JUDGED, role=None).role == ""

@@ -1397,7 +1397,7 @@ def test_httpx_tls_error_is_fatal_like_requests_ssl_error() -> None:
     assert drop_reason(classified) is None
 
 
-# --- weighted reward SDK & rewards.weighted_reward (U47-U53 + Amendment P1(c)) ---------
+# --- weighted reward SDK & rewards.weighted_reward ------------------------------------
 
 
 def test_u47_u48_u49_episode_weighted_reward_header_body_and_validation() -> None:
@@ -1501,11 +1501,13 @@ def test_u50_u51_episode_result_parses_weighted_reward_block() -> None:
     assert res_u.weighted_reward_reason == "ungraded"
 
 
-def test_u52_u53_and_amendment_p1c_rewards_weighted_reward(caplog) -> None:
+def test_rewards_weighted_reward_contract_and_drop_rate(caplog) -> None:
     import logging
 
     from fi.alk.trainer import WEIGHTED_REWARD_UNAVAILABLE_CODE, WEIGHTED_REWARD_V1, drop_reason
-    from fi.alk.trainer_adapters.rewards import weighted_reward
+    from fi.alk.trainer_adapters.rewards import _reset_weighted_drop_stats, weighted_reward
+
+    _reset_weighted_drop_stats()
 
     # Usable with numeric weighted_reward -> returns float.
     good = EpisodeResult(
@@ -1518,7 +1520,7 @@ def test_u52_u53_and_amendment_p1c_rewards_weighted_reward(caplog) -> None:
     )
     assert weighted_reward(good) == 0.4
 
-    # U52 + Amendment P1(c): no block, not_supported, train_only, score_invalid -> raises TrainerError
+    # Missing block or contract-error reasons raise TrainerError (never silently dropped).
     for bad_res in (
         EpisodeResult(reward=1.0, graded=True, status="passed"),
         EpisodeResult(
@@ -1545,24 +1547,38 @@ def test_u52_u53_and_amendment_p1c_rewards_weighted_reward(caplog) -> None:
             weighted_reward_definition=WEIGHTED_REWARD_V1,
             weighted_reward_reason="score_invalid",
         ),
+        EpisodeResult(
+            reward=1.0,
+            graded=True,
+            status="passed",
+            weighted_reward=None,
+            weighted_reward_definition=WEIGHTED_REWARD_V1,
+            weighted_reward_reason="computation_failed",
+        ),
     ):
         with pytest.raises(TrainerError) as exc:
             weighted_reward(bad_res)
         assert exc.value.code == WEIGHTED_REWARD_UNAVAILABLE_CODE
         assert drop_reason(exc.value) is None
 
-    # U53 + Amendment P1(c): unusable -> None; baseline_unreadable -> warning + None.
+    # Unusable returns None; baseline_unreadable logs a throttled drop-rate warning and returns None.
     assert weighted_reward(EpisodeResult(reward=None, graded=False, status="errored")) is None
+    _reset_weighted_drop_stats()
+    for _ in range(3):
+        assert weighted_reward(good) == 0.4
+    baseline_drop = EpisodeResult(
+        reward=1.0,
+        graded=True,
+        status="passed",
+        weighted_reward=None,
+        weighted_reward_definition=WEIGHTED_REWARD_V1,
+        weighted_reward_reason="baseline_unreadable",
+    )
     with caplog.at_level(logging.WARNING, logger="fi.alk.trainer_adapters.rewards"):
-        dropped = weighted_reward(
-            EpisodeResult(
-                reward=1.0,
-                graded=True,
-                status="passed",
-                weighted_reward=None,
-                weighted_reward_definition=WEIGHTED_REWARD_V1,
-                weighted_reward_reason="baseline_unreadable",
-            )
-        )
-    assert dropped is None
-    assert any("baseline_unreadable" in rec.getMessage() for rec in caplog.records)
+        assert weighted_reward(baseline_drop) is None
+        # Subsequent drops below the throttle interval do not emit one log line per sample.
+        for _ in range(10):
+            assert weighted_reward(baseline_drop) is None
+    warn_msgs = [rec.getMessage() for rec in caplog.records if "baseline_unreadable" in rec.getMessage()]
+    assert len(warn_msgs) == 1
+    assert "1/4 (25.0%)" in warn_msgs[0]

@@ -17,12 +17,13 @@ KNOWN_WEIGHTED_REWARDS = frozenset({WEIGHTED_REWARD_DEFINITION})
 PARTIAL_CAP = 0.5
 PROGRESS, GUARD = "progress", "guard"
 # Why there is no value: every reason a block with value None may carry.
-UNGRADED, TRAIN_ONLY, NOT_SUPPORTED, BASELINE_UNREADABLE, SCORE_INVALID = (
+UNGRADED, TRAIN_ONLY, NOT_SUPPORTED, BASELINE_UNREADABLE, SCORE_INVALID, COMPUTATION_FAILED = (
     "ungraded",
     "train_only",
     "not_supported",
     "baseline_unreadable",
     "score_invalid",
+    "computation_failed",
 )
 # Mirrored from `judge.NOT_APPLICABLE` so this module never imports judge backends (pinned by U84).
 NOT_APPLICABLE = "Not applicable: "
@@ -154,6 +155,8 @@ def scored_reward(
     verifier: Any,
     gate: bool = False,
     threshold: Any = None,
+    duplicates: bool = False,
+    off_script: bool = False,
 ) -> dict[str, Any]:
     def number(value: Any) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
@@ -166,13 +169,19 @@ def scored_reward(
         or not isinstance(verifier, str)
         or not verifier.strip()
         or not isinstance(gate, bool)
+        or not isinstance(duplicates, bool)
+        or not isinstance(off_script, bool)
         or (passed and gate)
     ):
         return no_value(SCORE_INVALID)
 
     score = float(score)
     threshold_f = float(threshold) if threshold is not None else None
-    if gate:
+    if duplicates:
+        value, reason = 0.0, "duplicate_write"
+    elif off_script:
+        value, reason = 0.0, "off_script"
+    elif gate:
         value, reason = 0.0, "verifier_gate"
     elif threshold_f is None:
         if not passed:
@@ -184,7 +193,7 @@ def scored_reward(
             # Never 0.5: a score a hair under the threshold would otherwise round up to a pass's lowest value.
             value, reason = min(round(PARTIAL_CAP * score / threshold_f, 6), 0.499999), "partial"
         elif threshold_f >= 1.0:
-            value, reason = 1.0, "passed"
+            value, reason = (1.0 if score >= 1.0 else PARTIAL_CAP), "passed"
         else:
             raw = round(
                 PARTIAL_CAP + (1.0 - PARTIAL_CAP) * (score - threshold_f) / (1.0 - threshold_f),

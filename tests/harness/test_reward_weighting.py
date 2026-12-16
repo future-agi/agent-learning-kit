@@ -1,4 +1,4 @@
-"""Unit tests U8-U27, U74-U78, U84, and Amendment 1 for `reward_weighting`."""
+"""Unit tests for `reward_weighting` (sub-goal weighting, scored reward, and import isolation)."""
 
 from __future__ import annotations
 
@@ -450,7 +450,7 @@ def test_u76_scored_reward_monotonicity_and_clamp():
     assert near["reason"] == "partial"
 
 
-def test_amendment1_scored_reward_without_threshold_and_explicit_passed():
+def test_scored_reward_without_threshold_and_explicit_passed():
     # threshold=None: fail -> min(0.5 * score, 0.499999); pass -> 0.5 + 0.5 * score
     assert scored_reward(passed=False, score=0.0, verifier="op.v1")["value"] == 0.0
     exploit = scored_reward(passed=False, score=0.603, verifier="op.v1")
@@ -482,7 +482,7 @@ def test_u77_scored_reward_verifier_gate():
     assert out["value"] == 0.0
     assert out["reason"] == "verifier_gate"
 
-    # passed=True with gate=True is invalid under Amendment 1
+    # passed=True with gate=True is invalid
     bad = scored_reward(passed=True, score=1.0, threshold=0.9, gate=True, verifier="v.v1")
     assert bad == no_value(SCORE_INVALID)
 
@@ -535,3 +535,26 @@ def test_u84_not_applicable_matches_judge_and_no_judge_import():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_scored_reward_threshold_one_maps_below_threshold_pass_to_floor() -> None:
+    """At threshold=1.0, an explicit pass below 1.0 floors at 0.5, while score=1.0 earns 1.0."""
+    low = scored_reward(passed=True, score=0.3, verifier="cer.v1", threshold=1.0)
+    assert low["value"] == 0.5
+    assert low["reason"] == "passed"
+    exact = scored_reward(passed=True, score=1.0, verifier="cer.v1", threshold=1.0)
+    assert exact["value"] == 1.0
+    assert exact["reason"] == "passed"
+    failed = scored_reward(passed=False, score=1.0, verifier="cer.v1", threshold=1.0)
+    assert failed["value"] == 0.499999
+    assert failed["reason"] == "partial"
+
+
+def test_scored_reward_duplicate_write_and_off_script_return_zero() -> None:
+    """Duplicate writes and off-script failures always earn 0.0 in the scored form."""
+    dup = scored_reward(passed=False, score=0.8, verifier="cer.v1", threshold=0.9, duplicates=True)
+    assert dup["value"] == 0.0
+    assert dup["reason"] == "duplicate_write"
+    off = scored_reward(passed=False, score=0.8, verifier="cer.v1", threshold=0.9, off_script=True)
+    assert off["value"] == 0.0
+    assert off["reason"] == "off_script"

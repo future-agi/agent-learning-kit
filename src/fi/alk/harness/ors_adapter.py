@@ -54,8 +54,8 @@ from .episode_driver import (
     ToolNotPermitted,
 )
 from .reward_weighting import (
+    COMPUTATION_FAILED,
     NOT_SUPPORTED,
-    SCORE_INVALID,
     TRAIN_ONLY,
     UNGRADED,
     no_value,
@@ -637,6 +637,21 @@ def delete_session(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"sid": sid}
 
 
+_HARD_ZERO_REASONS = frozenset({"duplicate_write", "off_script", "guard_violated"})
+
+
+def _use_scored_form(decision: Decision) -> bool:
+    """Whether a scored decision should be graded with the continuous score form instead of a sub-goal block."""
+    if decision.score is None:
+        return False
+    if decision.weighted is None:
+        return True
+    sub_goals = decision.weighted.get("sub_goals")
+    if sub_goals is None or len(sub_goals) > 0:
+        return False
+    return decision.weighted.get("reason") not in _HARD_ZERO_REASONS
+
+
 def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any] | None:
     """The weighted reward block for a session that asked for one, else None."""
     if definition is None:
@@ -644,18 +659,8 @@ def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any]
     if not decision.graded:
         return no_value(UNGRADED)
     try:
-        if decision.weighted is not None:
-            # Amendment P1(a): a 0-sub-goal trial carrying a verifier score uses the scored form.
-            if (
-                decision.score is not None
-                and decision.weighted.get("reason") == "no_progress_sub_goals"
-                and not decision.weighted.get("sub_goals")
-            ):
-                pass
-            else:
-                return dict(decision.weighted)
-        if decision.score is not None:
-            # A verifier-scored trial (no sub-goal block). Train split only, and only when the grader said which split.
+        if _use_scored_form(decision):
+            # A verifier-scored trial (no sub-goal block, or 0 sub-goals without a hard zero). Train split only.
             if str((decision.provenance or {}).get("split") or "") != "train":
                 return no_value(TRAIN_ONLY)
             return scored_reward(
@@ -665,10 +670,12 @@ def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any]
                 gate=decision.score_gate,
                 threshold=decision.score_threshold,
             )
+        if decision.weighted is not None:
+            return dict(decision.weighted)
         return no_value(NOT_SUPPORTED)
     except Exception:  # noqa: BLE001 - a weighted-reward bug never loses or alters the official decision
         logger.exception("weighted_block computation failed; preserving official decision")
-        return no_value(SCORE_INVALID)
+        return no_value(COMPUTATION_FAILED)
 
 
 def grading_status(

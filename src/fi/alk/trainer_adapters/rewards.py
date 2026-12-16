@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 from ..trainer import WEIGHTED_REWARD_UNAVAILABLE_CODE, EpisodeResult, TrainerError
 
 logger = logging.getLogger(__name__)
+
+_DROP_WARN_EVERY = 50
+_stats_lock = threading.Lock()
+_weighted_seen = 0
+_weighted_baseline_drops = 0
+_INVALID_REASONS = frozenset({"not_supported", "train_only", "score_invalid", "computation_failed"})
+
+
+def _reset_weighted_drop_stats() -> None:
+    """Reset module-level drop-rate counters."""
+    global _weighted_seen, _weighted_baseline_drops
+    with _stats_lock:
+        _weighted_seen = 0
+        _weighted_baseline_drops = 0
 
 
 def subgoal_mean(result: EpisodeResult) -> float | None:
@@ -46,23 +61,33 @@ def weighted_reward(result: EpisodeResult) -> float | None:
     """
     if not result.usable:
         return None
-    if result.weighted_reward is None:
-        if result.weighted_reward_reason == "baseline_unreadable":
+    is_baseline_drop = (
+        result.weighted_reward is None and result.weighted_reward_reason == "baseline_unreadable"
+    )
+    global _weighted_seen, _weighted_baseline_drops
+    with _stats_lock:
+        _weighted_seen += 1
+        seen = _weighted_seen
+        if is_baseline_drop:
+            _weighted_baseline_drops += 1
+            drops = _weighted_baseline_drops
+            should_warn = drops == 1 or drops % _DROP_WARN_EVERY == 0
+        else:
+            drops = 0
+            should_warn = False
+    if is_baseline_drop:
+        if should_warn:
             logger.warning(
-                "weighted_reward_dropped: baseline_unreadable; dropping sample from training update"
+                "weighted_reward baseline_unreadable drop rate: %d/%d (%.1f%%); dropping sample from training update",
+                drops,
+                seen,
+                100.0 * drops / seen,
             )
-            return None
-        raise TrainerError(
-            "this episode carries no weighted reward"
-            + (f" ({result.weighted_reward_reason})" if result.weighted_reward_reason else "")
-            + ": open it with weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1 on a train task of an environment"
-            " that supports it",
-            code=WEIGHTED_REWARD_UNAVAILABLE_CODE,
-        )
-    if result.weighted_reward_definition is None or result.weighted_reward_reason in (
-        "not_supported",
-        "train_only",
-        "score_invalid",
+        return None
+    if (
+        result.weighted_reward is None
+        or result.weighted_reward_definition is None
+        or result.weighted_reward_reason in _INVALID_REASONS
     ):
         raise TrainerError(
             "this episode carries no weighted reward"
