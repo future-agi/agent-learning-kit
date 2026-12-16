@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from ...bench.world_observation import WorldObservation
 from ..terminal_verdict import Decision, Status
+from .latex import canonical_latex, grade_latex, normalize_latex
 
 # Seven FLEURS languages written without spaces between words (plan_track_c.md §5).
 CER_LANGUAGES: frozenset[str] = frozenset(
@@ -297,6 +298,37 @@ def exact_match(record: PredictionRecord) -> Decision:
 exact_match.verifier_id = "exact_match.v1"  # type: ignore[attr-defined]
 
 
+def latex_ocr_verifier(record: PredictionRecord) -> Decision:
+    """Graded LaTeX OCR verifier using FineEnvs ``01-latex-ocr`` CER + exact bonus + length guard.
+
+    Returns ``Status.ERRORED`` (ungraded, ``score=None``) when ``record.reference`` is missing
+    or empty after normalization. Otherwise returns a graded :class:`Decision` whose ``score``
+    is the continuous reward in ``[0.0, 1.0]`` consumed by
+    :func:`~fi.alk.harness.terminal_verdict.reward_for`.
+    """
+    if record.reference is None or not isinstance(record.reference, str):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    if not canonical_latex(normalize_latex(record.reference)):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    grade = grade_latex(str(record.answer or ""), record.reference)
+    passed = grade.exact_match and grade.length_factor == 1.0
+    return Decision(
+        status=Status.PASSED if passed else Status.FAILED,
+        score=grade.reward,
+    )
+
+
+latex_ocr_verifier.verifier_id = "latex_ocr_cer.v1"  # type: ignore[attr-defined]
+
+
 def verifier_id_of(verifier: Verifier) -> str:
     return str(getattr(verifier, "verifier_id", None) or getattr(verifier, "__name__", "custom"))
 
@@ -311,6 +343,7 @@ __all__ = [
     "error_unit_for",
     "exact_match",
     "haversine_km",
+    "latex_ocr_verifier",
     "normalize_text",
     "text_error_rate",
     "verifier_id_of",
