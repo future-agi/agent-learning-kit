@@ -220,5 +220,7 @@ def test_autoeval_one_failed_framework_eval_fails_despite_pass_rate(failure) -> 
     res = pipeline.evaluate({"response": "hello"})
 
     assert res.passed is False
-    assert any("judge unavailable" in err for err in res.errors)
+    assert any(
+        "_FailingFrameworkEval" in err and "judge unavailable" in err for err in res.errors
+    )
     assert res.summary["errors"] == res.errors

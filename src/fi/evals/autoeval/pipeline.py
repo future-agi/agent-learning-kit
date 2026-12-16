@@ -8,6 +8,7 @@ import inspect
 import logging
 import math
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Dict, Any, List, Optional, Type, Union
 
@@ -649,14 +650,20 @@ class AutoEvalPipeline:
                 f"results, got {len(batch.results)}"
             )
 
-        for fw_res in batch.results:
+        for idx, fw_res in enumerate(batch.results):
+            # Results come back in submission order: report the configured name.
+            name = (
+                enabled_class_configs[idx].name
+                if idx < len(enabled_class_configs)
+                else fw_res.eval_name
+            )
             if not fw_res.succeeded:
                 execution_failure = True
                 fw_err = fw_res.error or getattr(fw_res.status, "value", "failed")
-                errors.append(f"Evaluation '{fw_res.eval_name}' failed: {fw_err}")
+                errors.append(f"Evaluation '{name}' failed: {fw_err}")
                 continue
             val = fw_res.value
-            if isinstance(val, dict):
+            if isinstance(val, Mapping):
                 val_status, val_err, val_score = (
                     val.get("status", "completed"), val.get("error"), val.get("score")
                 )
@@ -669,7 +676,7 @@ class AutoEvalPipeline:
             if val_status != "completed" or val_err:
                 execution_failure = True
                 errors.append(
-                    f"Evaluation '{fw_res.eval_name}' failed: {val_err or f'status={val_status}'}"
+                    f"Evaluation '{name}' failed: {val_err or f'status={val_status}'}"
                 )
                 continue
             if (
@@ -679,7 +686,7 @@ class AutoEvalPipeline:
             ):
                 execution_failure = True
                 errors.append(
-                    f"Evaluation '{fw_res.eval_name}' returned a non-finite score"
+                    f"Evaluation '{name}' returned a non-finite score"
                 )
 
         if execution_failure:
