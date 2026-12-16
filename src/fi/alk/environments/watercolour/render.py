@@ -274,7 +274,7 @@ class SketchRenderer:
 
                 finished = False
                 while time.monotonic() < deadline:
-                    step_timeout = min(5.0, max(0.2, deadline - time.monotonic()))
+                    step_timeout = min(30.0, max(1.0, deadline - time.monotonic()))
                     done_res = session.cdp_call(
                         "Runtime.evaluate",
                         {"expression": f"Boolean({_DONE})", "returnByValue": True},
@@ -298,34 +298,121 @@ class SketchRenderer:
                     if sleep_for > 0:
                         time.sleep(sleep_for)
 
-                canvas_res = session.cdp_call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": (
-                            "(() => {"
-                            "  const c = document.querySelector('canvas');"
-                            "  return c && typeof c.toDataURL === 'function'"
-                            "    ? c.toDataURL('image/png') : null;"
-                            "})()"
-                        ),
-                        "returnByValue": True,
-                    },
-                    internal=True,
-                    timeout=min(10.0, max(1.0, deadline - time.monotonic())),
-                )
-                data_url = (canvas_res.get("result") or {}).get("value")
+                prefix = "data:image/png;base64,"
+                png: bytes | None = None
+                data_url: Any = None
+                to_data_url_exc: Exception | None = None
+                extract_timeout = max(5.0, deadline - time.monotonic())
+                try:
+                    canvas_res = session.cdp_call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": (
+                                "(() => {"
+                                "  const c = document.querySelector('canvas');"
+                                "  return c && typeof c.toDataURL === 'function'"
+                                "    ? c.toDataURL('image/png') : null;"
+                                "})()"
+                            ),
+                            "returnByValue": True,
+                        },
+                        internal=True,
+                        timeout=extract_timeout,
+                    )
+                    data_url = (canvas_res.get("result") or {}).get("value")
+                except Exception as exc:
+                    to_data_url_exc = exc
+                    logger.warning(
+                        "watercolour render: toDataURL failed (%s: %s); falling back to Page.captureScreenshot",
+                        type(exc).__name__,
+                        exc,
+                    )
 
-                err_res = session.cdp_call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": "Array.isArray(window.__errors) ? window.__errors.slice() : []",
-                        "returnByValue": True,
-                    },
-                    internal=True,
-                    timeout=5.0,
-                )
-                raw_errors = (err_res.get("result") or {}).get("value")
-                errors = [str(e) for e in raw_errors] if isinstance(raw_errors, list) else []
+                if isinstance(data_url, str) and data_url.startswith(prefix):
+                    encoded_payload = data_url[len(prefix) :].strip()
+                    if encoded_payload:
+                        png = base64.b64decode(encoded_payload)
+
+                # SwiftShader WebGL fallback: if toDataURL timed out or returned empty/null
+                # (e.g. cleared drawing buffer), capture the rendered canvas via CDP screenshot.
+                if not png:
+                    canvas_rect: dict[str, Any] | None = None
+                    try:
+                        rect_res = session.cdp_call(
+                            "Runtime.evaluate",
+                            {
+                                "expression": (
+                                    "(() => {"
+                                    "  const c = document.querySelector('canvas');"
+                                    "  if (!c || typeof c.getBoundingClientRect !== 'function') return null;"
+                                    "  const r = c.getBoundingClientRect();"
+                                    "  return {x: r.x, y: r.y, width: r.width, height: r.height};"
+                                    "})()"
+                                ),
+                                "returnByValue": True,
+                            },
+                            internal=True,
+                            timeout=min(15.0, max(5.0, deadline - time.monotonic())),
+                        )
+                        raw_rect = (rect_res.get("result") or {}).get("value")
+                        if isinstance(raw_rect, dict):
+                            canvas_rect = raw_rect
+                    except Exception:
+                        logger.debug("watercolour render: canvas rect query failed", exc_info=True)
+
+                    shot_params: dict[str, Any] | None = None
+                    if (
+                        canvas_rect is not None
+                        and float(canvas_rect.get("width") or 0.0) > 0.0
+                        and float(canvas_rect.get("height") or 0.0) > 0.0
+                    ):
+                        shot_params = {
+                            "format": "png",
+                            "clip": {
+                                "x": float(canvas_rect.get("x") or 0.0),
+                                "y": float(canvas_rect.get("y") or 0.0),
+                                "width": float(canvas_rect["width"]),
+                                "height": float(canvas_rect["height"]),
+                                "scale": 1,
+                            },
+                        }
+                    elif to_data_url_exc is not None or isinstance(data_url, str):
+                        shot_params = {"format": "png"}
+
+                    if shot_params is not None:
+                        try:
+                            shot_res = session.cdp_call(
+                                "Page.captureScreenshot",
+                                shot_params,
+                                internal=True,
+                                timeout=max(5.0, deadline - time.monotonic()),
+                            )
+                            shot_b64 = shot_res.get("data") if isinstance(shot_res, dict) else None
+                            if isinstance(shot_b64, str) and shot_b64.strip():
+                                png = base64.b64decode(shot_b64.strip())
+                        except Exception:
+                            logger.debug(
+                                "watercolour render: Page.captureScreenshot fallback failed",
+                                exc_info=True,
+                            )
+
+                errors: list[str] = []
+                try:
+                    err_res = session.cdp_call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "Array.isArray(window.__errors) ? window.__errors.slice() : []",
+                            "returnByValue": True,
+                        },
+                        internal=True,
+                        timeout=min(10.0, max(5.0, deadline - time.monotonic())),
+                    )
+                    raw_errors = (err_res.get("result") or {}).get("value")
+                    errors = [str(e) for e in raw_errors] if isinstance(raw_errors, list) else []
+                except Exception:
+                    if not png:
+                        raise
+                    logger.debug("watercolour render: __errors query failed after screenshot fallback", exc_info=True)
             except RenderError:
                 raise
             except Exception as exc:
@@ -336,11 +423,13 @@ class SketchRenderer:
                 except Exception:
                     logger.warning("watercolour render: error closing session", exc_info=True)
 
-        prefix = "data:image/png;base64,"
-        if not isinstance(data_url, str) or not data_url.startswith(prefix):
+        if not png:
+            if to_data_url_exc is not None:
+                raise RenderError(
+                    f"chromium render failed: {type(to_data_url_exc).__name__}: {to_data_url_exc}"
+                ) from to_data_url_exc
             raise RenderError("sketch created no canvas")
 
-        png = base64.b64decode(data_url[len(prefix) :])
         elapsed_ms = int((time.monotonic() - started) * 1000)
         return Render(
             png=png,

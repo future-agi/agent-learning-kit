@@ -804,7 +804,8 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
                 f"test -f {TEMPLATE_NAME_PATH} && "
                 f"test ! -L {TEMPLATE_NAME_PATH} && "
                 f"test -s {TEMPLATE_NAME_PATH} && "
-                f"test \"$(stat -c '%a:%U' {TEMPLATE_NAME_PATH})\" = 444:root"
+                f"test \"$(stat -c '%a:%U' {TEMPLATE_NAME_PATH})\" = 444:root && "
+                f'test "$(tr -d "\\r\\n" < {TEMPLATE_NAME_PATH})" = "{DEFAULT_HOSTED_TEMPLATE_IDENTITY}"'
             ),
         ),
         (

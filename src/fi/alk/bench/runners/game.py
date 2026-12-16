@@ -360,7 +360,11 @@ class StatefulGameRunner:
         *,
         upstream_revision: str = "bundled-v1",
         max_turns: int | None = None,
+        timeout_seconds: float | None = None,
         reward_shape: RewardShape = REWARD_SHAPE_BINARY,
+        upstream_source_path: str | Path | None = None,
+        pinned_archive_url: str | None = None,
+        expected_sha256: str | None = None,
         _tasks: Sequence[_WordleTaskDefinition] | None = None,
         _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
         _world_inits: Mapping[str, Mapping[str, Any] | None] | None = None,
@@ -369,6 +373,7 @@ class StatefulGameRunner:
         _verification_mode: str = VERIFICATION_MODE_BUNDLED_SUITE,
         _temp_dir: tempfile.TemporaryDirectory[str] | None = None,
     ) -> None:
+        _ = timeout_seconds, upstream_source_path, pinned_archive_url, expected_sha256
         self.benchmark_id = str(benchmark_id)
         self.domain = "wordle"
         self.grader_kind = GRADER_KIND_GAME_STATE
@@ -989,18 +994,29 @@ class StatefulGameRunner:
         sample_size: int | None = None,
     ) -> dict[str, Any]:
         _ = runtime_config, upstream_runtime_config
-        tids = list(self._agent_tasks.keys())
         if sample_size is not None:
-            tids = tids[: max(1, int(sample_size))]
+            test_ids = [
+                tid
+                for tid, payload in self._agent_tasks.items()
+                if str(payload.get("split") or "test") == "test"
+            ]
+            tids = (test_ids or list(self._agent_tasks.keys()))[: max(1, int(sample_size))]
+        else:
+            tids = list(self._agent_tasks.keys())
         rows: list[dict[str, Any]] = []
         matched = 0
         kf_matched = False
+        has_explicit_kf = any(
+            bool((self._verifier_tasks.get(t) or {}).get("known_failure")) for t in tids
+        )
         for tid in tids:
             vf = self._verifier_tasks.get(tid) or {}
-            expected = str(vf.get("expected_verdict") or "pass")
             is_kf = bool(vf.get("known_failure"))
+            expected = "fail" if is_kf else str(vf.get("expected_verdict") or "pass")
             self.reset(tid)
-            word = "zzzzz" if is_kf else str(vf.get("target_word") or "crane")
+            target = str(vf.get("target_word") or "crane").strip().lower()
+            wrong_guess = "zzzzz" if target != "zzzzz" else "aaaaa"
+            word = wrong_guess if is_kf else target
             self.call_tool("guess", {"word": word})
             verdict = self.grade_trial(self.finalize(), vf, task_id=tid)
             actual = "pass" if verdict["passed"] else "fail"
@@ -1009,7 +1025,40 @@ class StatefulGameRunner:
                 matched += 1
                 if is_kf:
                     kf_matched = True
-            rows.append({"task": tid, "upstream": expected, "hosted": actual, "match": ok, "known_failure": is_kf})
+            rows.append(
+                {
+                    "task": tid,
+                    "upstream": expected,
+                    "hosted": actual,
+                    "match": ok,
+                    "known_failure": is_kf,
+                }
+            )
+        # Always verify a genuine negative-control failure when no explicit known_failure task exists.
+        if tids and not has_explicit_kf:
+            kf_tid = "wordle-050" if "wordle-050" in self._agent_tasks else tids[-1]
+            kf_vf = self._verifier_tasks.get(kf_tid) or {}
+            kf_target = str(kf_vf.get("target_word") or "").strip().lower()
+            wrong_guess = "zzzzz" if kf_target != "zzzzz" else "aaaaa"
+            self.reset(kf_tid)
+            self.call_tool("guess", {"word": wrong_guess})
+            kf_verdict = self.grade_trial(self.finalize(), kf_vf, task_id=kf_tid)
+            kf_actual = "pass" if kf_verdict["passed"] else "fail"
+            kf_ok = kf_actual == "fail"
+            if kf_ok:
+                matched += 1
+                kf_matched = True
+            rows.append(
+                {
+                    "task": kf_tid,
+                    "upstream": "fail",
+                    "hosted": kf_actual,
+                    "match": kf_ok,
+                    "known_failure": True,
+                }
+            )
+        kf_rows = [r for r in rows if r["known_failure"]]
+        all_ok = bool(rows) and matched == len(rows) and bool(kf_rows) and kf_matched
         return {
             "benchmark_id": self.benchmark_id,
             "runner_kind": self.runner_kind,
@@ -1017,8 +1066,10 @@ class StatefulGameRunner:
             "rows": rows,
             "matched": matched,
             "total": len(rows),
-            "is_matched": bool(rows) and matched == len(rows),
-            "passed": bool(rows) and matched == len(rows),
+            "known_failures": len(kf_rows),
+            "known_failure_task": kf_rows[0]["task"] if kf_rows else None,
+            "is_matched": all_ok,
+            "passed": all_ok,
             "known_failure_matched": kf_matched,
         }
 

@@ -26,17 +26,18 @@ import io
 import json
 import mimetypes
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-from PIL import Image, ImageDraw
 
 from ...harness.corpora.__main__ import _write_minimal_corpus_environment
 from ...harness.corpora.adapters import (
@@ -69,7 +70,12 @@ from ...harness.corpora.verdict import (
 )
 from ...harness.releases import ReleaseError
 from .._errors import BenchError
-from ..runners._task_images import build_image_map_payload, load_image_map
+from ..runners._task_images import (
+    TASK_IMAGE_MAP_SCHEMA,
+    build_image_map_payload,
+    load_image_map,
+    validate_pinned_image_ref,
+)
 
 CATALOG_MANIFEST_SCHEMA = "futureagi.catalog-manifest.v1"
 GCS_UPLOAD_MANIFEST_SCHEMA = "futureagi.gcs-upload-manifest.v1"
@@ -88,20 +94,6 @@ _SHA256_LINE_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<rel>.+)$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 _CANONICAL_SPLITS: tuple[str, str, str] = ("train", "validation", "test")
-
-_MIT_UPSTREAM_LICENSE_TEXT = (
-    "MIT License (upstream task reference license)\n\n"
-    "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-    "of this software and associated documentation files (the \"Software\"), to deal\n"
-    "in the Software without restriction, including without limitation the rights\n"
-    "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
-    "copies of the Software, subject to preserving this notice.\n"
-)
-
-_LEAN4_PINNED_IMAGE_REF = (
-    "ghcr.io/futureagi/alk-lean4-mathlib"
-    "@sha256:d13f23b723b8a846827a245b89c10fc7d3f11612d03acab154d269c06e60e4de"
-)
 
 
 @dataclass(frozen=True)
@@ -171,6 +163,7 @@ class BundleVerificationResult:
     blind_count: int | None = None
     manifest_sha256: str | None = None
     file_count: int = 0
+    offline_fixture_used: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,6 +180,7 @@ class BundleVerificationResult:
             "blind_count": self.blind_count,
             "manifest_sha256": self.manifest_sha256,
             "file_count": self.file_count,
+            "offline_fixture_used": self.offline_fixture_used,
         }
 
 
@@ -211,6 +205,9 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         reward_unit="script",
         cost_mode="add",
         reward_shape="graded_cer_wer",
+        # Upstream recording count cited from FineEnvs 06-multilingual/README.md (1,151,940
+        # recordings across 102 languages); catalog backed_task_count is ALWAYS the exact
+        # on-disk indexed task count and never copies this upstream ceiling.
         upstream_total_tasks=1_151_940,
         upstream_splits={"train": 900_000, "validation": 125_970, "test": 125_970},
         offline_self_contained=False,
@@ -391,7 +388,7 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         reward_shape="exp_gap",
         upstream_total_tasks=1_100,
         upstream_splits={"train": 1_050, "validation": 0, "test": 50},
-        offline_self_contained=True,
+        offline_self_contained=False,
         upstream_source="huggingface.co/datasets/FineEnvs/PortSimEnv",
     ),
     BundleSpec(
@@ -750,6 +747,8 @@ def _render_attribution_markdown(spec: BundleSpec, *, extra_notes: str = "") -> 
 
 
 def _make_synthetic_png(label: str, *, size: tuple[int, int] = (256, 96), bg: tuple[int, int, int] = (255, 255, 255)) -> bytes:
+    from PIL import Image, ImageDraw
+
     img = Image.new("RGB", size, bg)
     draw = ImageDraw.Draw(img)
     draw.rectangle([4, 4, size[0] - 5, size[1] - 5], outline=(30, 41, 59))
@@ -760,6 +759,8 @@ def _make_synthetic_png(label: str, *, size: tuple[int, int] = (256, 96), bg: tu
 
 
 def _make_synthetic_jpeg(label: str, *, size: tuple[int, int] = (512, 256)) -> bytes:
+    from PIL import Image, ImageDraw
+
     img = Image.new("RGB", size, (135, 185, 225))
     draw = ImageDraw.Draw(img)
     draw.rectangle([0, size[1] // 2, size[0], size[1]], fill=(90, 120, 95))
@@ -767,6 +768,108 @@ def _make_synthetic_jpeg(label: str, *, size: tuple[int, int] = (512, 256)) -> b
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
+
+
+def _require_valid_raw_dir(spec: BundleSpec, raw_dir: Path | None) -> Path | None:
+    """Fail loudly if a caller-supplied ``raw_dir`` does not exist or is not a directory."""
+    if raw_dir is not None and not raw_dir.is_dir():
+        raise BenchError(
+            f"sealer_raw_dir_missing: raw_dir for {spec.name!r} does not exist "
+            f"or is not a directory: {raw_dir}"
+        )
+    return raw_dir
+
+
+def _load_certified_image_manifest(
+    image_manifest_path: Path,
+    *,
+    fallback_alk_commit: str,
+) -> tuple[dict[str, Any], str]:
+    """Load a certified template release JSON or ``futureagi.task-image-map.v1`` file.
+
+    Refuses missing files, unpinned image references, empty entries, or missing
+    ``certified_at`` timestamps (never fabricates a digest or certification timestamp).
+    """
+    if not image_manifest_path.is_file():
+        raise BenchError(
+            f"sealer_image_manifest_missing: image manifest does not exist: {image_manifest_path}"
+        )
+    try:
+        raw = json.loads(image_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BenchError(
+            f"sealer_image_manifest_invalid: failed to read {image_manifest_path}: {exc}"
+        ) from exc
+    if not isinstance(raw, Mapping):
+        raise BenchError(
+            f"sealer_image_manifest_invalid: {image_manifest_path} must be a JSON object"
+        )
+
+    entries: dict[str, dict[str, str]] = {}
+    certified_timestamps: list[str] = []
+
+    if raw.get("schema_version") == TASK_IMAGE_MAP_SCHEMA or isinstance(raw.get("images"), Mapping):
+        if raw.get("image_certified") is False:
+            raise BenchError(
+                "sealer_image_manifest_invalid: image manifest is explicitly marked image_certified=False"
+            )
+        raw_images = raw.get("images")
+        if not isinstance(raw_images, Mapping) or not raw_images:
+            raise BenchError(
+                "sealer_image_manifest_invalid: image manifest 'images' must be a non-empty object"
+            )
+        top_ts = str(raw.get("certified_at") or "").strip()
+        for raw_ref, raw_entry in raw_images.items():
+            ref = validate_pinned_image_ref(str(raw_ref), context="image_manifest")
+            if not isinstance(raw_entry, Mapping):
+                raise BenchError(f"sealer_image_manifest_invalid: invalid entry for {ref!r}")
+            t_name = str(raw_entry.get("template_name") or "").strip()
+            t_build = str(raw_entry.get("template_build_id") or "").strip()
+            entry_ts = str(raw_entry.get("certified_at") or top_ts).strip()
+            entry_commit = str(raw_entry.get("alk_commit") or fallback_alk_commit).strip()
+            if not t_name or not t_build or not entry_ts:
+                raise BenchError(
+                    f"sealer_image_manifest_invalid: entry for {ref!r} must specify non-empty "
+                    "template_name, template_build_id, and certified_at"
+                )
+            entries[ref] = {
+                "template_name": t_name,
+                "template_build_id": t_build,
+                "certified_at": entry_ts,
+                "alk_commit": entry_commit,
+            }
+            certified_timestamps.append(entry_ts)
+    else:
+        raw_ref = str(raw.get("image_reference") or "").strip()
+        ref = validate_pinned_image_ref(raw_ref, context="image_manifest.image_reference")
+        t_name = str(raw.get("template_name") or "").strip()
+        t_build = str(raw.get("template_build_id") or "").strip()
+        entry_ts = str(raw.get("certified_at") or "").strip()
+        entry_commit = str(
+            raw.get("alk_commit") or raw.get("source_revision") or fallback_alk_commit
+        ).strip()
+        if not t_name or not t_build or not entry_ts:
+            raise BenchError(
+                "sealer_image_manifest_invalid: template release JSON must specify non-empty "
+                "image_reference, template_name, template_build_id, and certified_at"
+            )
+        entries[ref] = {
+            "template_name": t_name,
+            "template_build_id": t_build,
+            "certified_at": entry_ts,
+            "alk_commit": entry_commit,
+        }
+        certified_timestamps.append(entry_ts)
+
+    canonical_ts = sorted(certified_timestamps)[-1]
+    payload = build_image_map_payload(
+        entries,
+        alk_commit=fallback_alk_commit,
+        certified_at=canonical_ts,
+    )
+    payload["image_certified"] = True
+    payload["certified_at"] = canonical_ts
+    return payload, canonical_ts
 
 
 def _enforce_hosted_gate(spec: BundleSpec, *, hosted: bool) -> CorpusLicense:
@@ -818,6 +921,8 @@ def _write_standard_runner_bundle(
     attribution_extra: str = "",
     upstream_license_text: str | None = None,
     offline_fixture_used: bool = False,
+    image_certified: bool | None = None,
+    certified_at: str | None = None,
 ) -> SealedBundleRecord:
     """Write uniform ``environment/``, ``suite/``, ``ATTRIBUTION.md``, and ``manifest.sha256``."""
     norm_splits = _normalize_split_counts(split_counts)
@@ -871,8 +976,10 @@ def _write_standard_runner_bundle(
         suite_dir / "blind.json",
         {"handles": blind_list, "count": len(blind_list)},
     )
+    corpus_sha256 = _sha256_file(suite_dir / "corpus.json")
+    blind_sha256 = _sha256_file(suite_dir / "blind.json")
 
-    suite_core = {
+    suite_core: dict[str, Any] = {
         "schema_version": BUNDLE_SUITE_SCHEMA,
         "source": "benchmark_bundle",
         "name": spec.name,
@@ -887,10 +994,16 @@ def _write_standard_runner_bundle(
         "split_counts": norm_splits,
         "backed_task_count": backed_total,
         "blind_count": len(blind_list),
+        "offline_fixture_used": bool(offline_fixture_used),
+        "corpus_sha256": corpus_sha256,
+        "blind_sha256": blind_sha256,
         "license": license_info.model_dump(mode="json"),
         "alk_commit": alk_commit,
         "sealed_at": sealed_at,
     }
+    if spec.image_backed or image_certified is not None:
+        suite_core["image_certified"] = bool(image_certified)
+        suite_core["certified_at"] = certified_at
     suite_digest = suite_digest_override or (
         "sha256:"
         + _sha256_bytes(
@@ -982,7 +1095,11 @@ def _seal_indexed_corpus_bundle(
             evaluation_only=adapter.evaluation_only,
             cost_mode=adapter.cost_mode,
             hide_task_identity=adapter.hide_task_identity,
-            metadata={"alk_commit": alk_commit, "sealed_at": sealed_at},
+            metadata={
+                "alk_commit": alk_commit,
+                "sealed_at": sealed_at,
+                "offline_fixture_used": bool(offline_fixture_used),
+            },
         )
         roster = CorpusRoster(
             report.document.snapshot,
@@ -1361,9 +1478,10 @@ def _seal_latex_ocr_fixture(
     import pyarrow.parquet as pq
 
     _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
     adapter = LatexOcrFixtureAdapter()
 
-    if raw_dir is not None and raw_dir.is_dir():
+    if raw_dir is not None:
         return _seal_indexed_corpus_bundle(
             spec,
             bundle_dir,
@@ -1494,9 +1612,134 @@ def _seal_portsim_barcelona(
     sealed_at: str,
 ) -> SealedBundleRecord:
     from ..runners.discrete_event import DiscreteEventOpsRunner
-    from .berth_solver import BARCELONA_ATTRIBUTION, BARCELONA_CAVEAT
+    from .berth_solver import (
+        BARCELONA_ATTRIBUTION,
+        BARCELONA_CAVEAT,
+        QUAYS,
+        load_barcelona_csv,
+        mint_weekly_pack,
+    )
 
     lic = _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
+
+    if raw_dir is not None:
+        csv_files = sorted(raw_dir.rglob("*.csv"))
+        if not csv_files:
+            raise BenchError(
+                f"portsim_barcelona raw_dir {raw_dir} contains zero Barcelona CSV files"
+            )
+        all_calls = []
+        source_hashes: list[str] = []
+        for csv_path in csv_files:
+            calls, meta = load_barcelona_csv(csv_path)
+            all_calls.extend(calls)
+            source_hashes.append(str(meta["source_sha256"]))
+        if not all_calls:
+            raise BenchError(
+                f"portsim_barcelona raw_dir {raw_dir} CSV files yielded zero calls"
+            )
+        combined_sha = (
+            source_hashes[0]
+            if len(source_hashes) == 1
+            else _sha256_bytes("|".join(source_hashes).encode("utf-8"))
+        )
+        quay_weeks = sorted(
+            {
+                (c.quay, c.eta.isocalendar().year, c.eta.isocalendar().week)
+                for c in all_calls
+                if c.quay in QUAYS
+            }
+        )
+        minted_tasks: list[dict[str, Any]] = []
+        for quay, year, week in quay_weeks:
+            task, pack_meta = mint_weekly_pack(
+                all_calls,
+                quay,
+                week,
+                year=year,
+                source_sha256=combined_sha,
+            )
+            if not task.ships:
+                continue
+            minted_tasks.append(
+                {
+                    "task_id": task.task_id,
+                    "split": task.split,
+                    "quay": task.quay,
+                    "year": year,
+                    "week": task.week,
+                    "ship_count": len(task.ships),
+                    "task": task.to_dict(public=True),
+                    "meta": pack_meta,
+                }
+            )
+        if not minted_tasks:
+            raise BenchError(
+                f"portsim_barcelona raw_dir {raw_dir} yielded zero valid weekly berth packs "
+                f"for quays {sorted(QUAYS)}"
+            )
+        split_counter = Counter(str(item["split"]) for item in minted_tasks)
+        norm_splits = _normalize_split_counts(split_counter)
+        blind_ids = [
+            str(item["task_id"])
+            for item in minted_tasks
+            if str(item["split"]).strip().lower() not in ("train", "rl")
+        ]
+        _write_json(
+            bundle_dir / "shards" / "portsim_barcelona_packs.json",
+            {
+                "pack": "portsim_barcelona_csv",
+                "source_csv_count": len(csv_files),
+                "source_sha256": combined_sha,
+                "tasks": minted_tasks,
+            },
+        )
+        runner = DiscreteEventOpsRunner(benchmark_id="portsim")
+        try:
+            tools_payload = runner.list_tools()
+        finally:
+            runner.close()
+        return _write_standard_runner_bundle(
+            bundle_dir,
+            spec,
+            license_info=lic,
+            tools_payload=tools_payload,
+            policy_payload={
+                "meteocat_redistributed": False,
+                "barcelona_caveat": BARCELONA_CAVEAT,
+                "offline_bundled_subset": False,
+                "source_csv_count": len(csv_files),
+                "source_sha256": combined_sha,
+            },
+            split_counts=norm_splits,
+            blind_handles=blind_ids,
+            corpus_payload={
+                "bundle": spec.name,
+                "runner_kind": "discrete_event_ops",
+                "split_counts": norm_splits,
+                "tasks": [
+                    {
+                        "task_id": item["task_id"],
+                        "split": item["split"],
+                        "quay": item["quay"],
+                        "week": item["week"],
+                    }
+                    for item in minted_tasks
+                ],
+            },
+            alk_commit=alk_commit,
+            sealed_at=sealed_at,
+            attribution_extra=f"## Port de Barcelona Notice\n- {BARCELONA_ATTRIBUTION}\n- {BARCELONA_CAVEAT}",
+            offline_fixture_used=False,
+        )
+
+    if not offline_fixtures:
+        raise BenchError(
+            "sealer_raw_dir_required: portsim_barcelona requires --raw-dir "
+            "<Port de Barcelona CSV dir> or --offline-fixtures"
+        )
+
     runner = DiscreteEventOpsRunner(benchmark_id="portsim")
     try:
         train_tasks = runner.list_tasks(split="train")
@@ -1506,10 +1749,6 @@ def _seal_portsim_barcelona(
     finally:
         runner.close()
 
-    used_fixture = raw_dir is None
-    if raw_dir is not None and not raw_dir.is_dir():
-        raise BenchError(f"portsim raw_dir not found: {raw_dir}")
-
     return _write_standard_runner_bundle(
         bundle_dir,
         spec,
@@ -1518,7 +1757,7 @@ def _seal_portsim_barcelona(
         policy_payload={
             "meteocat_redistributed": False,
             "barcelona_caveat": BARCELONA_CAVEAT,
-            "offline_bundled_subset": used_fixture and bool(offline_fixtures or raw_dir is None),
+            "offline_bundled_subset": True,
         },
         split_counts={"train": len(train_tasks), "validation": 0, "test": len(test_tasks)},
         blind_handles=[t.task_id for t in test_tasks],
@@ -1534,7 +1773,7 @@ def _seal_portsim_barcelona(
         env_digest_override=seal_info["environment_release_digest"],
         suite_digest_override=seal_info["suite_release_digest"],
         attribution_extra=f"## Port de Barcelona Notice\n- {BARCELONA_ATTRIBUTION}\n- {BARCELONA_CAVEAT}",
-        offline_fixture_used=used_fixture,
+        offline_fixture_used=True,
     )
 
 
@@ -1637,9 +1876,10 @@ def _seal_fleurs_asr(
     import pyarrow.parquet as pq
 
     _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
     adapter = FleursAdapter()
 
-    if raw_dir is not None and raw_dir.is_dir():
+    if raw_dir is not None:
         return _seal_indexed_corpus_bundle(
             spec,
             bundle_dir,
@@ -1770,10 +2010,11 @@ def _seal_sarvam_indic_ocr(
     import pyarrow.parquet as pq
 
     _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
     adapter = SarvamOcrAdapter()
     apache_text = SPDX_TEXTS["Apache-2.0"].decode("utf-8")
 
-    if raw_dir is not None and raw_dir.is_dir():
+    if raw_dir is not None:
         return _seal_indexed_corpus_bundle(
             spec,
             bundle_dir,
@@ -1843,9 +2084,10 @@ def _seal_street_geolocation(
     import pyarrow.parquet as pq
 
     _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
     adapter = StreetGeolocationAdapter()
 
-    if raw_dir is not None and raw_dir.is_dir():
+    if raw_dir is not None:
         return _seal_indexed_corpus_bundle(
             spec,
             bundle_dir,
@@ -1927,13 +2169,14 @@ def _seal_smoldataenvs(
     sealed_at: str,
 ) -> SealedBundleRecord:
     lic = _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
     if raw_dir is None and not offline_fixtures:
         raise BenchError(
             "sealer_raw_dir_required: smoldataenvs requires --raw-dir or --offline-fixtures"
         )
 
     tasks_meta: list[dict[str, str]] = []
-    if raw_dir is not None and raw_dir.is_dir():
+    if raw_dir is not None:
         for toml_path in sorted(raw_dir.rglob("task.toml")):
             rel = toml_path.parent.relative_to(raw_dir).as_posix()
             split = "train" if "train" in rel.lower() else "test"
@@ -1950,6 +2193,7 @@ def _seal_smoldataenvs(
 
     train_ids = [t["task_id"] for t in tasks_meta if t["split"] == "train"]
     test_ids = [t["task_id"] for t in tasks_meta if t["split"] != "train"]
+    canonical_mit_text = SPDX_TEXTS["MIT"].decode("utf-8")
     return _write_standard_runner_bundle(
         bundle_dir,
         spec,
@@ -1967,7 +2211,7 @@ def _seal_smoldataenvs(
         corpus_payload={"bundle": spec.name, "tasks": tasks_meta},
         alk_commit=alk_commit,
         sealed_at=sealed_at,
-        upstream_license_text=_MIT_UPSTREAM_LICENSE_TEXT,
+        upstream_license_text=canonical_mit_text,
         offline_fixture_used=raw_dir is None,
     )
 
@@ -1981,15 +2225,17 @@ def _seal_openai_math_lean(
     offline_fixtures: bool,
     alk_commit: str,
     sealed_at: str,
+    image_manifest: Path | None = None,
 ) -> SealedBundleRecord:
     lic = _enforce_hosted_gate(spec, hosted=hosted)
+    _require_valid_raw_dir(spec, raw_dir)
     if raw_dir is None and not offline_fixtures:
         raise BenchError(
             "sealer_raw_dir_required: openai_math_lean requires --raw-dir or --offline-fixtures"
         )
 
     tasks_meta: list[dict[str, str]] = []
-    if raw_dir is not None and raw_dir.is_dir():
+    if raw_dir is not None:
         for toml_path in sorted(raw_dir.rglob("task.toml")):
             tasks_meta.append({"task_id": toml_path.parent.name, "split": "test"})
         if not tasks_meta:
@@ -2000,18 +2246,29 @@ def _seal_openai_math_lean(
             {"task_id": "lean4-challenge-002", "split": "test"},
         ]
 
-    image_map_payload = build_image_map_payload(
-        {
-            _LEAN4_PINNED_IMAGE_REF: {
-                "template_name": "alk-lean4-mathlib",
-                "template_build_id": f"lean4-{alk_commit[:12]}",
-                "certified_at": sealed_at,
-                "alk_commit": alk_commit,
-            }
-        },
-        alk_commit=alk_commit,
-        certified_at=sealed_at,
-    )
+    if image_manifest is not None:
+        image_map_payload, certified_at_val = _load_certified_image_manifest(
+            image_manifest,
+            fallback_alk_commit=alk_commit,
+        )
+        image_certified = True
+    else:
+        if not offline_fixtures:
+            raise BenchError(
+                "sealer_image_manifest_required: openai_math_lean requires "
+                "--image-manifest <certified template release JSON> (never fabricates "
+                "image digests or certified_at) or --offline-fixtures"
+            )
+        image_certified = False
+        certified_at_val = None
+        image_map_payload = {
+            "schema_version": TASK_IMAGE_MAP_SCHEMA,
+            "image_certified": False,
+            "certified_at": None,
+            "images": {},
+        }
+
+    used_offline_fixture = (raw_dir is None) or (not image_certified)
     test_ids = [t["task_id"] for t in tasks_meta]
     return _write_standard_runner_bundle(
         bundle_dir,
@@ -2022,6 +2279,8 @@ def _seal_openai_math_lean(
         ],
         policy_payload={
             "image_backed": True,
+            "image_certified": image_certified,
+            "certified_at": certified_at_val,
             "lean_toolchain": "leanprover/lean4:v4.34.1",
             "oai_reference_proofs_installed": False,
         },
@@ -2031,7 +2290,9 @@ def _seal_openai_math_lean(
         alk_commit=alk_commit,
         sealed_at=sealed_at,
         image_map_payload=image_map_payload,
-        offline_fixture_used=raw_dir is None,
+        offline_fixture_used=used_offline_fixture,
+        image_certified=image_certified,
+        certified_at=certified_at_val,
     )
 
 
@@ -2045,8 +2306,8 @@ def _seal_byo_only_refusal(
     alk_commit: str,
     sealed_at: str,
 ) -> SealedBundleRecord:
-    del bundle_dir, raw_dir, offline_fixtures, alk_commit, sealed_at
-    _enforce_hosted_gate(spec, hosted=True if hosted else True)
+    del bundle_dir, hosted, raw_dir, offline_fixtures, alk_commit, sealed_at
+    _enforce_hosted_gate(spec, hosted=True)
     raise BenchError(
         f"sealer_hosted_license_refused: {spec.name!r} is strictly BYO-only ({spec.spdx}); "
         f"{spec.byo_reason or 'never sealed by Future AGI hosted sealer'}"
@@ -2088,6 +2349,7 @@ def seal_bundle(
     offline_fixtures: bool = False,
     alk_commit: str | None = None,
     sealed_at: str | None = None,
+    image_manifest: str | Path | None = None,
 ) -> SealedBundleRecord:
     """Seal one named bundle into ``out_dir`` (enforcing hosted license compliance)."""
     spec = get_bundle_spec(name)
@@ -2096,16 +2358,25 @@ def seal_bundle(
     commit = alk_commit or _detect_alk_commit()
     ts = sealed_at or _utc_now_iso()
     raw_path = Path(raw_dir).expanduser().resolve() if raw_dir is not None else None
-    target_dir = Path(out_dir).expanduser().resolve()
-    return sealer(
-        spec,
-        target_dir,
-        hosted=hosted,
-        raw_dir=raw_path,
-        offline_fixtures=offline_fixtures,
-        alk_commit=commit,
-        sealed_at=ts,
+    _require_valid_raw_dir(spec, raw_path)
+    img_manifest_path = (
+        Path(image_manifest).expanduser().resolve() if image_manifest is not None else None
     )
+    if img_manifest_path is not None and not img_manifest_path.is_file():
+        raise BenchError(
+            f"sealer_image_manifest_missing: image manifest does not exist: {img_manifest_path}"
+        )
+    target_dir = Path(out_dir).expanduser().resolve()
+    kwargs: dict[str, Any] = {
+        "hosted": hosted,
+        "raw_dir": raw_path,
+        "offline_fixtures": offline_fixtures,
+        "alk_commit": commit,
+        "sealed_at": ts,
+    }
+    if spec.name == "openai_math_lean":
+        kwargs["image_manifest"] = img_manifest_path
+    return sealer(spec, target_dir, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -2130,6 +2401,7 @@ def build_catalog_entry(
         entry_commit = sealed_record.alk_commit
         entry_ts = sealed_record.sealed_at
         is_sealed = True
+        used_fixture = bool(sealed_record.offline_fixture_used)
     else:
         splits = {"train": 0, "validation": 0, "test": 0}
         backed = 0
@@ -2139,6 +2411,7 @@ def build_catalog_entry(
         entry_commit = alk_commit
         entry_ts = sealed_at
         is_sealed = False
+        used_fixture = False
 
     if backed == _PROHIBITED_HOSTED_COUNT:
         raise BenchError("catalog_prohibited_count: prohibited inflated hosted count detected")
@@ -2149,6 +2422,7 @@ def build_catalog_entry(
         "commercial_use": spec.commercial_use,
         "hosted_allowed": spec.hosted_allowed,
         "sealed": is_sealed,
+        "offline_fixture_used": used_fixture,
         "license_text_sha256": spec.license_text_sha256,
         "attribution": spec.attribution,
         "evaluation_only": spec.evaluation_only,
@@ -2243,8 +2517,14 @@ def write_gcs_upload_manifest(
     prefix: str = DEFAULT_GCS_PREFIX,
     alk_commit: str | None = None,
     generated_at: str | None = None,
+    sealed_bundle_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Generate ``dist/gcs_upload_manifest.json`` purely locally (NEVER runs cloud uploads)."""
+    """Generate ``dist/gcs_upload_manifest.json`` purely locally (NEVER runs cloud uploads).
+
+    Stages ONLY files belonging to sealed bundle directories listed in
+    ``catalog_manifest.json`` plus top-level catalog/verification manifests
+    (never stray files such as ``.env`` or unrelated subdirectories).
+    """
     root = Path(dist_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     bucket_clean = bucket.rstrip("/")
@@ -2253,11 +2533,40 @@ def write_gcs_upload_manifest(
     prefix_clean = prefix.strip("/")
     base_uri = f"{bucket_clean}/{prefix_clean}" if prefix_clean else bucket_clean
 
-    skip_names = {"gcs_upload_manifest.json"}
-    files = sorted(
-        (p for p in root.rglob("*") if p.is_file() and p.relative_to(root).as_posix() not in skip_names),
-        key=lambda p: p.relative_to(root).as_posix(),
-    )
+    allowed_bundle_names: list[str]
+    if sealed_bundle_names is not None:
+        allowed_bundle_names = sorted({str(n).strip() for n in sealed_bundle_names if str(n).strip()})
+    else:
+        allowed_bundle_names = []
+        catalog_path = root / "catalog_manifest.json"
+        if catalog_path.is_file():
+            try:
+                catalog_doc = json.loads(catalog_path.read_text(encoding="utf-8"))
+                for entry in catalog_doc.get("bundles") or ():
+                    if isinstance(entry, Mapping) and entry.get("sealed") is True and entry.get("name"):
+                        allowed_bundle_names.append(str(entry["name"]))
+            except (OSError, ValueError):
+                allowed_bundle_names = []
+        allowed_bundle_names = sorted(set(allowed_bundle_names))
+
+    top_level_manifests = ("catalog_manifest.json", "sealing_verification_report.json")
+    staged_paths: list[Path] = []
+    upload_targets: list[str] = []
+    for top_name in top_level_manifests:
+        top_path = root / top_name
+        if top_path.is_file():
+            staged_paths.append(top_path)
+            upload_targets.append(shlex.quote(str(top_path)))
+
+    for bname in allowed_bundle_names:
+        bdir = root / bname
+        if bdir.is_dir():
+            upload_targets.append(shlex.quote(str(bdir)))
+            for p in bdir.rglob("*"):
+                if p.is_file():
+                    staged_paths.append(p)
+
+    files = sorted(staged_paths, key=lambda p: p.relative_to(root).as_posix())
 
     objects: list[dict[str, Any]] = []
     total_bytes = 0
@@ -2265,10 +2574,7 @@ def write_gcs_upload_manifest(
         rel = fpath.relative_to(root).as_posix()
         size = fpath.stat().st_size
         total_bytes += size
-        is_top_mutable = "/" not in rel and rel in {
-            "catalog_manifest.json",
-            "sealing_verification_report.json",
-        }
+        is_top_mutable = "/" not in rel and rel in set(top_level_manifests)
         objects.append(
             {
                 "local_path": rel,
@@ -2278,6 +2584,17 @@ def write_gcs_upload_manifest(
                 "content_type": _content_type_for(fpath),
                 "cache_control": "no-cache" if is_top_mutable else "public, max-age=31536000, immutable",
             }
+        )
+
+    if upload_targets:
+        one_command = (
+            f"gcloud storage cp --recursive {' '.join(upload_targets)} "
+            f"{shlex.quote(base_uri + '/')}"
+        )
+    else:
+        one_command = (
+            f"gcloud storage cp --recursive {shlex.quote(str(root / 'catalog_manifest.json'))} "
+            f"{shlex.quote(base_uri + '/')}"
         )
 
     payload: dict[str, Any] = {
@@ -2290,7 +2607,7 @@ def write_gcs_upload_manifest(
         "executed": False,
         "object_count": len(objects),
         "total_bytes": total_bytes,
-        "one_command": f"gcloud storage cp --recursive {root}/* {base_uri}/",
+        "one_command": one_command,
         "objects": objects,
     }
     _write_json(root / "gcs_upload_manifest.json", payload)
@@ -2309,13 +2626,20 @@ def seal_all_bundles(
     prefix: str = DEFAULT_GCS_PREFIX,
     alk_commit: str | None = None,
     sealed_at: str | None = None,
+    image_manifest: str | Path | None = None,
 ) -> dict[str, Any]:
     """Seal selected (or all hosted) bundles and emit catalog + GCS upload manifests."""
     root = Path(out_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     commit = alk_commit or _detect_alk_commit()
     ts = sealed_at or _utc_now_iso()
-    raw_map = {str(k): Path(v).expanduser().resolve() for k, v in (raw_dirs or {}).items()}
+    raw_map: dict[str, Path] = {}
+    for k, v in (raw_dirs or {}).items():
+        bname = str(k).strip()
+        spec_for_raw = get_bundle_spec(bname)
+        resolved_raw = Path(v).expanduser().resolve()
+        _require_valid_raw_dir(spec_for_raw, resolved_raw)
+        raw_map[bname] = resolved_raw
 
     if bundles is not None:
         selected = [str(b).strip() for b in bundles if str(b).strip()]
@@ -2346,6 +2670,7 @@ def seal_all_bundles(
                 offline_fixtures=offline_fixtures,
                 alk_commit=commit,
                 sealed_at=ts,
+                image_manifest=image_manifest,
             )
             sealed_records[name] = record
 
@@ -2361,6 +2686,7 @@ def seal_all_bundles(
         prefix=prefix,
         alk_commit=commit,
         generated_at=ts,
+        sealed_bundle_names=sorted(sealed_records.keys()),
     )
     return {
         "out_dir": str(root),
@@ -2377,11 +2703,116 @@ def seal_all_bundles(
 # ---------------------------------------------------------------------------
 
 
+def _recount_tar_runner_tasks(
+    env_tar: Path,
+    suite_tar: Path,
+) -> tuple[dict[str, int], int]:
+    """Independently recount tasks and splits from sealed ``environment_release`` / ``suite_release`` tarballs."""
+    sc_index: dict[str, str] | None = None
+    scenario_splits: dict[str, str] = {}
+    with tarfile.open(env_tar, "r:*") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            if member.name == "scenarios/index.json":
+                fp = tf.extractfile(member)
+                if fp is None:
+                    raise ValueError("unreadable scenarios/index.json in environment_release.tar.gz")
+                parsed = json.loads(fp.read().decode("utf-8"))
+                if not isinstance(parsed, Mapping):
+                    raise ValueError("scenarios/index.json must be a JSON object")
+                sc_index = {str(k): str(v) for k, v in parsed.items()}
+            elif member.name.startswith("scenarios/") and member.name.endswith("/scenario.json"):
+                fp = tf.extractfile(member)
+                if fp is None:
+                    continue
+                doc = json.loads(fp.read().decode("utf-8"))
+                if isinstance(doc, Mapping):
+                    scenario_splits[member.name] = str(doc.get("split") or "test")
+
+    if sc_index is None:
+        raise ValueError("scenarios/index.json missing from environment_release.tar.gz")
+
+    missing_scenarios = [rel for rel in sc_index.values() if rel not in scenario_splits]
+    if missing_scenarios:
+        raise ValueError(
+            f"environment_release.tar.gz missing scenario files referenced by index: {missing_scenarios[:5]}"
+        )
+
+    vf_index: dict[str, str] | None = None
+    with tarfile.open(suite_tar, "r:*") as tf:
+        for member in tf:
+            if member.isfile() and member.name == "verifier/index.json":
+                fp = tf.extractfile(member)
+                if fp is None:
+                    raise ValueError("unreadable verifier/index.json in suite_release.tar.gz")
+                parsed_vf = json.loads(fp.read().decode("utf-8"))
+                if not isinstance(parsed_vf, Mapping):
+                    raise ValueError("verifier/index.json must be a JSON object")
+                vf_index = {str(k): str(v) for k, v in parsed_vf.items()}
+                break
+
+    if vf_index is None:
+        raise ValueError("verifier/index.json missing from suite_release.tar.gz")
+    if len(vf_index) != len(sc_index):
+        raise ValueError(
+            f"verifier/index.json count ({len(vf_index)}) != scenarios/index.json count ({len(sc_index)})"
+        )
+
+    split_counter = Counter(scenario_splits[rel] for rel in sc_index.values())
+    norm_splits = _normalize_split_counts(split_counter)
+    return norm_splits, len(sc_index)
+
+
+def _recount_json_runner_tasks(root: Path) -> tuple[dict[str, int], int]:
+    """Independently recount tasks and splits from on-disk JSON pack/corpus files."""
+    airops_pack = root / "shards" / "airops_day_pack.json"
+    portsim_pack = root / "shards" / "portsim_barcelona_packs.json"
+    if airops_pack.is_file():
+        doc = json.loads(airops_pack.read_text(encoding="utf-8"))
+        tasks = doc.get("tasks") if isinstance(doc, Mapping) else None
+    elif portsim_pack.is_file():
+        doc = json.loads(portsim_pack.read_text(encoding="utf-8"))
+        tasks = doc.get("tasks") if isinstance(doc, Mapping) else None
+    else:
+        corpus_path = root / "suite" / "corpus.json"
+        if not corpus_path.is_file():
+            raise ValueError("suite/corpus.json missing for runner task recount")
+        doc = json.loads(corpus_path.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            raise ValueError("suite/corpus.json must be a JSON object")
+        tasks = None
+        for key in ("tasks", "templates", "verifier_tasks"):
+            if isinstance(doc.get(key), list):
+                tasks = doc[key]
+                break
+
+    if not isinstance(tasks, list):
+        raise ValueError("unable to locate on-disk task list for independent runner recount")
+
+    seen_ids: set[str] = set()
+    split_counter: Counter[str] = Counter()
+    for idx, item in enumerate(tasks):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"on-disk task entry at index {idx} is not an object")
+        tid = str(item.get("task_id") or "").strip()
+        if not tid:
+            raise ValueError(f"on-disk task entry at index {idx} missing non-empty task_id")
+        if tid in seen_ids:
+            raise ValueError(f"duplicate task_id {tid!r} in on-disk task list")
+        seen_ids.add(tid)
+        split_counter[str(item.get("split") or "test")] += 1
+
+    norm_splits = _normalize_split_counts(split_counter)
+    return norm_splits, len(tasks)
+
+
 def verify_sealed_bundle(
     bundle_dir: str | Path,
     *,
     hosted: bool = True,
     catalog_entry: Mapping[str, Any] | None = None,
+    allow_offline_fixtures: bool = False,
 ) -> BundleVerificationResult:
     """Cryptographically verify a sealed bundle directory against manifest, SPDX, and catalog."""
     root = Path(bundle_dir).expanduser().resolve()
@@ -2393,6 +2824,7 @@ def verify_sealed_bundle(
         "suite_integrity": False,
         "blind_handles": False,
         "license_spdx": False,
+        "offline_fixture_gate": False,
         "catalog_match": True if catalog_entry is None else False,
     }
 
@@ -2422,30 +2854,41 @@ def verify_sealed_bundle(
     else:
         checks["structure"] = True
 
-    # 2. manifest.sha256 completeness & byte-exact hash check
+    # 2. manifest.sha256 completeness, duplicate rejection, & byte-exact hash check
     manifest_path = root / "manifest.sha256"
     manifest_file_hash: str | None = None
     listed_files: dict[str, str] = {}
     if manifest_path.is_file():
         raw_manifest = manifest_path.read_bytes()
         manifest_file_hash = _sha256_bytes(raw_manifest)
+        manifest_parse_errors = False
         if b"\r" in raw_manifest:
             errors.append("manifest.sha256 must use LF line endings only")
+            manifest_parse_errors = True
         lines = [ln for ln in raw_manifest.decode("utf-8", errors="replace").splitlines() if ln.strip()]
         rels_order: list[str] = []
+        seen_rels: set[str] = set()
         for idx, line in enumerate(lines, start=1):
             m = _SHA256_LINE_RE.match(line)
             if m is None:
                 errors.append(f"manifest.sha256:{idx}: malformed line")
+                manifest_parse_errors = True
                 continue
             rel = m.group("rel")
             if rel.startswith("/") or ".." in Path(rel).parts:
                 errors.append(f"manifest.sha256:{idx}: unsafe relative path {rel!r}")
+                manifest_parse_errors = True
                 continue
+            if rel in seen_rels:
+                errors.append(f"manifest.sha256:{idx}: duplicate path entry {rel!r}")
+                manifest_parse_errors = True
+                continue
+            seen_rels.add(rel)
             rels_order.append(rel)
             listed_files[rel] = m.group("sha")
         if rels_order != sorted(rels_order):
             errors.append("manifest.sha256 entries are not sorted")
+            manifest_parse_errors = True
 
         actual_files = sorted(
             p.relative_to(root).as_posix()
@@ -2468,7 +2911,13 @@ def verify_sealed_bundle(
                     mismatched.append(f"{rel} (expected {expected_sha[:12]}, got {actual_sha[:12]})")
         if mismatched:
             errors.append(f"SHA-256 mismatch detected: {mismatched[:5]}")
-        if not missing_in_manifest and not missing_on_disk and not mismatched and rels_order == sorted(rels_order) and b"\r" not in raw_manifest and listed_files:
+        if (
+            not manifest_parse_errors
+            and not missing_in_manifest
+            and not missing_on_disk
+            and not mismatched
+            and listed_files
+        ):
             checks["manifest_sha256"] = True
 
     # 3. Suite & environment verification
@@ -2481,6 +2930,8 @@ def verify_sealed_bundle(
     blind_count: int | None = None
     env_digest: str | None = None
     suite_digest: str | None = None
+    bundle_offline_fixture_used: bool = False
+    image_map_certified: bool = True
 
     suite_dir = root / "suite"
     env_release_path = root / "environment" / "release.json"
@@ -2492,11 +2943,27 @@ def verify_sealed_bundle(
         except (OSError, ValueError) as exc:
             errors.append(f"invalid environment/release.json: {exc}")
 
-    if (root / "environment" / "image_map.json").is_file():
+    image_map_path = root / "environment" / "image_map.json"
+    if image_map_path.is_file():
         try:
-            load_image_map(root / "environment" / "image_map.json")
-        except BenchError as exc:
+            raw_image_map = json.loads(image_map_path.read_text(encoding="utf-8"))
+            loaded_images = load_image_map(raw_image_map)
+            if (
+                not isinstance(raw_image_map, Mapping)
+                or raw_image_map.get("image_certified") is False
+                or not loaded_images
+            ):
+                image_map_certified = False
+            else:
+                raw_imgs = raw_image_map.get("images") or {}
+                if not all(
+                    isinstance(v, Mapping) and str(v.get("certified_at") or "").strip()
+                    for v in raw_imgs.values()
+                ):
+                    image_map_certified = False
+        except (BenchError, ValueError, OSError) as exc:
             errors.append(f"invalid environment/image_map.json: {exc}")
+            image_map_certified = False
 
     if suite_dir.is_dir() and (suite_dir / "suite.json").is_file():
         if is_corpus_bundle(suite_dir):
@@ -2511,6 +2978,9 @@ def verify_sealed_bundle(
                 commercial_use = suite.corpus.license.commercial_use
                 text_sha256 = suite.corpus.license.text_sha256
                 attribution = suite.corpus.license.attribution
+                bundle_offline_fixture_used = bool(
+                    (suite.metadata or {}).get("offline_fixture_used", False)
+                )
                 if env_digest and suite.environment.digest != env_digest:
                     errors.append(
                         f"environment digest mismatch: suite={suite.environment.digest} vs env={env_digest}"
@@ -2543,6 +3013,9 @@ def verify_sealed_bundle(
                 blind_count = len(blind_handles)
                 suite_digest = str(raw_suite.get("digest") or "") or None
                 suite_env_digest = str(raw_suite.get("environment_digest") or "")
+                bundle_offline_fixture_used = bool(raw_suite.get("offline_fixture_used", False))
+                if raw_suite.get("image_certified") is False:
+                    image_map_certified = False
 
                 suite_ok = True
                 if env_digest and suite_env_digest != env_digest:
@@ -2563,8 +3036,69 @@ def verify_sealed_bundle(
                 if suite_digest is None or not _DIGEST_RE.match(suite_digest):
                     errors.append(f"invalid suite digest: {suite_digest!r}")
                     suite_ok = False
+
+                # Independent on-disk anchor: recompute suite/env digest AND recount tasks
+                if "corpus_sha256" in raw_suite and (suite_dir / "corpus.json").is_file():
+                    actual_corpus_sha = _sha256_file(suite_dir / "corpus.json")
+                    if raw_suite["corpus_sha256"] != actual_corpus_sha:
+                        errors.append(
+                            f"suite corpus_sha256 mismatch: suite.json={raw_suite['corpus_sha256']} vs disk={actual_corpus_sha}"
+                        )
+                        suite_ok = False
+                if "blind_sha256" in raw_suite and (suite_dir / "blind.json").is_file():
+                    actual_blind_sha = _sha256_file(suite_dir / "blind.json")
+                    if raw_suite["blind_sha256"] != actual_blind_sha:
+                        errors.append(
+                            f"suite blind_sha256 mismatch: suite.json={raw_suite['blind_sha256']} vs disk={actual_blind_sha}"
+                        )
+                        suite_ok = False
+
+                env_tar = root / "shards" / "environment_release.tar.gz"
+                suite_tar = root / "shards" / "suite_release.tar.gz"
+                has_json_pack = (root / "shards" / "airops_day_pack.json").is_file() or (
+                    root / "shards" / "portsim_barcelona_packs.json"
+                ).is_file()
+
+                if suite_tar.is_file() and env_tar.is_file() and not has_json_pack:
+                    actual_suite_tar_digest = "sha256:" + _sha256_file(suite_tar)
+                    actual_env_tar_digest = "sha256:" + _sha256_file(env_tar)
+                    if suite_digest != actual_suite_tar_digest:
+                        errors.append(
+                            f"suite digest mismatch against shards/suite_release.tar.gz: "
+                            f"suite.json={suite_digest} vs archive={actual_suite_tar_digest}"
+                        )
+                        suite_ok = False
+                    if env_digest and env_digest != actual_env_tar_digest:
+                        errors.append(
+                            f"environment digest mismatch against shards/environment_release.tar.gz: "
+                            f"env={env_digest} vs archive={actual_env_tar_digest}"
+                        )
+                        suite_ok = False
+                    observed_splits, observed_total = _recount_tar_runner_tasks(env_tar, suite_tar)
+                else:
+                    suite_core_recomputed = {k: v for k, v in raw_suite.items() if k != "digest"}
+                    expected_suite_digest = "sha256:" + _sha256_bytes(
+                        json.dumps(
+                            suite_core_recomputed, sort_keys=True, separators=(",", ":")
+                        ).encode("utf-8")
+                    )
+                    if suite_digest != expected_suite_digest:
+                        errors.append(
+                            f"recomputed suite digest mismatch: suite.json={suite_digest} "
+                            f"vs recomputed={expected_suite_digest}"
+                        )
+                        suite_ok = False
+                    observed_splits, observed_total = _recount_json_runner_tasks(root)
+
+                if observed_total != backed_task_count or observed_splits != split_counts:
+                    errors.append(
+                        f"independent task recount mismatch: on-disk={observed_total} ({observed_splits}) "
+                        f"vs suite.json={backed_task_count} ({split_counts})"
+                    )
+                    suite_ok = False
+
                 checks["suite_integrity"] = suite_ok
-            except (ValueError, OSError, TypeError) as exc:
+            except (ValueError, OSError, TypeError, tarfile.TarError) as exc:
                 errors.append(f"bundle suite verification failed: {exc}")
 
     # 4. Blind-handle bounds
@@ -2576,7 +3110,8 @@ def verify_sealed_bundle(
         else:
             checks["blind_handles"] = True
 
-    # 5. License SPDX text hash + hosted compliance
+    # 5. License SPDX text hash, canonical registry match, + hosted compliance
+    spec = BUNDLE_SPECS.get(name)
     if spdx is not None and text_sha256 is not None and commercial_use is not None:
         lic_ok = True
         if spdx not in SPDX_TEXTS:
@@ -2603,13 +3138,52 @@ def verify_sealed_bundle(
             errors.append(f"hosted license gate failed: {exc}")
             lic_ok = False
 
-        spec = BUNDLE_SPECS.get(name)
-        if spec is not None and hosted and not spec.hosted_allowed:
-            errors.append(f"bundle {name!r} is declared BYO-only and cannot pass --hosted verification")
-            lic_ok = False
+        if spec is not None:
+            if spdx != spec.spdx:
+                errors.append(
+                    f"license SPDX mismatch against canonical registry for {name!r}: "
+                    f"got {spdx!r}, expected {spec.spdx!r}"
+                )
+                lic_ok = False
+            if commercial_use != spec.commercial_use:
+                errors.append(
+                    f"commercial_use mismatch against canonical registry for {name!r}: "
+                    f"got {commercial_use!r}, expected {spec.commercial_use!r}"
+                )
+                lic_ok = False
+            if hosted and not spec.hosted_allowed:
+                errors.append(
+                    f"bundle {name!r} is declared BYO-only and cannot pass --hosted verification"
+                )
+                lic_ok = False
         checks["license_spdx"] = lic_ok
 
-    # 6. Catalog manifest cross-check
+    # 6. Offline-fixture & image-certification gate for --hosted
+    fixture_gate_ok = True
+    catalog_offline_fixture = (
+        bool(catalog_entry.get("offline_fixture_used", False))
+        if catalog_entry is not None
+        else False
+    )
+    effective_offline_fixture = bundle_offline_fixture_used or catalog_offline_fixture
+    if hosted and not allow_offline_fixtures:
+        if effective_offline_fixture:
+            errors.append(
+                f"offline_fixture_not_allowed_for_hosted: bundle {name!r} was sealed using "
+                "offline synthetic fixtures; re-seal with real --raw-dir (or pass "
+                "--allow-offline-fixtures for offline smoke tests only)"
+            )
+            fixture_gate_ok = False
+        if (spec is not None and spec.image_backed) or image_map_path.is_file():
+            if not image_map_path.is_file() or not image_map_certified:
+                errors.append(
+                    f"uncertified_image_map: image-backed bundle {name!r} lacks a certified "
+                    "environment/image_map.json (re-seal with --image-manifest from template certification)"
+                )
+                fixture_gate_ok = False
+    checks["offline_fixture_gate"] = fixture_gate_ok
+
+    # 7. Catalog manifest cross-check
     if catalog_entry is not None:
         cat_ok = True
         if backed_task_count != catalog_entry.get("backed_task_count"):
@@ -2648,6 +3222,15 @@ def verify_sealed_bundle(
                 f"vs catalog={catalog_entry.get('manifest_sha256')}"
             )
             cat_ok = False
+        if (
+            "offline_fixture_used" in catalog_entry
+            and bool(catalog_entry.get("offline_fixture_used")) != bundle_offline_fixture_used
+        ):
+            errors.append(
+                f"catalog offline_fixture_used mismatch: bundle={bundle_offline_fixture_used} "
+                f"vs catalog={catalog_entry.get('offline_fixture_used')}"
+            )
+            cat_ok = False
         checks["catalog_match"] = cat_ok
 
     ok = all(checks.values()) and not errors
@@ -2665,6 +3248,7 @@ def verify_sealed_bundle(
         blind_count=blind_count,
         manifest_sha256=manifest_file_hash,
         file_count=len(listed_files),
+        offline_fixture_used=bundle_offline_fixture_used,
     )
 
 
@@ -2673,14 +3257,32 @@ def verify_all_bundles(
     *,
     hosted: bool = True,
     write_report: bool = True,
+    allow_offline_fixtures: bool = False,
 ) -> dict[str, Any]:
     """Verify every sealed bundle in ``dist_dir`` and write ``sealing_verification_report.json``."""
     root = Path(dist_dir).expanduser().resolve()
-    catalog_path = root / "catalog_manifest.json"
     global_errors: list[str] = []
     catalog_by_name: dict[str, dict[str, Any]] = {}
     byo_verified: list[str] = []
 
+    if not root.is_dir():
+        return {
+            "schema_version": SEALING_REPORT_SCHEMA,
+            "dist_dir": str(root),
+            "hosted": hosted,
+            "allow_offline_fixtures": allow_offline_fixtures,
+            "ok": False,
+            "checked_bundles": 0,
+            "passed_bundles": [],
+            "failed_bundles": [],
+            "byo_only_verified": [],
+            "global_errors": [f"dist directory does not exist: {root}"],
+            "results": [],
+            "verified_at": _utc_now_iso(),
+            "alk_commit": _detect_alk_commit(),
+        }
+
+    catalog_path = root / "catalog_manifest.json"
     if not catalog_path.is_file():
         global_errors.append(f"catalog_manifest.json not found at {catalog_path}")
     else:
@@ -2700,6 +3302,11 @@ def verify_all_bundles(
             if isinstance(entry, Mapping) and entry.get("name"):
                 entry_dict = dict(entry)
                 catalog_by_name[str(entry_dict["name"])] = entry_dict
+        missing_catalog = sorted(set(ALL_BUNDLES) - set(catalog_by_name.keys()))
+        if missing_catalog:
+            global_errors.append(
+                f"missing canonical bundle entries in catalog_manifest.json: {missing_catalog}"
+            )
 
     # Check BYO-only exclusion invariant
     for byo_name in BYO_ONLY_BUNDLES:
@@ -2708,21 +3315,36 @@ def verify_all_bundles(
             global_errors.append(f"BYO-only bundle {byo_name!r} missing from catalog_manifest.json")
             continue
         if entry.get("commercial_use") is not False or entry.get("hosted_allowed") is not False:
-            global_errors.append(f"BYO-only bundle {byo_name!r} must have commercial_use=False and hosted_allowed=False")
+            global_errors.append(
+                f"BYO-only bundle {byo_name!r} must have commercial_use=False and hosted_allowed=False"
+            )
         if hosted and (root / byo_name).exists():
             global_errors.append(f"BYO-only bundle directory {byo_name!r} must not exist under hosted dist/")
         else:
             byo_verified.append(byo_name)
+
+    # Verify every catalog entry marked sealed=True actually exists on disk
+    for bname, entry in sorted(catalog_by_name.items()):
+        if entry.get("sealed") is True and not (root / bname).is_dir():
+            global_errors.append(f"sealed bundle directory missing on disk: {bname!r}")
 
     results: list[BundleVerificationResult] = []
     bundle_dirs = sorted(
         p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")
     )
     for bdir in bundle_dirs:
+        cat_entry = catalog_by_name.get(bdir.name)
+        if catalog_by_name and cat_entry is None:
+            global_errors.append(f"unexpected uncatalogued directory under dist/: {bdir.name!r}")
+        elif cat_entry is not None and cat_entry.get("sealed") is not True:
+            global_errors.append(
+                f"bundle directory {bdir.name!r} exists on disk but catalog_manifest.json marks sealed=False"
+            )
         res = verify_sealed_bundle(
             bdir,
             hosted=hosted,
-            catalog_entry=catalog_by_name.get(bdir.name),
+            catalog_entry=cat_entry,
+            allow_offline_fixtures=allow_offline_fixtures,
         )
         results.append(res)
 
@@ -2734,6 +3356,7 @@ def verify_all_bundles(
         "schema_version": SEALING_REPORT_SCHEMA,
         "dist_dir": str(root),
         "hosted": hosted,
+        "allow_offline_fixtures": allow_offline_fixtures,
         "ok": overall_ok,
         "checked_bundles": len(results),
         "passed_bundles": passed,

@@ -936,3 +936,109 @@ def test_p3_build_sketch_html_escapes_closing_script_tag() -> None:
     assert "</ScRiPt>" not in html
     assert '<\\/ScRiPt><script>fetch("x")<\\/script>' in html
 
+
+def test_sketch_renderer_cdp_timeouts_and_capture_screenshot_fallback(tmp_path: Path) -> None:
+    """Live VM-1 fix: poll timeout up to 30s, toDataURL honors 90s deadline, and clipped screenshot fallback."""
+    (tmp_path / "p5.min.js").write_text("window.p5=1;", encoding="utf-8")
+    (tmp_path / "p5.brush.js").write_text("window.brush={};", encoding="utf-8")
+    png = _make_rich_watercolour_png()
+    png_b64 = base64.b64encode(png).decode("ascii")
+
+    # Case 1: toDataURL raises TimeoutError on SwiftShader -> falls back to clipped Page.captureScreenshot
+    recorded_calls: list[tuple[str, dict[str, Any], float]] = []
+
+    class _TimeoutFallbackSession:
+        def start(self) -> None:
+            pass
+
+        def cdp_call(
+            self, method: str, params: dict[str, Any], *, internal: bool = False, timeout: float = 5.0
+        ) -> dict[str, Any]:
+            recorded_calls.append((method, dict(params), float(timeout)))
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "frame-1"}}}
+            if method == "Runtime.evaluate":
+                expr = params["expression"]
+                if "__setupDone" in expr and "frameCount" in expr:
+                    return {"result": {"value": True}}
+                if "toDataURL" in expr:
+                    raise TimeoutError("SwiftShader toDataURL timed out")
+                if "getBoundingClientRect" in expr:
+                    return {"result": {"value": {"x": 8, "y": 8, "width": 600, "height": 600}}}
+                if "__errors" in expr:
+                    return {"result": {"value": []}}
+            if method == "Page.captureScreenshot":
+                return {"data": png_b64}
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    renderer = SketchRenderer(
+        vendor_dir=tmp_path,
+        deadline_s=90.0,
+        session_factory=lambda *a, **kw: _TimeoutFallbackSession(),
+    )
+    rendered = renderer.render(_read_fixture("good_painting"), seed=7)
+    assert rendered.finished is True
+    assert rendered.png == png
+    assert rendered.paint_fraction >= MIN_PAINT_FRACTION
+
+    poll_timeouts = [
+        t
+        for m, p, t in recorded_calls
+        if m == "Runtime.evaluate" and "__setupDone" in p.get("expression", "")
+    ]
+    assert poll_timeouts and poll_timeouts[0] >= 25.0  # raised from 5s to min(30s, remaining)
+
+    todata_timeouts = [
+        t
+        for m, p, t in recorded_calls
+        if m == "Runtime.evaluate" and "toDataURL" in p.get("expression", "")
+    ]
+    assert todata_timeouts and todata_timeouts[0] >= 60.0  # honors 90s deadline, not capped at 10s
+
+    shot_calls = [p for m, p, _ in recorded_calls if m == "Page.captureScreenshot"]
+    assert len(shot_calls) == 1
+    assert shot_calls[0]["format"] == "png"
+    assert shot_calls[0]["clip"] == {"x": 8.0, "y": 8.0, "width": 600.0, "height": 600.0, "scale": 1}
+
+    # Case 2: toDataURL returns empty string ("data:,") when WebGL buffer cleared -> clipped screenshot fallback
+    shot_calls_2: list[dict[str, Any]] = []
+
+    class _EmptyDataUrlSession:
+        def start(self) -> None:
+            pass
+
+        def cdp_call(
+            self, method: str, params: dict[str, Any], *, internal: bool = False, timeout: float = 5.0
+        ) -> dict[str, Any]:
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "frame-1"}}}
+            if method == "Runtime.evaluate":
+                expr = params["expression"]
+                if "__setupDone" in expr and "frameCount" in expr:
+                    return {"result": {"value": True}}
+                if "toDataURL" in expr:
+                    return {"result": {"value": "data:,"}}
+                if "getBoundingClientRect" in expr:
+                    return {"result": {"value": {"x": 0, "y": 0, "width": 600, "height": 600}}}
+                if "__errors" in expr:
+                    return {"result": {"value": []}}
+            if method == "Page.captureScreenshot":
+                shot_calls_2.append(dict(params))
+                return {"data": png_b64}
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    renderer2 = SketchRenderer(
+        vendor_dir=tmp_path,
+        session_factory=lambda *a, **kw: _EmptyDataUrlSession(),
+    )
+    rendered2 = renderer2.render(_read_fixture("good_painting"), seed=7)
+    assert rendered2.png == png
+    assert len(shot_calls_2) == 1
+    assert shot_calls_2[0]["clip"]["width"] == 600.0
+

@@ -63,19 +63,37 @@ class _FakeSandbox:
 # ---------------------------------------------------------------------------
 
 
+def _parse_dockerfile_run_blocks(dockerfile_text: str) -> list[str]:
+    """Return logical RUN command strings with backslash line-continuations joined."""
+    blocks: list[str] = []
+    lines = dockerfile_text.splitlines()
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if stripped.startswith("RUN "):
+            parts = [stripped[4:].rstrip("\\").rstrip()]
+            while lines[i].rstrip().endswith("\\") and i + 1 < len(lines):
+                i += 1
+                parts.append(lines[i].strip().rstrip("\\").rstrip())
+            blocks.append(" ".join(p for p in parts if p))
+        i += 1
+    return blocks
+
+
 def test_p2a_template_identity_in_both_dockerfiles_and_script(script) -> None:
     hosted_df = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
     lean4_df = (ROOT / "docker" / "Dockerfile.lean4").read_text(encoding="utf-8")
 
-    assert "ARG ALK_TEMPLATE_NAME=alk-hosted" in hosted_df
-    assert "ENV ALK_HOSTED_TEMPLATE_NAME=${ALK_TEMPLATE_NAME}" in hosted_df
+    # Exact line match prevents mutations like ARG ALK_TEMPLATE_NAME=alk-hostedX
+    assert re.search(r"^ARG ALK_TEMPLATE_NAME=alk-hosted\s*$", hosted_df, re.MULTILINE) is not None
+    assert re.search(r"^ENV ALK_HOSTED_TEMPLATE_NAME=\$\{ALK_TEMPLATE_NAME\}\s*$", hosted_df, re.MULTILINE) is not None
     assert "/opt/alk/template-name" in hosted_df
     readonly_alk = re.search(r"chmod -R a-w /opt/alk(?:\s|$)", hosted_df)
     assert readonly_alk is not None
     assert hosted_df.index("/opt/alk/template-name") < readonly_alk.start()
 
-    assert "ARG ALK_TEMPLATE_NAME=alk-lean4-mathlib" in lean4_df
-    assert "ENV ALK_HOSTED_TEMPLATE_NAME=${ALK_TEMPLATE_NAME}" in lean4_df
+    assert re.search(r"^ARG ALK_TEMPLATE_NAME=alk-lean4-mathlib\s*$", lean4_df, re.MULTILINE) is not None
+    assert re.search(r"^ENV ALK_HOSTED_TEMPLATE_NAME=\$\{ALK_TEMPLATE_NAME\}\s*$", lean4_df, re.MULTILINE) is not None
     assert "/opt/alk/template-name" in lean4_df
 
     assert script.HOSTED_RUNTIME_ENV["ALK_HOSTED_TEMPLATE_NAME"] == "alk-hosted"
@@ -204,6 +222,52 @@ def test_p2n_pinned_sha256_assets_and_dockerfile_parity(script) -> None:
     assert "ENV ALK_DESIGNWORLD_FONTS_DIR=/opt/designworld-fonts" in hosted_df
     assert "/opt/designworld-fonts/licenses.json" in hosted_df
     assert "fc-cache -f /opt/designworld-fonts" in hosted_df
+
+    # P2-11: Structural verification that BOTH vendor fetch RUN blocks chain sha256sum -c -
+    # with `&&` (no `|| true`, no `;` bypass) and check every single downloaded file.
+    run_blocks = _parse_dockerfile_run_blocks(hosted_df)
+    wc_blocks = [
+        b for b in run_blocks if "curl " in b and "/opt/watercolour-vendor/p5.min.js" in b
+    ]
+    dw_blocks = [
+        b for b in run_blocks if "curl " in b and "/opt/designworld-fonts/inter/Inter-Variable.ttf" in b
+    ]
+    assert len(wc_blocks) == 1, f"expected 1 watercolour-vendor RUN block, got {len(wc_blocks)}"
+    assert len(dw_blocks) == 1, f"expected 1 designworld-fonts RUN block, got {len(dw_blocks)}"
+
+    for label, block, expected_pairs in (
+        (
+            "watercolour-vendor",
+            wc_blocks[0],
+            [
+                (spec["sha256"], f"/opt/watercolour-vendor/{name}")
+                for name, spec in script.WATERCOLOUR_VENDOR_ASSETS.items()
+            ],
+        ),
+        (
+            "designworld-fonts",
+            dw_blocks[0],
+            [
+                (spec["sha256"], f"/opt/designworld-fonts/{rel}")
+                for rel, spec in script.DESIGNWORLD_OFL_FONT_ASSETS.items()
+            ],
+        ),
+    ):
+        assert "|| true" not in block and "|| :" not in block, (
+            f"{label} RUN block must not swallow errors with || true"
+        )
+        m = re.search(
+            r"&&\s*printf\s+'%s\\n'\s+(?P<entries>.+?)\s*\|\s*sha256sum\s+-c\s+-\s*&&",
+            block,
+        )
+        assert m is not None, (
+            f"{label} RUN block must structurally chain `&& printf ... | sha256sum -c - &&`"
+        )
+        sha_section = m.group("entries")
+        for digest, dest_path in expected_pairs:
+            assert f"'{digest}  {dest_path}'" in sha_section, (
+                f"{label} sha256sum -c - section missing {digest}  {dest_path}"
+            )
 
 
 def test_zero_committed_font_or_watercolour_vendor_binaries() -> None:
@@ -336,7 +400,17 @@ def test_all_six_phase2_hosted_certification_checks_wired_and_accurate(script) -
     checks = dict(script._base_checks(catalog))
 
     assert "template-name-file" in checks
-    assert "/opt/alk/template-name" in checks["template-name-file"]
+    tn_cmd = checks["template-name-file"]
+    assert "/opt/alk/template-name" in tn_cmd
+    assert 'tr -d "\\r\\n" < /opt/alk/template-name' in tn_cmd
+    assert '"alk-hosted"' in tn_cmd
+
+    # P2-11: Verify certify_template actually calls _verify_agent_uid_distinct (not dead code)
+    import inspect
+
+    cert_src = inspect.getsource(script.certify_template)
+    assert re.search(r"^\s*_verify_agent_uid_distinct\(sandbox\)\s*$", cert_src, re.MULTILINE) is not None
+    assert '"agent-uid-distinct"' in cert_src
 
     # 1. watercolour-vendor-licenses
     assert "watercolour-vendor-licenses" in checks

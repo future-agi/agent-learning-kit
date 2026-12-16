@@ -16,8 +16,10 @@ from __future__ import annotations
 import io
 import math
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageDraw, ImageFont
+if TYPE_CHECKING:
+    from PIL import Image, ImageDraw, ImageFont
 
 from .geo_places import city_records, country_rings
 
@@ -46,6 +48,8 @@ _WHITE = (255, 255, 255)
 
 
 def _load_font(size: int) -> ImageFont.ImageFont:
+    from PIL import ImageFont
+
     try:
         return ImageFont.load_default(size=size)
     except TypeError:  # Older Pillow without size kwarg
@@ -421,6 +425,8 @@ def render_map(
         ``PIL.Image.Image`` of exact size ``(1020, 390)`` in RGB mode.
     """
     effective_truth = truth if (reveal_truth and truth is not None) else None
+    from PIL import Image, ImageDraw
+
     safe_span = max(0.02, min(85.0, float(span_deg)))
 
     pad = 12
@@ -604,6 +610,8 @@ def render_map_png(
     pin_labels: Sequence[str] | None = None,
 ) -> bytes:
     """Render the 1020x390 minimap and encode as deterministic metadata-stripped PNG bytes."""
+    from PIL import Image
+
     img = render_map(
         pins,
         focus=focus,

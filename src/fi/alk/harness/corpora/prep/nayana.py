@@ -22,9 +22,10 @@ import unicodedata
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image
+if TYPE_CHECKING:
+    from PIL import Image
 
 NAYANA_DOCUMENT_SPLIT_RULE = "document-split-v1"
 NAYANA_SOURCE_LICENSE = "cc-by-nc-4.0"
@@ -245,6 +246,8 @@ def derive_nayana_page_rows(
     height: int | None = None
 
     if not metadata_only:
+        from PIL import Image
+
         raw_image = _extract_image_bytes(row)
         if not isinstance(raw_image, bytes) or not raw_image:
             raise ValueError("Expected embedded image bytes in raw page row")
@@ -412,6 +415,8 @@ def derive_nayana_page_rows(
             ordered = ordered_regions(page_regions, rtl=rtl)
             masked_bytes: bytes | None = None
             if image is not None:
+                from PIL import Image
+
                 with Image.new("RGB", image.size, "white") as masked:
                     for reg in page_regions:
                         with image.crop(reg["bbox"]) as crop:

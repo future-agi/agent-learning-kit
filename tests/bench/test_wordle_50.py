@@ -370,13 +370,44 @@ def test_wordle_reward_shape_sealed_manifest_roundtrip_and_no_env_var(
 
 
 def test_wordle_50_reference_parity_all_tasks() -> None:
-    """All 50 bundled Wordle tasks pass reference parity."""
+    """All 50 bundled Wordle tasks + negative-control known failure pass reference parity."""
     runner = StatefulGameRunner(benchmark_id="wordle")
     try:
         parity = runner.run_reference_parity()
-        assert parity["total"] == 50
-        assert parity["matched"] == 50
+        assert parity["total"] == 51  # 50 gold pass rows + 1 known_failure negative-control row
+        assert parity["matched"] == 51
+        assert parity["known_failures"] == 1
+        assert parity["known_failure_task"] == "wordle-050"
+        assert parity["known_failure_matched"] is True
         assert parity["is_matched"] is True
         assert parity["passed"] is True
     finally:
         runner.close()
+
+
+def test_wordle_hosted_verify_benchmark_parity_and_seal() -> None:
+    """G3-P1-3: verify_benchmark_parity('wordle') and seal_public_benchmark_release('wordle') pass end-to-end."""
+    from fi.alk.bench.public_benchmarks import (
+        seal_public_benchmark_release,
+        verify_benchmark_parity,
+    )
+
+    parity = verify_benchmark_parity("wordle")
+    assert parity.benchmark_id == "wordle"
+    assert parity.is_matched is True
+    assert parity.matched == parity.total
+    assert parity.known_failures >= 1
+    assert parity.known_failure_matched is True
+    assert any(
+        r.known_failure and r.upstream == "fail" and r.hosted == "fail" and r.match
+        for r in parity.rows
+    )
+
+    release = seal_public_benchmark_release("wordle", parity_report=parity)
+    assert release.is_locked is True
+    assert release.benchmark_id == "wordle"
+    assert release.license == "Apache-2.0"
+    assert release.splits.test == 10
+    assert release.parity_summary.is_matched is True
+    assert release.parity_summary.known_failures >= 1
+    assert release.parity_summary.known_failure_matched is True

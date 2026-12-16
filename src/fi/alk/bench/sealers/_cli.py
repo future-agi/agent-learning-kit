@@ -61,6 +61,7 @@ def _cmd_seal_all(args: argparse.Namespace) -> int:
         hosted=not bool(args.byo),
         bucket=args.bucket,
         prefix=args.prefix,
+        image_manifest=args.image_manifest,
     )
     summary = {
         "out_dir": result["out_dir"],
@@ -80,9 +81,15 @@ def _cmd_seal_all(args: argparse.Namespace) -> int:
 
 def _cmd_verify_seal(args: argparse.Namespace) -> int:
     hosted = not bool(args.byo)
+    allow_offline = bool(args.allow_offline_fixtures)
     if args.all:
         dist_path = Path(args.dist or ".").expanduser().resolve()
-        report = verify_all_bundles(dist_path, hosted=hosted, write_report=True)
+        report = verify_all_bundles(
+            dist_path,
+            hosted=hosted,
+            write_report=True,
+            allow_offline_fixtures=allow_offline,
+        )
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["ok"] else 1
 
@@ -104,7 +111,12 @@ def _cmd_verify_seal(args: argparse.Namespace) -> int:
                 catalog_entry = entry
                 break
 
-    res = verify_sealed_bundle(bundle_path, hosted=hosted, catalog_entry=catalog_entry)
+    res = verify_sealed_bundle(
+        bundle_path,
+        hosted=hosted,
+        catalog_entry=catalog_entry,
+        allow_offline_fixtures=allow_offline,
+    )
     print(json.dumps(res.to_dict(), indent=2, sort_keys=True))
     return 0 if res.ok else 1
 
@@ -155,6 +167,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeatable <bundle_name>=<path> mapping for external raw data directories.",
     )
     p_seal.add_argument(
+        "--image-manifest",
+        default=None,
+        help=(
+            "Path to a certified template release JSON or task-image-map.v1 file "
+            "(required for image-backed bundles such as openai_math_lean unless --offline-fixtures)."
+        ),
+    )
+    p_seal.add_argument(
         "--bucket",
         default=DEFAULT_GCS_BUCKET,
         help=f"Target GCS staging bucket URI for upload manifest (default: {DEFAULT_GCS_BUCKET}).",
@@ -189,6 +209,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--byo",
         action="store_true",
         help="Verify in BYO mode (allows non-commercial CC-BY-NC-4.0).",
+    )
+    p_verify.add_argument(
+        "--allow-offline-fixtures",
+        action="store_true",
+        default=False,
+        help="Allow offline synthetic fixture bundles during --hosted smoke verification ONLY (default: False).",
     )
     p_verify.set_defaults(func=_cmd_verify_seal)
 

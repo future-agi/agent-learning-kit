@@ -5,7 +5,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +70,7 @@ REQUIRED_CATALOG_ENTRY_KEYS: frozenset[str] = frozenset(
         "commercial_use",
         "hosted_allowed",
         "sealed",
+        "offline_fixture_used",
         "license_text_sha256",
         "attribution",
         "evaluation_only",
@@ -88,6 +92,25 @@ REQUIRED_CATALOG_ENTRY_KEYS: frozenset[str] = frozenset(
         "sealed_at",
     }
 )
+
+
+def test_sealers_module_imports_cleanly_without_pil_pyarrow_or_rdkit() -> None:
+    """G3-P1-4: importing fi.alk.bench.sealers must succeed without PIL, pyarrow, or rdkit."""
+    code = (
+        "import sys; "
+        "sys.modules['PIL'] = None; "
+        "sys.modules['pyarrow'] = None; "
+        "sys.modules['rdkit'] = None; "
+        "import fi.alk.bench.sealers as s; "
+        "assert len(s.HOSTED_BUNDLES) == 15 and len(s.BYO_ONLY_BUNDLES) == 4"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
 
 
 def test_registry_covers_exact_15_hosted_and_4_byo_only_bundles() -> None:
@@ -194,6 +217,10 @@ def test_manifest_only_records_zero_backed_tasks_and_never_fakes_counts(tmp_path
 def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    pytest.importorskip("PIL")
+    pytest.importorskip("pyarrow")
+    pytest.importorskip("rdkit")
+
     # Ensure ZERO cloud upload subprocess calls ever happen during sealing / manifest generation
     real_run = subprocess.run
 
@@ -247,6 +274,7 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
     for name, (tr, va, te) in expected_full_counts.items():
         entry = by_name[name]
         assert entry["sealed"] is True
+        assert entry["offline_fixture_used"] is False
         assert entry["commercial_use"] is True
         assert entry["split_counts"] == {"train": tr, "validation": va, "test": te}
         assert entry["backed_task_count"] == tr + va + te
@@ -256,6 +284,7 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
     for ext_name in ("fleurs_asr", "sarvam_indic_ocr", "street_geolocation", "smoldataenvs", "retro_env", "portsim_barcelona", "openai_math_lean"):
         entry = by_name[ext_name]
         assert entry["sealed"] is True
+        assert entry["offline_fixture_used"] is True
         assert 0 < entry["backed_task_count"] < entry["upstream_total_tasks"]
         assert sum(entry["split_counts"].values()) == entry["backed_task_count"]
 
@@ -281,12 +310,18 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
         assert suite.corpus.license.commercial_use is True
         assert len(blind) > 0
 
-    # Image-backed Lean 4 bundle has digest-pinned image_map.json
-    lean_map = load_image_map(dist_dir / "openai_math_lean" / "environment" / "image_map.json")
-    assert len(lean_map) == 1
+    # Image-backed Lean 4 bundle in offline fixture mode NEVER fabricates a digest or certified_at
+    lean_map_path = dist_dir / "openai_math_lean" / "environment" / "image_map.json"
+    lean_map_raw = json.loads(lean_map_path.read_text(encoding="utf-8"))
+    assert lean_map_raw["image_certified"] is False
+    assert lean_map_raw["certified_at"] is None
+    assert load_image_map(lean_map_path) == {}
 
-    # UPSTREAM_LICENSE present where required
-    assert (dist_dir / "smoldataenvs" / "UPSTREAM_LICENSE").is_file()
+    # UPSTREAM_LICENSE present where required; smoldataenvs uses FULL canonical MIT text (P2-4)
+    smol_lic = (dist_dir / "smoldataenvs" / "UPSTREAM_LICENSE").read_text(encoding="utf-8")
+    assert smol_lic == SPDX_TEXTS["MIT"].decode("utf-8").rstrip() + "\n"
+    assert "Copyright (c)" in smol_lic
+    assert 'THE SOFTWARE IS PROVIDED "AS IS"' in smol_lic
     assert (dist_dir / "sarvam_indic_ocr" / "UPSTREAM_LICENSE").is_file()
 
     # 2. Inspect gcs_upload_manifest.json (exact sha256 + bytes + one_command, executed=False)
@@ -312,9 +347,38 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
         seen_bytes += len(raw)
     assert gcs_manifest["total_bytes"] == seen_bytes
 
-    # 3. Verify all 15 hosted bundles via CLI `alk bench verify-seal --all --dist ... --hosted`
-    rc_verify = alk_cli.main(
+    # 3a. Strict --hosted verification WITHOUT --allow-offline-fixtures MUST refuse fixture bundles (G3-P1-5)
+    rc_strict = alk_cli.main(
         ["bench", "verify-seal", "--all", "--dist", str(dist_dir), "--hosted"]
+    )
+    assert rc_strict == 1
+    strict_report = json.loads(capsys.readouterr().out)
+    assert strict_report["ok"] is False
+    expected_fixture_bundles = {
+        "fleurs_asr",
+        "sarvam_indic_ocr",
+        "street_geolocation",
+        "smoldataenvs",
+        "retro_env",
+        "portsim_barcelona",
+        "openai_math_lean",
+    }
+    assert expected_fixture_bundles.issubset(set(strict_report["failed_bundles"]))
+    for row in strict_report["results"]:
+        if row["name"] in expected_fixture_bundles:
+            assert any("offline_fixture_not_allowed_for_hosted" in e for e in row["errors"])
+
+    # 3b. Verify all 15 hosted bundles via CLI with explicit --allow-offline-fixtures (smoke mode)
+    rc_verify = alk_cli.main(
+        [
+            "bench",
+            "verify-seal",
+            "--all",
+            "--dist",
+            str(dist_dir),
+            "--hosted",
+            "--allow-offline-fixtures",
+        ]
     )
     assert rc_verify == 0
     report_cli = json.loads(capsys.readouterr().out)
@@ -326,7 +390,7 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
     assert set(report_cli["byo_only_verified"]) == set(EXPECTED_BYO_ONLY_BUNDLES)
     assert (dist_dir / "sealing_verification_report.json").is_file()
 
-    # Single-bundle CLI verify also passes
+    # Single-bundle CLI verify on self-contained wordle passes WITHOUT --allow-offline-fixtures
     rc_single = alk_cli.main(
         ["bench", "verify-seal", "--bundle", str(dist_dir / "wordle"), "--hosted"]
     )
@@ -334,6 +398,7 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
     single_res = json.loads(capsys.readouterr().out)
     assert single_res["ok"] is True
     assert single_res["backed_task_count"] == 50
+    assert single_res["offline_fixture_used"] is False
 
 
 def test_verify_seal_detects_tampered_byte_bogus_spdx_and_count_mismatch(
@@ -413,6 +478,7 @@ def test_verify_seal_detects_tampered_byte_bogus_spdx_and_count_mismatch(
 def test_cli_seal_retro_wiring_on_synthetic_snapshot(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    pytest.importorskip("rdkit")
     snap = tmp_path / "retro_snap"
     (snap / "library").mkdir(parents=True)
     (snap / "stocks").mkdir(parents=True)
@@ -510,3 +576,257 @@ def test_cli_seal_retro_wiring_on_synthetic_snapshot(
     assert payload["license"] == "CC-BY-4.0"
     assert (out_retro / "ATTRIBUTION.md").is_file()
     assert (out_retro / "manifest.sha256").is_file()
+
+
+@pytest.mark.parametrize(
+    "bundle_name",
+    ("smoldataenvs", "openai_math_lean", "portsim_barcelona", "fleurs_asr"),
+)
+def test_mistyped_raw_dir_fails_loudly_never_falls_back_to_fixtures(
+    bundle_name: str, tmp_path: Path
+) -> None:
+    """G3-P1-5: a non-existent --raw-dir must raise sealer_raw_dir_missing, never emit fixtures."""
+    bogus_dir = tmp_path / "does_not_exist"
+    with pytest.raises(BenchError, match="sealer_raw_dir_missing"):
+        seal_bundle(
+            bundle_name,
+            tmp_path / "out" / bundle_name,
+            hosted=True,
+            raw_dir=bogus_dir,
+            offline_fixtures=True,
+        )
+    with pytest.raises(BenchError, match="sealer_raw_dir_missing"):
+        seal_all_bundles(
+            tmp_path / "dist",
+            bundles=[bundle_name],
+            hosted=True,
+            raw_dirs={bundle_name: bogus_dir},
+            offline_fixtures=True,
+        )
+
+
+def test_openai_math_lean_requires_certified_image_manifest_and_honors_it(
+    tmp_path: Path,
+) -> None:
+    """G3-P1-5: openai_math_lean never fabricates digests/certified_at; real --image-manifest certifies it."""
+    raw_dir = tmp_path / "lean_raw"
+    (raw_dir / "challenge-a").mkdir(parents=True)
+    (raw_dir / "challenge-a" / "task.toml").write_text('name = "challenge-a"\n', encoding="utf-8")
+    (raw_dir / "challenge-b").mkdir(parents=True)
+    (raw_dir / "challenge-b" / "task.toml").write_text('name = "challenge-b"\n', encoding="utf-8")
+
+    # Without --image-manifest and without --offline-fixtures -> refused
+    with pytest.raises(BenchError, match="sealer_image_manifest_required"):
+        seal_bundle(
+            "openai_math_lean",
+            tmp_path / "dist_no_manifest" / "openai_math_lean",
+            hosted=True,
+            raw_dir=raw_dir,
+            offline_fixtures=False,
+        )
+
+    # With a real certified template release JSON -> image_certified=True, exact certified_at preserved
+    cert_ts = "2026-12-16T18:30:00Z"
+    real_digest = "sha256:" + ("ab" * 32)
+    img_manifest = tmp_path / "lean4_certified.json"
+    img_manifest.write_text(
+        json.dumps(
+            {
+                "image_reference": f"futureagi/alk-lean4-mathlib@{real_digest}",
+                "template_name": "alk-lean4-mathlib",
+                "template_build_id": "bld-lean4-certified-001",
+                "certified_at": cert_ts,
+                "alk_commit": "0123456789abcdef0123456789abcdef01234567",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    dist_cert = tmp_path / "dist_cert"
+    res = seal_all_bundles(
+        dist_cert,
+        bundles=["openai_math_lean"],
+        hosted=True,
+        raw_dirs={"openai_math_lean": raw_dir},
+        image_manifest=img_manifest,
+        sealed_at="2026-12-16T20:00:00Z",
+    )
+    entry = next(e for e in res["catalog"]["bundles"] if e["name"] == "openai_math_lean")
+    assert entry["sealed"] is True
+    assert entry["offline_fixture_used"] is False
+    assert entry["backed_task_count"] == 2
+
+    img_map_doc = json.loads(
+        (dist_cert / "openai_math_lean" / "environment" / "image_map.json").read_text(encoding="utf-8")
+    )
+    assert img_map_doc["image_certified"] is True
+    assert img_map_doc["certified_at"] == cert_ts  # NOT overwritten with sealed_at!
+    assert f"futureagi/alk-lean4-mathlib@{real_digest}" in img_map_doc["images"]
+
+    # Passes strict verify-seal --hosted WITHOUT --allow-offline-fixtures!
+    v = verify_sealed_bundle(
+        dist_cert / "openai_math_lean",
+        hosted=True,
+        catalog_entry=entry,
+        allow_offline_fixtures=False,
+    )
+    assert v.ok is True, v.errors
+
+
+def test_portsim_barcelona_honors_raw_dir_csv_via_berth_solver(tmp_path: Path) -> None:
+    """P2-13: portsim_barcelona loads real Barcelona CSV from --raw-dir and marks offline_fixture_used=False."""
+    raw_dir = tmp_path / "bcn_csv"
+    raw_dir.mkdir()
+    csv_text = (
+        "call,quay,ship,imo,length_m,beam_m,draught_m,sections,eta_utc,etd_utc,from_port,to_port,ship_type,agent\n"
+        "C001,36A,MSC ALPHA,9000001,290,40,12.5,4-10,2024-01-02T08:00:00Z,2024-01-02T20:00:00Z,VAL,GEN,container,MSC\n"
+        "C002,36A,MAERSK BETA,9000002,220,32,11.0,12-17,2024-02-01T06:00:00Z,2024-02-01T18:00:00Z,ALG,MAR,container,MAERSK\n"
+    )
+    (raw_dir / "barcelona_2024.csv").write_text(csv_text, encoding="utf-8")
+
+    dist_dir = tmp_path / "dist_portsim"
+    res = seal_all_bundles(
+        dist_dir,
+        bundles=["portsim_barcelona"],
+        hosted=True,
+        raw_dirs={"portsim_barcelona": raw_dir},
+    )
+    entry = next(e for e in res["catalog"]["bundles"] if e["name"] == "portsim_barcelona")
+    assert entry["sealed"] is True
+    assert entry["offline_fixture_used"] is False
+    assert entry["backed_task_count"] == 2  # week 1 (train) + week 5 (held-out eval -> test)
+    assert entry["split_counts"] == {"train": 1, "validation": 0, "test": 1}
+
+    v = verify_sealed_bundle(
+        dist_dir / "portsim_barcelona",
+        hosted=True,
+        catalog_entry=entry,
+        allow_offline_fixtures=False,
+    )
+    assert v.ok is True, v.errors
+
+
+def test_verify_seal_catches_consistent_count_tamper_spdx_relabel_and_duplicate_manifest(
+    tmp_path: Path,
+) -> None:
+    """P2-2: independent anchors defeat consistent count inflation, SPDX relabelling, and duplicate manifest lines."""
+    dist_dir = tmp_path / "dist_tamper"
+    res = seal_all_bundles(dist_dir, bundles=["wordle"], hosted=True)
+    wordle_dir = dist_dir / "wordle"
+    orig_entry = next(e for e in res["catalog"]["bundles"] if e["name"] == "wordle")
+
+    # 1. Consistent tamper inflating wordle 50 -> 4010 across suite.json, corpus.json, manifest, AND catalog
+    suite_path = wordle_dir / "suite" / "suite.json"
+    orig_suite_bytes = suite_path.read_bytes()
+    suite_doc = json.loads(orig_suite_bytes.decode("utf-8"))
+    suite_doc["backed_task_count"] = 4010
+    suite_doc["split_counts"] = {"train": 4000, "validation": 0, "test": 10}
+    suite_path.write_text(json.dumps(suite_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _, new_manifest_sha = _write_manifest_sha256(wordle_dir)
+    inflated_cat = dict(
+        orig_entry,
+        backed_task_count=4010,
+        split_counts={"train": 4000, "validation": 0, "test": 10},
+        manifest_sha256=new_manifest_sha,
+    )
+    tamper_res = verify_sealed_bundle(wordle_dir, hosted=True, catalog_entry=inflated_cat)
+    assert tamper_res.ok is False
+    assert tamper_res.checks["suite_integrity"] is False
+    assert any("independent task recount mismatch" in e for e in tamper_res.errors)
+
+    # Restore suite.json
+    suite_path.write_bytes(orig_suite_bytes)
+    _write_manifest_sha256(wordle_dir)
+
+    # 2. Consistent SPDX relabelling of wordle (Apache-2.0 -> CC-BY-SA-4.0 with real CC-BY-SA-4.0 hash)
+    relabeled_doc = json.loads(orig_suite_bytes.decode("utf-8"))
+    relabeled_doc["license"]["spdx"] = "CC-BY-SA-4.0"
+    relabeled_doc["license"]["text_sha256"] = license_text_sha256("CC-BY-SA-4.0")
+    suite_path.write_text(
+        json.dumps(relabeled_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    _, relabel_manifest_sha = _write_manifest_sha256(wordle_dir)
+    relabeled_cat = dict(
+        orig_entry,
+        spdx="CC-BY-SA-4.0",
+        license_text_sha256=license_text_sha256("CC-BY-SA-4.0"),
+        manifest_sha256=relabel_manifest_sha,
+    )
+    relabel_res = verify_sealed_bundle(wordle_dir, hosted=True, catalog_entry=relabeled_cat)
+    assert relabel_res.ok is False
+    assert relabel_res.checks["license_spdx"] is False
+    assert any("canonical registry" in e for e in relabel_res.errors)
+
+    # Restore clean wordle
+    suite_path.write_bytes(orig_suite_bytes)
+    _write_manifest_sha256(wordle_dir)
+
+    # 3. Duplicate path line in manifest.sha256 (bogus first hash + real second hash) -> MUST fail
+    manifest_path = wordle_dir / "manifest.sha256"
+    orig_manifest_text = manifest_path.read_text(encoding="utf-8")
+    first_line = orig_manifest_text.splitlines()[0]
+    first_rel = first_line.split("  ", 1)[1]
+    dup_manifest = f"{'0' * 64}  {first_rel}\n" + orig_manifest_text
+    manifest_path.write_text(dup_manifest, encoding="utf-8")
+    dup_res = verify_sealed_bundle(wordle_dir, hosted=True)
+    assert dup_res.ok is False
+    assert dup_res.checks["manifest_sha256"] is False
+    assert any("duplicate path entry" in e for e in dup_res.errors)
+
+
+def test_verify_all_bundles_catches_missing_sealed_dir_unexpected_dir_and_missing_dist(
+    tmp_path: Path,
+) -> None:
+    """P2-2: verify_all_bundles fails on deleted sealed dir, uncatalogued dir, and handles missing dist cleanly."""
+    # 1. Missing dist/ returns clean error report (no FileNotFoundError traceback)
+    missing_report = verify_all_bundles(tmp_path / "nonexistent_dist", hosted=True, write_report=True)
+    assert missing_report["ok"] is False
+    assert any("does not exist" in e for e in missing_report["global_errors"])
+
+    # 2. Unexpected uncatalogued directory under dist/ -> fails
+    dist_dir = tmp_path / "dist_dirs"
+    seal_all_bundles(dist_dir, bundles=["wordle", "desktop_cua"], hosted=True)
+    assert verify_all_bundles(dist_dir, hosted=True)["ok"] is True
+
+    stray_dir = dist_dir / "rogue_bundle"
+    stray_dir.mkdir()
+    (stray_dir / "junk.txt").write_text("hi\n", encoding="utf-8")
+    stray_report = verify_all_bundles(dist_dir, hosted=True)
+    assert stray_report["ok"] is False
+    assert any("unexpected uncatalogued directory" in e for e in stray_report["global_errors"])
+    shutil.rmtree(stray_dir)
+
+    # 3. Deleting a sealed=True bundle directory -> fails
+    shutil.rmtree(dist_dir / "desktop_cua")
+    deleted_report = verify_all_bundles(dist_dir, hosted=True)
+    assert deleted_report["ok"] is False
+    assert any("sealed bundle directory missing on disk" in e for e in deleted_report["global_errors"])
+
+
+def test_gcs_upload_manifest_excludes_stray_files_and_quotes_paths(tmp_path: Path) -> None:
+    """P2-3: pre-existing .env and notes/private.txt are NEVER staged; one_command quotes paths safely."""
+    dist_dir = tmp_path / "dist with spaces"
+    dist_dir.mkdir(parents=True)
+    (dist_dir / ".env").write_text("SECRET_KEY=do-not-upload\n", encoding="utf-8")
+    (dist_dir / "notes").mkdir()
+    (dist_dir / "notes" / "private.txt").write_text("private notes\n", encoding="utf-8")
+
+    res = seal_all_bundles(dist_dir, bundles=["wordle"], hosted=True)
+    gcs = res["gcs_upload_manifest"]
+    staged_paths = {obj["local_path"] for obj in gcs["objects"]}
+
+    assert ".env" not in staged_paths
+    assert "notes/private.txt" not in staged_paths
+    assert not any(p.startswith("notes/") for p in staged_paths)
+    assert "catalog_manifest.json" in staged_paths
+    assert "wordle/manifest.sha256" in staged_paths
+
+    # one_command must quote spaces and must NOT glob root/*
+    one_cmd = gcs["one_command"]
+    assert "/*" not in one_cmd
+    tokens = shlex.split(one_cmd)
+    assert tokens[:4] == ["gcloud", "storage", "cp", "--recursive"]
+    assert str(dist_dir / "wordle") in tokens
+    assert str(dist_dir / "catalog_manifest.json") in tokens
+    assert str(dist_dir / ".env") not in tokens
