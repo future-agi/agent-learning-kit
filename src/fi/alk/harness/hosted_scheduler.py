@@ -4955,7 +4955,7 @@ class HostedScheduler:
             | lacking_evidence,
         )
         if not decision.graded:
-            ungraded_message = decision.failure_detail or ""
+            ungraded_message = decision.operator_detail or decision.failure_detail or ""
             ungraded_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
                 ungraded_message = append_egress_blocked_note(
