@@ -1594,3 +1594,10 @@ def test_rewards_reason_sets_match_harness_constants() -> None:
 
     assert _DROP_REASONS == frozenset({BASELINE_UNREADABLE, COMPUTATION_FAILED})
     assert _INVALID_REASONS == frozenset({NOT_SUPPORTED, TRAIN_ONLY, SCORE_INVALID})
+
+
+def test_trainer_weighted_reward_id_matches_harness_definition() -> None:
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION
+    from fi.alk.trainer import WEIGHTED_REWARD_V1
+
+    assert WEIGHTED_REWARD_V1 == WEIGHTED_REWARD_DEFINITION
