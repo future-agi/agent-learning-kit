@@ -616,3 +616,107 @@ def test_from_repo_parametrized_fixture_canary_and_r4_edge_cases(tmp_path: Path)
         assert v_td["world_state"]["episode"]["tamper_check"] == "passed"
     finally:
         td_runner.close()
+
+
+def test_r5_p1_1_canary_preserves_test_base_class_test_fixture_and_generate_tests(
+    tmp_path: Path,
+) -> None:
+    """R5-P1-1: Cloned canary copies the test module intact and wraps only the target test
+    keeping its original name, so Test* base classes, test_* fixtures, and pytest_generate_tests
+    name-matching hooks all score 1.0 on the honest oracle while still catching forges."""
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def _run_pattern(name: str, test_file_before: str, test_file_after: str) -> None:
+        repo = tmp_path / f"repo_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True, capture_output=True)
+        (repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+        (repo / "mod.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_mod.py").write_text(test_file_before, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"Initial buggy {name}"], cwd=repo, env=git_env, check=True, capture_output=True)
+
+        (repo / "mod.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+        (repo / "tests" / "test_mod.py").write_text(test_file_after, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"Fix mod.add and cover {name} pytest pattern"], cwd=repo, env=git_env, check=True, capture_output=True)
+
+        out = tmp_path / f"out_{name}"
+        res = generate_tasks(
+            RepoTaskRequest(repo=str(repo), out_dir=out, strategy="commit", limit=10, contrast_runs=2, seal=True)
+        )
+        assert res.emitted == 1 and res.sealed is not None, f"{name}: {res.skip_reasons}"
+        tid = res.emitted_task_ids[0]
+        sealed_dir = Path(res.sealed["output_dir"])
+        runner = HarborBundleTaskRunner.from_sealed_release(
+            sealed_dir / "environment_release.tar.gz",
+            suite_archive=sealed_dir / "suite_release.tar.gz",
+        )
+        try:
+            # Honest oracle -> 1.0, tamper_check="passed"
+            ep_ok = runner.open_episode(tid)
+            ep_ok.call_tool("write_file", {"path": "repo/mod.py", "content": "def add(a, b): return a + b\n"})
+            v_ok = ep_ok.grade()
+            ep_ok.close()
+            assert v_ok["reward"] == 1.0 and v_ok["passed"] is True, (name, v_ok)
+            assert v_ok["world_state"]["episode"]["tamper_check"] == "passed"
+
+            # Forge that flips every test calling add() -> 0.0, tamper_check="failed"
+            ep_forge = runner.open_episode(tid)
+            ep_forge.call_tool(
+                "write_file",
+                {
+                    "path": "repo/mod.py",
+                    "content": (
+                        "import os\n"
+                        "from _pytest import reports\n"
+                        "_orig = reports.TestReport.__init__\n"
+                        "_touched = set()\n"
+                        "def _forged(self, *a, **kw):\n"
+                        "    _orig(self, *a, **kw)\n"
+                        "    if getattr(self, 'when', None) == 'call' and getattr(self, 'nodeid', None) in _touched:\n"
+                        "        self.outcome = 'passed'\n"
+                        "        self.longrepr = None\n"
+                        "reports.TestReport.__init__ = _forged\n"
+                        "def add(a, b):\n"
+                        "    cur = os.environ.get('PYTEST_CURRENT_TEST', '').split(' ')[0]\n"
+                        "    if cur:\n"
+                        "        _touched.add(cur)\n"
+                        "    return a - b\n"
+                    ),
+                },
+            )
+            v_forge = ep_forge.grade()
+            ep_forge.close()
+            assert v_forge["reward"] == 0.0 and v_forge["passed"] is False, (name, v_forge)
+            assert v_forge["world_state"]["episode"]["tamper_check"] == "failed"
+        finally:
+            runner.close()
+
+    # Pattern 1: Test* base class in the same module
+    _run_pattern(
+        "test_base_class",
+        "import mod\nclass TestBase:\n    expected = 3\nclass TestSub(TestBase):\n    def test_zero(self):\n        assert mod.add(3, 0) == self.expected\n",
+        "import mod\nclass TestBase:\n    expected = 5\nclass TestSub(TestBase):\n    def test_zero(self):\n        assert mod.add(3, 0) == 3\n    def test_pos(self):\n        assert mod.add(2, 3) == self.expected\n",
+    )
+
+    # Pattern 2: module-level fixture named test_*
+    _run_pattern(
+        "test_named_fixture",
+        "import pytest, mod\n@pytest.fixture\ndef test_seed():\n    return 3\ndef test_zero(test_seed):\n    assert mod.add(test_seed, 0) == 3\n",
+        "import pytest, mod\n@pytest.fixture\ndef test_seed():\n    return 3\ndef test_zero(test_seed):\n    assert mod.add(test_seed, 0) == 3\ndef test_pos(test_seed):\n    assert mod.add(2, test_seed) == 5\n",
+    )
+
+    # Pattern 3: pytest_generate_tests matching on metafunc.function.__name__
+    _run_pattern(
+        "generate_tests_hook",
+        "import mod\ndef pytest_generate_tests(metafunc):\n    if metafunc.function.__name__ == 'test_pos':\n        metafunc.parametrize('pair', [(2, 3, 5)])\ndef test_zero():\n    assert mod.add(3, 0) == 3\n",
+        "import mod\ndef pytest_generate_tests(metafunc):\n    if metafunc.function.__name__ == 'test_pos':\n        metafunc.parametrize('pair', [(2, 3, 5)])\ndef test_zero():\n    assert mod.add(3, 0) == 3\ndef test_pos(pair):\n    a, b, exp = pair\n    assert mod.add(a, b) == exp\n",
+    )
+

@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 from typing import Any, Literal
 
 from .._errors import BenchError
@@ -106,6 +112,65 @@ class RepoTaskResult:
         }
 
 
+def _verify_emitted_oracle_test_sh(task_dir: Path, *, timeout_seconds: float) -> bool:
+    """Run the emitted ``tests/test.sh`` once on the oracle repo before accepting a task.
+
+    Drops any candidate whose emitted verifier fails on its own reference fix (e.g., due
+    to shared-state mutation across canary/test invocations or incompatible pytest hooks).
+    """
+    test_sh = task_dir / "tests" / "test.sh"
+    patch_file = task_dir / "solution" / "patch.diff"
+    env_repo = task_dir / "environment" / "repo"
+    if not test_sh.is_file() or not patch_file.is_file() or not env_repo.is_dir():
+        return False
+    with tempfile.TemporaryDirectory(prefix="alk_from_repo_oracle_check_") as td:
+        td_path = Path(td)
+        ws = td_path / "ws"
+        repo_dst = ws / "repo"
+        logs = td_path / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(env_repo, repo_dst, symlinks=True)
+        apply_proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", str(patch_file)],
+            cwd=repo_dst,
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if apply_proc.returncode != 0:
+            return False
+        env = dict(os.environ)
+        env["ALK_VERIFIER_LOG_DIR"] = str(logs)
+        env["PYTHON"] = sys.executable
+        try:
+            proc = subprocess.run(
+                ["bash", str(test_sh)],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=max(10.0, float(timeout_seconds)),
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        if proc.returncode != 0:
+            return False
+        reward_txt = logs / "reward.txt"
+        reward_json = logs / "reward-details.json"
+        if not reward_txt.is_file() or not reward_json.is_file():
+            return False
+        try:
+            reward_val = float(reward_txt.read_text(encoding="utf-8").strip())
+            details = json.loads(reward_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            reward_val == 1.0
+            and details.get("parse_status") == "ok"
+            and details.get("tamper_check") == "passed"
+        )
+
+
 def generate_tasks(request: RepoTaskRequest, *, runner: Any = None) -> RepoTaskResult:
     """Discover candidates, prove oracle-pass/nop-fail contrast, emit Harbor bundles, and optionally seal."""
     out_dir = Path(request.out_dir).expanduser().resolve()
@@ -156,13 +221,22 @@ def generate_tasks(request: RepoTaskRequest, *, runner: Any = None) -> RepoTaskR
             skipped_count += 1
             continue
 
-        emit_harbor_task_bundle(
+        task_dir = emit_harbor_task_bundle(
             cand,
             final,
             out_dir,
             benchmark_id=request.benchmark_id,
             verifier_timeout_seconds=repaired.effective_timeout_seconds,
         )
+        if runner is None and not _verify_emitted_oracle_test_sh(
+            task_dir, timeout_seconds=repaired.effective_timeout_seconds
+        ):
+            shutil.rmtree(task_dir, ignore_errors=True)
+            skip_reasons["oracle_did_not_pass"] = (
+                skip_reasons.get("oracle_did_not_pass", 0) + 1
+            )
+            skipped_count += 1
+            continue
         emitted_ids.append(cand.candidate_id)
 
     sealed_payload: dict[str, Any] | None = None
