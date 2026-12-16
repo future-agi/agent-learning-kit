@@ -13559,6 +13559,49 @@ def test_native_node_admits_npm_pnpm_yarn_pinned_and_unpinned(
     assert not process.build_environment
 
 
+def test_native_node_pnpm_plan_disables_verify_deps_before_run(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    pnpm_repo = tmp_path / "pnpm_repo"
+    pnpm_repo.mkdir()
+    (pnpm_repo / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "react-agent-js",
+                "packageManager": "pnpm@11.3.0",
+                "scripts": {"start": "node server.js"},
+            }
+        )
+    )
+    (pnpm_repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (pnpm_repo / "server.js").write_text(_NODE_CHAT_SERVER)
+
+    kwargs = _node_plan_kwargs(pnpm_repo)
+    kwargs["run_override"] = ["pnpm", "start"]
+    process = _plan_source_process(pnpm_repo, **kwargs)
+    assert process.environment["pnpm_config_verify_deps_before_run"] == "false"
+    assert process.environment["npm_config_verify_deps_before_run"] == "false"
+    assert process.run_command[-4:] == ["corepack", "pnpm", "run", "start"]
+
+    # Caller-provided overrides are preserved via setdefault.
+    override_kwargs = _node_plan_kwargs(pnpm_repo)
+    override_kwargs["run_override"] = ["pnpm", "start"]
+    override_kwargs["environment"] = {"pnpm_config_verify_deps_before_run": "warn"}
+    overridden = _plan_source_process(pnpm_repo, **override_kwargs)
+    assert overridden.environment["pnpm_config_verify_deps_before_run"] == "warn"
+    assert overridden.environment["npm_config_verify_deps_before_run"] == "false"
+
+    # Non-pnpm (npm) projects do not receive pnpm-only env defaults.
+    npm_repo = tmp_path / "npm_repo"
+    npm_repo.mkdir()
+    (npm_repo / "package.json").write_text(json.dumps({"name": "npm-app"}))
+    (npm_repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
+    (npm_repo / "server.js").write_text(_NODE_CHAT_SERVER)
+    npm_process = _plan_source_process(npm_repo, **_node_plan_kwargs(npm_repo))
+    assert "pnpm_config_verify_deps_before_run" not in npm_process.environment
+    assert "npm_config_verify_deps_before_run" not in npm_process.environment
+
+
 def test_native_node_unpinned_yarn_berry_lock_is_refused(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 

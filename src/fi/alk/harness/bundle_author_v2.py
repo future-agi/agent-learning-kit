@@ -3310,6 +3310,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     if lock_manager == "pnpm":
         node_env.setdefault("npm_config_manage_package_manager_versions", "false")
         node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
+        node_env.setdefault("pnpm_config_verify_deps_before_run", "false")
+        node_env.setdefault("npm_config_verify_deps_before_run", "false")
         node_env.setdefault("COREPACK_ENABLE_STRICT", "0")
         node_env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
     workspace_build_steps: list[list[str]] = []
