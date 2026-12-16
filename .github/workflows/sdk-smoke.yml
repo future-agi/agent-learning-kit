@@ -829,7 +829,8 @@ jobs:
               tests/bench/test_retro_c10.py \
               tests/test_pydantic_floor.py \
               tests/test_hosted_runner.py \
-              tests/test_rw1_decision_score.py
+              tests/test_rw1_decision_score.py \
+              tests/test_e2b_template_phase2.py
             echo "::endgroup::"
           done
 
@@ -1165,6 +1166,7 @@ jobs:
             tests/bench/test_lean_harbor.py \
             tests/bench/test_notebook_cells.py \
             tests/bench/test_wordle_50.py \
+            tests/bench/test_sealers.py \
             tests/bench/test_harbor_notice_coverage.py \
             tests/test_harbor_contrast_matrix.py \
             tests/harness/test_track_b_cli_harness.py \
