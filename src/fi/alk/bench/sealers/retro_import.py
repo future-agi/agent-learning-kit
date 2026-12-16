@@ -401,26 +401,67 @@ def validate_retro_manifest_counts(
         if actual != expected:
             errors.append(f"{label}={actual} != expected {expected}")
 
-    # 3. Check curated split counts (train=13200, val=150, test=150, heldout=300 => 600 eval)
-    #    and source total (78505).
+    # 3. Validate real upstream manifest schema fields when present:
+    #    - `build_release.py` writes `source = {name, url, license, archive, archive_sha256,
+    #      archive_routes}` (NO `source.total`) and optional `summary = {split: {variant: count}}`.
+    #    - `build_curated.py` writes `curated = {source, selections: {split: {name, evalset_id}},
+    #      note}`, `splits = {split: {tasks, tiers, use}}`, and `summary = {split: {variant: count}}`.
     curated_manifest = manifest.get("curated")
-    if isinstance(curated_manifest, Mapping):
-        for split_name, expected in EXPECTED_CURATED_SPLITS.items():
-            val = curated_manifest.get(split_name)
-            if val != expected:
-                errors.append(f"manifest curated.{split_name}={val!r} != expected {expected}")
-    source_total = _nested_int(manifest, "source", "total")
-    if source_total is None:
-        source_total = _nested_int(manifest, "tasks", "source_total")
-    if source_total is None:
-        source_total = _nested_int(manifest, "tasks", "total")
-    if source_total != EXPECTED_SOURCE_TOTAL:
-        errors.append(
-            f"manifest source.total={source_total!r} != expected {EXPECTED_SOURCE_TOTAL}"
-        )
+    is_curated_manifest = isinstance(curated_manifest, Mapping)
+    if is_curated_manifest:
+        selections = curated_manifest.get("selections")
+        if not isinstance(selections, Mapping):
+            errors.append(
+                "manifest curated.selections must be a mapping of curated split selections"
+            )
+        else:
+            missing_sel = sorted(set(EXPECTED_CURATED_SPLITS) - set(selections.keys()))
+            if missing_sel:
+                errors.append(
+                    f"manifest curated.selections missing splits {missing_sel}"
+                )
 
-    # Observed tasks must match either the curated split layout (13200/150/150/300)
-    # or the full source layout (78505 = 75224/1119/1083/1079).
+    splits_manifest = manifest.get("splits")
+    if isinstance(splits_manifest, Mapping):
+        declared_split_tasks: dict[str, int] = {}
+        for split_name, entry in splits_manifest.items():
+            if isinstance(entry, Mapping) and isinstance(entry.get("tasks"), int) and not isinstance(entry.get("tasks"), bool):
+                declared_split_tasks[str(split_name)] = int(entry["tasks"])
+        if declared_split_tasks:
+            expected_splits = EXPECTED_CURATED_SPLITS if is_curated_manifest else EXPECTED_SOURCE_SPLITS
+            for split_name, expected in expected_splits.items():
+                actual = declared_split_tasks.get(split_name)
+                if actual != expected:
+                    errors.append(
+                        f"manifest splits.{split_name}.tasks={actual!r} != expected {expected}"
+                    )
+                obs = observed_split_counts.get(split_name, 0)
+                if actual is not None and obs != actual:
+                    errors.append(
+                        f"observed split {split_name}={obs} != manifest splits.{split_name}.tasks={actual}"
+                    )
+
+    summary_manifest = manifest.get("summary")
+    if isinstance(summary_manifest, Mapping):
+        for split_name, variant_counts in summary_manifest.items():
+            if not isinstance(variant_counts, Mapping):
+                continue
+            int_vals = [
+                int(v)
+                for v in variant_counts.values()
+                if isinstance(v, int) and not isinstance(v, bool)
+            ]
+            if int_vals:
+                declared_total = sum(int_vals)
+                obs_total = observed_split_counts.get(str(split_name), 0)
+                if obs_total != declared_total:
+                    errors.append(
+                        f"observed split {split_name}={obs_total} != manifest summary.{split_name} sum {declared_total}"
+                    )
+
+    # 4. Observed tasks (counted from actual tasks-public/*.jsonl & tasks-private/*.jsonl)
+    #    must match either the curated split layout (13200/150/150/300 -> 600 eval)
+    #    or the full source layout (78505 = 75224/1119/1083/1079).
     curated_match = all(
         observed_split_counts.get(k, 0) == v for k, v in EXPECTED_CURATED_SPLITS.items()
     ) and sum(observed_split_counts.values()) == sum(EXPECTED_CURATED_SPLITS.values())
@@ -428,7 +469,13 @@ def validate_retro_manifest_counts(
         sum(observed_split_counts.values()) == EXPECTED_SOURCE_TOTAL
         and all(observed_split_counts.get(k, 0) == v for k, v in EXPECTED_SOURCE_SPLITS.items())
     )
-    if not (curated_match or source_match):
+    if is_curated_manifest:
+        if not curated_match:
+            errors.append(
+                f"curated release observed task splits {dict(observed_split_counts)} "
+                f"!= expected curated {dict(EXPECTED_CURATED_SPLITS)} (600 eval)"
+            )
+    elif not (curated_match or source_match):
         errors.append(
             f"observed task splits {dict(observed_split_counts)} match neither curated "
             f"{dict(EXPECTED_CURATED_SPLITS)} (600 eval) nor source {dict(EXPECTED_SOURCE_SPLITS)} "

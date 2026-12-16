@@ -414,13 +414,15 @@ def index_corpus(
     render_policy: RenderPolicy | None = None,
     shard_size: int = SHARD_SIZE,
     max_row_group_bytes: int = DEFAULT_MAX_ROW_GROUP_BYTES,
-    seed: int = 0,
+    seed: int | None = None,
 ) -> IndexReport:
     """Index a local Parquet corpus directory into deterministic, resumable 20k-task SQLite shards.
 
     Zero media bytes are read: every Parquet file is opened through :class:`MediaGuardFile`.
     """
     import pyarrow.parquet as pq
+
+    effective_seed = int(getattr(adapter, "default_seed", 0)) if seed is None else int(seed)
 
     root_path = Path(root).resolve()
     out_path = Path(out_dir).resolve()
@@ -463,7 +465,7 @@ def index_corpus(
                         source_file=file_idx,
                         row_group=rg_idx,
                         row_offset=row_offset,
-                        seed=seed,
+                        seed=effective_seed,
                     )
                     drafts.extend(row_tasks)
                     for reason, count in row_skips.items():
@@ -496,7 +498,7 @@ def index_corpus(
         if hasattr(adapter, "shuffle_ordinals") and adapter.shuffle_ordinals(gkey):
             # Hash-shuffled order (e.g. FLEURS language_id so file order cannot leak language).
             g_tasks.sort(
-                key=lambda t: hashlib.sha256(f"{seed}:{gkey}:{t.row_key}".encode()).hexdigest()
+                key=lambda t: hashlib.sha256(f"{effective_seed}:{gkey}:{t.row_key}".encode()).hexdigest()
             )
         else:
             # Physical order (file, row_group, row_offset) for maximum row-group cache locality.

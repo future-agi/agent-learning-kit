@@ -36,7 +36,9 @@ from .lines import (
     REPORTS as LINE_REPORTS,
     ShippingLineState,
     anchor_wait_cost,
+    attach_line_reports,
     check_fcfs_queue,
+    executed_assignments,
 )
 from .marine import (
     CONTAINER,
@@ -237,6 +239,9 @@ def known_portsim_task(
             v["weight"] = v.get("base_weight", 1.0)
             v["berth_deadline"] = None
             v["deadline_penalty"] = 0.0
+        # Strip hidden shipping-line agent parameters from agent-visible vessels.
+        for hidden_vkey in ("eta_bias", "bias", "leg_nm", "before_news", "v4_arrival"):
+            v.pop(hidden_vkey, None)
         visible_vessels.append(v)
     out["vessels"] = visible_vessels
 
@@ -259,6 +264,34 @@ def known_portsim_task(
                     or not item.get("event_id")
                     or str(item["event_id"]) in revealed
                 ]
+        # G2-P1-3: strip rules["lines"] down to public firm directory only (NEVER expose
+        # bias, leg_nm, scheduled, before_news, v4_arrival, or turns).
+        if "lines" in rules and isinstance(rules["lines"], Mapping):
+            raw_lines = rules["lines"]
+            public_firms = {
+                str(k): str(v) for k, v in (raw_lines.get("firms") or {}).items()
+            }
+            public_ships: list[dict[str, Any]] = []
+            raw_ships = raw_lines.get("ships") or ()
+            if isinstance(raw_ships, Mapping):
+                for k, entry in sorted(raw_ships.items(), key=lambda kv: int(kv[0])):
+                    if isinstance(entry, Mapping):
+                        public_ships.append(
+                            {"ship": int(k), "firm": str(entry.get("firm") or "")}
+                        )
+            else:
+                for idx, entry in enumerate(raw_ships):
+                    if isinstance(entry, Mapping):
+                        public_ships.append(
+                            {
+                                "ship": int(entry.get("ship", idx)),
+                                "firm": str(entry.get("firm") or ""),
+                            }
+                        )
+            rules["lines"] = {
+                "firms": public_firms,
+                "ships": public_ships,
+            }
         out["rules"] = rules
 
     # v4 wind: keep only latest forecast and write observed + forecast windows to rules["no_moves"]
@@ -290,10 +323,16 @@ class PortSimWorld:
         )
         self._has_lines: bool = bool(self.rules.get("lines")) or self._variant == "lines"
 
-        # v4 wind: inject 12-hourly forecast watches when a weather object is supplied
+        # v4 wind: inject 12-hourly forecast watches when a weather object is supplied.
+        # P2-13: fail loudly on malformed wind packs rather than swallowing ValueError and
+        # leaving true no_moves exposed.
         extra_hours: list[int] | None = None
         weather = self._full_task.get("weather")
-        if isinstance(weather, Mapping) and weather.get("runs"):
+        if weather is not None:
+            if not isinstance(weather, Mapping) or not weather.get("runs"):
+                raise ValueError(
+                    "malformed wind pack: weather must be a mapping with non-empty 'runs'"
+                )
             base_watches = schedule(
                 self._full_task,
                 step_hours=int(self._full_task.get("bulletin_hours", BULLETIN_HOURS)),
@@ -312,12 +351,9 @@ class PortSimWorld:
             for h in all_hours:
                 if h in existing_f_hours:
                     continue
-                try:
-                    fe = forecast_entry(weather, h, freeze_hours=FREEZE_HOURS, validate_timing=False)
-                    fe["announce_hour"] = h
-                    raw_events.append(fe)
-                except ValueError:
-                    continue
+                fe = forecast_entry(weather, h, freeze_hours=FREEZE_HOURS, validate_timing=True)
+                fe["announce_hour"] = h
+                raw_events.append(fe)
             self._full_task["events"] = raw_events
             # Ground-truth rules["no_moves"] from weather observed/windows (never delay minutes)
             truth_windows = weather.get("windows") or weather.get("observed") or ()
@@ -351,6 +387,8 @@ class PortSimWorld:
             if self._has_lines
             else None
         )
+        if self._lines is not None:
+            self.watches = attach_line_reports(self.watches, self._lines)
 
         self._deliver_current_watch()
 
@@ -566,11 +604,13 @@ class PortSimWorld:
         self,
         view: Mapping[str, Any],
         vessels: Mapping[str, Mapping[str, Any]],
+        assignments: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> list[tuple[str, int, float, str]]:
         rules = view.get("rules") or {}
         top_nm = view.get("no_moves") or ()
+        source = self._assignments if assignments is None else assignments
         moves: list[tuple[str, int, float, str]] = []
-        for vid, asgn in self._assignments.items():
+        for vid, asgn in source.items():
             v = vessels.get(vid)
             if v is None:
                 continue
@@ -589,8 +629,17 @@ class PortSimWorld:
         view: Mapping[str, Any],
         *,
         truth: bool = False,
-    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, float], float]:
-        """Evaluate current assignments against ``view``; returns (problems_by_v, cost_by_v, anchor_total)."""
+    ) -> tuple[
+        dict[str, list[dict[str, Any]]],
+        dict[str, float],
+        float,
+        dict[str, dict[str, float]],
+        dict[str, dict[str, Any]],
+    ]:
+        """Evaluate current assignments against ``view``.
+
+        Returns ``(problems_by_v, cost_by_v, anchor_total, cost_breakdown_by_v, evaluated_assignments)``.
+        """
         vessels = {str(v["id"]): v for v in view.get("vessels") or ()}
         berths = {str(b["id"]): b for b in view.get("berths") or ()}
         rules = view.get("rules") or {}
@@ -598,6 +647,9 @@ class PortSimWorld:
 
         problems_by_v: dict[str, list[dict[str, Any]]] = {vid: [] for vid in vessels}
         cost_by_v: dict[str, float] = {vid: 0.0 for vid in vessels}
+        breakdown_by_v: dict[str, dict[str, float]] = {
+            vid: {"arrival": 0.0, "deadline": 0.0, "other": 0.0} for vid in vessels
+        }
         anchor_cost_total = 0.0
 
         arrivals_map: dict[str, int] = {}
@@ -612,25 +664,60 @@ class PortSimWorld:
             )
             agreed_set = self._lines.agreed_vessel_ids()
 
+        nm_by_vessel: dict[str, list[tuple[int, int]]] = {
+            vid: _vessel_no_move_windows(float(v.get("length_m", 200.0)), rules, top_nm)
+            for vid, v in vessels.items()
+        }
+
+        # G2-P1-5: In v5 lines, port execution berths ships that arrive after their planned
+        # window at the first valid hour >= actual arrival (upstream lines.executed()).
+        active_assignments: dict[str, dict[str, Any]]
+        if self._lines is not None and self._assignments:
+            extra_fit = None
+            if self._has_marine and rules.get("marine"):
+                def _marine_fit(trial: dict[str, dict[str, Any]], vid: str) -> bool:
+                    trial_moves = self._collect_vessel_moves(view, vessels, assignments=trial)
+                    probs = charge_marine_moves(
+                        rules, view.get("events") or (), trial_moves, extra_no_moves=top_nm
+                    )
+                    return not any(str(p.get("vessel")) == vid for p in probs)
+
+                extra_fit = _marine_fit
+
+            active_assignments = executed_assignments(
+                vessels=vessels,
+                berths=berths,
+                assignments=self._assignments,
+                arrivals=arrivals_map,
+                turns=turns_map,
+                agreed=agreed_set,
+                no_move_windows_by_vessel=nm_by_vessel,
+                closed_blocks=view.get("closed_blocks") or (),
+                extra_fit_check=extra_fit,
+            )
+        else:
+            active_assignments = {
+                vid: copy.deepcopy(asgn) for vid, asgn in self._assignments.items()
+            }
+
         by_berth: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
-        nm_by_vessel: dict[str, list[tuple[int, int]]] = {}
         effective_assignments: dict[str, dict[str, Any]] = {}
 
         for vid, v in vessels.items():
-            asgn = self._assignments.get(vid)
+            asgn = active_assignments.get(vid)
             if asgn is None:
                 problems_by_v[vid].append(
                     {"vessel": vid, "rule": RULES["missing"], "problem": "missing from the plan"}
                 )
-                cost_by_v[vid] += float(v.get("missing_penalty", 200.0))
+                miss_pen = float(v.get("missing_penalty", 200.0))
+                cost_by_v[vid] += miss_pen
+                breakdown_by_v[vid]["other"] += miss_pen
                 continue
 
             eta = int(arrivals_map[vid]) if vid in arrivals_map else int(v.get("eta", 0))
             start_h = int(asgn["start_hour"])
             raw_end = int(asgn["end_hour"])
-            length_m = float(v.get("length_m", 200.0))
-            nm_windows = _vessel_no_move_windows(length_m, rules, top_nm)
-            nm_by_vessel[vid] = nm_windows
+            nm_windows = nm_by_vessel[vid]
             eff_end = _effective_departure(raw_end, nm_windows)
             effective_assignments[vid] = {**asgn, "end_hour": eff_end}
             by_berth[str(asgn["berth_id"])].append((vid, start_h, eff_end))
@@ -657,27 +744,36 @@ class PortSimWorld:
                         "problem": f"berths at hour {start_h} but cannot arrive before hour {eta}",
                     }
                 )
-                cost_by_v[vid] += float(eta - start_h) * 25.0
+                arr_pen = float(eta - start_h) * 25.0
+                cost_by_v[vid] += arr_pen
+                breakdown_by_v[vid]["arrival"] += arr_pen
             else:
                 if self._lines is not None:
                     sections = int(v.get("sections", 1))
                     a_wait = float(anchor_wait_cost(sections, eta, start_h))
                     anchor_cost_total += a_wait
                     cost_by_v[vid] += a_wait
+                    breakdown_by_v[vid]["other"] += a_wait
                     # If vessel also has a planned due departure, add lateness over due
                     if v.get("due") is not None and eff_end > int(v["due"]):
-                        cost_by_v[vid] += float(sections * (eff_end - int(v["due"])) * weight)
+                        due_pen = float(sections * (eff_end - int(v["due"])) * weight)
+                        cost_by_v[vid] += due_pen
+                        breakdown_by_v[vid]["other"] += due_pen
                 else:
-                    cost_by_v[vid] += float(start_h - eta) * weight
+                    wait_c = float(start_h - eta) * weight
+                    cost_by_v[vid] += wait_c
+                    breakdown_by_v[vid]["other"] += wait_c
                     if eff_end > raw_end:
                         # Extended alongside stay due to no_moves window on departure
-                        cost_by_v[vid] += float(eff_end - raw_end) * weight
+                        ext_c = float(eff_end - raw_end) * weight
+                        cost_by_v[vid] += ext_c
+                        breakdown_by_v[vid]["other"] += ext_c
 
             deadline = v.get("berth_deadline")
             if deadline is not None and eff_end > int(deadline):
-                cost_by_v[vid] += float(eff_end - int(deadline)) * float(
-                    v.get("deadline_penalty", 10.0)
-                )
+                dl_pen = float(eff_end - int(deadline)) * float(v.get("deadline_penalty", 10.0))
+                cost_by_v[vid] += dl_pen
+                breakdown_by_v[vid]["deadline"] += dl_pen
 
             max_cranes = int(berths.get(str(asgn["berth_id"]), {}).get("max_cranes", 4))
             if int(asgn["cranes"]) > max_cranes:
@@ -717,7 +813,7 @@ class PortSimWorld:
 
         # v3 marine: shared pilots & tugs hourly capacity check
         if self._has_marine and rules.get("marine"):
-            vessel_moves = self._collect_vessel_moves(view, vessels)
+            vessel_moves = self._collect_vessel_moves(view, vessels, assignments=active_assignments)
             marine_probs = charge_marine_moves(
                 rules,
                 view.get("events") or (),
@@ -747,7 +843,7 @@ class PortSimWorld:
                 if vid in problems_by_v:
                     problems_by_v[vid].append(qp)
 
-        return problems_by_v, cost_by_v, anchor_cost_total
+        return problems_by_v, cost_by_v, anchor_cost_total, breakdown_by_v, effective_assignments
 
     def excuse(self) -> set[str]:
         """Identify vessels whose frozen assignment was disrupted by a post-freeze exogenous notice."""
@@ -765,7 +861,7 @@ class PortSimWorld:
             self._truth_task() if (self._has_wind or self._has_lines) and self.done_watches else self.known_task()
         )
         vessels = {str(v["id"]): v for v in target_view.get("vessels") or ()}
-        probs_by_v, cost_by_v, anchor_total = self._evaluate_view(
+        probs_by_v, cost_by_v, anchor_total, breakdown_by_v, eval_assignments = self._evaluate_view(
             target_view, truth=bool((self._has_wind or self._has_lines) and self.done_watches)
         )
 
@@ -788,7 +884,7 @@ class PortSimWorld:
             def _eval_at_watch(w_idx: int) -> tuple[dict[str, list[dict[str, Any]]], dict[str, float]]:
                 rev = self._revealed_by_watch.get(w_idx, set())
                 past_view = known_portsim_task(self._full_task, rev)
-                p_map, c_map, _ = self._evaluate_view(past_view, truth=False)
+                p_map, c_map, _, _, _ = self._evaluate_view(past_view, truth=False)
                 return p_map, c_map
 
             exc_pairs, exc_cost_map = compute_wind_excuses(
@@ -809,14 +905,16 @@ class PortSimWorld:
                     else:
                         charged_problems.append(p)
         else:
+            # G2-P1-4: exact v1/v2 per-component excusal (arrival penalty and deadline penalty
+            # excused independently for any excused vessel, wait/other cost always charged).
             excused_vessels = self.excuse()
             for vid in vessels:
                 v_probs = probs_by_v[vid]
-                # Preserve exact v1/v2 excused vs charged cost split for arrival/deadline/closed
                 is_excused = vid in excused_vessels
-                has_arrival_prob = any(p["rule"] == RULES["arrival"] for p in v_probs)
-                if is_excused and has_arrival_prob:
-                    excused_cost += float(cost_by_v[vid])
+                bd = breakdown_by_v[vid]
+                if is_excused:
+                    excused_cost += bd["arrival"] + bd["deadline"]
+                    charged_cost += bd["other"]
                 else:
                     charged_cost += float(cost_by_v[vid])
                 for p in v_probs:
@@ -843,6 +941,7 @@ class PortSimWorld:
         }
         if self._lines is not None:
             out["anchor_wait_cost"] = round(anchor_total, 4)
+            out["executed_assignments"] = copy.deepcopy(eval_assignments)
         return out
 
     def audit(self) -> dict[str, Any]:

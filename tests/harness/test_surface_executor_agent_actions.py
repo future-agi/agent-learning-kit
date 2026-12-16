@@ -174,6 +174,8 @@ def test_every_desktop_cua_tool_dispatches_as_agent() -> None:
         "desktop_scroll": {"dx": 0, "dy": -3},
         "desktop_screenshot": {},
         "desktop_wait": {"ms": 100},
+        "desktop_get_screen_size": {},
+        "desktop_terminate": {"status": "success"},
     }
     assert set(sample_args) == {t.name for t in DESKTOP_CUA_TOOLS}
 

@@ -78,7 +78,7 @@ logger = logging.getLogger("seal_street_geolocation")
 GRAPH_API = "https://graph.mapillary.com"
 PROBE_HALF_DEG = 0.0004
 TIMEOUT_S = 30.0
-SEARCH_FIELDS = "id,is_pano,camera_type,sequence,quality_score"
+SEARCH_FIELDS = "id,is_pano,camera_type,sequence,quality_score,creator"
 FRAME_FIELDS = (
     "id,geometry,computed_geometry,compass_angle,computed_compass_angle,"
     "captured_at,is_pano,camera_type,quality_score,creator,make,model,width,height"

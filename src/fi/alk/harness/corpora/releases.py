@@ -42,7 +42,7 @@ from .manifest import (
     RenderPolicy,
     load_corpus_suite,
 )
-from .render import RenderCache, render_panorama_view
+from .render import RenderCache
 from .storage import (
     CorpusAccess,
     CorpusUnavailable,
@@ -59,6 +59,7 @@ from .verdict import (
     Verifier,
     error_unit_for,
     exact_match,
+    resolve_verifier,
     verifier_id_of,
 )
 
@@ -106,7 +107,12 @@ class _CorpusCatalogue:
 
 
 class _CorpusDoor:
-    """Minimal door for corpus episodes (handles ``look`` for ``street_geolocation`` and ``/episode_log``)."""
+    """Episode door for corpus tasks.
+
+    For interactive corpora whose adapter exposes ``create_session`` (e.g. ``street_geolocation``),
+    every tool call routes exclusively through ``GeoSession.apply`` so all 11 tools share one
+    unified cost ledger.
+    """
 
     def __init__(
         self,
@@ -121,6 +127,9 @@ class _CorpusDoor:
         image_size: tuple[int, int] | None,
         raw_panorama: bytes | None = None,
         reward_unit: RewardUnit = "script",
+        verifier: Verifier = exact_match,
+        geo_session: Any | None = None,
+        cost_mode: str | None = None,
     ) -> None:
         self.task = task
         self.handle = handle
@@ -132,50 +141,73 @@ class _CorpusDoor:
         self.image_size = image_size
         self._raw_panorama = raw_panorama
         self.reward_unit: RewardUnit = reward_unit
+        self.verifier: Verifier = verifier
+        self.cost_mode: str | None = cost_mode
+        if geo_session is None and raw_panorama is not None and hasattr(adapter, "create_session"):
+            geo_session = adapter.create_session(task, raw_panorama, policy=policy)
+        self.geo_session: Any | None = geo_session
+        self.submitted_guess: dict[str, Any] | None = None
+        self.submitted_answer: str | None = None
         self.log = _CorpusActionLog()
         self.episode_log_snapshot: dict[str, Any] | None = None
 
-    def enter(self, call: ToolCall) -> Outcome:
-        self.log.append(call.tool, call.arguments or {})
-        if call.tool == "look" and self.adapter.name == "street_geolocation":
-            if self._raw_panorama is None:
-                return Outcome(
-                    "refused",
-                    503,
-                    refusal_code="panorama_unavailable",
-                    reason="panorama bytes unavailable",
-                )
-            args = call.arguments or {}
-            try:
-                heading = float(args["heading_deg"])
-                pitch = float(args["pitch_deg"])
-                fov = float(args["fov_deg"])
-                media = render_panorama_view(
-                    self._raw_panorama,
-                    heading_deg=heading,
-                    pitch_deg=pitch,
-                    fov_deg=fov,
-                    policy=self.policy,
-                )
-                wire_block = to_wire(media)
-            except Exception as exc:  # noqa: BLE001 - convert any render error to a clean tool refusal
+    def enter(
+        self,
+        call: ToolCall | str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> Outcome:
+        if isinstance(call, str):
+            tool_name = call
+            tool_args: dict[str, Any] = dict(arguments or {})
+        else:
+            tool_name = call.tool or call.name
+            tool_args = dict(call.arguments or {})
+        self.log.append(tool_name, tool_args)
+
+        if self.geo_session is not None:
+            step = self.geo_session.apply(tool_name, tool_args)
+            if not step.ok:
+                dispatch_keys = getattr(self.geo_session, "_dispatch", {})
+                if tool_name not in dispatch_keys:
+                    refusal_code = "tool_not_supported"
+                elif getattr(self.geo_session, "submitted", False):
+                    refusal_code = "episode_already_submitted"
+                elif step.error == "budget_exhausted":
+                    refusal_code = "budget_exhausted"
+                else:
+                    refusal_code = "invalid_arguments"
                 return Outcome(
                     "refused",
                     400,
-                    refusal_code="render_failed",
-                    reason=f"could not render panorama view: {exc}",
+                    refusal_code=refusal_code,
+                    reason=step.error or step.feedback,
                 )
+            if tool_name == "submit_guess" and self.geo_session.submitted_guess is not None:
+                self.submitted_guess = dict(self.geo_session.submitted_guess)
+                self.submitted_answer = (
+                    f"{self.submitted_guess['lat']}, {self.submitted_guess['lon']}"
+                )
+            blocks = (to_wire(step.media),) if step.media is not None else ()
+            result: dict[str, Any] = {
+                "tool": step.tool,
+                "done": step.done,
+                "feedback": step.feedback,
+                **dict(step.metadata),
+            }
+            return Outcome("committed", 200, result=result, blocks=blocks)
+
+        if tool_name == "look" and self.adapter.name == "street_geolocation":
             return Outcome(
-                "committed",
-                200,
-                result={"heading_deg": heading, "pitch_deg": pitch, "fov_deg": fov},
-                blocks=(wire_block,),
+                "refused",
+                503,
+                refusal_code="panorama_unavailable",
+                reason="panorama bytes unavailable",
             )
         return Outcome(
             "refused",
             400,
             refusal_code="tool_not_supported",
-            reason=f"tool {call.tool!r} is not supported on this corpus",
+            reason=f"tool {tool_name!r} is not supported on this corpus",
         )
 
 
@@ -192,6 +224,7 @@ class _LoadedCorpus:
     shards_by_group: Mapping[int, list[IndexShard]]
     # Optional override: when tests drop `answers` from a specific shard path on disk.
     shard_path_overrides: dict[str, Path]
+    verifier: Verifier = exact_match
 
 
 def _extract_raw_media_bytes(val: Any) -> bytes:
@@ -210,7 +243,7 @@ class CorpusReleases(Served):
         pairs: Sequence[tuple[str | Path, str | Path]],
         *,
         access: CorpusAccess | Mapping[str, CorpusAccess],
-        verifier: Verifier = exact_match,
+        verifier: Verifier | None = None,
         verify_hosted_license: bool = False,
         shard_cache: ShardDiskCache | None = None,
         row_group_cache: RowGroupCache | None = None,
@@ -218,7 +251,7 @@ class CorpusReleases(Served):
         fetcher: FetcherFn | None = None,
         resolver: ResolverFn | None = None,
     ) -> None:
-        self._verifier = verifier
+        self._verifier: Verifier | None = verifier
         self._owns_shard_cache = shard_cache is None
         self._shard_cache = shard_cache or ShardDiskCache()
         self._rg_cache = row_group_cache or RowGroupCache()
@@ -249,6 +282,11 @@ class CorpusReleases(Served):
                 env_access = access
 
             adapter = get_adapter(doc.adapter)
+            resolved_verifier = (
+                verifier
+                if verifier is not None
+                else resolve_verifier(suite.corpus.verifier_id)
+            )
             roster = CorpusRoster(doc.snapshot, doc.groups, blind_handles=blind)
             by_group: dict[int, list[IndexShard]] = {}
             for s in doc.shards:
@@ -272,6 +310,7 @@ class CorpusReleases(Served):
                 },
                 shards_by_group=by_group,
                 shard_path_overrides={},
+                verifier=resolved_verifier,
             )
 
     @staticmethod
@@ -434,6 +473,15 @@ class CorpusReleases(Served):
             media_block = to_wire(media_obj)
             text_block = {"type": "text", "text": indexed_task.prompt}
 
+            geo_session: Any | None = None
+            if hasattr(rel.adapter, "create_session"):
+                geo_session = rel.adapter.create_session(
+                    indexed_task,
+                    raw_media,
+                    policy=policy,
+                    hide_task_identity=rel.suite.corpus.hide_task_identity,
+                )
+
             door = _CorpusDoor(
                 task=indexed_task,
                 handle=handle,
@@ -445,6 +493,9 @@ class CorpusReleases(Served):
                 image_size=img_size,
                 raw_panorama=raw_media if rel.adapter.name == "street_geolocation" else None,
                 reward_unit=rel.suite.corpus.reward_unit,
+                verifier=rel.verifier,
+                geo_session=geo_session,
+                cost_mode=rel.suite.corpus.cost_mode,
             )
             return Episode(
                 episode_id=uuid.uuid4().hex,
@@ -453,7 +504,7 @@ class CorpusReleases(Served):
                 door=door,  # type: ignore[arg-type]
                 catalogue=rel.catalogue,
                 terminal=DEFAULT_CORPUS_TERMINAL,
-                step_limit=12,
+                step_limit=64 if geo_session is not None else 12,
                 release=lease.close,
             )
         except BaseException:
@@ -471,14 +522,26 @@ class CorpusReleases(Served):
         # Read held-out answer ONLY here.
         answer_row = ShardReader(door.shard_path).read_answer(task.ordinal)
 
-        # For street_geolocation, split contributor credit (post-grade attribution) from coordinates.
+        # For street_geolocation, split contributor credit (post-grade attribution) from coordinates
+        # while retaining country/attribution in reference for hierarchical scoring.
         reference = answer_row.reference
         post_grade_attribution: str | None = None
+        ref_country: str | None = None
         if door.adapter.name == "street_geolocation" and isinstance(reference, Mapping):
             post_grade_attribution = str(
                 reference.get("contributor") or door.adapter.license().attribution
             )
-            reference = {"lat": reference["lat"], "lon": reference["lon"]}
+            if reference.get("country"):
+                ref_country = str(reference["country"])
+            clean_ref: dict[str, Any] = {
+                "lat": reference["lat"],
+                "lon": reference["lon"],
+            }
+            if ref_country:
+                clean_ref["country"] = ref_country
+            if reference.get("attribution") is not None:
+                clean_ref["attribution"] = reference["attribution"]
+            reference = clean_ref
 
         reward_unit = door.reward_unit
         if task.family == "transcription":
@@ -496,24 +559,83 @@ class CorpusReleases(Served):
             err_unit = raw_unit if raw_unit in ("cer", "wer") else None
         norm = str(task.metadata.get("normalization") or "nfc-whitespace.v1")
 
+        # Build full task metadata for verifiers (question, options, original image bounds,
+        # country/region/attribution, cost_mode/reward_shape, and GeoSession ledger/state).
+        record_metadata: dict[str, Any] = dict(task.metadata)
+        record_metadata["family"] = task.family
+        record_metadata["split"] = task.split
+        if task.region is not None:
+            record_metadata["region"] = task.region
+        if "prompt" not in record_metadata and task.prompt:
+            record_metadata["prompt"] = task.prompt
+        orig_w = record_metadata.get("image_width")
+        orig_h = record_metadata.get("image_height")
+        if orig_w is None and isinstance(record_metadata.get("page_width"), int):
+            orig_w = record_metadata["page_width"]
+        if orig_h is None and isinstance(record_metadata.get("page_height"), int):
+            orig_h = record_metadata["page_height"]
+        if isinstance(orig_w, int) and not isinstance(orig_w, bool):
+            record_metadata["image_width"] = orig_w
+            record_metadata.setdefault("page_width", orig_w)
+        if isinstance(orig_h, int) and not isinstance(orig_h, bool):
+            record_metadata["image_height"] = orig_h
+            record_metadata.setdefault("page_height", orig_h)
+        if ref_country:
+            record_metadata["country"] = ref_country
+        if post_grade_attribution is not None:
+            record_metadata["attribution"] = post_grade_attribution
+        if door.cost_mode is not None and "cost_mode" not in record_metadata:
+            record_metadata["cost_mode"] = door.cost_mode
+
+        if door.geo_session is not None:
+            gs = door.geo_session
+            ledger_dict = gs.ledger.to_dict(
+                cost_mode=gs._cost_mode,
+                reward_shape=gs._reward_shape,
+            )
+            record_metadata["cost_mode"] = gs._cost_mode
+            record_metadata["reward_shape"] = gs._reward_shape
+            record_metadata["cost_ledger"] = ledger_dict
+            record_metadata["session_ledger"] = ledger_dict
+            record_metadata["n_looks"] = gs.ledger.n_looks
+            record_metadata["n_maps"] = gs.ledger.n_maps
+            record_metadata["n_pins"] = gs.ledger.n_pins
+            record_metadata["n_moves"] = gs.ledger.n_moves
+            record_metadata["pins"] = [dict(p) for p in gs.pins]
+            record_metadata["geo_session_state"] = {
+                "heading_deg": gs.heading_deg,
+                "pitch_deg": gs.pitch_deg,
+                "fov_deg": gs.fov_deg,
+                "frame_index": gs.frame_index,
+                "total_moved_meters": gs.total_moved_meters,
+                "submitted": gs.submitted,
+                "submitted_guess": dict(gs.submitted_guess) if gs.submitted_guess else None,
+                "pin_count": len(gs.pins),
+            }
+
+        raw_answer = str(episode.answer or "")
+        if not raw_answer and door.submitted_answer:
+            raw_answer = door.submitted_answer
+
         record = PredictionRecord(
             task=door.handle,
             family=task.family,
             language=task.language,
             script=task.metadata.get("script"),
-            answer=str(episode.answer or ""),
+            answer=raw_answer,
             kind=answer_row.kind,  # type: ignore[arg-type]
             reference=reference,
             error_unit=err_unit,  # type: ignore[arg-type]
             reward_unit=reward_unit,
             normalization=norm,
             image_size=door.image_size,
-            metadata={"split": task.split},
+            metadata=record_metadata,
         )
 
-        vid = verifier_id_of(self._verifier)
+        active_verifier = self._verifier if self._verifier is not None else door.verifier
+        vid = verifier_id_of(active_verifier)
         try:
-            raw_decision = self._verifier(record)
+            raw_decision = active_verifier(record)
         except Exception:  # noqa: BLE001 - NEVER leak exception message (may contain reference!)
             raw_decision = Decision(
                 status=Status.ERRORED,

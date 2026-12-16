@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
+
+from .clock import Notice, Watch
 
 CRUISE_KN = 17
 SLOWEST_KN = 10
@@ -278,6 +280,284 @@ def check_fcfs_queue(
     return problems
 
 
+def executed_assignments(
+    *,
+    vessels: Mapping[str, Mapping[str, Any]],
+    berths: Mapping[str, Mapping[str, Any]],
+    assignments: Mapping[str, Mapping[str, Any]],
+    arrivals: Mapping[str, int],
+    turns: Mapping[str, int],
+    agreed: Collection[str],
+    no_move_windows_by_vessel: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    closed_blocks: Sequence[Mapping[str, Any]] = (),
+    extra_fit_check: Callable[[dict[str, dict[str, Any]], str], bool] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Port of upstream ``lines.executed()`` (``lines.py:239-303``).
+
+    A ship that arrives before its planned berth window waits at anchor for it. A ship
+    that arrives *after* its planned berth window starts (e.g., because the planner followed
+    an optimistic line-agent ETA) is berthed by the port at the first hour >= its actual
+    arrival when a free berth fits it, with the same cranes, without overlapping any other
+    vessel's window or closed block, without violating no-movement windows or the FCFS queue
+    rule for earlier agreed ships, and without introducing new marine shortages. Nobody else
+    moves. If no such hour exists within ``DISPATCH_HOURS`` (168h), slides the window to the
+    ship's arrival (or first hour clear of wind).
+    """
+    nm_map = no_move_windows_by_vessel or {}
+    agreed_set = set(agreed)
+    berth_order = list(berths.keys())
+
+    def _eff_end(vid: str, start_h: int, dur: int) -> int:
+        raw_end = start_h + dur
+        for a, b in nm_map.get(vid, ()):
+            if a <= raw_end < b:
+                return b
+        return raw_end
+
+    def _slid(vid: str, asgn: Mapping[str, Any]) -> dict[str, Any]:
+        dur = max(1, int(asgn["end_hour"]) - int(asgn["start_hour"]))
+        start = int(arrivals[vid])
+        nm = nm_map.get(vid, ())
+        while any(a <= start < b for a, b in nm):
+            start += 1
+        return {
+            **dict(asgn),
+            "start_hour": start,
+            "end_hour": start + dur,
+        }
+
+    late = {
+        vid
+        for vid, asgn in assignments.items()
+        if vid in vessels and vid in arrivals and int(asgn["start_hour"]) < int(arrivals[vid])
+    }
+    out: dict[str, dict[str, Any]] = {
+        vid: copy.deepcopy(dict(asgn)) for vid, asgn in assignments.items() if vid not in late
+    }
+    if not late:
+        return out
+
+    min_arr = min(int(arrivals[vid]) for vid in late)
+    max_arr = max(int(arrivals[vid]) for vid in late)
+
+    for hour in range(min_arr, max_arr + DISPATCH_HOURS + 1):
+        pending = sorted(
+            (vid for vid in late if vid not in out and int(arrivals[vid]) <= hour),
+            key=lambda vid: (int(turns.get(vid, 0)), vid),
+        )
+        if not pending:
+            if len(out) == len(assignments):
+                break
+            continue
+
+        for vid in pending:
+            asgn = assignments[vid]
+            arr_h = int(arrivals[vid])
+            if hour == arr_h + DISPATCH_HOURS:
+                out[vid] = _slid(vid, asgn)
+                continue
+            nm = nm_map.get(vid, ())
+            if any(a <= hour < b for a, b in nm):
+                continue
+
+            # FCFS queue check: no earlier-turn agreed ship waiting at anchor at `hour`
+            turn_v = int(turns.get(vid, 0))
+            blocked_by_queue = False
+            for other_vid in agreed_set:
+                if other_vid == vid or other_vid not in vessels:
+                    continue
+                if int(turns.get(other_vid, 0)) >= turn_v:
+                    continue
+                other_arr = int(arrivals.get(other_vid, 0))
+                if other_vid in out:
+                    other_start: float = float(out[other_vid]["start_hour"])
+                elif other_vid in late:
+                    other_start = math.inf
+                else:
+                    continue
+                if other_arr <= hour < other_start and not any(
+                    a <= hour < b for a, b in nm_map.get(other_vid, ())
+                ):
+                    blocked_by_queue = True
+                    break
+            if blocked_by_queue:
+                continue
+
+            dur = max(1, int(asgn["end_hour"]) - int(asgn["start_hour"]))
+            cranes = int(asgn["cranes"])
+            planned_berth = str(asgn["berth_id"])
+            candidate_berths = [planned_berth] + [b for b in berth_order if b != planned_berth]
+            eff_end = _eff_end(vid, hour, dur)
+
+            placed: dict[str, Any] | None = None
+            for bid in candidate_berths:
+                b_info = berths.get(bid)
+                if b_info is not None and cranes > int(b_info.get("max_cranes", 4)):
+                    continue
+                # Check closed blocks on this berth
+                if any(
+                    str(cb.get("berth_id")) == bid
+                    and not (eff_end <= int(cb["start"]) or hour >= int(cb["end"]))
+                    for cb in closed_blocks
+                ):
+                    continue
+                # Check alongside overlap with already placed ships on this berth
+                overlap = False
+                for other_vid, other_asgn in out.items():
+                    if str(other_asgn.get("berth_id")) != bid:
+                        continue
+                    o_start = int(other_asgn["start_hour"])
+                    o_dur = max(1, int(other_asgn["end_hour"]) - o_start)
+                    o_end = _eff_end(other_vid, o_start, o_dur)
+                    if not (eff_end <= o_start or hour >= o_end):
+                        overlap = True
+                        break
+                if overlap:
+                    continue
+                cand = {
+                    **dict(asgn),
+                    "berth_id": bid,
+                    "start_hour": hour,
+                    "end_hour": hour + dur,
+                }
+                if extra_fit_check is not None:
+                    trial = dict(out)
+                    trial[vid] = cand
+                    if not extra_fit_check(trial, vid):
+                        continue
+                placed = cand
+                break
+
+            if placed is not None:
+                out[vid] = placed
+        if len(out) == len(assignments):
+            break
+
+    return out
+
+
+def _opening_reports(made: list[tuple[int, str, int, str]]) -> list[tuple[int, str, int, str]]:
+    """Reports made during the week (> 0), plus the latest made before hour 0 which opens it."""
+    before = [m for m in made if m[0] <= 0]
+    return [m for m in made if m[0] > 0] + ([max(before)] if before else [])
+
+
+def attach_line_reports(
+    watches: Sequence[Watch],
+    line_state: ShippingLineState,
+) -> list[Watch]:
+    """Attach 48h/24h ETA reports (``REPORT_LEADS``) and 1h arrival calls (``CALL_LEAD``)
+    onto the existing watch schedule without adding new watches (upstream ``lines.timetable``).
+    """
+    if not watches:
+        return list(watches)
+    hours = [w.hour for w in watches]
+
+    # Map ship_id -> hour of watch that first brings its own late/bunching/extra news
+    news_hours: dict[int, int] = {}
+    for w in watches:
+        for n in w.notices:
+            if n.kind in NEWS_ETA:
+                ev = n.event
+                sids: list[int] = []
+                if n.kind == "bunching":
+                    sids = [int(s) for s in ev.get("ships") or ()]
+                elif "ship" in ev:
+                    sids = [int(ev["ship"])]
+                elif "vessel_id" in ev:
+                    sid = line_state.ship_id_for_vessel(str(ev["vessel_id"]))
+                    if sid is not None:
+                        sids = [sid]
+                else:
+                    sids = [
+                        s for s, eid in line_state._news.items() if eid == n.event_id
+                    ]
+                for sid in sids:
+                    news_hours[sid] = max(news_hours.get(sid, w.hour), w.hour)
+
+    reports_by_watch: dict[int, list[Notice]] = {idx: [] for idx in range(len(watches))}
+    for sid in sorted(line_state._vessels):
+        arrival = line_state._true_arrival(sid)
+        sm = line_state._meta[sid]
+        bias = float(sm.get("bias", 0.0))
+        leg_nm = sm.get("leg_nm")
+        firm_id = str(sm.get("firm") or "")
+        speaker = line_state.firm_name(firm_id) if firm_id else SPEAKER
+        ship_name = str(line_state._vessels[sid].get("name") or line_state._sid_to_vid[sid])
+
+        made: list[tuple[int, str, int, str]] = [
+            (arrival - lead, "eta", lead, "") for lead in REPORT_LEADS
+        ] + [(arrival - CALL_LEAD, "call", CALL_LEAD, "")]
+
+        if sid in news_hours:
+            n_hour = news_hours[sid]
+            made = [m for m in made if m[0] > n_hour]
+            planned = line_state._before_news(sid)
+            if planned is not None:
+                pre_made = _opening_reports(
+                    [(planned - lead, "eta", lead, "-plan") for lead in REPORT_LEADS]
+                )
+                made += [
+                    m
+                    for m in pre_made
+                    if next((h for h in hours if h >= m[0]), n_hour) < n_hour
+                ]
+        else:
+            made = _opening_reports(made)
+
+        for r_hour, kind, lead, tag in made:
+            watch_idx = next((idx for idx, h in enumerate(hours) if h >= r_hour), None)
+            if watch_idx is None:
+                continue
+            at = max(r_hour, 0)
+            target_arrival = (
+                line_state._before_news(sid)
+                if tag and line_state._before_news(sid) is not None
+                else arrival
+            )
+            eta_val = (
+                int(target_arrival)
+                if kind == "call"
+                else estimate_eta(at, int(target_arrival), bias, leg_nm)
+            )
+            event = {
+                "type": kind,
+                "kind": kind,
+                "ship": sid,
+                "hour": at,
+                "lead": lead,
+                "eta": eta_val,
+            }
+            if kind == "call":
+                text = (
+                    f"{ship_name} (ship {sid}) calls in: at buoy S, arriving hour {eta_val}."
+                )
+            else:
+                text = f"{ship_name} (ship {sid}): ETA hour {eta_val}, as of hour {at}."
+            reports_by_watch[watch_idx].append(
+                Notice(
+                    event_id=f"{kind}-{sid}-{lead}{tag}",
+                    index=-1,
+                    kind=kind,
+                    speaker=speaker,
+                    hour=hours[watch_idx],
+                    event_hour=int(target_arrival),
+                    text=text,
+                    event=event,
+                )
+            )
+
+    return [
+        Watch(
+            w.index,
+            w.hour,
+            w.notices
+            + tuple(sorted(reports_by_watch[idx], key=lambda n: (n.hour, n.event_id))),
+        )
+        for idx, w in enumerate(watches)
+    ]
+
+
 class ShippingLineState:
     """Deterministic in-process shipping-line A2A state machine (no LLM).
 
@@ -452,8 +732,16 @@ class ShippingLineState:
         hour: int,
         revealed: Collection[str],
     ) -> list[str]:
-        """Handle a revealed ``late``/``bunching``/``extra`` event (locks stand or lapse)."""
+        """Handle a revealed ``late``/``bunching``/``extra``/``eta``/``call`` event."""
         ekind = str(event.get("kind") or event.get("type") or "")
+        if ekind in ("eta", "call") and "ship" in event and "eta" in event:
+            sid = int(event["ship"])
+            if sid in self._vessels:
+                as_of = int(event.get("hour", hour))
+                self._tell(sid, as_of, int(event["eta"]))
+                if ekind == "call" and int(hour) >= self.actual_arrival(sid):
+                    self.arrived.add(sid)
+            return []
         if ekind == "extra" and "ship" in event and "eta" in event:
             self._tell(int(event["ship"]), hour, int(event["eta"]))
             return []
@@ -834,10 +1122,12 @@ __all__ = [
     "USAGE",
     "ShippingLineState",
     "anchor_wait_cost",
+    "attach_line_reports",
     "can_commit",
     "check_fcfs_queue",
     "departure_hour",
     "estimate_eta",
+    "executed_assignments",
     "format_reply_sentence",
     "leg_hours",
     "message_agent_tool_schema",

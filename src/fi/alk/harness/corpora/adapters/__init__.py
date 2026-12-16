@@ -24,6 +24,7 @@ class CorpusAdapter(ABC):
     evaluation_only: bool = False
     cost_mode: Literal["add", "multiply"] = "add"
     hide_task_identity: bool = False
+    default_seed: int = 0
 
     @abstractmethod
     def license(self) -> CorpusLicense:

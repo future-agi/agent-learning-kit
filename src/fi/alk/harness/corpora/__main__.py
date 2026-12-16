@@ -229,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_index.add_argument("--adapter", required=True, choices=sorted(ADAPTERS))
     p_index.add_argument("--root", required=True)
     p_index.add_argument("--out", required=True)
-    p_index.add_argument("--seed", type=int, default=0)
+    p_index.add_argument("--seed", type=int, default=None)
     p_index.add_argument(
         "--max-row-group-mb",
         type=float,

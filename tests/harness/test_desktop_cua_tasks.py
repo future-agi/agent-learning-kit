@@ -111,14 +111,24 @@ def test_desktop_terminate_records_status_without_awarding_reward_and_rejects_ru
         assert snap["terminate_status"] == "success"
         ds._display_num = None
 
-        # Valid terminate(status="failure") updates status
+        # Subsequent desktop actions after terminate are cleanly blocked!
+        with pytest.raises(ValueError, match="terminated"):
+            ds.execute_action({"action": "get_screen_size"})
+        with pytest.raises(ValueError, match="terminated"):
+            ds.execute_action({"action": "terminate", "status": "failure"})
+
+        # reset() clears termination state, allowing a fresh episode (including failure status)
+        ds.reset()
+        assert ds.terminated is False
+        assert ds.terminate_status is None
+
         res_fail = ds.execute_action({"action": "terminate", "status": "failure"})
         assert res_fail["status"] == "failure"
         assert "reward" not in res_fail
         assert ds.terminated is True
         assert ds.terminate_status == "failure"
 
-        # reset() clears termination state
+        # reset() clears termination state again
         ds.reset()
         assert ds.terminated is False
         assert ds.terminate_status is None
@@ -398,3 +408,76 @@ def test_desktop_calc_3_verifier_ods_parser_and_anti_self_report(
         assert v_rep.reward == 1.0
     finally:
         ds.close()
+
+
+# --- Gate G2 P2-1 & P2-2 regression tests --------------------------------------------
+
+
+def test_p2_1_desktop_verifier_rejects_planted_fifo_without_hanging(tmp_path: Path) -> None:
+    """P2-1: A planted FIFO at terminal_output.txt MUST fail immediately (<0.5s), never hang."""
+    import os
+    import time
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo not available on this platform")
+
+    ds = DesktopSession(tmp_path / "desk_fifo", width=1024, height=768, start_browser=False)
+    try:
+        ds.workspace_dir.mkdir(parents=True, exist_ok=True)
+        fifo_path = ds.workspace_dir / TERMINAL_OUTPUT_FILENAME
+        os.mkfifo(fifo_path)
+
+        t0 = time.monotonic()
+        verdict = verify_desktop_task("desktop-terminal-2", desktop_session=ds)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 0.5, f"FIFO check took {elapsed:.3f}s (must fail non-blocking)"
+        assert verdict.passed is False
+        assert verdict.decision.status is Status.FAILED
+        assert verdict.reward == 0.0
+        assert "not a regular file" in verdict.reason
+    finally:
+        ds.close()
+
+
+def test_p2_2_desktop_cua_tool_specs_include_get_screen_size_and_terminate_blocking(
+    tmp_path: Path,
+) -> None:
+    """P2-2: world_door._DESKTOP_CUA_TOOL_SPECS exposes get_screen_size and terminate, and
+    calling terminate blocks subsequent desktop actions cleanly.
+    """
+    from fi.alk.harness.world_door import (
+        DESKTOP_CUA_TOOLS,
+        SurfaceExecutor,
+        _DESKTOP_CUA_TOOL_SPECS,
+    )
+
+    spec_names = {s["name"] for s in _DESKTOP_CUA_TOOL_SPECS}
+    pub_names = {t.name for t in DESKTOP_CUA_TOOLS}
+    assert "desktop_get_screen_size" in spec_names
+    assert "desktop_terminate" in spec_names
+    assert spec_names == pub_names
+
+    ds = DesktopSession(tmp_path / "desk_cua", width=1024, height=768, start_browser=False)
+    try:
+        executor = SurfaceExecutor(desktop=ds)
+        sz = executor.run_agent_action("desktop_get_screen_size", {})
+        assert sz["ok"] is True
+        assert sz["width"] == 1024 and sz["height"] == 768
+
+        term = executor.run_agent_action("desktop_terminate", {"status": "success"})
+        assert term["ok"] is True
+        assert term["terminated"] is True
+        assert ds.terminated is True
+
+        # Subsequent actions through SurfaceExecutor MUST be blocked cleanly!
+        for tool_name, args in (
+            ("desktop_get_screen_size", {}),
+            ("desktop_wait", {"ms": 10}),
+            ("desktop_terminate", {"status": "failure"}),
+        ):
+            with pytest.raises(ValueError, match="terminated"):
+                executor.run_agent_action(tool_name, args)
+    finally:
+        ds.close()
+

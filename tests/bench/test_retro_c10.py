@@ -28,7 +28,6 @@ from fi.alk.bench.runners.retro import (
 from fi.alk.bench.sealers.retro_import import (
     EXPECTED_CURATED_SPLITS,
     EXPECTED_SOURCE_SPLITS,
-    EXPECTED_SOURCE_TOTAL,
     EXPECTED_STOCK_MOLECULES,
     EXPECTED_TEMPLATES,
     EXPECTED_TOTAL_REACTIONS,
@@ -365,29 +364,29 @@ def test_rdkit_version_pinned_in_bundle_and_rebuilds_on_mismatch(
 
 
 def test_retro_import_strict_count_validation_and_mismatch_refusal(tmp_path: Path) -> None:
-    full_manifest = {
+    # Real upstream `build_release.py` manifest schema (source has NO `total`, NO `curated`).
+    source_manifest = {
+        "schema_version": "retroenv-release-1",
+        "task_schema": "retro-task-v2",
+        "source": {
+            "name": "PaRoutes v2",
+            "url": "https://zenodo.org/records/7341155",
+            "license": "CC-BY-4.0",
+            "archive": "n1-routes.json.gz",
+            "archive_sha256": "0" * 64,
+            "archive_routes": 229_238,
+        },
         "library": {
             "train_visible_reactions": EXPECTED_TRAIN_VISIBLE_REACTIONS,
             "reactions": EXPECTED_TOTAL_REACTIONS,
             "templates": EXPECTED_TEMPLATES,
         },
-        "stock": {"molecules": EXPECTED_STOCK_MOLECULES},
-        "curated": dict(EXPECTED_CURATED_SPLITS),
-        "source": {"total": EXPECTED_SOURCE_TOTAL},
+        "stock": {"id": "paroutes-archive-leaves", "molecules": EXPECTED_STOCK_MOLECULES},
+        "summary": {split: {"standard": cnt} for split, cnt in EXPECTED_SOURCE_SPLITS.items()},
     }
-    # Exact curated counts pass.
+    # Exact source release passes strict_counts=True!
     validate_retro_manifest_counts(
-        full_manifest,
-        observed_total_reactions=EXPECTED_TOTAL_REACTIONS,
-        observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
-        observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
-        observed_templates=EXPECTED_TEMPLATES,
-        observed_split_counts=EXPECTED_CURATED_SPLITS,
-        strict_counts=True,
-    )
-    # Exact source counts pass.
-    validate_retro_manifest_counts(
-        full_manifest,
+        source_manifest,
         observed_total_reactions=EXPECTED_TOTAL_REACTIONS,
         observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
         observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
@@ -395,15 +394,63 @@ def test_retro_import_strict_count_validation_and_mismatch_refusal(tmp_path: Pat
         observed_split_counts=EXPECTED_SOURCE_SPLITS,
         strict_counts=True,
     )
-    # Off-by-one reaction count is refused!
+
+    # Real upstream `build_curated.py` manifest schema (`curated` has `{source, selections, note}`,
+    # `splits` has `{split: {tasks, tiers, use}}`, `summary` has `{split: {variant: count}}`).
+    curated_manifest = {
+        "schema_version": "retroenv-release-1",
+        "task_schema": "retro-task-v2",
+        "source": source_manifest["source"],
+        "library": source_manifest["library"],
+        "stock": source_manifest["stock"],
+        "curated": {
+            "source": "LiteFold/RetroEnv",
+            "selections": {
+                split: {"name": f"eval-{split}", "evalset_id": f"id-{split}"}
+                for split in EXPECTED_CURATED_SPLITS
+            },
+            "note": "task ids come from the frozen selections",
+        },
+        "splits": {
+            split: {"tasks": cnt, "tiers": {}, "use": split}
+            for split, cnt in EXPECTED_CURATED_SPLITS.items()
+        },
+        "summary": {split: {"standard": cnt} for split, cnt in EXPECTED_CURATED_SPLITS.items()},
+    }
+    # Exact curated release passes strict_counts=True!
+    validate_retro_manifest_counts(
+        curated_manifest,
+        observed_total_reactions=EXPECTED_TOTAL_REACTIONS,
+        observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
+        observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
+        observed_templates=EXPECTED_TEMPLATES,
+        observed_split_counts=EXPECTED_CURATED_SPLITS,
+        strict_counts=True,
+    )
+
+    # Curated manifest with missing selection split is refused!
+    bad_curated = json.loads(json.dumps(curated_manifest))
+    del bad_curated["curated"]["selections"]["heldout"]
     with pytest.raises(BenchError, match="retro_manifest_count_mismatch"):
         validate_retro_manifest_counts(
-            full_manifest,
-            observed_total_reactions=EXPECTED_TOTAL_REACTIONS - 1,
+            bad_curated,
+            observed_total_reactions=EXPECTED_TOTAL_REACTIONS,
             observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
             observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
             observed_templates=EXPECTED_TEMPLATES,
             observed_split_counts=EXPECTED_CURATED_SPLITS,
+            strict_counts=True,
+        )
+
+    # Off-by-one reaction count is refused!
+    with pytest.raises(BenchError, match="retro_manifest_count_mismatch"):
+        validate_retro_manifest_counts(
+            source_manifest,
+            observed_total_reactions=EXPECTED_TOTAL_REACTIONS - 1,
+            observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
+            observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
+            observed_templates=EXPECTED_TEMPLATES,
+            observed_split_counts=EXPECTED_SOURCE_SPLITS,
             strict_counts=True,
         )
 
@@ -530,3 +577,43 @@ def test_retro_import_synthetic_snapshot_seal_load_roundtrip_and_attribution(
         assert verdict["reward"] >= 0.70
     finally:
         runner.close()
+
+
+def test_retro_import_validates_real_upstream_mini_release_manifest() -> None:
+    """G2-P1-6: Validate strict_counts=True against the REAL upstream mini-release/manifest.json
+    when the read-only upstream clone is present beside the ALK checkout.
+    """
+    upstream_manifest_path = (
+        Path(__file__).resolve().parents[3]
+        / "fineenvs-upstream"
+        / "09-retroenv"
+        / "tests"
+        / "fixtures"
+        / "mini-release"
+        / "manifest.json"
+    )
+    if not upstream_manifest_path.is_file():
+        pytest.skip("external fineenvs-upstream clone not present")
+
+    manifest = json.loads(upstream_manifest_path.read_text(encoding="utf-8"))
+    # Real upstream manifest.json has NO `source.total` and NO flat `curated` int dict;
+    # strict_counts=True MUST accept it with either curated or source observed split counts!
+    validate_retro_manifest_counts(
+        manifest,
+        observed_total_reactions=EXPECTED_TOTAL_REACTIONS,
+        observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
+        observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
+        observed_templates=EXPECTED_TEMPLATES,
+        observed_split_counts=EXPECTED_CURATED_SPLITS,
+        strict_counts=True,
+    )
+    validate_retro_manifest_counts(
+        manifest,
+        observed_total_reactions=EXPECTED_TOTAL_REACTIONS,
+        observed_train_visible_reactions=EXPECTED_TRAIN_VISIBLE_REACTIONS,
+        observed_stock_molecules=EXPECTED_STOCK_MOLECULES,
+        observed_templates=EXPECTED_TEMPLATES,
+        observed_split_counts=EXPECTED_SOURCE_SPLITS,
+        strict_counts=True,
+    )
+

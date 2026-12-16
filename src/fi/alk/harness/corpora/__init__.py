@@ -49,7 +49,7 @@ from .storage import (
     ShardDiskCache,
     validate_remote_url,
 )
-from .verdict import PredictionRecord, Verifier, error_unit_for, exact_match
+from .verdict import PredictionRecord, Verifier, error_unit_for, exact_match, resolve_verifier
 
 __all__ = [
     "ADAPTERS",
@@ -95,6 +95,7 @@ __all__ = [
     "render_page",
     "render_panorama_view",
     "repack_parquet",
+    "resolve_verifier",
     "seal_corpus_suite",
     "select_blind_handles",
     "validate_license",

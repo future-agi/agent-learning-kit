@@ -257,7 +257,7 @@ class StreetGeolocationAdapter(CorpusAdapter):
         task: IndexedTask,
         raw_media: bytes,
         *,
-        reference: Mapping[str, Any],
+        reference: Mapping[str, Any] | None = None,
         frames: Sequence[GeoFrame] | None = None,
         frame_loader: Callable[[GeoFrame], bytes] | None = None,
         policy: RenderPolicy | None = None,
@@ -269,28 +269,38 @@ class StreetGeolocationAdapter(CorpusAdapter):
         hide_task_identity: bool | None = None,
         reveal_map: bool = True,
     ) -> GeoSession:
-        """Bind a stateful 11-tool :class:`GeoSession` to a sealed task and panorama bytes."""
-        true_lat = float(reference["lat"])
-        true_lon = float(reference["lon"])
-        country = str(reference.get("country") or "").strip() or None
-        attribution = normalize_attribution(
-            reference.get("attribution") or reference.get("contributor")
+        """Bind a stateful 11-tool :class:`GeoSession` to a sealed task and panorama bytes.
+
+        When ``reference`` is ``None`` (the served ``open_episode`` path, which MUST NOT read
+        the ``answers`` table), the session runs with deferred grading so ground truth is never
+        loaded until ``CorpusReleases.grade()``.
+        """
+        ref_map = reference if isinstance(reference, Mapping) else {}
+        true_lat: float | None = float(ref_map["lat"]) if "lat" in ref_map else None
+        true_lon: float | None = float(ref_map["lon"]) if "lon" in ref_map else None
+        country = str(ref_map.get("country") or "").strip() or None
+        attribution = (
+            normalize_attribution(ref_map.get("attribution") or ref_map.get("contributor"))
+            if ref_map
+            else {}
         )
         initial_heading = float(task.metadata.get("initial_heading_deg") or 0.0)
         start_frame = max(0, int(task.metadata.get("start_frame") or 0))
+        frame_lat = true_lat if true_lat is not None else 0.0
+        frame_lon = true_lon if true_lon is not None else 0.0
 
         if frames is not None and len(frames) > 0:
             geo_frames = tuple(frames)
-        elif isinstance(reference.get("frames"), Sequence) and len(reference["frames"]) > 0:
+        elif isinstance(ref_map.get("frames"), Sequence) and len(ref_map["frames"]) > 0:
             built: list[GeoFrame] = []
-            for idx, f_row in enumerate(reference["frames"]):
+            for idx, f_row in enumerate(ref_map["frames"]):
                 if not isinstance(f_row, Mapping):
                     continue
                 built.append(
                     GeoFrame(
                         image_id=str(f_row.get("image_id") or f"{task.row_key}-f{idx}"),
-                        lat=float(f_row.get("lat", true_lat)),
-                        lon=float(f_row.get("lon", true_lon)),
+                        lat=float(f_row.get("lat", frame_lat)),
+                        lon=float(f_row.get("lon", frame_lon)),
                         compass_angle=float(f_row.get("compass_angle", 0.0)),
                         captured_at=str(f_row.get("captured_at") or ""),
                         raw_image=raw_media if idx == start_frame and frame_loader is None else None,
@@ -299,8 +309,8 @@ class StreetGeolocationAdapter(CorpusAdapter):
             geo_frames = tuple(built) or (
                 GeoFrame(
                     image_id=task.row_key,
-                    lat=true_lat,
-                    lon=true_lon,
+                    lat=frame_lat,
+                    lon=frame_lon,
                     compass_angle=0.0,
                     captured_at=str(task.metadata.get("captured_at") or ""),
                     raw_image=raw_media,
@@ -313,8 +323,8 @@ class StreetGeolocationAdapter(CorpusAdapter):
             geo_frames = (
                 GeoFrame(
                     image_id=task.row_key,
-                    lat=true_lat,
-                    lon=true_lon,
+                    lat=frame_lat,
+                    lon=frame_lon,
                     compass_angle=0.0,
                     captured_at=str(task.metadata.get("captured_at") or ""),
                     raw_image=raw_media,
@@ -333,14 +343,32 @@ class StreetGeolocationAdapter(CorpusAdapter):
             initial_heading_deg=initial_heading,
             split=task.split,
         )
+        resolved_reward_shape: RewardShape = (
+            reward_shape
+            or (
+                task.metadata.get("reward_shape")
+                if task.metadata.get("reward_shape") in ("geoguessr", "mixture")
+                else None
+            )
+            or self.reward_shape
+        )
+        resolved_cost_mode: CostMode = (
+            cost_mode
+            or (
+                task.metadata.get("cost_mode")
+                if task.metadata.get("cost_mode") in ("subtract", "multiply")
+                else None
+            )
+            or self.cost_mode
+        )
         return GeoSession(
             spec,
             frame_loader=frame_loader,
             policy=policy or RenderPolicy(),
             max_steps=max_steps,
             max_free_calls=max_free_calls,
-            reward_shape=reward_shape or self.reward_shape,
-            cost_mode=cost_mode or self.cost_mode,
+            reward_shape=resolved_reward_shape,
+            cost_mode=resolved_cost_mode,
             hierarchical=hierarchical,
             hide_task_identity=(
                 self.hide_task_identity if hide_task_identity is None else bool(hide_task_identity)

@@ -248,11 +248,20 @@ class DescriptiveVqaJudge:
             ) from exc
 
         try:
+            if not isinstance(response, Mapping):
+                raise ValueError("VQA judge response was not a JSON object")
             choices = response["choices"]
+            if not isinstance(choices, (list, tuple)) or not choices:
+                raise ValueError("VQA judge response missing choices list")
             choice = choices[0]
+            if not isinstance(choice, Mapping):
+                raise ValueError("VQA judge choice entry was not an object")
             if choice.get("finish_reason") != "stop":
                 raise ValueError(f"Incomplete judge finish_reason: {choice.get('finish_reason')!r}")
-            content = choice["message"]["content"]
+            message = choice["message"]
+            if not isinstance(message, Mapping):
+                raise ValueError("VQA judge message entry was not an object")
+            content = message["content"]
             verdict = json.loads(content) if isinstance(content, str) else content
             if (
                 not isinstance(verdict, Mapping)
@@ -260,7 +269,7 @@ class DescriptiveVqaJudge:
                 or any(type(v) is not bool for v in verdict.values())
             ):
                 raise ValueError("Invalid VQA judge verdict schema")
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise JudgeUnavailable(
                 f"Malformed VQA judge verdict ({type(exc).__name__}); no reward was assigned"
             ) from exc

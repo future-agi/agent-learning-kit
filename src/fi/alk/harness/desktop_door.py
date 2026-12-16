@@ -1291,6 +1291,12 @@ class DesktopSession:
         kind = str(payload.get("action") or payload.get("type") or "").strip().lower()
         if not kind:
             raise ValueError("action is required")
+        with self._lock:
+            already_terminated = self._terminated
+        if already_terminated:
+            raise ValueError(
+                "desktop session is already terminated; subsequent desktop actions are blocked"
+            )
 
         before_png = (
             self.screenshot()

@@ -581,6 +581,8 @@ def test_seal_street_geolocation_offline_fixture_roundtrip(
     monkeypatch.setattr(socket, "create_connection", _no_network)
 
     sealer = _load_sealer_module()
+    # P2-7: live Mapillary SEARCH_FIELDS must include `creator` so --per-creator cap functions.
+    assert "creator" in sealer.SEARCH_FIELDS.split(",")
     out_dir = tmp_path / "sealed_geo"
     rc = sealer.main(
         [
@@ -759,3 +761,172 @@ def test_zero_matplotlib_zero_overpass_zero_network_in_serve_modules(
     session.apply("reverse_geocode", {"lat": 48.8566, "lon": 2.3522})
     fin = session.apply("submit_guess", {"lat": 48.8566, "lon": 2.3522})
     assert fin.done is True and fin.reward is not None and fin.reward > 0.9
+
+
+# --- 9. Gate G2 transport-level tests: served _CorpusDoor + GeoSession + P2-8 robustness -----
+
+
+def test_served_corpus_door_routes_all_11_tools_through_geo_session_and_grades(
+    tmp_path: Path,
+) -> None:
+    """G2-P1-1: CorpusReleases binds GeoSession per episode, routes all 11 tools through one
+    ledger, handles default pitch/fov on look, and auto-resolves street_geolocation_haversine.v1.
+    """
+    from fi.alk.harness.corpora import CorpusAccess, CorpusReleases
+    from fi.alk.harness.world_door import ToolCall
+
+    sealer = _load_sealer_module()
+    out_dir = tmp_path / "sealed_geo_served"
+    rc = sealer.main(
+        [
+            "--offline-fixture",
+            "--out",
+            str(out_dir),
+            "--target-tasks",
+            "6",
+            "--frames-per-task",
+            "2",
+            "--per-country",
+            "2",
+            "--per-creator",
+            "3",
+            "--eval-count",
+            "2",
+            "--seed",
+            "17",
+        ]
+    )
+    assert rc == 0
+
+    # Stage served root combining sources/*.parquet + shards/*.sqlite.gz.
+    served_root = tmp_path / "served_root"
+    served_root.mkdir()
+    for p in (out_dir / "sources").glob("*.parquet"):
+        (served_root / p.name).write_bytes(p.read_bytes())
+    (served_root / "shards").mkdir()
+    for p in (out_dir / "shards").glob("*.sqlite.gz"):
+        (served_root / "shards" / p.name).write_bytes(p.read_bytes())
+
+    # Construct CorpusReleases WITHOUT explicit verifier -> must auto-resolve street_geolocation_haversine.v1!
+    env_name = json.loads((out_dir / "environment" / "release.json").read_text(encoding="utf-8"))["name"]
+    releases = CorpusReleases(
+        [(out_dir / "environment", out_dir / "suite")],
+        access=CorpusAccess(root=served_root),
+        verify_hosted_license=True,
+    )
+    try:
+        ep = releases.open_episode(env_name, split="test", index=0, task=None)
+        door = ep.door
+        assert door.geo_session is not None
+
+        # Read the sealed truth only from tasks.jsonl so the test can submit an accurate guess.
+        tasks_by_key = {
+            t["task_id"]: t
+            for t in (
+                json.loads(line)
+                for line in (out_dir / "tasks.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+        }
+        true_task = tasks_by_key[door.task.row_key]
+        sf = true_task["frames"][true_task["start_frame"]]
+        true_lat, true_lon = float(sf["lat"]), float(sf["lon"])
+
+        # Drive ALL 11 tools through the REAL served door (including schema-minimal `look {"heading_deg": 90}`!).
+        all_11_calls: list[tuple[str, dict[str, Any]]] = [
+            ("look", {"heading_deg": 90}),
+            ("pan", {"delta_deg": 30.0}),
+            ("zoom", {"fov_deg": 60.0}),
+            ("move", {"direction": "forward", "meters": 10.0}),
+            ("place_pin", {"lat": true_lat, "lon": true_lon, "label": "cand"}),
+            ("view_map", {"lat": true_lat, "lon": true_lon}),
+            ("list_pins", {}),
+            ("clear_pins", {}),
+            ("measure", {"lat_a": true_lat, "lon_a": true_lon, "lat_b": 0.0, "lon_b": 0.0}),
+            ("reverse_geocode", {"lat": true_lat, "lon": true_lon}),
+            ("submit_guess", {"lat": true_lat, "lon": true_lon}),
+        ]
+        for idx, (tool_name, args) in enumerate(all_11_calls):
+            # Alternate ToolCall and (tool_name, args) signatures.
+            if idx % 2 == 0:
+                outcome = door.enter(
+                    ToolCall(
+                        action=f"corpus.{tool_name}",
+                        name=tool_name,
+                        tool=tool_name,
+                        arguments=args,
+                    )
+                )
+            else:
+                outcome = door.enter(tool_name, args)
+            assert outcome.outcome == "committed", f"{tool_name} refused: {outcome}"
+            assert outcome.status == 200
+
+        # Verify ONE ledger recorded all 11 tools with exact cost charges.
+        ledger = door.geo_session.ledger
+        assert set(ledger.tool_counts.keys()) == {name for name, _ in all_11_calls}
+        assert ledger.n_looks == 3  # look + pan + zoom
+        assert ledger.n_moves == 1
+        assert ledger.n_pins == 1
+        assert ledger.n_maps == 1
+        assert ledger.n_free_measure_calls == 1
+        expected_cost = 0.01 * 3 + 0.01 * 1 + 0.02 * 1 + 0.05 * 1
+        assert ledger.total_cost == pytest.approx(expected_cost)
+
+        # Post-terminal call on door must be refused without mutating ledger cost.
+        post_out = door.enter("look", {"heading_deg": 0})
+        assert post_out.outcome == "refused"
+        assert ledger.n_looks == 3
+
+        # Grade WITHOUT setting ep.set_answer -> must read submit_guess + cost ledger + auto-resolved verifier!
+        decision = releases.grade(ep)
+        assert decision.status is Status.PASSED
+        assert decision.provenance["verifier"] == "street_geolocation_haversine.v1"
+        assert decision.score is not None
+        # Exact location with multiply cost_mode -> 1.0 * (1.0 - expected_cost).
+        assert decision.score == pytest.approx(1.0 * (1.0 - expected_cost))
+        assert reward_for(decision) == pytest.approx(1.0 - expected_cost)
+        assert "attribution" in decision.provenance
+        ep.close()
+    finally:
+        releases.close()
+
+
+def test_geo_session_robustness_rejects_bad_args_without_charging() -> None:
+    """P2-8: GeoSession.apply catches KeyError/ValueError/TypeError and rejects NaN/inf/negative
+    span/fov/meters BEFORE charging the ledger.
+    """
+    session = GeoSession(_make_paris_task())
+
+    bad_calls: list[tuple[str, dict[str, Any]]] = [
+        ("look", {}),  # missing heading_deg (KeyError)
+        ("look", {"heading_deg": float("nan")}),
+        ("look", {"heading_deg": float("inf")}),
+        ("look", {"heading_deg": 90.0, "fov_deg": -10.0}),
+        ("look", {"heading_deg": 90.0, "fov_deg": 0.0}),
+        ("zoom", {"fov_deg": -5.0}),
+        ("zoom", {"fov_deg": float("nan")}),
+        ("move", {"direction": "forward", "meters": -10.0}),
+        ("move", {"direction": "forward", "meters": float("inf")}),
+        ("move", {"direction": "sideways"}),
+        ("place_pin", {"lat": 48.8, "lon": 2.3, "span_deg": -1.0}),
+        ("place_pin", {"lat": 48.8, "lon": 2.3, "span_deg": float("nan")}),
+        ("place_pin", {"lat": float("nan"), "lon": 2.3}),
+        ("view_map", {"lat": 48.8, "lon": 2.3, "span_deg": 0.0}),
+        ("view_map", {"lat": 95.0, "lon": 2.3}),
+        ("measure", {"lat_a": float("nan"), "lon_a": 0.0, "lat_b": 1.0, "lon_b": 1.0}),
+        ("reverse_geocode", {"lat": True, "lon": 0.0}),  # bool rejected
+        ("submit_guess", {"lat": float("inf"), "lon": 0.0}),
+        ("nonexistent_tool", {}),
+    ]
+    for tool_name, args in bad_calls:
+        res = session.apply(tool_name, args)
+        assert res.ok is False, f"{tool_name}({args}) should have failed"
+        assert res.error is not None and len(res.error) > 0
+
+    # Zero ledger charges incurred by any rejected call!
+    assert session.ledger.charged_steps == 0
+    assert session.ledger.total_cost == 0.0
+    assert session.ledger.n_free_measure_calls == 0
+    assert session.submitted is False
+

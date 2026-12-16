@@ -2203,6 +2203,29 @@ _DESKTOP_CUA_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "desktop_get_screen_size",
+        "description": "Return the live virtual desktop display width and height in pixels.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "desktop_terminate",
+        "description": (
+            "Signal episode completion on the virtual desktop ('success' or 'failure'). "
+            "Blocks subsequent desktop actions; never awards reward directly."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["success", "failure"],
+                    "description": "Agent-reported stop status ('success' or 'failure').",
+                }
+            },
+            "required": ["status"],
+        },
+    },
 )
 
 _DESKTOP_CUA_TOOL_NAMES = frozenset(spec["name"] for spec in _DESKTOP_CUA_TOOL_SPECS)

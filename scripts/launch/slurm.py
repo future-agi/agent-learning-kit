@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -29,6 +30,37 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RECIPES_DIR = REPO_ROOT / "examples" / "recipes"
 CONFIRM_ENV_VAR = "ALK_LAUNCH_CONFIRM"
+
+_SLURM_SAFE_HEADER_RE = re.compile(r"^[A-Za-z0-9._:/+-]+$")
+_SHELL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_slurm_header(field_name: str, value: Any) -> str:
+    """Reject newlines, control chars, whitespace, and shell metacharacters in #SBATCH fields."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"invalid SLURM header {field_name!r}: {value!r}")
+    text = str(value)
+    if not text or not _SLURM_SAFE_HEADER_RE.fullmatch(text):
+        raise ValueError(
+            f"unsafe SLURM header value for {field_name!r}: {text!r} "
+            "(newlines, whitespace, and shell metacharacters are forbidden)"
+        )
+    return text
+
+
+def _validate_positive_int(field_name: str, value: Any, *, allow_zero: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"SLURM header {field_name!r} must be an integer, got {value!r}")
+    if (allow_zero and value < 0) or (not allow_zero and value <= 0):
+        raise ValueError(f"SLURM header {field_name!r} out of range: {value!r}")
+    return value
+
+
+def _validate_shell_ident(field_name: str, value: Any) -> str:
+    text = str(value)
+    if not _SHELL_IDENT_RE.fullmatch(text):
+        raise ValueError(f"unsafe shell identifier for {field_name!r}: {text!r}")
+    return text
 
 
 class LaunchRefusedError(RuntimeError):
@@ -69,15 +101,22 @@ def _duration_to_slurm_time(raw: str) -> str:
 
 def render_sbatch_script(spec: Mapping[str, Any]) -> str:
     """Render a runnable ``sbatch`` script from a Slurm job spec dict."""
+    job_name = _validate_slurm_header("job_name", spec.get("job_name"))
+    partition = _validate_slurm_header("partition", spec.get("partition"))
+    cpus = _validate_positive_int("cpus_per_task", spec.get("cpus_per_task"), allow_zero=False)
+    mem = _validate_slurm_header("mem", spec.get("mem"))
+    time_str = _validate_slurm_header("time", spec.get("time"))
+    raw_gpus = spec.get("gpus")
+    gpus = _validate_positive_int("gpus", 0 if raw_gpus is None else raw_gpus, allow_zero=True)
+
     lines = [
         "#!/usr/bin/env bash",
-        f"#SBATCH --job-name={spec['job_name']}",
-        f"#SBATCH --partition={spec['partition']}",
-        f"#SBATCH --cpus-per-task={spec['cpus_per_task']}",
-        f"#SBATCH --mem={spec['mem']}",
-        f"#SBATCH --time={spec['time']}",
+        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --partition={partition}",
+        f"#SBATCH --cpus-per-task={cpus}",
+        f"#SBATCH --mem={mem}",
+        f"#SBATCH --time={time_str}",
     ]
-    gpus = int(spec.get("gpus") or 0)
     if gpus > 0:
         lines.append(f"#SBATCH --gres=gpu:{gpus}")
     lines.extend(
@@ -90,16 +129,27 @@ def render_sbatch_script(spec: Mapping[str, Any]) -> str:
         ]
     )
     for key, placeholder in (spec.get("secrets") or {}).items():
-        lines.append(f': "${{{key}:?must set {key} before submitting}}"  # placeholder={placeholder}')
+        ident = _validate_shell_ident("secret", key)
+        ph_text = str(placeholder)
+        if "\n" in ph_text or "\r" in ph_text:
+            raise ValueError(f"unsafe secret placeholder for {ident!r}: newlines forbidden")
+        lines.append(f': "${{{ident}:?must set {ident} before submitting}}"  # placeholder={ph_text}')
     lines.append("")
     for key, value in (spec.get("env") or {}).items():
-        lines.append(f"export {key}={shlex.quote(str(value))}")
-    cmd_str = " ".join(shlex.quote(arg) for arg in spec["command"])
+        ident = _validate_shell_ident("env", key)
+        lines.append(f"export {ident}={shlex.quote(str(value))}")
+    cmd_args = [str(arg) for arg in spec["command"]]
+    if any("\x00" in a for a in cmd_args):
+        raise ValueError("NUL byte forbidden in SLURM command arguments")
+    cmd_str = " ".join(shlex.quote(arg) for arg in cmd_args)
+    image_str = str(spec["image"])
+    if "\x00" in image_str:
+        raise ValueError("NUL byte forbidden in SLURM container image")
     lines.extend(
         [
             "",
-            f"CONTAINER_IMAGE={shlex.quote(str(spec['image']))}",
-            f"srun --container-image=\"$CONTAINER_IMAGE\" {cmd_str}",
+            f"CONTAINER_IMAGE={shlex.quote(image_str)}",
+            f'srun --container-image="$CONTAINER_IMAGE" {cmd_str}',
             "",
         ]
     )

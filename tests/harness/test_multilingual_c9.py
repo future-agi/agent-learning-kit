@@ -969,3 +969,362 @@ def test_sarvam_vendored_metrics_license_and_reported_not_rewarded() -> None:
         )
     )
     assert reward_for(d_reward) < 1.0  # type: ignore[operator]
+
+
+# ---------------------------------------------------------------------------
+# 9. Gate G2: verifier registry, served auto-dispatch, Nayana split alignment, P2-9 guards
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_verifier_registry_and_served_auto_dispatch(tmp_path: Path) -> None:
+    """G2-P1-2: resolve_verifier maps every sealed verifier_id and CorpusReleases auto-dispatches
+    multilingual_ocr.v1, asr_error_rate.v1, and latex_ocr_cer.v1 with full task metadata &
+    original unscaled image dimensions.
+    """
+    from fi.alk.harness.corpora import (
+        CorpusAccess,
+        CorpusReleases,
+        RenderPolicy,
+        resolve_verifier,
+        seal_corpus_suite,
+    )
+    from fi.alk.harness.corpora.verdict import (
+        exact_match,
+        latex_ocr_verifier,
+        street_geolocation_verifier,
+    )
+
+    assert resolve_verifier(None) is exact_match
+    assert resolve_verifier("") is exact_match
+    assert resolve_verifier("exact_match") is exact_match
+    assert resolve_verifier("exact_match.v1") is exact_match
+    assert resolve_verifier("street_geolocation_haversine.v1") is street_geolocation_verifier
+    assert resolve_verifier("latex_ocr_cer.v1") is latex_ocr_verifier
+    assert resolve_verifier("asr_error_rate.v1") is asr_verifier
+    assert resolve_verifier("fleurs_asr.v1") is asr_verifier
+    assert resolve_verifier("ocr_cer.v1") is ocr_cer_verifier
+    assert resolve_verifier("sarvam_ocr.v1") is ocr_cer_verifier
+    assert resolve_verifier("mcq_vqa.v1") is mcq_vqa_verifier
+    assert resolve_verifier("layout_detection.v1") is layout_detection_verifier
+    assert resolve_verifier("layout_detection_f1.v1") is layout_detection_verifier
+    assert resolve_verifier("descriptive_vqa.v1") is descriptive_vqa_verifier
+    assert resolve_verifier("multilingual_ocr.v1") is multilingual_ocr_verifier
+    with pytest.raises(KeyError):
+        resolve_verifier("unregistered_verifier.v99")
+
+    def _stage_bundle(
+        tag: str,
+        adapter_name: str,
+        src_dir: Path,
+        verifier_id: str,
+        *,
+        hosted: bool = True,
+        render_policy: RenderPolicy | None = None,
+    ) -> tuple[Path, Path, Path]:
+        idx_dir = tmp_path / f"{tag}_idx"
+        adapter = get_adapter(adapter_name)
+        rep = index_corpus(adapter, src_dir, idx_dir, render_policy=render_policy)
+        env_dir = tmp_path / f"{tag}_env"
+        env_dir.mkdir()
+        env_digest = "sha256:" + ("a" * 64)
+        (env_dir / "release.json").write_text(
+            json.dumps({"name": f"{tag}_env", "digest": env_digest}),
+            encoding="utf-8",
+        )
+        suite_dir = tmp_path / f"{tag}_suite"
+        seal_corpus_suite(
+            suite_dir,
+            name=f"{tag}_suite",
+            environment_digest=env_digest,
+            corpus_doc=rep.document,
+            license_info=adapter.license(),
+            verifier_id=verifier_id,
+            blind_handles=[],
+            proofs={"engine": "corpus_index", "document_overlap": 0, "blind_load_failures": 0},
+            attribution_text=adapter.license().attribution,
+            hosted=hosted,
+        )
+        served_root = tmp_path / f"{tag}_served"
+        served_root.mkdir()
+        for p in src_dir.glob("*.parquet"):
+            (served_root / p.name).write_bytes(p.read_bytes())
+        (served_root / "shards").mkdir()
+        for p in (idx_dir / "shards").glob("*.sqlite.gz"):
+            (served_root / "shards" / p.name).write_bytes(p.read_bytes())
+        return env_dir, suite_dir, served_root
+
+    # 1. FLEURS served with verifier_id="asr_error_rate.v1" (NO explicit verifier arg).
+    wav_bytes = _make_wav(duration_s=0.5)
+    fleurs_src = tmp_path / "fleurs_src"
+    fleurs_src.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "row_key": "en_us:test:1",
+                    "id": "1",
+                    "lang": "en_us",
+                    "split": "test",
+                    "transcription": "hello world today",
+                    "raw_transcription": "Hello, world today!",
+                    "translation": "",
+                    "target_lang": "",
+                    "num_samples": 8000,
+                    "sample_rate": 16000,
+                    "audio": wav_bytes,
+                }
+            ]
+        ),
+        fleurs_src / "fleurs_en.parquet",
+    )
+    f_env, f_suite, f_served = _stage_bundle("fleurs_auto", "fleurs", fleurs_src, "asr_error_rate.v1")
+    f_rel = CorpusReleases([(f_env, f_suite)], access=CorpusAccess(root=f_served), verify_hosted_license=True)
+    try:
+        # Find a transcription handle (skip language_id).
+        handles = f_rel.task_handles("fleurs_auto_env", "test")
+        tx_handle = next(h for h in handles if ".transcription." in h)
+        ep = f_rel.open_episode("fleurs_auto_env", split=None, index=None, task=tx_handle)
+        ep.set_answer("hello world")  # 1/3 WER -> 0.8 * (2/3), NOT 0.0 exact_match!
+        dec = f_rel.grade(ep)
+        assert dec.provenance["verifier"] == "asr_error_rate.v1"
+        assert dec.status is Status.FAILED
+        assert dec.score == pytest.approx(0.8 * (2.0 / 3.0))
+        ep.close()
+    finally:
+        f_rel.close()
+
+    # 2. LaTeX OCR served with verifier_id="latex_ocr_cer.v1" (NO explicit verifier arg).
+    latex_src = tmp_path / "latex_src"
+    latex_src.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "row_key": "latex-1",
+                    "id": "latex-1",
+                    "split": "test",
+                    "text": r"\frac{a}{b} + c",
+                    "image": _make_jpeg(80, 40),
+                }
+            ]
+        ),
+        latex_src / "latex.parquet",
+    )
+    l_env, l_suite, l_served = _stage_bundle(
+        "latex_auto", "latex_ocr_fixture", latex_src, "latex_ocr_cer.v1"
+    )
+    l_rel = CorpusReleases([(l_env, l_suite)], access=CorpusAccess(root=l_served), verify_hosted_license=True)
+    try:
+        ep = l_rel.open_episode("latex_auto_env", split="test", index=0, task=None)
+        ep.set_answer(r"\frac{a}{b} + d")  # partial match -> continuous CER score > 0
+        dec = l_rel.grade(ep)
+        assert dec.provenance["verifier"] == "latex_ocr_cer.v1"
+        assert dec.score is not None and 0.5 < dec.score < 1.0
+        ep.close()
+    finally:
+        l_rel.close()
+
+    # 3. Nayana BYO served with verifier_id="multilingual_ocr.v1" + downscaled RenderPolicy(max_page_megapixels=0.01):
+    #    200x200 (0.04 MP) downscales to ~100x100, while layout_detection reference boxes are in
+    #    ORIGINAL 200x200 pixels (> 100!) and MUST still score 1.0!
+    jpg_200 = _make_jpeg(200, 200)
+    raw_nayana = tmp_path / "nayana_raw_served" / "en"
+    raw_nayana.mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "image_id.txt": "document_4_page_1",
+                    "jpg": {"bytes": jpg_200},
+                    "regions.json": [
+                        {
+                            "region_id": "h1",
+                            "english_text": "Annual Report",
+                            "bbox": {"xmin": 10, "ymin": 5, "xmax": 190, "ymax": 150},
+                            "layout_type": "title",
+                        },
+                    ],
+                    "vqa.json": {
+                        "questions": [
+                            {
+                                "type": "mcq",
+                                "question": "What document is this?",
+                                "options": ["Invoice", "Annual Report", "Memo"],
+                                "answer": "Annual Report",
+                            },
+                            {
+                                "type": "descriptive",
+                                "question": "What is the title?",
+                                "answer": "Annual Report",
+                            },
+                        ]
+                    },
+                }
+            ]
+        ),
+        raw_nayana / "part0.parquet",
+    )
+    prepped_n = tmp_path / "nayana_prepped_served"
+    prepare_nayana(tmp_path / "nayana_raw_served", prepped_n, languages=["en"], split_seed=42)
+    n_env, n_suite, n_served = _stage_bundle(
+        "nayana_auto",
+        "nayana_ocr",
+        prepped_n,
+        "multilingual_ocr.v1",
+        hosted=False,
+        render_policy=RenderPolicy(max_page_megapixels=0.01),
+    )
+    n_rel = CorpusReleases([(n_env, n_suite)], access=CorpusAccess(root=n_served), verify_hosted_license=False)
+    try:
+        split_name = n_rel.splits("nayana_auto_env")[0].name
+        handles = list(n_rel.task_handles("nayana_auto_env", split_name))
+
+        # Layout detection with downscaled render (door.image_size < 200x200) but original 200x200 boxes!
+        layout_h = next(h for h in handles if ".layout_detection." in h)
+        ep_lay = n_rel.open_episode("nayana_auto_env", split=None, index=None, task=layout_h)
+        assert ep_lay.door.image_size is not None
+        assert ep_lay.door.image_size[0] < 190 and ep_lay.door.image_size[1] < 150
+        pred_boxes = json.dumps([{"label": "title", "bbox": [10, 5, 190, 150]}])
+        ep_lay.set_answer(pred_boxes)
+        dec_lay = n_rel.grade(ep_lay)
+        assert dec_lay.provenance["verifier"] == "multilingual_ocr.v1"
+        assert dec_lay.status is Status.PASSED and dec_lay.score == pytest.approx(1.0)
+        ep_lay.close()
+
+        # Section OCR partial match -> continuous CER score via multilingual_ocr.v1!
+        sec_h = next(h for h in handles if ".section_ocr." in h)
+        ep_sec = n_rel.open_episode("nayana_auto_env", split=None, index=None, task=sec_h)
+        ep_sec.set_answer("Annual Repor")
+        dec_sec = n_rel.grade(ep_sec)
+        assert dec_sec.provenance["verifier"] == "multilingual_ocr.v1"
+        assert dec_sec.status is Status.FAILED
+        assert dec_sec.score is not None and 0.7 < dec_sec.score < 0.9
+        ep_sec.close()
+
+        # Descriptive VQA carries `question` in task metadata into PredictionRecord.metadata!
+        dvqa_h = next(h for h in handles if ".descriptive_vqa." in h)
+        ep_dvqa = n_rel.open_episode("nayana_auto_env", split=None, index=None, task=dvqa_h)
+        assert ep_dvqa.door.task.metadata.get("question") == "What is the title?"
+        ep_dvqa.close()
+    finally:
+        n_rel.close()
+
+
+def test_nayana_prep_to_index_100_percent_split_agreement(tmp_path: Path) -> None:
+    """G2-P1-7: prep -> index on 100 synthetic documents has 100% split agreement (0 flips)
+    both when split column is present AND when indexing rows without a pre-assigned split.
+    """
+    jpg = _make_jpeg(100, 80)
+    raw_dir = tmp_path / "raw_100" / "en"
+    raw_dir.mkdir(parents=True)
+    raw_pages = [
+        {
+            "image_id.txt": f"document_{i}_page_1",
+            "jpg": {"bytes": jpg},
+            "regions.json": [
+                {
+                    "region_id": "r0",
+                    "english_text": f"Heading {i}",
+                    "bbox": {"xmin": 5, "ymin": 5, "xmax": 90, "ymax": 30},
+                    "layout_type": "title",
+                }
+            ],
+            "vqa.json": {"questions": []},
+        }
+        for i in range(100)
+    ]
+    pq.write_table(pa.Table.from_pylist(raw_pages), raw_dir / "part0.parquet")
+
+    prepped_dir = tmp_path / "prepped_100"
+    prepare_nayana(tmp_path / "raw_100", prepped_dir, languages=["en"], split_seed=42)
+
+    # Read prep's authoritative split per document_id.
+    prep_table = pq.read_table(prepped_dir / "nayana_en.parquet", columns=["document_id", "split"])
+    prep_splits: dict[str, str] = {}
+    for row in prep_table.to_pylist():
+        prep_splits[str(row["document_id"])] = str(row["split"])
+    assert len(prep_splits) == 100
+    assert set(prep_splits.values()) == {"train", "validation", "test"}
+
+    # 1. Index with DEFAULT seed (no explicit seed=42!) -> must preserve prep's splits 100%.
+    import gzip
+    from fi.alk.harness.corpora.index import ShardReader
+
+    idx_dir = tmp_path / "idx_100"
+    rep = index_corpus(get_adapter("nayana_ocr"), prepped_dir, idx_dir)
+    indexed_splits: dict[str, str] = {}
+    for shard in rep.document.shards:
+        db = tmp_path / f"shard_{shard.sha256[:12]}.sqlite"
+        db.write_bytes(gzip.decompress((idx_dir / shard.path).read_bytes()))
+        reader = ShardReader(db)
+        for ordinal in range(shard.first, shard.first + shard.count):
+            t = reader.read_task(ordinal)
+            indexed_splits[t.document_id] = t.split
+
+    assert indexed_splits == prep_splits
+
+    # 2. Even if Parquet has NO `split` column, default index seed MUST be 42 (0 flips!).
+    no_split_dir = tmp_path / "no_split_100"
+    no_split_dir.mkdir()
+    full_table = pq.read_table(prepped_dir / "nayana_en.parquet")
+    pq.write_table(full_table.drop(["split"]), no_split_dir / "nayana_en.parquet")
+
+    idx_no_split = tmp_path / "idx_no_split_100"
+    rep_ns = index_corpus(get_adapter("nayana_ocr"), no_split_dir, idx_no_split)
+    ns_splits: dict[str, str] = {}
+    for shard in rep_ns.document.shards:
+        db = tmp_path / f"ns_shard_{shard.sha256[:12]}.sqlite"
+        db.write_bytes(gzip.decompress((idx_no_split / shard.path).read_bytes()))
+        reader = ShardReader(db)
+        for ordinal in range(shard.first, shard.first + shard.count):
+            t = reader.read_task(ordinal)
+            ns_splits[t.document_id] = t.split
+
+    assert ns_splits == prep_splits
+
+
+def test_overlong_short_circuit_and_malformed_judge_payloads() -> None:
+    """P2-9: Overlong answers short-circuit before O(n*m) Levenshtein, and malformed judge
+    payloads raise JudgeUnavailable (never uncaught AttributeError).
+    """
+    import time
+
+    huge = "word " * 20_000  # 100 kB raw prediction
+    t0 = time.monotonic()
+    d_ocr = ocr_cer_verifier(
+        PredictionRecord(
+            task="t", family="section_ocr", language="en", script=None,
+            answer=huge, kind="text", reference="short target text",
+        )
+    )
+    d_asr = asr_verifier(
+        PredictionRecord(
+            task="t", family="transcription", language="en_us", script=None,
+            answer=huge, kind="text", reference="short target text",
+        )
+    )
+    elapsed = time.monotonic() - t0
+    assert d_ocr.status is Status.FAILED and d_ocr.score == 0.0
+    assert d_asr.status is Status.FAILED and d_asr.score == 0.0
+    assert elapsed < 0.25, f"overlong guard took {elapsed:.3f}s (should short-circuit before Levenshtein)"
+
+    # Malformed judge replies must raise JudgeUnavailable (never AttributeError/TypeError).
+    malformed_payloads: list[Any] = [
+        {"choices": ["x"]},
+        {"choices": []},
+        {"choices": [{"finish_reason": "stop", "message": "not-a-dict"}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": None}}]},
+    ]
+    for payload in malformed_payloads:
+        judge = DescriptiveVqaJudge(
+            api_key="test-key",
+            transport=lambda _u, _h, _p, _t, resp=payload: resp,  # type: ignore[misc]
+        )
+        with pytest.raises(JudgeUnavailable):
+            judge.score(
+                language="en",
+                question="What is shown?",
+                reference="A bridge.",
+                candidate="A bridge.",
+            )
+

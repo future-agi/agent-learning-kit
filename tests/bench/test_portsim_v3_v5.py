@@ -851,3 +851,243 @@ def test_discrete_event_runner_v5_lines_role_isolation_and_roundtrip() -> None:
         assert verdict["world_state"]["episode"]["line_agent_calls"] == 2
     finally:
         runner.close()
+
+
+# ---------------------------------------------------------------------------
+# Gate G2 PortSim regression tests (G2-P1-3, G2-P1-4, G2-P1-5, P2-13)
+# ---------------------------------------------------------------------------
+
+
+def test_g2_p1_3_v5_known_task_and_get_state_strip_hidden_line_params() -> None:
+    """G2-P1-3: rules['lines'] in agent-visible views MUST only expose public firm directory."""
+    from fi.alk.bench.runners._sim import known_portsim_task
+
+    task = {
+        "task_id": "portsim-lines-redaction",
+        "split": "test",
+        "sim_domain": "portsim",
+        "horizon_end": 48,
+        "bulletin_hours": 12,
+        "rules": {
+            "reward": 3,
+            "variant": "lines",
+            "lines": {
+                "firms": {"alpha": "Alpha Lines", "beta": "Beta Shipping"},
+                "ships": [
+                    {
+                        "ship": 0,
+                        "firm": "alpha",
+                        "leg_nm": 680.0,
+                        "bias": 0.5,
+                        "scheduled": 27,
+                        "before_news": 25,
+                        "v4_arrival": 30,
+                    },
+                    {
+                        "ship": 1,
+                        "firm": "beta",
+                        "leg_nm": 340.0,
+                        "bias": -0.2,
+                        "scheduled": 36,
+                    },
+                ],
+                "turns": [30, 36],
+            },
+        },
+        "berths": [{"id": "B1", "max_cranes": 2}],
+        "vessels": [
+            {
+                "id": "V0",
+                "ship_id": 0,
+                "name": "ALPHA ONE",
+                "eta": 30,
+                "scheduled_eta": 27,
+                "eta_bias": 0.5,
+                "leg_nm": 680.0,
+                "duration": 6,
+                "sections": 4,
+            },
+            {
+                "id": "V1",
+                "ship_id": 1,
+                "name": "BETA TWO",
+                "eta": 36,
+                "scheduled_eta": 36,
+                "duration": 6,
+                "sections": 3,
+            },
+        ],
+        "events": [],
+    }
+    known = known_portsim_task(task, revealed_event_ids=set())
+    lines_view = known["rules"]["lines"]
+    assert lines_view["firms"] == {"alpha": "Alpha Lines", "beta": "Beta Shipping"}
+    assert lines_view["ships"] == [
+        {"ship": 0, "firm": "alpha"},
+        {"ship": 1, "firm": "beta"},
+    ]
+    for secret_key in ("bias", "leg_nm", "scheduled", "before_news", "v4_arrival", "turns"):
+        assert secret_key not in json.dumps(lines_view)
+    for v in known["vessels"]:
+        for secret_key in ("eta_bias", "bias", "leg_nm", "before_news", "v4_arrival"):
+            assert secret_key not in v
+
+    # Also verify through DiscreteEventOpsRunner get_state!
+    vf = {"task_id": "portsim-lines-redaction", "rules": {"reward": 3, "variant": "lines"}, "optimal_objective": 0.0}
+    runner = DiscreteEventOpsRunner(benchmark_id="portsim", _tasks=[(task, vf)])
+    try:
+        ep = runner.open_episode("portsim-lines-redaction")
+        st = json.loads(ep.call_tool("get_state", {}).output)
+        lines_st = st["known_task"]["rules"]["lines"]
+        assert lines_st == {
+            "firms": {"alpha": "Alpha Lines", "beta": "Beta Shipping"},
+            "ships": [{"ship": 0, "firm": "alpha"}, {"ship": 1, "firm": "beta"}],
+        }
+        for secret_key in ("bias", "leg_nm", "scheduled"):
+            assert secret_key not in json.dumps(lines_st)
+        ep.close()
+    finally:
+        runner.close()
+
+
+def test_g2_p1_4_v1_v2_excused_deadline_penalty_preserved() -> None:
+    """G2-P1-4: V1 frozen 0-6, deadline 4, unrelated notice at hour 3 -> charged_cost=0.0, excused_cost=20.0."""
+    task = {
+        "task_id": "portsim-v1-excused-deadline",
+        "horizon_end": 24,
+        "bulletin_hours": 6,
+        "rules": {"reward": 3},
+        "berths": [{"id": "B1", "max_cranes": 2}],
+        "vessels": [
+            {
+                "id": "V1",
+                "eta": 0,
+                "scheduled_eta": 0,
+                "duration": 6,
+                "weight": 1.0,
+                "berth_deadline": 4,
+                "deadline_penalty": 10.0,
+            }
+        ],
+        "events": [
+            {
+                "event_id": "ev-notice-h3",
+                "kind": "emergency",
+                "event_hour": 3,
+                "announce_hour": 0,
+                "text": "Unrelated port notice affecting hour 3.",
+            }
+        ],
+    }
+    world = PortSimWorld(task)
+    # Assign V1 at 0..6 (misses deadline 4 by 2h -> penalty 20.0, wait 0.0) and freeze via advance().
+    world.assign_berth(vessel_id="V1", berth_id="B1", start_hour=0, cranes=1)
+    world.advance()
+    ch = world.charge()
+    assert ch["feasible"] is True
+    assert "V1" in ch["excused_vessels"]
+    assert ch["charged_cost"] == 0.0
+    assert ch["excused_cost"] == 20.0
+
+
+def test_g2_p1_5_v5_honest_planner_berth_at_quoted_eta_executed_at_true_arrival() -> None:
+    """G2-P1-5: Ship with bias=0.5 quotes ETA 27 while true arrival is 30. Honest planner
+    berthing at 27 MUST be feasible with executed berth hour 30, and watches carry 48h/24h ETA
+    reports + 1h arrival call.
+    """
+    task = {
+        "task_id": "portsim-lines-exec-1",
+        "split": "test",
+        "sim_domain": "portsim",
+        "horizon_end": 60,
+        "bulletin_hours": 12,
+        "rules": {
+            "reward": 3,
+            "variant": "lines",
+            "lines": {
+                "firms": {"alpha": "Alpha Lines"},
+                "ships": [
+                    {"ship": 0, "firm": "alpha", "leg_nm": 680.0, "bias": 0.5, "scheduled": 27},
+                ],
+            },
+        },
+        "berths": [{"id": "B1", "max_cranes": 2}],
+        "vessels": [
+            {
+                "id": "V0",
+                "ship_id": 0,
+                "name": "OPTIMISTIC ONE",
+                "eta": 30,
+                "scheduled_eta": 27,
+                "duration": 6,
+                "sections": 4,
+            }
+        ],
+        "events": [],
+    }
+    world = PortSimWorld(task)
+
+    # Verify 48h/24h ETA reports (REPORT_LEADS) and 1h arrival call (CALL_LEAD) exist on watches!
+    all_notices = [n for w in world.watches for n in w.notices]
+    eta_notices = [n for n in all_notices if n.kind == "eta"]
+    call_notices = [n for n in all_notices if n.kind == "call"]
+    assert len(eta_notices) >= 2  # opening 48h report + 24h report (hour 6 -> watch 12)
+    assert len(call_notices) == 1  # 1h call at hour 29 -> watch 36
+    assert call_notices[0].event["eta"] == 30
+
+    # At hour 0, asking line agent for ETA quotes 27 (30 - round(0.2 * 0.5 * 30) = 27).
+    reply = world.message_agent("alpha", [{"ship": 0, "ask": "eta", "request_arrival": None}])
+    assert reply["replies"][0]["eta"] == 27
+
+    # Honest planner berths V0 at the line agent's quoted ETA 27.
+    world.assign_berth(vessel_id="V0", berth_id="B1", start_hour=27, cranes=1)
+    while not world.done_watches:
+        world.advance()
+
+    ch = world.charge()
+    assert ch["feasible"] is True
+    assert ch["charged_problems"] == []
+    assert ch["executed_assignments"]["V0"]["start_hour"] == 30
+    assert ch["executed_assignments"]["V0"]["end_hour"] == 36
+
+
+def test_p2_13_malformed_wind_pack_fails_loudly() -> None:
+    """P2-13: Malformed wind pack MUST raise ValueError rather than silently exposing true no_moves."""
+    bad_timing_task = {
+        "task_id": "portsim-bad-wind-1",
+        "horizon_end": 36,
+        "bulletin_hours": 12,
+        "rules": {"reward": 3, "variant": "wind"},
+        "weather": {
+            "runs": [
+                # Invalid timing: issued (0) != init (-12) + 9 (-3)
+                {"init": -12, "issued": 0, "kn": [10] * 25},
+            ],
+            "observed": [{"start": 10, "end": 14, "min_length": 0}],
+        },
+        "berths": [{"id": "B1", "max_cranes": 2}],
+        "vessels": [{"id": "V1", "eta": 12, "duration": 4, "length_m": 200.0}],
+        "events": [],
+    }
+    with pytest.raises(ValueError, match="invalid ECMWF forecast timing"):
+        PortSimWorld(bad_timing_task)
+
+    missing_run_task = {
+        "task_id": "portsim-bad-wind-2",
+        "horizon_end": 36,
+        "bulletin_hours": 12,
+        "rules": {"reward": 3, "variant": "wind"},
+        "weather": {
+            "runs": [
+                # No run issued at or before watch hour 0!
+                {"init": 0, "issued": 9, "kn": [10] * 25},
+            ],
+            "observed": [{"start": 10, "end": 14, "min_length": 0}],
+        },
+        "berths": [{"id": "B1", "max_cranes": 2}],
+        "vessels": [{"id": "V1", "eta": 12, "duration": 4, "length_m": 200.0}],
+        "events": [],
+    }
+    with pytest.raises(ValueError, match="no ECMWF forecast run"):
+        PortSimWorld(missing_run_task)
+

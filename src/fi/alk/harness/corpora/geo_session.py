@@ -340,13 +340,17 @@ class GeoFrame:
 
 @dataclass(frozen=True)
 class GeoTaskSpec:
-    """Complete specification for one Street Geolocation episode."""
+    """Complete specification for one Street Geolocation episode.
+
+    ``true_lat`` and ``true_lon`` may be ``None`` during served episodes where ``open_episode``
+    must not read the ``answers`` table and grading is deferred to ``CorpusReleases.grade()``.
+    """
 
     task_id: str
     sequence_id: str
     frames: tuple[GeoFrame, ...]
-    true_lat: float
-    true_lon: float
+    true_lat: float | None = None
+    true_lon: float | None = None
     start_frame: int = 0
     country: str | None = None
     attribution: Mapping[str, Any] = field(default_factory=dict)
@@ -381,6 +385,7 @@ class GeoStepResult:
     ok: bool
     done: bool
     feedback: str
+    error: str | None = None
     media: Media | None = None
     image_kind: Literal["view", "map", "none"] = "none"
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -851,6 +856,7 @@ class GeoSession:
         self.total_moved_meters: float = 0.0
         self.pins: list[dict[str, Any]] = []
         self.submitted: bool = False
+        self.submitted_guess: dict[str, Any] | None = None
         self.ledger = CostLedger(max_steps=max_steps, max_free_calls=max_free_calls)
         self.terminal_result: GeoScoreResult | None = None
 
@@ -959,12 +965,60 @@ class GeoSession:
 
     # --- Single ledger entry point -------------------------------------------------------
 
+    @staticmethod
+    def _parse_finite_float(
+        args: Mapping[str, Any],
+        key: str,
+        *,
+        default: float | None = None,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        strictly_positive: bool = False,
+    ) -> float:
+        if key not in args or args[key] is None:
+            if default is None:
+                raise KeyError(f"missing required numeric argument {key!r}")
+            raw: Any = default
+        else:
+            raw = args[key]
+        if isinstance(raw, bool):
+            raise TypeError(f"argument {key!r} must be a finite number, not bool")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"argument {key!r} must be finite, got {raw!r}")
+        if strictly_positive and val <= 0.0:
+            raise ValueError(f"argument {key!r} must be > 0, got {val!r}")
+        if min_val is not None and val < min_val:
+            raise ValueError(f"argument {key!r} must be >= {min_val}, got {val!r}")
+        if max_val is not None and val > max_val:
+            raise ValueError(f"argument {key!r} must be <= {max_val}, got {val!r}")
+        return val
+
     def apply(self, action_name: str, args: Mapping[str, Any] | None = None) -> GeoStepResult:
         """Execute ANY of the 11 GeoGuesser tools through the single cost ledger."""
         handler = self._dispatch.get(action_name)
         if handler is None:
-            raise ValueError(
-                f"Unknown GeoGuesser tool {action_name!r}; expected one of {sorted(self._dispatch)}"
+            err_msg = (
+                f"Unknown GeoGuesser tool {action_name!r}; "
+                f"expected one of {sorted(self._dispatch)}"
+            )
+            return GeoStepResult(
+                tool=str(action_name),
+                ok=False,
+                done=self.submitted,
+                feedback=err_msg,
+                error=err_msg,
+                metadata=self._observation_metadata(terminal=self.submitted),
+            )
+        if args is not None and not isinstance(args, Mapping):
+            err_msg = f"arguments for {action_name!r} must be a mapping"
+            return GeoStepResult(
+                tool=action_name,
+                ok=False,
+                done=self.submitted,
+                feedback=err_msg,
+                error=err_msg,
+                metadata=self._observation_metadata(terminal=self.submitted),
             )
         call_args = dict(args or {})
 
@@ -975,30 +1029,42 @@ class GeoSession:
                 ok=False,
                 done=True,
                 feedback="The episode is over; the guess was already made.",
+                error="episode already submitted",
                 metadata=self._observation_metadata(terminal=True),
             )
 
-        if action_name == "submit_guess":
-            return handler(call_args)
-
-        if self.ledger.steps_remaining <= 0:
+        if action_name != "submit_guess" and self.ledger.steps_remaining <= 0:
             self.ledger.record(action_name, "budget_exhausted")
             return GeoStepResult(
                 tool=action_name,
                 ok=False,
                 done=False,
                 feedback="Out of actions. Call submit_guess with your best estimate.",
+                error="budget_exhausted",
                 metadata=self._observation_metadata(terminal=False),
             )
 
-        return handler(call_args)
+        try:
+            return handler(call_args)
+        except (KeyError, ValueError, TypeError) as exc:
+            err_msg = str(exc)
+            return GeoStepResult(
+                tool=action_name,
+                ok=False,
+                done=False,
+                feedback=f"Invalid arguments for {action_name}: {err_msg}",
+                error=err_msg,
+                metadata=self._observation_metadata(terminal=False),
+            )
 
     # --- Per-tool handlers (called ONLY by apply) ----------------------------------------
 
     def _handle_look(self, args: Mapping[str, Any]) -> GeoStepResult:
-        heading = float(args["heading_deg"]) % 360.0
-        pitch = max(-60.0, min(60.0, float(args.get("pitch_deg", 0.0))))
-        fov = max(20.0, min(120.0, float(args.get("fov_deg", 90.0))))
+        heading = self._parse_finite_float(args, "heading_deg") % 360.0
+        pitch_raw = self._parse_finite_float(args, "pitch_deg", default=0.0)
+        fov_raw = self._parse_finite_float(args, "fov_deg", default=90.0, strictly_positive=True)
+        pitch = max(-60.0, min(60.0, pitch_raw))
+        fov = max(20.0, min(120.0, fov_raw))
         self.heading_deg = heading
         self.pitch_deg = pitch
         self.fov_deg = fov
@@ -1019,7 +1085,7 @@ class GeoSession:
         )
 
     def _handle_pan(self, args: Mapping[str, Any]) -> GeoStepResult:
-        delta = float(args["delta_deg"])
+        delta = self._parse_finite_float(args, "delta_deg")
         self.heading_deg = (self.heading_deg + delta) % 360.0
         self.ledger.n_looks += 1
         self.ledger.record("pan", "n_looks")
@@ -1038,7 +1104,8 @@ class GeoSession:
         )
 
     def _handle_zoom(self, args: Mapping[str, Any]) -> GeoStepResult:
-        fov = max(20.0, min(120.0, float(args["fov_deg"])))
+        fov_raw = self._parse_finite_float(args, "fov_deg", strictly_positive=True)
+        fov = max(20.0, min(120.0, fov_raw))
         self.fov_deg = fov
         self.ledger.n_looks += 1
         self.ledger.record("zoom", "n_looks")
@@ -1060,7 +1127,7 @@ class GeoSession:
         direction = str(args.get("direction", "forward")).strip().lower()
         if direction not in ("forward", "backward"):
             raise ValueError(f"move direction must be 'forward' or 'backward', got {direction!r}")
-        meters = max(0.0, float(args.get("meters", 10.0)))
+        meters = self._parse_finite_float(args, "meters", default=10.0, min_val=0.0)
 
         step = 1 if direction == "forward" else -1
         current = self.frame_index
@@ -1112,12 +1179,10 @@ class GeoSession:
         )
 
     def _handle_place_pin(self, args: Mapping[str, Any]) -> GeoStepResult:
-        lat = float(args["lat"])
-        lon = float(args["lon"])
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            raise ValueError(f"pin coordinates out of range: ({lat}, {lon})")
+        lat = self._parse_finite_float(args, "lat", min_val=-90.0, max_val=90.0)
+        lon = self._parse_finite_float(args, "lon", min_val=-180.0, max_val=180.0)
         label = str(args.get("label") or "")
-        span_deg = float(args.get("span_deg", 7.0))
+        span_deg = self._parse_finite_float(args, "span_deg", default=7.0, strictly_positive=True)
 
         prev = (self.pins[-1]["lat"], self.pins[-1]["lon"]) if self.pins else None
         idx = len(self.pins) + 1
@@ -1161,11 +1226,9 @@ class GeoSession:
         )
 
     def _handle_view_map(self, args: Mapping[str, Any]) -> GeoStepResult:
-        lat = float(args["lat"])
-        lon = float(args["lon"])
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            raise ValueError(f"map coordinates out of range: ({lat}, {lon})")
-        span_deg = float(args.get("span_deg", 7.0))
+        lat = self._parse_finite_float(args, "lat", min_val=-90.0, max_val=90.0)
+        lon = self._parse_finite_float(args, "lon", min_val=-180.0, max_val=180.0)
+        span_deg = self._parse_finite_float(args, "span_deg", default=7.0, strictly_positive=True)
 
         self.ledger.n_maps += 1
         self.ledger.record("view_map", "n_maps")
@@ -1233,10 +1296,10 @@ class GeoSession:
         )
 
     def _handle_measure(self, args: Mapping[str, Any]) -> GeoStepResult:
-        lat_a = float(args["lat_a"])
-        lon_a = float(args["lon_a"])
-        lat_b = float(args["lat_b"])
-        lon_b = float(args["lon_b"])
+        lat_a = self._parse_finite_float(args, "lat_a", min_val=-90.0, max_val=90.0)
+        lon_a = self._parse_finite_float(args, "lon_a", min_val=-180.0, max_val=180.0)
+        lat_b = self._parse_finite_float(args, "lat_b", min_val=-90.0, max_val=90.0)
+        lon_b = self._parse_finite_float(args, "lon_b", min_val=-180.0, max_val=180.0)
 
         if self.ledger.n_free_measure_calls < self.ledger.max_free_calls:
             self.ledger.n_free_measure_calls += 1
@@ -1268,8 +1331,8 @@ class GeoSession:
         )
 
     def _handle_reverse_geocode(self, args: Mapping[str, Any]) -> GeoStepResult:
-        lat = float(args["lat"])
-        lon = float(args["lon"])
+        lat = self._parse_finite_float(args, "lat", min_val=-90.0, max_val=90.0)
+        lon = self._parse_finite_float(args, "lon", min_val=-180.0, max_val=180.0)
         self.ledger.record("reverse_geocode", "free")
         text = _reverse_geocode_text(lat, lon)
         return GeoStepResult(
@@ -1281,17 +1344,43 @@ class GeoSession:
         )
 
     def _handle_submit_guess(self, args: Mapping[str, Any]) -> GeoStepResult:
-        lat = float(args["lat"])
-        lon = float(args["lon"])
-        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-            raise ValueError(f"guess coordinates out of range: ({lat}, {lon})")
+        lat = self._parse_finite_float(args, "lat", min_val=-90.0, max_val=90.0)
+        lon = self._parse_finite_float(args, "lon", min_val=-180.0, max_val=180.0)
         country_hint = str(args.get("country") or "")
-        conf_raw = float(args.get("confidence", -1.0))
+        conf_raw = self._parse_finite_float(args, "confidence", default=-1.0)
         confidence = None if conf_raw < 0.0 else max(0.0, min(1.0, conf_raw))
         reasoning = str(args.get("reasoning") or "")
 
         self.submitted = True
+        self.submitted_guess = {
+            "lat": lat,
+            "lon": lon,
+            "country": country_hint,
+            "confidence": confidence,
+            "reasoning": reasoning,
+        }
         self.ledger.record("submit_guess", "terminal")
+
+        # Served episodes defer ground-truth reading to CorpusReleases.grade().
+        if self._task.true_lat is None or self._task.true_lon is None:
+            term_meta = {
+                **self._observation_metadata(terminal=False),
+                "guess": [lat, lon],
+                "confidence": confidence,
+                "reasoning": reasoning or None,
+                "cost_ledger": self.ledger.to_dict(
+                    cost_mode=self._cost_mode,
+                    reward_shape=self._reward_shape,
+                ),
+                "submitted": True,
+            }
+            return GeoStepResult(
+                tool="submit_guess",
+                ok=True,
+                done=True,
+                feedback=f"Final guess recorded at {lat:.4f}, {lon:.4f}.",
+                metadata=term_meta,
+            )
 
         scored = score_geoguessr(
             lat,

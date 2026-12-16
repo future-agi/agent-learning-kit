@@ -380,11 +380,12 @@ def ocr_cer_verifier(record: PredictionRecord) -> Decision:
             failure_detail="the corpus verifier failed",
         )
     raw_pred = str(record.answer or "")
-    overlong = is_overlong(raw_pred, raw_ref)
+    if is_overlong(raw_pred, raw_ref):
+        return Decision(status=Status.FAILED, score=0.0)
     predicted = normalize_text(raw_pred)
     cer = _levenshtein(list(predicted), list(target)) / len(target)
-    exact = (predicted == target) and not overlong
-    reward = 0.0 if overlong else ERROR_WEIGHT * max(0.0, 1.0 - cer) + EXACT_WEIGHT * float(exact)
+    exact = predicted == target
+    reward = ERROR_WEIGHT * max(0.0, 1.0 - cer) + EXACT_WEIGHT * float(exact)
     return Decision(
         status=Status.PASSED if exact else Status.FAILED,
         score=reward,
@@ -433,19 +434,15 @@ def asr_verifier(record: PredictionRecord) -> Decision:
             failure_code="verifier_failed",
             failure_detail="the corpus verifier failed",
         )
-    pred_norm = normalize_asr_text(raw_pred, family)
     unit = record.effective_error_unit()
     is_unspaced = bool(record.language and record.language.strip().lower() in CER_LANGUAGES)
     if unit == "cer":
         if is_unspaced:
             ref_tokens = [c for c in ref_norm if not c.isspace()]
-            pred_tokens = [c for c in pred_norm if not c.isspace()]
         else:
             ref_tokens = list(ref_norm)
-            pred_tokens = list(pred_norm)
     else:
         ref_tokens = ref_norm.split()
-        pred_tokens = pred_norm.split()
 
     if not ref_tokens:
         return Decision(
@@ -453,9 +450,21 @@ def asr_verifier(record: PredictionRecord) -> Decision:
             failure_code="verifier_failed",
             failure_detail="the corpus verifier failed",
         )
+    if overlong:
+        return Decision(status=Status.FAILED, score=0.0)
+
+    pred_norm = normalize_asr_text(raw_pred, family)
+    if unit == "cer":
+        if is_unspaced:
+            pred_tokens = [c for c in pred_norm if not c.isspace()]
+        else:
+            pred_tokens = list(pred_norm)
+    else:
+        pred_tokens = pred_norm.split()
+
     err = _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens)
-    exact = (pred_norm == ref_norm) and not overlong
-    reward = 0.0 if overlong else ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
+    exact = pred_norm == ref_norm
+    reward = ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
     return Decision(
         status=Status.PASSED if exact else Status.FAILED,
         score=reward,
@@ -506,13 +515,21 @@ def layout_detection_verifier(record: PredictionRecord) -> Decision:
         )
     width: int | None = None
     height: int | None = None
-    if record.image_size is not None:
+    # Prefer original unscaled image dimensions from task metadata over downscaled door.image_size.
+    orig_w = record.metadata.get("image_width")
+    orig_h = record.metadata.get("image_height")
+    if not (isinstance(orig_w, int) and not isinstance(orig_w, bool) and isinstance(orig_h, int) and not isinstance(orig_h, bool)):
+        orig_w = record.metadata.get("page_width")
+        orig_h = record.metadata.get("page_height")
+    if (
+        isinstance(orig_w, int)
+        and not isinstance(orig_w, bool)
+        and isinstance(orig_h, int)
+        and not isinstance(orig_h, bool)
+    ):
+        width, height = orig_w, orig_h
+    elif record.image_size is not None:
         width, height = int(record.image_size[0]), int(record.image_size[1])
-    else:
-        pw = record.metadata.get("page_width")
-        ph = record.metadata.get("page_height")
-        if isinstance(pw, int) and isinstance(ph, int):
-            width, height = pw, ph
     try:
         reward, metrics = score_layout(
             str(record.answer or ""),
@@ -634,6 +651,42 @@ def street_geolocation_verifier(record: PredictionRecord, **kwargs: Any) -> Deci
 street_geolocation_verifier.verifier_id = "street_geolocation_haversine.v1"  # type: ignore[attr-defined]
 
 
+VERIFIER_REGISTRY: dict[str, Verifier] = {
+    "exact_match": exact_match,
+    "exact_match.v1": exact_match,
+    "street_geolocation_haversine.v1": street_geolocation_verifier,
+    "latex_ocr_cer.v1": latex_ocr_verifier,
+    "asr_error_rate.v1": asr_verifier,
+    "fleurs_asr.v1": asr_verifier,
+    "ocr_cer.v1": ocr_cer_verifier,
+    "sarvam_ocr.v1": ocr_cer_verifier,
+    "mcq_vqa.v1": mcq_vqa_verifier,
+    "layout_detection.v1": layout_detection_verifier,
+    "layout_detection_f1.v1": layout_detection_verifier,
+    "descriptive_vqa.v1": descriptive_vqa_verifier,
+    "multilingual_ocr.v1": multilingual_ocr_verifier,
+}
+
+
+def resolve_verifier(verifier_id: str | None) -> Verifier:
+    """Resolve a sealed ``verifier_id`` string into its corpus :data:`Verifier` callable.
+
+    Falls back to :func:`exact_match` only when ``verifier_id`` is ``None`` or empty; raises
+    :class:`KeyError` on unknown non-empty IDs so misconfigured bundles fail loud.
+    """
+    if verifier_id is None:
+        return exact_match
+    key = str(verifier_id).strip()
+    if not key:
+        return exact_match
+    resolved = VERIFIER_REGISTRY.get(key)
+    if resolved is None:
+        raise KeyError(
+            f"unknown corpus verifier_id {key!r}; supported: {sorted(VERIFIER_REGISTRY)}"
+        )
+    return resolved
+
+
 __all__ = [
     "CER_LANGUAGES",
     "DEFAULT_LATLON_PASS_KM",
@@ -642,6 +695,7 @@ __all__ = [
     "OVERLONG_MIN_CHARS",
     "OVERLONG_REF_MULTIPLIER",
     "REWARD_UNITS",
+    "VERIFIER_REGISTRY",
     "PredictionRecord",
     "RewardUnit",
     "Verifier",
@@ -659,6 +713,7 @@ __all__ = [
     "normalize_asr_text",
     "normalize_text",
     "ocr_cer_verifier",
+    "resolve_verifier",
     "street_geolocation_verifier",
     "text_error_rate",
     "verifier_id_of",

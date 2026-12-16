@@ -318,7 +318,11 @@ def _read_workspace_file_bounded(
         return None, "workspace directory does not exist"
 
     target = ws / filename
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(str(target), flags)
     except FileNotFoundError:

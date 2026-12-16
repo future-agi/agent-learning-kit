@@ -51,10 +51,12 @@ class NayanaOcrAdapter(CorpusAdapter):
     name = "nayana_ocr"
     version = 2
     split_rule = DOCUMENT_SPLIT_RULE
+    default_seed = 42
     META_COLUMNS = (
         "row_key",
         "page_id",
         "document_id",
+        "split",
         "language",
         "family",
         "unit",
@@ -89,7 +91,7 @@ class NayanaOcrAdapter(CorpusAdapter):
         source_file: int,
         row_group: int,
         row_offset: int,
-        seed: int = 0,
+        seed: int | None = None,
     ) -> tuple[list[DraftTask], dict[str, int]]:
         page_id = str(row.get("page_id") or "").strip()
         doc_id = str(row.get("document_id") or "").strip()
@@ -102,7 +104,14 @@ class NayanaOcrAdapter(CorpusAdapter):
         if not doc_id or not text:
             return [], {"missing_fields": 1}
 
-        split = document_split_v1(doc_id, seed=seed)
+        raw_split = str(row.get("split") or "").strip().lower()
+        if raw_split == "val":
+            raw_split = "validation"
+        if raw_split in ("train", "validation", "test"):
+            split = raw_split
+        else:
+            effective_seed = self.default_seed if seed is None else int(seed)
+            split = document_split_v1(doc_id, seed=effective_seed)
         lang = str(row.get("language") or "und").strip()
         unit = str(row.get("unit") or row.get("region_id") or "0").strip()
         box = row.get("box")
@@ -141,18 +150,22 @@ class NayanaOcrAdapter(CorpusAdapter):
                 prompt = page_ocr_prompt(lang)
         elif family == "mcq_vqa":
             region = None
-            if not prompt:
-                question = str(row.get("question") or "").strip()
-                raw_options = row.get("options")
-                if isinstance(raw_options, str) and raw_options.strip():
-                    try:
-                        opts = json.loads(raw_options)
-                    except ValueError:
-                        opts = []
-                elif isinstance(raw_options, list):
-                    opts = raw_options
-                else:
+            question = str(row.get("question") or "").strip()
+            raw_options = row.get("options")
+            if isinstance(raw_options, str) and raw_options.strip():
+                try:
+                    opts = json.loads(raw_options)
+                except ValueError:
                     opts = []
+            elif isinstance(raw_options, list):
+                opts = raw_options
+            else:
+                opts = []
+            if question:
+                metadata["question"] = question
+            if isinstance(opts, list) and opts:
+                metadata["options"] = [str(o) for o in opts]
+            if not prompt:
                 if not question or not isinstance(opts, list) or len(opts) < 2:
                     return [], {"invalid_mcq": 1}
                 prompt = mcq_vqa_prompt(question, [str(o) for o in opts])
@@ -161,6 +174,8 @@ class NayanaOcrAdapter(CorpusAdapter):
             if width_int is not None and height_int is not None:
                 metadata["page_width"] = width_int
                 metadata["page_height"] = height_int
+                metadata["image_width"] = width_int
+                metadata["image_height"] = height_int
             if not prompt:
                 prompt = layout_detection_prompt(width_int, height_int)
         elif family == "descriptive_vqa":
