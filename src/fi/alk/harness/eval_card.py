@@ -55,18 +55,29 @@ def _extract_graded_score(record: Mapping[str, Any]) -> float | None:
     ):
         return None
     status = str(record.get("status") or "").strip().lower()
+    grading_status = str(record.get("grading_status") or "").strip().lower()
     if status in (
         "unmeasured",
         "ungraded",
-        "errored",
         "aborted",
-        "cancelled",
-        "canceled",
         "unavailable",
         "dropped",
     ):
         return None
-    grading_status = str(record.get("grading_status") or "").strip().lower()
+    if (
+        status
+        in (
+            "timeout",
+            "error",
+            "errored",
+            "unserved",
+            "infra_error",
+            "cancelled",
+            "canceled",
+        )
+        and grading_status != "graded"
+    ):
+        return None
     if grading_status and grading_status != "graded":
         return None
 

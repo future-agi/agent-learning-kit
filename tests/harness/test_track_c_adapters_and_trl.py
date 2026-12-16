@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import importlib
 import io
+import json
 import struct
 import sys
 import tracemalloc
 import types
 from collections.abc import Mapping
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -839,21 +841,32 @@ def test_media_forward_exercises_register_forward_pre_hook_with_kwargs() -> None
     assert "input_features" in model.seen_kwargs[0]
 
 
-def test_trl_119_real_trainer_multimodal_logprob_gradients() -> None:
-    """P1-11 / R-15: real TRL GRPOTrainer + 2-layer torch model yields non-zero image/audio grads via pre-hook."""
+def test_trl_119_real_trainer_multimodal_logprob_gradients(tmp_path: Path) -> None:
+    """R2-P1-2 / R-15: real TRL GRPOTrainer + 2-layer causal LM proves old/ref/policy logps match with media and non-zero grads vs exact 0.0 stock."""
     torch = pytest.importorskip("torch")
     trl = pytest.importorskip("trl")
-    assert hasattr(trl, "GRPOTrainer")
+    transformers = pytest.importorskip("transformers")
+    datasets = pytest.importorskip("datasets")
 
-    from fi.alk.trainer_adapters.media_rows import MediaForward, RowMedia
+    from fi.alk.trainer_adapters.media_rows import RowMedia
 
-    class _TwoLayerMultimodalLM(torch.nn.Module):
-        def __init__(self, vocab_size: int = 32, hidden: int = 8) -> None:
+    class _TinyMMConfig(transformers.PretrainedConfig):
+        model_type = "tiny_alk_mm"
+
+        def __init__(self, vocab_size: int = 32, hidden_size: int = 8, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.vocab_size = vocab_size
+            self.hidden_size = hidden_size
+            self.pad_token_id = 0
+            self.eos_token_id = 2
+
+    class _TwoLayerMultimodalBackbone(torch.nn.Module):
+        def __init__(self, config: _TinyMMConfig) -> None:
             super().__init__()
-            self.embed = torch.nn.Embedding(vocab_size, hidden)
-            self.image_proj = torch.nn.Linear(4, hidden)
-            self.audio_proj = torch.nn.Linear(4, hidden)
-            self.lm_head = torch.nn.Linear(hidden, vocab_size)
+            self.embed = torch.nn.Embedding(config.vocab_size, config.hidden_size)
+            self.layer1 = torch.nn.Linear(config.hidden_size, config.hidden_size)
+            self.image_proj = torch.nn.Linear(4, config.hidden_size)
+            self.audio_proj = torch.nn.Linear(4, config.hidden_size)
 
         def forward(
             self,
@@ -864,51 +877,209 @@ def test_trl_119_real_trainer_multimodal_logprob_gradients() -> None:
             **_extra: Any,
         ) -> Any:
             del attention_mask
-            h = self.embed(input_ids)
+            h = torch.tanh(self.layer1(self.embed(input_ids)))
             if pixel_values is not None:
                 img_feat = pixel_values.to(h.dtype).mean(dim=tuple(range(1, pixel_values.ndim - 1)))
                 h = h + self.image_proj(img_feat).unsqueeze(1)
             if input_features is not None:
                 aud_feat = input_features.to(h.dtype).mean(dim=tuple(range(1, input_features.ndim - 1)))
                 h = h + self.audio_proj(aud_feat).unsqueeze(1)
-            return SimpleNamespace(logits=self.lm_head(h))
+            return transformers.modeling_outputs.BaseModelOutputWithPast(last_hidden_state=h)
+
+    class _TwoLayerMultimodalLM(transformers.PreTrainedModel, transformers.GenerationMixin):
+        config_class = _TinyMMConfig
+        base_model_prefix = "model"
+
+        def __init__(self, config: _TinyMMConfig) -> None:
+            super().__init__(config)
+            self.model = _TwoLayerMultimodalBackbone(config)
+            self.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size)
+            self.generation_config = transformers.GenerationConfig.from_model_config(config)
+            self.post_init()
+
+        @property
+        def image_proj(self) -> Any:
+            return self.model.image_proj
+
+        @property
+        def audio_proj(self) -> Any:
+            return self.model.audio_proj
+
+        def get_input_embeddings(self) -> Any:
+            return self.model.embed
+
+        def get_output_embeddings(self) -> Any:
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids: Any,
+            attention_mask: Any = None,
+            pixel_values: Any = None,
+            input_features: Any = None,
+            logits_to_keep: int = 0,
+            **_extra: Any,
+        ) -> Any:
+            out = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                pixel_values=pixel_values,
+                input_features=input_features,
+            )
+            logits = self.lm_head(out.last_hidden_state)
+            if isinstance(logits_to_keep, int) and logits_to_keep > 0:
+                logits = logits[:, -logits_to_keep:, :]
+            return transformers.modeling_outputs.CausalLMOutputWithPast(logits=logits)
+
+    class _TinyTokenizer(transformers.PreTrainedTokenizer):
+        def __init__(self) -> None:
+            self._vocab = {f"t{i}": i for i in range(32)}
+            self._vocab["<pad>"] = 0
+            self._vocab["<bos>"] = 1
+            self._vocab["<eos>"] = 2
+            self._vocab["<image>"] = 29
+            self._vocab["<audio>"] = 30
+            self._id_to_tok = {v: k for k, v in self._vocab.items()}
+            super().__init__(pad_token="<pad>", bos_token="<bos>", eos_token="<eos>")
+            self.image_token_id = 29
+            self.audio_token_id = 30
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **_kw: Any) -> list[str]:
+            return text.split() or ["<bos>"]
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab.get(token, 3)
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._id_to_tok.get(index, "t3")
+
+        def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+            out = Path(save_directory) / f"{filename_prefix or ''}vocab.json"
+            out.write_text(json.dumps(self._vocab), encoding="utf-8")
+            return (str(out),)
 
     torch.manual_seed(0)
-    model = _TwoLayerMultimodalLM()
+    cfg = _TinyMMConfig(vocab_size=32, hidden_size=8)
+    model = _TwoLayerMultimodalLM(cfg)
+    tok = _TinyTokenizer()
+    train_ds = datasets.Dataset.from_list([{"prompt": "t1 t2"}, {"prompt": "t3 t4"}])
+
+    import copy
+
+    grpo_args = trl.GRPOConfig(
+        output_dir=str(tmp_path / "trl_out"),
+        use_cpu=True,
+        report_to="none",
+        per_device_train_batch_size=2,
+        num_generations=2,
+        max_completion_length=4,
+        beta=0.0,
+        num_iterations=2,
+        remove_unused_columns=False,
+        bf16=False,
+        fp16=False,
+    )
+
     GRPOTrainerCls = trl_adapter._get_grpo_trainer_class()
     assert issubclass(GRPOTrainerCls, trl.GRPOTrainer)
+    trainer = GRPOTrainerCls(
+        model=model,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        args=grpo_args,
+        train_dataset=train_ds,
+        processing_class=tok,
+    )
+    trainer.ref_model = copy.deepcopy(trainer.model).eval()
+    trainer.beta = 0.1
+    trainer.current_gradient_accumulation_steps = 1
 
     img = Media(kind="image", mime_type="image/png", data=_png_bytes())
     aud = Media(kind="audio", mime_type="audio/wav", data=_wav_bytes(), sample_rate=16000, num_frames=320)
-    row = RowMedia(
-        media=[img, aud],
-        features=[
-            {
-                "pixel_values": torch.ones((1, 2, 4), dtype=torch.float32),
-                "input_features": torch.ones((1, 3, 4), dtype=torch.float32),
-            }
-        ],
-        placeholders=2,
+    rows = [
+        RowMedia(
+            media=[img, aud],
+            features=[
+                {
+                    "pixel_values": torch.full((1, 2, 4), 1.5, dtype=torch.float32),
+                    "input_features": torch.full((1, 3, 4), 0.75, dtype=torch.float32),
+                }
+            ],
+            placeholders=2,
+        ),
+        RowMedia(
+            media=[img, aud],
+            features=[
+                {
+                    "pixel_values": torch.full((1, 2, 4), -0.5, dtype=torch.float32),
+                    "input_features": torch.full((1, 3, 4), 1.25, dtype=torch.float32),
+                }
+            ],
+            placeholders=2,
+        ),
+    ]
+
+    prompt_ids = torch.tensor([[1, 29, 30, 4], [1, 29, 30, 5]], dtype=torch.long)
+    prompt_mask = torch.ones_like(prompt_ids)
+    completion_ids = torch.tensor([[6, 7, 8], [9, 10, 11]], dtype=torch.long)
+    completion_mask = torch.ones_like(completion_ids)
+    input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
+    attention_mask = torch.cat([prompt_mask, completion_mask], dim=1)
+    logits_to_keep = completion_ids.size(1)
+
+    # 1. Real GRPOTrainer._get_per_token_logps_and_entropies for old, ref, and policy with media attached
+    trainer._alk_placeholder_ids = frozenset({29, 30})
+    trainer._alk_logp_media = rows
+    with torch.no_grad():
+        old_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+            trainer.model, input_ids, attention_mask, logits_to_keep
+        )
+        ref_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+            trainer.ref_model, input_ids, attention_mask, logits_to_keep
+        )
+    policy_logps, _, _ = trainer._get_per_token_logps_and_entropies(
+        trainer.model, input_ids, attention_mask, logits_to_keep
     )
-    input_ids = torch.tensor([[1, 29, 30, 5, 6]], dtype=torch.long)
-    attention_mask = torch.ones_like(input_ids)
+    assert torch.allclose(old_logps, ref_logps, atol=1e-6)
+    assert torch.allclose(old_logps, policy_logps, atol=1e-6)
 
-    # 1. With MediaForward pre-hook: real torch register_forward_pre_hook injects image + audio -> non-zero grads!
-    model.zero_grad(set_to_none=True)
-    with MediaForward(model, [row], placeholder_ids={29, 30}):
-        out = model(input_ids=input_ids, attention_mask=attention_mask)
-        logps = torch.nn.functional.log_softmax(out.logits[:, :-1, :], dim=-1)
-        gathered = logps.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
-        loss = -gathered.mean()
-        loss.backward()
-    assert model.image_proj.weight.grad is not None and float(model.image_proj.weight.grad.abs().sum()) > 0.0
-    assert model.audio_proj.weight.grad is not None and float(model.audio_proj.weight.grad.abs().sum()) > 0.0
+    # 2. Real GRPOTrainer._compute_loss re-binds inputs["alk_media"] and yields strictly > 0 multimodal grads!
+    trainer._alk_logp_media = None
+    trainer.model.zero_grad(set_to_none=True)
+    batch_inputs = {
+        "prompt_ids": prompt_ids,
+        "prompt_mask": prompt_mask,
+        "completion_ids": completion_ids,
+        "completion_mask": completion_mask,
+        "advantages": torch.tensor([1.0, -0.5], dtype=torch.float32),
+        "old_per_token_logps": old_logps.detach(),
+        "ref_per_token_logps": ref_logps.detach(),
+        "num_items_in_batch": completion_mask.sum(),
+        "alk_media": rows,
+    }
+    loss = trainer._compute_loss(trainer.model, batch_inputs)
+    loss.backward()
+    img_grad_norm = float(trainer.model.image_proj.weight.grad.norm()) if trainer.model.image_proj.weight.grad is not None else 0.0
+    aud_grad_norm = float(trainer.model.audio_proj.weight.grad.norm()) if trainer.model.audio_proj.weight.grad is not None else 0.0
+    assert img_grad_norm > 0.0, f"expected non-zero image_proj grad norm, got {img_grad_norm}"
+    assert aud_grad_norm > 0.0, f"expected non-zero audio_proj grad norm, got {aud_grad_norm}"
 
-    # 2. Control without MediaForward pre-hook: image_proj & audio_proj receive ZERO gradient!
-    model.zero_grad(set_to_none=True)
-    out_plain = model(input_ids=input_ids, attention_mask=attention_mask)
-    logps_plain = torch.nn.functional.log_softmax(out_plain.logits[:, :-1, :], dim=-1)
-    gathered_plain = logps_plain.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
-    (-gathered_plain.mean()).backward()
-    assert model.image_proj.weight.grad is None or float(model.image_proj.weight.grad.abs().sum()) == 0.0
-    assert model.audio_proj.weight.grad is None or float(model.audio_proj.weight.grad.abs().sum()) == 0.0
+    # 3. Control: calling stock trl.GRPOTrainer._get_per_token_logps_and_entropies (overrides removed!)
+    # drops media -> log-probs differ AND image_proj & audio_proj receive EXACT ZERO gradient (0.0)!
+    trainer.model.zero_grad(set_to_none=True)
+    trainer._alk_logp_media = rows
+    stock_logps, _, _ = trl.GRPOTrainer._get_per_token_logps_and_entropies(
+        trainer, trainer.model, input_ids, attention_mask, logits_to_keep
+    )
+    assert not torch.allclose(stock_logps, policy_logps.detach(), atol=1e-5)
+    (-stock_logps.mean()).backward()
+    stock_img_grad = 0.0 if trainer.model.image_proj.weight.grad is None else float(trainer.model.image_proj.weight.grad.abs().sum())
+    stock_aud_grad = 0.0 if trainer.model.audio_proj.weight.grad is None else float(trainer.model.audio_proj.weight.grad.abs().sum())
+    assert stock_img_grad == 0.0
+    assert stock_aud_grad == 0.0

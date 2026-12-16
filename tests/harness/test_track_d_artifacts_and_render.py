@@ -632,3 +632,58 @@ def test_p2_d6_cua_episode_grade_cleans_up_ephemeral_temp_dir(
     ep.grade()
     assert len(created_dirs) == 1
     assert not created_dirs[0].exists()
+
+
+def test_r2_p2_d1_and_d2_inkscape_early_exit_zero_and_eval_card_statuses(tmp_path: Path) -> None:
+    """R2-P2-D1 & R2-P2-D2: Inkscape exit-0 leaving blank canvas is ungraded; eval_card rejects timeout/error/unserved/infra_error."""
+    from fi.alk.harness.eval_card import summarize_episodes
+
+    # R2-P2-D1: exit_status == 0 with untouched blank starter design.svg -> problem set (ungraded, document=None).
+    ws = tmp_path / "ws_blank_exit0"
+    ws.mkdir()
+    (ws / "design.svg").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">\n'
+        '  <rect id="background" x="0" y="0" width="800" height="600" fill="#ffffff"/>\n'
+        "</svg>\n",
+        encoding="utf-8",
+    )
+    arts = capture_document(
+        {"kind": "svg_file", "path": "design.svg", "app": "inkscape"},
+        world=None,
+        browser=None,
+        desktop=_FakeDesktop(ws, exit_status=0),
+        output=tmp_path / "out_blank_exit0",
+    )
+    assert arts.document is None
+    assert "exited with code 0" in arts.problem
+
+    # Non-zero exit (>0) also flags problem (ungraded, document=None).
+    arts_rc1 = capture_document(
+        {"kind": "svg_file", "path": "design.svg", "app": "inkscape"},
+        world=None,
+        browser=None,
+        desktop=_FakeDesktop(ws, exit_status=1),
+        output=tmp_path / "out_rc1",
+    )
+    assert arts_rc1.document is None
+    assert "code 1" in arts_rc1.problem
+
+    # R2-P2-D2: timeout/error/errored/unserved/infra_error/cancelled/canceled without grading_status=="graded" are ungraded.
+    row, cov = summarize_episodes(
+        [
+            {"status": "timeout", "reward": 0.0},
+            {"status": "error", "reward": 0.0},
+            {"status": "errored", "reward": 0.0},
+            {"status": "unserved", "reward": 0.0},
+            {"status": "infra_error", "reward": 0.0},
+            {"status": "cancelled", "reward": 0.0},
+            {"status": "canceled", "reward": 0.0},
+            {"status": "timeout", "grading_status": "graded", "reward": 0.0},
+            {"status": "passed", "reward": 1.0},
+        ]
+    )
+    assert row["runs"] == 2
+    assert row["mean"] == 0.5
+    assert cov["graded"] == 2
+    assert sum(cov["ungraded"].values()) == 7

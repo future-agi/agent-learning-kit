@@ -1406,3 +1406,22 @@ def test_p2_c4_render_cache_hit_preserves_image_size(tmp_path: Path) -> None:
             ep2.release()
     finally:
         releases.close()
+
+
+def test_r2_p2_c1_parse_observation_skips_url_image_with_data_none() -> None:
+    """R2-P2-C1: Episode._parse_observation skips URL-only image blocks with data=None, still rejects bare data=None."""
+    from fi.alk.media import MediaError
+    from fi.alk.trainer import Episode
+
+    obs = Episode._parse_observation(
+        [
+            {"type": "text", "text": "Look at this."},
+            {"type": "image", "url": "https://example.com/pic.png", "data": None},
+            {"type": "image", "url": "https://example.com/pic2.png"},
+        ]
+    )
+    assert obs.text == "Look at this."
+    assert obs.media == ()
+
+    with pytest.raises(MediaError):
+        Episode._parse_observation([{"type": "image", "data": None}])

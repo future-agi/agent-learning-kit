@@ -16,6 +16,7 @@ A call made while no episode runs is refused, never forwarded unlabelled.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import re
@@ -273,6 +274,7 @@ _DROPPED_REQUEST = frozenset(
         "trailer",
         "upgrade",
         "proxy-authorization",
+        "accept-encoding",
     }
 )
 # The answer is relayed until the trainer closes it, so its own framing is not.
@@ -453,10 +455,17 @@ def stream_upstream_response(
     """
     if answer.status >= 400 and scrub_fn is not None:
         raw_err = answer.read(1024 * 1024)
+        enc = str(answer.getheader("content-encoding") or "").strip().lower()
+        if enc == "gzip":
+            try:
+                raw_err = gzip.decompress(raw_err)
+            except OSError:
+                pass
         scrubbed = scrub_fn(raw_err.decode("utf-8", errors="replace")).encode("utf-8")
         handler.send_response(answer.status, answer.reason)
         for key, value in answer.getheaders():
-            if key.lower() not in _DROPPED_RESPONSE:
+            kl = key.lower()
+            if kl not in _DROPPED_RESPONSE and kl != "content-encoding":
                 handler.send_header(key, scrub_fn(value))
         handler.send_header("content-length", str(len(scrubbed)))
         handler.send_header("connection", "close")

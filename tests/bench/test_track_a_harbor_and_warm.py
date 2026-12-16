@@ -193,6 +193,63 @@ def test_warm_workspace_poisoning_impossible_and_preserves_modes_dirs_symlinks(
         cache.close()
 
 
+def test_warm_workspace_never_creates_scratch_dir_during_slow_hydration(tmp_path: Path) -> None:
+    """R2-P1-1: cache miss hydrates directly into workspace_dir; zero alk_bench_wstmpl_* ever exists."""
+    import tempfile as _tempfile
+    import threading as _threading
+    import time as _time
+
+    cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024)
+    seen_during_hydrate: list[Path] = []
+    seen_by_watcher: list[Path] = []
+    hydrated_target: list[Path] = []
+    stop_watcher = _threading.Event()
+    started = _threading.Event()
+
+    def _watch_tmpdir() -> None:
+        tmpdir = Path(_tempfile.gettempdir())
+        while not stop_watcher.is_set():
+            found = list(tmpdir.glob(f"{TEMPLATE_DIR_PREFIX}*"))
+            if found:
+                seen_by_watcher.extend(found)
+            _time.sleep(0.005)
+
+    watcher = _threading.Thread(target=_watch_tmpdir, daemon=True)
+    watcher.start()
+    try:
+        def _slow_hydrate(d: Path) -> None:
+            started.set()
+            hydrated_target.append(d)
+            (d / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+            seen_during_hydrate.extend(
+                Path(_tempfile.gettempdir()).glob(f"{TEMPLATE_DIR_PREFIX}*")
+            )
+            _time.sleep(0.08)
+            seen_during_hydrate.extend(
+                Path(_tempfile.gettempdir()).glob(f"{TEMPLATE_DIR_PREFIX}*")
+            )
+
+        ws1 = tmp_path / "ep_miss"
+        ws1.mkdir()
+        assert cache.materialize(ws1, task_id="slow", world_init={"v": 1}, hydrate=_slow_hydrate) is False
+        assert started.is_set()
+        assert hydrated_target == [ws1]
+        assert seen_during_hydrate == []
+        assert seen_by_watcher == []
+        assert (ws1 / "app.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+
+        # Subsequent episode is a clean warm hit from in-memory tar bytes.
+        ws2 = tmp_path / "ep_hit"
+        ws2.mkdir()
+        assert cache.materialize(ws2, task_id="slow", world_init={"v": 1}, hydrate=_slow_hydrate) is True
+        assert cache.hits == 1
+        assert (ws2 / "app.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+    finally:
+        stop_watcher.set()
+        watcher.join(timeout=2.0)
+        cache.close()
+
+
 def test_template_hit_skips_git_and_sqlite_and_blocks_cache_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

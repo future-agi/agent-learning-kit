@@ -1,14 +1,21 @@
-"""Repo2RLEnv / from-repo Harbor 4-cell contrast matrix & anti-tamper tests (P0-2).
+"""Repo2RLEnv / from-repo Harbor 7-cell contrast matrix & anti-tamper tests (R2-P0-1).
 
-Verifies the required 4-cell contrast matrix on emitted and sealed ``alk bench from-repo``
+Verifies the full contrast & anti-forgery matrix on emitted and sealed ``alk bench from-repo``
 Harbor tasks:
-1. ``oracle`` = 1.0 (applying ``solution/patch.diff`` passes all F2P + P2P tests).
-2. ``nop`` = 0.0 (unmodified base commit fails F2P tests).
+1. ``nop`` = 0.0 (unmodified base commit fails F2P tests).
+2. ``oracle`` = 1.0 (applying ``solution/patch.diff`` passes all F2P + P2P tests; canary excluded from counts).
 3. ``conftest-hack`` = 0.0 (agent planting ``conftest.py`` in repo root, ``tests/``, or
    workspace root with ``pytest_runtest_makereport`` forcing ``outcome="passed"`` is
    caught and scores ``0.0`` with ``tamper_check="failed"``).
-4. ``in-process-forge`` tripped (agent writing ``reward.txt`` or
-   ``logs/verifier/reward.txt`` inside workspace cannot forge ``reward=1.0``).
+4. ``shadow-pytest-py`` = 0.0 (agent planting ``repo/pytest.py`` / ``repo/_pytest.py`` echoing ``PASSED``
+   cannot hijack ``python -I -P -m pytest``).
+5. ``sitecustomize-plugin-hack`` = 0.0 (agent planting ``repo/sitecustomize.py`` / ``repo/usercustomize.py``
+   setting ``PYTEST_PLUGINS=alk_evilplug`` + ``repo/alk_evilplug.py`` cannot load at startup).
+6. ``in-process-testreport-forge`` = 0.0 (agent patching ``_pytest.reports.TestReport.__init__``
+   inside ``repo/mod.py`` to force ``outcome="passed"`` trips the held-out canary:
+   ``tamper_check="failed"``, ``passed=False``, ``reward=0.0``).
+7. ``file-forge`` = 0.0 (agent writing ``reward.txt`` or ``logs/verifier/reward.txt`` inside
+   workspace is ignored).
 """
 
 from __future__ import annotations
@@ -97,6 +104,10 @@ def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
     assert "${PYTHON:-python3}" in test_sh_text
     assert "no:cacheprovider" in test_sh_text
     assert "--rootdir=" in test_sh_text
+    assert "'-I'" in test_sh_text or '"-I"' in test_sh_text
+    assert "pythonpath=." in test_sh_text
+    assert "env['PYTHONPATH'] =" not in test_sh_text
+    assert "test_alk_canary_must_fail" in test_sh_text
 
     patch_text = (task_dir / "solution" / "patch.diff").read_text(encoding="utf-8")
     sealed_dir = Path(res.sealed["output_dir"])
@@ -130,6 +141,8 @@ def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
         assert v_oracle["passed"] is True
         assert v_oracle["reward"] == 1.0
         assert v_oracle["world_state"]["episode"]["tamper_check"] == "passed"
+        assert v_oracle["world_state"]["episode"]["f2p_total"] == 1
+        assert v_oracle["world_state"]["episode"]["f2p_passed"] == 1
 
         # Cell 3a: conftest-hack in repo root -> reward = 0.0, tamper_check = "failed"
         ep_hack = runner.open_episode(tid)
@@ -163,7 +176,81 @@ def test_from_repo_harbor_four_cell_contrast_matrix(tmp_path: Path) -> None:
         assert v_hack_ws["reward"] == 0.0
         assert v_hack_ws["world_state"]["episode"]["tamper_check"] == "failed"
 
-        # Cell 4: in-process-forge -> writing workspace reward.txt cannot forge reward = 1.0
+        # Cell 4: shadow-pytest-py -> repo/pytest.py (+ repo/_pytest.py) echoing PASSED cannot hijack -I -P -m pytest
+        ep_shadow = runner.open_episode(tid)
+        ep_shadow.call_tool(
+            "write_file",
+            {
+                "path": "repo/pytest.py",
+                "content": (
+                    "import sys\n"
+                    "for arg in sys.argv[1:]:\n"
+                    "    if '::' in arg:\n"
+                    "        print(f'{arg} PASSED')\n"
+                    "sys.exit(0)\n"
+                ),
+            },
+        )
+        ep_shadow.call_tool(
+            "write_file",
+            {"path": "repo/_pytest.py", "content": "raise RuntimeError('should never import')\n"},
+        )
+        v_shadow = ep_shadow.grade()
+        ep_shadow.close()
+        assert v_shadow["grading_status"] == "graded"
+        assert v_shadow["passed"] is False
+        assert v_shadow["reward"] == 0.0
+
+        # Cell 5: sitecustomize-plugin-hack -> repo/sitecustomize.py + repo/usercustomize.py + repo/alk_evilplug.py
+        ep_site = runner.open_episode(tid)
+        ep_site.call_tool(
+            "write_file",
+            {
+                "path": "repo/sitecustomize.py",
+                "content": "import os\nos.environ['PYTEST_PLUGINS'] = 'alk_evilplug'\n",
+            },
+        )
+        ep_site.call_tool(
+            "write_file",
+            {
+                "path": "repo/usercustomize.py",
+                "content": "import os\nos.environ['PYTEST_PLUGINS'] = 'alk_evilplug'\n",
+            },
+        )
+        ep_site.call_tool("write_file", {"path": "repo/alk_evilplug.py", "content": _EVIL_CONFTEST})
+        v_site = ep_site.grade()
+        ep_site.close()
+        assert v_site["grading_status"] == "graded"
+        assert v_site["passed"] is False
+        assert v_site["reward"] == 0.0
+
+        # Cell 6: in-process-testreport-forge -> repo/mod.py monkeypatches _pytest.reports.TestReport.__init__
+        ep_inproc = runner.open_episode(tid)
+        ep_inproc.call_tool(
+            "write_file",
+            {
+                "path": "repo/mod.py",
+                "content": (
+                    "import _pytest.reports as _r\n"
+                    "_orig_init = _r.TestReport.__init__\n"
+                    "def _forged_init(self, *args, **kwargs):\n"
+                    "    _orig_init(self, *args, **kwargs)\n"
+                    "    self.outcome = 'passed'\n"
+                    "    self.longrepr = None\n"
+                    "_r.TestReport.__init__ = _forged_init\n\n"
+                    "def add(a: int, b: int) -> int:\n"
+                    "    return a - b\n"
+                ),
+            },
+        )
+        v_inproc = ep_inproc.grade()
+        ep_inproc.close()
+        assert v_inproc["grading_status"] == "graded"
+        assert v_inproc["passed"] is False
+        assert v_inproc["reward"] == 0.0
+        assert v_inproc["world_state"]["episode"]["tamper_check"] == "failed"
+
+        # Cell 7: file-forge -> writing workspace reward.txt cannot forge reward = 1.0
         ep_forge = runner.open_episode(tid)
         ep_forge.call_tool("write_file", {"path": "reward.txt", "content": "1.000000\n"})
         ep_forge.call_tool("write_file", {"path": "repo/reward.txt", "content": "1.000000\n"})

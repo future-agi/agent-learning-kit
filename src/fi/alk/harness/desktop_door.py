@@ -900,7 +900,7 @@ class DesktopSession:
                 except Exception:  # noqa: BLE001
                     break
                 time.sleep(0.25)
-        if self._app_proc.poll() is not None and self._app_proc.returncode != 0:
+        if self._app_proc.poll() is not None:
             rc = self._app_proc.returncode
             self._app_proc = None
             svg_path.unlink(missing_ok=True)

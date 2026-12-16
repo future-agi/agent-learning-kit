@@ -13,6 +13,7 @@ import logging
 import os
 import pwd
 import queue
+import select
 import shutil
 import signal
 import subprocess
@@ -573,19 +574,64 @@ def _chown_dir_only_if_per_user(path: Path, user: str | None) -> None:
     os.lchown(path, pw.pw_uid, pw.pw_gid)
 
 
-def _drain_stream_bounded(stream: Any, buf: bytearray, max_bytes: int) -> None:
-    """Continuously drain ``stream`` into ``buf`` (capped at ``max_bytes``) until EOF."""
+def _append_tail_bounded(buf: bytearray, chunk: bytes, max_bytes: int) -> None:
+    """Append ``chunk`` into ``buf`` retaining at most the last ``max_bytes`` bytes (tail ring)."""
+    if max_bytes <= 0 or not chunk:
+        return
+    if len(chunk) >= max_bytes:
+        buf[:] = chunk[-max_bytes:]
+        return
+    buf.extend(chunk)
+    overflow = len(buf) - max_bytes
+    if overflow > 0:
+        del buf[:overflow]
+
+
+def _drain_stream_bounded(
+    stream: Any,
+    buf: bytearray,
+    max_bytes: int,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Continuously drain ``stream`` into ``buf`` keeping the last ``max_bytes`` (bounded tail).
+
+    Uses unbuffered ``os.read(fd, 65536)`` gated by ``select.select`` so partial writes are
+    captured immediately (never blocked waiting to fill a buffered 64 KiB read) and reader
+    threads exit promptly when ``stop_event`` is set even if a detached grandchild holds the
+    pipe write end open.
+    """
     if stream is None:
         return
+    fd: int | None = None
+    fileno_fn = getattr(stream, "fileno", None)
+    if callable(fileno_fn):
+        try:
+            raw_fd = fileno_fn()
+            if isinstance(raw_fd, int) and raw_fd >= 0:
+                fd = raw_fd
+        except (OSError, ValueError):
+            fd = None
     try:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            remaining = max_bytes - len(buf)
-            if remaining > 0:
-                buf.extend(chunk[:remaining])
-    except OSError as exc:
+        if fd is not None:
+            while True:
+                stopping = stop_event is not None and stop_event.is_set()
+                timeout = 0.0 if stopping else 0.1
+                ready, _, _ = select.select([fd], [], [], timeout)
+                if not ready:
+                    if stopping:
+                        break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                _append_tail_bounded(buf, chunk, max_bytes)
+        else:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                _append_tail_bounded(buf, chunk, max_bytes)
+    except (OSError, ValueError) as exc:
         logger.debug("cli_harness: stream read failed: %s", exc)
     finally:
         try:
@@ -827,18 +873,21 @@ class CliHarnessDriver:
                 leaf = None
 
             if proc is not None:
-                # P1-4: drain stdout and stderr continuously in daemon reader threads
-                # into bounded buffers so >64 KiB stream-json output never stalls the child!
+                # P1-4 / R2-P2-B1: drain stdout and stderr continuously in daemon reader threads
+                # using unbuffered os.read into bounded tail buffers so >64 KiB stream-json output
+                # never stalls the child, final result events stay intact, and detached children
+                # cannot hang reader threads.
                 stdout_buf = bytearray()
                 stderr_buf = bytearray()
+                stop_drain = threading.Event()
                 out_thread = threading.Thread(
                     target=_drain_stream_bounded,
-                    args=(proc.stdout, stdout_buf, MAX_NATIVE_LOG_STREAM_BYTES),
+                    args=(proc.stdout, stdout_buf, MAX_NATIVE_LOG_STREAM_BYTES, stop_drain),
                     daemon=True,
                 )
                 err_thread = threading.Thread(
                     target=_drain_stream_bounded,
-                    args=(proc.stderr, stderr_buf, MAX_NATIVE_LOG_STREAM_BYTES),
+                    args=(proc.stderr, stderr_buf, MAX_NATIVE_LOG_STREAM_BYTES, stop_drain),
                     daemon=True,
                 )
                 out_thread.start()
@@ -874,6 +923,7 @@ class CliHarnessDriver:
                             leaf.close()
                         except Exception:
                             logger.debug("cli_harness: cgroup leaf close failed on exit", exc_info=True)
+                    stop_drain.set()
                     out_thread.join(timeout=2.0)
                     err_thread.join(timeout=2.0)
                     for buf in (stdout_buf, stderr_buf):

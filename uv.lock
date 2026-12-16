@@ -210,6 +210,7 @@ port-envs = [
     { name = "pillow" },
     { name = "pyarrow", version = "25.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pyarrow", version = "26.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "pytest" },
     { name = "rdkit" },
 ]
 trainer-tinker = [
@@ -310,6 +311,7 @@ requires-dist = [
     { name = "pypdf", marker = "extra == 'all'", specifier = ">=7.0.1,<8" },
     { name = "pypdf", marker = "extra == 'documents'", specifier = ">=7.0.1,<8" },
     { name = "pypdf", marker = "extra == 'environment-inputs'", specifier = ">=7.0.1,<8" },
+    { name = "pytest", marker = "extra == 'port-envs'", specifier = ">=8.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rdkit", marker = "extra == 'bench-chem'", specifier = "==2026.3.6" },

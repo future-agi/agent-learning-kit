@@ -123,6 +123,7 @@ port-envs = [
   "numpy>=1.26.4",
   "pillow>=12",
   "defusedxml>=0.7.1",
+  "pytest>=8.0",
 ]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to

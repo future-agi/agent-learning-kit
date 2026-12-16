@@ -562,9 +562,11 @@ class _FakeSandbox:
         *,
         files: dict[str, bytes | str] | None = None,
         failing_substrings: tuple[str, ...] = (),
+        stdout_by_substring: dict[str, str] | None = None,
     ) -> None:
         self._files = dict(files or {})
         self._failing_substrings = failing_substrings
+        self._stdout_by_substring = dict(stdout_by_substring or {})
         self.ran: list[tuple[str, str]] = []
         self.commands = SimpleNamespace(run=self._run_cmd)
         self.files = SimpleNamespace(read=self._read_file)
@@ -575,6 +577,9 @@ class _FakeSandbox:
         for bad in self._failing_substrings:
             if bad in command:
                 return SimpleNamespace(exit_code=1, stdout="", stderr=f"failed: {bad}")
+        for needle, out in self._stdout_by_substring.items():
+            if needle in command:
+                return SimpleNamespace(exit_code=0, stdout=out, stderr="")
         return SimpleNamespace(exit_code=0, stdout="ok\n", stderr="")
 
     def _read_file(self, path: str, *, user: str = "svc-control", format: str = "text"):
@@ -585,7 +590,10 @@ class _FakeSandbox:
 def test_build_id_matches_passes_exact_and_rejects_mismatch_or_overlay(script):
     good = _FakeSandbox(files={"/opt/alk/build-id": f"{CLEAN}\n"})
     script._verify_build_id_matches(good, CLEAN)
-    assert any("ALK_HOSTED_SOURCE_OVERLAY" in cmd for _, cmd in good.ran)
+    assert any(
+        "ALK_HOSTED_SOURCE_OVERLAY" in cmd and "fi.alk" in cmd and "/opt/alk-venv/" in cmd
+        for _, cmd in good.ran
+    )
 
     stale = _FakeSandbox(files={"/opt/alk/build-id": "f" * 40 + "\n"})
     with pytest.raises(RuntimeError, match="build-id-matches"):
@@ -593,7 +601,7 @@ def test_build_id_matches_passes_exact_and_rejects_mismatch_or_overlay(script):
 
     overlaid = _FakeSandbox(
         files={"/opt/alk/build-id": f"{CLEAN}\n"},
-        failing_substrings=("ALK_HOSTED_SOURCE_OVERLAY",),
+        failing_substrings=("/opt/alk-venv/",),
     )
     with pytest.raises(RuntimeError, match="build-id-matches-no-overlay"):
         script._verify_build_id_matches(overlaid, CLEAN)
@@ -627,19 +635,37 @@ def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script
         },
     }
     sb = _FakeSandbox(
-        files={script.CLI_HARNESSES_MANIFEST_PATH: json.dumps(default_manifest)}
+        files={script.CLI_HARNESSES_MANIFEST_PATH: json.dumps(default_manifest)},
+        stdout_by_substring={
+            "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.154.0\n",
+            "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
+            "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
+        },
     )
     labels = script._verify_cli_harnesses(sb)
     assert "cli-harness-codex" in labels
     assert "cli-harness-opencode" in labels
     assert "cli-harness-mini-swe-agent" in labels
     assert "cli-harness-claude-code" not in labels
-    # Every harness version/help probe runs as svc-agent
+    # Every harness version/help probe runs as svc-agent and captures version output (not /dev/null)
     version_runs = [
         (u, c) for u, c in sb.ran if ("--version" in c or "--help" in c)
     ]
     assert len(version_runs) == 3
     assert all(u == "svc-agent" for u, _ in version_runs)
+    assert all("--version >/dev/null" not in c for _, c in version_runs)
+
+    # Mismatched CLI version output must fail certification loudly (R2-P2-T2).
+    wrong_ver = _FakeSandbox(
+        files={script.CLI_HARNESSES_MANIFEST_PATH: json.dumps(default_manifest)},
+        stdout_by_substring={
+            "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.999.0\n",
+            "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
+            "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
+        },
+    )
+    with pytest.raises(RuntimeError, match="expected version '0.154.0'"):
+        script._verify_cli_harnesses(wrong_ver)
 
     # Missing required open-source harness must fail loudly.
     broken = _FakeSandbox(

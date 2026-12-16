@@ -852,13 +852,18 @@ trap - EXIT
 
 
 def _verify_build_id_matches(sandbox: Any, expected_build_id: str) -> None:
-    """Verify /opt/alk/build-id matches expected_build_id verbatim and no source overlay is set."""
+    """Verify /opt/alk/build-id matches expected_build_id verbatim and fi.alk resolves inside /opt/alk-venv/."""
     expected = str(expected_build_id or "").strip()
     if not expected:
         raise ValueError("expected_build_id must be a non-empty string")
     _sandbox_command(
         sandbox,
-        'test -z "${ALK_HOSTED_SOURCE_OVERLAY:-}"',
+        (
+            'test -z "${ALK_HOSTED_SOURCE_OVERLAY:-}" && '
+            '/opt/alk-venv/bin/python -c "'
+            "import fi.alk; p = str(getattr(fi.alk, '__file__', '') or ''); "
+            "assert p.startswith('/opt/alk-venv/'), f'unexpected fi.alk.__file__={p!r}'\""
+        ),
         label="build-id-matches-no-overlay",
     )
     raw = sandbox.files.read("/opt/alk/build-id", user="svc-control")
@@ -929,18 +934,32 @@ def _verify_cli_harnesses(sandbox: Any) -> list[str]:
                 f"certification failed [cli-harness-{name}]: invalid manifest entry {entry!r}"
             )
         label = f"cli-harness-{name}"
-        version_flag = "--help" if name == "mini-swe-agent" else "--version"
-        _sandbox_command(
+        if name == "mini-swe-agent":
+            probe_cmd = (
+                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" --help >/dev/null 2>&1 && '
+                f'"$(dirname "{binary}")/python" -c '
+                "\"import importlib.metadata as m; print(m.version('mini-swe-agent'))\" 2>&1"
+            )
+        else:
+            probe_cmd = (
+                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" --version 2>&1'
+            )
+        probe_out = _sandbox_command(
             sandbox,
             (
                 f'test -x "{binary}" && test ! -w "{binary}" && '
                 'h="$(mktemp -d /tmp/alk-cli-cert.XXXXXX)" && '
-                f'HOME="$h" XDG_CONFIG_HOME="$h" XDG_CACHE_HOME="$h" "{binary}" {version_flag} >/dev/null && '
-                'rm -rf "$h"'
+                'trap \'rm -rf "$h"\' EXIT && '
+                f"{probe_cmd}"
             ),
             label=label,
             user="svc-agent",
         )
+        if version not in probe_out:
+            raise RuntimeError(
+                f"certification failed [{label}]: expected version {version!r} in output, "
+                f"got {probe_out.strip()!r}"
+            )
         labels.append(label)
 
     if "claude-code" not in manifest:

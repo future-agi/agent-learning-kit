@@ -878,6 +878,22 @@ def capture_document(
                 root=output,
                 problem=f"desktop application {app!r} crashed with signal {-exit_status}",
             )
+        if isinstance(exit_status, int) and exit_status > 0:
+            return SurfaceArtifacts(
+                document=None,
+                files=tuple(files),
+                root=output,
+                problem=f"desktop application {app!r} exited unexpectedly with code {exit_status}",
+            )
+        if isinstance(exit_status, int) and exit_status == 0 and bool(
+            getattr(desktop, "app_exited_early", False)
+        ):
+            return SurfaceArtifacts(
+                document=None,
+                files=tuple(files),
+                root=output,
+                problem=f"desktop application {app!r} exited early with code 0",
+            )
 
         workspace_dir = getattr(desktop, "workspace_dir", None)
         if workspace_dir is None and spec.get("workspace_dir"):
@@ -984,6 +1000,23 @@ def capture_document(
                     files=tuple(files),
                     root=output,
                     problem=f"SVG parse failed: {type(exc).__name__}: {exc}",
+                )
+            # R2-P2-D1: if desktop app exited with code 0 leaving only an untouched blank
+            # canvas (0 elements, no skipped primitives), treat as early-exit ungraded
+            # rather than grading a blank design.svg as 0.0.
+            if (
+                isinstance(exit_status, int)
+                and exit_status == 0
+                and not document.get("elements")
+                and not document.get("skipped")
+            ):
+                return SurfaceArtifacts(
+                    document=None,
+                    files=tuple(files),
+                    root=output,
+                    problem=(
+                        f"desktop application {app!r} exited with code 0 leaving blank document"
+                    ),
                 )
     else:
         return SurfaceArtifacts(

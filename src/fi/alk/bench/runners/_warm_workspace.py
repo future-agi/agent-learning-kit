@@ -32,7 +32,6 @@ import posixpath
 import shutil
 import stat
 import tarfile
-import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -392,11 +391,12 @@ class WorkspaceTemplateCache:
     ) -> bool:
         """Populate ``workspace_dir``. Returns ``True`` on a warm template hit.
 
-        On a miss, hydrates a short-lived private scratch directory, archives it
-        strictly into in-memory gzipped tar bytes, stores it if within budget
-        (<= ``max_bytes // 4``), deletes the scratch directory, and extracts into
-        ``workspace_dir``. Before every extract, verifies the SHA-256 digest of the
-        in-memory bytes. Any error fails open to calling ``hydrate(workspace_dir)`` (W-5).
+        On a miss, hydrates directly into the brand-new ``workspace_dir`` (never
+        creating any discoverable ``alk_bench_wstmpl_*`` scratch directory in the
+        shared tmpdir), archives ``workspace_dir`` into in-memory gzipped tar bytes
+        with a SHA-256 digest, and stores it in the LRU cache if within budget
+        (<= ``max_bytes // 4``). Before every extract on a hit, verifies the SHA-256
+        digest of the in-memory bytes. Any cache/archive error fails open (W-5).
         """
         if not self.enabled:
             self.misses += 1
@@ -433,12 +433,11 @@ class WorkspaceTemplateCache:
                 return False
 
         self.misses += 1
-        scratch_dir: Path | None = None
+        # R2-P1-1: hydrate directly into the episode's brand-new workspace_dir
+        # (not yet handed to any agent), then snapshot into in-memory tar bytes.
+        hydrate(workspace_dir)
         try:
-            scratch_dir = Path(tempfile.mkdtemp(prefix=TEMPLATE_DIR_PREFIX))
-            os.chmod(scratch_dir, 0o700)
-            hydrate(scratch_dir)
-            tar_bytes = _build_workspace_tar_gz_bytes(scratch_dir)
+            tar_bytes = _build_workspace_tar_gz_bytes(workspace_dir)
             size_bytes = len(tar_bytes)
             digest = hashlib.sha256(tar_bytes).hexdigest()
 
@@ -456,21 +455,15 @@ class WorkspaceTemplateCache:
                             size_bytes=size_bytes,
                         )
                         self._total_bytes += size_bytes
-            _safe_extract_workspace_tar_gz_bytes(tar_bytes, workspace_dir)
             return False
-        except Exception as exc:  # noqa: BLE001 - W-5 fail open to cold hydration
+        except Exception as exc:  # noqa: BLE001 - W-5 fail open; workspace_dir is already hydrated
             logger.warning(
-                "warm workspace template build failed for %s (%s); falling back to cold hydration",
+                "warm workspace template capture failed for %s (%s); keeping cold-hydrated workspace",
                 task_id,
                 exc,
             )
-            _clear_directory_contents(workspace_dir)
             self.fallbacks += 1
-            hydrate(workspace_dir)
             return False
-        finally:
-            if scratch_dir is not None:
-                _force_rmtree_local(scratch_dir)
 
     def close(self) -> None:
         """Clear in-memory templates. Safe to call multiple times."""

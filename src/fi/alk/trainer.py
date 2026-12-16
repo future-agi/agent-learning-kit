@@ -888,7 +888,10 @@ class Episode:
             if not isinstance(block, Mapping):
                 continue
             btype = block.get("type")
-            if btype == "image" and "data" not in block:
+            if btype == "image" and (
+                "data" not in block
+                or (block.get("data") is None and bool(block.get("url")))
+            ):
                 continue
             if btype == "text" and not isinstance(block.get("text"), str):
                 normalized.append({**block, "text": str(block.get("text") or "")})

@@ -335,10 +335,16 @@ class ChatStream:
                 self._completion_token_ids.extend(extracted_c)
 
         choices = chunk.get("choices")
-        if not isinstance(choices, list) or not choices:
+        if choices is None:
+            return
+        if not isinstance(choices, list):
+            self._malformed = True
+            return
+        if not choices:
             return
         choice0 = choices[0]
         if not isinstance(choice0, Mapping):
+            self._malformed = True
             return
 
         choice_prompt = choice0.get("prompt_token_ids")

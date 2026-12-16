@@ -1112,3 +1112,105 @@ def test_policy_relay_and_cli_harness_report_deadline_exceeded_distinctly(tmp_pa
         relay.close()
         srv.shutdown()
         srv.server_close()
+
+
+def test_r2_p2_b1_drain_stream_keeps_tail_and_handles_open_grandchild_pipe() -> None:
+    """R2-P2-B1: _drain_stream_bounded uses unbuffered os.read, keeps tail ring, and exits on stop_event."""
+    import os as _os
+    import threading as _threading
+    import time as _time
+
+    from fi.alk.harness.cli_harness import _drain_stream_bounded
+
+    r_fd, w_fd = _os.pipe()
+    r_file = _os.fdopen(r_fd, "rb", buffering=0)
+    buf = bytearray()
+    stop_event = _threading.Event()
+    t = _threading.Thread(
+        target=_drain_stream_bounded,
+        args=(r_file, buf, 128, stop_event),
+        daemon=True,
+    )
+    t.start()
+    try:
+        # Write 1024 bytes of filler followed by a final stream-json result event; keep w_fd OPEN!
+        _os.write(w_fd, b"X" * 1024 + b'{"type":"result","ok":true}\n')
+        _time.sleep(0.05)
+        stop_event.set()
+        t.join(timeout=1.5)
+        assert not t.is_alive(), "reader thread hung while pipe write end stayed open"
+        assert len(buf) == 128
+        assert buf.endswith(b'{"type":"result","ok":true}\n')
+    finally:
+        _os.close(w_fd)
+
+
+def test_r2_p2_b3_accept_encoding_stripped_gzip_error_scrubbed_and_nonlist_choices_malformed(
+    tmp_path: Path,
+) -> None:
+    """R2-P2-B3: upstream strips accept-encoding, gunzips+scrubs error bodies, and flags non-list choices."""
+    import gzip as _gzip
+    import urllib.error
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.policy_protocols import ChatStream
+
+    # 1. ChatStream flags non-list `choices` (e.g. {"choices": "oops"}) as malformed (complete=False).
+    acc = ChatStream()
+    acc.feed(b'data: {"id":"1","choices":"oops"}\n\n')
+    acc.feed(b'data: {"id":"1","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n')
+    acc.feed(b"data: [DONE]\n\n")
+    acc.finish()
+    assert acc.complete is False
+
+    # 2. PolicyRelay strips accept-encoding upstream AND scrubs gzipped error bodies cleanly.
+    seen_accept_encoding: list[str | None] = []
+
+    class _GzipErrorHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            seen_accept_encoding.append(self.headers.get("accept-encoding"))
+            length = int(self.headers.get("content-length", "0"))
+            _ = self.rfile.read(length)
+            raw_err = f'{{"error":"invalid key {CANARY_TRAINER_KEY}"}}'.encode("utf-8")
+            gz_err = _gzip.compress(raw_err)
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(gz_err)))
+            self.end_headers()
+            self.wfile.write(gz_err)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _GzipErrorHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    call_file = tmp_path / "call_id_gz"
+    call_file.write_text("ep-gz\n1\n", encoding="utf-8")
+    relay = PolicyRelay(f"http://127.0.0.1:{port}/v1", CANARY_TRAINER_KEY, call_file, timeout=5)
+    try:
+        token = relay.cli_environment()["OPENAI_API_KEY"]
+        req = urllib.request.Request(
+            relay.url + "/chat/completions",
+            data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "Accept-Encoding": "gzip, deflate",
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 401
+        assert seen_accept_encoding and seen_accept_encoding[0] in (None, "identity")
+        assert exc_info.value.headers.get("Content-Encoding") is None
+        err_text = exc_info.value.read().decode("utf-8")
+        assert CANARY_TRAINER_KEY not in err_text
+        assert "invalid key" in err_text
+    finally:
+        relay.close()
+        srv.shutdown()
+        srv.server_close()
