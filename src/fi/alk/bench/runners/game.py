@@ -1,16 +1,40 @@
 """Lightweight stateful Python game benchmark runner (``StatefulGameRunner``).
 
+Portions adapted from FineEnvs ``00-environments-101/envs/wordle`` (Apache-2.0).
+
 Implements **Wordle** exclusively (per Cross-Track Resolution X-5, GeoGuesser
-belongs solely to Track C's ``street_geolocation`` corpus).
+belongs solely to Track C's ``street_geolocation`` corpus) over the full 50-word
+upstream pack (``WORD_LIST[:50]``; 40 train / 10 test).
 
 Security invariants:
-- S-17: Sealed ``environment_release.tar.gz`` contains ZERO plaintext target words.
-  The target word and its ``sha256`` digest live exclusively in the held-out
-  verifier suite archive (``suite_release.tar.gz``).
+- INV-2 / S-17: Sealed ``environment_release.tar.gz`` contains ZERO plaintext
+  target words and ZERO ``answer_sha256`` digests. Task IDs are opaque
+  (``wordle-001``..``wordle-050``); target words and digests live exclusively in
+  the held-out verifier suite archive (``suite_release.tar.gz``).
 - Neither ``BenchmarkTaskSpec``, ``get_state()``, nor graded verdicts ever reveal
   the held-out target word.
 - Deterministic Wordle feedback (exact duplicate-letter semantics: ``correct`` /
   ``present`` / ``absent``) with ``WorldObservation`` emitted in ``world_state``.
+
+Reward shaping (RW-1 / ``Decision.score``):
+- Configured exclusively via the sealed manifest field
+  ``reward_shape: Literal["binary", "shaped"] = "binary"`` (never an env var).
+- ``binary`` (default): ``1.0`` on win, ``0.0`` on loss (byte-identical to Phase 1).
+- ``shaped``: ports upstream's exact shaped reward formula:
+  - Win: ``raw = 1.0 + max(0.0, 0.5 * (1.0 - guesses / max_guesses))``
+    (``1.416667`` at 1 guess, ``1.0`` at 6 guesses, theoretical supremum ``1.5``).
+  - Loss (done and not won): ``raw = 0.1 * max_greens`` where ``max_greens`` is
+    the maximum number of green (``correct``) letters seen in any single guess.
+    Upstream's inline comment claims a loss range of ``0.0–0.5``, but on a 5-letter
+    word attaining 5 greens IS a win, so losses strictly achieve ``max_greens`` in
+    ``{0, 1, 2, 3, 4}`` and raw scores in ``0.0–0.4``.
+  - Unfinished (not won and not done): ``raw = 0.0``.
+  Because RW-1 clamps ``Decision.score`` into ``[0.0, 1.0]``, ``details`` and
+  ``world_state["episode"]`` preserve the exact unnormalized ``shaped_raw_score``
+  while ``Decision.score`` carries ``shaped_normalized_score = round(raw / 1.5, 6)``
+  so faster wins (1..6 guesses: ``0.944444`` down to ``0.666667``) and partial-credit
+  losses (0..4 greens: ``0.0`` up to ``0.266667``) retain full monotonic ordering
+  under ``reward_for(decision)`` without collapsing 1-guess and 6-guess wins.
 """
 
 from __future__ import annotations
@@ -25,8 +49,9 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from ...harness.terminal_verdict import Decision, Status, reward_for
 from .._errors import BenchError
 from ..runner_protocol import (
     RUNNER_KIND_STATEFUL_GAME,
@@ -50,8 +75,121 @@ from ..world_observation import WorldObservation
 GRADER_KIND_GAME_STATE = "game_state_verifier"
 WORDLE_WORD_LENGTH = 5
 WORDLE_MAX_GUESSES = 6
+WORDLE_TRAIN_COUNT = 40
+WORDLE_TEST_COUNT = 10
+
+RewardShape = Literal["binary", "shaped"]
+REWARD_SHAPE_BINARY: RewardShape = "binary"
+REWARD_SHAPE_SHAPED: RewardShape = "shaped"
+_VALID_REWARD_SHAPES: frozenset[str] = frozenset(
+    {REWARD_SHAPE_BINARY, REWARD_SHAPE_SHAPED}
+)
+# Theoretical upper bound of upstream's win reward 1.0 + 0.5 * (1 - g / 6) as g -> 0.
+WORDLE_SHAPED_MAX_RAW: float = 1.5
+
+# Upstream FineEnvs 00-environments-101/envs/wordle/core/game.py WORD_LIST[:50] (Apache-2.0).
+# First 40 words form the train split; last 10 words form the test split.
+# Held-out verifier data ONLY — never embedded in agent prompts, task IDs, or env archives.
+WORDLE_50_WORDS: tuple[str, ...] = (
+    # Train split (40 words, indices 0..39)
+    "apple", "beach", "chair", "dance", "eagle", "flame", "grape", "house",
+    "joker", "knife", "lemon", "mango", "night", "ocean", "piano", "queen",
+    "river", "stone", "tiger", "ultra", "virus", "whale", "youth", "zebra",
+    "bread", "cloud", "dream", "earth", "fairy", "ghost", "heart", "ivory",
+    "jewel", "knock", "light", "money", "noble", "olive", "power", "quiet",
+    # Test split (10 words, indices 40..49)
+    "round", "smile", "train", "unity", "voice", "world", "angel", "blaze",
+    "crane", "drift",
+)
+
+# Legacy Phase-1 task ID aliases resolved strictly in memory for backwards-compatible
+# callers (e.g. tests calling open_episode("wordle-crane-1")). NEVER emitted into
+# _agent_tasks or sealed environment archives so target words cannot leak (INV-2 / S-17).
+_LEGACY_TASK_ID_ALIASES: Mapping[str, str] = {
+    "wordle-crane-1": "wordle-049",
+    "wordle-apple-3": "wordle-001",
+}
 
 _ASCII_WORD_RE = re.compile(r"^[a-z]+$")
+
+
+def _validate_reward_shape(reward_shape: str) -> RewardShape:
+    cleaned = str(reward_shape or "").strip().lower()
+    if cleaned not in _VALID_REWARD_SHAPES:
+        raise BenchError(
+            f"invalid reward_shape {reward_shape!r}; expected one of "
+            f"{sorted(_VALID_REWARD_SHAPES)}"
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def compute_wordle_shaped_reward(
+    *,
+    won: bool,
+    done: bool,
+    guesses_used: int,
+    max_guesses: int = WORDLE_MAX_GUESSES,
+    max_greens: int = 0,
+) -> tuple[float, float]:
+    """Compute Wordle shaped reward ``(raw_score, normalized_score)``.
+
+    Exact upstream formula (``00-environments-101/envs/wordle/core/game.py``):
+    - ``won``: ``1.0 + max(0.0, 0.5 * (1.0 - guesses_used / max_guesses))``
+      (``1.416667`` at 1 guess, ``1.0`` at 6 guesses).
+    - ``lost`` (``done and not won``): ``0.1 * max_greens``, strictly in
+      ``0.0–0.4`` for 5-letter words because 5 greens equals a win (correcting
+      upstream's inline comment that claimed ``0.0–0.5``).
+    - ``else`` (not won and not done): ``0.0``.
+
+    Returns ``(raw_score, normalized_score)`` where ``normalized_score`` divides
+    ``raw_score`` by ``WORDLE_SHAPED_MAX_RAW`` (``1.5``) and clamps to ``[0.0, 1.0]``
+    for RW-1 ``Decision.score`` compatibility without losing win-speed ordering.
+    """
+    denom = max(1, int(max_guesses))
+    if won:
+        raw = 1.0 + max(0.0, 0.5 * (1.0 - float(max(0, int(guesses_used))) / float(denom)))
+    elif done:
+        # On a 5-letter word, 5 greens is always a win, so a losing episode has at most 4 greens.
+        clamped_greens = max(0, min(int(max_greens), WORDLE_WORD_LENGTH - 1))
+        raw = 0.1 * float(clamped_greens)
+    else:
+        raw = 0.0
+    raw_rounded = round(raw, 6)
+    normalized = round(max(0.0, min(1.0, raw / WORDLE_SHAPED_MAX_RAW)), 6)
+    return raw_rounded, normalized
+
+
+def evaluate_wordle_decision(
+    *,
+    solved: bool,
+    done: bool,
+    guesses_used: int,
+    max_guesses: int = WORDLE_MAX_GUESSES,
+    max_greens: int = 0,
+    reward_shape: RewardShape = REWARD_SHAPE_BINARY,
+) -> tuple[Decision, dict[str, Any]]:
+    """Build a canonical RW-1 ``Decision`` and score telemetry for a Wordle episode."""
+    effective_shape = _validate_reward_shape(reward_shape)
+    shaped_raw, shaped_normalized = compute_wordle_shaped_reward(
+        won=solved,
+        done=done,
+        guesses_used=guesses_used,
+        max_guesses=max_guesses,
+        max_greens=max_greens,
+    )
+    decision = Decision(
+        status=Status.PASSED if solved else Status.FAILED,
+        score=shaped_normalized if effective_shape == REWARD_SHAPE_SHAPED else None,
+    )
+    final_reward = reward_for(decision)
+    return decision, {
+        "reward_shape": effective_shape,
+        "shaped_raw_score": shaped_raw,
+        "shaped_normalized_score": shaped_normalized,
+        "decision_score": decision.score,
+        "reward": 0.0 if final_reward is None else float(final_reward),
+        "max_greens": int(max_greens),
+    }
 
 
 def wordle_feedback(guess: str, target: str) -> list[str]:
@@ -132,17 +270,18 @@ class _WordleTaskDefinition:
 
 
 def _bundled_wordle_tasks() -> list[_WordleTaskDefinition]:
-    return [
-        _WordleTaskDefinition(task_id="wordle-crane-1", target_word="crane"),
-        _WordleTaskDefinition(task_id="wordle-slate-2", target_word="slate"),
-        _WordleTaskDefinition(task_id="wordle-apple-3", target_word="apple"),
-        _WordleTaskDefinition(
-            task_id="wordle-kf",
-            target_word="quirk",
-            known_failure=True,
-            expected_verdict="fail",
-        ),
-    ]
+    """Return the full 50-word bundled Wordle suite (40 train / 10 test, opaque IDs)."""
+    tasks: list[_WordleTaskDefinition] = []
+    for idx, word in enumerate(WORDLE_50_WORDS, start=1):
+        split = "train" if idx <= WORDLE_TRAIN_COUNT else "test"
+        tasks.append(
+            _WordleTaskDefinition(
+                task_id=f"wordle-{idx:03d}",
+                target_word=word,
+                split=split,
+            )
+        )
+    return tasks
 
 
 def _wordle_tools_schema() -> list[dict[str, Any]]:
@@ -221,6 +360,7 @@ class StatefulGameRunner:
         *,
         upstream_revision: str = "bundled-v1",
         max_turns: int | None = None,
+        reward_shape: RewardShape = REWARD_SHAPE_BINARY,
         _tasks: Sequence[_WordleTaskDefinition] | None = None,
         _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
         _world_inits: Mapping[str, Mapping[str, Any] | None] | None = None,
@@ -233,6 +373,7 @@ class StatefulGameRunner:
         self.domain = "wordle"
         self.grader_kind = GRADER_KIND_GAME_STATE
         self.upstream_revision = str(upstream_revision)
+        self.reward_shape: RewardShape = _validate_reward_shape(reward_shape)
         self.source_mode = str(_source_mode)
         self.verification_mode = str(_verification_mode)
         self._max_turns = int(max_turns) if max_turns is not None else WORDLE_MAX_GUESSES * 2
@@ -274,11 +415,23 @@ class StatefulGameRunner:
 
     def _compute_digest(self) -> str:
         raw = json.dumps(
-            {"benchmark_id": self.benchmark_id, "tasks": sorted(self._agent_tasks.keys())},
+            {
+                "benchmark_id": self.benchmark_id,
+                "reward_shape": self.reward_shape,
+                "tasks": sorted(self._agent_tasks.keys()),
+            },
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
         return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+    def _resolve_task_id(self, task_id: str) -> str:
+        if task_id in self._agent_tasks:
+            return task_id
+        alias = _LEGACY_TASK_ID_ALIASES.get(task_id)
+        if alias is not None and alias in self._agent_tasks:
+            return alias
+        return task_id
 
     @property
     def turns_used(self) -> int:
@@ -300,12 +453,13 @@ class StatefulGameRunner:
         return _wordle_tools_schema()
 
     def _task_spec_for_id(self, task_id: str) -> BenchmarkTaskSpec:
-        if task_id not in self._agent_tasks:
+        resolved = self._resolve_task_id(task_id)
+        if resolved not in self._agent_tasks:
             raise BenchError(f"unknown task_id {task_id!r} for {self.benchmark_id!r}")
-        payload = self._agent_tasks[task_id]
-        vf = self._verifier_tasks.get(task_id) or {}
+        payload = self._agent_tasks[resolved]
+        vf = self._verifier_tasks.get(resolved) or {}
         return BenchmarkTaskSpec(
-            task_id=task_id,
+            task_id=resolved,
             benchmark_id=self.benchmark_id,
             split=str(payload.get("split") or "test"),
             prompt=str(payload.get("prompt") or ""),
@@ -341,19 +495,20 @@ class StatefulGameRunner:
         return self._reset_for_episode(task_id)
 
     def _reset_for_episode(self, task_id: str) -> dict[str, Any]:
-        if task_id not in self._agent_tasks:
+        resolved = self._resolve_task_id(task_id)
+        if resolved not in self._agent_tasks:
             raise BenchError(f"unknown task_id {task_id!r} for {self.benchmark_id!r}")
-        init = self._world_inits.get(task_id) or {}
-        self._current_task_id = task_id
+        init = self._world_inits.get(resolved) or {}
+        self._current_task_id = resolved
         self._turns_used = 0
         self._rows = []
         self._solved = False
         self._solved_on_guess = None
         self._max_guesses = int(init.get("max_guesses") or WORDLE_MAX_GUESSES)
         self._terminated = False
-        agent_task = self._agent_tasks[task_id]
+        agent_task = self._agent_tasks[resolved]
         return {
-            "task_id": task_id,
+            "task_id": resolved,
             "benchmark_id": self.benchmark_id,
             "domain": self.domain,
             "prompt": str(agent_task.get("prompt") or ""),
@@ -435,6 +590,25 @@ class StatefulGameRunner:
             elif guess_num >= self._max_guesses:
                 self._terminated = True
 
+            step_reward = 0.0
+            if self._terminated:
+                max_greens = max(
+                    (
+                        sum(1 for tag in r.get("feedback", ()) if tag == "correct")
+                        for r in self._rows
+                    ),
+                    default=0,
+                )
+                _, telemetry = evaluate_wordle_decision(
+                    solved=self._solved,
+                    done=True,
+                    guesses_used=guess_num,
+                    max_guesses=self._max_guesses,
+                    max_greens=max_greens,
+                    reward_shape=self.reward_shape,
+                )
+                step_reward = float(telemetry["reward"])
+
             return EpisodeStepResult(
                 output=json.dumps(
                     {
@@ -446,7 +620,7 @@ class StatefulGameRunner:
                         "finished": self._terminated,
                     }
                 ),
-                reward=1.0 if self._solved else 0.0,
+                reward=step_reward,
                 finished=self._terminated,
                 error=False,
             )
@@ -483,6 +657,7 @@ class StatefulGameRunner:
         verifier_spec: Mapping[str, Any] | None = None,
         *,
         task_id: str | None = None,
+        reward_shape: RewardShape | None = None,
     ) -> dict[str, Any]:
         self._terminated = True
         if isinstance(raw_artifacts, str) and task_id is None:
@@ -493,6 +668,7 @@ class StatefulGameRunner:
                 resolved_tid = str(raw_artifacts.get("task_id") or "")
         if not resolved_tid:
             raise BenchError("grade_trial requires task_id or an active episode")
+        resolved_tid = self._resolve_task_id(resolved_tid)
 
         vf = (
             dict(verifier_spec)
@@ -502,21 +678,53 @@ class StatefulGameRunner:
         if vf is None:
             raise BenchError(f"held-out verifier for {resolved_tid!r} is not loaded")
 
+        effective_shape: RewardShape = _validate_reward_shape(
+            reward_shape if reward_shape is not None else self.reward_shape
+        )
+
         rows = (
             list(raw_artifacts.get("rows") or ())
             if isinstance(raw_artifacts, Mapping) and "rows" in raw_artifacts
             else list(self._rows)
         )
         expected_sha = str(vf.get("answer_sha256") or "").strip().lower()
+        target_word = str(vf.get("target_word") or "").strip().lower()
+        max_guesses = int(vf.get("max_guesses") or self._max_guesses)
+
         solved = False
         solved_on: int | None = None
+        max_greens = 0
         for idx, row in enumerate(rows, start=1):
             w = str(row.get("word") or "").strip().lower()
+            if len(w) == WORDLE_WORD_LENGTH and _ASCII_WORD_RE.match(w):
+                if target_word:
+                    fb_tags = wordle_feedback(w, target_word)
+                else:
+                    fb_tags = [str(tag) for tag in (row.get("feedback") or ())]
+                greens = sum(1 for tag in fb_tags if tag == "correct")
+                if greens > max_greens:
+                    max_greens = greens
             w_sha = hashlib.sha256(w.encode("utf-8")).hexdigest()
-            if expected_sha and hmac.compare_digest(w_sha, expected_sha):
+            is_hit = (
+                hmac.compare_digest(w_sha, expected_sha)
+                if expected_sha
+                else (bool(target_word) and w == target_word)
+            )
+            if is_hit:
                 solved = True
                 solved_on = idx
+                max_greens = WORDLE_WORD_LENGTH
                 break
+
+        guesses_counted = solved_on if solved_on is not None else len(rows)
+        decision, score_info = evaluate_wordle_decision(
+            solved=solved,
+            done=True,
+            guesses_used=guesses_counted,
+            max_guesses=max_guesses,
+            max_greens=max_greens,
+            reward_shape=effective_shape,
+        )
 
         episode_payload = {
             "game": "wordle",
@@ -524,14 +732,29 @@ class StatefulGameRunner:
             "solved": solved,
             "solved_on_guess": solved_on,
             "guesses_used": len(rows),
-            "max_guesses": int(vf.get("max_guesses") or self._max_guesses),
+            "max_guesses": max_guesses,
+            "max_greens": max_greens,
+            "reward_shape": effective_shape,
+            "shaped_raw_score": score_info["shaped_raw_score"],
+            "shaped_normalized_score": score_info["shaped_normalized_score"],
+            "decision_score": decision.score,
         }
         obs = WorldObservation(
             world_runtime=self.world_runtime,
             grader_kind=self.grader_kind,
-            raw_verifier={"solved": solved, "guesses_used": len(rows)},
+            raw_verifier={
+                "solved": solved,
+                "guesses_used": len(rows),
+                "max_greens": max_greens,
+                "reward_shape": effective_shape,
+                "shaped_raw_score": score_info["shaped_raw_score"],
+            },
             episode=episode_payload,
-            components={"solved": 1.0 if solved else 0.0},
+            components={
+                "solved": 1.0 if solved else 0.0,
+                "max_greens_ratio": round(max_greens / float(WORDLE_WORD_LENGTH), 6),
+                "shaped_normalized_score": score_info["shaped_normalized_score"],
+            },
         )
         return build_trusted_verdict(
             grader_kind=self.grader_kind,
@@ -539,18 +762,27 @@ class StatefulGameRunner:
             upstream_revision=self.upstream_revision,
             task_id=resolved_tid,
             passed=solved,
-            reward=1.0 if solved else 0.0,
+            reward=float(score_info["reward"]),
             grading_status="graded",
             world_runtime=self.world_runtime,
             verification_mode=self.verification_mode,
             reason=(
                 f"solved Wordle in {solved_on} guesses"
                 if solved
-                else f"did not solve Wordle within {self._max_guesses} guesses"
+                else f"did not solve Wordle within {max_guesses} guesses"
             ),
             turns_used=self._turns_used,
             max_turns=self._max_turns,
-            details={"solved": solved, "solved_on_guess": solved_on, "guesses_used": len(rows)},
+            details={
+                "solved": solved,
+                "solved_on_guess": solved_on,
+                "guesses_used": len(rows),
+                "max_greens": max_greens,
+                "reward_shape": effective_shape,
+                "shaped_raw_score": score_info["shaped_raw_score"],
+                "shaped_normalized_score": score_info["shaped_normalized_score"],
+                "decision_score": decision.score,
+            },
             world_state=obs.to_dict(),
         )
 
@@ -589,6 +821,7 @@ class StatefulGameRunner:
             "verification_mode": self.verification_mode,
             "upstream_revision": upstream_revision or self.upstream_revision,
             "default_max_turns": self._max_turns,
+            "reward_shape": self.reward_shape,
         }
         env_files["world/world_config.json"] = (
             json.dumps(world_cfg, indent=2, sort_keys=True) + "\n"
@@ -664,6 +897,7 @@ class StatefulGameRunner:
             "fixture_digest": self.fixture_digest,
             "verification_mode": self.verification_mode,
             "upstream_revision": upstream_revision or self.upstream_revision,
+            "reward_shape": self.reward_shape,
         }
         rel_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
         env_tar = out / "environment_release.tar.gz"
@@ -730,6 +964,9 @@ class StatefulGameRunner:
                 benchmark_id=str(cfg["benchmark_id"]),
                 upstream_revision=str(cfg.get("upstream_revision") or "sealed"),
                 max_turns=max_turns if max_turns is not None else cfg.get("default_max_turns"),
+                reward_shape=_validate_reward_shape(
+                    str(cfg.get("reward_shape") or REWARD_SHAPE_BINARY)
+                ),
                 _agent_tasks=agent_tasks,
                 _world_inits=world_inits,
                 _verifier_tasks=verifier_tasks,
@@ -800,10 +1037,19 @@ register_benchmark_runner(
 
 __all__ = [
     "GRADER_KIND_GAME_STATE",
+    "REWARD_SHAPE_BINARY",
+    "REWARD_SHAPE_SHAPED",
+    "WORDLE_50_WORDS",
     "WORDLE_MAX_GUESSES",
+    "WORDLE_SHAPED_MAX_RAW",
+    "WORDLE_TEST_COUNT",
+    "WORDLE_TRAIN_COUNT",
     "WORDLE_WORD_LENGTH",
+    "RewardShape",
     "StatefulGameEpisode",
     "StatefulGameRunner",
     "_WordleTaskDefinition",
+    "compute_wordle_shaped_reward",
+    "evaluate_wordle_decision",
     "wordle_feedback",
 ]

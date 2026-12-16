@@ -51,6 +51,7 @@ _DISPLAY_LOCK = threading.Lock()
 _ALLOCATED_DISPLAYS: set[int] = set()
 
 _BUTTON_MAP = {"left": "1", "middle": "2", "right": "3"}
+_VALID_TERMINATE_STATUSES: frozenset[str] = frozenset({"success", "failure"})
 
 _KEYSYM_MAP: dict[str, str] = {
     "ENTER": "Return",
@@ -471,6 +472,8 @@ class DesktopSession:
         self._lock = threading.Lock()
         self._action_lock = threading.RLock()
         self._actions: list[dict[str, Any]] = []
+        self._terminated: bool = False
+        self._terminate_status: str | None = None
         self._display_num: int | None = None
         self._xauth_dir: Path | None = None
         self._xauthority: str | None = None
@@ -606,6 +609,35 @@ class DesktopSession:
         if self._daemon_port is None:
             raise RuntimeError("DesktopSession daemon has not been started")
         return f"http://127.0.0.1:{self._daemon_port}"
+
+    @property
+    def terminated(self) -> bool:
+        """Whether the agent has signalled episode completion via ``terminate``."""
+        with self._lock:
+            return self._terminated
+
+    @property
+    def terminate_status(self) -> str | None:
+        """Agent-declared termination status (``'success'`` | ``'failure'`` | ``None``).
+
+        Diagnostic signal only — NEVER used as a self-reported episode reward.
+        """
+        with self._lock:
+            return self._terminate_status
+
+    def screen_size(self) -> tuple[int, int]:
+        """Return live ``(width, height)`` from Xvfb geometry, falling back to configured bounds."""
+        if self._display_num is not None and shutil.which("xdotool"):
+            try:
+                raw = self._xdotool("getdisplaygeometry", timeout=3.0)
+                parts = raw.split()
+                if len(parts) >= 2:
+                    w, h = int(parts[0]), int(parts[1])
+                    if w > 0 and h > 0:
+                        return w, h
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                pass
+        return int(self.width), int(self.height)
 
     def set_recorder(self, recorder: VisualRecorder | None) -> None:
         with self._lock:
@@ -1246,8 +1278,9 @@ class DesktopSession:
     ) -> dict[str, Any]:
         """Execute one desktop action (Claude/OpenAI/Gemini CUA-compatible verbs) serialized under a lock.
 
-        ``open_app`` is deliberately NOT offered: an agent with DISPLAY spawns its own apps as
-        ``svc-agent`` rather than asking the harness daemon to execute arbitrary commands.
+        ``open_app`` and ``run_command`` are deliberately NOT offered: an agent with DISPLAY
+        cannot ask the harness daemon to execute arbitrary shell commands.
+        ``terminate`` records the stop signal only and NEVER sets an episode reward.
         """
         with self._action_lock:
             return self._execute_action_locked(payload, actor=actor)
@@ -1263,7 +1296,8 @@ class DesktopSession:
             self.screenshot()
             if (
                 self._recorder is not None
-                and kind not in ("screenshot", "cursor_position")
+                and kind
+                not in ("screenshot", "cursor_position", "get_screen_size", "terminate")
             )
             else None
         )
@@ -1339,6 +1373,11 @@ class DesktopSession:
             y_val = pos.get("y", 0)
             result["x"] = x_val
             result["y"] = y_val
+        elif kind == "get_screen_size":
+            w, h = self.screen_size()
+            result["width"] = w
+            result["height"] = h
+            result["size"] = f"{w}x{h}"
         elif kind in (
             "click",
             "left_click",
@@ -1556,6 +1595,24 @@ class DesktopSession:
                 ms = min(max(int(payload.get("ms", 500)), 0), 10_000)
                 time.sleep(ms / 1000.0)
                 result["ms"] = ms
+        elif kind == "terminate":
+            raw_status = payload.get("status")
+            if not isinstance(raw_status, str):
+                raise ValueError(
+                    "terminate requires status in {'success', 'failure'}"
+                )
+            status = raw_status.strip().lower()
+            if status not in _VALID_TERMINATE_STATUSES:
+                raise ValueError(
+                    f"invalid terminate status {raw_status!r}; expected 'success' or 'failure'"
+                )
+            with self._lock:
+                self._terminated = True
+                self._terminate_status = status
+            # SECURITY: terminate only signals episode stop. It NEVER sets an episode
+            # reward — only the verifier-side success check decides the reward.
+            result["terminated"] = True
+            result["status"] = status
         else:
             raise ValueError(f"unsupported desktop action: {kind!r}")
 
@@ -1595,7 +1652,12 @@ class DesktopSession:
                     method="POST",
                 )
             )
-        if recorder is not None and kind not in ("screenshot", "cursor_position"):
+        if recorder is not None and kind not in (
+            "screenshot",
+            "cursor_position",
+            "get_screen_size",
+            "terminate",
+        ):
             time.sleep(0.1)
             after_png = self.screenshot()
             recorder.record_step(
@@ -1704,6 +1766,8 @@ class DesktopSession:
             "a11y_tree": self.accessibility_tree(),
             "workspace_files": self.workspace_files(),
             "actions": self.actions(),
+            "terminated": self.terminated,
+            "terminate_status": self.terminate_status,
         }
         if self.browser is not None:
             try:
@@ -1792,6 +1856,8 @@ class DesktopSession:
                 self.browser.restore_surface_state(browser_state)
             with self._lock:
                 self._actions.clear()
+                self._terminated = False
+                self._terminate_status = None
 
     def _clean_desktop_runtime_state(self) -> None:
         """Close agent-opened X11 windows, clear clipboard selections, and release held modifier keys."""
@@ -1905,6 +1971,8 @@ class DesktopSession:
                     self._launch_workspace_terminal()
             with self._lock:
                 self._actions.clear()
+                self._terminated = False
+                self._terminate_status = None
 
     def environment(self) -> dict[str, str]:
         display_num = (
