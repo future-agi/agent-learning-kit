@@ -47,6 +47,7 @@ from .actors import ACTOR_RULES_FILE, ACTORS_FILE
 from .artifact_masking import mask_artifact, mask_call_content
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .bundle_v2 import (
+    BUNDLE_V2_MANIFEST,
     BundleV2Error,
     EnvironmentBundleV2,
     RuntimeKindV2,
@@ -785,6 +786,15 @@ def row_counts_for_capability(
         f"build.json has no store entry for capability {capability!r} — the provisioner "
         "guarantees a complete row-count map per store, so this bundle's build output is malformed"
     )
+
+
+def _composed_from_release(bundle_dir: Path) -> bool:
+    """Whether this sealed bundle was composed from environment and suite releases (`releases.compose_bundle`)."""
+    try:
+        body = json.loads((bundle_dir / BUNDLE_V2_MANIFEST).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    return (body.get("provenance") or {}).get("source_kind") == "release"
 
 
 class ProcessWorldFactory:

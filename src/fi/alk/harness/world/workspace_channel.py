@@ -23,6 +23,7 @@ from ..isolated_process import (
     receive_message,
     send_message,
 )
+from ..world_door import EvidenceUnavailable
 from .errors import (
     WorldError,
     WorldQueryRejected,
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 _ERRORS = {
     error.__name__: error
     for error in (
-        WorldQueryRejected, WorldReadOnly, WorldReservedName,
+        EvidenceUnavailable, WorldQueryRejected, WorldReadOnly, WorldReservedName,
         WorldStateTooLarge, WorldUnavailable, WorldUsageError, WorldError,
     )
 }
