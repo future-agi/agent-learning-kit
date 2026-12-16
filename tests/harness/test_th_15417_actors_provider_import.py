@@ -71,8 +71,10 @@ def _certify_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path
     job_path.write_text(job.model_dump_json(indent=2) + "\n", encoding="utf-8")
     certified = authoring / "generic-harness" / "certified-bundle"
 
-    async def fake_validate(*_a: Any, **_kw: Any) -> None:
+    async def fake_validate(*_a: Any, validate: Any, **_kw: Any) -> None:
         rebuilt = _write_bundle(certified, metadata={"environment_plan_version": "2"})
+        # As validation does: the prior provider records are sealed in before the digest is recorded.
+        rebuilt = arv.seal_provider_metadata(certified, rebuilt, validate.keywords.get("provider_metadata"))
         (authoring / "runtime-validation.json").write_text(json.dumps({"bundle_digest": rebuilt.digest}), encoding="utf-8")
         (authoring / "generic-harness" / "runtime-evidence.json").write_text(json.dumps({"bundle_digest": rebuilt.digest}), encoding="utf-8")
 

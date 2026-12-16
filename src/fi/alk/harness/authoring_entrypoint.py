@@ -797,8 +797,11 @@ def _discard_certify_report(path: Path) -> None:
 
 
 def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
-    """Read ``provider_import`` / ``provider_lifecycle`` from an existing sealed bundle manifest."""
-    from .authoring_runtime_validation import RuntimeValidationError
+    """Read the provider records (``PROVIDER_METADATA_KEYS``) of an existing sealed bundle manifest."""
+    from .authoring_runtime_validation import (
+        PROVIDER_METADATA_KEYS,
+        RuntimeValidationError,
+    )
 
     manifest_path = output / "environment-bundle" / "manifest.json"
     if not manifest_path.is_file():
@@ -814,7 +817,7 @@ def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
     if not isinstance(metadata, dict):
         return {}
     preserved: dict[str, Any] = {}
-    for key in ("provider_import", "provider_lifecycle"):
+    for key in PROVIDER_METADATA_KEYS:
         value = metadata.get(key)
         if isinstance(value, dict):
             preserved[key] = dict(value)
@@ -845,7 +848,7 @@ def _certify_only(args: argparse.Namespace) -> int:
     """
     from .authoring_runtime_validation import (
         RuntimeValidationError,
-        preserve_certified_bundle_provider_metadata,
+        require_certified_provider_import,
         stamp_certified_bundle_rl_eligibility,
         validate_and_repair,
         validate_once,
@@ -925,11 +928,12 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
     invariant_warnings: list[str] = []
-    # The sealed bundle recorded a provider agent: its tools stay the provider's to run, as its build read them.
+    # The sealed bundle recorded a provider agent: its records are sealed into the new bundle before it is
+    # certified, and its tools stay the provider's to run, as its build read them.
     certify = partial(
         validate_once,
         reuse_invariants_only=True,
-        provider_runs_tools=bool(prior_provider_metadata),
+        provider_metadata=prior_provider_metadata,
     )
     validator = (
         partial(
@@ -1013,7 +1017,7 @@ def _certify_only(args: argparse.Namespace) -> int:
             output, rl_eligible=False, rl_blocked_reason=rl_blocked_reason
         )
     if prior_provider_metadata:
-        preserve_certified_bundle_provider_metadata(output, prior_provider_metadata)
+        require_certified_provider_import(output, prior_provider_metadata)
     if getattr(args, "prove_scenarios", False):
         _prove_scenarios(
             output,

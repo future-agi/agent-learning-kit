@@ -1204,6 +1204,28 @@ def _reseal_bundle_manifest(
     return sealed
 
 
+# What a build records in a bundle's metadata about a provider agent; a certify-only reseal carries each over.
+PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
+
+
+def seal_provider_metadata(
+    bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
+) -> Any:
+    """Seal into ``bundle`` each provider record of ``provider_metadata`` its manifest lacks.
+
+    Done before the runtime evidence is written, so the certificate is issued for the digest that holds them.
+    """
+    missing = {
+        key: dict(value)
+        for key in PROVIDER_METADATA_KEYS
+        if isinstance(value := (provider_metadata or {}).get(key), dict)
+        and not isinstance(manifest.metadata.get(key), dict)
+    }
+    if not missing:
+        return manifest
+    return _reseal_bundle_manifest(bundle, metadata_updates=missing)
+
+
 def _reseal_certified_bundle_and_update_records(
     authoring: Path,
     certified_bundle: Path,
@@ -1262,54 +1284,26 @@ def stamp_certified_bundle_rl_eligibility(
     return certified_bundle
 
 
-def preserve_certified_bundle_provider_metadata(
+def require_certified_provider_import(
     authoring: Path,
     prior_provider_metadata: Mapping[str, Any],
-) -> Path | None:
-    """Restore missing ``provider_import`` / ``provider_lifecycle`` metadata on ``certified-bundle/``.
+) -> None:
+    """Refuse a certify-only whose prior bundle recorded a provider import the certified bundle ends without.
 
-    Trusts the prior manifest in the output directory because the platform only sends one,
-    taken from the environment's own kept sealed bundle, with a certify for an agent that
-    runs as a provider import (the certify job carries no agent mode to gate on here).
-
-    Raises ``RuntimeValidationError`` when ``prior_provider_metadata`` carried ``provider_import``
-    and the certified bundle ends without it.
+    Validation seals the prior records in before it issues the certificate (`seal_provider_metadata`); the
+    certified bundle is never resealed afterwards. The prior manifest is trusted because the platform only sends
+    its own environment's kept one.
     """
-    if not prior_provider_metadata:
-        return None
-    requires_provider_import = isinstance(
-        prior_provider_metadata.get("provider_import"), dict
-    )
-    artifact_root = authoring / "generic-harness"
-    certified_bundle = artifact_root / "certified-bundle"
-    if not certified_bundle.is_dir():
-        if requires_provider_import:
-            raise RuntimeValidationError(
-                "environment",
-                "provider_import_missing_after_certify: certified bundle directory is missing",
-            )
-        return None
-    manifest = bundle_v2.load_bundle_v2(certified_bundle)
-    meta_updates: dict[str, Any] = {}
-    for key in ("provider_import", "provider_lifecycle"):
-        prior = prior_provider_metadata.get(key)
-        if isinstance(prior, dict) and not isinstance(manifest.metadata.get(key), dict):
-            meta_updates[key] = dict(prior)
-    if meta_updates:
-        sealed = _reseal_certified_bundle_and_update_records(
-            authoring, certified_bundle, metadata_updates=meta_updates
-        )
-        final_meta = sealed.metadata
-    else:
-        final_meta = manifest.metadata
-    if requires_provider_import and not isinstance(
-        final_meta.get("provider_import"), dict
+    if not isinstance(prior_provider_metadata.get("provider_import"), dict):
+        return
+    certified_bundle = authoring / "generic-harness" / "certified-bundle"
+    if not certified_bundle.is_dir() or not isinstance(
+        bundle_v2.load_bundle_v2(certified_bundle).metadata.get("provider_import"), dict
     ):
         raise RuntimeValidationError(
             "environment",
             "provider_import_missing_after_certify: certified bundle is missing provider_import metadata",
         )
-    return certified_bundle if meta_updates else None
 
 
 def record_proven_input_files(
@@ -2647,7 +2641,7 @@ async def validate_once(
     review=None,
     readiness_only: bool = False,
     preserve_authored: bool = False,
-    provider_runs_tools: bool = False,
+    provider_metadata: Mapping[str, Any] | None = None,
 ) -> ValidationOutcome:
     """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
@@ -2687,7 +2681,9 @@ async def validate_once(
         is ProviderExecutionMode.CONNECT_ONLY
     )
     # A certify-only job may not say how its agent runs; the bundle it reseals does.
-    provider_owned_tools = provider_runs_tools or provider_owns_tool_execution(job)
+    provider_owned_tools = bool(provider_metadata) or provider_owns_tool_execution(
+        job
+    )
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -3245,6 +3241,9 @@ async def validate_once(
                 )
                 await check_setups(invariants, active)
                 if generic:
+                    manifest = seal_provider_metadata(
+                        bundle, manifest, provider_metadata
+                    )
                     _write_runtime_evidence(
                         job=job,
                         authoring=authoring,
@@ -3627,6 +3626,7 @@ async def validate_once(
                     manifest = _reseal_bundle_manifest(
                         bundle, metadata_updates=meta_updates
                     )
+                manifest = seal_provider_metadata(bundle, manifest, provider_metadata)
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,
