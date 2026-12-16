@@ -53,6 +53,7 @@ DEFAULT_MAX_ROW_GROUP_BYTES = 256 * 1024 * 1024  # 256 MB
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _GROUP_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 CorpusSplit = Literal["train", "validation", "test"]
+RewardUnit = Literal["script", "cer"]
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -234,6 +235,7 @@ class CorpusSummary(_Strict):
     verifier_id: str = Field(min_length=1)
     evaluation_only: bool = False
     cost_mode: Literal["add", "multiply"] = "add"
+    reward_unit: RewardUnit = "script"
     hide_task_identity: bool = False
     groups: list[Group]
     blind_count: int = Field(default=0, ge=0, le=MAX_BLIND_TASKS)
@@ -537,6 +539,7 @@ def seal_corpus_suite(
     hosted: bool = True,
     evaluation_only: bool = False,
     cost_mode: Literal["add", "multiply"] = "add",
+    reward_unit: RewardUnit = "script",
     hide_task_identity: bool = False,
     provision: Mapping[str, Any] | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
@@ -590,6 +593,7 @@ def seal_corpus_suite(
         verifier_id=verifier_id,
         evaluation_only=evaluation_only,
         cost_mode=cost_mode,
+        reward_unit=reward_unit,
         hide_task_identity=hide_task_identity,
         groups=corpus_doc.groups,
         blind_count=len(blind_list),
@@ -625,6 +629,7 @@ __all__ = [
     "Group",
     "IndexShard",
     "RenderPolicy",
+    "RewardUnit",
     "SourceFile",
     "canonical_json_bytes",
     "compute_corpus_snapshot",

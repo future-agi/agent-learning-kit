@@ -10,18 +10,17 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping
 from typing import Any
 
 from ....media import Media
 from ..index import DraftTask, IndexedTask
+from ..licenses import license_text_sha256
 from ..manifest import CorpusLicense, RenderPolicy
 from ..render import render_audio
 from ..verdict import error_unit_for
 from . import CorpusAdapter
 
-_CC_BY_4_TEXT_SHA = hashlib.sha256(b"CC-BY-4.0:FLEURS:Google").hexdigest()
 _VALID_SPLITS = frozenset({"train", "validation", "test"})
 
 
@@ -48,7 +47,7 @@ class FleursAdapter(CorpusAdapter):
         return CorpusLicense(
             spdx="CC-BY-4.0",
             commercial_use=True,
-            text_sha256=_CC_BY_4_TEXT_SHA,
+            text_sha256=license_text_sha256("CC-BY-4.0"),
             attribution="Google FLEURS dataset contributors (CC BY 4.0)",
         )
 

@@ -7,17 +7,15 @@ and re-encoded cleanly through :func:`render_crop` or :func:`render_page`.
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping
 from typing import Any
 
 from ....media import Media
 from ..index import DraftTask, IndexedTask
+from ..licenses import license_text_sha256
 from ..manifest import CorpusLicense, RenderPolicy
 from ..render import render_crop, render_page
 from . import CorpusAdapter
-
-_APACHE_2_TEXT_SHA = hashlib.sha256(b"Apache-2.0:Sarvam-Indic-OCR:Sarvam-AI").hexdigest()
 
 
 class SarvamOcrAdapter(CorpusAdapter):
@@ -42,7 +40,7 @@ class SarvamOcrAdapter(CorpusAdapter):
         return CorpusLicense(
             spdx="Apache-2.0",
             commercial_use=True,
-            text_sha256=_APACHE_2_TEXT_SHA,
+            text_sha256=license_text_sha256("Apache-2.0"),
             attribution="Sarvam AI Indic OCR benchmark (Apache-2.0)",
         )
 

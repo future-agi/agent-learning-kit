@@ -13,7 +13,6 @@ Binding X-5 defaults transferred from Track A's measurements:
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -21,12 +20,12 @@ from ....media import Media
 from ...episode_driver import PublicTool
 from ...releases import ReleaseError
 from ..index import DraftTask, IndexedTask
+from ..licenses import license_text_sha256
 from ..manifest import CorpusLicense, RenderPolicy
 from ..render import render_panorama_view
 from ..verdict import haversine_km
 from . import CorpusAdapter
 
-_CC_BY_SA_4_TEXT_SHA = hashlib.sha256(b"CC-BY-SA-4.0:StreetGeolocation:Mapillary").hexdigest()
 MIN_TRAIN_EVAL_DISTANCE_KM = 1.0
 
 LOOK_TOOL = PublicTool(
@@ -76,7 +75,7 @@ class StreetGeolocationAdapter(CorpusAdapter):
         return CorpusLicense(
             spdx="CC-BY-SA-4.0",
             commercial_use=True,
-            text_sha256=_CC_BY_SA_4_TEXT_SHA,
+            text_sha256=license_text_sha256("CC-BY-SA-4.0"),
             attribution="Mapillary contributors (CC BY-SA 4.0)",
         )
 

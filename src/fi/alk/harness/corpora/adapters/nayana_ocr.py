@@ -17,11 +17,11 @@ from typing import Any
 
 from ....media import Media
 from ..index import DraftTask, IndexedTask
+from ..licenses import license_text_sha256
 from ..manifest import CorpusLicense, RenderPolicy
 from ..render import render_crop, render_page
 from . import CorpusAdapter
 
-_CC_BY_NC_4_TEXT_SHA = hashlib.sha256(b"CC-BY-NC-4.0:Nayana-OCR:CognitiveLab").hexdigest()
 DOCUMENT_SPLIT_RULE = "document-split-v1"
 
 
@@ -56,7 +56,7 @@ class NayanaOcrAdapter(CorpusAdapter):
         return CorpusLicense(
             spdx="CC-BY-NC-4.0",
             commercial_use=False,
-            text_sha256=_CC_BY_NC_4_TEXT_SHA,
+            text_sha256=license_text_sha256("CC-BY-NC-4.0"),
             attribution="CognitiveLab Nayana OCR (CC BY-NC 4.0 — non-commercial BYO only)",
         )
 

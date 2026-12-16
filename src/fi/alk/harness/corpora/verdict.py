@@ -12,7 +12,7 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -24,7 +24,7 @@ CER_LANGUAGES: frozenset[str] = frozenset(
     {
         "cmn_hans_cn",
         "yue_hant_hk",
-        "jpn_jp",
+        "ja_jp",
         "th_th",
         "lo_la",
         "my_mm",
@@ -32,16 +32,86 @@ CER_LANGUAGES: frozenset[str] = frozenset(
     }
 )
 
+RewardUnit = Literal["script", "cer"]
+REWARD_UNITS: tuple[RewardUnit, ...] = ("script", "cer")
+
 _WHITESPACE_RE = re.compile(r"\s+")
 _LATLON_PAIR_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)")
 DEFAULT_LATLON_PASS_KM = 25.0
 
 
-def error_unit_for(language: str | None) -> Literal["cer", "wer"]:
-    """Return ``'cer'`` for the seven unspaced scripts, else ``'wer'``."""
+def error_unit_for(
+    language: str | None,
+    *,
+    reward_unit: RewardUnit = "script",
+) -> Literal["cer", "wer"]:
+    """Return ``'cer'`` for the seven unspaced scripts (or when ``reward_unit='cer'``), else ``'wer'``.
+
+    When ``reward_unit == 'cer'``, character error rate is selected regardless of language
+    script (e.g. agglutinative spaced scripts such as Kannada ``kn_in``). Default ``'script'``
+    routes the seven unspaced scripts to ``'cer'`` and all others to ``'wer'``.
+    """
+    if reward_unit not in REWARD_UNITS:
+        raise ValueError(f"Unknown reward_unit {reward_unit!r}; expected one of {REWARD_UNITS}")
+    if reward_unit == "cer":
+        return "cer"
     if language and language.strip().lower() in CER_LANGUAGES:
         return "cer"
     return "wer"
+
+
+def _levenshtein(seq_a: Sequence[str], seq_b: Sequence[str]) -> int:
+    """Two-row Levenshtein edit distance over arbitrary token sequences (stdlib only)."""
+    if len(seq_a) < len(seq_b):
+        seq_a, seq_b = seq_b, seq_a
+    if not seq_b:
+        return len(seq_a)
+    prev = list(range(len(seq_b) + 1))
+    for i, tok_a in enumerate(seq_a, start=1):
+        curr = [i]
+        for j, tok_b in enumerate(seq_b, start=1):
+            cost = 0 if tok_a == tok_b else 1
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def text_error_rate(
+    prediction: str,
+    reference: str,
+    language: str | None = None,
+    *,
+    reward_unit: RewardUnit = "script",
+    case_fold: bool = False,
+) -> tuple[float, Literal["cer", "wer"]]:
+    """Compute edit-distance error rate and the unit it was measured in.
+
+    * ``reward_unit='script'`` (default): computes CER without whitespace for the seven
+      unspaced scripts in :data:`CER_LANGUAGES`, and WER over whitespace-delimited words
+      for all other languages.
+    * ``reward_unit='cer'``: computes CER regardless of language script. For spaced scripts
+      (e.g. ``kn_in``, ``en_us``), collapsed single spaces are preserved so removing word
+      boundaries still counts as errors.
+    """
+    unit = error_unit_for(language, reward_unit=reward_unit)
+    pred_norm = normalize_text(prediction, case_fold=case_fold)
+    ref_norm = normalize_text(reference, case_fold=case_fold)
+    is_unspaced = bool(language and language.strip().lower() in CER_LANGUAGES)
+
+    if unit == "cer":
+        if is_unspaced:
+            ref_tokens = [c for c in ref_norm if not c.isspace()]
+            pred_tokens = [c for c in pred_norm if not c.isspace()]
+        else:
+            ref_tokens = list(ref_norm)
+            pred_tokens = list(pred_norm)
+    else:
+        ref_tokens = ref_norm.split()
+        pred_tokens = pred_norm.split()
+
+    if not ref_tokens:
+        raise ValueError("Reference is empty after normalization; cannot score")
+    return _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens), unit
 
 
 def normalize_text(text: str, *, case_fold: bool = False) -> str:
@@ -117,6 +187,19 @@ class PredictionRecord:
     normalization: str = "nfc-whitespace.v1"
     image_size: tuple[int, int] | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    reward_unit: RewardUnit = "script"
+
+    def effective_error_unit(self) -> Literal["cer", "wer"]:
+        """Resolve scoring unit honouring ``reward_unit='cer'`` over script/task defaults."""
+        if self.reward_unit == "cer":
+            return "cer"
+        if self.reward_unit not in REWARD_UNITS:
+            raise ValueError(
+                f"Unknown reward_unit {self.reward_unit!r}; expected one of {REWARD_UNITS}"
+            )
+        if self.error_unit in ("cer", "wer"):
+            return self.error_unit
+        return error_unit_for(self.language, reward_unit=self.reward_unit)
 
     def to_public_episode_dict(self) -> dict[str, Any]:
         """Serialisable episode payload for ``world_state.episode`` — NEVER includes ``reference``."""
@@ -128,6 +211,7 @@ class PredictionRecord:
             "answer": self.answer,
             "kind": self.kind,
             "error_unit": self.error_unit,
+            "reward_unit": self.reward_unit,
             "normalization": self.normalization,
         }
         if self.image_size is not None:
@@ -220,11 +304,14 @@ def verifier_id_of(verifier: Verifier) -> str:
 __all__ = [
     "CER_LANGUAGES",
     "DEFAULT_LATLON_PASS_KM",
+    "REWARD_UNITS",
     "PredictionRecord",
+    "RewardUnit",
     "Verifier",
     "error_unit_for",
     "exact_match",
     "haversine_km",
     "normalize_text",
+    "text_error_rate",
     "verifier_id_of",
 ]

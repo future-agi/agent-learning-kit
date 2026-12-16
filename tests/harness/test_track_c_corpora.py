@@ -116,7 +116,7 @@ def _make_jpeg_with_gps_exif(
 def _write_fleurs_parquet(root: Path, *, rows_per_lang: int = 4) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     wav_bytes = _make_float32_wav(sample_rate=16000, duration_s=0.6)
-    langs = ["kn_in", "en_us", "jpn_jp"]
+    langs = ["kn_in", "en_us", "ja_jp"]
     records: list[dict[str, Any]] = []
     doc_counter = 100
     for split in ("train", "validation", "test"):
@@ -262,8 +262,9 @@ def test_indexer_zero_media_download_determinism_resume_and_repack(tmp_path: Pat
         assert "language" not in g.labels
         assert g.labels == {"family": "language_id"}
 
-    # CER vs WER mapping for unspaced scripts.
-    assert error_unit_for("jpn_jp") == "cer"
+    # CER vs WER mapping for unspaced scripts (D1: ja_jp -> cer, typo jpn_jp -> wer).
+    assert error_unit_for("ja_jp") == "cer"
+    assert error_unit_for("jpn_jp") == "wer"
     assert error_unit_for("cmn_hans_cn") == "cer"
     assert error_unit_for("kn_in") == "wer"
 
