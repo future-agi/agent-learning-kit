@@ -104,6 +104,7 @@ from ..tau_world_sealing import (
     _write_reproducible_tar_gz,
     safe_task_slug,
 )
+from .container_shell import _chown_tree_for_grader, _resolve_grader_uid_gid
 
 logger = logging.getLogger(__name__)
 
@@ -473,27 +474,6 @@ def _scrubbed_repo_env(
                 continue
             env[key_str] = str(v)
     return env
-
-
-def _resolve_grader_uid_gid(grader_user: str) -> tuple[int, int]:
-    import pwd
-
-    pw = pwd.getpwnam(grader_user)
-    return int(pw.pw_uid), int(pw.pw_gid)
-
-
-def _chown_tree_for_grader(root: Path, uid: int, gid: int) -> None:
-    """Transfer a reconstructed grading tree to ``(uid, gid)`` without following symlinks."""
-    if os.geteuid() == uid and os.getegid() == gid:
-        return
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dp = Path(dirpath)
-        os.lchown(dp, uid, gid)
-        for name in dirnames:
-            os.lchown(dp / name, uid, gid)
-        for name in filenames:
-            os.lchown(dp / name, uid, gid)
-    os.lchown(root, uid, gid)
 
 
 def _run_subprocess_bounded(

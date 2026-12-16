@@ -4,13 +4,16 @@ Eliminates repeated ``git init`` / ``git commit`` / ``sqlite3`` setup across
 GRPO rollout groups of the same task while preserving strict episode isolation:
 
 - W-1: Every episode still receives a fresh ``mkdtemp(0o700)`` directory; only
-  the initial workspace contents are extracted from the cached template.
+  the initial workspace contents are extracted from the cached in-memory template.
 - W-2: Templates hold ONLY agent-visible ``world_init`` state (never verifier
   files, flags, or withheld solutions).
-- W-3: Cache root is outside every workspace (``0o700``), templates are ``0o600``,
-  and prefix ``alk_bench_wstmpl_`` is blocked by ``_VERIFIER_PATH_GUARD_PATTERNS``.
-- W-4: Extraction always uses ``safe_extract_tar_gz``.
-- W-5: Fail-open to cold hydration on any cache error.
+- W-3: Template tarballs are stored strictly in process memory (never written to
+  the shared tmpdir where a same-UID agent could locate or rewrite them), and
+  their SHA-256 digest is verified before every extract.
+- W-4: Extraction validates every member (path confinement, bounded member count
+  and bytes, no hardlinks/devices/FIFOs, only workspace-confined relative symlinks)
+  while preserving empty directories, safe relative symlinks, and POSIX file modes.
+- W-5: Fail-open to cold hydration on any cache or digest error.
 - W-6: LRU bounded by ``max_tasks`` and ``max_bytes``; single templates exceeding
   ``max_bytes // 4`` are never cached.
 - W-7: No concurrency or pool semantics change; ``RLock`` guards only the LRU map.
@@ -18,12 +21,17 @@ GRPO rollout groups of the same task while preserving strict episode isolation:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import hmac
+import io
 import json
 import logging
 import os
+import posixpath
 import shutil
 import stat
+import tarfile
 import tempfile
 import threading
 from collections import OrderedDict
@@ -32,8 +40,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..tau_world_sealing import _write_reproducible_tar_gz
-from ..upstream_tau import safe_extract_tar_gz
+from .._errors import BenchError
+from ..upstream_tau import (
+    MAX_ARCHIVE_MEMBERS,
+    MAX_ARCHIVE_TOTAL_BYTES,
+    _stream_copy_bounded,
+    _validate_archive_member_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +75,7 @@ def _is_disabled_env() -> bool:
 
 
 def _force_rmtree_local(path: Path) -> None:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return
 
     def _on_err(func: Any, target: str, _exc: Any) -> None:
@@ -92,30 +105,206 @@ def _clear_directory_contents(directory: Path) -> None:
                     pass
 
 
-def _collect_regular_files(root: Path) -> dict[str, bytes]:
-    """Read all regular non-symlink files under ``root`` for reproducible tar capture."""
-    files: dict[str, bytes] = {}
-    root_resolved = root.resolve()
-    for entry in sorted(root.rglob("*")):
-        if entry.is_symlink() or not entry.is_file():
-            continue
-        rel = entry.resolve().relative_to(root_resolved).as_posix()
-        files[rel] = entry.read_bytes()
-    return files
+def _is_safe_relative_symlink(rel_member_posix: str, linkname: str) -> bool:
+    """Return True iff ``linkname`` is a relative symlink that stays within workspace root."""
+    if not linkname or "\x00" in linkname:
+        return False
+    if linkname.startswith("/") or os.path.isabs(linkname):
+        return False
+    parent = posixpath.dirname(rel_member_posix)
+    joined = posixpath.normpath(posixpath.join(parent, linkname)) if parent else posixpath.normpath(linkname)
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        return False
+    return True
+
+
+def _build_workspace_tar_gz_bytes(root: Path) -> bytes:
+    """Archive ``root`` into deterministic gzipped tar bytes in memory.
+
+    Preserves empty directories, safe workspace-confined relative symlinks, and
+    POSIX file/directory permission bits so warm extraction matches cold hydration.
+    """
+    entries: list[tuple[str, str, Path, os.stat_result]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+        for dname in list(dirnames):
+            entry = dp / dname
+            rel = entry.relative_to(root).as_posix()
+            st = os.lstat(entry)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append((rel, "sym", entry, st))
+                dirnames.remove(dname)
+            elif stat.S_ISDIR(st.st_mode):
+                entries.append((rel, "dir", entry, st))
+        for fname in filenames:
+            entry = dp / fname
+            rel = entry.relative_to(root).as_posix()
+            st = os.lstat(entry)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append((rel, "sym", entry, st))
+            elif stat.S_ISREG(st.st_mode):
+                entries.append((rel, "reg", entry, st))
+
+    entries.sort(key=lambda item: item[0])
+
+    buf = io.BytesIO()
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz_fp,
+        tarfile.open(fileobj=gz_fp, mode="w", format=tarfile.PAX_FORMAT) as tf,
+    ):
+        for rel, kind, entry, st in entries:
+            mode = stat.S_IMODE(st.st_mode)
+            if kind == "dir":
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.DIRTYPE
+                info.mode = mode
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                tf.addfile(info)
+            elif kind == "sym":
+                linkname = os.readlink(entry)
+                if not _is_safe_relative_symlink(rel, linkname):
+                    raise BenchError(
+                        f"unsafe symlink in workspace template {rel!r} -> {linkname!r}"
+                    )
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.SYMTYPE
+                info.linkname = linkname
+                info.mode = 0o777
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                tf.addfile(info)
+            elif kind == "reg":
+                data = entry.read_bytes()
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                info.mode = mode
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _safe_extract_workspace_tar_gz_bytes(
+    raw_bytes: bytes,
+    dest_dir: Path,
+    *,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+) -> Path:
+    """Safely extract an in-memory workspace template preserving dirs, modes, and safe relative symlinks."""
+    dest = Path(dest_dir).expanduser().resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            if len(members) > max_members:
+                raise BenchError(
+                    f"workspace template member count ({len(members)}) exceeds limit ({max_members})"
+                )
+
+            validated: list[tuple[tarfile.TarInfo, Path]] = []
+            declared_total = 0
+            for member in members:
+                if member.islnk():
+                    raise BenchError(
+                        f"workspace template member {member.name!r} is a hardlink (rejected)"
+                    )
+                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                    raise BenchError(
+                        f"workspace template member {member.name!r} is a device/fifo node (rejected)"
+                    )
+                if not (member.isreg() or member.isdir() or member.issym()):
+                    raise BenchError(
+                        f"workspace template member {member.name!r} has unsupported type (rejected)"
+                    )
+                target = _validate_archive_member_path(member.name, dest)
+                if member.issym():
+                    rel_norm = target.relative_to(dest).as_posix()
+                    if not _is_safe_relative_symlink(rel_norm, member.linkname):
+                        raise BenchError(
+                            f"workspace template symlink {member.name!r} -> {member.linkname!r} escapes workspace"
+                        )
+                elif member.isreg():
+                    if member.size < 0 or member.size > max_total_bytes:
+                        raise BenchError(
+                            f"workspace template member {member.name!r} has invalid size {member.size}"
+                        )
+                    declared_total += member.size
+                    if declared_total > max_total_bytes:
+                        raise BenchError(
+                            f"workspace template declared size ({declared_total}) exceeds limit ({max_total_bytes})"
+                        )
+                validated.append((member, target))
+
+            bytes_written = 0
+            dir_modes: list[tuple[Path, int]] = []
+            symlinks: list[tuple[Path, str]] = []
+
+            for member, target in validated:
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    os.chmod(target, (member.mode & 0o777) | 0o700)
+                    dir_modes.append((target, member.mode & 0o777))
+                elif member.isreg():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise BenchError(f"failed to read workspace template member {member.name!r}")
+                    with extracted, open(target, "wb") as out_fp:
+                        bytes_written += _stream_copy_bounded(
+                            extracted,
+                            out_fp,
+                            remaining_budget=max_total_bytes - bytes_written,
+                            member_name=member.name,
+                        )
+                    os.chmod(target, member.mode & 0o777)
+                elif member.issym():
+                    symlinks.append((target, member.linkname))
+
+            for target, linkname in symlinks:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(linkname, target)
+
+            # Restore recorded directory modes deepest-first so read-only dirs still populate cleanly.
+            for dpath, mode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
+                os.chmod(dpath, mode)
+    except BenchError:
+        raise
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise BenchError(f"failed to extract workspace template: {exc}") from exc
+    return dest
 
 
 @dataclass(frozen=True)
 class _Template:
     key: str
-    path: Path
+    tar_bytes: bytes
+    sha256: str
     size_bytes: int
 
 
 class WorkspaceTemplateCache:
-    """Hydrate a task's workspace once; extract it per episode.
+    """Hydrate a task's workspace once; hold gzipped tar bytes in memory and extract per episode.
 
     Holds ONLY agent-visible ``world_init`` state. A verifier file, a held-out test,
     a flag digest, or a withheld solution never enters a template.
+    Templates are NEVER written to the shared tmpdir, eliminating same-UID template poisoning.
     """
 
     def __init__(
@@ -136,11 +325,6 @@ class WorkspaceTemplateCache:
             else max(0, int(max_bytes))
         )
         self._enabled = (not _is_disabled_env()) if enabled is None else bool(enabled)
-        self._root: Path | None = None
-        if self._enabled and self._max_tasks > 0 and self._max_bytes > 0:
-            root = Path(tempfile.mkdtemp(prefix=TEMPLATE_DIR_PREFIX))
-            os.chmod(root, 0o700)
-            self._root = root
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, _Template] = OrderedDict()
         self._total_bytes: int = 0
@@ -151,14 +335,14 @@ class WorkspaceTemplateCache:
 
     @property
     def root(self) -> Path | None:
-        return self._root
+        """Always ``None``: templates are stored strictly in memory, never on disk."""
+        return None
 
     @property
     def enabled(self) -> bool:
         return (
             self._enabled
             and not self._closed
-            and self._root is not None
             and self._max_tasks > 0
             and self._max_bytes > 0
         )
@@ -189,10 +373,6 @@ class WorkspaceTemplateCache:
         if entry is None:
             return
         self._total_bytes = max(0, self._total_bytes - entry.size_bytes)
-        try:
-            entry.path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
     def _evict_for_budget_locked(self, incoming_bytes: int) -> None:
         while self._entries and (
@@ -212,10 +392,11 @@ class WorkspaceTemplateCache:
     ) -> bool:
         """Populate ``workspace_dir``. Returns ``True`` on a warm template hit.
 
-        On a miss, hydrates a private scratch directory, archives it with
-        ``_write_reproducible_tar_gz``, stores it if within budget (<= ``max_bytes // 4``),
-        and extracts into ``workspace_dir`` via ``safe_extract_tar_gz``.
-        Any cache error fails open to calling ``hydrate(workspace_dir)`` directly (W-5).
+        On a miss, hydrates a short-lived private scratch directory, archives it
+        strictly into in-memory gzipped tar bytes, stores it if within budget
+        (<= ``max_bytes // 4``), deletes the scratch directory, and extracts into
+        ``workspace_dir``. Before every extract, verifies the SHA-256 digest of the
+        in-memory bytes. Any error fails open to calling ``hydrate(workspace_dir)`` (W-5).
         """
         if not self.enabled:
             self.misses += 1
@@ -223,16 +404,19 @@ class WorkspaceTemplateCache:
             return False
 
         cache_key = self.key(task_id, world_init)
-        cached_path: Path | None = None
+        cached_entry: _Template | None = None
         with self._lock:
             entry = self._entries.get(cache_key)
             if entry is not None:
                 self._entries.move_to_end(cache_key)
-                cached_path = entry.path
+                cached_entry = entry
 
-        if cached_path is not None:
+        if cached_entry is not None:
             try:
-                safe_extract_tar_gz(cached_path, workspace_dir)
+                actual_sha = hashlib.sha256(cached_entry.tar_bytes).hexdigest()
+                if not hmac.compare_digest(actual_sha, cached_entry.sha256):
+                    raise BenchError("warm workspace template SHA-256 mismatch")
+                _safe_extract_workspace_tar_gz_bytes(cached_entry.tar_bytes, workspace_dir)
                 self.hits += 1
                 return True
             except Exception as exc:  # noqa: BLE001 - W-5 fail open to cold hydration
@@ -249,37 +433,30 @@ class WorkspaceTemplateCache:
                 return False
 
         self.misses += 1
-        assert self._root is not None
         scratch_dir: Path | None = None
-        tmp_tar: Path | None = None
         try:
-            scratch_dir = Path(tempfile.mkdtemp(prefix="stage_", dir=str(self._root)))
+            scratch_dir = Path(tempfile.mkdtemp(prefix=TEMPLATE_DIR_PREFIX))
             os.chmod(scratch_dir, 0o700)
             hydrate(scratch_dir)
-            files = _collect_regular_files(scratch_dir)
-            tmp_tar = self._root / f".tmp_{cache_key}_{os.getpid()}_{threading.get_ident()}.tar.gz"
-            _write_reproducible_tar_gz(tmp_tar, files)
-            os.chmod(tmp_tar, 0o600)
-            size_bytes = tmp_tar.stat().st_size
+            tar_bytes = _build_workspace_tar_gz_bytes(scratch_dir)
+            size_bytes = len(tar_bytes)
+            digest = hashlib.sha256(tar_bytes).hexdigest()
 
             # W-6: single templates larger than max_bytes // 4 are never cached.
             max_single = self._max_bytes // 4
             if size_bytes <= max_single:
-                final_tar = self._root / f"{cache_key}.tar.gz"
                 with self._lock:
                     if not self._closed:
                         self._evict_entry_locked(cache_key)
                         self._evict_for_budget_locked(size_bytes)
-                        os.replace(tmp_tar, final_tar)
-                        os.chmod(final_tar, 0o600)
-                        tmp_tar = None
                         self._entries[cache_key] = _Template(
-                            key=cache_key, path=final_tar, size_bytes=size_bytes
+                            key=cache_key,
+                            tar_bytes=tar_bytes,
+                            sha256=digest,
+                            size_bytes=size_bytes,
                         )
                         self._total_bytes += size_bytes
-                safe_extract_tar_gz(final_tar, workspace_dir)
-            else:
-                safe_extract_tar_gz(tmp_tar, workspace_dir)
+            _safe_extract_workspace_tar_gz_bytes(tar_bytes, workspace_dir)
             return False
         except Exception as exc:  # noqa: BLE001 - W-5 fail open to cold hydration
             logger.warning(
@@ -292,24 +469,15 @@ class WorkspaceTemplateCache:
             hydrate(workspace_dir)
             return False
         finally:
-            if tmp_tar is not None:
-                try:
-                    tmp_tar.unlink(missing_ok=True)
-                except OSError:
-                    pass
             if scratch_dir is not None:
                 _force_rmtree_local(scratch_dir)
 
     def close(self) -> None:
-        """Delete the template cache root. Safe to call multiple times."""
+        """Clear in-memory templates. Safe to call multiple times."""
         with self._lock:
             self._closed = True
             self._entries.clear()
             self._total_bytes = 0
-            root = self._root
-            self._root = None
-        if root is not None:
-            _force_rmtree_local(root)
 
 
 __all__ = [

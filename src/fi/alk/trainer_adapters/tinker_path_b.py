@@ -9,6 +9,7 @@ exact sampled token IDs and logprobs per ``(episode_id, attempt_id)``, paired wi
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Mapping, Sequence
@@ -192,7 +193,7 @@ def episode_to_tinker_transitions(
     eff_reward = (
         reward_fn(episode) if reward_fn is not None else episode.reward
     )
-    if eff_reward is None:
+    if eff_reward is None or not math.isfinite(float(eff_reward)):
         return [
             TinkerTransition(
                 prompt_ids=[],

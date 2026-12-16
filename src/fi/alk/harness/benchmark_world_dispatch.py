@@ -405,11 +405,7 @@ def build_hosted_benchmark_agent_driver(
             metadata=merged_metadata,
         )
         if leased_runtime is not None and hasattr(leased_runtime, "_local_auth_values"):
-            setattr(
-                runtime,
-                "_local_auth_values",
-                getattr(leased_runtime, "_local_auth_values"),
-            )
+            runtime._local_auth_values = leased_runtime._local_auth_values
         if scenario_obj is not None:
             target_scenario: Any = scenario_obj
         else:
@@ -1277,6 +1273,33 @@ def _classify_benchmark_driver_exception(
     return "agent", "target_agent_failed", True, False
 
 
+def _resolve_benchmark_grader_user(
+    harness_run: Any | None,
+    *,
+    explicit_grader_user: str | None = None,
+    world_index: int = 0,
+) -> str | None:
+    """Resolve an unprivileged grader user (D8) for BOTH CLI-harness and hosted-agent trials."""
+    if explicit_grader_user:
+        return explicit_grader_user
+    if harness_run is not None and getattr(harness_run, "grader_user", None):
+        return str(harness_run.grader_user)
+    from .privilege import IsolationMode, isolation_mode
+
+    if isolation_mode() is not IsolationMode.PER_USER:
+        return None
+    import pwd
+
+    slot = max(0, int(world_index))
+    for candidate in (f"svc-tools-{slot}", "svc-tools"):
+        try:
+            pwd.getpwnam(candidate)
+            return candidate
+        except KeyError:
+            continue
+    return None
+
+
 def dispatch_benchmark_world_trial(
     release_path: str | Path,
     task_id: str,
@@ -1296,6 +1319,7 @@ def dispatch_benchmark_world_trial(
     scenario_attempt: int = 1,
     world_index: int = 0,
     leased_runtime: Any = None,
+    grader_user: str | None = None,
 ) -> dict[str, Any]:
     """Execute one benchmark trial with true in-process ground-truth isolation.
 
@@ -1603,7 +1627,17 @@ def dispatch_benchmark_world_trial(
                 driver_result if isinstance(driver_result, HarnessRun) else None
             )
             extra_messages = _extract_agent_messages(driver_result)
-            raw_artifacts = runner.finalize(agent_messages=extra_messages)
+            finalize_kwargs: dict[str, Any] = {}
+            try:
+                finalize_sig = inspect.signature(runner.finalize)
+                if "agent_messages" in finalize_sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in finalize_sig.parameters.values()
+                ):
+                    finalize_kwargs["agent_messages"] = extra_messages
+            except (TypeError, ValueError):
+                finalize_kwargs["agent_messages"] = extra_messages
+            raw_artifacts = runner.finalize(**finalize_kwargs)
             if harness_run is not None:
                 # Take turns_used from HarnessRun when present (§6.2).
                 raw_artifacts["turns_used"] = int(harness_run.policy_calls)
@@ -1613,9 +1647,10 @@ def dispatch_benchmark_world_trial(
                 failure_domain = harness_run.failure_domain or "environment"
                 failure_code = harness_run.failure_code
                 retryable_fault = bool(harness_run.retryable)
+                err_msg = getattr(harness_run, "error_message", None)
                 error_reason = (
-                    harness_run.messages[0]
-                    if harness_run.messages
+                    str(err_msg)
+                    if isinstance(err_msg, str) and err_msg.strip()
                     else f"{harness_run.failure_code}: stop_reason={harness_run.stop_reason}"
                 )
             elif raw_artifacts.get("errored"):
@@ -1691,16 +1726,17 @@ def dispatch_benchmark_world_trial(
                                     verifier_source, task_id
                                 )
                             if verifier_spec is not None:
+                                effective_grader_user = _resolve_benchmark_grader_user(
+                                    harness_run,
+                                    explicit_grader_user=grader_user,
+                                    world_index=world_index,
+                                )
                                 benchmark_verdict = _compute_official_benchmark_verdict(
                                     runner,
                                     raw_artifacts,
                                     verifier_spec,
                                     nl_judge=nl_judge,
-                                    grader_user=(
-                                        harness_run.grader_user
-                                        if harness_run is not None
-                                        else None
-                                    ),
+                                    grader_user=effective_grader_user,
                                 )
                         except Exception as grading_exc:
                             logger.exception(

@@ -379,8 +379,13 @@ def _make_rlimit_preexec(timeout_seconds: float) -> Callable[[], None]:
 def _scrubbed_env(
     workspace_dir: Path, extra: Mapping[str, str] | None = None
 ) -> dict[str, str]:
+    venv_bin = str(Path(sys.executable).parent)
     py_bin = str(Path(sys.executable).resolve().parent)
-    base_path = f"{py_bin}:/usr/local/bin:/usr/bin:/bin"
+    path_parts = [venv_bin]
+    if py_bin != venv_bin:
+        path_parts.append(py_bin)
+    path_parts.extend(["/usr/local/bin", "/usr/bin", "/bin"])
+    base_path = ":".join(path_parts)
     env: dict[str, str] = {
         "PATH": base_path,
         "HOME": str(workspace_dir),

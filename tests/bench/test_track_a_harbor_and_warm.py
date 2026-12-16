@@ -14,15 +14,18 @@ from fi.alk.bench.runners._harbor_task import load_harbor_suite_with_errors
 from fi.alk.bench.runners._warm_workspace import (
     TEMPLATE_DIR_PREFIX,
     WorkspaceTemplateCache,
+    _Template,
 )
 from fi.alk.bench.runners.container_shell import (
     ContainerShellTaskRunner,
     _ShellTaskDefinition,
 )
 from fi.alk.bench.runners.harbor_bundle import (
+    SMOLDATAENVS_MIT_UPSTREAM_LICENSE,
     UNSERVED_IMAGE_REQUIRED,
     UNSERVED_VERIFIER_CREDENTIALS,
     HarborBundleTaskRunner,
+    _grade_from_reward_file,
     evaluate_smoldata_execution,
     looks_like_a_command,
 )
@@ -37,6 +40,8 @@ def _make_harbor_task(
     starter_files: dict[str, str] | None = None,
     dockerfile: str | None = None,
     setup_files: dict[str, bytes] | None = None,
+    upstream_license: str | None = None,
+    upstream_notice: str | None = None,
 ) -> Path:
     tdir = root / task_id
     (tdir / "environment").mkdir(parents=True, exist_ok=True)
@@ -59,6 +64,10 @@ def _make_harbor_task(
         digest = hashlib.sha256(setup_tar.read_bytes()).hexdigest()
         (tdir / "environment" / "setup.sha256").write_text(f"{digest}  setup.tar.gz\n", encoding="utf-8")
     (tdir / "tests" / "test.sh").write_text(test_sh, encoding="utf-8")
+    if upstream_license is not None:
+        (tdir / "tests" / "UPSTREAM_LICENSE").write_text(upstream_license, encoding="utf-8")
+    if upstream_notice is not None:
+        (tdir / "tests" / "UPSTREAM_NOTICE").write_text(upstream_notice, encoding="utf-8")
     (tdir / "solution" / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
     return tdir
 
@@ -67,11 +76,12 @@ def _make_harbor_task(
 
 
 def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path: Path) -> None:
+    import tempfile as _tempfile
+
     cache = WorkspaceTemplateCache(max_tasks=2, max_bytes=128 * 1024)
     try:
-        assert cache.root is not None
-        assert stat.S_IMODE(cache.root.stat().st_mode) == 0o700
-        assert TEMPLATE_DIR_PREFIX in cache.root.name
+        # P0-1: templates are stored strictly in memory — zero cache root or tarballs on disk!
+        assert cache.root is None
 
         hydrate_calls = 0
 
@@ -85,6 +95,8 @@ def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path:
         assert cache.materialize(ws1, task_id="t1", world_init={"a": 1}, hydrate=_hydrate) is False
         assert hydrate_calls == 1
         assert (ws1 / "hello.txt").read_text(encoding="utf-8") == "clean-state"
+        # No alk_bench_wstmpl_* dir left behind in tmpdir after miss!
+        assert list(Path(_tempfile.gettempdir()).glob(f"{TEMPLATE_DIR_PREFIX}*")) == []
         # Mutate ws1 like an agent would
         (ws1 / "agent_dirty.txt").write_text("dirty", encoding="utf-8")
 
@@ -96,9 +108,15 @@ def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path:
         assert (ws2 / "hello.txt").read_text(encoding="utf-8") == "clean-state"
         assert not (ws2 / "agent_dirty.txt").exists()
 
-        # Corrupt cached tar -> fail open to cold hydration (W-5)
-        cached_tar = next(cache.root.glob("*.tar.gz"))
-        cached_tar.write_bytes(b"corrupted-tar-data")
+        # Corrupt in-memory template SHA-256 -> fail open to cold hydration (W-5)
+        key = cache.key("t1", {"a": 1})
+        orig_entry = cache._entries[key]
+        cache._entries[key] = _Template(
+            key=orig_entry.key,
+            tar_bytes=b"corrupted-tar-data",
+            sha256=orig_entry.sha256,
+            size_bytes=orig_entry.size_bytes,
+        )
         ws3 = tmp_path / "ws3"
         ws3.mkdir()
         assert cache.materialize(ws3, task_id="t1", world_init={"a": 1}, hydrate=_hydrate) is False
@@ -131,9 +149,48 @@ def test_warm_workspace_cache_hit_isolation_lru_oversize_and_fail_open(tmp_path:
         finally:
             small_cache.close()
     finally:
-        root_before = cache.root
         cache.close()
-        assert root_before is not None and not root_before.exists()
+        assert len(cache) == 0
+
+
+def test_warm_workspace_poisoning_impossible_and_preserves_modes_dirs_symlinks(
+    tmp_path: Path,
+) -> None:
+    import os as _os
+
+    cache = WorkspaceTemplateCache(max_tasks=4, max_bytes=1024 * 1024)
+    try:
+        def _hydrate_rich(d: Path) -> None:
+            (d / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+            run_sh = d / "run.sh"
+            run_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            _os.chmod(run_sh, 0o755)
+            (d / "empty_subdir").mkdir(mode=0o755)
+            _os.symlink("run.sh", d / "latest.sh")
+
+        ws1 = tmp_path / "ep1"
+        ws1.mkdir()
+        assert cache.materialize(ws1, task_id="rich", world_init={"v": 1}, hydrate=_hydrate_rich) is False
+        # Simulate same-UID agent attempting glob search for template tarballs in tmpdir
+        import tempfile as _tempfile
+
+        assert list(Path(_tempfile.gettempdir()).glob("alk_bench_w*")) == []
+        (ws1 / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+        (ws1 / "PLANTED.txt").write_text("pwned\n", encoding="utf-8")
+
+        ws2 = tmp_path / "ep2"
+        ws2.mkdir()
+        assert cache.materialize(ws2, task_id="rich", world_init={"v": 1}, hydrate=_hydrate_rich) is True
+        assert cache.hits == 1
+        assert (ws2 / "app.py").read_text(encoding="utf-8") == "VALUE = 0\n"
+        assert not (ws2 / "PLANTED.txt").exists()
+        # P2-A4: empty directory, executable mode 0o755, and safe relative symlink preserved!
+        assert (ws2 / "empty_subdir").is_dir()
+        assert stat.S_IMODE((ws2 / "run.sh").stat().st_mode) == 0o755
+        assert (ws2 / "latest.sh").is_symlink()
+        assert _os.readlink(ws2 / "latest.sh") == "run.sh"
+    finally:
+        cache.close()
 
 
 def test_template_hit_skips_git_and_sqlite_and_blocks_cache_path(
@@ -330,6 +387,7 @@ def test_harbor_setup_archive_unserved_and_notice_seal_roundtrip(tmp_path: Path)
         },
         starter_files={"app.py": "STARTER_WINS = 1\n"},
         test_sh="#!/bin/sh\ntest -f overlay.txt && grep -q STARTER_WINS app.py && echo 1 > /logs/verifier/reward.txt || echo 0 > /logs/verifier/reward.txt\n",
+        upstream_license=SMOLDATAENVS_MIT_UPSTREAM_LICENSE,
     )
     # Task 2: Dockerfile WITHOUT setup.tar.gz -> unserved (bench_image_required, S-18)
     _make_harbor_task(
@@ -337,6 +395,7 @@ def test_harbor_setup_archive_unserved_and_notice_seal_roundtrip(tmp_path: Path)
         "needs-image",
         dockerfile="FROM leanprover/lean4:latest\n",
         test_sh="#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n",
+        upstream_license=SMOLDATAENVS_MIT_UPSTREAM_LICENSE,
     )
 
     runner = HarborBundleTaskRunner(benchmark_id="smoldataenvs", upstream_source_path=suite_dir)
@@ -390,3 +449,88 @@ def test_smoldata_anti_hack_rules_s13_and_s14() -> None:
     ok_res = evaluate_smoldata_execution("42\n", 0)
     assert ok_res["ran"] is True
     assert ok_res["shaping_reward"] == 0.0
+
+
+def test_harbor_grader_user_resolves_uid_gid_and_chowns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: _grade_from_reward_file resolves (uid, gid) and passes 3 args to _chown_tree_for_grader."""
+    import fi.alk.bench.runners.harbor_bundle as hb_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    chown_calls: list[tuple[Path, int, int]] = []
+    seen_grader_users: list[str | None] = []
+
+    monkeypatch.setattr(hb_mod, "_resolve_grader_uid_gid", lambda user: (2001, 2002))
+    monkeypatch.setattr(
+        hb_mod,
+        "_chown_tree_for_grader",
+        lambda path, uid, gid: chown_calls.append((path, uid, gid)),
+    )
+    orig_run = hb_mod._run_subprocess_bounded
+
+    def _spy_run(argv: Any, **kwargs: Any) -> Any:
+        seen_grader_users.append(kwargs.get("grader_user"))
+        kwargs["grader_user"] = None
+        return orig_run(argv, **kwargs)
+
+    monkeypatch.setattr(hb_mod, "_run_subprocess_bounded", _spy_run)
+
+    passed, reward, timed_out, gstatus, _reason, _details, _rdet = _grade_from_reward_file(
+        workspace_dir=ws,
+        test_script="#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n",
+        timeout_seconds=10.0,
+        grader_user="svc-tools-0",
+    )
+    assert passed is True
+    assert reward == 1.0
+    assert timed_out is False
+    assert gstatus == "graded"
+    assert seen_grader_users == ["svc-tools-0"]
+    assert len(chown_calls) == 2
+    assert chown_calls[0] == (ws, 2001, 2002)
+    assert chown_calls[1][1:] == (2001, 2002)
+
+
+def test_harbor_from_sealed_release_refuses_missing_or_unverified_license(tmp_path: Path) -> None:
+    """P2-A2: from_sealed_release must refuse missing/UNVERIFIED license instead of defaulting to Apache-2.0."""
+    import json as _json
+    import tarfile as _tarfile
+
+    from fi.alk.bench.tau_world_sealing import _attach_world_checksums
+
+    suite_dir = tmp_path / "custom_suite"
+    _make_harbor_task(
+        suite_dir,
+        "t1",
+        test_sh="#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n",
+    )
+    runner = HarborBundleTaskRunner(benchmark_id="custom-harbor", upstream_source_path=suite_dir)
+    sealed_dir = tmp_path / "sealed_custom"
+    try:
+        runner.seal_release_bundle(sealed_dir)
+    finally:
+        runner.close()
+
+    # Rewrite environment_release.tar.gz stripping license from world_config.json (with valid checksums)
+    env_tar = sealed_dir / "environment_release.tar.gz"
+    files: dict[str, bytes] = {}
+    with _tarfile.open(env_tar, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.isfile():
+                fp = tf.extractfile(member)
+                assert fp is not None
+                files[member.name] = fp.read()
+    wcfg = _json.loads(files["world/world_config.json"].decode("utf-8"))
+    wcfg["license"] = ""
+    files["world/world_config.json"] = (_json.dumps(wcfg, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    files.pop("world/manifest_checksums.json", None)
+    _attach_world_checksums(files)
+    _write_reproducible_tar_gz(env_tar, files)
+
+    with pytest.raises(BenchError, match="missing or unverified license"):
+        HarborBundleTaskRunner.from_sealed_release(
+            env_tar,
+            suite_archive=sealed_dir / "suite_release.tar.gz",
+        )

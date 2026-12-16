@@ -395,13 +395,21 @@ def _decision_from_verdict(
     sub_goals: dict[str, bool | None] | None = sub_goals_map or None
 
     reason = str(verdict.get("reason") or "").strip()
-    grading_status = str(verdict.get("grading_status") or "graded").strip().lower()
+    raw_status = verdict.get("grading_status")
+    grading_status = (
+        raw_status.strip().lower() if isinstance(raw_status, str) else ""
+    )
 
-    if grading_status == "ungraded":
+    if grading_status != "graded":
+        default_detail = (
+            f"benchmark trial could not be graded (grading_status={raw_status!r})"
+            if raw_status is not None and str(raw_status).strip() != ""
+            else "benchmark trial could not be graded"
+        )
         return Decision(
             status=Status.ERRORED,
             failure_code="not_gradable",
-            failure_detail=reason or "benchmark trial could not be graded",
+            failure_detail=reason or default_detail,
             provenance=provenance,
             operator_detail=reason or None,
         )

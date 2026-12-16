@@ -13,6 +13,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -69,16 +70,19 @@ class UnsupportedFeatureError(ValueError):
 
 
 class ToolArgs:
-    """Thread-safe cache of raw tool-call argument strings keyed by tool-call ID.
+    """Thread-safe bounded LRU cache of raw tool-call argument strings keyed by tool-call ID.
 
     Harnesses such as Claude Code parse tool-call JSON and resend structured dicts on subsequent
     turns. Remembering the original raw argument string lets us re-emit the exact string the model
     sampled whenever the parsed value matches, keeping the rendered prompt a strict token prefix.
     """
 
-    def __init__(self) -> None:
+    DEFAULT_MAX_ENTRIES = 4096
+
+    def __init__(self, *, max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
         self._lock = threading.Lock()
-        self._raw_by_id: dict[str, str] = {}
+        self._max_entries = max(1, int(max_entries))
+        self._raw_by_id: OrderedDict[str, str] = OrderedDict()
         self._parsed_by_id: dict[str, Any] = {}
 
     def remember(self, call_id: str, raw_arguments: str) -> None:
@@ -90,21 +94,31 @@ class ToolArgs:
             parsed = None
         with self._lock:
             self._raw_by_id[call_id] = raw_arguments
+            self._raw_by_id.move_to_end(call_id)
             self._parsed_by_id[call_id] = parsed
+            while len(self._raw_by_id) > self._max_entries:
+                evicted_id, _ = self._raw_by_id.popitem(last=False)
+                self._parsed_by_id.pop(evicted_id, None)
 
     def resolve(self, call_id: str, value: Any) -> str:
         if isinstance(value, str):
             with self._lock:
                 raw = self._raw_by_id.get(call_id)
                 if raw is not None and raw == value:
+                    self._raw_by_id.move_to_end(call_id)
                     return raw
             return value
         with self._lock:
             raw = self._raw_by_id.get(call_id)
             parsed = self._parsed_by_id.get(call_id)
-        if raw is not None and parsed is not None and parsed == value:
-            return raw
+            if raw is not None and parsed is not None and parsed == value:
+                self._raw_by_id.move_to_end(call_id)
+                return raw
         return json.dumps(value if value is not None else {}, ensure_ascii=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._raw_by_id)
 
     def remember_result(self, result: ChatResult) -> None:
         for tc in result.tool_calls:
@@ -222,6 +236,7 @@ class ChatStream:
         self._tool_calls: dict[int, dict[str, str]] = {}
         self._finish_reason: str | None = None
         self._saw_done: bool = False
+        self._malformed: bool = False
         self._prompt_token_ids: list[int] | None = None
         self._completion_token_ids: list[int] = []
         self._logprobs: list[float] = []
@@ -233,7 +248,11 @@ class ChatStream:
     def feed(self, piece: bytes) -> None:
         if not piece:
             return
-        text = self._decoder.decode(piece, final=False)
+        try:
+            text = self._decoder.decode(piece, final=False)
+        except UnicodeDecodeError:
+            self._malformed = True
+            return
         if not text:
             return
         self._buffer += text
@@ -241,7 +260,11 @@ class ChatStream:
 
     def finish(self) -> None:
         """Flush any trailing buffered bytes at EOF."""
-        tail = self._decoder.decode(b"", final=True)
+        try:
+            tail = self._decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            self._malformed = True
+            return
         if tail:
             self._buffer += tail
         self._drain_lines(final=True)
@@ -268,10 +291,16 @@ class ChatStream:
         try:
             chunk = json.loads(data)
         except json.JSONDecodeError:
+            self._malformed = True
             return
         if not isinstance(chunk, Mapping):
+            self._malformed = True
             return
-        self._process_chunk(chunk)
+        try:
+            self._process_chunk(chunk)
+        except (TypeError, ValueError):
+            self._malformed = True
+            return
 
     def _process_chunk(self, chunk: Mapping[str, Any]) -> None:
         if chunk.get("id") and not self._id:
@@ -373,7 +402,7 @@ class ChatStream:
 
     @property
     def complete(self) -> bool:
-        return self._finish_reason is not None and self._saw_done
+        return (not self._malformed) and self._finish_reason is not None and self._saw_done
 
     @property
     def has_token_ids(self) -> bool:

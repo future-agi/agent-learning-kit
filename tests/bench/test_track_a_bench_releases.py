@@ -164,6 +164,44 @@ def test_decision_from_verdict_all_four_branches_and_inv1() -> None:
     assert d_fail.status is Status.FAILED
     assert reward_for(d_fail) == 0.0
 
+    # 5. P2-A3: missing or unknown grading_status MUST become ungraded (reward=None), never 0.0!
+    for bad_status in (None, "", "unknown_state", "partial"):
+        raw = dict(v_fail)
+        if bad_status is None:
+            raw.pop("grading_status", None)
+        else:
+            raw["grading_status"] = bad_status
+        d_bad = _decision_from_verdict(raw)
+        assert d_bad.status is Status.ERRORED
+        assert d_bad.failure_code == "not_gradable"
+        assert d_bad.graded is False
+        assert reward_for(d_bad) is None
+
+
+def test_n1_cua_gate_inspects_root_release_json_and_archive_release_json(tmp_path: Path) -> None:
+    """P2-A1: _ServedReleases._rl_ineligible_reason checks root release.json and environment_release.tar.gz."""
+    from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
+
+    # 1. Root release.json declaring browser need -> cua_certification_missing
+    root_bundle = tmp_path / "root_cua"
+    root_bundle.mkdir()
+    (root_bundle / "release.json").write_text(
+        json.dumps({"environment_needs": ["browser"]}), encoding="utf-8"
+    )
+    assert _ServedReleases._rl_ineligible_reason(root_bundle) == "cua_certification_missing"
+
+    # 2. Archive-form bench release with release.json inside environment_release.tar.gz -> cua_certification_missing
+    arch_bundle = tmp_path / "arch_cua"
+    arch_bundle.mkdir()
+    _write_reproducible_tar_gz(
+        arch_bundle / BENCH_ENV_ARCHIVE,
+        {
+            "world/world_config.json": json.dumps({"world_runtime": "stateful_game_world"}).encode("utf-8"),
+            "release.json": json.dumps({"environment_needs": ["browser"]}).encode("utf-8"),
+        },
+    )
+    assert _ServedReleases._rl_ineligible_reason(arch_bundle) == "cua_certification_missing"
+
 
 def test_ors_adapter_grading_status_unchanged_without_world_state() -> None:
     d = Decision(status=Status.PASSED, provenance={"env": "demo", "task": "t1"})
