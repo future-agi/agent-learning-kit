@@ -1,5 +1,14 @@
 """Pure-stdlib PortSim discrete-event berth planning simulation (v1-v5).
 
+Supports:
+- v1/v2: static & live berth planning with 6h freeze window, bulletins, excuses
+- v3 (``marine.py``): shared pilots (7) & tugs (8), length matrix, ``NO_TUGS``,
+  25 kn wind tug uplift, 24h-announced outages/shortages, 264h occupancy vectors
+- v4 (``wind.py``): ECMWF IFS HRES wind writing ``no_moves`` windows (never delay
+  minutes), 12-hourly forecast watches, per-ship wind excuses over HOURLY rules
+- v5 (``lines.py``): deterministic A2A shipping-line agents via ``message_agent``,
+  strict role isolation, anchor waiting cost, and FCFS queue rule
+
 Zero external dependencies (never imports OR-Tools at serve time — X-8).
 """
 
@@ -8,7 +17,8 @@ from __future__ import annotations
 import copy
 import itertools
 import math
-from collections.abc import Collection, Mapping
+from collections import defaultdict
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from ..._errors import BenchError
@@ -21,6 +31,25 @@ from .clock import (
     export_schedule_state,
     schedule,
     virtual_time,
+)
+from .lines import (
+    REPORTS as LINE_REPORTS,
+    ShippingLineState,
+    anchor_wait_cost,
+    check_fcfs_queue,
+)
+from .marine import (
+    CONTAINER,
+    charge_marine_moves,
+    step_marine_snapshot,
+)
+from .wind import (
+    apply_known_wind,
+    compute_wind_excuses,
+    extra_watch_hours,
+    forecast_entry,
+    step_wind_snapshot,
+    wind_manifest_metadata,
 )
 
 PLANNING_CALLS = 3
@@ -58,7 +87,7 @@ def uniform_turn_budget(rules: Mapping[str, Any] | None = None) -> int:
     """Return uniform turn cap for PortSim variants so turns-left never leaks bulletin count."""
     r = rules or {}
     variant = str(r.get("variant") or "standard").strip().lower()
-    if variant == "lines":
+    if variant == "lines" or "lines" in r:
         return LINES_MAX_TURNS
     if variant == "wind":
         return WIND_MAX_TURNS
@@ -135,17 +164,50 @@ def score_for_rules(
     return score_v3(cost, feasible, clean_fraction, optimum, gap_k=gap_k, unavoidable=unavoidable)
 
 
+def _vessel_no_move_windows(
+    length_m: float,
+    rules: Mapping[str, Any] | None,
+    top_no_moves: Sequence[Mapping[str, Any]] = (),
+) -> list[tuple[int, int]]:
+    raw: list[Mapping[str, Any]] = []
+    if isinstance(rules, Mapping):
+        raw.extend(rules.get("no_moves") or ())
+    raw.extend(top_no_moves)
+    ws = sorted(
+        (int(w["start"]), int(w["end"]))
+        for w in raw
+        if float(length_m) >= float(w.get("min_length", 0))
+    )
+    merged: list[list[int]] = []
+    for a, b in ws:
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged]
+
+
+def _effective_departure(finish_h: int, windows: Sequence[tuple[int, int]]) -> int:
+    """A ship finishing inside a no-movement window waits alongside until the window ends."""
+    for a, b in windows:
+        if a <= finish_h < b:
+            return b
+    return finish_h
+
+
 def known_portsim_task(
     task: Mapping[str, Any], revealed_event_ids: Collection[str]
 ) -> dict[str, Any]:
     """Build the agent-visible PortSim task for ``revealed_event_ids`` (S-15).
 
     Structural withholding:
-    - Always sets ``reference = {}``.
+    - Always sets ``reference = {}`` and strips future ``weather`` runs.
     - Strips unrevealed ``extra`` vessels.
     - Rolls back unrevealed ``late`` / ``bunching`` ETAs to ``scheduled_eta``.
     - Zeroes unrevealed ``priority`` ``weight``, ``berth_deadline``, and ``deadline_penalty``.
     - Filters ``closed_blocks``, ``crane_outages``, and ``no_moves`` to revealed events only.
+    - For v4 wind, keeps only the latest revealed forecast and writes its observed + forecast
+      windows into ``rules["no_moves"]`` (never adding delay minutes).
     """
     revealed = set(revealed_event_ids)
     out = copy.deepcopy(dict(task))
@@ -154,6 +216,7 @@ def known_portsim_task(
     out.pop("naive_cost", None)
     out.pop("optimal_plan", None)
     out.pop("unavoidable_cost", None)
+    out.pop("weather", None)
 
     visible_events = [
         ev for ev in (out.get("events") or ()) if str(ev.get("event_id") or "") in revealed
@@ -184,29 +247,135 @@ def known_portsim_task(
             for item in items
             if not item.get("event_id") or str(item["event_id"]) in revealed
         ]
+
+    if isinstance(out.get("rules"), Mapping):
+        rules = copy.deepcopy(dict(out["rules"]))
+        for rkey in ("crane_outages", "no_moves"):
+            if rkey in rules and isinstance(rules[rkey], list):
+                rules[rkey] = [
+                    item
+                    for item in rules[rkey]
+                    if not isinstance(item, Mapping)
+                    or not item.get("event_id")
+                    or str(item["event_id"]) in revealed
+                ]
+        out["rules"] = rules
+
+    # v4 wind: keep only latest forecast and write observed + forecast windows to rules["no_moves"]
+    if any(str(ev.get("kind") or ev.get("type") or "") == "forecast" for ev in visible_events):
+        out = apply_known_wind(out)
+
     return out
 
 
 class PortSimWorld:
-    """In-process discrete-event PortSim berth-planning world."""
+    """In-process discrete-event PortSim berth-planning world (v1-v5)."""
 
     def __init__(self, task: Mapping[str, Any]) -> None:
         self._full_task: dict[str, Any] = copy.deepcopy(dict(task))
         self.rules: dict[str, Any] = dict(self._full_task.get("rules") or {"reward": 3})
         validate_reward_version(self.rules)
+        self._variant: str = str(self.rules.get("variant") or "standard").strip().lower()
+
+        raw_events = list(self._full_task.get("events") or ())
+        self._has_marine: bool = bool(self.rules.get("marine")) or self._variant in (
+            "marine",
+            "wind",
+            "lines",
+        )
+        self._has_wind: bool = (
+            bool(self._full_task.get("weather"))
+            or self._variant in ("wind", "lines")
+            or any(str(ev.get("kind") or ev.get("type") or "") == "forecast" for ev in raw_events)
+        )
+        self._has_lines: bool = bool(self.rules.get("lines")) or self._variant == "lines"
+
+        # v4 wind: inject 12-hourly forecast watches when a weather object is supplied
+        extra_hours: list[int] | None = None
+        weather = self._full_task.get("weather")
+        if isinstance(weather, Mapping) and weather.get("runs"):
+            base_watches = schedule(
+                self._full_task,
+                step_hours=int(self._full_task.get("bulletin_hours", BULLETIN_HOURS)),
+                leads=PORTSIM_LEADS,
+                horizon_end=int(self._full_task.get("horizon_end", 48)),
+            )
+            base_hours = [w.hour for w in base_watches]
+            all_hours = extra_watch_hours(base_hours, weather, freeze_hours=FREEZE_HOURS)
+            extra_hours = all_hours
+            # Build forecast notices for every watch hour not already covered by an explicit forecast
+            existing_f_hours = {
+                int(ev.get("hour", -1))
+                for ev in raw_events
+                if str(ev.get("kind") or ev.get("type") or "") == "forecast"
+            }
+            for h in all_hours:
+                if h in existing_f_hours:
+                    continue
+                try:
+                    fe = forecast_entry(weather, h, freeze_hours=FREEZE_HOURS, validate_timing=False)
+                    fe["announce_hour"] = h
+                    raw_events.append(fe)
+                except ValueError:
+                    continue
+            self._full_task["events"] = raw_events
+            # Ground-truth rules["no_moves"] from weather observed/windows (never delay minutes)
+            truth_windows = weather.get("windows") or weather.get("observed") or ()
+            if truth_windows and not self.rules.get("no_moves"):
+                self.rules["no_moves"] = copy.deepcopy(list(truth_windows))
+                self._full_task["rules"] = copy.deepcopy(self.rules)
+
         self.watches: list[Watch] = schedule(
             self._full_task,
             step_hours=int(self._full_task.get("bulletin_hours", BULLETIN_HOURS)),
             leads=PORTSIM_LEADS,
             horizon_end=int(self._full_task.get("horizon_end", 48)),
+            extra_hours=extra_hours,
         )
         self._watch_ptr: int = 0
         self._revealed_ids: set[str] = set()
+        self._revealed_by_watch: dict[int, set[str]] = {}
         self._delivered_log: list[dict[str, Any]] = []
         self._assignments: dict[str, dict[str, Any]] = {}
         self._frozen_assignments: dict[str, dict[str, Any]] = {}
+        self._frozen_watch: dict[str, int] = {}
         self._move_count: int = 0
+        self.planner_calls: int = 0
+
+        self._lines: ShippingLineState | None = (
+            ShippingLineState(
+                lines_rules=self.rules.get("lines") or {},
+                vessels=self._full_task.get("vessels") or (),
+                events=self._full_task.get("events") or (),
+            )
+            if self._has_lines
+            else None
+        )
+
         self._deliver_current_watch()
+
+    @property
+    def has_marine(self) -> bool:
+        return self._has_marine
+
+    @property
+    def has_wind(self) -> bool:
+        return self._has_wind
+
+    @property
+    def has_lines(self) -> bool:
+        return self._has_lines
+
+    @property
+    def lines_state(self) -> ShippingLineState | None:
+        return self._lines
+
+    @property
+    def line_agent_calls(self) -> int:
+        return self._lines.line_agent_calls if self._lines is not None else 0
+
+    def line_firms(self) -> list[str]:
+        return self._lines.firm_ids if self._lines is not None else []
 
     @property
     def current_hour(self) -> int:
@@ -227,26 +396,71 @@ class PortSimWorld:
         for notice in w.notices:
             if notice.event_id not in self._revealed_ids:
                 self._revealed_ids.add(notice.event_id)
+                extra_notes: list[str] = []
+                if self._lines is not None:
+                    extra_notes = self._lines.on_news_revealed(
+                        notice.event, hour=w.hour, revealed=self._revealed_ids
+                    )
+                text = (
+                    " ".join([notice.text, *extra_notes])
+                    if extra_notes
+                    else notice.text
+                )
                 row = {
                     "event_id": notice.event_id,
                     "kind": notice.kind,
                     "delivered_hour": w.hour,
                     "event_hour": notice.event_hour,
-                    "text": notice.text,
+                    "text": text,
                 }
                 self._delivered_log.append(row)
                 delivered_now.append(row)
+        self._revealed_by_watch[self._watch_ptr] = set(self._revealed_ids)
         return delivered_now
 
     def known_task(self) -> dict[str, Any]:
-        return known_portsim_task(self._full_task, self._revealed_ids)
+        kt = known_portsim_task(self._full_task, self._revealed_ids)
+        if self._lines is not None:
+            for v in kt.get("vessels") or ():
+                sid = self._lines.ship_id_for_vessel(str(v["id"]))
+                if sid is None:
+                    continue
+                v["eta"] = self._lines.known_arrival(
+                    sid, hour=self.current_hour, view_eta=int(v.get("eta", 0))
+                )
+                v["turn"] = self._lines.known_turn(
+                    sid,
+                    hour=self.current_hour,
+                    view_eta=int(v.get("eta", 0)),
+                    revealed=self._revealed_ids,
+                )
+                v["agreed"] = sid in self._lines.locks
+        return kt
+
+    def _truth_task(self) -> dict[str, Any]:
+        """Full truth view used at end of week (includes true observed wind & true arrivals)."""
+        out = copy.deepcopy(self._full_task)
+        out["reference"] = {}
+        out.pop("weather", None)
+        if self._has_wind:
+            rules = dict(out.get("rules") or {})
+            weather = self._full_task.get("weather")
+            if isinstance(weather, Mapping):
+                obs = weather.get("windows") or weather.get("observed") or ()
+                if obs:
+                    rules["no_moves"] = copy.deepcopy(list(obs))
+                    out["no_moves"] = copy.deepcopy(list(obs))
+            out["rules"] = rules
+        return out
 
     def advance(self) -> dict[str, Any]:
         # Freeze assignments starting within FREEZE_HOURS of current watch before advancing
         cutoff = self.current_hour + FREEZE_HOURS
+        next_watch = min(self._watch_ptr + 1, max(0, len(self.watches) - 1))
         for vid, asgn in self._assignments.items():
             if int(asgn["start_hour"]) <= cutoff and vid not in self._frozen_assignments:
                 self._frozen_assignments[vid] = copy.deepcopy(asgn)
+                self._frozen_watch[vid] = next_watch
 
         if self._watch_ptr < len(self.watches) - 1:
             self._watch_ptr += 1
@@ -277,7 +491,9 @@ class PortSimWorld:
         if berth_id not in berths:
             raise BenchError(f"unknown berth_id {berth_id!r}")
         if vessel_id in self._frozen_assignments:
-            raise BenchError(f"vessel {vessel_id!r} assignment is frozen within {FREEZE_HOURS}h window")
+            raise BenchError(
+                f"vessel {vessel_id!r} assignment is frozen within {FREEZE_HOURS}h window"
+            )
         v = vessels[vessel_id]
         dur = max(1, int(v.get("duration", 4)))
         start_h = int(start_hour)
@@ -296,6 +512,243 @@ class PortSimWorld:
         self._assignments[vessel_id] = entry
         return copy.deepcopy(entry)
 
+    def message_agent(self, agent: str, requests: Any) -> dict[str, Any]:
+        """Deterministic A2A message to a shipping-line agent (v5 lines only)."""
+        if self._lines is None:
+            raise BenchError("message_agent is only available in PortSim lines (v5) tasks")
+        kt = self.known_task()
+        visible_sids: set[int] = set()
+        for v in kt.get("vessels") or ():
+            sid = self._lines.ship_id_for_vessel(str(v["id"]))
+            if sid is not None:
+                visible_sids.add(sid)
+        return self._lines.message_agent(
+            agent,
+            requests,
+            hour=self.current_hour,
+            watch=self._watch_ptr,
+            visible_sids=visible_sids,
+            revealed=self._revealed_ids,
+        )
+
+    def marine_snapshot(self) -> dict[str, Any] | None:
+        if not self._has_marine:
+            return None
+        kt = self.known_task()
+        vessels = {str(v["id"]): v for v in kt.get("vessels") or ()}
+        moves = self._collect_vessel_moves(kt, vessels)
+        return step_marine_snapshot(
+            kt.get("rules") or {},
+            kt.get("events") or (),
+            moves,
+            extra_no_moves=kt.get("no_moves") or (),
+        )
+
+    def wind_snapshot(self) -> dict[str, Any] | None:
+        if not self._has_wind:
+            return None
+        snap = step_wind_snapshot(self.known_task())
+        if snap is not None:
+            return snap
+        return {
+            "hour": self.current_hour,
+            "windows": copy.deepcopy(list((self.known_task().get("rules") or {}).get("no_moves") or ())),
+            "observed": [],
+            "metadata": wind_manifest_metadata(),
+        }
+
+    def lines_snapshot(self) -> dict[str, Any] | None:
+        if self._lines is None:
+            return None
+        return self._lines.snapshot(revealed=self._revealed_ids, done=self.done_watches)
+
+    def _collect_vessel_moves(
+        self,
+        view: Mapping[str, Any],
+        vessels: Mapping[str, Mapping[str, Any]],
+    ) -> list[tuple[str, int, float, str]]:
+        rules = view.get("rules") or {}
+        top_nm = view.get("no_moves") or ()
+        moves: list[tuple[str, int, float, str]] = []
+        for vid, asgn in self._assignments.items():
+            v = vessels.get(vid)
+            if v is None:
+                continue
+            length_m = float(v.get("length_m", 200.0))
+            kind = str(v.get("ship_type") or v.get("kind") or CONTAINER)
+            start_h = int(asgn["start_hour"])
+            raw_end = int(asgn["end_hour"])
+            nm = _vessel_no_move_windows(length_m, rules, top_nm)
+            eff_end = _effective_departure(raw_end, nm)
+            moves.append((vid, start_h, length_m, kind))
+            moves.append((vid, eff_end, length_m, kind))
+        return moves
+
+    def _evaluate_view(
+        self,
+        view: Mapping[str, Any],
+        *,
+        truth: bool = False,
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, float], float]:
+        """Evaluate current assignments against ``view``; returns (problems_by_v, cost_by_v, anchor_total)."""
+        vessels = {str(v["id"]): v for v in view.get("vessels") or ()}
+        berths = {str(b["id"]): b for b in view.get("berths") or ()}
+        rules = view.get("rules") or {}
+        top_nm = view.get("no_moves") or ()
+
+        problems_by_v: dict[str, list[dict[str, Any]]] = {vid: [] for vid in vessels}
+        cost_by_v: dict[str, float] = {vid: 0.0 for vid in vessels}
+        anchor_cost_total = 0.0
+
+        arrivals_map: dict[str, int] = {}
+        turns_map: dict[str, int] = {}
+        agreed_set: set[str] = set()
+        if self._lines is not None:
+            arrivals_map = self._lines.arrivals_by_vessel(
+                truth=truth, hour=self.current_hour, revealed=self._revealed_ids
+            )
+            turns_map = self._lines.turns_by_vessel(
+                truth=truth, hour=self.current_hour, revealed=self._revealed_ids
+            )
+            agreed_set = self._lines.agreed_vessel_ids()
+
+        by_berth: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        nm_by_vessel: dict[str, list[tuple[int, int]]] = {}
+        effective_assignments: dict[str, dict[str, Any]] = {}
+
+        for vid, v in vessels.items():
+            asgn = self._assignments.get(vid)
+            if asgn is None:
+                problems_by_v[vid].append(
+                    {"vessel": vid, "rule": RULES["missing"], "problem": "missing from the plan"}
+                )
+                cost_by_v[vid] += float(v.get("missing_penalty", 200.0))
+                continue
+
+            eta = int(arrivals_map[vid]) if vid in arrivals_map else int(v.get("eta", 0))
+            start_h = int(asgn["start_hour"])
+            raw_end = int(asgn["end_hour"])
+            length_m = float(v.get("length_m", 200.0))
+            nm_windows = _vessel_no_move_windows(length_m, rules, top_nm)
+            nm_by_vessel[vid] = nm_windows
+            eff_end = _effective_departure(raw_end, nm_windows)
+            effective_assignments[vid] = {**asgn, "end_hour": eff_end}
+            by_berth[str(asgn["berth_id"])].append((vid, start_h, eff_end))
+
+            weight = float(v.get("weight", 1.0))
+
+            # v4 wind / gale no-movement windows check (NEVER delay minutes!)
+            for a, b in nm_windows:
+                if a <= start_h < b:
+                    problems_by_v[vid].append(
+                        {
+                            "vessel": vid,
+                            "rule": RULES["no_move"],
+                            "hour": start_h,
+                            "problem": f"berths at hour {start_h}, inside the no-movement window {a}-{b}",
+                        }
+                    )
+
+            if start_h < eta:
+                problems_by_v[vid].append(
+                    {
+                        "vessel": vid,
+                        "rule": RULES["arrival"],
+                        "problem": f"berths at hour {start_h} but cannot arrive before hour {eta}",
+                    }
+                )
+                cost_by_v[vid] += float(eta - start_h) * 25.0
+            else:
+                if self._lines is not None:
+                    sections = int(v.get("sections", 1))
+                    a_wait = float(anchor_wait_cost(sections, eta, start_h))
+                    anchor_cost_total += a_wait
+                    cost_by_v[vid] += a_wait
+                    # If vessel also has a planned due departure, add lateness over due
+                    if v.get("due") is not None and eff_end > int(v["due"]):
+                        cost_by_v[vid] += float(sections * (eff_end - int(v["due"])) * weight)
+                else:
+                    cost_by_v[vid] += float(start_h - eta) * weight
+                    if eff_end > raw_end:
+                        # Extended alongside stay due to no_moves window on departure
+                        cost_by_v[vid] += float(eff_end - raw_end) * weight
+
+            deadline = v.get("berth_deadline")
+            if deadline is not None and eff_end > int(deadline):
+                cost_by_v[vid] += float(eff_end - int(deadline)) * float(
+                    v.get("deadline_penalty", 10.0)
+                )
+
+            max_cranes = int(berths.get(str(asgn["berth_id"]), {}).get("max_cranes", 4))
+            if int(asgn["cranes"]) > max_cranes:
+                problems_by_v[vid].append(
+                    {
+                        "vessel": vid,
+                        "rule": RULES["cranes"],
+                        "problem": f"gets {asgn['cranes']} cranes (max {max_cranes})",
+                    }
+                )
+
+            for cb in view.get("closed_blocks") or ():
+                if str(cb.get("berth_id")) == str(asgn["berth_id"]) and not (
+                    eff_end <= int(cb["start"]) or start_h >= int(cb["end"])
+                ):
+                    problems_by_v[vid].append(
+                        {
+                            "vessel": vid,
+                            "rule": RULES["closed"],
+                            "problem": f"overlaps closed sections during hours {cb['start']}-{cb['end']}",
+                        }
+                    )
+
+        # Berth overlap checks
+        for berth_id, items in by_berth.items():
+            ordered = sorted(items, key=lambda x: (x[1], x[0]))
+            for (va, _sa, ea), (vb, sb, _eb) in itertools.pairwise(ordered):
+                if ea > sb:
+                    problems_by_v[vb].append(
+                        {
+                            "vessel": vb,
+                            "rule": RULES["alongside"],
+                            "berth": berth_id,
+                            "problem": f"overlaps {va} (alongside) on berth {berth_id}",
+                        }
+                    )
+
+        # v3 marine: shared pilots & tugs hourly capacity check
+        if self._has_marine and rules.get("marine"):
+            vessel_moves = self._collect_vessel_moves(view, vessels)
+            marine_probs = charge_marine_moves(
+                rules,
+                view.get("events") or (),
+                vessel_moves,
+                extra_no_moves=top_nm,
+            )
+            for mp in marine_probs:
+                vid = str(mp["vessel"])
+                if vid in problems_by_v:
+                    problems_by_v[vid].append(mp)
+
+        # v5 lines: FCFS queue rule check
+        if self._lines is not None and effective_assignments:
+            q_probs = check_fcfs_queue(
+                vessels=vessels,
+                assignments=effective_assignments,
+                turns=turns_map,
+                agreed=agreed_set,
+                arrivals=arrivals_map,
+                no_move_windows_by_vessel=nm_by_vessel,
+                closed_blocks=view.get("closed_blocks") or (),
+                first_section=view.get("first_section"),
+                last_section=view.get("last_section"),
+            )
+            for qp in q_probs:
+                vid = str(qp["vessel"])
+                if vid in problems_by_v:
+                    problems_by_v[vid].append(qp)
+
+        return problems_by_v, cost_by_v, anchor_cost_total
+
     def excuse(self) -> set[str]:
         """Identify vessels whose frozen assignment was disrupted by a post-freeze exogenous notice."""
         excused: set[str] = set()
@@ -307,92 +760,104 @@ class PortSimWorld:
         return excused
 
     def charge(self) -> dict[str, Any]:
-        """Compute charged vs excused costs and constraint problems."""
-        kt = self.known_task()
-        vessels = {str(v["id"]): v for v in kt.get("vessels") or ()}
-        berths = {str(b["id"]): b for b in kt.get("berths") or ()}
-        excused_vessels = self.excuse()
+        """Compute charged vs excused costs and constraint problems across v1-v5."""
+        target_view = (
+            self._truth_task() if (self._has_wind or self._has_lines) and self.done_watches else self.known_task()
+        )
+        vessels = {str(v["id"]): v for v in target_view.get("vessels") or ()}
+        probs_by_v, cost_by_v, anchor_total = self._evaluate_view(
+            target_view, truth=bool((self._has_wind or self._has_lines) and self.done_watches)
+        )
 
-        charged_problems: list[dict[str, str]] = []
-        excused_problems: list[dict[str, str]] = []
+        charged_problems: list[dict[str, Any]] = []
+        excused_problems_out: list[dict[str, Any]] = []
+        excused_vessels: set[str] = set()
         charged_cost = 0.0
         excused_cost = 0.0
 
-        # Check missing assignments, arrival constraint, and berth closures
-        by_berth: dict[str, list[dict[str, Any]]] = {}
-        for vid, v in vessels.items():
-            asgn = self._assignments.get(vid)
-            if asgn is None:
-                charged_problems.append({"vessel": vid, "rule": RULES["missing"]})
-                charged_cost += float(v.get("missing_penalty", 200.0))
-                continue
-            by_berth.setdefault(str(asgn["berth_id"]), []).append(asgn)
-            eta = int(v.get("eta", 0))
-            start_h = int(asgn["start_hour"])
-            end_h = int(asgn["end_hour"])
-            weight = float(v.get("weight", 1.0))
+        if self._has_wind:
+            decided_watch: dict[str, int] = {
+                vid: (
+                    max(0, self._frozen_watch[vid] - 1)
+                    if vid in self._frozen_watch
+                    else self._watch_ptr
+                )
+                for vid in vessels
+            }
 
-            if start_h < eta:
-                prob = {"vessel": vid, "rule": RULES["arrival"]}
-                if vid in excused_vessels:
-                    excused_problems.append(prob)
-                    excused_cost += float(eta - start_h) * 25.0
-                else:
-                    charged_problems.append(prob)
-                    charged_cost += float(eta - start_h) * 25.0
-            else:
-                wait = float(start_h - eta) * weight
-                charged_cost += wait
+            def _eval_at_watch(w_idx: int) -> tuple[dict[str, list[dict[str, Any]]], dict[str, float]]:
+                rev = self._revealed_by_watch.get(w_idx, set())
+                past_view = known_portsim_task(self._full_task, rev)
+                p_map, c_map, _ = self._evaluate_view(past_view, truth=False)
+                return p_map, c_map
 
-            deadline = v.get("berth_deadline")
-            if deadline is not None and end_h > int(deadline):
-                late_pen = float(end_h - int(deadline)) * float(v.get("deadline_penalty", 10.0))
-                if vid in excused_vessels:
-                    excused_cost += late_pen
-                else:
-                    charged_cost += late_pen
-
-            max_cranes = int(berths.get(str(asgn["berth_id"]), {}).get("max_cranes", 4))
-            if int(asgn["cranes"]) > max_cranes:
-                charged_problems.append({"vessel": vid, "rule": RULES["cranes"]})
-
-            for cb in kt.get("closed_blocks") or ():
-                if str(cb.get("berth_id")) == str(asgn["berth_id"]) and not (
-                    end_h <= int(cb["start"]) or start_h >= int(cb["end"])
-                ):
-                    prob = {"vessel": vid, "rule": RULES["closed"]}
-                    if vid in excused_vessels:
-                        excused_problems.append(prob)
+            exc_pairs, exc_cost_map = compute_wind_excuses(
+                vessel_ids=list(vessels.keys()),
+                decided_watch=decided_watch,
+                target_problems_by_vessel=probs_by_v,
+                target_cost_by_vessel=cost_by_v,
+                eval_at_watch=_eval_at_watch,
+            )
+            for vid in vessels:
+                waived = min(float(cost_by_v[vid]), float(exc_cost_map.get(vid, 0.0)))
+                excused_cost += waived
+                charged_cost += max(0.0, float(cost_by_v[vid]) - waived)
+                for p in probs_by_v[vid]:
+                    if (vid, str(p["rule"])) in exc_pairs:
+                        excused_problems_out.append(p)
+                        excused_vessels.add(vid)
                     else:
-                        charged_problems.append(prob)
-
-        # Berth overlap checks
-        for berth_id, items in by_berth.items():
-            ordered = sorted(items, key=lambda a: (int(a["start_hour"]), str(a["vessel_id"])))
-            for a, b in itertools.pairwise(ordered):
-                if int(a["end_hour"]) > int(b["start_hour"]):
-                    charged_problems.append(
-                        {"vessel": str(b["vessel_id"]), "rule": RULES["alongside"], "berth": berth_id}
-                    )
+                        charged_problems.append(p)
+        else:
+            excused_vessels = self.excuse()
+            for vid in vessels:
+                v_probs = probs_by_v[vid]
+                # Preserve exact v1/v2 excused vs charged cost split for arrival/deadline/closed
+                is_excused = vid in excused_vessels
+                has_arrival_prob = any(p["rule"] == RULES["arrival"] for p in v_probs)
+                if is_excused and has_arrival_prob:
+                    excused_cost += float(cost_by_v[vid])
+                else:
+                    charged_cost += float(cost_by_v[vid])
+                for p in v_probs:
+                    if is_excused and p["rule"] in (RULES["arrival"], RULES["closed"]):
+                        excused_problems_out.append(p)
+                    else:
+                        charged_problems.append(p)
 
         charged_cost += float(self._move_count * MOVE_PENALTY)
         total_vessels = max(1, len(vessels))
-        dirty_vessels = {p["vessel"] for p in charged_problems if "vessel" in p}
+        dirty_vessels = {str(p["vessel"]) for p in charged_problems if "vessel" in p}
         clean_fraction = max(0.0, (total_vessels - len(dirty_vessels)) / float(total_vessels))
         feasible = len(charged_problems) == 0
-        return {
+
+        out: dict[str, Any] = {
             "feasible": feasible,
             "charged_cost": round(charged_cost, 4),
             "excused_cost": round(excused_cost, 4),
             "move_count": self._move_count,
             "clean_fraction": round(clean_fraction, 4),
             "charged_problems": charged_problems,
-            "excused_problems": excused_problems,
+            "excused_problems": excused_problems_out,
             "excused_vessels": sorted(excused_vessels),
         }
+        if self._lines is not None:
+            out["anchor_wait_cost"] = round(anchor_total, 4)
+        return out
 
     def audit(self) -> dict[str, Any]:
-        return audit_watch_log(self.watches, self._delivered_log, freeze_hours=FREEZE_HOURS)
+        base = audit_watch_log(
+            self.watches,
+            self._delivered_log,
+            freeze_hours=FREEZE_HOURS,
+            untimed_kinds=LINE_REPORTS if self._lines is not None else (),
+        )
+        if self._lines is not None:
+            lock_probs = self._lines.audit_locks()
+            if lock_probs:
+                problems = list(base["problems"]) + lock_probs
+                return {"ok": False, "problems": problems}
+        return base
 
     def to_schedule_state(self) -> dict[str, Any]:
         kt = self.known_task()
