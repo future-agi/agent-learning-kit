@@ -147,6 +147,8 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
                 # Keep the legacy numeric fallback, but distinguish its diagnostic
                 # from the explanation of a measured score during span enrichment.
                 output_type="error" if isinstance(prepared_item, Exception) else "score",
+                # An item that failed validation has no verdict, only the 0.0 placeholder.
+                poll_failure="invalid" if isinstance(prepared_item, Exception) else None,
                 model=model,
                 status=status,
                 error=error,

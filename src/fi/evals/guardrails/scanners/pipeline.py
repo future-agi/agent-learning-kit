@@ -115,6 +115,8 @@ class ScannerPipeline:
         Returns:
             PipelineResult with aggregated results
         """
+        if not isinstance(content, str):
+            raise TypeError("expected a single string; scan each text separately")
         start = time.perf_counter()
 
         # Filter enabled scanners
@@ -218,6 +220,8 @@ class ScannerPipeline:
         Returns:
             PipelineResult with aggregated results
         """
+        if not isinstance(content, str):
+            raise TypeError("expected a single string; scan each text separately")
         start = time.perf_counter()
 
         active_scanners = [s for s in self.scanners if s.enabled]

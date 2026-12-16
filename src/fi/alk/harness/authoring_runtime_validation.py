@@ -215,7 +215,24 @@ def _require_scenario_request_variables(scenarios, bundle: Path, job, interface)
         )
 
 
-def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
+def _scenario_requires_tool_evidence(
+    scenario: Any, *, sends_starts_with: bool = True
+) -> bool:
+    """Whether ``scenario`` requires tool evidence under this job's opening-line setting."""
+    if getattr(scenario, "starts_with", None) and not sends_starts_with:
+        return bool(
+            getattr(
+                scenario,
+                "needs_tool_action",
+                getattr(scenario, "requires_tool_evidence", False),
+            )
+        )
+    return bool(getattr(scenario, "requires_tool_evidence", False))
+
+
+def _representative_chat_candidates(
+    scenarios, bundle: Path, *, sends_starts_with: bool = True
+) -> list[Any]:
     """Rank representative scenarios for seal chat verification.
 
     Prefers scenarios that exercise a broad real tool surface while deprioritizing
@@ -228,7 +245,9 @@ def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
     candidates = [
         scenario
         for scenario in scenarios
-        if getattr(scenario, "requires_tool_evidence", False)
+        if _scenario_requires_tool_evidence(
+            scenario, sends_starts_with=sends_starts_with
+        )
     ]
     if not candidates:
         return list(scenarios[:3])
@@ -3257,7 +3276,12 @@ async def validate_once(
                     _require_scenario_request_variables(
                         scenarios, bundle, job, interface
                     )
-                    candidates = _representative_chat_candidates(scenarios, bundle)
+                    from .job import actors_on, job_actors_switch
+
+                    sends_starts_with = actors_on(job_actors_switch(job))
+                    candidates = _representative_chat_candidates(
+                        scenarios, bundle, sends_starts_with=sends_starts_with
+                    )
                     representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
@@ -3266,7 +3290,9 @@ async def validate_once(
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
                     egress_sensitive = True
-                    if getattr(representative, "requires_tool_evidence", False):
+                    if _scenario_requires_tool_evidence(
+                        representative, sends_starts_with=sends_starts_with
+                    ):
                         probe_order = list(candidates[:2])
                         if len(candidates) > 2 and candidates[-1] not in probe_order:
                             probe_order.append(candidates[-1])

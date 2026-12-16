@@ -391,7 +391,7 @@ def test_a_coded_sub_goal_also_carries_its_description():
         scenario_key="k",
         scenario_id="",
         sub_goals=(coded, judged),
-        requires_tool_evidence=False,
+        needs_tool_action=False,
         setup=lambda w: None,
         ready=lambda w: None,
     )

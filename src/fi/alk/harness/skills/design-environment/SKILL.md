@@ -84,6 +84,10 @@ integer key; never rely on SQLite assigning row ids.
 **Time comes from the world.** Put the current time in a one-row table (`clock(now TEXT)`) and read
 it in handlers, so every scenario starts at the same moment. Never call the system clock or
 generate random values: ids come from the data (`f"R-{1001 + count}"`).
+The clock row also anchors the dates your scenarios fix: once a run's date passes a date a
+scenario's reference fixes, the world's dates, the clock and the scenario's absolute dates all move
+forward together by whole weeks (weekdays stay true), so write dates in the world and the scenarios
+relative to this clock, never to the calendar.
 
 **Tools.** `define_tool` takes the definition (a JSON Schema `parameters` object with `required`,
 `mutates_state`, optionally `returns`) and the handler:
