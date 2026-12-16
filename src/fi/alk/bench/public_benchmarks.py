@@ -41,7 +41,7 @@ from typing import Any, Literal
 from ._errors import BenchError
 from ._grader import run_command_graded
 
-AccessStatus = Literal["available", "needs_access"]
+AccessStatus = Literal["available", "needs_access", "coming_soon"]
 DeterminismKind = Literal["deterministic", "pinned_nondeterministic"]
 GradingStatus = Literal["graded", "partial", "ungraded"]
 MetricName = Literal["pass^k", "pass@1"]
@@ -443,6 +443,11 @@ class BenchmarkSpec:
 
     def task_ids(self) -> tuple[str, ...]:
         """Return canonical ordered held-out test task IDs (strictly disjoint from train)."""
+        target_count = (
+            self.default_splits.test
+            if self.default_splits.test > 0
+            else self.upstream_total_tasks
+        )
         seen: set[str] = set()
         ordered: list[str] = []
         for tid in self.reference_tasks:
@@ -451,13 +456,13 @@ class BenchmarkSpec:
                 ordered.append(tid)
         prefix = self.domain
         idx = 1
-        while len(ordered) < self.upstream_total_tasks:
+        while len(ordered) < target_count:
             candidate = f"{prefix}-{idx}"
             if candidate not in seen:
                 seen.add(candidate)
                 ordered.append(candidate)
             idx += 1
-        return tuple(ordered[: self.upstream_total_tasks])
+        return tuple(ordered[:target_count])
 
     def train_task_ids(self) -> tuple[str, ...]:
         """Return training split task IDs, strictly disjoint from official test task IDs."""
@@ -2978,9 +2983,12 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=5394,
             default_splits=BenchmarkSplits(train=5000, test=394),
-            access_status="available",
-            access_label="Public · Apache-2.0",
-            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            access_status="coming_soon",
+            access_label="Coming soon · Apache-2.0",
+            access_note=(
+                "Harbor runner wired; full 5,394-task SmolDataEnvs pack "
+                "(5,000 train / 394 test) requires a sealed release bundle on disk."
+            ),
             default_runtime_config={"max_turns": 1, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 1, "timeout_seconds": 120},
             known_failure_task="smoldata-kf",
@@ -3013,8 +3021,8 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                 "Multi-step retrosynthesis route planning against a frozen dual "
                 "reaction library with strict per-task train-reaction masking."
             ),
-            upstream="huggingface.co/datasets/FineEnvs/RetroEnv",
-            upstream_url="https://huggingface.co/datasets/FineEnvs/RetroEnv",
+            upstream="huggingface.co/datasets/LiteFold/RetroEnv-Curated",
+            upstream_url="https://huggingface.co/datasets/LiteFold/RetroEnv-Curated",
             license="Apache-2.0",
             default_revision="v1.0.0",
             latest_revision="v1.0.0",
@@ -3030,11 +3038,15 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             grader_label="RetroEnv Route Verifier",
             metric_name="pass@1",
             default_repeats=1,
-            upstream_total_tasks=92300,
-            default_splits=BenchmarkSplits(train=78500, test=13800),
-            access_status="available",
-            access_label="Public · Apache-2.0",
-            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            upstream_total_tasks=13800,
+            default_splits=BenchmarkSplits(train=13200, test=600),
+            access_status="coming_soon",
+            access_label="Coming soon · Apache-2.0",
+            access_note=(
+                "Retrosynthesis runner wired with 3 reference tasks; full 13,800-task "
+                "curated pack (13,200 train / 600 eval: val150+core150+heldout300) "
+                "requires a sealed release bundle on disk."
+            ),
             default_runtime_config={"max_turns": 32, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 32, "timeout_seconds": 120},
             known_failure_task="retro-kf",
@@ -3068,8 +3080,8 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                 "bulletins, watch audits, excused/charged cost splitting, and "
                 "schedule-state export."
             ),
-            upstream="huggingface.co/datasets/FineEnvs/PortSim",
-            upstream_url="https://huggingface.co/datasets/FineEnvs/PortSim",
+            upstream="huggingface.co/datasets/FineEnvs/PortSimEnv",
+            upstream_url="https://huggingface.co/datasets/FineEnvs/PortSimEnv",
             license="Apache-2.0",
             default_revision="v3.0.0",
             latest_revision="v3.0.0",
@@ -3085,11 +3097,15 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             grader_label="Discrete-Event Schedule Verifier",
             metric_name="pass@1",
             default_repeats=1,
-            upstream_total_tasks=400,
-            default_splits=BenchmarkSplits(train=300, test=100),
-            access_status="available",
-            access_label="Public · Apache-2.0",
-            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            upstream_total_tasks=1100,
+            default_splits=BenchmarkSplits(train=1050, test=50),
+            access_status="coming_soon",
+            access_label="Coming soon · Apache-2.0",
+            access_note=(
+                "Discrete-event runner wired with 3 reference tasks; full 1,100-task "
+                "PortSimEnv dock-v1 pack (1,050 train / 50 eval) requires a sealed "
+                "release bundle on disk."
+            ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             known_failure_task="portsim-kf",
@@ -3106,7 +3122,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             deterministic_checks=("watch_audit", "schedule_feasibility", "cost_gap"),
             llm_judged_checks=(),
             determinism_note=_DETERMINISTIC_NOTE,
-            category="reasoning_math",
+            category="operations",
             runner_kind="discrete_event_ops",
             world_runtime="discrete_event_ops_world",
         ),
@@ -3121,8 +3137,8 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                 "Discrete-event airline disruption recovery with tail reassignments, "
                 "ferries, cancellations, watch audits, and schedule-state export."
             ),
-            upstream="huggingface.co/datasets/FineEnvs/AirOps",
-            upstream_url="https://huggingface.co/datasets/FineEnvs/AirOps",
+            upstream="huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
+            upstream_url="https://huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
             license="Apache-2.0",
             default_revision="v2.0.0",
             latest_revision="v2.0.0",
@@ -3138,11 +3154,15 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             grader_label="Discrete-Event Schedule Verifier",
             metric_name="pass@1",
             default_repeats=1,
-            upstream_total_tasks=300,
-            default_splits=BenchmarkSplits(train=200, test=100),
-            access_status="available",
-            access_label="Public · Apache-2.0",
-            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            upstream_total_tasks=70,
+            default_splits=BenchmarkSplits(train=44, test=26),
+            access_status="coming_soon",
+            access_label="Coming soon · Apache-2.0",
+            access_note=(
+                "Discrete-event runner wired with 2 reference tasks; full 70-task "
+                "AirOpsEnv b6-v2 pack (44 train / 26 eval+control) requires a sealed "
+                "release bundle on disk."
+            ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             known_failure_task="airops-kf",
@@ -3175,8 +3195,8 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                 "Stateful 5-letter Wordle benchmark with verifier-side feedback "
                 "and strict held-out target isolation."
             ),
-            upstream="huggingface.co/datasets/FineEnvs/Wordle",
-            upstream_url="https://huggingface.co/datasets/FineEnvs/Wordle",
+            upstream="github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle",
+            upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle",
             license="MIT",
             default_revision="v1.0.0",
             latest_revision="v1.0.0",
@@ -3192,21 +3212,24 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             grader_label="Wordle State Verifier",
             metric_name="pass@1",
             default_repeats=1,
-            upstream_total_tasks=2000,
-            default_splits=BenchmarkSplits(train=1500, test=500),
-            access_status="available",
-            access_label="Public · MIT",
-            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            upstream_total_tasks=50,
+            default_splits=BenchmarkSplits(train=40, test=10),
+            access_status="coming_soon",
+            access_label="Coming soon · MIT",
+            access_note=(
+                "Wordle runner currently ships 4 reference words; full 50-word "
+                "upstream pack (40 train / 10 test from WORD_LIST[:50]) lands in Wave P2-2."
+            ),
             default_runtime_config={"max_turns": 12, "timeout_seconds": 60},
             upstream_runtime_config={"max_turns": 12, "timeout_seconds": 60},
             known_failure_task="wordle-kf",
             reference_tasks=("wordle-crane-1", "wordle-slate-2", "wordle-apple-3", "wordle-kf"),
             subset_presets=(
                 SubsetPreset(
-                    id="wordle-50",
-                    label="50-task quick subset",
-                    size=50,
-                    splits=BenchmarkSplits(train=25, test=25),
+                    id="wordle-10",
+                    label="10-task quick subset",
+                    size=10,
+                    splits=BenchmarkSplits(train=5, test=5),
                 ),
             ),
             determinism="deterministic",
@@ -3345,7 +3368,7 @@ def register_public_benchmark(
 
 
 def _require_access(spec: BenchmarkSpec, operation: str) -> None:
-    if spec.access_status == "needs_access":
+    if spec.access_status in ("needs_access", "coming_soon"):
         raise BenchError(
             f"benchmark {spec.id!r} requires repository access ({spec.access_label}) "
             f"and cannot {operation}"
@@ -3457,7 +3480,7 @@ def select_benchmark_tasks(
 
     selected_train_count = sum(1 for tid in chosen if tid in train_set)
     selected_test_count = sum(1 for tid in chosen if tid in test_set)
-    is_full_test = selected_test_count == spec.upstream_total_tasks
+    is_full_test = selected_test_count == len(test_ids)
     is_full_train = selected_train_count in (0, len(train_ids))
 
     if not is_full_test or not is_full_train:
@@ -4999,9 +5022,155 @@ def compute_official_benchmark_score(
     )
 
 
-def export_public_benchmark_catalog() -> dict[str, Any]:
+# Pre-Phase-1 built-in benchmarks whose full task sets come from upstream checkouts
+# or pinned trajectory fixtures (tracked separately from FineEnvs sealing).
+_PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS: frozenset[str] = frozenset(
+    {
+        "tau-bench-retail",
+        "tau-bench-airline",
+        "tau2-bench-retail",
+        "tau2-bench-airline",
+        "tau2-bench-banking-knowledge",
+        "bfcl-v3-simple",
+        "bfcl-v3-multiple",
+        "bfcl-v3-parallel",
+        "bfcl-v3-multi-turn",
+        "toolbench-g1-g3",
+        "reasoning-core-symbolic",
+        "gsm8k",
+        "math-500",
+        "humaneval-plus",
+        "mbpp-plus",
+        "terminal-bench-2",
+        "endless-terminals",
+        "ctf-security-bench",
+        "swe-bench-verified",
+        "swe-rebench-v2",
+    }
+)
+# Legacy entries where upstream_total_tasks records the held-out test set size while
+# default_splits.train records a separate upstream train split (pinned by existing tests).
+_LEGACY_TEST_ONLY_TOTAL_IDS: frozenset[str] = frozenset(
+    {"tau-bench-retail", "gsm8k"}
+)
+
+
+def _resolve_locally_backed_task_count(
+    spec: BenchmarkSpec,
+    *,
+    sealed_manifest_counts: Mapping[str, int] | None = None,
+) -> int:
+    """Return the number of tasks actually backed on disk for ``spec``."""
+    if sealed_manifest_counts and spec.id in sealed_manifest_counts:
+        return max(0, int(sealed_manifest_counts[spec.id]))
+
+    if spec.runner_kind == "stateful_game":
+        from .runners.game import StatefulGameRunner
+
+        try:
+            runner = StatefulGameRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks())
+        finally:
+            runner.close()
+
+    if spec.runner_kind == "discrete_event_ops":
+        from .runners.discrete_event import DiscreteEventOpsRunner
+
+        try:
+            runner = DiscreteEventOpsRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks())
+        finally:
+            runner.close()
+
+    if spec.runner_kind == "retro_synthesis":
+        from .runners.retro import RetroSynthesisRunner
+
+        try:
+            runner = RetroSynthesisRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks())
+        finally:
+            runner.close()
+
+    return 0
+
+
+def validate_catalog_entry_backed(
+    spec: BenchmarkSpec,
+    *,
+    sealed_manifest_counts: Mapping[str, int] | None = None,
+) -> None:
+    """Fail closed if a catalog spec claims more tasks than it can actually back (P2-0.1)."""
+    if spec.access_status in ("coming_soon", "needs_access"):
+        if not spec.access_note or not spec.access_note.strip():
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} has access_status="
+                f"{spec.access_status!r} without a non-empty access_note"
+            )
+        return
+
+    if spec.upstream_total_tasks < 1:
+        raise BenchError(
+            f"catalog_unbacked_entry: {spec.id!r} has invalid upstream_total_tasks="
+            f"{spec.upstream_total_tasks}"
+        )
+
+    if spec.id in _LEGACY_TEST_ONLY_TOTAL_IDS:
+        if spec.default_splits.test != spec.upstream_total_tasks:
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} test split "
+                f"({spec.default_splits.test}) != upstream_total_tasks "
+                f"({spec.upstream_total_tasks})"
+            )
+    else:
+        if spec.default_splits.total != spec.upstream_total_tasks:
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} splits total "
+                f"({spec.default_splits.train}+{spec.default_splits.test}"
+                f"+{spec.default_splits.validation}={spec.default_splits.total}) "
+                f"!= upstream_total_tasks ({spec.upstream_total_tasks})"
+            )
+        id_total = len(spec.task_ids()) + len(spec.train_task_ids())
+        if id_total > spec.upstream_total_tasks:
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} task_ids()+train_task_ids() "
+                f"({id_total}) exceeds upstream_total_tasks ({spec.upstream_total_tasks})"
+            )
+
+    if spec.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
+        return
+
+    backed = _resolve_locally_backed_task_count(
+        spec, sealed_manifest_counts=sealed_manifest_counts
+    )
+    if backed < spec.upstream_total_tasks:
+        raise BenchError(
+            f"catalog_unbacked_entry: {spec.id!r} is marked 'available' claiming "
+            f"upstream_total_tasks={spec.upstream_total_tasks}, but only {backed} "
+            "tasks are backed on disk (mark 'coming_soon' or 'needs_access' until sealed)"
+        )
+
+
+def export_public_benchmark_catalog(
+    *,
+    extra_benchmarks: Sequence[BenchmarkSpec] = (),
+    sealed_manifest_counts: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
     """Export ALK's canonical public benchmark catalog as pure JSON data."""
+    specs = list_public_benchmarks(extra_benchmarks=extra_benchmarks)
+    for spec in specs:
+        validate_catalog_entry_backed(
+            spec, sealed_manifest_counts=sealed_manifest_counts
+        )
     return {
         "schema_version": "futureagi.public-benchmark-catalog.v1",
-        "benchmarks": [spec.to_dict() for spec in list_public_benchmarks()],
+        "benchmarks": [spec.to_dict() for spec in specs],
     }

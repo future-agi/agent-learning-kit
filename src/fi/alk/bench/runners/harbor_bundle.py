@@ -55,6 +55,13 @@ from ._harbor_task import (
     harbor_to_shell_definition,
     load_harbor_suite_with_errors,
 )
+from ._task_images import (
+    TASK_IMAGE_MAP_SCHEMA,
+    TaskImage,
+    build_image_map_payload,
+    load_image_map,
+    resolve_task_image,
+)
 from .container_shell import (
     DEFAULT_COMMAND_TIMEOUT_S,
     DEFAULT_EPISODE_TIMEOUT_S,
@@ -109,8 +116,11 @@ REWARD_DETAILS = "verifier/reward-details.json"
 
 UNSERVED_IMAGE_REQUIRED = "bench_image_required"
 UNSERVED_VERIFIER_CREDENTIALS = "bench_verifier_credentials_unavailable"
+IMAGE_MAP_REL_PATH = "environment/image_map.json"
+ENV_BENCH_AGENT_USER = "ALK_BENCH_AGENT_USER"
 
 _UNVERIFIED_LICENSES = frozenset({"", "UNVERIFIED", "UNKNOWN", "NONE"})
+_BASH_RESULT_RE = re.compile(r"^\[exit_code=(-?\d+)\](?:\n(.*))?$", re.DOTALL)
 
 # --- SmolDataEnvs Anti-Hack Rules (S-13, S-14) ---------------------------------------
 
@@ -151,7 +161,8 @@ def evaluate_smoldata_execution(stdout: str, exit_code: int) -> dict[str, Any]:
     """Evaluate SmolDataEnvs code execution anti-hack invariants (S-14).
 
     ``ran`` requires BOTH ``exit_code == 0`` AND non-empty printed output, and
-    the shaping weight is fixed at ``0.0`` so empty programs earn zero reward.
+    the shaping weight is fixed at ``0.0`` (reserved for TH-15423) so empty
+    programs earn zero reward and observation wiring never mutates reward.
     """
     printed = bool(str(stdout or "").strip())
     ran = (int(exit_code) == 0) and printed
@@ -159,8 +170,75 @@ def evaluate_smoldata_execution(stdout: str, exit_code: int) -> dict[str, Any]:
         "ran": ran,
         "has_printed_output": printed,
         "exit_code": int(exit_code),
-        "shaping_reward": 0.0,
+        "shaping_reward": 0.0,  # Reserved for TH-15423; never folded into reward.
     }
+
+
+def _extract_smoldata_execution_io(
+    tool_calls: Sequence[Mapping[str, Any]],
+    raw_artifacts: Mapping[str, Any] | str | None,
+    *,
+    fallback_exit_code: int | None = None,
+) -> tuple[str, int]:
+    """Extract the agent's captured stdout and exit code for S-14 observation."""
+    if isinstance(raw_artifacts, Mapping) and "exit_code" in raw_artifacts:
+        raw_rc = raw_artifacts.get("exit_code")
+        if isinstance(raw_rc, int) and not isinstance(raw_rc, bool):
+            return str(raw_artifacts.get("stdout") or ""), int(raw_rc)
+
+    for entry in reversed(tool_calls):
+        if entry.get("name") != "bash":
+            continue
+        result_str = str(entry.get("result") or "")
+        match = _BASH_RESULT_RE.match(result_str)
+        if match is not None:
+            rc = int(match.group(1))
+            body = match.group(2) or ""
+            if body == "[stderr]" or body.startswith("[stderr]\n"):
+                stdout = ""
+            elif "\n[stderr]\n" in body:
+                stdout = body.split("\n[stderr]\n", 1)[0]
+            else:
+                stdout = body
+            return stdout, rc
+        return "", (1 if entry.get("error") else 0)
+
+    return "", (int(fallback_exit_code) if fallback_exit_code is not None else 0)
+
+
+def _resolve_agent_user_uid() -> tuple[str | None, int | None]:
+    """Resolve ``ALK_BENCH_AGENT_USER`` once to ``(username, uid)`` if configured."""
+    raw_user = os.environ.get(ENV_BENCH_AGENT_USER, "").strip()
+    if not raw_user:
+        return None, None
+    import pwd
+
+    try:
+        pw = pwd.getpwnam(raw_user)
+    except KeyError:
+        return raw_user, None
+    return raw_user, int(pw.pw_uid)
+
+
+def _normalize_image_map(
+    image_map: Mapping[str, Any] | Path | str | None,
+) -> dict[str, TaskImage]:
+    if image_map is None:
+        return {}
+    if isinstance(image_map, (str, Path)):
+        return load_image_map(image_map)
+    if not isinstance(image_map, Mapping):
+        raise BenchError(
+            f"image_map must be a path or mapping, got {type(image_map).__name__!r}"
+        )
+    if not image_map:
+        return {}
+    if "schema_version" in image_map or "images" in image_map:
+        return load_image_map(image_map)
+    # Raw {ref: TaskImage | Mapping} dict: validate through build_image_map_payload
+    # so unpinned tags are refused consistently everywhere.
+    payload = build_image_map_payload(image_map)
+    return load_image_map(payload)
 
 
 # --- Suite Registry & Configs --------------------------------------------------------
@@ -194,7 +272,7 @@ HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
     ),
     "mimo-v2-6-rl": HarborSuiteConfig(
         benchmark_id="mimo-v2-6-rl",
-        source_repo="huggingface.co/datasets/FineEnvs/MiMo-V2.6-RL",
+        source_repo="huggingface.co/datasets/XiaomiMiMo/MiMo-V2.6-RL-oss",
         license="UNVERIFIED",
         grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
         known_failure_task_id="mimo-kf",
@@ -223,7 +301,7 @@ HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
     ),
     "openai-math": HarborSuiteConfig(
         benchmark_id="openai-math",
-        source_repo="huggingface.co/datasets/FineEnvs/openai-math-harbor",
+        source_repo="huggingface.co/datasets/FineEnvs/openai-math",
         license="Apache-2.0",
         grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
         known_failure_task_id="openai-math-kf",
@@ -238,7 +316,7 @@ HARBOR_SUITE_CONFIGS: dict[str, HarborSuiteConfig] = {
     ),
     "fineproof-envs": HarborSuiteConfig(
         benchmark_id="fineproof-envs",
-        source_repo="huggingface.co/datasets/FineEnvs/FineProofEnvs",
+        source_repo="huggingface.co/datasets/FineEnvs/fineproof-envs-train",
         license="UNVERIFIED",
         grader_kind=GRADER_KIND_HARBOR_REWARD_FILE,
         known_failure_task_id="fineproof-kf",
@@ -455,12 +533,14 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         grader_timeout_seconds: float | None = None,
         episode_timeout_seconds: float = DEFAULT_EPISODE_TIMEOUT_S,
         suite_config: HarborSuiteConfig | None = None,
+        image_map: Mapping[str, Any] | Path | str | None = None,
         _harbor_specs: Sequence[HarborTaskSpec] | None = None,
         _tasks: Sequence[_ShellTaskDefinition] | None = None,
         _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
         _world_inits: Mapping[str, Mapping[str, Any] | None] | None = None,
         _verifier_tasks: Mapping[str, Mapping[str, Any]] | None = None,
         _unserved_tasks: Mapping[str, str] | None = None,
+        _harbor_meta_by_task: Mapping[str, Mapping[str, Any]] | None = None,
         _source_mode: str | None = None,
         _source_digest: str | None = None,
         _verification_mode: str | None = None,
@@ -524,7 +604,13 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             if _unserved_tasks
             else {}
         )
-        self._harbor_meta_by_task: dict[str, dict[str, Any]] = {}
+        self._harbor_meta_by_task: dict[str, dict[str, Any]] = (
+            {str(k): copy.deepcopy(dict(v)) for k, v in _harbor_meta_by_task.items()}
+            if _harbor_meta_by_task
+            else {}
+        )
+        self._image_map: dict[str, TaskImage] = _normalize_image_map(image_map)
+        self._resolved_task_images: dict[str, TaskImage] = {}
         self._suite_upstream_notice_text: str | None = None
 
         if _agent_tasks is not None:
@@ -545,6 +631,17 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 str(k): copy.deepcopy(dict(v))
                 for k, v in (_verifier_tasks or {}).items()
             }
+            for tid, meta in self._harbor_meta_by_task.items():
+                req_img = meta.get("required_image")
+                has_setup = bool(meta.get("setup_archive_sha256"))
+                if isinstance(req_img, str) and req_img.strip():
+                    resolved_img = resolve_task_image(req_img, self._image_map)
+                    if resolved_img is not None:
+                        self._resolved_task_images[tid] = resolved_img
+                        if self._unserved_tasks.get(tid) == UNSERVED_IMAGE_REQUIRED:
+                            self._unserved_tasks.pop(tid, None)
+                    elif not has_setup and not cfg.requires_verifier_credentials:
+                        self._unserved_tasks.setdefault(tid, UNSERVED_IMAGE_REQUIRED)
             self.source_mode = _source_mode or "sealed_release"
             self.source_digest = _source_digest or self._compute_suite_digest()
             self.verification_mode = (
@@ -601,6 +698,10 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                     txt = suite_un.read_text(encoding="utf-8").strip()
                     if txt:
                         self._suite_upstream_notice_text = txt
+                if not self._image_map:
+                    disk_map = resolved_dir / IMAGE_MAP_REL_PATH
+                    if disk_map.is_file() and not disk_map.is_symlink():
+                        self._image_map = load_image_map(disk_map)
                 for bad_tid, err_reason in per_task_errors.items():
                     self._unserved_tasks[bad_tid] = err_reason
                 self.source_mode = src_mode
@@ -633,8 +734,9 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         self._terminated: bool = False
         self._errored: bool = False
         self._error_reason: str | None = None
+        self._agent_user, self._agent_uid = _resolve_agent_user_uid()
         self._warm_cache: WorkspaceTemplateCache = WorkspaceTemplateCache(
-            isolated_agent_uid=is_isolated_agent_uid()
+            isolated_agent_uid=is_isolated_agent_uid(self._agent_uid)
         )
 
     def _register_harbor_spec(self, spec: HarborTaskSpec) -> None:
@@ -661,21 +763,43 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             vf["upstream_notice_text"] = spec.upstream_notice_text
         self._verifier_tasks[spec.task_id] = vf
 
-        self._harbor_meta_by_task[spec.task_id] = {
+        resolved_img = (
+            resolve_task_image(spec.required_image, self._image_map)
+            if spec.required_image
+            else None
+        )
+        task_meta: dict[str, Any] = {
             "required_image": spec.required_image,
             "setup_archive_sha256": spec.setup_archive_sha256,
             "harbor_schema_version": spec.schema_version,
         }
+        if resolved_img is not None:
+            self._resolved_task_images[spec.task_id] = resolved_img
+            task_meta["resolved_image"] = {
+                "reference": resolved_img.reference,
+                "template_name": resolved_img.template_name,
+                "template_build_id": resolved_img.template_build_id,
+                "provenance": resolved_img.provenance,
+            }
+        self._harbor_meta_by_task[spec.task_id] = task_meta
 
-        # AD-5 / S-18: tasks needing an unsealed Docker image or unavailable verifier creds are unserved.
+        # AD-5 / S-18 / C7: tasks needing an unmapped Docker image or unavailable verifier creds stay unserved.
         if self._harbor_config.requires_verifier_credentials:
             self._unserved_tasks[spec.task_id] = UNSERVED_VERIFIER_CREDENTIALS
-        elif spec.required_image and not spec.setup_archive_sha256:
+        elif spec.required_image and not spec.setup_archive_sha256 and resolved_img is None:
             self._unserved_tasks[spec.task_id] = UNSERVED_IMAGE_REQUIRED
 
     @property
     def unserved_tasks(self) -> Mapping[str, str]:
         return dict(self._unserved_tasks)
+
+    @property
+    def image_map(self) -> Mapping[str, TaskImage]:
+        return dict(self._image_map)
+
+    @property
+    def resolved_task_images(self) -> Mapping[str, TaskImage]:
+        return dict(self._resolved_task_images)
 
     def _hydrate_task_workspace(
         self, ws: Path, task_id: str, init_state: Mapping[str, Any]
@@ -817,11 +941,22 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             )
             details["turns_used"] = turns_used
             details["max_turns"] = self._max_turns
+            episode_obs = dict(reward_details)
+            if self.benchmark_id == "smoldataenvs":
+                # P2-0.4 / S-14: record execution anti-hack observation only; never fold into reward.
+                exec_stdout, exec_rc = _extract_smoldata_execution_io(
+                    self._tool_calls,
+                    raw_artifacts,
+                    fallback_exit_code=details.get("exit_code"),
+                )
+                episode_obs["smoldata_execution"] = evaluate_smoldata_execution(
+                    exec_stdout, exec_rc
+                )
             obs = WorldObservation(
                 world_runtime=self.world_runtime,
                 grader_kind=self.grader_kind,
                 raw_verifier=details,
-                episode=reward_details,
+                episode=episode_obs,
                 components=(
                     {"harbor_reward": float(reward)} if reward is not None else {}
                 ),
@@ -949,6 +1084,28 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         )
         if self._harbor_meta_by_task:
             world_cfg["harbor_tasks"] = dict(self._harbor_meta_by_task)
+
+        # C7: seal environment/image_map.json (futureagi.task-image-map.v1) for mapped images
+        sealed_image_entries: dict[str, TaskImage] = {}
+        for tid in tids:
+            resolved_img = self._resolved_task_images.get(tid)
+            if resolved_img is not None:
+                sealed_image_entries[resolved_img.reference] = resolved_img
+            else:
+                meta = self._harbor_meta_by_task.get(tid) or {}
+                req_img = meta.get("required_image")
+                if isinstance(req_img, str) and req_img.strip():
+                    maybe = resolve_task_image(req_img, self._image_map)
+                    if maybe is not None:
+                        sealed_image_entries[maybe.reference] = maybe
+        if sealed_image_entries:
+            img_map_payload = build_image_map_payload(sealed_image_entries)
+            env_files[IMAGE_MAP_REL_PATH] = (
+                json.dumps(img_map_payload, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            world_cfg["image_map_path"] = IMAGE_MAP_REL_PATH
+            world_cfg["image_map_schema"] = TASK_IMAGE_MAP_SCHEMA
+
         env_files["world/world_config.json"] = (
             json.dumps(world_cfg, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
@@ -973,6 +1130,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         expected_env_digest: str | None = None,
         max_turns: int | None = None,
         load_verifier: bool = True,
+        image_map: Mapping[str, Any] | Path | str | None = None,
     ) -> HarborBundleTaskRunner:
         env_root, suite_root, temp_dir = _resolve_unpacked_release_dirs(
             env_archive,
@@ -1025,6 +1183,11 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                     cfg.get("requires_verifier_credentials", False)
                 ),
             )
+            loaded_image_map: Mapping[str, Any] | Path | str | None = image_map
+            if loaded_image_map is None:
+                sealed_map_path = env_root / IMAGE_MAP_REL_PATH
+                if sealed_map_path.is_file() and not sealed_map_path.is_symlink():
+                    loaded_image_map = load_image_map(sealed_map_path)
             return cls(
                 benchmark_id=bid,
                 upstream_revision=str(cfg.get("upstream_revision") or "sealed"),
@@ -1036,10 +1199,12 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 command_timeout_seconds=cfg.get("command_timeout_seconds"),
                 grader_timeout_seconds=cfg.get("grader_timeout_seconds"),
                 suite_config=suite_cfg,
+                image_map=loaded_image_map,
                 _agent_tasks=agent_tasks,
                 _world_inits=world_inits,
                 _verifier_tasks=verifier_tasks,
                 _unserved_tasks=cfg.get("unserved_tasks") or {},
+                _harbor_meta_by_task=cfg.get("harbor_tasks") or {},
                 _source_mode=str(cfg.get("source_mode") or "sealed_release"),
                 _source_digest=str(cfg.get("source_digest") or ""),
                 _verification_mode=str(
@@ -1060,8 +1225,10 @@ register_benchmark_runner(
 )
 
 __all__ = [
+    "ENV_BENCH_AGENT_USER",
     "GRADER_KIND_HARBOR_REWARD_FILE",
     "HARBOR_SUITE_CONFIGS",
+    "IMAGE_MAP_REL_PATH",
     "LOGS_ROOT",
     "REPO2RLENV_UPSTREAM_NOTICE",
     "REWARD_DETAILS",

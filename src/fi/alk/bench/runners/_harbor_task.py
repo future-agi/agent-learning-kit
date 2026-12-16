@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
 from .._errors import BenchError
+from ._task_images import parse_required_image
 
 HARBOR_SCHEMA_VERSIONS: frozenset[str] = frozenset({"1.0", "1.1", "1.3", "1.4"})
 WITHHELD_DIRS: frozenset[str] = frozenset({"solution", "tests", "verifier", "steps"})
@@ -79,6 +80,7 @@ class HarborTaskSpec:
     pass_to_pass: tuple[str, ...]
     upstream_license_text: str | None = None
     upstream_notice_text: str | None = None
+    required_image_source: str | None = None  # "task_toml" | "dockerfile_from" | None
 
 
 def _validate_harbor_relative_path(rel_path: str) -> Path:
@@ -390,6 +392,36 @@ def load_harbor_task_dir(
             except UnicodeDecodeError:
                 starter_bin[rel] = base64.b64encode(raw_bytes).decode("ascii")
 
+    # C7 / F-2: [environment].docker_image takes priority over environment/Dockerfile FROM
+    # and strictly requires an immutable @sha256:<64hex> digest (moving tags are refused).
+    # Legacy Dockerfile-only tasks keep allow_unpinned_dockerfile=True so setup.tar.gz-backed
+    # tasks and unserved-detection fixtures keep parsing, while resolve_task_image() and
+    # build_image_map_payload() still strictly reject any unpinned ref for image-backed execution.
+    env_toml_section = (
+        toml_doc.get("environment")
+        if isinstance(toml_doc.get("environment"), Mapping)
+        else {}
+    )
+    has_toml_docker_image = env_toml_section.get("docker_image") is not None
+    try:
+        parsed_image = parse_required_image(
+            tdir, toml_doc, allow_unpinned_dockerfile=True
+        )
+    except BenchError as exc:
+        msg = str(exc)
+        if msg.startswith("harbor_image_not_pinned:"):
+            raise HarborTaskError(
+                "harbor_image_not_pinned",
+                msg.split(":", 1)[1].strip(),
+            ) from exc
+        raise
+    required_image_source: str | None = None
+    if parsed_image is not None:
+        required_image = parsed_image
+        required_image_source = (
+            "task_toml" if has_toml_docker_image else "dockerfile_from"
+        )
+
     task_section = toml_doc.get("task") if isinstance(toml_doc.get("task"), Mapping) else {}
     agent_section = toml_doc.get("agent") if isinstance(toml_doc.get("agent"), Mapping) else {}
     verifier_section = (
@@ -451,6 +483,7 @@ def load_harbor_task_dir(
         pass_to_pass=_load_json_string_list(tdir / "tests" / "p2p.json", tdir),
         upstream_license_text=upstream_license_text,
         upstream_notice_text=upstream_notice_text,
+        required_image_source=required_image_source,
     )
 
 
