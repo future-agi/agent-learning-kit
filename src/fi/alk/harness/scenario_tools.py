@@ -66,7 +66,6 @@ from .call_actor import (
     scenario_problems,
 )
 from .catalogue import (
-    WEIGHT_ROLE_TOOL_NOTE,
     worker_subjects_note,
     CONTRACT_SCHEMA,
     NO_OVERLAY,
@@ -5232,8 +5231,7 @@ def scenario_tools(
         )
         + (
             " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades."
-        )
-        + WEIGHT_ROLE_TOOL_NOTE,
+        ),
         schema(
             {
                 "name": str,
@@ -5245,8 +5243,6 @@ def scenario_tools(
                 "actor": str,
                 "subject": str,
                 "covers_rules": list,
-                "weight": {"type": "number", "minimum": 1, "maximum": 5},
-                "role": {"type": "string", "enum": ["", "progress", "guard"]},
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],

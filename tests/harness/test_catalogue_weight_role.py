@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -213,122 +212,16 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
         for p in attack_problems
     )
 
-    contract = AgentContract(name="demo", summary="demo agent", system_prompt="Be helpful.")
-
-    # 1. scenario_tools
-    scen_world = tmp_path / "scen_world"
-    scen_world.mkdir()
-    scen_dest = tmp_path / "scen_dest"
-    scen_dest.mkdir()
-    scen_cat = Catalogue()
-    scen_server, _ = scenario_tools(contract, scen_world, scen_dest, wanted=1, catalogue=scen_cat)
-    scen_tool = next(t for t in scen_server.tools if t.name == "add_sub_goal")
-    assert "weight" in scen_tool.input_schema["properties"]
-    assert "role" in scen_tool.input_schema["properties"]
-
-    res_ok = asyncio.run(
-        scen_tool.handler(
-            {
-                "name": "g1",
-                "what": "did g1",
-                "judged": VALID_JUDGED,
-                "weight": 3,
-                "role": "guard",
-            }
-        )
+    # Valid task sub-goal with explicit weight and role passes validate_sub_goal.
+    valid_sg = SubGoal(
+        name="refund_verified",
+        what="refund verified",
+        judged=VALID_JUDGED,
+        weight=3,
+        role="guard",
     )
-    assert not res_ok.get("is_error")
-    saved = scen_cat.named("g1")
-    assert saved is not None and saved.weight == 3.0 and saved.role == "guard"
+    assert validate_sub_goal(valid_sg) == []
 
-    res_bad = asyncio.run(
-        scen_tool.handler(
-            {
-                "name": "g_bad",
-                "what": "bad weight",
-                "judged": VALID_JUDGED,
-                "weight": 9,
-            }
-        )
-    )
-    assert res_bad.get("is_error")
-    assert scen_cat.named("g_bad") is None
-
-    # 2. world_tools
-    wt_dest = tmp_path / "wt_dest"
-    wt_dest.mkdir()
-    wt_cat = Catalogue()
-    wt_server, *_ = world_tools(contract, wt_dest, catalogue=wt_cat)
-    wt_tool = next(t for t in wt_server.tools if t.name == "add_sub_goal")
-    assert "weight" in wt_tool.input_schema["properties"]
-    assert "role" in wt_tool.input_schema["properties"]
-
-    res_ok = asyncio.run(
-        wt_tool.handler(
-            {
-                "name": "g2",
-                "what": "did g2",
-                "judged": VALID_JUDGED,
-                "weight": 3,
-                "role": "guard",
-            }
-        )
-    )
-    assert not res_ok.get("is_error")
-    saved = wt_cat.named("g2")
-    assert saved is not None and saved.weight == 3.0 and saved.role == "guard"
-
-    res_bad = asyncio.run(
-        wt_tool.handler(
-            {
-                "name": "g_bad2",
-                "what": "bad weight",
-                "judged": VALID_JUDGED,
-                "weight": 9,
-            }
-        )
-    )
-    assert res_bad.get("is_error")
-    assert wt_cat.named("g_bad2") is None
-
-    # 3. provision_tools
-    prov_dest = tmp_path / "prov_dest"
-    prov_dest.mkdir()
-    prov_cat = Catalogue()
-    prov_server, _ = provision_tools(contract, prov_dest, catalogue=prov_cat)
-    prov_tool = next(t for t in prov_server.tools if t.name == "add_sub_goal")
-    assert "weight" in prov_tool.input_schema["properties"]
-    assert "role" in prov_tool.input_schema["properties"]
-
-    res_ok = asyncio.run(
-        prov_tool.handler(
-            {
-                "name": "g3",
-                "what": "did g3",
-                "judged": VALID_JUDGED,
-                "weight": 3,
-                "role": "guard",
-            }
-        )
-    )
-    assert not res_ok.get("is_error")
-    assert "g3 added" in res_ok["content"][0]["text"]
-    g3 = prov_cat.named("g3")
-    assert g3 is not None
-    assert g3.weight == 3.0
-    assert g3.role == "guard"
-    res_bad = asyncio.run(
-        prov_tool.handler(
-            {
-                "name": "g_bad3",
-                "what": "bad weight",
-                "judged": VALID_JUDGED,
-                "weight": 9,
-            }
-        )
-    )
-    assert res_bad.get("is_error")
-    assert prov_cat.named("g_bad3") is None
     # Hand-edited sub_goals.json with `"weight": null` / `"role": null` loads as defaults and omits both on dump.
     null_defaults = SubGoal(name="null_defaults", what="w", judged=VALID_JUDGED, weight=None, role=None)
     assert null_defaults.weight == 1.0
@@ -336,3 +229,35 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
     dumped = null_defaults.model_dump()
     assert "weight" not in dumped
     assert "role" not in dumped
+
+
+def test_builder_add_sub_goal_schemas_omit_weight_and_role(tmp_path: Path):
+    """Builder MCP add_sub_goal schemas must not expose weight or role so standard builds stay unchanged."""
+    contract = AgentContract(name="demo", summary="demo agent", system_prompt="Be helpful.")
+
+    scen_world = tmp_path / "scen_world"
+    scen_world.mkdir()
+    scen_dest = tmp_path / "scen_dest"
+    scen_dest.mkdir()
+    scen_server, _ = scenario_tools(contract, scen_world, scen_dest, wanted=1, catalogue=Catalogue())
+
+    wt_dest = tmp_path / "wt_dest"
+    wt_dest.mkdir()
+    wt_server, *_ = world_tools(contract, wt_dest, catalogue=Catalogue())
+
+    prov_dest = tmp_path / "prov_dest"
+    prov_dest.mkdir()
+    prov_server, _ = provision_tools(contract, prov_dest)
+
+    for label, server in (
+        ("scenario_tools", scen_server),
+        ("world_tools", wt_server),
+        ("provision_tools", prov_server),
+    ):
+        tool = next(t for t in server.tools if t.name == "add_sub_goal")
+        props = tool.input_schema["properties"]
+        assert "weight" not in props, f"{label} unexpectedly exposes weight"
+        assert "role" not in props, f"{label} unexpectedly exposes role"
+        desc = tool.description.lower()
+        assert "weight" not in desc, f"{label} description mentions weight"
+        assert "role" not in desc, f"{label} description mentions role"

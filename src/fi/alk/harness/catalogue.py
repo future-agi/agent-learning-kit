@@ -29,13 +29,6 @@ from ..providers.secret_shapes import credential_in_check_code
 CATALOGUE = "sub_goals.json"
 WEIGHT_MIN, WEIGHT_MAX = 1.0, 5.0
 ROLES = ("", "progress", "guard")
-WEIGHT_ROLE_TOOL_NOTE = (
-    " Optional fields for weighted training rewards (omit both on standard builds; defaults are `weight=1` and "
-    "empty `role`): `weight` (1 to 5, default 1) sets relative priority only when explicitly authoring "
-    "weighted-reward priorities; `role` (`guard` or `progress`, default empty) overrides the derived role only "
-    "when explicitly needed (`guard` earns no credit and zeroes the weighted reward on failure; `progress` earns "
-    "weighted credit)."
-)
 
 class SubGoal(BaseModel):
     """One named thing the agent can be checked on, shared across every scenario that needs it.

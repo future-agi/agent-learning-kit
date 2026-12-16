@@ -55,7 +55,6 @@ from ..actors import (
 )
 from ..amend import add_rule, bind_in_process, drop_rule, fix_tool, set_modality, widen
 from ..catalogue import (
-    WEIGHT_ROLE_TOOL_NOTE,
     worker_subjects_note,
     CONTRACT_SCHEMA,
     CHECK_RULES,
@@ -3987,8 +3986,7 @@ def world_tools(
         + (
             " `covers_rules` lists the contract rules (by rule_id or exact rule text) this sub-goal grades, "
             "required for every edited or added contract rule that is testable on this channel."
-        )
-        + WEIGHT_ROLE_TOOL_NOTE,
+        ),
         schema(
             {
                 "name": str,
@@ -4000,8 +3998,6 @@ def world_tools(
                 "subject": str,
                 "actor": str,
                 "covers_rules": list,
-                "weight": {"type": "number", "minimum": 1, "maximum": 5},
-                "role": {"type": "string", "enum": ["", "progress", "guard"]},
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],

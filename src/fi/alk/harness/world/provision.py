@@ -28,8 +28,6 @@ from ..catalogue import (
     CHECK_RULES,
     CONTRACT_SCHEMA,
     CRITERIA_RULES,
-    WEIGHT_ROLE_TOOL_NOTE,
-    Catalogue,
     authored_sub_goal,
     normalize_covers_rules,
     worker_subjects_note,
@@ -78,21 +76,16 @@ def _counts(state: dict[str, list[dict]]) -> str:
 
 
 def provision_tools(
-    contract: AgentContract,
-    destination: Path,
-    source: str | Path | None = None,
-    *,
-    catalogue: Catalogue | None = None,
+    contract: AgentContract, destination: Path, source: str | Path | None = None
 ) -> Any:
     """A server exposing the provisioning surface for one agent.
 
     ``source`` is the agent's repository. An in-memory store is reached by importing the
     agent's own loader, so the path its modules live under has to be known here; for a store
-    behind a socket it is unused. ``catalogue`` shares one catalogue object with the caller;
-    without it the catalogue is read from disk.
+    behind a socket it is unused.
     """
     destination.mkdir(parents=True, exist_ok=True)
-    catalogue = catalogue if catalogue is not None else load_catalogue(destination)
+    catalogue = load_catalogue(destination)
 
     # Everything the stage builds up, held here until ``save_environment`` writes it out.
     standing: dict[str, Any] = {
@@ -352,8 +345,7 @@ def provision_tools(
             "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
             "came into. Leave it empty for a sub-goal about the person's task."
         )
-        + worker_subjects_note(contract)
-        + WEIGHT_ROLE_TOOL_NOTE,
+        + worker_subjects_note(contract),
         schema(
             {
                 "name": str,
@@ -365,8 +357,6 @@ def provision_tools(
                 "subject": str,
                 "actor": str,
                 "covers_rules": list,
-                "weight": {"type": "number", "minimum": 1, "maximum": 5},
-                "role": {"type": "string", "enum": ["", "progress", "guard"]},
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
