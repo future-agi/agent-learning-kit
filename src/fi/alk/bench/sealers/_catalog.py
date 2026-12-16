@@ -1810,11 +1810,15 @@ def _seal_retro_env(
         splits = _normalize_split_counts(res["counts"]["splits"])
         # Enumerate test task IDs from sealed runner for blind.json
         runner = RetroSynthesisRunner.from_sealed_release(
-            res["environment_release"], res["suite_release"]
+            res["environment_release"], suite_archive=res["suite_release"]
         )
         try:
             tools_payload = runner.list_tools()
-            test_ids = [t.task_id for t in runner.list_tasks(split="test")]
+            test_ids = [
+                t.task_id
+                for t in runner.list_tasks(split=None)
+                if str(t.split).strip().lower() not in ("train", "rl", "validation", "val", "dev")
+            ]
         finally:
             runner.close()
         return _write_standard_runner_bundle(
