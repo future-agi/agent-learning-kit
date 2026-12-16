@@ -934,16 +934,23 @@ def test_license_allowlist_and_nayana_byo_only_compliance(tmp_path: Path) -> Non
     # fixtures/manifests/data for Nayana or non-commercial (CC-BY-NC) corpus releases!
     repo_root = Path(__file__).resolve().parents[2]
     skip_dirs = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
+    allowed_nayana_code_paths = {
+        (repo_root / "src/fi/alk/harness/corpora/adapters/nayana_ocr.py").resolve(),
+        (repo_root / "src/fi/alk/harness/corpora/prep/nayana.py").resolve(),
+    }
     for path in repo_root.rglob("*nayana*"):
         if any(part in skip_dirs for part in path.parts):
             continue
-        assert path.name == "nayana_ocr.py", f"unexpected Nayana file in repo: {path}"
+        assert path.resolve() in allowed_nayana_code_paths, (
+            f"unexpected Nayana file in repo: {path}"
+        )
 
     # Scan all shipped JSON/YAML/TOML/MD/SQL/Parquet manifests & fixtures for CC-BY-NC corpus data.
     # (Code files implementing the license allowlist itself are excluded.)
     allowed_nc_files = {
         "manifest.py",
         "nayana_ocr.py",
+        "nayana.py",
         "test_track_c_corpora.py",
     }
     for root_dir in (repo_root / "src", repo_root / "tests", repo_root / "fixtures"):

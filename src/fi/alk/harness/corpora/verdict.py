@@ -19,6 +19,8 @@ from typing import Any, Literal
 from ...bench.world_observation import WorldObservation
 from ..terminal_verdict import Decision, Status
 from .latex import canonical_latex, grade_latex, normalize_latex
+from .layout import score_layout
+from .vqa_judge import DescriptiveVqaJudge, JudgeUnavailable
 
 # Seven FLEURS languages written without spaces between words (plan_track_c.md §5).
 CER_LANGUAGES: frozenset[str] = frozenset(
@@ -39,6 +41,10 @@ REWARD_UNITS: tuple[RewardUnit, ...] = ("script", "cer")
 _WHITESPACE_RE = re.compile(r"\s+")
 _LATLON_PAIR_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)")
 DEFAULT_LATLON_PASS_KM = 25.0
+ERROR_WEIGHT = 0.8
+EXACT_WEIGHT = 0.2
+OVERLONG_MIN_CHARS = 1024
+OVERLONG_REF_MULTIPLIER = 4
 
 
 def error_unit_for(
@@ -119,6 +125,30 @@ def normalize_text(text: str, *, case_fold: bool = False) -> str:
     """Unicode NFC + collapse whitespace + strip (``nfc-whitespace.v1``)."""
     out = _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFC", text)).strip()
     return out.casefold() if case_fold else out
+
+
+def normalize_asr_text(text: str, family: str = "transcription") -> str:
+    """Normalize an ASR transcript before scoring (ported from FineEnvs ``06-multilingual/asr``).
+
+    * ``transcription``: Unicode NFKC, replace every Unicode punctuation char (category ``P*``)
+      with a space, casefold, and collapse whitespace.
+    * ``verbatim_transcription``: Unicode NFKC and collapse whitespace ONLY (preserving
+      capitalization, punctuation, and numerals).
+    """
+    out = unicodedata.normalize("NFKC", text)
+    if family == "transcription":
+        out = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in out)
+        out = out.casefold()
+    return " ".join(out.split())
+
+
+def is_overlong(raw_prediction: str, reference: str) -> bool:
+    """Upstream raw-length guard: ``len(raw) > max(1024, 4 * len(reference))``.
+
+    Measured on the **raw** prediction string before normalization or stripping so whitespace
+    padding cannot bypass the guard.
+    """
+    return len(raw_prediction) > max(OVERLONG_MIN_CHARS, OVERLONG_REF_MULTIPLIER * len(reference))
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -329,6 +359,267 @@ def latex_ocr_verifier(record: PredictionRecord) -> Decision:
 latex_ocr_verifier.verifier_id = "latex_ocr_cer.v1"  # type: ignore[attr-defined]
 
 
+def ocr_cer_verifier(record: PredictionRecord) -> Decision:
+    """Graded OCR CER verifier (``0.8 * max(0, 1 - cer) + 0.2 * exact`` + raw overlong guard).
+
+    Used for both ``section_ocr`` and ``page_ocr`` (including Sarvam Indic OCR crops, whose
+    official Sarvam metrics are reported separately and NEVER rewarded).
+    """
+    if record.reference is None or not isinstance(record.reference, str):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    raw_ref = record.reference
+    target = normalize_text(raw_ref)
+    if not target:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    raw_pred = str(record.answer or "")
+    overlong = is_overlong(raw_pred, raw_ref)
+    predicted = normalize_text(raw_pred)
+    cer = _levenshtein(list(predicted), list(target)) / len(target)
+    exact = (predicted == target) and not overlong
+    reward = 0.0 if overlong else ERROR_WEIGHT * max(0.0, 1.0 - cer) + EXACT_WEIGHT * float(exact)
+    return Decision(
+        status=Status.PASSED if exact else Status.FAILED,
+        score=reward,
+    )
+
+
+ocr_cer_verifier.verifier_id = "ocr_cer.v1"  # type: ignore[attr-defined]
+
+
+def asr_verifier(record: PredictionRecord) -> Decision:
+    """Graded ASR verifier for ``transcription``, ``verbatim_transcription``, and ``language_id``.
+
+    Uses ``0.8 * max(0, 1 - err) + 0.2 * exact`` with the raw overlong guard
+    (``len(raw) > max(1024, 4 * len(reference))``), family-specific normalization
+    (:func:`normalize_asr_text`), and script/manifest-aware error unit
+    (:meth:`PredictionRecord.effective_error_unit`).
+    """
+    if record.reference is None or not isinstance(record.reference, str):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    raw_ref = record.reference
+    raw_pred = str(record.answer or "")
+    overlong = is_overlong(raw_pred, raw_ref)
+
+    if record.family == "language_id":
+        if not raw_ref.strip():
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
+        correct = (raw_pred.strip().casefold() == raw_ref.strip().casefold()) and not overlong
+        return Decision(
+            status=Status.PASSED if correct else Status.FAILED,
+            score=1.0 if correct else 0.0,
+        )
+
+    family = record.family if record.family in ("transcription", "verbatim_transcription") else "transcription"
+    ref_norm = normalize_asr_text(raw_ref, family)
+    if not ref_norm:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    pred_norm = normalize_asr_text(raw_pred, family)
+    unit = record.effective_error_unit()
+    is_unspaced = bool(record.language and record.language.strip().lower() in CER_LANGUAGES)
+    if unit == "cer":
+        if is_unspaced:
+            ref_tokens = [c for c in ref_norm if not c.isspace()]
+            pred_tokens = [c for c in pred_norm if not c.isspace()]
+        else:
+            ref_tokens = list(ref_norm)
+            pred_tokens = list(pred_norm)
+    else:
+        ref_tokens = ref_norm.split()
+        pred_tokens = pred_norm.split()
+
+    if not ref_tokens:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    err = _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens)
+    exact = (pred_norm == ref_norm) and not overlong
+    reward = 0.0 if overlong else ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
+    return Decision(
+        status=Status.PASSED if exact else Status.FAILED,
+        score=reward,
+    )
+
+
+asr_verifier.verifier_id = "asr_error_rate.v1"  # type: ignore[attr-defined]
+
+
+def mcq_vqa_verifier(record: PredictionRecord) -> Decision:
+    """Multiple-choice VQA verifier: exact uppercase letter match + raw overlong guard."""
+    if record.reference is None or not isinstance(record.reference, str):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    raw_ref = record.reference.strip()
+    if not raw_ref:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    raw_pred = str(record.answer or "")
+    overlong = is_overlong(raw_pred, raw_ref)
+    exact = (raw_pred.strip() == raw_ref) and not overlong
+    return Decision(
+        status=Status.PASSED if exact else Status.FAILED,
+        score=1.0 if exact else 0.0,
+    )
+
+
+mcq_vqa_verifier.verifier_id = "mcq_vqa.v1"  # type: ignore[attr-defined]
+
+
+def layout_detection_verifier(record: PredictionRecord) -> Decision:
+    """Document layout detection verifier: class-aware mean F1 over IoU ``0.50:0.05:0.95``.
+
+    Unparseable predictions receive ``Decision(status=Status.FAILED, score=0.0)``.
+    Missing or malformed references return ``Status.ERRORED`` (``score=None``).
+    """
+    if record.reference is None:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    width: int | None = None
+    height: int | None = None
+    if record.image_size is not None:
+        width, height = int(record.image_size[0]), int(record.image_size[1])
+    else:
+        pw = record.metadata.get("page_width")
+        ph = record.metadata.get("page_height")
+        if isinstance(pw, int) and isinstance(ph, int):
+            width, height = pw, ph
+    try:
+        reward, metrics = score_layout(
+            str(record.answer or ""),
+            record.reference,
+            width=width,
+            height=height,
+        )
+    except (ValueError, TypeError):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    return Decision(
+        status=Status.PASSED if metrics.get("exact_match") else Status.FAILED,
+        score=reward,
+    )
+
+
+layout_detection_verifier.verifier_id = "layout_detection.v1"  # type: ignore[attr-defined]
+
+
+def descriptive_vqa_verifier(
+    record: PredictionRecord,
+    *,
+    judge: DescriptiveVqaJudge | None = None,
+) -> Decision:
+    """Strict 6-boolean reference-based ``descriptive_vqa`` verifier.
+
+    All 6 schema booleans must pass -> ``Status.PASSED, score=1.0``, else ``Status.FAILED, score=0.0``.
+    Transport, credential, or schema failures (:class:`JudgeUnavailable`) return
+    ``Status.ERRORED, score=None`` per INV-1 (never silently scored as 0).
+    """
+    if record.reference is None or not isinstance(record.reference, str) or not normalize_text(record.reference):
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    active_judge = judge if judge is not None else DescriptiveVqaJudge()
+    question = str(record.metadata.get("question") or record.metadata.get("prompt") or "")
+    try:
+        reward, metrics = active_judge.score(
+            language=str(record.language or "en"),
+            question=question,
+            reference=record.reference,
+            candidate=str(record.answer or ""),
+        )
+    except JudgeUnavailable:
+        return Decision(
+            status=Status.ERRORED,
+            score=None,
+            failure_code="judge_unavailable",
+            failure_detail="the descriptive VQA judge is unavailable",
+        )
+    except (ValueError, TypeError):
+        return Decision(
+            status=Status.ERRORED,
+            score=None,
+            failure_code="verifier_failed",
+            failure_detail="the corpus verifier failed",
+        )
+    passed = bool(metrics.get("judge_accepted"))
+    return Decision(
+        status=Status.PASSED if passed else Status.FAILED,
+        score=reward,
+    )
+
+
+descriptive_vqa_verifier.verifier_id = "descriptive_vqa.v1"  # type: ignore[attr-defined]
+
+
+def make_descriptive_vqa_verifier(judge: DescriptiveVqaJudge) -> Verifier:
+    """Bind a configured :class:`DescriptiveVqaJudge` into a standard :data:`Verifier`."""
+
+    def _bound(record: PredictionRecord) -> Decision:
+        return descriptive_vqa_verifier(record, judge=judge)
+
+    _bound.verifier_id = descriptive_vqa_verifier.verifier_id  # type: ignore[attr-defined]
+    return _bound
+
+
+def multilingual_ocr_verifier(
+    record: PredictionRecord,
+    *,
+    judge: DescriptiveVqaJudge | None = None,
+) -> Decision:
+    """Dispatch multilingual OCR/VQA grading across all 5 canonical upstream families."""
+    if record.family in ("section_ocr", "page_ocr"):
+        return ocr_cer_verifier(record)
+    if record.family == "mcq_vqa":
+        return mcq_vqa_verifier(record)
+    if record.family == "layout_detection":
+        return layout_detection_verifier(record)
+    if record.family == "descriptive_vqa":
+        return descriptive_vqa_verifier(record, judge=judge)
+    return Decision(
+        status=Status.ERRORED,
+        score=None,
+        failure_code="verifier_failed",
+        failure_detail="the corpus verifier failed",
+    )
+
+
+multilingual_ocr_verifier.verifier_id = "multilingual_ocr.v1"  # type: ignore[attr-defined]
+
+
 def verifier_id_of(verifier: Verifier) -> str:
     return str(getattr(verifier, "verifier_id", None) or getattr(verifier, "__name__", "custom"))
 
@@ -336,15 +627,28 @@ def verifier_id_of(verifier: Verifier) -> str:
 __all__ = [
     "CER_LANGUAGES",
     "DEFAULT_LATLON_PASS_KM",
+    "ERROR_WEIGHT",
+    "EXACT_WEIGHT",
+    "OVERLONG_MIN_CHARS",
+    "OVERLONG_REF_MULTIPLIER",
     "REWARD_UNITS",
     "PredictionRecord",
     "RewardUnit",
     "Verifier",
+    "asr_verifier",
+    "descriptive_vqa_verifier",
     "error_unit_for",
     "exact_match",
     "haversine_km",
+    "is_overlong",
     "latex_ocr_verifier",
+    "layout_detection_verifier",
+    "make_descriptive_vqa_verifier",
+    "mcq_vqa_verifier",
+    "multilingual_ocr_verifier",
+    "normalize_asr_text",
     "normalize_text",
+    "ocr_cer_verifier",
     "text_error_rate",
     "verifier_id_of",
 ]
