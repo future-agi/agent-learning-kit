@@ -655,7 +655,7 @@ def test_p0_hosted_scheduler_records_cua_guards_as_diagnostic_evidence(tmp_path:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_e2b_template_supports_surface_desktop() -> None:
+def test_p0_e2b_template_is_unified_with_desktop_certification() -> None:
     repo = Path(__file__).resolve().parents[2]
     script_path = repo / "scripts" / "e2b-template.py"
     spec = importlib.util.spec_from_file_location("e2b_template_mod", script_path)
@@ -664,17 +664,43 @@ def test_p0_e2b_template_supports_surface_desktop() -> None:
     sys.modules["e2b_template_mod"] = mod
     spec.loader.exec_module(mod)
 
-    assert mod.dockerfile_for_surface(repo, "browser") == repo / "Dockerfile.hosted"
-    assert (
-        mod.dockerfile_for_surface(repo, "desktop")
-        == repo / "Dockerfile.hosted.desktop"
-    )
-    desktop_checks = dict(mod._desktop_checks())
-    assert "desktop-runtime-marker" in desktop_checks
-    assert "Xvfb" in desktop_checks["desktop-x11-tools"]
-    assert "xdotool" in desktop_checks["desktop-x11-tools"]
+    assert not (repo / "Dockerfile.hosted.desktop").exists()
+    assert not hasattr(mod, "dockerfile_for_surface")
+
+    catalog = json.loads((repo / "hosted-snapshot" / "catalog.json").read_text(encoding="utf-8"))
+    expected_desktop_labels = {
+        "desktop-runtime-marker",
+        "desktop-x11-tools",
+        "desktop-atspi-dbus",
+        "desktop-app-inventory",
+        "desktop-no-utmp-setgid",
+        "desktop-session-live",
+    }
+    for compose_profile in (False, True):
+        checks = dict(mod._base_checks(catalog, compose_profile=compose_profile))
+        assert expected_desktop_labels.issubset(checks), (
+            f"Missing desktop certification checks for compose_profile={compose_profile}: "
+            f"{sorted(expected_desktop_labels - set(checks))}"
+        )
+        assert "Xvfb" in checks["desktop-x11-tools"]
+        assert "xdotool" in checks["desktop-x11-tools"]
 
     proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--dry-run",
+            "--allow-dirty",
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert f"DOCKERFILE={repo / 'Dockerfile.hosted'}" in proc.stdout
+
+    removed_surface = subprocess.run(
         [
             sys.executable,
             str(script_path),
@@ -688,10 +714,7 @@ def test_p0_e2b_template_supports_surface_desktop() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
-    assert "SURFACE=desktop" in proc.stdout
-    assert "Dockerfile.hosted.desktop" in proc.stdout
-    assert "E2B_TEMPLATE_NAME=alk-hosted-desktop" in proc.stdout
+    assert removed_surface.returncode == 2
 
 
 def test_p0_ci_workflow_runs_cua_browser_and_desktop_xvfb_jobs_without_skips() -> None:

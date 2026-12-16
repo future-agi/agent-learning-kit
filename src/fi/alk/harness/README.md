@@ -57,7 +57,6 @@ Every command in this document is run from the **root of the repo**, not from th
 ```bash
 git clone https://github.com/future-agi/agent-learning-kit
 cd agent-learning-kit
-git checkout feat/environment-generation      # until this branch is merged
 ```
 
 Wherever you cloned it, that directory is the one containing `pyproject.toml`. Check you are in

@@ -40,6 +40,7 @@ from ..environment import (
     save_simulator_prompt,
     validate_simulator_prompt,
 )
+from ..handler_child import source_isolation_active
 from ..tools import schema
 from .handler_child import (
     guarded_builtins,
@@ -223,6 +224,11 @@ def provision_tools(
         ),
     )
     async def write_store_ops(args: dict[str, Any]) -> dict[str, Any]:
+        if source_isolation_active():
+            return _err(
+                "Custom store ops cannot be compiled in-process in an isolated "
+                "authoring session. Use a built-in store engine instead."
+            )
         from .stores.written import register_written
 
         try:

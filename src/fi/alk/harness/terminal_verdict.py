@@ -87,6 +87,8 @@ class Decision:
     # Each task sub-goal's outcome by name: True, False, or None when undecided. An observation for a trainer that
     # wants to shape its own signal; never part of the reward, which stays the one number above.
     sub_goals: Mapping[str, bool | None] | None = None
+    # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
+    operator_detail: str | None = None
 
     @property
     def graded(self) -> bool:
@@ -166,6 +168,18 @@ def off_script_view(
     return view
 
 
+def _unmeasured_details(undecided: Sequence[SubGoalLike]) -> str:
+    """Operator-only diagnostic details for sub-goals whose reason carries the UNMEASURED prefix."""
+    parts: list[str] = []
+    for result in undecided:
+        reason = result.reason or ""
+        if not reason.startswith(UNMEASURED):
+            continue
+        why = reason.removeprefix(UNMEASURED).strip()
+        parts.append(f"{result.name}: {why}" if why else result.name)
+    return "; ".join(parts)
+
+
 def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) -> Decision:
     """Which fault an unsettled task sub-goal is: unreadable evidence, or an undecided judge.
 
@@ -178,16 +192,21 @@ def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) 
         for result in undecided
     )
     names = ", ".join(result.name for result in undecided)
+    details = _unmeasured_details(undecided)
     if unmeasured:
         return Decision(
             status=Status.ERRORED,
             failure_code="evidence_unmeasured",
             failure_detail=f"a sub-goal's evidence could not be read: {names}",
+            operator_detail=f"a sub-goal's evidence could not be read: {details}",
         )
     return Decision(
         status=Status.ERRORED,
         failure_code="judge_undecided",
         failure_detail="a judged sub-goal was not decided",
+        operator_detail=(
+            f"a judged sub-goal was not decided (unmeasured: {details})" if details else None
+        ),
     )
 
 

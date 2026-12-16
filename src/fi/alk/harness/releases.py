@@ -2642,12 +2642,16 @@ def seal_agent_binding(
             load_tools(Path(environment_root))
             if environment_tools is None
             else environment_tools,
+            servers=load_servers(Path(environment_root)),
         )
     return _sealed(binding)  # type: ignore[return-value]
 
 
 def check_tool_routed(
-    binding: AgentBindingV1, environment_tools: Sequence[ToolDefinition]
+    binding: AgentBindingV1,
+    environment_tools: Sequence[ToolDefinition],
+    *,
+    servers: Sequence[AttachedServer] = (),
 ) -> None:
     """Refuse a `tool_routed` binding that breaks §2.4.2, listing every reason, one per line."""
     if problems := binding_problems(
@@ -2656,6 +2660,12 @@ def check_tool_routed(
         fixtures=binding.fixtures,
         aliases=binding.aliases,
         environment_tools=environment_tools,
+        database_reader_tools=frozenset(
+            name
+            for server in servers
+            if server.attach.database_reader is not None
+            for name in server.tool_names()
+        ),
     ):
         raise ReleaseError("binding_invalid", "\n".join(problems))
 
@@ -3457,6 +3467,7 @@ def _compose_benchmark_bundle(
     binding_path: str | Path,
     job_path: str | Path,
     output: Path,
+    interpreter: str = sys.executable,
     source: str | Path | None = None,
 ) -> Any:
     """Verify a sealed public benchmark release pair and compose the v2 bundle for hosted execution."""
@@ -3618,6 +3629,7 @@ def _compose_benchmark_bundle(
     declared = connector == MCP_CLIENT
     http_chat = connector in HTTP_CHAT_CONNECTORS
     over_mcp = hosted or declared
+    provider_import = not (http_chat or over_mcp)
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
         raise ReleaseError(
@@ -3711,6 +3723,47 @@ def _compose_benchmark_bundle(
     agent_tool_names = sorted(tool.name for tool in agent_tools)
     modality = "chat" if connector in CHAT_CONNECTORS else "voice"
 
+    def _benchmark_proxy(
+        *,
+        name: str,
+        capability: str,
+        module: str,
+        container_port: int,
+        health_path: str,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> tuple[list[Any], dict[str, Any], list[Any]]:
+        process = SourceProcess(
+            name=name,
+            working_directory=TOOL_SERVER_DIRECTORY,
+            source_origin="bundle",
+            run_command=[interpreter, "-m", module],
+            environment={
+                "PORT": f"{{{{PORT_{name}}}}}",
+                "ALK_BENCHMARK_PROXY_TARGET_FILE": "{{WORLD_DIR}}/benchmark_world_url.txt",
+                "ALK_BENCHMARK_PROXY_BINDING_FILE": BINDING_FILE,
+                **(dict(extra_env) if extra_env else {}),
+            },
+            started_check=StartedCheck(port=True, timeout_seconds=60),
+            user=ProcessUser.SVC_TOOLS,
+            depends_on=[],
+        )
+        capabilities = {
+            capability: CapabilityV2(
+                protocol=CapabilityProtocol.HTTP,
+                service=name,
+                container_port=container_port,
+                configuration_name=f"{capability.upper()}_URL",
+            )
+        }
+        readiness = [
+            ReadinessProbeV2(
+                capability=capability,
+                path=health_path,
+                timeout_seconds=60,
+            )
+        ]
+        return [process], capabilities, readiness
+
     agent_processes: list[Any] = []
     agent_capabilities: dict[str, Any] = {}
     agent_readiness: list[Any] = []
@@ -3750,40 +3803,26 @@ def _compose_benchmark_bundle(
         agent_processes = [agent_process]
         agent_runtime = code_agent["runtime"]
         if not zero_tool_agent:
-            proxy_processes = [
-                SourceProcess(
-                    name=WORLD_MCP,
-                    working_directory=TOOL_SERVER_DIRECTORY,
-                    source_origin="bundle",
-                    run_command=[
-                        sys.executable,
-                        "-m",
-                        "fi.alk.harness.benchmark_mcp_proxy",
-                    ],
-                    environment={
-                        "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
-                        "ALK_BENCHMARK_PROXY_TARGET_FILE": "{{WORLD_DIR}}/benchmark_world_url.txt",
-                    },
-                    started_check=StartedCheck(port=True, timeout_seconds=60),
-                    user=ProcessUser.SVC_TOOLS,
-                    depends_on=[],
-                )
-            ]
-            proxy_capabilities = {
-                WORLD_MCP_CAPABILITY: CapabilityV2(
-                    protocol=CapabilityProtocol.HTTP,
-                    service=WORLD_MCP,
-                    container_port=8090,
-                    configuration_name=f"{WORLD_MCP_CAPABILITY.upper()}_URL",
-                )
-            }
-            proxy_readiness = [
-                ReadinessProbeV2(
-                    capability=WORLD_MCP_CAPABILITY,
-                    path="/healthz",
-                    timeout_seconds=60,
-                )
-            ]
+            proxy_processes, proxy_capabilities, proxy_readiness = _benchmark_proxy(
+                name=WORLD_MCP,
+                capability=WORLD_MCP_CAPABILITY,
+                module="fi.alk.harness.benchmark_mcp_proxy",
+                container_port=8090,
+                health_path="/healthz",
+            )
+    elif provider_import:
+        proxy_processes, proxy_capabilities, proxy_readiness = _benchmark_proxy(
+            name=TOOL_SERVER,
+            capability=TOOLS_CAPABILITY,
+            module="fi.alk.harness.benchmark_provider_proxy",
+            container_port=8080,
+            health_path="/health",
+            extra_env={
+                "TOOL_PATH": PROVIDER_TOOL_PATH,
+                "EVENT_PATH": PROVIDER_EVENT_PATH,
+                "ALK_BENCHMARK_ACTIVE_CALL_FILE": "{{WORLD_DIR}}/benchmark_active_call.json",
+            },
+        )
 
     suite_name = str(suite_raw.get("name") or env_raw.get("name") or "public_benchmark")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -3842,7 +3881,7 @@ def _compose_benchmark_bundle(
             bundle_runtime = BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.TOOL_TRACE,
-                control_service=agent_processes[0].name,
+                control_service=agent_processes[0].name if agent_processes else None,
             )
         else:
             bundle_runtime = BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL)
@@ -3876,8 +3915,6 @@ def _compose_benchmark_bundle(
                 **(
                     {"provider_connect_only": {"connector": connector}}
                     if http_chat
-                    else {}
-                    if over_mcp
                     else {
                         "provider_import": ProviderImportSpec(
                             type=ProviderType.VAPI
@@ -3895,6 +3932,8 @@ def _compose_benchmark_bundle(
                             profile_cleaning_rule=binding.agent.provider_cleaning_rule,
                         ).model_dump(mode="json")
                     }
+                    if provider_import
+                    else {}
                 ),
                 "public_benchmark": True,
                 "benchmark_id": env_raw.get("benchmark_id"),
@@ -3994,6 +4033,7 @@ def compose_bundle(
             binding_path=binding_path,
             job_path=job_path,
             output=output,
+            interpreter=interpreter,
             source=source,
         )
     environments = [load_environment_release(directories[0])]
@@ -4036,6 +4076,7 @@ def compose_bundle(
     declared = connector == MCP_CLIENT
     http_chat = connector in HTTP_CHAT_CONNECTORS
     over_mcp = hosted or declared
+    provider_import = not (http_chat or over_mcp)
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
         raise ReleaseError(
@@ -4343,8 +4384,6 @@ def compose_bundle(
                 **(
                     {"provider_connect_only": {"connector": connector}}
                     if http_chat
-                    else {}
-                    if over_mcp
                     else {
                         "provider_import": ProviderImportSpec(
                             type=ProviderType.VAPI
@@ -4362,6 +4401,8 @@ def compose_bundle(
                             profile_cleaning_rule=binding.agent.provider_cleaning_rule,
                         ).model_dump(mode="json")
                     }
+                    if provider_import
+                    else {}
                 ),
                 **site_metadata,
                 **(

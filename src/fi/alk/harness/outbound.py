@@ -71,7 +71,7 @@ from pydantic import (
 from fi.simulate.results.futureagi import MAX_TARGET_LATENCY_TURNS
 
 from ..providers.agent import _log_redacted, _redact_text
-from .job import FailureDomain, HarnessStage
+from .job import FailureCause, FailureDomain, HarnessStage
 
 logger = logging.getLogger(__name__)
 
@@ -927,6 +927,7 @@ class TerminalEventFailure(TerminalFailure):
 
     retryable: bool | None = None
     details: dict[str, Any] | None = None
+    cause: FailureCause | None = None
 
 
 class ScenarioCounts(BaseModel):
@@ -2825,7 +2826,7 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
     if "benchmark_verdict" not in draft.model_fields_set:
         body.pop("benchmark_verdict", None)
     if draft.failure is not None:
-        for name in ("retryable", "details"):
+        for name in ("retryable", "details", "cause"):
             if name not in draft.failure.model_fields_set:
                 body["failure"].pop(name, None)
 

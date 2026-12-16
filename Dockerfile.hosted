@@ -14,12 +14,17 @@ ARG DEBIAN_FRONTEND=noninteractive
 # at once for a Chromium security fix.
 ARG PLAYWRIGHT_VERSION=1.65.2
 
+# Desktop CUA (desktop_door.py, desktop_apps.DESKTOP_APPS): binaries only; each session starts its own, never at boot.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       build-essential ca-certificates curl ffmpeg git gnupg iptables libcap2-bin \
       postgresql-16 procps python3-pip python3.12 python3.12-venv \
       redis-server slirp4netns socat uidmap xz-utils \
-    && rm -rf /var/lib/apt/lists/*
+      xvfb openbox x11vnc xauth xdotool scrot x11-utils wmctrl xclip \
+      at-spi2-core python3-gi gir1.2-atspi-2.0 dbus-x11 python3-tk \
+      xterm mousepad pcmanfm fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && command -v Xvfb && command -v xdotool && command -v xauth && command -v x11vnc
 
 COPY --from=node20 /usr/local/bin/node /opt/node20/bin/node
 COPY --from=node20 /usr/local/lib/node_modules/npm /opt/node20/lib/node_modules/npm
@@ -177,7 +182,7 @@ ENV ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template
 # Daytona's direct-image builder can reuse an image when only build-context
 # files change.  Bump this source revision whenever guest code changes so a
 # hosted test cannot silently execute an older installed ALK.
-ARG ALK_HOSTED_SOURCE_REVISION=20261215-bundled-quickstart-examples
+ARG ALK_HOSTED_SOURCE_REVISION=20261215-unified-desktop-runtime
 LABEL io.futureagi.alk-source-revision="${ALK_HOSTED_SOURCE_REVISION}"
 # The build id a reading records (made_by.build_id). It travels with the image, so a template or
 # snapshot made from this image later can't stamp another commit on it. The default above fails
@@ -191,11 +196,15 @@ COPY hosted-snapshot/catalog.json /opt/alk/hosted-snapshot-catalog.json
 # this layer would copy every file of the dependency layer into it.
 # /opt/alk/process-isolation tells the platform this harness can run each customer process as
 # its own OS user (`privilege.py`); a platform starts it with that grant only when it is present.
+# /opt/alk/desktop-runtime marks that the Desktop CUA X11/AT-SPI toolchain is installed.
 RUN --mount=type=cache,target=/root/.cache/uv \
     touch /tmp/alk-install-start \
     && UV_LINK_MODE=copy uv pip install --python /opt/alk-venv/bin/python --no-deps . \
     && find /opt/alk-venv -cnewer /tmp/alk-install-start -exec chmod a-w {} + \
     && install -m 0444 /dev/null /opt/alk/process-isolation \
+    && install -m 0444 /dev/null /opt/alk/desktop-runtime \
+    && printf '%s\n' "${ALK_HOSTED_SOURCE_REVISION}" > /opt/alk/build-id \
+    && chmod 0444 /opt/alk/build-id \
     && chmod -R a-w /opt/alk \
     && rm /tmp/alk-install-start
 
@@ -214,11 +223,13 @@ ENV PATH="/opt/alk-venv/bin:/usr/lib/postgresql/16/bin:/opt/erlang/bin:/opt/rabb
     XDG_RUNTIME_DIR=/run/user/2000 \
     ALK_HANDLER_ISOLATION=namespace
 
-# Defence in depth: lock root's password and strip setuid from interactive elevation tools.
+# Defence in depth: lock root's password, strip setuid from interactive elevation tools,
+# and strip utempter's setgid bit (pulled in by xterm; xterm runs fine without utmp writes).
 RUN passwd -l root \
     && for f in /bin/su /usr/bin/newgrp /usr/bin/chsh /usr/bin/chfn /usr/bin/gpasswd; do \
          if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; \
-       done
+       done \
+    && find /usr/lib -path '*/utempter/utempter' -exec chmod g-s {} +
 
 USER svc-control
 WORKDIR /work

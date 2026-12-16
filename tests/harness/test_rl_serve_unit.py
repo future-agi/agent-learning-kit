@@ -272,7 +272,7 @@ def test_rl_serve_written_on_certify_without_prove(tmp_path: Path, monkeypatch) 
 
     base_validate = certify_helpers._certifying_validate([])
 
-    async def _validate_with_drivable(job, src, out, *, reuse_invariants_only=False):
+    async def _validate_with_drivable(job, src, out, *, reuse_invariants_only=False, provider_metadata=None):
         count = await base_validate(job, src, out)
         return ValidationOutcome(count, drivable)
 
@@ -367,7 +367,7 @@ def test_certify_only_propagates_classifier_bugs_instead_of_misattributing(
 
     base_validate = certify_helpers._certifying_validate([])
 
-    async def _validate_with_drivable(job, src, out, *, reuse_invariants_only=False):
+    async def _validate_with_drivable(job, src, out, *, reuse_invariants_only=False, provider_metadata=None):
         count = await base_validate(job, src, out)
         return ValidationOutcome(count, {"say": None})
 
@@ -418,7 +418,7 @@ def test_write_rl_serve_data_fails_open_with_warning_and_preserves_certify_repor
 
     base_validate = certify_helpers._certifying_validate([])
 
-    async def _validate_with_drivable(job, src, out, *, reuse_invariants_only=False):
+    async def _validate_with_drivable(job, src, out, *, reuse_invariants_only=False, provider_metadata=None):
         count = await base_validate(job, src, out)
         return ValidationOutcome(count, {"say": None})
 

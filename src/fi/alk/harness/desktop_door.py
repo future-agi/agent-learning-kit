@@ -633,7 +633,7 @@ class DesktopSession:
             xvfb_bin = shutil.which("Xvfb")
             if not xvfb_bin:
                 raise FileNotFoundError(
-                    "Xvfb is not installed; run Desktop agents inside Dockerfile.hosted.desktop."
+                    "Xvfb is not installed; run Desktop agents in the hosted image (Dockerfile.hosted)."
                 )
             self.desktop_dir.mkdir(parents=True, exist_ok=True)
             self.workspace_dir.mkdir(parents=True, exist_ok=True)

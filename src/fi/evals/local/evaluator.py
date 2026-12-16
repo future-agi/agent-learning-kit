@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 import time
 import logging
 
-from ..types import BatchRunResult, EvalResult
+from ..types import BatchRunResult, EvalResult, _exception_failure
 from .execution_mode import RoutingMode, can_run_locally
 from .registry import get_registry, LocalMetricRegistry
 
@@ -133,6 +133,7 @@ class LocalEvaluator:
                         name=metric_name,
                         output=None,
                         reason=f"Metric '{metric_name}' cannot run locally",
+                        poll_failure="request_error",
                         runtime=0,
                     )
                 )
@@ -156,6 +157,7 @@ class LocalEvaluator:
                         name=metric_name,
                         output=None,
                         reason=f"Error: {str(e)}",
+                        poll_failure=_exception_failure(e),
                         runtime=0,
                     )
                 )
@@ -467,6 +469,7 @@ class HybridEvaluator:
                             name=metric_name,
                             output=None,
                             reason="No local LLM configured",
+                            poll_failure="request_error",
                             runtime=0,
                         )
                     )
@@ -489,29 +492,65 @@ class HybridEvaluator:
                     )
 
                     runtime = int((time.time() - start_time) * 1000)
-                    result.results.eval_results.append(
-                        EvalResult(
-                            name=metric_name,
-                            output=judge_result.get("score", 0.0),
-                            reason=judge_result.get("reason", ""),
-                            runtime=runtime,
-                            metrics=[{
-                                "name": metric_name,
-                                "value": judge_result.get("score", 0.0),
-                            }],
-                        )
+                    score = judge_result.get("score") if isinstance(judge_result, dict) else None
+                    reason = (
+                        judge_result.get("reason", "")
+                        if isinstance(judge_result, dict)
+                        else ""
                     )
-                    result.executed_locally.add(metric_name)
+                    poll_failure = (
+                        "request_error"
+                        if isinstance(judge_result, dict) and judge_result.get("error")
+                        else "invalid"
+                        if isinstance(judge_result, dict) and judge_result.get("parse_error")
+                        else None
+                    )
+                    if score is None:
+                        error_reason = reason or "Local LLM judge returned no score"
+                        result.errors[metric_name] = error_reason
+                        result.results.eval_results.append(
+                            EvalResult(
+                                name=metric_name,
+                                output=None,
+                                reason=error_reason,
+                                output_type="error",
+                                poll_failure=poll_failure,
+                                runtime=runtime,
+                                status="failed",
+                                error=error_reason,
+                            )
+                        )
+                    else:
+                        result.results.eval_results.append(
+                            EvalResult(
+                                name=metric_name,
+                                output=score,
+                                reason=reason,
+                                output_type="error" if isinstance(judge_result, dict) and judge_result.get("error") else None,
+                                poll_failure=poll_failure,
+                                runtime=runtime,
+                                metrics=[{
+                                    "name": metric_name,
+                                    "value": score,
+                                }],
+                            )
+                        )
+                        result.executed_locally.add(metric_name)
 
                 except Exception as e:
                     runtime = int((time.time() - start_time) * 1000)
+                    error_reason = f"Local LLM error: {str(e)}"
                     result.errors[metric_name] = str(e)
                     result.results.eval_results.append(
                         EvalResult(
                             name=metric_name,
-                            output=0.0,
-                            reason=f"Local LLM error: {str(e)}",
+                            output=None,
+                            reason=error_reason,
+                            output_type="error",
+                            poll_failure=_exception_failure(e),
                             runtime=runtime,
+                            status="failed",
+                            error=error_reason,
                         )
                     )
 
@@ -543,6 +582,8 @@ class HybridEvaluator:
 
         if mode == RoutingMode.LOCAL:
             result = self.evaluate_local_partition([eval_spec])
+            if can_run_locally(template):
+                return result  # LocalEvaluator already enriched these heuristic rows.
         else:
             result = self._evaluate_cloud([eval_spec])
 
@@ -610,6 +651,7 @@ class HybridEvaluator:
                             name=metric_name,
                             output=None,
                             reason="Offline mode - cloud execution disabled",
+                            poll_failure="request_error",
                             runtime=0,
                         )
                     )
@@ -625,6 +667,7 @@ class HybridEvaluator:
                             name=metric_name,
                             output=None,
                             reason="No cloud evaluator configured",
+                            poll_failure="request_error",
                             runtime=0,
                         )
                     )
@@ -650,11 +693,16 @@ class HybridEvaluator:
                         )
 
                         runtime = int((time.time() - start_time) * 1000)
+                        failed = getattr(eval_result, "status", None) == "failed"
+                        reason = getattr(eval_result, "reason", "")
+                        if failed and not reason:
+                            reason = eval_result.error
                         result.results.eval_results.append(
                             EvalResult(
                                 name=metric_name,
                                 output=eval_result.score if hasattr(eval_result, "score") else eval_result.output,
-                                reason=getattr(eval_result, "reason", ""),
+                                reason=reason,
+                                poll_failure="request_error" if failed else None,
                                 runtime=runtime,
                                 metrics=[{
                                     "name": metric_name,
@@ -672,6 +720,7 @@ class HybridEvaluator:
                                 name=metric_name,
                                 output=None,
                                 reason=f"Cloud evaluation error: {e}",
+                                poll_failure=_exception_failure(e),
                                 runtime=runtime,
                             )
                         )
