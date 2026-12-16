@@ -197,6 +197,7 @@ nli = [
 ]
 notebook = [
     { name = "ipykernel" },
+    { name = "jupyter-client" },
     { name = "nbformat" },
 ]
 pipecat = [
@@ -205,6 +206,9 @@ pipecat = [
 ]
 port-envs = [
     { name = "defusedxml" },
+    { name = "ipykernel" },
+    { name = "jupyter-client" },
+    { name = "nbformat" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pillow" },
@@ -271,9 +275,12 @@ requires-dist = [
     { name = "google-adk", specifier = ">=2.7.1,<2.8" },
     { name = "httpx", specifier = ">=0.24.0" },
     { name = "ipykernel", marker = "extra == 'notebook'", specifier = ">=6" },
+    { name = "ipykernel", marker = "extra == 'port-envs'", specifier = ">=6" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jmespath", specifier = ">=1.1.0" },
     { name = "jsonschema", specifier = ">=4.25.1,<5" },
+    { name = "jupyter-client", marker = "extra == 'notebook'", specifier = ">=8" },
+    { name = "jupyter-client", marker = "extra == 'port-envs'", specifier = ">=8" },
     { name = "langchain-core", marker = "extra == 'langchain'", specifier = ">=1.4.6,<2" },
     { name = "langgraph", marker = "extra == 'langchain'", specifier = ">=1.2.4,<2" },
     { name = "langgraph-checkpoint-sqlite", marker = "extra == 'langchain'", specifier = ">=3.1.0" },
@@ -287,6 +294,7 @@ requires-dist = [
     { name = "livekit-plugins-elevenlabs", marker = "extra == 'trinity'", specifier = ">=1.8.3,<2" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.27,<2" },
     { name = "nbformat", marker = "extra == 'notebook'", specifier = ">=5" },
+    { name = "nbformat", marker = "extra == 'port-envs'", specifier = ">=5" },
     { name = "nltk", specifier = ">=3.9.0" },
     { name = "numpy", specifier = ">=1.26.4" },
     { name = "numpy", marker = "extra == 'corpora'", specifier = ">=1.26.4" },
