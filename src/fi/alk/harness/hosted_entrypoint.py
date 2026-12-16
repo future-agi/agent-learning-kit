@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from pydantic import ValidationError
 
@@ -357,6 +357,7 @@ def peek_secret_values_for_purpose(
 def require_deferred_agent_settings(
     manifest: EnvironmentBundleV2, target_values: dict[str, str]
 ) -> None:
+    from .credentials import release_overridden_model_provider_names
     from .secrets import process_secret_environment_names, target_provider_environment
 
     required = manifest.metadata.get("deferred_agent_settings", [])
@@ -366,6 +367,16 @@ def require_deferred_agent_settings(
         if value.strip()
     )
     missing = sorted(set(required) - supplied)
+    deferred_model = manifest.metadata.get("deferred_agent_model")
+    if missing and isinstance(deferred_model, Mapping):
+        raw_setting = deferred_model.get("setting")
+        raw_provider = deferred_model.get("provider")
+        missing = release_overridden_model_provider_names(
+            missing,
+            customer_supplied=supplied,
+            model_setting=raw_setting if isinstance(raw_setting, str) else "",
+            model_provider=raw_provider if isinstance(raw_provider, str) else "",
+        )
     if missing:
         raise PreflightError("target_runtime_configuration_missing", ", ".join(missing))
 
