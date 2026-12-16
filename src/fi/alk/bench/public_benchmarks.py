@@ -3240,6 +3240,73 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             runner_kind="stateful_game",
             world_runtime="stateful_game_world",
         ),
+        # --- Runner 10: Scott Wu Card-Arithmetic Math ---
+        BenchmarkSpec(
+            id="scott-wu-math",
+            name="Scott Wu Math",
+            family="card-arithmetic",
+            domain="card_arithmetic",
+            modality="text",
+            agent_type="reasoning_agent",
+            description=(
+                "Mental card-arithmetic benchmark across four levels (24, three-digit, "
+                "year, four-digit): use every dealt card exactly once with + - * / and "
+                "parentheses under exact rational arithmetic. All 3,839 deals (3,639 "
+                "train / 200 test) are deterministically backed and solver-verified; "
+                "two upstream duplicate-value test pairs (test-24-0008/0023 and "
+                "test-24-0011/0013) are preserved for leaderboard comparability."
+            ),
+            upstream="github.com/FineEnvs/FineEnvs/tree/main/08-math-environments/scott-wu-math",
+            upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/08-math-environments/scott-wu-math",
+            license="Apache-2.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (pinned default)",
+                    release_prefix="scott-wu-math-v1",
+                    released_at="2026-01-01",
+                ),
+            ),
+            grader_kind="card_expression_verifier",
+            grader_label="Exact Rational Card Expression Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=3839,
+            default_splits=BenchmarkSplits(train=3639, test=200),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            default_runtime_config={"max_turns": 4, "timeout_seconds": 60},
+            upstream_runtime_config={"max_turns": 4, "timeout_seconds": 60},
+            known_failure_task="test-24-0000",
+            reference_tasks=(
+                "test-24-0000",
+                "test-three-digit-0000",
+                "test-year-0000",
+                "test-four-digit-0000",
+            ),
+            subset_presets=(
+                SubsetPreset(
+                    id="scott-wu-40",
+                    label="40-task quick subset",
+                    size=40,
+                    splits=BenchmarkSplits(train=20, test=20),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=(
+                "ast_whitelist_expression_parse",
+                "exact_fraction_evaluation",
+                "card_multiset_once_check",
+            ),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="reasoning_math",
+            runner_kind="card_arithmetic",
+            world_runtime="card_arithmetic_world",
+        ),
     )
     return {spec.id: spec for spec in specs}
 
@@ -5097,6 +5164,18 @@ def _resolve_locally_backed_task_count(
             return 0
         try:
             return len(runner.list_tasks())
+        finally:
+            runner.close()
+
+    if spec.runner_kind == "card_arithmetic":
+        from .runners.card_arithmetic import CardArithmeticRunner
+
+        try:
+            runner = CardArithmeticRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks(split=None))
         finally:
             runner.close()
 
