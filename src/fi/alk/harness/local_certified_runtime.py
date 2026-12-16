@@ -26,6 +26,7 @@ from .bundle_v2 import load_bundle_v2
 from .call_runner import CallRunnerContext
 from .hosted_entrypoint import (
     ProcessWorldFactory,
+    _composed_from_release,
     _default_build_call_runner,
     job_secret_purposes,
     peek_target_provider_secret_values,
@@ -271,6 +272,7 @@ async def run_frozen_bundle(
             outbound=sink,
             job_seed=job.seed or 0,
             require_tool_workflow=job.require_tool_workflow,
+            pinned_clock=_composed_from_release(active_bundle),
         )
         result = await scheduler.run(scenarios)
         summary = {

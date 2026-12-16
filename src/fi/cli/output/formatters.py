@@ -3,10 +3,13 @@
 import csv
 import io
 import json
-from typing import Optional
+from typing import Iterator, Optional
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
+
+from fi.cli.utils.console import html_safe, terminal_safe
 
 
 def format_results(
@@ -41,7 +44,10 @@ def format_results(
         text = _to_json(results)
 
     if output_path:
-        with open(output_path, "w") as f:
+        # The CSV writer already ends rows with CRLF; newline="" stops text mode
+        # turning that into CR CR LF on Windows.
+        newline = "" if fmt == "csv" else None
+        with open(output_path, "w", encoding="utf-8", newline=newline) as f:
             f.write(text)
 
     return text
@@ -56,10 +62,10 @@ def _print_table(results, console: Console) -> None:
 
     for r in results:
         table.add_row(
-            r.name,
-            str(r.output) if r.output is not None else "-",
-            (r.reason or "-")[:80],
-            str(r.runtime),
+            Text(terminal_safe(r.name, multiline=False)),
+            Text(terminal_safe(r.output) if r.output is not None else "-"),
+            Text(terminal_safe((r.reason or "-")[:80])),
+            Text(terminal_safe(r.runtime, multiline=False)),
         )
 
     console.print(table)
@@ -77,12 +83,24 @@ def _to_json(results) -> str:
     return json.dumps(rows, indent=2, default=str)
 
 
+def csv_safe_row(*cells: object) -> Iterator[object]:
+    """Mark formula-like text as literal without changing numeric cells or blanks."""
+    for cell in cells:
+        if isinstance(cell, str) and (
+            cell.startswith(("\t", "\r", "\n"))
+            or cell.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+        ):
+            yield "'" + cell
+        else:
+            yield cell
+
+
 def _to_csv(results) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["name", "output", "reason", "runtime"])
     for r in results:
-        writer.writerow([r.name, r.output, r.reason, r.runtime])
+        writer.writerow(csv_safe_row(r.name, r.output, r.reason, r.runtime))
     return buf.getvalue()
 
 
@@ -90,11 +108,11 @@ def _to_html(results) -> str:
     rows_html = ""
     for r in results:
         rows_html += (
-            f"<tr><td>{r.name}</td><td>{r.output}</td>"
-            f"<td>{r.reason or ''}</td><td>{r.runtime}</td></tr>\n"
+            f"<tr><td>{html_safe(r.name)}</td><td>{html_safe(r.output)}</td>"
+            f"<td>{html_safe(r.reason or '')}</td><td>{html_safe(r.runtime)}</td></tr>\n"
         )
     return f"""<!DOCTYPE html>
-<html><head><title>Evaluation Results</title>
+<html><head><meta charset="utf-8"><title>Evaluation Results</title>
 <style>
   body {{ font-family: sans-serif; margin: 2rem; }}
   table {{ border-collapse: collapse; width: 100%; }}

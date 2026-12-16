@@ -79,17 +79,17 @@ def _typed(exc: BaseException) -> tuple[str, str, str | None, str] | None:
     return found.groups() if found else None  # type: ignore[return-value]
 
 
-def _diagnostic_codes(exc: BaseException) -> set[str]:
-    """The codes of the structured diagnostics the failure carries, nearest first."""
+def _diagnostic_codes(exc: BaseException) -> tuple[str, ...]:
+    """The codes of the structured diagnostics the failure carries, nearest first, in order."""
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         diagnostics = getattr(current, "diagnostics", None) or ()
         if diagnostics:
-            return {str(getattr(item, "code", "")) for item in diagnostics}
+            return tuple(str(getattr(item, "code", "")) for item in diagnostics)
         current = current.__cause__ or current.__context__
-    return set()
+    return ()
 
 
 def _own_text(exc: BaseException) -> str:
@@ -135,12 +135,26 @@ def record(
             }
         else:
             line = " ".join(redact_outbound_text(_own_text(exc)).split())
+            diag_codes = _diagnostic_codes(exc)
+            if typed:
+                code: str | None = typed[1]
+            else:
+                first_diag = next(
+                    (item.strip() for item in diag_codes if item.strip()), None
+                )
+                cause = getattr(exc, "cause", None)
+                cause_value = getattr(cause, "value", None)
+                code = first_diag or (
+                    cause_value
+                    if isinstance(cause_value, str) and cause_value
+                    else None
+                )
             body = {
                 "schema_version": SCHEMA_VERSION,
-                "domain": _domain(phase, typed, _diagnostic_codes(exc)),
+                "domain": _domain(phase, typed, set(diag_codes)),
                 "phase": phase,
                 "stage": typed[0] if typed else None,
-                "code": typed[1] if typed else None,
+                "code": code,
                 "process": typed[2] if typed else None,
                 "message": line[:_MESSAGE_CHARS],
             }

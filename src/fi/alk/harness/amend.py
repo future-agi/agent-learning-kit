@@ -28,11 +28,13 @@ from .contract import (
     CONTRACT_FILE,
     AgentContract,
     AmendmentRecord,
+    _credential_problems,
     RecordRefusal,
     RuleSource,
     ToolEntry,
     rule_id,
     known_modalities,
+    saved_contract,
     validate_contract,
     write_contract,
 )
@@ -103,7 +105,7 @@ def widen(
         f"{tool_name}.{argument} widened by {', '.join(fresh)}: {why.strip()}"
     )
 
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         spec.arg_values[argument] = current
         contract.amendments.pop()
@@ -194,7 +196,7 @@ def add_rule(
         contract.hard_constraints.remove(current)
     contract.hard_constraints.append(rule)
     contract.amendments.append(f"rule added — {rule}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         contract.hard_constraints.pop()
         contract.amendments.pop()
@@ -245,6 +247,8 @@ def add_rule(
 
 def _link(contract: AgentContract, destination: Path, removed: AmendmentRecord, rule: str) -> tuple[bool, str]:
     """Record that `rule`, already among the rules, replaced the removed one."""
+    if problems := _credential_problems(contract, saved_contract(destination)):
+        return False, "not linked: " + " ".join(problems)
     new_id = rule_id(rule)
     removed.replaced_by = new_id
     added = next(
@@ -350,7 +354,7 @@ def set_modality(
     was = contract.modality
     contract.modality = named
     contract.amendments.append(f"modality {was} -> {named}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         contract.modality = was
         contract.amendments.pop()
@@ -417,6 +421,8 @@ def drop_rule(
             "are listed for review), or `orphan: true` when the agent really no longer has it (those cases must then "
             "be rewritten or dropped)."
         )
+    if problems := _credential_problems(contract, saved_contract(destination)):
+        return False, "not removed: " + " ".join(problems)
     contract.hard_constraints.remove(match)
     contract.amendments.append(f"rule removed — {match}: {why.strip()}")
     contract.amendment_records.append(AmendmentRecord(kind="rule", key=rule_id(match), action="removed", text=match))
@@ -469,7 +475,7 @@ def fix_tool(
         contract.tools.remove(spec)
         drop_tool_references(contract)
         contract.amendments.append(f"tool removed — {tool_name}: {why.strip()}")
-        problems = validate_contract(contract)
+        problems = validate_contract(contract, saved=saved_contract(destination))
         if problems:
             for field in ("tools", "tool_entrypoints", "dependencies", "amendments"):
                 setattr(contract, field, getattr(before, field))
@@ -534,7 +540,7 @@ def fix_tool(
         )
 
     contract.amendments.append(f"tool corrected — {tool_name}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         return False, "the amended contract would not be valid: " + "; ".join(problems)
     contract.amendment_records.append(AmendmentRecord(kind="tool", key=tool_name, action="changed"))
@@ -600,13 +606,17 @@ def set_worker_tools(
     if held == was_tools and set(allowed) == set(was_allowed):
         return False, f"{worker} may already use {', '.join(wanted)}"
     found.tools, found.allowed_tools = held, allowed
-    contract.amendments.append(f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}")
-    problems = validate_contract(contract)
+    contract.amendments.append(
+        f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}"
+    )
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         found.tools, found.allowed_tools = was_tools, was_allowed
         contract.amendments.pop()
         return False, "the amended contract would not be valid: " + "; ".join(problems)
-    contract.amendment_records.append(AmendmentRecord(kind="worker", key=worker, action="changed"))
+    contract.amendment_records.append(
+        AmendmentRecord(kind="worker", key=worker, action="changed")
+    )
     _persist(contract, destination)
     refused = sorted(set(held) - set(wanted))
     return True, (

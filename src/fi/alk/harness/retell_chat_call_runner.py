@@ -54,6 +54,7 @@ from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario,
 from .run.conversation import Transcript
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
+from .scenario_clock import dated_document
 from .usage import simulator_funding
 
 logger = logging.getLogger(__name__)
@@ -371,10 +372,10 @@ class RetellChatCallRunner:
         if call_execution_id:
             bound = {**bound, "call_execution_id": call_execution_id}
         # A request-bound world's tool server runs the agent's calls and traces them as the
-        # environment's own tools; that trace, not the names Retell reports, is what checks read.
-        # Only a release bundle binds requests, and its seam is the tool trace, so the binding
-        # decides.
-        traced = binding is not None
+        # environment's own tools when backed by PostgreSQL; that trace, not the names Retell
+        # reports, is what checks read. Public benchmark worlds bind via an active-call file and
+        # record tool calls inside the per-trial benchmark world server instead.
+        traced = binding is not None and binding.dsn is not None
         if traced:
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:
@@ -399,6 +400,9 @@ class RetellChatCallRunner:
             self._context.bundle_dir,
             getattr(scenario, "source_scenario_key", None) or scenario.scenario_key,
         )
+        # What the caller is told moves with the world when the scheduler moved this trial.
+        metadata = getattr(self._context.job, "metadata", None)
+        document = dated_document(document, metadata, scenario.scenario_key)
         conversation_scenario = _conversation_scenario(document)
         target_world = tool_world(
             self._context.bundle_dir,

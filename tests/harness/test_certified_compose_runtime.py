@@ -203,8 +203,8 @@ def test_lifecycle_two_worlds_reset_and_cleanup(tmp_path, monkeypatch, locked_im
             return json.dumps({"services": {}})
         if args[0] == "port":
             return "127.0.0.1:18000\n"
-        if args[0] == "ps":
-            return "chat\ncache\n"
+        if args == ("ps", "--all", "--format", "json"):
+            return json.dumps([{"Service": name, "State": "running"} for name in document["services"]])
         return ""
 
     monkeypatch.setattr(provider, "_command", command)
@@ -238,6 +238,69 @@ def test_lifecycle_two_worlds_reset_and_cleanup(tmp_path, monkeypatch, locked_im
                    for images in started_images)
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def seeded_world(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness.process_runtime import EnvironmentRuntime
+
+    provider = CertifiedComposeRuntimeProvider(socket_path=tmp_path / "socket")
+    provider._document = {"services": {
+        "app": {"depends_on": {"seed": {"condition": "service_completed_successfully"}}},
+        "seed": {},
+    }}
+    runtime = EnvironmentRuntime(runtime_id="test", world_index=0, bundle_digest="test", state=RuntimeState.READY)
+    directory = tmp_path / "world"
+    directory.mkdir()
+    bundle = SimpleNamespace(readiness=[])
+    provider._worlds[0] = runtime, directory, bundle
+    monkeypatch.setattr(provider, "provision", AsyncMock(return_value=[runtime]))
+    rows = [{"Service": "app", "State": "running"}, {"Service": "seed", "State": "exited", "ExitCode": 0}]
+
+    def command(directory, project, *args, **kwargs):
+        if args == ("ps", "--status", "running", "--services"):
+            return "app\n"
+        assert args == ("ps", "--all", "--format", "json")
+        return "\n".join(json.dumps(row) for row in rows)
+
+    monkeypatch.setattr(provider, "_command", command)
+    return provider, runtime, bundle, rows
+
+
+def test_completed_seed_world_is_healthy_and_leased(tmp_path, seeded_world):
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness.hosted_scheduler import WorldPool
+
+    provider, runtime, bundle, _ = seeded_world
+
+    async def run():
+        pool = WorldPool(
+            provider, bundle=bundle, source=tmp_path, bundle_dir=tmp_path,
+            work_directory=tmp_path, instances=1,
+        )
+        pool.mark_unhealthy = AsyncMock(wraps=pool.mark_unhealthy)
+        await pool.start()
+        try:
+            assert await provider.healthy(runtime, work_directory=tmp_path)
+            assert await pool.lease() == (0, runtime)
+            pool.mark_unhealthy.assert_not_awaited()
+            await pool.release(0)
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("service,exit_code", [("app", 0), ("seed", 1), ("seed", None)])
+def test_health_requires_a_successful_exit_from_a_declared_one_shot(tmp_path, seeded_world, service, exit_code):
+    provider, runtime, _, rows = seeded_world
+    row = next(row for row in rows if row["Service"] == service)
+    row.update(State="exited", ExitCode=exit_code)
+    assert not asyncio.run(provider.healthy(runtime, work_directory=tmp_path))
+    assert runtime.state is RuntimeState.UNHEALTHY
 
 
 def test_command_does_not_inherit_controller_secrets_and_redacts_logs(

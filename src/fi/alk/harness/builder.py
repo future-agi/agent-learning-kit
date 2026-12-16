@@ -469,7 +469,13 @@ def suite_server(
 
         from .amend import _persist
         from .backends.files import secret_text
-        from .contract import AmendmentRecord, ToolEntry, ToolSpec, validate_contract
+        from .contract import (
+            AmendmentRecord,
+            ToolEntry,
+            ToolSpec,
+            validate_contract,
+            saved_contract,
+        )
         from .runtime_selection import PathLookupsSpent, path_lookup_budget
         from .source_folder import agent_scope, in_agent_scope
         from .tool_certification import unseamed_tool_problems
@@ -569,20 +575,34 @@ def suite_server(
         old_entries = contract.tool_entrypoints
         contract.tools.append(spec)
         contract.tool_entrypoints = entries
-        contract.amendments.append(f"{name} added from {args['evidence_file']}: {args['why']}")
-        problems = validate_contract(contract)
+        contract.amendments.append(
+            f"{name} added from {args['evidence_file']}: {args['why']}"
+        )
+        problems = validate_contract(contract, saved=saved_contract(out))
         if problems:
             contract.tools.pop()
             contract.tool_entrypoints = old_entries
             contract.amendments.pop()
             return _err("the contract would not be valid: " + "; ".join(problems))
-        contract.amendment_records.append(AmendmentRecord(kind="tool", key=name, action="added"))
+        contract.amendment_records.append(
+            AmendmentRecord(kind="tool", key=name, action="added")
+        )
         _persist(contract, out)
-        return _ok(f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes.")
+        return _ok(
+            f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes."
+        )
 
     return tool_server(
         name="suite",
-        tools=[drop_scenarios, prove_scenarios, scenario_status, check_health, impact_of, change_world, declare_tool],
+        tools=[
+            drop_scenarios,
+            prove_scenarios,
+            scenario_status,
+            check_health,
+            impact_of,
+            change_world,
+            declare_tool,
+        ],
     )
 
 
@@ -927,6 +947,7 @@ def open_for_building(
             source_root=str(source.workdir() if source is not None else ""),
             deferred_runtime=True,
             external_runtime=getattr(source, "kind", "") == "provider",
+            isolate_source=True,
         )
     servers: dict[str, ToolServer] = {
         **work.spec.servers,

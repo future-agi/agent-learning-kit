@@ -152,7 +152,7 @@ from .call_actor import (
 )
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
+from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
 from .isolated_process import run_json_worker
 from . import user_files
 from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
@@ -166,6 +166,7 @@ from .usage import (
     simulator_funding,
 )
 from .scenario import DEFAULT_VOICEMAIL_STYLE, voicemail_enabled
+from .scenario_clock import dated_document, record_date_shift
 from .voicemail_audio import clip_for
 from .simulation_worker_events import CREWAI_SCOPE, crewai_withheld
 from .simulator_voice import (
@@ -1059,13 +1060,15 @@ _EDITABLE_PERSONA_FIELDS = (
 
 
 def _with_scenario_edits(
-    document: dict[str, Any], metadata: object, scenario_key: str
+    document: dict[str, Any], metadata: object, scenario_key: str, trial_key: str = ""
 ) -> dict[str, Any]:
-    """The sealed document with the platform's current edits for this scenario laid over it."""
+    """The sealed document with the platform's current edits for this scenario laid over
+    it, and its dates moved as noted for this trial (`trial_key`, its execution key)."""
+    dated_key = trial_key or scenario_key
     edits = metadata.get("scenario_edits") if isinstance(metadata, Mapping) else None
     edit = edits.get(scenario_key) if isinstance(edits, Mapping) else None
     if not isinstance(edit, Mapping):
-        return document
+        return dated_document(document, metadata, dated_key)
     merged = dict(document)
     merged.update({field: edit[field] for field in _EDITABLE_FIELDS if field in edit})
     persona = edit.get("persona")
@@ -1074,7 +1077,8 @@ def _with_scenario_edits(
             **(merged.get("persona") if isinstance(merged.get("persona"), dict) else {}),
             **{key: persona[key] for key in _EDITABLE_PERSONA_FIELDS if key in persona},
         }
-    return merged
+    # What the caller is told moves as the scheduler noted for this trial.
+    return dated_document(merged, metadata, dated_key)
 
 
 # --- deterministic room naming (asserted verbatim by tests/harness/test_call_runner.py). WHY this
@@ -1177,7 +1181,11 @@ def _build_spec(
     provider_agent: simulate.AgentDefinition | None = None
     if connector == "vapi":
         if not provider_target_id:
-            raise ValueError("vapi_target_id_unavailable")
+            raise CallAborted(
+                "vapi_target_id_unavailable: connector is vapi but no assistant_id or "
+                "provider clone id is configured",
+                code="vapi_target_id_unavailable",
+            )
         provider_agent = simulate.AgentDefinition(
             name="harness-vapi-target",
             system_prompt=str(
@@ -1550,7 +1558,7 @@ def _clear_tool_trace_calls(
 
 @dataclass(frozen=True)
 class _RequestBinding:
-    dsn: str
+    dsn: str | None
     token: str
     call_execution_id: str | None = None
 
@@ -1645,27 +1653,45 @@ def _bind_call(
         return None
     secret = runtime.metadata.get(request_binding.SECRET_METADATA_KEY)
     endpoint = _find_postgres_endpoint(runtime)
-    if not isinstance(secret, str) or not secret or endpoint is None:
+    raw_active_file = runtime.metadata.get("benchmark_active_call_file")
+    active_file = (
+        raw_active_file.strip()
+        if isinstance(raw_active_file, str) and raw_active_file.strip()
+        else None
+    )
+    if (
+        not isinstance(secret, str)
+        or not secret
+        or (endpoint is None and active_file is None)
+    ):
         raise CallAborted(
-            "request_binding_unavailable: the world has no clone secret or no PostgreSQL store"
+            "request_binding_unavailable: the world has no clone secret or no active-call store"
         )
     token = request_binding.new_token()
     try:
-        request_binding.register_active_call(
-            endpoint.address, token=token, secret=secret, scenario_key=scenario_key
-        )
+        if endpoint is not None:
+            request_binding.register_active_call(
+                endpoint.address, token=token, secret=secret, scenario_key=scenario_key
+            )
+        else:
+            assert active_file is not None
+            request_binding.register_active_call_file(
+                active_file, token=token, secret=secret, scenario_key=scenario_key
+            )
     except Exception as exc:  # noqa: BLE001 - str(exc) can carry the world DSN
         raise CallAborted(
             f"request_binding_register_failed: {type(exc).__name__}"
         ) from None
     return _RequestBinding(
-        dsn=endpoint.address,
+        dsn=endpoint.address if endpoint is not None else None,
         token=token,
         call_execution_id=_clean_call_execution_id(call_execution_id),
     )
 
 
 def _stray_calls(binding: _RequestBinding, scenario_key: str) -> dict[str, Any]:
+    if binding.dsn is None:
+        return {"count": None, "error": "unrecorded"}
     try:
         rows = request_binding.read_stray_calls(binding.dsn)
     except Exception as exc:  # noqa: BLE001 - str(exc) can carry the world DSN
@@ -2073,10 +2099,13 @@ def _unique_worker_names(workers: Sequence[Any]) -> dict[str, str]:
     }
 
 
-def contract_worker_names(bundle_dir: Any) -> dict[str, str]:
-    """Each contract worker's id and the name its framework gives it, from the sealed contract, where the name is the
-    worker's alone (`_unique_worker_names`)."""
-    return _unique_worker_names(_contract_workers(bundle_dir))
+def contract_worker_names(bundle_dir: Any, *, include_unlabelled: bool = False) -> dict[str, str]:
+    """Map worker ids to unique display names. Pairing can also use ids that have no unique name."""
+    workers = _contract_workers(bundle_dir)
+    names = _unique_worker_names(workers)
+    if include_unlabelled:
+        return {str(one["id"]): names.get(str(one["id"]), "") for one in workers}
+    return names
 
 
 def _shared_names(names: Iterable[str]) -> set[str]:
@@ -2125,9 +2154,11 @@ def collect_seam_calls(
         found: list[Call] = []
         if seam is EvidenceSeam.HTTP_TOOL:
             found = list(_collect_http_tool_calls(runtime))
-        elif seam is EvidenceSeam.TOOL_TRACE:
-            # The bundle's seed creates the table, so a missing one is a failed capture too. The file's span lines
-            # still count when the database cannot be read.
+        elif seam is EvidenceSeam.TOOL_TRACE and (
+            runtime.metadata.get("observation_mode") != "native" or _find_postgres_endpoint(runtime) is not None
+        ):
+            # A native world without a database reports calls in the agent's responses.
+            # When a database is expected, its trace table must be readable.
             try:
                 found = list(
                     collect_tool_trace_calls(
@@ -2146,7 +2177,7 @@ def collect_seam_calls(
         # span and the door row of one call are read as one worker's call, not two calls.
         if call.worker_id and not call.worker_label and (worker_names or {}).get(call.worker_id):
             call.worker_label = (worker_names or {})[call.worker_id]
-    merged = _join_spans(calls, from_spans, runtime, written)
+    merged = _join_spans(calls, from_spans, runtime, written, worker_names)
     if isinstance(unread, _TraceFileReadFailed):
         unread.calls = merged
         raise unread
@@ -2499,7 +2530,7 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         fixed, chosen = fixed_fields(solution, action), chosen_fields(solution, action)
         tool = own_tool(first) or str(first.get("name") or "")
         # Only a tool the route does not end with: its last part alone would match `crm.update` for `ticket.update`.
-        if tool != action.rsplit(".", 1)[-1]:
+        if tool and tool != action.rsplit(".", 1)[-1]:
             fixed |= fixed_fields(solution, tool)
             chosen |= chosen_fields(solution, tool)
         for later_index in range(index + 1, len(rows)):
@@ -4114,15 +4145,19 @@ def _with_span_calls(
 
 
 def _join_spans(
-    calls: list[Call], from_spans: list[Call], runtime: EnvironmentRuntime, written: list[Call]
+    calls: list[Call],
+    from_spans: list[Call],
+    runtime: EnvironmentRuntime,
+    written: list[Call],
+    worker_names: Mapping[str, str] | None = None,
 ) -> tuple[Call, ...]:
     """The one place span lines join the calls, for every runner (`collect_seam_calls`). Where the build switched
     spans on with ``SPANS_INTO_AN_EMPTY_LIST``, a span is a call only when no other source recorded a graded call."""
     if _spans_into_an_empty_list(runtime):
         from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if from_spans and graded_calls(calls):
-            return _lend_only(calls, from_spans, lambda _span: True)
-    return _merge_beside_observer(calls, from_spans, written)
+            return _lend_only(calls, from_spans, lambda _span: True, worker_names=worker_names)
+    return _merge_beside_observer(calls, from_spans, written, worker_names=worker_names)
 
 
 def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
@@ -4437,13 +4472,18 @@ def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any]
     )
 
 
-def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: list[Call]) -> tuple[Call, ...]:
+def _merge_beside_observer(
+    calls: list[Call],
+    from_spans: list[Call],
+    written: list[Call],
+    worker_names: Mapping[str, str] | None = None,
+) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
     that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
     if _observed_by_crewai(written):
         if _as_before(from_spans):
-            return _lend_only(calls, from_spans, _lends_beside_observer)
+            return _lend_only(calls, from_spans, _lends_beside_observer, worker_names=worker_names)
         # As each ended, so that what a span is joined with does not depend on the file's order.
         from_spans = sorted(from_spans, key=_when_ended)
         calls = sorted(calls, key=_when_ended) if calls is written else calls
@@ -4452,8 +4492,10 @@ def _merge_beside_observer(calls: list[Call], from_spans: list[Call], written: l
         listed = [
             call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in left_out
         ]
-        return _lend_only(calls, from_spans, _lends_beside_observer, unlisted, listed)
-    return _merge_span_calls(calls, from_spans)
+        return _lend_only(
+            calls, from_spans, _lends_beside_observer, unlisted, listed, worker_names=worker_names
+        )
+    return _merge_span_calls(calls, from_spans, worker_names)
 
 
 class _Nested(str):
@@ -4614,6 +4656,7 @@ def _lend_only(
     lends_only: Callable[[Call], bool],
     unlisted: Sequence[Call] = (),
     listed: Sequence[Call] = (),
+    worker_names: Mapping[str, str] | None = None,
 ) -> tuple[Call, ...]:
     """The calls with what their spans lend, and no call that only a span of those that ``lends_only`` saw, unless it
     is one of ``unlisted`` (and not of ``listed``). A lend never takes a call out of the graded list."""
@@ -4623,7 +4666,7 @@ def _lend_only(
     # Chosen before any span is joined: a call that could be several takes none that is another's.
     lines = _of_lines([span for span in from_spans if lends_only(span)], list(unlisted), listed) if unlisted else set()
     added = [span for span in from_spans if id(span) in lines]
-    merged = _merged([*calls, *added], from_spans)
+    merged = _merged([*calls, *added], from_spans, worker_names)
     kept = [call for call in merged if id(call) in before or id(call) in lines or not lends_only(call)]
     stays = {id(call) for call in kept}
     left_out = {call.runtime_ids.get("event_id") for call in merged if id(call) not in stays} - {None}
@@ -5315,11 +5358,15 @@ def _without_tracers(calls: Iterable[Call]) -> tuple[Call, ...]:
     return joined
 
 
-def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
-    return _without_tracers(_merged(calls, from_spans))
+def _merge_span_calls(
+    calls: list[Call], from_spans: list[Call], worker_names: Mapping[str, str] | None = None
+) -> tuple[Call, ...]:
+    return _without_tracers(_merged(calls, from_spans, worker_names))
 
 
-def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
+def _merged(
+    calls: list[Call], from_spans: list[Call], worker_names: Mapping[str, str] | None = None
+) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
     from_spans = _without_wrapping_spans(_without_started_jobs(from_spans))
     _keep_recorded_parents(from_spans)
@@ -5341,9 +5388,16 @@ def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
     for call in calls:
         if _tool_key(call.name) in tools:
             tools[_tool_key(call.name)][1].append(call)
+    # Door channels are contract ids; compare them only to spans that resolve to a contract id.
+    channels = {call.channel: call.worker_label for call in calls if call.channel}
+    span_channels: dict[int, str] = {}
+    if channels:
+        channels.update(worker_names or {})
+        workers = [{"id": channel, "name": name} for channel, name in channels.items()]
+        span_channels = {id(span): call_worker(span, workers) for span in waiting}
     unknown: set[str | None] = set()
     for spans, natives in tools.values():
-        groups, apart, can_be = _pair_tool(spans, natives, span_ids)
+        groups, apart, can_be = _pair_tool(spans, natives, span_ids, span_channels)
         # A span no call left could be is a call only the spans saw.
         merged.extend(apart)
         for spans_left, calls_left in groups:
@@ -5365,7 +5419,10 @@ def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
 
 
 def _pair_tool(
-    spans: list[Call], natives: list[Call], span_ids: set[str]
+    spans: list[Call],
+    natives: list[Call],
+    span_ids: set[str],
+    span_channels: Mapping[int, str] | None = None,
 ) -> tuple[list[tuple[list[Call], list[Call]]], list[Call], Callable[[Call, Call], bool]]:
     """Pair one tool's spans with the calls another tracer saw of it, on evidence that holds across the two tracers'
     clocks: an event id, then arguments and outcome between competing calls, then order when the spans did not
@@ -5392,7 +5449,7 @@ def _pair_tool(
     def fit(span: Call, call: Call) -> tuple[bool, bool] | None:
         """How strongly a span claims a call: matching arguments, then outcome; None when anything both recorded
         differs."""
-        if _recorded_differently(span, call):
+        if _recorded_differently(span, call, (span_channels or {}).get(id(span), "")):
             return None
         mine, theirs = values[id(span)], values[id(call)]
         if mine is None and theirs and span.delegated_to and _loose(span.delegated_to) in theirs.values():
@@ -5545,7 +5602,11 @@ def _alike(one: Any, other: Any) -> bool:
 
 
 def _recorded_differently(
-    span: Call, call: Call, *, same_result: Callable[[Call, Call], bool] = _same_result
+    span: Call,
+    call: Call,
+    span_channel: str = "",
+    *,
+    same_result: Callable[[Call, Call], bool] = _same_result,
 ) -> bool:
     """Whether a span and a call each recorded something about the call that the other contradicts: its result (not for
     a door row), the worker that made it, the worker it handed work to, or whether it was a worker's run. Event ids are
@@ -5554,7 +5615,7 @@ def _recorded_differently(
         # A door row keeps the world's answer, the span the tool's own output: a tool may reshape what the world said,
         # so a door row is never told apart from its span by the answer alone.
         (_kept_result(span) and _kept_result(call) and call.channel is None and not same_result(span, call))
-        or _other_worker(span, call)
+        or _other_worker(span, call, span_channel)
         or bool(
             span.delegated_to
             and call.delegated_to
@@ -5730,10 +5791,10 @@ def _worker_names(call: Call) -> set[str]:
     return {_tool_key(name) for name in (call.worker_id, call.worker_label) if name}
 
 
-def _other_worker(span: Call, call: Call) -> bool:
-    """Whether two records name different workers. Tracers spell a worker in different id spaces (a framework's
-    hashed key, its role name), so they are the same worker when any name either recorded matches, and different only
-    when both named a worker and no name matches."""
+def _other_worker(span: Call, call: Call, span_channel: str) -> bool:
+    """Compare contract ids for a worker's door row and framework names for other records."""
+    if call.channel and call.channel == call.worker_id:
+        return bool(span_channel and span_channel != call.channel)
     mine, theirs = _worker_names(span), _worker_names(call)
     return bool(mine and theirs and not (mine & theirs))
 
@@ -6241,6 +6302,19 @@ class CallRunnerImpl:
     """Satisfies `hosted_scheduler.CallRunner`. See the module docstring for the three
     sub-systems this class implements."""
 
+    # Voice places a call rather than sending an authored opening message.
+    sends_starts_with = False
+    # Only caller facts and the selected phone are sent from the voice fixture.
+    projects_voice_fixture = True
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return (
+            getattr(self._context, "evidence_seam", EvidenceSeam.TOOL_TRACE)
+            is EvidenceSeam.TOOL_TRACE
+            and actors_on(job_actors_switch(self._context.job))
+        )
+
     def __init__(
         self,
         adapter: ArtifactUploader,
@@ -6456,6 +6530,11 @@ class CallRunnerImpl:
         gc.collect()
         await asyncio.sleep(0.25)
 
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
+
     async def run(
         self,
         scenario: HostedScenario,
@@ -6504,7 +6583,10 @@ class CallRunnerImpl:
         except _ScenarioDocumentUnavailable as exc:
             raise CallAborted(f"voice_scenario_document_unavailable: {exc}") from exc
         doc = _with_scenario_edits(
-            doc, getattr(self._context.job, "metadata", None), source_key
+            doc,
+            getattr(self._context.job, "metadata", None),
+            source_key,
+            scenario.scenario_key,
         )
         doc = as_played(doc, self._context.bundle_dir, job_actors_switch(self._context.job))
         if held := limits_not_held(doc, self._context.bundle_dir):
@@ -7012,16 +7094,18 @@ class CallRunnerImpl:
         # every tool call from failed calls, making a real upstream tool error indistinguishable
         # from a proxy/transport failure.
         active_call_id = _clean_call_execution_id(call_execution_id)
+        pg_bound = binding is not None and binding.dsn is not None
+        file_bound = binding is not None and binding.dsn is None
         file_read_failed = False
         capture_failed = False
         try:
             calls = (
                 self._collect_calls(
                     runtime,
-                    request_bound=binding is not None,
+                    request_bound=pg_bound,
                     call_execution_id=active_call_id,
                 )
-                if case is not None
+                if case is not None and not file_bound
                 else ()
             )
         except ToolCaptureFailed as exc:
@@ -7037,7 +7121,7 @@ class CallRunnerImpl:
             and not capture_failed
             and not file_read_failed
             and (
-                binding is not None
+                pg_bound
                 or no_call_is_a_result(runtime, self._context.bundle_dir, self._context.evidence_seam)
             )
         )
@@ -7059,7 +7143,7 @@ class CallRunnerImpl:
         ran_elsewhere: tuple[str, ...] = ()
         # The platform's own actions, which the world's action log holds no row for.
         unlogged: set[int] = set()
-        if binding is not None:
+        if pg_bound:
             if collected:
                 reported = _collect_provider_tool_calls(case)
                 served = _served_tools(
@@ -7804,7 +7888,7 @@ class CallRunnerImpl:
         return collect_seam_calls(
             runtime,
             self._context.evidence_seam,
-            worker_names=contract_worker_names(self._context.bundle_dir),
+            worker_names=contract_worker_names(self._context.bundle_dir, include_unlabelled=True),
             strict=True,
             routes=tool_routes(_bundle_contract(self._context.bundle_dir)),
             **({"call_execution_id": active_call_id} if active_call_id else {}),

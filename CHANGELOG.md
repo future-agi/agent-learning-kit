@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Unified hosted E2B template (`Dockerfile.hosted`, `scripts/e2b-template.py`):
+  - Folded the Desktop CUA X11/AT-SPI runtime packages and `/opt/alk/desktop-runtime` marker directly into
+    `Dockerfile.hosted` (stripping `utempter`'s setgid bit during image hardening) and deleted the separate
+    `Dockerfile.hosted.desktop` image and `--surface` / `--base-image` publisher flags.
+  - Every published `alk-hosted-*` E2B template now certifies Browser CUA and Desktop CUA (including a live
+    `DesktopSession` screenshot + D-Bus smoke check and `desktop-no-utmp-setgid`) out of the box with no
+    separate desktop template pin required in Platform or deployment.
 - Pure PEP 420 `fi` namespace packaging and OpenTelemetry `SpanProcessor._on_ending` support (`fi._alk_internal`,
   `fi.evals.errors`, `fi.evals.otel.processors.base`):
   - Removed root `src/fi/__init__.py` and relocated ALK's internal HTTP/utility helpers from `fi.api` and `fi.utils`

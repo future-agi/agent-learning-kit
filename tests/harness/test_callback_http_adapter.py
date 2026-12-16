@@ -39,8 +39,24 @@ STUB_FI = {
 
 def _serve(tmp_path, entrypoint, stub_fi=False):
     (tmp_path / "chat_agent.py").write_text(
+        "import asyncio\n"
+        "ready = asyncio.Event()\n"
+        "waiter = None\n"
         "def reply(agent_input):\n"
         "    return {'content': 'thread ' + agent_input.thread_id}\n"
+        "\n"
+        "async def async_reply(agent_input):\n"
+        "    global waiter\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    if waiter is None:\n"
+        "        waiter = loop.create_task(ready.wait())\n"
+        "        await asyncio.sleep(0)\n"
+        "    else:\n"
+        "        if waiter.get_loop() is not loop:\n"
+        "            raise RuntimeError('turns must share a loop')\n"
+        "        ready.set()\n"
+        "        await waiter\n"
+        "    return {**reply(agent_input), 'loop': id(loop)}\n"
         "\n"
         "def state_reply(agent_input):\n"
         "    return {'messages': [\n"
@@ -159,6 +175,11 @@ def adapter(tmp_path):
 
 
 @pytest.fixture
+def async_adapter(tmp_path):
+    yield from _serve(tmp_path, "chat_agent:async_reply")
+
+
+@pytest.fixture
 def thinking_adapter(tmp_path):
     yield from _serve(tmp_path, "chat_agent:thinking_reply")
 
@@ -188,6 +209,13 @@ def test_a_callback_answers_from_the_request_thread(adapter):
     with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
         assert json.loads(response.read())["content"] == "thread t1"
+
+
+def test_async_callback_turns_share_one_live_event_loop(async_adapter):
+    first = _ask_body(async_adapter)
+    second = _ask_body(async_adapter)
+    assert first["content"] == second["content"] == "thread t1"
+    assert first["loop"] == second["loop"]
 
 
 def _ask_body(base):

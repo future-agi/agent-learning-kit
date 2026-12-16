@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -118,7 +119,6 @@ def _provenance_from_job(source_root: Path) -> dict[str, str]:
 
 def source_provenance(source_root: str) -> dict[str, str]:
     """Which commit of which repository this world's tools came from; remote userinfo stripped."""
-    import re
     import subprocess
 
     root = Path(source_root or "")
@@ -314,7 +314,12 @@ def save(
     return root
 
 
-def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWorld:
+def restore(
+    path: str | Path,
+    *,
+    into: str | Path | None = None,
+    isolate_source: bool | None = None,
+) -> GeneratedWorld:
     """A fresh, independent copy of the frozen world.
 
     In memory by default, because a scenario should not be able to write back into the snapshot
@@ -325,6 +330,10 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
     if not (root / MANIFEST).exists():
         raise FileNotFoundError(f"no world snapshot at {root}")
 
+    # Lazy import: world.__init__ imports snapshot while handler_child imports world.runtime.
+    from ..handler_child import source_isolation_active
+
+    use_isolation = source_isolation_active() if isolate_source is None else bool(isolate_source)
     manifest = read_manifest(root)
     provisioned_http = False
     if (root / "environment.json").exists():
@@ -358,6 +367,8 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
         world.store.load_from(root)
         world.tools = manifest.get("tool_specs", [])
         world.refusal_signature = str(manifest.get("refusal_signature") or "")
+        if use_isolation:
+            world.enable_source_isolation()
         return world
     handlers = {
         name: (root / HANDLERS / f"{name}.py").read_text(encoding="utf-8")
@@ -398,6 +409,8 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
     world.refusals = record_refusals(root)
     # A world whose handlers bind to the agent's own code cannot run them unless that code
     # is importable again, and the frozen state is what those tools act on.
+    if use_isolation:
+        world.enable_source_isolation()
     reached = str(manifest.get("source_root") or "")
     if reached:
         world.reach(reached, str(manifest.get("source_subfolder") or ""))
@@ -442,6 +455,12 @@ def require_source_implementation(path: str | Path) -> None:
         )
 
 
+def _overlay_identifier(name: str) -> str:
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name):
+        raise ValueError("invalid scenario overlay identifier")
+    return f'"{name}"'
+
+
 def apply_overlay(world: GeneratedWorld, overlay: Mapping[str, Any] | None) -> int:
     """Layer one scenario's own rows onto a restored world.
 
@@ -450,13 +469,14 @@ def apply_overlay(world: GeneratedWorld, overlay: Mapping[str, Any] | None) -> i
     """
     written = 0
     for table, rows in (overlay or {}).items():
+        quoted_table = _overlay_identifier(table)
         for row in rows or []:
             if not isinstance(row, Mapping) or not row:
                 continue
-            columns = ", ".join(row)
+            columns = ", ".join(_overlay_identifier(column) for column in row)
             marks = ", ".join("?" for _ in row)
             world.connection.execute(
-                f"INSERT INTO {table} ({columns}) VALUES ({marks})", list(row.values())
+                f"INSERT INTO {quoted_table} ({columns}) VALUES ({marks})", list(row.values())
             )
             written += 1
     world.connection.commit()
