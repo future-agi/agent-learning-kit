@@ -10,7 +10,7 @@ description = "Unified Future AGI SDK for agent learning workflows."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 authors = [{ name = "Future AGI", email = "hello@futureagi.io" }]
 keywords = [
   "ai-agents",

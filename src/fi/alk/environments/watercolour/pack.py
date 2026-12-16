@@ -159,7 +159,6 @@ EVAL_SUBJECTS: tuple[str, ...] = (
 ALL_SUBJECTS: tuple[str, ...] = TRAIN_SUBJECTS + EVAL_SUBJECTS
 
 _TASK_SLUG_RE = re.compile(r"[^a-z0-9]+")
-_DEFAULT_JUDGE_SENTINEL: Any = object()
 
 
 @dataclass(frozen=True)
@@ -263,28 +262,27 @@ def grade_watercolour_submission(
     *,
     renderer: SketchRendererLike,
     task: WatercolourTaskSpec | None = None,
-    judge: AestheticJudge | None = _DEFAULT_JUDGE_SENTINEL,
+    judge: AestheticJudge | None = None,
     references: Sequence[bytes] = (),
     render_seed: int = 0,
     quality_score: float | None = None,
     quality_scored: bool = False,
+    allow_mock_scoring: bool = False,
 ) -> Decision:
     """Grade one watercolour submission end-to-end and return a ``Decision`` with ``score``
     and ``aesthetic_verdict`` replay payload.
 
-    INV-1 guarantees:
+    INV-1 / P1-3 guarantees:
     - Browser render unavailability (``render_unavailable=True``) returns
       ``Status.ERRORED`` with ``score=None`` (never 0).
     - Static or ``blank_canvas`` gate failure returns ``Status.FAILED`` with ``score=0.0``.
-    - Missing judge credentials or unresolved comparisons (``judged=False``) drop the
-      judge term and renormalize remaining active weights rather than scoring judge as 0.
+    - Missing real aesthetic judge (``judge=None``, ``HttpVlmJudge`` without
+      ``JUDGE_API_KEY`` or with unresolved comparisons, or ``RubricMockJudge`` without
+      explicit ``allow_mock_scoring=True``) returns
+      ``Decision(status=Status.ERRORED, failure_code="aesthetic_judge_unavailable", score=None)``
+      — NEVER renormalizing the 5% length term into a passing score.
     """
-    active_judge: AestheticJudge | None
-    if judge is _DEFAULT_JUDGE_SENTINEL:
-        active_judge = RubricMockJudge()
-    else:
-        active_judge = judge
-
+    active_judge: AestheticJudge | None = judge
     criteria = task.criteria if task is not None else DEFAULT_JUDGE_CRITERIA
     gate = run_gate(response, renderer, seed=render_seed)
     render_sha256 = (
@@ -343,6 +341,49 @@ def grade_watercolour_submission(
     if active_judge is not None:
         judge_result = active_judge.score(gate.render.png, references, criteria)
 
+    is_real_judged = bool(
+        judge_result is not None
+        and judge_result.judged
+        and judge_result.score is not None
+    )
+    use_mock_scoring = bool(
+        not is_real_judged
+        and allow_mock_scoring
+        and isinstance(active_judge, RubricMockJudge)
+        and judge_result is not None
+        and judge_result.score is not None
+    )
+
+    if not is_real_judged and not use_mock_scoring:
+        failure_detail = (
+            judge_result.reason
+            if judge_result is not None and judge_result.reason
+            else "no real aesthetic judge configured"
+        )
+        verdict = {
+            "render_sha256": render_sha256,
+            "admissible": True,
+            "violations": [],
+            "paint_fraction": paint_fraction,
+            "judge_id": judge_result.judge_id
+            if judge_result is not None
+            else (active_judge.judge_id if active_judge is not None else None),
+            "judged": False,
+            "quality_scored": False,
+            "breakdown": None,
+        }
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="aesthetic_judge_unavailable",
+            failure_detail=failure_detail,
+            score=None,
+            provenance={
+                "task_id": task.task_id if task is not None else None,
+                "split": task.split if task is not None else None,
+                "aesthetic_verdict": verdict,
+            },
+        )
+
     eff_quality_score = quality_score
     eff_quality_scored = bool(quality_scored)
     if (
@@ -360,7 +401,8 @@ def grade_watercolour_submission(
         quality_score=eff_quality_score,
         quality_scored=eff_quality_scored,
         judge_score=judge_result.score if judge_result is not None else None,
-        judged=bool(judge_result.judged) if judge_result is not None else False,
+        judged=is_real_judged,
+        allow_mock_judge=use_mock_scoring,
     )
 
     verdict = {
@@ -373,6 +415,7 @@ def grade_watercolour_submission(
         else (active_judge.judge_id if active_judge is not None else None),
         "judged": breakdown.judged,
         "quality_scored": breakdown.quality_scored,
+        "mock_scored": use_mock_scoring,
         "breakdown": breakdown.to_dict(),
     }
     return Decision(

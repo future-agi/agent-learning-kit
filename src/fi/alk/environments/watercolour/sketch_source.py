@@ -32,8 +32,7 @@ PAINTING_CALLS: frozenset[str] = frozenset(
 )
 
 # Public state, configuration, and geometry helpers on p5.brush 2.2.1 (34 methods).
-# Together with PAINTING_CALLS + `reBlend` / exact export table:
-# Upstream sketch_source.py defines these exact 34 supporting calls + 13 painting calls.
+# Together with the 13 PAINTING_CALLS, these form the 47 upstream brush methods.
 SUPPORTING_CALLS: frozenset[str] = frozenset(
     {
         "add",
@@ -139,9 +138,112 @@ class SourceError(Exception):
 
 
 def strip_comments(source: str) -> str:
-    """Return ``source`` with JavaScript ``/* ... */`` and ``// ...`` comments blanked out."""
-    no_block = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
-    return re.sub(r"//[^\n]*", " ", no_block)
+    """Return ``source`` with JavaScript ``/* ... */`` and ``// ...`` comments blanked out.
+
+    String- and template-literal-aware single-pass lexer: preserves ``'...'``,
+    ``"..."``, and `` `...` `` (including backslash escapes and ``${...}`` template
+    expressions) verbatim so ``//`` or ``/*`` inside a string literal NEVER strips
+    subsequent code. Preserves newlines inside comments so line-anchored rules stay exact.
+    """
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    # Stack of brace depths for active `${ ... }` interpolations inside template literals.
+    template_brace_stack: list[int] = []
+    state = "code"  # "code" | "single" | "double" | "template" | "line_comment" | "block_comment"
+
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        if state == "code":
+            if ch == "/" and nxt == "/":
+                out.append("  ")
+                i += 2
+                state = "line_comment"
+            elif ch == "/" and nxt == "*":
+                out.append("  ")
+                i += 2
+                state = "block_comment"
+            elif ch == "'":
+                out.append(ch)
+                i += 1
+                state = "single"
+            elif ch == '"':
+                out.append(ch)
+                i += 1
+                state = "double"
+            elif ch == "`":
+                out.append(ch)
+                i += 1
+                state = "template"
+            elif ch == "{" and template_brace_stack:
+                template_brace_stack[-1] += 1
+                out.append(ch)
+                i += 1
+            elif ch == "}" and template_brace_stack:
+                template_brace_stack[-1] -= 1
+                out.append(ch)
+                i += 1
+                if template_brace_stack[-1] == 0:
+                    template_brace_stack.pop()
+                    state = "template"
+            else:
+                out.append(ch)
+                i += 1
+        elif state == "line_comment":
+            if ch == "\n":
+                out.append("\n")
+                state = "code"
+            else:
+                out.append(" ")
+            i += 1
+        elif state == "block_comment":
+            if ch == "*" and nxt == "/":
+                out.append("  ")
+                i += 2
+                state = "code"
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif state == "single":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+            else:
+                if ch == "'" or ch == "\n":
+                    state = "code"
+                i += 1
+        elif state == "double":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+            else:
+                if ch == '"' or ch == "\n":
+                    state = "code"
+                i += 1
+        elif state == "template":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+            elif ch == "$" and nxt == "{":
+                out.append("{")
+                template_brace_stack.append(1)
+                i += 2
+                state = "code"
+            elif ch == "`":
+                state = "code"
+                i += 1
+            else:
+                i += 1
+
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -184,13 +286,20 @@ def extract_sketch(response: str) -> str:
 
 
 def inspect_source(source: str) -> SourceReport:
-    """Statically inventory a sketch without executing it."""
+    """Statically inventory a sketch without executing it.
+
+    P1-4: Runs ``external_access``, ``data:image/``, and ``text_label`` checks against
+    BOTH the raw source and the string-aware comment-stripped source so comment/string
+    tricks can never hide forbidden calls.
+    """
     code = strip_comments(source)
     used = set(_CALL.findall(code))
     canvas = _CREATE_CANVAS.search(code)
     bare = [name for name, pat in _BARE_PRIMITIVE_PATTERNS if pat.search(code)]
-    external = [name for name in EXTERNAL_ACCESS if name in code]
-    has_data_uri = bool(_DATA_URI.search(code))
+    external = [
+        name for name in EXTERNAL_ACCESS if name in code or name in source
+    ]
+    has_data_uri = bool(_DATA_URI.search(code) or _DATA_URI.search(source))
     if has_data_uri:
         external.append("data_uri_image")
     return SourceReport(
@@ -205,6 +314,6 @@ def inspect_source(source: str) -> SourceReport:
         has_draw=bool(_DRAW_DEF.search(code)),
         webgl=bool(canvas and "WEBGL" in canvas.group(1)),
         calls_no_loop="noLoop" in code,
-        writes_text=bool(_TEXT_CALL.search(code)),
+        writes_text=bool(_TEXT_CALL.search(code) or _TEXT_CALL.search(source)),
         balanced=source.count("{") == source.count("}"),
     )

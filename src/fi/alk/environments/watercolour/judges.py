@@ -212,7 +212,7 @@ class RubricMockJudge:
     IMPORTANT: This is NOT an aesthetic taste judgement. It computes four measurable
     render statistics (paint coverage band, colour-count entropy, edge-softness proxy,
     stroke-length spatial variance) with zero network access and explicitly reports
-    ``quality_scored=False`` so no eval card can present it as taste.
+    ``judged=False`` and ``quality_scored=False`` so no eval card can present it as taste.
     """
 
     judge_id: str = "rubric_mock.v1"
@@ -223,7 +223,7 @@ class RubricMockJudge:
         references: Sequence[bytes] = (),
         criteria: str = "",
     ) -> JudgeScore:
-        """Compute a deterministic offline score from render statistics only."""
+        """Compute a deterministic offline heuristic score from render statistics only."""
         _ = (references, criteria)
         metrics = _compute_render_statistics(render_png)
         combined = (
@@ -236,12 +236,12 @@ class RubricMockJudge:
         return JudgeScore(
             judge_id=self.judge_id,
             score=round(bounded, 6),
-            judged=True,
+            judged=False,
             quality_score=None,
             quality_scored=False,
             comparisons=(),
             metrics=metrics,
-            reason="deterministic offline render statistics (not aesthetic taste)",
+            reason="deterministic offline render statistics (not aesthetic taste; judged=False)",
         )
 
 

@@ -12,13 +12,16 @@ from fi.alk.bench._errors import BenchError
 from fi.alk.bench.public_benchmarks import (
     _LEGACY_TEST_ONLY_TOTAL_IDS,
     _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS,
+    _SELF_CONTAINED_RUNNER_KINDS,
     BenchmarkSplits,
     BenchmarkSpec,
     export_public_benchmark_catalog,
     get_public_benchmark,
     list_public_benchmarks,
     validate_catalog_entry_backed,
+    verify_benchmark_parity,
 )
+from fi.alk.bench.runner_protocol import create_benchmark_runner
 from fi.alk.bench.runners.harbor_bundle import HARBOR_SUITE_CONFIGS
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -238,3 +241,38 @@ def test_planted_unbacked_available_spec_fails_loudly() -> None:
     )
     with pytest.raises(BenchError, match="catalog_unbacked_entry"):
         validate_catalog_entry_backed(missing_note)
+
+
+def test_p1_5_available_self_contained_specs_ids_backed_by_runner() -> None:
+    """P1-5: every non-legacy available self-contained spec's task_ids() & train_task_ids()
+    must be real IDs backed by its runner (zero placeholder IDs)."""
+    checked = 0
+    for spec in list_public_benchmarks():
+        if (
+            spec.access_status != "available"
+            or spec.runner_kind not in _SELF_CONTAINED_RUNNER_KINDS
+            or spec.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS
+        ):
+            continue
+        checked += 1
+        runner = create_benchmark_runner(spec.runner_kind, benchmark_id=spec.id)
+        try:
+            runner_test_ids = {t.task_id for t in runner.list_tasks(split="test")}
+            runner_train_ids = {t.task_id for t in runner.list_tasks(split="train")}
+            spec_test_ids = set(spec.task_ids())
+            spec_train_ids = set(spec.train_task_ids())
+            assert spec_test_ids.issubset(runner_test_ids), (
+                f"{spec.id!r}: catalog test task_ids() contains IDs absent from runner: "
+                f"{sorted(spec_test_ids - runner_test_ids)[:5]}"
+            )
+            assert spec_train_ids.issubset(runner_train_ids), (
+                f"{spec.id!r}: catalog train_task_ids() contains IDs absent from runner: "
+                f"{sorted(spec_train_ids - runner_train_ids)[:5]}"
+            )
+        finally:
+            runner.close()
+    assert checked >= 1, "expected at least scott-wu-math to be checked"
+    parity = verify_benchmark_parity("scott-wu-math", sample_size=4)
+    assert parity.is_matched is True
+    assert parity.known_failure_matched is True
+

@@ -58,6 +58,7 @@ _SELF_CONTAINED_RUNNER_KINDS = frozenset(
         "verifiable_reasoning",
         "container_shell",
         "repo_patch_swe",
+        "card_arithmetic",
     }
 )
 _BENCHMARK_ID_ALIASES: dict[str, str] = {
@@ -443,6 +444,11 @@ class BenchmarkSpec:
 
     def task_ids(self) -> tuple[str, ...]:
         """Return canonical ordered held-out test task IDs (strictly disjoint from train)."""
+        if self.runner_kind == "card_arithmetic":
+            from .runners._cards.tasks import load_bundled_scott_wu_tasks
+
+            bundled = load_bundled_scott_wu_tasks()
+            return tuple(str(row["id"]) for row in bundled.get("test", ()))
         # Preserve Phase 1 held-out task_ids() counts for pre-FineEnvs legacy benchmarks so
         # existing sealed selections and pass-rate denominators never silently shrink (P2-5).
         if self.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
@@ -471,6 +477,11 @@ class BenchmarkSpec:
 
     def train_task_ids(self) -> tuple[str, ...]:
         """Return training split task IDs, strictly disjoint from official test task IDs."""
+        if self.runner_kind == "card_arithmetic":
+            from .runners._cards.tasks import load_bundled_scott_wu_tasks
+
+            bundled = load_bundled_scott_wu_tasks()
+            return tuple(str(row["id"]) for row in bundled.get("train", ()))
         if self.default_splits.train <= 0:
             return ()
         return tuple(

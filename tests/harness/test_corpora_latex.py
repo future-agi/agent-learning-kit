@@ -533,3 +533,53 @@ def test_mint_latex_fixture_240_unique_expressions_and_pillow_smoke(tmp_path: Pa
     assert loaded_suite.digest == sealed_info["suite_digest"]
     assert loaded_doc.adapter == "latex_ocr_fixture"
     assert len(loaded_blind) == 2
+
+
+def test_p1_6_bsd_3_clause_license_text_shipped_and_referenced() -> None:
+    """P1-6: full verbatim BSD-3-Clause license text with both copyright notices is shipped."""
+    repo_root = Path(__file__).resolve().parents[2]
+    lic_path = repo_root / "LICENSES" / "BSD-3-Clause-FineEnvs-latex-ocr.txt"
+    assert lic_path.is_file(), f"Missing {lic_path}"
+    text = lic_path.read_text(encoding="utf-8")
+    assert "Redistribution and use in source and binary forms" in text
+    assert "Copyright (c) Meta Platforms, Inc. and affiliates." in text
+    assert "Copyright (c) 2026, Hugging Face, Inc." in text
+    assert "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS" in text
+
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"LICENSES/*"' in pyproject_text
+    notice_text = (repo_root / "NOTICE").read_text(encoding="utf-8")
+    assert "LICENSES/BSD-3-Clause-FineEnvs-latex-ocr.txt" in notice_text
+
+
+def test_p2_l_latex_ocr_adapter_enforces_byo_only_even_with_custom_license() -> None:
+    """P2-L: LatexOcrAdapter NEVER permits hosted sealing even with a commercial license override."""
+    commercial_cc_by = CorpusLicense(
+        spdx="CC-BY-4.0",
+        commercial_use=True,
+        text_sha256=license_text_sha256("CC-BY-4.0"),
+        attribution="Customer custom BYO CC-BY-4.0 dataset",
+    )
+    byo_adapter = LatexOcrAdapter(license_info=commercial_cc_by)
+    assert byo_adapter.byo_only is True
+
+    # validate_hosted_allowed refuses hosted=True with corpus_byo_only, permits hosted=False
+    with pytest.raises(ReleaseError) as byo_exc:
+        byo_adapter.validate_hosted_allowed(hosted=True)
+    assert byo_exc.value.code == "corpus_byo_only"
+    byo_adapter.validate_hosted_allowed(hosted=False)
+
+    # license() forces commercial_use=False so validate_license(..., hosted=True) also refuses!
+    effective_lic = byo_adapter.license()
+    assert effective_lic.commercial_use is False
+    with pytest.raises(ReleaseError) as hosted_exc:
+        validate_license(effective_lic, hosted=True)
+    assert hosted_exc.value.code == "corpus_license_not_hostable"
+    validate_license(effective_lic, hosted=False)
+
+    # Fixture adapter remains hostable under CC0-1.0
+    fixture_adapter = LatexOcrFixtureAdapter()
+    assert fixture_adapter.byo_only is False
+    fixture_adapter.validate_hosted_allowed(hosted=True)
+    validate_license(fixture_adapter.license(), hosted=True)
+

@@ -213,9 +213,12 @@ def test_solver_video_hands_and_time_limit() -> None:
     assert t_6843 is not None
     assert check(to_text(t_6843), [6, 4, 12, 10, 10, 8, 11, 7, 3], 6843).exact is True
 
-    # Hard/oversized hand respects time_limit cleanly
+    # Hard/oversized hand respects time_limit cleanly and raises CardSolverTimeoutError (P2-E)
+    from fi.alk.bench.runners._cards.solver import CardSolverTimeoutError
+
     t0 = time.monotonic()
-    solve(list(range(1, 13)), 999_983, time_limit=0.2)
+    with pytest.raises(CardSolverTimeoutError):
+        solve(list(range(1, 13)), 999_983, time_limit=0.2)
     assert time.monotonic() - t0 < 1.0
 
 
@@ -394,7 +397,7 @@ def test_runner_lifecycle_sealed_round_trip_and_isolation(tmp_path: Path) -> Non
         parity = runner.run_reference_parity()
         assert parity["is_matched"] is True
         assert parity["known_failure_matched"] is True
-        assert parity["total"] == 4
+        assert parity["total"] == 5  # 4 gold pass rows + 1 known_failure negative-control row
 
         # Seal to archives (verifies all 4 deals solvable via solver.py!)
         sealed = runner.seal_release_bundle(tmp_path / "sealed_bin", verify_solvable=True)
@@ -529,3 +532,94 @@ def test_scott_wu_math_catalog_entry_and_count_integrity() -> None:
     by_id = {b["id"]: b for b in exported["benchmarks"]}
     assert "scott-wu-math" in by_id
     assert by_id["scott-wu-math"]["upstream_total_tasks"] == 3839
+
+
+# --- 7. Gate G1 remediation regressions (P1-5, P2-E, P3 cross-task) ------------------
+
+
+def test_p1_5_scott_wu_self_contained_parity_and_seal(tmp_path: Path) -> None:
+    """P1-5: scott-wu-math exposes real IDs and works end-to-end through parity & seal."""
+    from fi.alk.bench.hosted_benchmark_entrypoint import (
+        execute_parity_action,
+        execute_seal_action,
+    )
+    from fi.alk.bench.public_benchmarks import verify_benchmark_parity
+
+    spec = get_public_benchmark("scott-wu-math")
+    test_ids = spec.task_ids()
+    train_ids = spec.train_task_ids()
+    assert len(test_ids) == 200
+    assert len(train_ids) == 3639
+    assert not any(tid.startswith("card_arithmetic-") for tid in test_ids)
+    assert not any(tid.startswith("card_arithmetic-") for tid in train_ids)
+
+    parity = verify_benchmark_parity("scott-wu-math", sample_size=4)
+    assert parity.is_matched is True
+    assert parity.known_failure_matched is True
+
+    parity_job = execute_parity_action({"benchmark_id": "scott-wu-math", "sample_size": 4})
+    assert parity_job["status"] == "completed"
+    assert parity_job["parity_report"]["is_matched"] is True
+
+    seal_job = execute_seal_action(
+        {
+            "benchmark_id": "scott-wu-math",
+            "selected_task_ids": list(test_ids[:4]),
+            "parity_summary": parity_job["parity_report"],
+        },
+        tmp_path / "sealed_scott_wu",
+    )
+    assert seal_job["status"] == "completed"
+    assert seal_job["tasks_count"] == 4
+    assert seal_job["world_runtime"] == WORLD_RUNTIME_CARD_ARITHMETIC
+
+
+def test_p2_e_solver_timeout_distinct_from_unsolvable_and_unlimited_seal() -> None:
+    """P2-E: timeout raises CardSolverTimeoutError (never None/unsolvable); default seal has no limit."""
+    from fi.alk.bench.runners._cards.solver import CardSolverTimeoutError
+
+    # Mathematically unsolvable deal still returns None (not timeout)
+    assert solve([1, 1, 1, 1], 24, time_limit=None) is None
+
+    # Tiny time_limit on a 9-card hand raises CardSolverTimeoutError distinctly from None
+    bundled = load_bundled_scott_wu_tasks()
+    hard_row = next(r for r in bundled["train"] if r["id"] == "train-four-digit-0262")
+    hard_values = [int(c["rank"]) for c in hard_row["cards"]]
+    hard_target = int(hard_row["target"])
+
+    with pytest.raises(CardSolverTimeoutError):
+        solve(hard_values, hard_target, time_limit=1e-9)
+
+    with pytest.raises(BenchError, match="card_solver_timeout"):
+        verify_card_task_solvable(hard_row, time_limit=1e-9)
+
+    # With default time_limit=None (unlimited), train-four-digit-0262 verifies cleanly
+    sol_text, sol_steps = verify_card_task_solvable(hard_row)
+    assert check(sol_text, hard_values, hard_target).exact is True
+    assert len(sol_steps) == len(hard_values) - 1
+
+
+def test_p3_no_cross_task_submitted_input_leak_in_grade_trial() -> None:
+    """P3: an answer submitted for test-24-0008 MUST NEVER pass test-24-0023 via stale fallback."""
+    runner = CardArithmeticRunner(benchmark_id="scott-wu-math")
+    try:
+        # test-24-0008 and test-24-0023 share identical card ranks & target (24) in upstream
+        vf_0008 = runner._verifier_tasks["test-24-0008"]
+        sol_0008 = str(vf_0008["solution"])
+
+        runner.reset("test-24-0008")
+        runner.call_tool("submit_answer", {"expression": sol_0008})
+
+        # Grading the active task passes
+        v_same = runner.grade_trial("test-24-0008")
+        assert v_same["passed"] is True
+
+        # Grading a different task without supplying its own artifacts MUST FAIL (never reuse _submitted_input)
+        v_other_str = runner.grade_trial("test-24-0023")
+        assert v_other_str["passed"] is False
+
+        v_other_dict = runner.grade_trial({"task_id": "test-24-0023"}, task_id="test-24-0023")
+        assert v_other_dict["passed"] is False
+    finally:
+        runner.close()
+

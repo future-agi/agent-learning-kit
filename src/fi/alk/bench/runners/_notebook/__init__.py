@@ -15,11 +15,17 @@ from .kernel import (
 )
 from .state import (
     CODE_PREVIEW_MAX_CHARS,
+    MAX_CELL_ERROR_BYTES,
+    MAX_CELL_IMAGES,
+    MAX_CELL_TEXT_BYTES,
+    MAX_IMAGE_BASE64_BYTES,
     OUTPUT_PREVIEW_MAX_CHARS,
     CellResult,
     NotebookCell,
     NotebookTracker,
+    bound_cell_result,
     format_cell_result_for_llm,
+    truncate_utf8_bytes,
 )
 from .tasks import (
     DEFAULT_GRADER_MODE,
@@ -29,7 +35,9 @@ from .tasks import (
     JUPYTER_TRAIN_COUNT,
     VALID_GRADER_MODES,
     NotebookTask,
+    default_notebook_answers_path,
     get_bundled_notebook_tasks,
+    load_notebook_task_answers,
 )
 
 __all__ = [
@@ -43,6 +51,10 @@ __all__ = [
     "JUPYTER_TEST_COUNT",
     "JUPYTER_TRAIN_COUNT",
     "MATPLOTLIB_SETUP_CODE",
+    "MAX_CELL_ERROR_BYTES",
+    "MAX_CELL_IMAGES",
+    "MAX_CELL_TEXT_BYTES",
+    "MAX_IMAGE_BASE64_BYTES",
     "OUTPUT_PREVIEW_MAX_CHARS",
     "VALID_GRADER_MODES",
     "CellResult",
@@ -52,8 +64,12 @@ __all__ = [
     "NotebookCell",
     "NotebookTask",
     "NotebookTracker",
+    "bound_cell_result",
     "create_kernel_session",
+    "default_notebook_answers_path",
     "format_cell_result_for_llm",
     "get_bundled_notebook_tasks",
     "is_ipykernel_available",
+    "load_notebook_task_answers",
+    "truncate_utf8_bytes",
 ]

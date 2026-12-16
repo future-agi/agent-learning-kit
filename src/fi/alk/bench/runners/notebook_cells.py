@@ -33,6 +33,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ...harness.terminal_verdict import Status
 from .._errors import BenchError
 from ..runner_protocol import (
     VERIFICATION_MODE_BUNDLED_SUITE,
@@ -66,6 +67,7 @@ from ._notebook.tasks import (
     VALID_GRADER_MODES,
     NotebookTask,
     get_bundled_notebook_tasks,
+    load_notebook_task_answers,
 )
 from ._shell_exec import (
     _chown_tree,
@@ -155,7 +157,16 @@ def grade_notebook_output(
             return True, "literal substring match"
         return False, "expected output not found (literal)"
 
-    # Normalized mode
+    # Normalized mode (hardened against answer spraying — P2-H)
+    exp_norm = _normalize_text(exp)
+    act_norm = _normalize_text(act)
+    max_norm_len = max(128, 4 * len(exp_norm))
+    if len(act_norm) > max_norm_len:
+        return (
+            False,
+            f"candidate output length ({len(act_norm)}) exceeds normalized cap ({max_norm_len})",
+        )
+
     exp_num = _try_parse_pure_number(exp)
     if exp_num is not None:
         act_whole = _try_parse_pure_number(act)
@@ -163,16 +174,31 @@ def grade_notebook_output(
             if abs(act_whole - exp_num) <= numeric_tol:
                 return True, "normalized numeric match"
             return False, "numeric output outside tolerance (normalized)"
-        for match in _NUMERIC_TOKEN_RE.finditer(act):
-            tok_val = _try_parse_pure_number(match.group(0))
+        matches = list(_NUMERIC_TOKEN_RE.finditer(act_norm))
+        if len(matches) == 1:
+            tok_val = _try_parse_pure_number(matches[0].group(0))
             if tok_val is not None and abs(tok_val - exp_num) <= numeric_tol:
                 return True, "normalized numeric token match"
+        elif len(matches) > 1:
+            return (
+                False,
+                "multiple numeric tokens in candidate output (normalized rejects spraying)",
+            )
         return False, "expected numeric output not found within tolerance (normalized)"
 
-    exp_norm = _normalize_text(exp)
-    act_norm = _normalize_text(act)
-    if exp_norm in act_norm:
-        return True, "normalized text match"
+    if act_norm == exp_norm:
+        return True, "normalized exact text match"
+
+    # Accept short prefixed answers (e.g. "Sorted: [1, 2, 3]" or "The answer is quick")
+    # with strict token boundaries and end-anchor so multi-answer spraying fails.
+    lead_boundary = r"(?<![A-Za-z0-9_])" if re.match(r"^[A-Za-z0-9_]", exp_norm) else ""
+    trail_boundary = r"(?![A-Za-z0-9_])" if re.search(r"[A-Za-z0-9_]$", exp_norm) else ""
+    anchored_re = re.compile(
+        rf"(?:^|(?i:(?:answer|result|output|sorted|value|column)\s*[:=]\s*|\bis\s+))"
+        rf"{lead_boundary}{re.escape(exp_norm)}{trail_boundary}(?:\s*[.!?]?)?\Z"
+    )
+    if anchored_re.search(act_norm):
+        return True, "normalized anchored token match"
     return False, "expected output not found (normalized)"
 
 
@@ -342,6 +368,7 @@ class NotebookCellsRunner:
         cell_timeout_seconds: float = DEFAULT_CELL_TIMEOUT_SECONDS,
         require_ipykernel: bool = False,
         prefer_ipykernel: bool = True,
+        answers_path: str | Path | None = None,
         _tasks: Sequence[NotebookTask] | None = None,
         _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
         _world_inits: Mapping[str, Mapping[str, Any] | None] | None = None,
@@ -365,6 +392,11 @@ class NotebookCellsRunner:
         self._cell_timeout_seconds = float(cell_timeout_seconds)
         self._require_ipykernel = bool(require_ipykernel)
         self._prefer_ipykernel = bool(prefer_ipykernel)
+        self._answers_path: Path | None = (
+            Path(answers_path).expanduser().resolve()
+            if answers_path is not None
+            else None
+        )
         self._temp_dir = _temp_dir
 
         self._agent_user, self._agent_uid, self._agent_gid = (
@@ -384,12 +416,19 @@ class NotebookCellsRunner:
             for k, v in (_verifier_tasks or {}).items():
                 self._verifier_tasks[str(k)] = copy.deepcopy(dict(v))
         else:
+            explicit_answers = (
+                load_notebook_task_answers(self._answers_path)
+                if self._answers_path is not None
+                else None
+            )
             task_defs = (
                 list(_tasks)
                 if _tasks is not None
                 else list(
                     get_bundled_notebook_tasks(
-                        grader_mode=self.grader_mode, max_turns=self._max_turns
+                        grader_mode=self.grader_mode,
+                        max_turns=self._max_turns,
+                        answers=explicit_answers,
                     )
                 )
             )
@@ -401,7 +440,8 @@ class NotebookCellsRunner:
                     "grader_mode": td.grader_mode,
                     "max_turns": int(td.max_turns),
                 }
-                self._verifier_tasks[td.task_id] = td.to_verifier_dict()
+                if td.expected_output is not None:
+                    self._verifier_tasks[td.task_id] = td.to_verifier_dict()
 
         self.source_digest = self._compute_digest()
         self.fixture_digest = self.source_digest
@@ -841,9 +881,6 @@ class NotebookCellsRunner:
         candidate = (
             str(submitted_answer) if submitted_answer is not None else last_output
         )
-        passed, match_reason = grade_notebook_output(
-            expected_output, candidate, mode=grader_mode
-        )
 
         scrubbed_cells = [
             {
@@ -875,6 +912,57 @@ class NotebookCellsRunner:
             "last_output": last_output[:1000],
             "cells": scrubbed_cells,
         }
+
+        # INV-1 / P2-D: Missing or empty expected_output in verifier ground truth is an
+        # operational/suite error (ungraded / Status.ERRORED, reward=None), NEVER 0.0.
+        if not expected_output.strip():
+            err_obs = WorldObservation(
+                world_runtime=self.world_runtime,
+                grader_kind=self.grader_kind,
+                raw_verifier={
+                    "passed": False,
+                    "grader_mode": grader_mode,
+                    "failure_code": "missing_expected_output",
+                    "status": Status.ERRORED.value,
+                    "used_final_answer": submitted_answer is not None,
+                },
+                episode=episode_payload,
+                components={},
+            )
+            verdict = build_trusted_verdict(
+                grader_kind=self.grader_kind,
+                benchmark_id=self.benchmark_id,
+                upstream_revision=self.upstream_revision,
+                task_id=resolved_tid,
+                passed=False,
+                reward=0.0,
+                errored=True,
+                grading_status="ungraded",
+                world_runtime=self.world_runtime,
+                verification_mode=self.verification_mode,
+                reason="missing_expected_output: held-out verifier expected_output is missing or empty",
+                turns_used=turns_used,
+                max_turns=self._current_max_turns,
+                details={
+                    "passed": False,
+                    "status": Status.ERRORED.value,
+                    "failure_code": "missing_expected_output",
+                    "grader_mode": grader_mode,
+                    "cells_executed": len(cells),
+                    "error_count": error_count,
+                    "used_final_answer": submitted_answer is not None,
+                },
+                world_state=err_obs.to_dict(),
+            )
+            verdict["reward"] = None
+            verdict["status"] = Status.ERRORED.value
+            verdict["failure_code"] = "missing_expected_output"
+            return verdict
+
+        passed, match_reason = grade_notebook_output(
+            expected_output, candidate, mode=grader_mode
+        )
+
         obs = WorldObservation(
             world_runtime=self.world_runtime,
             grader_kind=self.grader_kind,
@@ -915,6 +1003,7 @@ class NotebookCellsRunner:
         *,
         selected_task_ids: Sequence[str] | None = None,
         upstream_revision: str | None = None,
+        answers_path: str | Path | None = None,
     ) -> tuple[dict[str, bytes], dict[str, bytes]]:
         task_ids = (
             list(selected_task_ids)
@@ -928,6 +1017,41 @@ class NotebookCellsRunner:
                 raise BenchError(
                     f"selected task_id {tid!r} not found in {self.benchmark_id!r}"
                 )
+
+        # INV-2 / P1-2: Resolve held-out expected outputs strictly from explicit/seal-time
+        # external answers (never embedded in src/), failing closed if any answer is missing.
+        resolved_verifiers: dict[str, dict[str, Any]] = {}
+        external_answers: dict[str, str] | None = None
+        for tid in task_ids:
+            existing_vf = self._verifier_tasks.get(tid)
+            if (
+                existing_vf is not None
+                and isinstance(existing_vf.get("expected_output"), str)
+                and existing_vf["expected_output"].strip()
+            ):
+                resolved_verifiers[tid] = copy.deepcopy(existing_vf)
+                continue
+            if external_answers is None:
+                effective_answers_path = (
+                    answers_path if answers_path is not None else self._answers_path
+                )
+                external_answers = load_notebook_task_answers(effective_answers_path)
+            expected = external_answers.get(tid)
+            if not expected or not expected.strip():
+                raise BenchError(
+                    f"notebook_answers_missing: no expected_output found for task {tid!r}"
+                )
+            init = self._world_inits.get(tid) or {}
+            resolved_verifiers[tid] = {
+                "task_id": tid,
+                "expected_output": expected,
+                "expected_sha256": hashlib.sha256(
+                    expected.strip().encode("utf-8")
+                ).hexdigest(),
+                "grader_mode": str(init.get("grader_mode") or self.grader_mode),
+                "max_turns": int(init.get("max_turns") or self._max_turns),
+                "expected_verdict": "pass",
+            }
 
         env_files: dict[str, bytes] = {}
         suite_files: dict[str, bytes] = {}
@@ -983,13 +1107,11 @@ class NotebookCellsRunner:
                 )
                 + "\n"
             ).encode("utf-8")
-            if tid in self._verifier_tasks:
-                vf_rel = f"verifier/scenarios/{slug}.json"
-                vf_index[tid] = vf_rel
-                suite_files[vf_rel] = (
-                    json.dumps(self._verifier_tasks[tid], indent=2, sort_keys=True)
-                    + "\n"
-                ).encode("utf-8")
+            vf_rel = f"verifier/scenarios/{slug}.json"
+            vf_index[tid] = vf_rel
+            suite_files[vf_rel] = (
+                json.dumps(resolved_verifiers[tid], indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
 
         env_files["scenarios/index.json"] = (
             json.dumps(sc_index, indent=2, sort_keys=True) + "\n"
@@ -1007,11 +1129,14 @@ class NotebookCellsRunner:
         selected_task_ids: Sequence[str] | None = None,
         upstream_revision: str | None = None,
         parity_proof: Mapping[str, Any] | None = None,
+        answers_path: str | Path | None = None,
     ) -> dict[str, Any]:
         out = Path(output_dir).expanduser().resolve()
         out.mkdir(parents=True, exist_ok=True)
         env_files, suite_files = self.build_sealed_world_files(
-            selected_task_ids=selected_task_ids, upstream_revision=upstream_revision
+            selected_task_ids=selected_task_ids,
+            upstream_revision=upstream_revision,
+            answers_path=answers_path,
         )
         manifest = {
             "benchmark_id": self.benchmark_id,

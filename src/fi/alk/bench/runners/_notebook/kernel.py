@@ -36,11 +36,22 @@ from .._shell_exec import (
     _resolve_user_uid_gid,
     _scrubbed_env,
 )
-from .state import CellResult
+from .state import (
+    MAX_CELL_ERROR_BYTES,
+    MAX_CELL_IMAGES,
+    MAX_CELL_TEXT_BYTES,
+    MAX_IMAGE_BASE64_BYTES,
+    CellResult,
+    bound_cell_result,
+    truncate_utf8_bytes,
+)
 
 DEFAULT_CELL_TIMEOUT_SECONDS = 30.0
 DEFAULT_KERNEL_STARTUP_TIMEOUT_SECONDS = 20.0
 DEFAULT_KERNEL_CPU_BUDGET_SECONDS = 300.0
+_MAX_SUBPROCESS_RESP_BYTES = (
+    MAX_CELL_IMAGES * MAX_IMAGE_BASE64_BYTES + 4 * MAX_CELL_TEXT_BYTES + 65536
+)
 
 # Ported verbatim from FineEnvs 00-environments-101/envs/jupyter/core/e2b_sandbox.py
 # (Apache-2.0): patches matplotlib.pyplot.show() to always render through
@@ -80,6 +91,9 @@ import traceback
 req_fd = int(sys.argv[1])
 resp_fd = int(sys.argv[2])
 max_bytes = int(sys.argv[3])
+max_error_bytes = int(sys.argv[4])
+max_images = int(sys.argv[5])
+max_image_bytes = int(sys.argv[6])
 
 req_in = os.fdopen(req_fd, "r", encoding="utf-8", buffering=1)
 resp_out = os.fdopen(resp_fd, "w", encoding="utf-8", buffering=1)
@@ -87,6 +101,7 @@ resp_out = os.fdopen(resp_fd, "w", encoding="utf-8", buffering=1)
 namespace = {"__name__": "__main__"}
 exec_count = 0
 captured_images = []
+omitted_images = 0
 
 def _install_matplotlib_hook():
     try:
@@ -96,6 +111,7 @@ def _install_matplotlib_hook():
     except Exception:
         return
     def _patched_show(*args, **kwargs):
+        global omitted_images
         figs = [_plt.figure(n) for n in _plt.get_fignums()]
         if not figs:
             return
@@ -103,16 +119,20 @@ def _install_matplotlib_hook():
             buf = io.BytesIO()
             fig.savefig(buf, format="png", bbox_inches="tight", dpi=100)
             buf.seek(0)
-            captured_images.append(base64.b64encode(buf.read()).decode("ascii"))
+            encoded = base64.b64encode(buf.read()).decode("ascii")
+            if len(captured_images) < max_images and len(encoded) <= max_image_bytes:
+                captured_images.append(encoded)
+            else:
+                omitted_images += 1
         _plt.close("all")
     _plt.show = _patched_show
 
 _install_matplotlib_hook()
 
-def _cap(text):
+def _cap(text, limit=max_bytes, label="output"):
     raw = text.encode("utf-8", errors="replace")
-    if len(raw) > max_bytes:
-        return raw[:max_bytes].decode("utf-8", errors="replace") + f"\n... [truncated at {max_bytes} bytes]"
+    if len(raw) > limit:
+        return raw[:limit].decode("utf-8", errors="ignore") + f"\n... [truncated {label} at {limit} bytes]"
     return text
 
 for raw_line in req_in:
@@ -125,6 +145,7 @@ for raw_line in req_in:
     code = str(payload.get("code") or "")
     exec_count += 1
     captured_images.clear()
+    omitted_images = 0
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     text_results = []
@@ -157,12 +178,15 @@ for raw_line in req_in:
     finally:
         sys.stdout, sys.stderr = old_stdout, old_stderr
 
+    capped_results = [_cap(t, max_bytes, "text_results") for t in text_results]
+    if omitted_images > 0:
+        capped_results.append(f"[truncated images: {omitted_images} image(s) omitted]")
     resp = {
-        "stdout": _cap(stdout_buf.getvalue()),
-        "stderr": _cap(stderr_buf.getvalue()),
-        "error": _cap(error_str) if error_str is not None else None,
+        "stdout": _cap(stdout_buf.getvalue(), max_bytes, "stdout"),
+        "stderr": _cap(stderr_buf.getvalue(), max_bytes, "stderr"),
+        "error": _cap(error_str, max_error_bytes, "error") if error_str is not None else None,
         "error_name": error_name,
-        "text_results": [_cap(t) for t in text_results],
+        "text_results": capped_results,
         "images": list(captured_images),
         "execution_count": exec_count,
         "success": success,
@@ -218,7 +242,10 @@ class IpykernelSession:
         startup_timeout_seconds: float = DEFAULT_KERNEL_STARTUP_TIMEOUT_SECONDS,
         run_as_user: str | None = None,
         tracked_pgids: set[int] | None = None,
-        max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES,
+        max_output_bytes: int = MAX_CELL_TEXT_BYTES,
+        max_error_bytes: int = MAX_CELL_ERROR_BYTES,
+        max_images: int = MAX_CELL_IMAGES,
+        max_image_bytes: int = MAX_IMAGE_BASE64_BYTES,
         _kernel_manager_factory: Any | None = None,
     ) -> None:
         self._workspace_dir = Path(workspace_dir).resolve()
@@ -226,15 +253,23 @@ class IpykernelSession:
         self._startup_timeout_seconds = float(startup_timeout_seconds)
         self._run_as_user = run_as_user
         self._tracked_pgids = tracked_pgids
-        self._max_output_bytes = int(max_output_bytes)
+        self._max_output_bytes = min(int(max_output_bytes), MAX_TOOL_OUTPUT_BYTES)
+        self._max_error_bytes = int(max_error_bytes)
+        self._max_images = int(max_images)
+        self._max_image_bytes = int(max_image_bytes)
         self._km_factory = _kernel_manager_factory
 
         self._runtime_dir: Path | None = None
+        self._connection_file: Path | None = None
         self._km: Any = None
         self._kc: Any = None
         self._pgid: int | None = None
         self._closed = False
         self._start()
+
+    @property
+    def connection_file(self) -> Path | None:
+        return self._connection_file
 
     def _start(self) -> None:
         if self._km_factory is not None:
@@ -255,9 +290,11 @@ class IpykernelSession:
         self._runtime_dir = runtime_dir
 
         popen_extra = _popen_user_kwargs(self._run_as_user)
+        agent_uid: int | None = None
+        agent_gid: int | None = None
         if self._run_as_user:
-            uid, gid = _resolve_user_uid_gid(self._run_as_user)
-            _chown_tree(runtime_dir, uid, gid)
+            agent_uid, agent_gid = _resolve_user_uid_gid(self._run_as_user)
+            _chown_tree(runtime_dir, agent_uid, agent_gid)
 
         env = _scrubbed_env(
             self._workspace_dir,
@@ -270,8 +307,24 @@ class IpykernelSession:
         cpu_budget = max(
             DEFAULT_KERNEL_CPU_BUDGET_SECONDS, self._cell_timeout_seconds * 10.0
         )
+        conn_path = runtime_dir / "kernel.json"
         km = km_cls(kernel_name="python3")
+        km.connection_file = str(conn_path)
+        self._connection_file = conn_path
         try:
+            # C13 / P1-1: Write connection file inside runtime_dir and chown to agent
+            # UID/GID (mode 0o600) BEFORE launching the kernel subprocess so a distinct
+            # agent UID can read its own connection file.
+            write_cf = getattr(km, "write_connection_file", None)
+            if callable(write_cf):
+                write_cf()
+            actual_cf = Path(str(getattr(km, "connection_file", conn_path)))
+            self._connection_file = actual_cf
+            if actual_cf.exists():
+                os.chmod(actual_cf, 0o600)
+                if agent_uid is not None and agent_gid is not None:
+                    _chown_tree(actual_cf, agent_uid, agent_gid)
+
             km.start_kernel(
                 cwd=str(self._workspace_dir),
                 env=env,
@@ -349,35 +402,53 @@ class IpykernelSession:
         execution_count = 0
         stdout_bytes = 0
         stderr_bytes = 0
+        text_result_bytes = 0
+        stdout_truncated = False
+        stderr_truncated = False
+        text_results_truncated = False
+        dropped_oversized_images = 0
+        dropped_excess_images = 0
 
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._kill_on_timeout()
-                return CellResult(
-                    stdout="".join(stdout_parts),
-                    stderr="".join(stderr_parts),
-                    error=f"TimeoutError: cell execution exceeded {timeout_seconds:.1f}s",
-                    error_name="TimeoutError",
-                    text_results=text_results,
-                    images=images,
-                    execution_count=execution_count,
-                    success=False,
+                return bound_cell_result(
+                    CellResult(
+                        stdout="".join(stdout_parts),
+                        stderr="".join(stderr_parts),
+                        error=f"TimeoutError: cell execution exceeded {timeout_seconds:.1f}s",
+                        error_name="TimeoutError",
+                        text_results=text_results,
+                        images=images,
+                        execution_count=execution_count,
+                        success=False,
+                    ),
+                    max_text_bytes=self._max_output_bytes,
+                    max_error_bytes=self._max_error_bytes,
+                    max_images=self._max_images,
+                    max_image_bytes=self._max_image_bytes,
                 )
             try:
                 msg = self._kc.get_iopub_msg(timeout=min(remaining, 0.25))
             except queue.Empty:
                 continue
             except Exception as exc:
-                return CellResult(
-                    stdout="".join(stdout_parts),
-                    stderr="".join(stderr_parts),
-                    error=f"KernelError: {exc}",
-                    error_name="KernelError",
-                    text_results=text_results,
-                    images=images,
-                    execution_count=execution_count,
-                    success=False,
+                return bound_cell_result(
+                    CellResult(
+                        stdout="".join(stdout_parts),
+                        stderr="".join(stderr_parts),
+                        error=f"KernelError: {exc}",
+                        error_name="KernelError",
+                        text_results=text_results,
+                        images=images,
+                        execution_count=execution_count,
+                        success=False,
+                    ),
+                    max_text_bytes=self._max_output_bytes,
+                    max_error_bytes=self._max_error_bytes,
+                    max_images=self._max_images,
+                    max_image_bytes=self._max_image_bytes,
                 )
 
             parent_id = (msg.get("parent_header") or {}).get("msg_id")
@@ -394,16 +465,35 @@ class IpykernelSession:
             elif msg_type == "stream":
                 name = content.get("name")
                 text = str(content.get("text") or "")
+                raw = text.encode("utf-8", errors="replace")
                 if name == "stdout":
                     if stdout_bytes < self._max_output_bytes:
-                        chunk = text[: self._max_output_bytes - stdout_bytes]
-                        stdout_parts.append(chunk)
-                        stdout_bytes += len(chunk.encode("utf-8", errors="replace"))
+                        budget = self._max_output_bytes - stdout_bytes
+                        if len(raw) <= budget:
+                            stdout_parts.append(text)
+                            stdout_bytes += len(raw)
+                        else:
+                            stdout_parts.append(
+                                raw[:budget].decode("utf-8", errors="ignore")
+                            )
+                            stdout_bytes = self._max_output_bytes
+                            stdout_truncated = True
+                    elif raw:
+                        stdout_truncated = True
                 elif name == "stderr":
                     if stderr_bytes < self._max_output_bytes:
-                        chunk = text[: self._max_output_bytes - stderr_bytes]
-                        stderr_parts.append(chunk)
-                        stderr_bytes += len(chunk.encode("utf-8", errors="replace"))
+                        budget = self._max_output_bytes - stderr_bytes
+                        if len(raw) <= budget:
+                            stderr_parts.append(text)
+                            stderr_bytes += len(raw)
+                        else:
+                            stderr_parts.append(
+                                raw[:budget].decode("utf-8", errors="ignore")
+                            )
+                            stderr_bytes = self._max_output_bytes
+                            stderr_truncated = True
+                    elif raw:
+                        stderr_truncated = True
             elif msg_type in ("execute_result", "display_data"):
                 ec = content.get("execution_count")
                 if isinstance(ec, int):
@@ -412,16 +502,36 @@ class IpykernelSession:
                 if isinstance(data, dict):
                     png = data.get("image/png")
                     if isinstance(png, str) and png:
-                        images.append(png)
+                        png_bytes = len(png.encode("utf-8", errors="replace"))
+                        if png_bytes > self._max_image_bytes:
+                            dropped_oversized_images += 1
+                        elif len(images) >= self._max_images:
+                            dropped_excess_images += 1
+                        else:
+                            images.append(png)
                     plain = data.get("text/plain")
                     if isinstance(plain, str) and plain and not png:
-                        text_results.append(plain[: self._max_output_bytes])
+                        plain_raw = plain.encode("utf-8", errors="replace")
+                        if text_result_bytes < self._max_output_bytes:
+                            budget = self._max_output_bytes - text_result_bytes
+                            if len(plain_raw) <= budget:
+                                text_results.append(plain)
+                                text_result_bytes += len(plain_raw)
+                            else:
+                                text_results.append(
+                                    truncate_utf8_bytes(plain, budget, "text_results")
+                                )
+                                text_result_bytes = self._max_output_bytes
+                                text_results_truncated = True
+                        else:
+                            text_results_truncated = True
             elif msg_type == "error":
                 error_name = str(content.get("ename") or "Error")
                 evalue = str(content.get("evalue") or "")
                 tb = content.get("traceback") or []
                 tb_str = "\n".join(str(line) for line in tb) if isinstance(tb, list) else str(tb)
-                error = f"{error_name}: {evalue}\n{tb_str}".strip()
+                raw_err = f"{error_name}: {evalue}\n{tb_str}".strip()
+                error = truncate_utf8_bytes(raw_err, self._max_error_bytes, "error")
             elif msg_type == "status" and content.get("execution_state") == "idle":
                 break
 
@@ -435,9 +545,33 @@ class IpykernelSession:
         except Exception:
             pass
 
+        stdout_str = "".join(stdout_parts)
+        if stdout_truncated:
+            stdout_str += f"\n... [truncated stdout at {self._max_output_bytes} bytes]"
+        stderr_str = "".join(stderr_parts)
+        if stderr_truncated:
+            stderr_str += f"\n... [truncated stderr at {self._max_output_bytes} bytes]"
+        if text_results_truncated and (
+            not text_results or "[truncated text_results" not in text_results[-1]
+        ):
+            text_results.append(
+                f"... [truncated text_results at {self._max_output_bytes} bytes]"
+            )
+        if dropped_oversized_images or dropped_excess_images:
+            img_notes: list[str] = []
+            if dropped_oversized_images:
+                img_notes.append(
+                    f"{dropped_oversized_images} image(s) exceeded {self._max_image_bytes} bytes"
+                )
+            if dropped_excess_images:
+                img_notes.append(
+                    f"{dropped_excess_images} image(s) exceeded max {self._max_images} per cell"
+                )
+            text_results.append(f"[truncated images: {'; '.join(img_notes)}]")
+
         return CellResult(
-            stdout="".join(stdout_parts),
-            stderr="".join(stderr_parts),
+            stdout=stdout_str,
+            stderr=stderr_str,
             error=error,
             error_name=error_name,
             text_results=text_results,
@@ -492,13 +626,19 @@ class LocalSubprocessKernelSession:
         cell_timeout_seconds: float = DEFAULT_CELL_TIMEOUT_SECONDS,
         run_as_user: str | None = None,
         tracked_pgids: set[int] | None = None,
-        max_output_bytes: int = MAX_TOOL_OUTPUT_BYTES,
+        max_output_bytes: int = MAX_CELL_TEXT_BYTES,
+        max_error_bytes: int = MAX_CELL_ERROR_BYTES,
+        max_images: int = MAX_CELL_IMAGES,
+        max_image_bytes: int = MAX_IMAGE_BASE64_BYTES,
     ) -> None:
         self._workspace_dir = Path(workspace_dir).resolve()
         self._cell_timeout_seconds = float(cell_timeout_seconds)
         self._run_as_user = run_as_user
         self._tracked_pgids = tracked_pgids
-        self._max_output_bytes = int(max_output_bytes)
+        self._max_output_bytes = min(int(max_output_bytes), MAX_TOOL_OUTPUT_BYTES)
+        self._max_error_bytes = int(max_error_bytes)
+        self._max_images = int(max_images)
+        self._max_image_bytes = int(max_image_bytes)
 
         self._proc: subprocess.Popen[bytes] | None = None
         self._pgid: int | None = None
@@ -525,6 +665,9 @@ class LocalSubprocessKernelSession:
                     str(req_r),
                     str(resp_w),
                     str(self._max_output_bytes),
+                    str(self._max_error_bytes),
+                    str(self._max_images),
+                    str(self._max_image_bytes),
                 ],
                 cwd=str(self._workspace_dir),
                 env=_scrubbed_env(self._workspace_dir),
@@ -598,15 +741,21 @@ class LocalSubprocessKernelSession:
                 raw_line = bytes(self._resp_buf[:nl_idx])
                 del self._resp_buf[: nl_idx + 1]
                 data = json.loads(raw_line.decode("utf-8", errors="replace"))
-                return CellResult(
-                    stdout=str(data.get("stdout") or ""),
-                    stderr=str(data.get("stderr") or ""),
-                    error=data.get("error"),
-                    error_name=data.get("error_name"),
-                    text_results=list(data.get("text_results") or []),
-                    images=list(data.get("images") or []),
-                    execution_count=int(data.get("execution_count") or 0),
-                    success=bool(data.get("success", False)),
+                return bound_cell_result(
+                    CellResult(
+                        stdout=str(data.get("stdout") or ""),
+                        stderr=str(data.get("stderr") or ""),
+                        error=data.get("error"),
+                        error_name=data.get("error_name"),
+                        text_results=list(data.get("text_results") or []),
+                        images=list(data.get("images") or []),
+                        execution_count=int(data.get("execution_count") or 0),
+                        success=bool(data.get("success", False)),
+                    ),
+                    max_text_bytes=self._max_output_bytes,
+                    max_error_bytes=self._max_error_bytes,
+                    max_images=self._max_images,
+                    max_image_bytes=self._max_image_bytes,
                 )
 
             remaining = deadline - time.monotonic()
@@ -637,6 +786,16 @@ class LocalSubprocessKernelSession:
                     success=False,
                 )
             self._resp_buf.extend(chunk)
+            if len(self._resp_buf) > _MAX_SUBPROCESS_RESP_BYTES:
+                self.shutdown()
+                return CellResult(
+                    error=(
+                        f"KernelError: cell response exceeded maximum buffer limit "
+                        f"({_MAX_SUBPROCESS_RESP_BYTES} bytes)"
+                    ),
+                    error_name="KernelError",
+                    success=False,
+                )
 
     def shutdown(self) -> None:
         self._closed = True

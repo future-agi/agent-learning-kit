@@ -1,4 +1,4 @@
-# Portions adapted from FineEnvs 01-latex-ocr (BSD-3-Clause, Meta Platforms, Inc.); see ALK/NOTICE.
+# Portions adapted from FineEnvs 01-latex-ocr (BSD-3-Clause, Meta Platforms, Inc. & Hugging Face, Inc.); see LICENSES/BSD-3-Clause-FineEnvs-latex-ocr.txt and NOTICE.
 """LaTeX OCR normalization, character error rate, length guard, and dense grading.
 
 Implements the exact smooth OCR reward formulation from FineEnvs ``01-latex-ocr``:

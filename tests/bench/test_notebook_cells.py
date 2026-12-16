@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import queue
+import stat
+import sys
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -35,12 +38,20 @@ from fi.alk.bench.runners._notebook import (
     JUPYTER_TEST_COUNT,
     JUPYTER_TRAIN_COUNT,
     MATPLOTLIB_SETUP_CODE,
+    MAX_CELL_ERROR_BYTES,
+    MAX_CELL_IMAGES,
+    MAX_CELL_TEXT_BYTES,
+    MAX_IMAGE_BASE64_BYTES,
     CellResult,
     IpykernelSession,
     NotebookCell,
     NotebookTracker,
+    bound_cell_result,
     create_kernel_session,
+    default_notebook_answers_path,
+    load_notebook_task_answers,
 )
+from fi.alk.bench.runners._notebook import kernel as nb_kernel_mod
 from fi.alk.bench.runners.notebook_cells import (
     RUNNER_KIND_NOTEBOOK_CELLS,
     WORLD_RUNTIME_NOTEBOOK_CELLS,
@@ -159,7 +170,11 @@ def test_five_tools_end_to_end_and_env_scrubbing(
     monkeypatch.setenv("ALK_VERIFIER_CANARY_ORDER", "first")
     monkeypatch.setenv("ALK_SECRET_TOKEN", "do-not-leak")
 
-    runner = NotebookCellsRunner(benchmark_id="jupyter_agent", cell_timeout_seconds=10.0)
+    runner = NotebookCellsRunner(
+        benchmark_id="jupyter_agent",
+        cell_timeout_seconds=10.0,
+        answers_path=default_notebook_answers_path(),
+    )
     try:
         assert isinstance(runner, BenchmarkRunnerProtocol)
         assert runner.runner_kind == RUNNER_KIND_NOTEBOOK_CELLS
@@ -268,6 +283,7 @@ def test_kernel_cell_timeout_kills_process_and_recovers() -> None:
         benchmark_id="jupyter_agent",
         cell_timeout_seconds=1.0,
         prefer_ipykernel=False,
+        answers_path=default_notebook_answers_path(),
     )
     try:
         ep = runner.open_episode("jupyter-037")
@@ -581,17 +597,17 @@ def test_46_tasks_splits_sealed_release_roundtrip_and_inv2(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# 6. INV-6 AST scan: e2b_code_interpreter is NEVER imported in bench/runners/
+# 6. INV-6 AST scan: e2b_code_interpreter is NEVER imported anywhere in src/
 # ---------------------------------------------------------------------------
 
 
-def test_inv6_no_e2b_code_interpreter_import_anywhere_in_runners() -> None:
+def test_inv6_no_e2b_code_interpreter_import_anywhere_in_src() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    runners_dir = repo_root / "src" / "fi" / "alk" / "bench" / "runners"
-    assert runners_dir.is_dir()
+    src_dir = repo_root / "src"
+    assert src_dir.is_dir()
 
-    py_files = sorted(runners_dir.rglob("*.py"))
-    assert py_files, "expected runner python files under src/fi/alk/bench/runners"
+    py_files = sorted(src_dir.rglob("*.py"))
+    assert py_files, "expected python files under src/"
 
     offenders: list[str] = []
     for py_path in py_files:
@@ -614,7 +630,11 @@ def test_inv6_no_e2b_code_interpreter_import_anywhere_in_runners() -> None:
 
 
 def test_max_turns_enforcement_and_reference_parity() -> None:
-    runner = NotebookCellsRunner(benchmark_id="jupyter_agent", max_turns=3)
+    runner = NotebookCellsRunner(
+        benchmark_id="jupyter_agent",
+        max_turns=3,
+        answers_path=default_notebook_answers_path(),
+    )
     try:
         ep = runner.open_episode("jupyter-037")
         r1 = ep.call_tool("add_and_execute_code_cell", {"code": "a = 1"})
@@ -734,4 +754,357 @@ def test_ipykernel_session_error_message_and_timeout(tmp_path: Path) -> None:
         assert session.is_alive is False
     finally:
         session.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 7. Gate G1 remediation regressions (P1-1, P1-2, P2-B, P2-D, P2-H)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_ipykernel_connection_file_in_runtime_dir_and_chowned_to_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1 / C13: connection_file lives inside runtime_dir, mode 0o600, chowned before start_kernel."""
+    agent_uid = os.getuid() + 210
+    agent_gid = os.getgid() + 210
+    monkeypatch.setattr(
+        nb_kernel_mod,
+        "_resolve_user_uid_gid",
+        lambda u: (agent_uid, agent_gid) if u == "svc-agent-0" else (_ for _ in ()).throw(KeyError(u)),
+    )
+
+    events: list[tuple[str, Any]] = []
+
+    def _spy_chown(root: Path, uid: int, gid: int) -> None:
+        events.append(("chown", Path(root), uid, gid))
+
+    monkeypatch.setattr(nb_kernel_mod, "_chown_tree", _spy_chown)
+
+    class _NoOpClient:
+        def start_channels(self) -> None:
+            return None
+
+        def wait_for_ready(self, timeout: float = 10.0) -> None:
+            _ = timeout
+
+        def execute(self, code: str, *, store_history: bool = True) -> str:
+            _ = code, store_history
+            return "m-1"
+
+        def get_iopub_msg(self, timeout: float = 0.25) -> dict[str, Any]:
+            _ = timeout
+            return {
+                "parent_header": {"msg_id": "m-1"},
+                "msg_type": "status",
+                "content": {"execution_state": "idle"},
+            }
+
+        def get_shell_msg(self, timeout: float = 1.0) -> dict[str, Any]:
+            _ = timeout
+            raise queue.Empty()
+
+        def stop_channels(self) -> None:
+            return None
+
+    class _RecordingKM:
+        def __init__(self, kernel_name: str = "python3") -> None:
+            self.kernel_name = kernel_name
+            self.connection_file: str = ""
+            self.kernel = None
+            self.alive = True
+            self._client = _NoOpClient()
+
+        def write_connection_file(self) -> None:
+            assert self.connection_file, "connection_file must be set before write_connection_file()"
+            p = Path(self.connection_file)
+            p.write_text('{"ip": "127.0.0.1"}\n', encoding="utf-8")
+            os.chmod(p, 0o644)
+            events.append(("write_connection_file", p))
+
+        def start_kernel(self, **kwargs: Any) -> None:
+            p = Path(self.connection_file)
+            mode = stat.S_IMODE(p.stat().st_mode)
+            events.append(("start_kernel", p, mode, kwargs.get("user"), kwargs.get("group")))
+
+        def client(self) -> _NoOpClient:
+            return self._client
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def shutdown_kernel(self, now: bool = True) -> None:
+            _ = now
+            self.alive = False
+
+    ws = tmp_path / "ws_uid"
+    ws.mkdir()
+    session = IpykernelSession(
+        ws,
+        run_as_user="svc-agent-0",
+        _kernel_manager_factory=_RecordingKM,
+    )
+    try:
+        cf = session.connection_file
+        assert cf is not None
+        assert session._runtime_dir is not None
+        assert cf.parent == session._runtime_dir
+        assert cf.name == "kernel.json"
+
+        # Ordering: write_connection_file -> chown(kernel.json, agent_uid, agent_gid) -> start_kernel
+        write_idx = next(i for i, e in enumerate(events) if e[0] == "write_connection_file")
+        chown_cf_idx = next(
+            i for i, e in enumerate(events) if e[0] == "chown" and e[1] == cf
+        )
+        start_idx = next(i for i, e in enumerate(events) if e[0] == "start_kernel")
+        assert write_idx < chown_cf_idx < start_idx
+        assert events[chown_cf_idx] == ("chown", cf, agent_uid, agent_gid)
+        # Mode 0o600 and distinct UID/GID passed to start_kernel
+        assert events[start_idx] == ("start_kernel", cf, 0o600, agent_uid, agent_gid)
+    finally:
+        session.shutdown()
+
+    # Linux-root live distinct-UID verification (matches test_distinct_uid_shell.py pattern)
+    if sys.platform.startswith("linux") and os.geteuid() == 0:
+        import pwd
+
+        try:
+            pw = pwd.getpwnam("svc-agent-0")
+        except KeyError:
+            pw = None
+        if pw is not None and nb_kernel_mod.is_ipykernel_available():
+            live_ws = tmp_path / "ws_live_uid"
+            live_ws.mkdir()
+            nb_kernel_mod._chown_tree(live_ws, pw.pw_uid, pw.pw_gid)
+            live_sess = IpykernelSession(live_ws, run_as_user="svc-agent-0")
+            try:
+                assert live_sess.connection_file is not None
+                st = live_sess.connection_file.stat()
+                assert st.st_uid == pw.pw_uid
+                assert st.st_gid == pw.pw_gid
+                assert stat.S_IMODE(st.st_mode) == 0o600
+                res = live_sess.execute("import os; print(os.getuid())")
+                assert res.success is True
+                assert res.stdout.strip() == str(pw.pw_uid)
+            finally:
+                live_sess.shutdown()
+
+
+def test_p1_2_no_expected_outputs_in_notebook_source_and_seal_requires_answers(
+    tmp_path: Path,
+) -> None:
+    """P1-2 / INV-2: zero expected_output values live inside src/fi/alk/bench/runners/_notebook/."""
+    answers_path = default_notebook_answers_path()
+    assert answers_path.is_file()
+    answers = load_notebook_task_answers(answers_path)
+    assert len(answers) == 46
+    answer_values = set(answers.values())
+
+    # 1. Bundled JUPYTER_TASKS carry NO expected_output at all
+    assert all(t.expected_output is None for t in JUPYTER_TASKS)
+    default_runner = NotebookCellsRunner(benchmark_id="jupyter_agent")
+    try:
+        assert default_runner._verifier_tasks == {}
+        # Sealing without an available answers file MUST fail closed with notebook_answers_missing
+        with pytest.raises(BenchError, match="notebook_answers_missing"):
+            default_runner.seal_release_bundle(
+                tmp_path / "missing_answers_seal",
+                answers_path=tmp_path / "does_not_exist.json",
+            )
+    finally:
+        default_runner.close()
+
+    # 2. AST & source scan over src/fi/alk/bench/runners/_notebook/
+    nb_dir = Path(__file__).resolve().parents[2] / "src" / "fi" / "alk" / "bench" / "runners" / "_notebook"
+    py_files = sorted(nb_dir.rglob("*.py"))
+    assert py_files
+
+    non_prompt_unique_answers = (
+        "dlrow olleh",
+        "479001600",
+        "832040",
+        "1048576",
+        "3628800",
+        "92160",
+        "[1, 2, 3, 4, 5, 6, 7, 8, 9]",
+        "11111111",
+        "HELLO WORLD",
+        "224.6",
+        "3025",
+        "53.0",
+        "0.965",
+        "5050",
+        "6765",
+        "89.3",
+        "1540",
+    )
+    for py_path in py_files:
+        src = py_path.read_text(encoding="utf-8")
+        for secret in non_prompt_unique_answers:
+            assert secret not in src, f"P1-2 leak: answer {secret!r} found in {py_path}"
+        tree = ast.parse(src, filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert node.value not in answer_values, (
+                    f"P1-2 leak: literal string {node.value!r} in {py_path}:{node.lineno} "
+                    "matches a held-out notebook answer"
+                )
+
+
+def test_p2_b_cell_output_image_and_error_size_caps(tmp_path: Path) -> None:
+    """P2-B: cap images (max 8, max 2 MiB each), text (64 KiB), and error (16 KiB) with markers."""
+    oversized_img = "A" * (MAX_IMAGE_BASE64_BYTES + 1024)
+    small_img = "iVBORw0KGgo="
+    big_stdout = "s" * (MAX_CELL_TEXT_BYTES + 5000)
+    big_error = "e" * (MAX_CELL_ERROR_BYTES + 5000)
+
+    # Direct bound_cell_result check
+    raw = CellResult(
+        stdout=big_stdout,
+        stderr=big_stdout,
+        error=big_error,
+        error_name="ValueError",
+        text_results=["t" * (MAX_CELL_TEXT_BYTES + 2000)],
+        images=[oversized_img] + [small_img] * (MAX_CELL_IMAGES + 4),
+        execution_count=1,
+        success=False,
+    )
+    bounded = bound_cell_result(raw)
+    assert len(bounded.images) == MAX_CELL_IMAGES
+    assert all(img == small_img for img in bounded.images)
+    assert "[truncated stdout" in bounded.stdout
+    assert "[truncated stderr" in bounded.stderr
+    assert "[truncated error" in (bounded.error or "")
+    assert len((bounded.error or "").encode("utf-8")) < MAX_CELL_ERROR_BYTES + 128
+    assert len(bounded.stdout.encode("utf-8")) < MAX_CELL_TEXT_BYTES + 128
+    assert any("[truncated images:" in t for t in bounded.text_results)
+
+    # IpykernelSession streaming enforcement check (200 images -> only 8 kept in memory)
+    class _SpamClient:
+        def __init__(self) -> None:
+            self._seq = 0
+            self._iopub: list[dict[str, Any]] = []
+
+        def start_channels(self) -> None:
+            return None
+
+        def wait_for_ready(self, timeout: float = 10.0) -> None:
+            _ = timeout
+
+        def execute(self, code: str, *, store_history: bool = True) -> str:
+            _ = code, store_history
+            self._seq += 1
+            mid = f"spam-{self._seq}"
+            if self._seq == 1:
+                self._iopub.append(
+                    {"parent_header": {"msg_id": mid}, "msg_type": "status", "content": {"execution_state": "idle"}}
+                )
+            else:
+                # 1 oversized image + 20 normal images + huge stdout + huge error
+                self._iopub.append(
+                    {"parent_header": {"msg_id": mid}, "msg_type": "display_data", "content": {"data": {"image/png": oversized_img}}}
+                )
+                for _ in range(20):
+                    self._iopub.append(
+                        {"parent_header": {"msg_id": mid}, "msg_type": "display_data", "content": {"data": {"image/png": small_img}}}
+                    )
+                self._iopub.append(
+                    {"parent_header": {"msg_id": mid}, "msg_type": "stream", "content": {"name": "stdout", "text": big_stdout}}
+                )
+                self._iopub.append(
+                    {"parent_header": {"msg_id": mid}, "msg_type": "error", "content": {"ename": "RuntimeError", "evalue": big_error, "traceback": []}}
+                )
+                self._iopub.append(
+                    {"parent_header": {"msg_id": mid}, "msg_type": "status", "content": {"execution_state": "idle"}}
+                )
+            return mid
+
+        def get_iopub_msg(self, timeout: float = 0.25) -> dict[str, Any]:
+            _ = timeout
+            if not self._iopub:
+                raise queue.Empty()
+            return self._iopub.pop(0)
+
+        def get_shell_msg(self, timeout: float = 1.0) -> dict[str, Any]:
+            _ = timeout
+            raise queue.Empty()
+
+        def stop_channels(self) -> None:
+            return None
+
+    class _SpamKM:
+        def __init__(self, kernel_name: str = "python3") -> None:
+            self.kernel_name = kernel_name
+            self.connection_file = ""
+            self.kernel = None
+            self.alive = True
+            self._client = _SpamClient()
+
+        def start_kernel(self, **kwargs: Any) -> None:
+            _ = kwargs
+
+        def client(self) -> _SpamClient:
+            return self._client
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def shutdown_kernel(self, now: bool = True) -> None:
+            _ = now
+            self.alive = False
+
+    ws = tmp_path / "ws_caps"
+    ws.mkdir()
+    sess = IpykernelSession(ws, _kernel_manager_factory=_SpamKM)
+    try:
+        res = sess.execute("spam()")
+        assert len(res.images) == MAX_CELL_IMAGES
+        assert "[truncated stdout" in res.stdout
+        assert "[truncated error" in (res.error or "")
+        assert any("[truncated images:" in t for t in res.text_results)
+    finally:
+        sess.shutdown()
+
+
+def test_p2_d_missing_expected_output_returns_errored_ungraded_never_zero() -> None:
+    """P2-D / INV-1: missing or empty expected_output returns ungraded / Status.ERRORED, reward=None."""
+    runner = NotebookCellsRunner(benchmark_id="jupyter_agent", prefer_ipykernel=False)
+    try:
+        for bad_vf in ({"task_id": "jupyter-037"}, {"task_id": "jupyter-037", "expected_output": "   "}):
+            verdict = runner.grade_trial(
+                {"task_id": "jupyter-037", "submitted_answer": "110", "last_output": "110"},
+                verifier_spec=bad_vf,
+                task_id="jupyter-037",
+            )
+            assert verdict["reward"] is None
+            assert verdict["errored"] is True
+            assert verdict["grading_status"] == "ungraded"
+            assert verdict["status"] == "errored"
+            assert verdict["failure_code"] == "missing_expected_output"
+            assert verdict["details"]["failure_code"] == "missing_expected_output"
+    finally:
+        runner.close()
+
+
+def test_p2_h_normalized_grader_rejects_answer_spraying() -> None:
+    """P2-H: a 254-char answer spray holding all 46 answers MUST fail normalized mode on every task."""
+    answers = load_notebook_task_answers(default_notebook_answers_path())
+    unique_answers = list(dict.fromkeys(answers.values()))
+    spray = " ".join(unique_answers)
+    assert len(spray) >= 200, f"expected >=200 char spray, got {len(spray)}"
+
+    for tid, expected in answers.items():
+        ok, _ = grade_notebook_output(expected, spray, mode="normalized")
+        assert ok is False, f"normalized mode accepted answer spray for {tid} ({expected!r})"
+
+    # Short numeric spray under 128 chars must also be rejected
+    short_num_spray = "3 4 6 7 8 9 12 14 25 27 32 45 47 110 150"
+    ok_num, _ = grade_notebook_output("14", short_num_spray, mode="normalized")
+    assert ok_num is False
+
+    # Short text substring spray must also be rejected
+    ok_y, _ = grade_notebook_output("y", "hello from jupyter", mode="normalized")
+    assert ok_y is False
+    ok_true, _ = grade_notebook_output("True", "NotTrue", mode="normalized")
+    assert ok_true is False
+
 

@@ -1,4 +1,4 @@
-# Portions adapted from FineEnvs 01-latex-ocr (BSD-3-Clause, Meta Platforms, Inc.); see ALK/NOTICE.
+# Portions adapted from FineEnvs 01-latex-ocr (BSD-3-Clause, Meta Platforms, Inc. & Hugging Face, Inc.); see LICENSES/BSD-3-Clause-FineEnvs-latex-ocr.txt and NOTICE.
 """LaTeX OCR corpus adapters: BYO-only ``latex_ocr`` and hosted CC0 ``latex_ocr_fixture``.
 
 Compliance boundary:
@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ....media import Media
+from ...releases import ReleaseError
 from ..index import DraftTask, IndexedTask
 from ..licenses import license_text_sha256
 from ..manifest import UNVERIFIED_SPDX, CorpusLicense, RenderPolicy
@@ -55,8 +56,21 @@ class LatexOcrAdapter(CorpusAdapter):
     def __init__(self, *, license_info: CorpusLicense | None = None) -> None:
         self._license_override = license_info
 
+    def validate_hosted_allowed(self, *, hosted: bool = True) -> None:
+        """Enforce ``byo_only=True`` strictly so BYO-only adapters never seal for hosting."""
+        if hosted and self.byo_only:
+            raise ReleaseError(
+                "corpus_byo_only",
+                f"corpus adapter {self.name!r} is strictly BYO-only and cannot be sealed "
+                "for hosted serving; use hosted=False for BYO or latex_ocr_fixture for hosted CC0.",
+            )
+
     def license(self) -> CorpusLicense:
         if self._license_override is not None:
+            if self.byo_only and self._license_override.commercial_use:
+                # P2-L: Enforce byo_only=True even when a caller supplies a custom license_info
+                # so validate_license(adapter.license(), hosted=True) always refuses hosted sealing.
+                return self._license_override.model_copy(update={"commercial_use": False})
             return self._license_override
         return CorpusLicense(
             spdx=UNVERIFIED_SPDX,

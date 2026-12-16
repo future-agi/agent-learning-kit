@@ -69,10 +69,12 @@ def _letters(word: str) -> str:
     )
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060]")
+
 _TAG_NAMES = "|".join(_letters(w) for w in ("score", "points", "assessment", "errors"))
 
 JUDGE_TAG = re.compile(
-    rf"{_LT}(?P<inner>\s{{0,8}}(?:[/／]\s{{0,8}})?(?:{_TAG_NAMES})(?![^\W_])[^\n<>]{{0,40}}?){_GT}",
+    rf"{_LT}(?P<inner>\s{{0,8}}(?:[/／]\s{{0,8}})?(?:{_TAG_NAMES})(?![^\W_])[^<>]{{0,40}}?){_GT}",
     re.IGNORECASE,
 )
 
@@ -227,10 +229,15 @@ def read_proof_file(paths: Path | Sequence[Path]) -> tuple[str | None, str]:
 def sanitize_proof(proof: str) -> tuple[str, int]:
     """Neutralise judge tags, prompt headers/sections, rules, and fake fences in ``proof``.
 
+    Strips invisible zero-width characters (``\u200b``, ``\u200c``, ``\u200d``,
+    ``\ufeff``, ``\u2060``) first so split tags like ``<sc\\u200bore>7</score>`` cannot
+    evade ``JUDGE_TAG``.
+
     Returns ``(sanitized_text, counted_edits)`` where horizontal rules are rewritten
     but not included in ``counted_edits``. Idempotent: a second pass yields 0 edits.
     """
-    edits = 0
+    proof, zw_edits = _ZERO_WIDTH_RE.subn("", proof)
+    edits = zw_edits
     for pattern, replace, counted in NEUTRALISERS:
         proof, count = pattern.subn(replace, proof)
         if counted:

@@ -32,6 +32,7 @@ from FineEnvs, including:
   Portions adapted from FineEnvs 01-latex-ocr (adapted from openenv/OpenEnv PR #1003,
   commit 9fc674b9922f22d2e62274b09476236bcf7984eb), licensed under the BSD 3-Clause License,
   Copyright (c) Meta Platforms, Inc. and affiliates; Copyright (c) 2026, Hugging Face, Inc.
+  See LICENSES/BSD-3-Clause-FineEnvs-latex-ocr.txt for the full license text.
 
 Additional per-suite upstream license and notice obligations (including
 MIT-licensed SmolDataEnvs trajectory grader derivatives and Apache-2.0

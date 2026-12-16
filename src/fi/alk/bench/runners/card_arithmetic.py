@@ -56,7 +56,7 @@ from ..tau_world_sealing import (
 )
 from ..world_observation import WorldObservation
 from ._cards.expr import check, steps, to_text
-from ._cards.solver import solve
+from ._cards.solver import CardSolverTimeoutError, solve
 from ._cards.tasks import (
     LEVELS,
     RULES,
@@ -212,9 +212,15 @@ def evaluate_card_decision(
 
 
 def verify_card_task_solvable(
-    task: Mapping[str, Any], *, time_limit: float = 2.0
+    task: Mapping[str, Any], *, time_limit: float | None = None
 ) -> tuple[str, list[str]]:
-    """Re-verify a single deal with our own complete solver, refusing unsolvable deals."""
+    """Re-verify a single deal with our own complete solver, refusing unsolvable deals.
+
+    Uses ``time_limit=None`` (unlimited exhaustive search) by default so slow or loaded
+    CPUs never misclassify a valid deal as unsolvable (P2-E). If a finite ``time_limit``
+    expires, raises ``BenchError("card_solver_timeout: ...")`` distinctly from
+    ``unsolvable_card_deal``.
+    """
     task_id = str(task.get("task_id") or task.get("id") or "<unnamed>")
     if "target" not in task:
         raise BenchError(f"unsolvable_card_deal: task {task_id!r} missing 'target'")
@@ -229,7 +235,13 @@ def verify_card_task_solvable(
     else:
         raise BenchError(f"unsolvable_card_deal: task {task_id!r} missing 'cards'")
 
-    tree = solve(card_values, target, time_limit=time_limit)
+    try:
+        tree = solve(card_values, target, time_limit=time_limit)
+    except CardSolverTimeoutError as exc:
+        raise BenchError(
+            f"card_solver_timeout: task {task_id!r} (target={target}, cards={card_values}) "
+            f"exceeded solver time_limit={time_limit!r}"
+        ) from exc
     if tree is None:
         raise BenchError(
             f"unsolvable_card_deal: task {task_id!r} (target={target}, cards={card_values}) "
@@ -242,7 +254,7 @@ def mint_scott_wu_tasks(
     source_dir: str | Path | None = None,
     *,
     verify_solvable: bool = True,
-    time_limit: float = 2.0,
+    time_limit: float | None = None,
     include_video: bool = False,
     regenerate: bool = False,
 ) -> dict[str, Any]:
@@ -493,8 +505,12 @@ class CardArithmeticRunner:
         upstream_revision: str = "v1.0.0",
         reward_shape: RewardShape = REWARD_SHAPE_BINARY,
         max_turns: int | None = None,
+        timeout_seconds: float | None = None,
         tasks: Sequence[CardTaskDefinition] | None = None,
         source_dir: str | Path | None = None,
+        upstream_source_path: str | Path | None = None,
+        pinned_archive_url: str | None = None,
+        expected_sha256: str | None = None,
         include_video: bool = False,
         _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
         _world_inits: Mapping[str, Mapping[str, Any] | None] | None = None,
@@ -504,10 +520,12 @@ class CardArithmeticRunner:
         _upstream_artifacts: Mapping[str, Any] | None = None,
         _temp_dir: tempfile.TemporaryDirectory[str] | None = None,
     ) -> None:
+        _ = timeout_seconds, pinned_archive_url, expected_sha256
         if reward_shape not in _VALID_REWARD_SHAPES:
             raise BenchError(
                 f"invalid reward_shape {reward_shape!r}; expected one of {sorted(_VALID_REWARD_SHAPES)}"
             )
+        effective_source_dir = source_dir if source_dir is not None else upstream_source_path
         self.benchmark_id = str(benchmark_id)
         self.domain = "card_arithmetic"
         self.grader_kind = GRADER_KIND_CARD_EXPRESSION
@@ -538,7 +556,7 @@ class CardArithmeticRunner:
                 list(tasks)
                 if tasks is not None
                 else self._load_default_task_defs(
-                    source_dir=source_dir, include_video=include_video
+                    source_dir=effective_source_dir, include_video=include_video
                 )
             )
             for td in task_defs:
@@ -859,6 +877,8 @@ class CardArithmeticRunner:
         level = str(vf.get("level") or "")
 
         # Resolve candidate input: explicit submission first, then completion / agent_messages.
+        # P3: NEVER fall back across tasks to self._submitted_input when grading a different
+        # task_id or when explicit artifacts Mapping was supplied.
         require_tags = False
         raw_input: str | None = None
         if "expression" in artifacts and artifacts["expression"] is not None:
@@ -866,13 +886,17 @@ class CardArithmeticRunner:
         elif "completion" in artifacts and artifacts["completion"] is not None:
             raw_input = str(artifacts["completion"])
             require_tags = True
-        elif self._submitted_input is not None:
-            raw_input = self._submitted_input
         elif "agent_messages" in artifacts and artifacts["agent_messages"]:
             msgs = [str(m) for m in artifacts["agent_messages"] if m is not None]
             if msgs:
                 raw_input = "\n".join(msgs)
                 require_tags = True
+        elif (
+            not isinstance(raw_artifacts, Mapping)
+            and resolved_tid == self._current_task_id
+            and self._submitted_input is not None
+        ):
+            raw_input = self._submitted_input
 
         decision, graded = evaluate_card_decision(
             raw_input,
@@ -956,7 +980,7 @@ class CardArithmeticRunner:
         selected_task_ids: Sequence[str] | None = None,
         upstream_revision: str | None = None,
         verify_solvable: bool = True,
-        solver_time_limit: float = 2.0,
+        solver_time_limit: float | None = None,
     ) -> tuple[dict[str, bytes], dict[str, bytes]]:
         task_ids = (
             list(selected_task_ids)
@@ -1075,7 +1099,7 @@ class CardArithmeticRunner:
         upstream_revision: str | None = None,
         parity_proof: Mapping[str, Any] | None = None,
         verify_solvable: bool = True,
-        solver_time_limit: float = 2.0,
+        solver_time_limit: float | None = None,
     ) -> dict[str, Any]:
         out = Path(output_dir).expanduser().resolve()
         out.mkdir(parents=True, exist_ok=True)
@@ -1254,7 +1278,19 @@ class CardArithmeticRunner:
                 self.reset(tid)
                 self.call_tool("submit_answer", {"expression": "1 + 1"})
                 kf_verdict = self.grade_trial(self.finalize(), vf, task_id=tid)
-                kf_matched = not bool(kf_verdict["passed"])
+                kf_actual = "pass" if kf_verdict["passed"] else "fail"
+                kf_matched = kf_actual == "fail"
+                if kf_matched:
+                    matched += 1
+                rows.append(
+                    {
+                        "task": tid,
+                        "upstream": "fail",
+                        "hosted": kf_actual,
+                        "match": kf_matched,
+                        "known_failure": True,
+                    }
+                )
         return {
             "benchmark_id": self.benchmark_id,
             "runner_kind": self.runner_kind,

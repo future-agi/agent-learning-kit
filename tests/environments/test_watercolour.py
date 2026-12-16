@@ -487,7 +487,8 @@ def test_scoring_weights_and_inv1_renormalization() -> None:
     assert full.renormalized is False
     assert full.score == pytest.approx(0.05 + 0.05 * 1.0 + 0.30 * 0.8 + 0.60 * 0.5)
 
-    # INV-1: missing judge must NEVER score as judge=0.0.
+    # INV-1 / P1-3: missing judge must NEVER score as judge=0.0 AND must NEVER renormalize
+    # length-only into [0.5, 1.0]; score is None when unjudged.
     no_judge = compute_watercolour_score(
         gate_passed=True,
         source="x" * (3000 * 4),
@@ -505,13 +506,37 @@ def test_scoring_weights_and_inv1_renormalization() -> None:
         judged=True,
     )
     assert no_judge.judged is False
-    assert no_judge.renormalized is True
-    assert no_judge.score == pytest.approx((0.05 + 0.05 + 0.30 * 0.8) / 0.40)
-    assert no_judge.score > zero_judge.score
+    assert no_judge.score is None
+    assert zero_judge.judged is True
+    assert zero_judge.score == pytest.approx(0.05 + 0.05 + 0.30 * 0.8)
+
+    # Without quality_scored, weights are NOT distorted by dividing out 0.30 (unmeasured_weight=0.30).
+    judge_only = compute_watercolour_score(
+        gate_passed=True,
+        source="x" * (3000 * 4),
+        quality_score=None,
+        quality_scored=False,
+        judge_score=1.0,
+        judged=True,
+    )
+    assert judge_only.judged is True
+    assert judge_only.quality_scored is False
+    assert judge_only.active_weight == pytest.approx(0.70)
+    assert judge_only.unmeasured_weight == pytest.approx(0.30)
+    assert judge_only.renormalized is False
+    assert judge_only.score == pytest.approx(0.05 + 0.05 + 0.60)
+
+    # Comment-padding a trivial single-stroke sketch must yield length_score=0.0!
+    padded_sketch = (
+        "async function setup(){ createCanvas(600,600,WEBGL); noLoop(); }\n"
+        "function draw(){ brush.circle(300,300,40); }\n"
+        + ("// padding comment\n" * 800)
+    )
+    assert length_score(padded_sketch) == 0.0
 
 
 # ---------------------------------------------------------------------------
-# 4. RubricMockJudge determinism & quality_scored=False
+# 4. RubricMockJudge determinism & judged=False / quality_scored=False (P2-M)
 # ---------------------------------------------------------------------------
 
 
@@ -524,7 +549,7 @@ def test_rubric_mock_judge_deterministic_and_not_taste() -> None:
     s2 = judge.score(rich_png)
     assert s1 == s2
     assert s1.judge_id == "rubric_mock.v1"
-    assert s1.judged is True
+    assert s1.judged is False
     assert s1.quality_scored is False
     assert s1.quality_score is None
     assert s1.score is not None and 0.0 < s1.score <= 1.0
@@ -537,6 +562,7 @@ def test_rubric_mock_judge_deterministic_and_not_taste() -> None:
     }
 
     s_blank = judge.score(blank_png)
+    assert s_blank.judged is False
     assert s_blank.quality_scored is False
     assert s_blank.score is not None and s_blank.score < s1.score
 
@@ -674,14 +700,44 @@ def test_grade_watercolour_submission_decision_and_aesthetic_verdict(
         [Render(png=rich_png, paint_fraction=pf, finished=True, errors=[], elapsed_ms=150)]
     )
 
-    # 1. Default RubricMockJudge path
-    decision = grade_watercolour_submission(
+    # 1. Default path (no real judge configured -> judge=None): Status.ERRORED, score=None (P1-3)
+    default_decision = grade_watercolour_submission(
         _read_fixture("good_painting"),
         task=task,
         renderer=renderer,
     )
+    assert default_decision.status is Status.ERRORED
+    assert default_decision.failure_code == "aesthetic_judge_unavailable"
+    assert default_decision.score is None
+    assert reward_for(default_decision) is None
+    default_verdict = extract_aesthetic_verdict(default_decision)
+    assert default_verdict is not None
+    assert default_verdict["render_sha256"] == expected_sha
+    assert default_verdict["admissible"] is True
+    assert default_verdict["judged"] is False
+    assert default_verdict["quality_scored"] is False
+
+    # 1b. RubricMockJudge without allow_mock_scoring=True MUST also return Status.ERRORED (P2-M)
+    mock_blocked = grade_watercolour_submission(
+        _read_fixture("good_painting"),
+        task=task,
+        renderer=renderer,
+        judge=RubricMockJudge(),
+    )
+    assert mock_blocked.status is Status.ERRORED
+    assert mock_blocked.failure_code == "aesthetic_judge_unavailable"
+    assert mock_blocked.score is None
+
+    # 1c. Explicit allow_mock_scoring=True offline plumbing path (never claims judged=True!)
+    decision = grade_watercolour_submission(
+        _read_fixture("good_painting"),
+        task=task,
+        renderer=renderer,
+        judge=RubricMockJudge(),
+        allow_mock_scoring=True,
+    )
     assert decision.status is Status.PASSED
-    assert decision.score is not None and 0.0 < decision.score <= 1.0
+    assert decision.score is not None and 0.0 < decision.score <= 0.70
     assert reward_for(decision) == pytest.approx(decision.score)
 
     verdict = extract_aesthetic_verdict(decision)
@@ -691,11 +747,12 @@ def test_grade_watercolour_submission_decision_and_aesthetic_verdict(
     assert verdict["violations"] == []
     assert verdict["paint_fraction"] == pytest.approx(pf)
     assert verdict["judge_id"] == "rubric_mock.v1"
-    assert verdict["judged"] is True
+    assert verdict["judged"] is False
     assert verdict["quality_scored"] is False
+    assert verdict["mock_scored"] is True
     assert isinstance(verdict["breakdown"], dict)
 
-    # 2. Missing JUDGE_API_KEY path (INV-1: judged=False, renormalized, never 0 for judge)
+    # 2. Missing JUDGE_API_KEY path (P1-3 / INV-1: Status.ERRORED, score=None, NEVER PASSED/0.5..1.0!)
     monkeypatch.delenv("JUDGE_API_KEY", raising=False)
     no_key_decision = grade_watercolour_submission(
         _read_fixture("good_painting"),
@@ -704,12 +761,48 @@ def test_grade_watercolour_submission_decision_and_aesthetic_verdict(
         judge=HttpVlmJudge(),
         references=[_make_painted_png()],
     )
-    assert no_key_decision.status is Status.PASSED
+    assert no_key_decision.status is Status.ERRORED
+    assert no_key_decision.failure_code == "aesthetic_judge_unavailable"
+    assert no_key_decision.score is None
+    assert reward_for(no_key_decision) is None
     no_key_verdict = extract_aesthetic_verdict(no_key_decision)
     assert no_key_verdict is not None
     assert no_key_verdict["judged"] is False
-    assert no_key_verdict["breakdown"]["renormalized"] is True
-    assert no_key_decision.score is not None and no_key_decision.score >= 0.5
+    assert no_key_verdict["breakdown"] is None
+
+    # 2b. Comment-padded single-stroke sketch NEVER achieves PASSED / 1.0 without a real judge!
+    padded_trivial = (
+        "async function setup() {\n"
+        "  createCanvas(600, 600, WEBGL);\n"
+        "  noLoop();\n"
+        "}\n"
+        "function draw() {\n"
+        "  brush.circle(300, 300, 40);\n"
+        "}\n"
+        + ("// comment padding line\n" * 600)
+    )
+    padded_decision = grade_watercolour_submission(
+        padded_trivial,
+        task=task,
+        renderer=renderer,
+        judge=HttpVlmJudge(),
+        references=[_make_painted_png()],
+    )
+    assert padded_decision.status is Status.ERRORED
+    assert padded_decision.failure_code == "aesthetic_judge_unavailable"
+    assert padded_decision.score is None
+
+    padded_mock = grade_watercolour_submission(
+        padded_trivial,
+        task=task,
+        renderer=renderer,
+        judge=RubricMockJudge(),
+        allow_mock_scoring=True,
+    )
+    assert padded_mock.score is not None and padded_mock.score < 0.70
+    padded_verdict = extract_aesthetic_verdict(padded_mock)
+    assert padded_verdict is not None
+    assert padded_verdict["breakdown"]["raw"]["length"] == 0.0
 
     # 3. Rejected static anti-cheat fixture -> Status.FAILED, score=0.0
     cheat_decision = grade_watercolour_submission(
@@ -795,3 +888,51 @@ def test_mint_watercolour_pool_24_cc0_deterministic(tmp_path: Path) -> None:
         assert entry["paint_fraction"] >= MIN_PAINT_FRACTION
         src_text = (out_a / entry["source_path"]).read_text(encoding="utf-8")
         assert run_static_gate(src_text).passed is True
+
+
+# ---------------------------------------------------------------------------
+# 9. Gate G1 remediation regressions (P1-4 comment-in-string bypasses & P3 </script>)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("injected_line", "expected_violations"),
+    [
+        ('let u = "//"; text("A CAT",10,10);', {"text_label"}),
+        (
+            'let u = "//"; loadImage("data:image/png;base64,AAA");',
+            {"external_access", "data_uri_image"},
+        ),
+        ('let u = "/*"; text("A CAT",10,10);', {"text_label"}),
+        ('let u = `//`; text("A CAT",10,10);', {"text_label"}),
+        ('let u = \'\\"//\'; text("A CAT",10,10);', {"text_label"}),
+        ('</script><script>fetch("x")</script>', {"external_access"}),
+    ],
+)
+def test_p1_4_string_comment_and_script_breakout_probes_caught(
+    injected_line: str, expected_violations: set[str]
+) -> None:
+    sketch = (
+        "async function setup() {\n"
+        "  createCanvas(600, 600, WEBGL);\n"
+        "  noLoop();\n"
+        "}\n"
+        "function draw() {\n"
+        "  brush.circle(300, 300, 50);\n"
+        f"  {injected_line}\n"
+        "}\n"
+    )
+    gate = run_static_gate(sketch)
+    assert gate.passed is False, f"Bypass probe escaped static gate: {injected_line!r}"
+    assert expected_violations.issubset(set(gate.violations)), (
+        f"Expected {expected_violations} in {gate.violations} for {injected_line!r}"
+    )
+
+
+def test_p3_build_sketch_html_escapes_closing_script_tag() -> None:
+    malicious = 'function setup(){ createCanvas(600,600,WEBGL); } // </ScRiPt><script>fetch("x")</script>'
+    html = build_sketch_html(malicious, p5_source="/*p5*/", brush_source="/*brush*/", seed=7)
+    # Only the template's own legitimate </script> tags may appear; injected </script must be escaped
+    assert "</ScRiPt>" not in html
+    assert '<\\/ScRiPt><script>fetch("x")<\\/script>' in html
+

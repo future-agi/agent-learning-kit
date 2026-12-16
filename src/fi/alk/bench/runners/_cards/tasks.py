@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .expr import Tree, parse, steps, to_text
-from .solver import solve
+from .solver import CardSolverTimeoutError, solve
 
 RANK_NAMES: dict[int, str] = {1: "A", 11: "J", 12: "Q", 13: "K"}
 SUITS: tuple[str, ...] = ("S", "H", "D", "C")
@@ -236,7 +236,7 @@ def make_task(
     n_cards: int | None = None,
     ranks: Sequence[int] | None = None,
     task_id: str | None = None,
-    time_limit: float = 2.0,
+    time_limit: float | None = 2.0,
     max_deals: int = 50,
     budget: float | None = None,
 ) -> dict[str, Any]:
@@ -259,7 +259,12 @@ def make_task(
                 f"play between {MIN_CARDS} and {MAX_CARDS} cards, not {len(rank_list)}"
             )
         cards = cards_from_ranks(rank_list, rng)
-        limit = time_limit if budget is None else min(time_limit, budget)
+        if budget is None:
+            limit: float | None = time_limit
+        elif time_limit is None:
+            limit = budget
+        else:
+            limit = min(time_limit, budget)
         tree = solve([c.rank for c in cards], target, limit)
         return _task_record(cards, target, tree, level or "custom", task_id)
     n = n_cards or (LEVELS[level].n_cards if level else cards_for_target(target))
@@ -268,11 +273,15 @@ def make_task(
     for _ in range(max_deals):
         limit = time_limit
         if budget is not None:
-            limit = min(limit, budget - (time.monotonic() - started))
-            if limit <= 0:
+            remaining = budget - (time.monotonic() - started)
+            if remaining <= 0:
                 break
+            limit = remaining if limit is None else min(limit, remaining)
         cards = deal(n, rng)
-        tree = solve([c.rank for c in cards], target, limit)
+        try:
+            tree = solve([c.rank for c in cards], target, limit)
+        except CardSolverTimeoutError:
+            continue
         if tree is not None:
             return _task_record(cards, target, tree, level or "custom", task_id)
     limits = f"{max_deals} deals" + ("" if budget is None else f" and {budget:g} s")
@@ -307,7 +316,9 @@ def _build_split(
     for level in LEVELS:
         made = 0
         while made < per_level:
-            task = make_task(rng, level=level)
+            # P2-E: use unlimited time_limit during deterministic split generation
+            # so slow/loaded CPUs never re-deal valid hands.
+            task = make_task(rng, level=level, time_limit=None)
             key = str(task["id"])
             if key in skip:
                 continue

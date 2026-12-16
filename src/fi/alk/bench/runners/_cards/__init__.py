@@ -19,7 +19,7 @@ from .expr import (
     steps,
     to_text,
 )
-from .solver import CACHE_SIZE, LOOKUP_SIZE, Timeout, solve
+from .solver import CACHE_SIZE, LOOKUP_SIZE, CardSolverTimeoutError, Timeout, solve
 from .tasks import (
     DEFAULT_LEVEL,
     EXPECTED_TEST_COUNT,
@@ -84,6 +84,7 @@ __all__ = [
     "UPSTREAM_TRAIN_SEED",
     "VIDEO_HANDS",
     "Card",
+    "CardSolverTimeoutError",
     "Check",
     "ExpressionError",
     "Level",

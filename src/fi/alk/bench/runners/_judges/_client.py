@@ -120,7 +120,7 @@ class JudgeClientConfig:
     """Resolved judge transport configuration."""
 
     provider: str = "hf"
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
     models: tuple[str, ...] = ()
     base_url: str | None = None
     max_tokens: int = 32768
@@ -296,7 +296,15 @@ def extract_judge_reply(out: Any) -> tuple[str, str | None]:
         raise IncompleteReply(f"error body: {json.dumps(out.get('error') or out)[:300]}")
 
     if "choices" in out:
-        choices = out.get("choices") or []
+        raw_choices = out.get("choices")
+        if raw_choices is None:
+            choices: Sequence[Any] = ()
+        elif isinstance(raw_choices, Sequence) and not isinstance(
+            raw_choices, (str, bytes, bytearray)
+        ):
+            choices = raw_choices
+        else:
+            raise IncompleteReply("reply choices field is not a list")
         choice = choices[0] if choices else None
         if not isinstance(choice, Mapping):
             raise IncompleteReply("reply has no choices")
@@ -481,6 +489,10 @@ def call_judge_api(
                 TimeoutError,
                 OSError,
                 json.JSONDecodeError,
+                UnicodeDecodeError,
+                ValueError,
+                KeyError,
+                TypeError,
             ) as exc:
                 last_error = f"{model}: {type(exc).__name__}: {exc}"
 

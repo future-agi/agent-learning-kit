@@ -571,3 +571,34 @@ def test_lean_proof_trace_never_contains_reference_proof() -> None:
     assert res.proof_trace["permitted_axioms"] == ["Classical.choice", "Quot.sound", "propext"]
     assert res.proof_trace["kernel_replay_passed"] is True
     assert res.proof_trace["axiom_check_passed"] is True
+
+
+def test_p3_lean_unpack_rejects_compressed_tar_and_trailing_newline_member(tmp_path: Path) -> None:
+    """P3: unpack_lean_submission requires uncompressed tar ('r:') and rejects trailing \\n names."""
+    import tarfile as _tarfile
+
+    dest = tmp_path / "dest_p3"
+    dest.mkdir()
+
+    # 1. Compressed tar.gz archive MUST be rejected by 'r:' mode
+    gz_archive = tmp_path / "compressed.tar.gz"
+    with _tarfile.open(gz_archive, "w:gz") as tf:
+        data = b"theorem t : True := trivial\n"
+        info = _tarfile.TarInfo("Submission.lean")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(SubmissionRejected):
+        unpack_lean_submission(gz_archive, dest)
+
+    # 2. Trailing newline in tar member name MUST be rejected by \\Z anchor
+    nl_archive = tmp_path / "trailing_nl.tar"
+    _make_tar(
+        nl_archive,
+        [
+            ("Submission.lean", "reg", b"theorem t : True := trivial\n"),
+            ("Submission/A.lean\n", "reg", b"theorem a : True := trivial\n"),
+        ],
+    )
+    with pytest.raises(SubmissionRejected):
+        unpack_lean_submission(nl_archive, dest)
+

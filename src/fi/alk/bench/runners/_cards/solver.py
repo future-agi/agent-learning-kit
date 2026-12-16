@@ -31,8 +31,15 @@ LOOKUP_SIZE: int = 4
 CACHE_SIZE: int = 8_192
 
 
-class Timeout(Exception):
-    """Internal sentinel raised when the solver exceeds its wall-clock deadline."""
+class CardSolverTimeoutError(TimeoutError):
+    """Raised when the card solver exceeds its wall-clock ``time_limit``.
+
+    Distinct from returning ``None``, which strictly means the search exhausted
+    every combination and proved the deal mathematically unsolvable.
+    """
+
+
+Timeout = CardSolverTimeoutError
 
 
 def _reach(
@@ -92,7 +99,7 @@ def _add(
 
 
 class _Search:
-    def __init__(self, integers: bool, deadline: float) -> None:
+    def __init__(self, integers: bool, deadline: float | None) -> None:
         self.integers = integers
         self.deadline = deadline
         self.failed: set[tuple[Fraction, tuple[int, ...]]] = set()
@@ -103,8 +110,8 @@ class _Search:
         key = (target, values)
         if key in self.failed:
             return None
-        if time.monotonic() > self.deadline:
-            raise Timeout
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise CardSolverTimeoutError("card solver exceeded wall-clock time_limit")
         n = len(values)
         seen: set[tuple[int, ...]] = set()
         for k in range(1, n // 2 + 1):
@@ -139,20 +146,26 @@ class _Search:
 
 
 def solve(
-    values: Sequence[int], target: int, time_limit: float = 2.0
+    values: Sequence[int], target: int, time_limit: float | None = 2.0
 ) -> Tree | None:
-    """Return a verified expression tree using every card once to make ``target``, or ``None``."""
+    """Return a verified expression tree using every card once to make ``target``, or ``None``.
+
+    - Returns ``None`` ONLY when both passes exhaust every combination and prove the
+      deal unsolvable.
+    - Raises :class:`CardSolverTimeoutError` if ``time_limit`` is set and expires before
+      search finishes (never misreporting a slow CPU timeout as unsolvable).
+    - Pass ``time_limit=None`` for an unlimited exhaustive search (used at mint/seal time).
+    """
     raw_values = [int(v) for v in values]
     if not raw_values:
         return None
     ordered = tuple(sorted(raw_values))
     goal = Fraction(int(target))
-    deadline = time.monotonic() + float(time_limit)
+    deadline = (
+        time.monotonic() + float(time_limit) if time_limit is not None else None
+    )
     for integers in (True, False):
-        try:
-            tree = _Search(integers, deadline).solve(goal, ordered)
-        except Timeout:
-            return None
+        tree = _Search(integers, deadline).solve(goal, ordered)
         if tree is not None:
             # Self-check both direct AST evaluation and full expr.py round-trip.
             if evaluate(tree) != goal or sorted(leaves(tree)) != list(ordered):
@@ -171,6 +184,7 @@ def solve(
 __all__ = [
     "CACHE_SIZE",
     "LOOKUP_SIZE",
+    "CardSolverTimeoutError",
     "Timeout",
     "solve",
 ]

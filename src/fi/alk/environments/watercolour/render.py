@@ -15,6 +15,7 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import socket
 import tempfile
 import time
@@ -127,6 +128,9 @@ def load_vendor_scripts(vendor_dir: Path | str | None = None) -> tuple[str, str]
     return contents[0], contents[1]
 
 
+_SCRIPT_CLOSE_RE = re.compile(r"</(script)", re.IGNORECASE)
+
+
 def build_sketch_html(
     sketch: str,
     *,
@@ -134,14 +138,19 @@ def build_sketch_html(
     brush_source: str,
     seed: int = 0,
 ) -> str:
-    """Render the watercolour HTML template with seeded LCG injected before library load."""
+    """Render the watercolour HTML template with seeded LCG injected before library load.
+
+    Escapes ``</script`` (case-insensitive) inside ``sketch`` so untrusted sketch code
+    can never break out of the inline ``<script>`` element.
+    """
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
     s32 = int(seed) & 0xFFFFFFFF
+    safe_sketch = _SCRIPT_CLOSE_RE.sub(r"<\\/\1", sketch)
     return (
         template.replace("%%SEED%%", str(s32))
         .replace("%%P5%%", p5_source)
         .replace("%%BRUSH%%", brush_source)
-        .replace("%%SKETCH%%", sketch)
+        .replace("%%SKETCH%%", safe_sketch)
     )
 
 

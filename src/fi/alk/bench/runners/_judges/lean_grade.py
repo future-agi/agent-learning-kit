@@ -50,8 +50,8 @@ MAX_ARCHIVE_BYTES = MAX_TOTAL_BYTES + (64 << 20)
 # Lean identifier component: starts with letter or `_`, continues with letters, digits
 # (including Unicode subscripts such as `₁`), `_`, `'`, `!`, `?`.
 _COMPONENT = r"[^\W\d][\w'!?]*"
-MEMBER_RE = re.compile(rf"^Submission(?:/{_COMPONENT})*\.lean$")
-MEMBER_DIR_RE = re.compile(rf"^Submission(?:/{_COMPONENT})*/?$")
+MEMBER_RE = re.compile(rf"^Submission(?:/{_COMPONENT})*\.lean\Z")
+MEMBER_DIR_RE = re.compile(rf"^Submission(?:/{_COMPONENT})*/?\Z")
 
 _AXIOM_REJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsorryAx\b"),
@@ -131,7 +131,7 @@ def unpack_lean_submission(
     files: list[str] = []
     total = 0
     try:
-        with tarfile.open(archive_path, "r:*") as tar:
+        with tarfile.open(archive_path, "r:") as tar:
             for count, member in enumerate(tar):
                 if count > max_files * 2:
                     raise SubmissionRejected(f"submission has more than {max_files} entries")
