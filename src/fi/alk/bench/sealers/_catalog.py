@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import mimetypes
+import os
 import re
 import shlex
 import shutil
@@ -235,7 +236,7 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         upstream_splits={"train": 0, "validation": 0, "test": 8_081},
         offline_self_contained=False,
         require_upstream_license=True,
-        upstream_source="huggingface.co/datasets/sarvamai/sarvam-indic-ocr-bench",
+        upstream_source="huggingface.co/datasets/sarvamai/indic-ocr-bench",
     ),
     BundleSpec(
         name="smoldataenvs",
@@ -646,6 +647,9 @@ def _utc_now_iso() -> str:
 
 
 def _detect_alk_commit() -> str:
+    env_sha = os.environ.get("ALK_COMMIT", "").strip()
+    if re.fullmatch(r"[0-9a-f]{40}", env_sha):
+        return env_sha
     repo_root = _repo_root()
     if repo_root is None:
         return "unknown"
@@ -1652,6 +1656,7 @@ def _seal_portsim_barcelona(
             }
         )
         minted_tasks: list[dict[str, Any]] = []
+        seen_task_ids: set[str] = set()
         for quay, year, week in quay_weeks:
             task, pack_meta = mint_weekly_pack(
                 all_calls,
@@ -1662,16 +1667,24 @@ def _seal_portsim_barcelona(
             )
             if not task.ships:
                 continue
+            task_id = task.task_id
+            if task_id in seen_task_ids:
+                task_id = f"bcn-{quay}-{year}-w{week:02d}"
+            seen_task_ids.add(task_id)
+            task_dict = task.to_dict(public=True)
+            task_dict["task_id"] = task_id
+            meta_copy = dict(pack_meta)
+            meta_copy["task_id"] = task_id
             minted_tasks.append(
                 {
-                    "task_id": task.task_id,
+                    "task_id": task_id,
                     "split": task.split,
                     "quay": task.quay,
                     "year": year,
                     "week": task.week,
                     "ship_count": len(task.ships),
-                    "task": task.to_dict(public=True),
-                    "meta": pack_meta,
+                    "task": task_dict,
+                    "meta": meta_copy,
                 }
             )
         if not minted_tasks:
