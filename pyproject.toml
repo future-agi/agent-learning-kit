@@ -124,6 +124,9 @@ port-envs = [
   "pillow>=12",
   "defusedxml>=0.7.1",
   "pytest>=8.1",
+  "ipykernel>=6",
+  "jupyter_client>=8",
+  "nbformat>=5",
 ]
 embeddings = ["sentence-transformers>=5.2.3,<6"]
 # What `harness-ui/server.py` needs to serve the harness over HTTP. Declared rather than left to
@@ -158,7 +161,8 @@ hosted-tracing = [
 feedback = ["chromadb>=0.4.0"]
 environment-inputs = ["pypdf>=7.0.1,<8"]
 notebook = [
-  "ipykernel>=6",                        # kernel for examples/agent_learning_sdk_demo.ipynb
+  "ipykernel>=6",                        # kernel for examples/agent_learning_sdk_demo.ipynb and notebook_cells runner
+  "jupyter_client>=8",
   "nbformat>=5",
 ]
 trinity = [
