@@ -33,6 +33,9 @@ from .world.runtime import Call
 logger = logging.getLogger(__name__)
 
 # Model configuration only: no platform callback capability or source-fetch credential.
+# ALK_AUTHORING_GATEWAY_API_KEY is deliberately absent: this worker plays the run phase's
+# simulated customer, which runs on the simulator key whether or not the call is isolated
+# (the run phase's own process drops the authoring key too, see hosted_entrypoint.main).
 _CHAT_ENV = frozenset(
     {
         # Platform-owned model gateway credentials are simulator configuration,
