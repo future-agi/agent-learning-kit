@@ -62,6 +62,12 @@ from ._task_images import (
     load_image_map,
     resolve_task_image,
 )
+from ._shell_exec import (
+    _chown_tree_for_grader,
+    _resolve_grader_uid_gid,
+    _run_subprocess_bounded,
+    _scrubbed_env,
+)
 from .container_shell import (
     DEFAULT_COMMAND_TIMEOUT_S,
     DEFAULT_EPISODE_TIMEOUT_S,
@@ -70,14 +76,10 @@ from .container_shell import (
     GRADER_KIND_CTF_FLAG,
     ContainerShellTaskRunner,
     ShellBenchmarkConfig,
-    _chown_tree_for_grader,
     _force_rmtree,
     _grade_container_test_outputs,
     _grade_ctf_flag,
     _hydrate_workspace,
-    _resolve_grader_uid_gid,
-    _run_subprocess_bounded,
-    _scrubbed_env,
     _ShellTaskDefinition,
 )
 

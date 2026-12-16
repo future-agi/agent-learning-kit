@@ -814,6 +814,10 @@ jobs:
               tests/harness/test_track_d_cua_limits_and_tools.py \
               tests/harness/test_track_d_artifacts_and_render.py \
               tests/harness/test_track_d_designworld_and_eval_card.py \
+              tests/harness/test_corpora_verdict.py \
+              tests/harness/test_license_texts.py \
+              tests/harness/test_document_verifier.py \
+              tests/bench/test_distinct_uid_shell.py \
               tests/test_pydantic_floor.py \
               tests/test_hosted_runner.py \
               tests/test_rw1_decision_score.py
@@ -1144,6 +1148,9 @@ jobs:
             tests/bench/test_track_a_bench_releases.py \
             tests/bench/test_track_a_harbor_and_warm.py \
             tests/bench/test_track_a_domains_and_from_repo.py \
+            tests/bench/test_catalog_count_integrity.py \
+            tests/bench/test_from_repo_canary_order.py \
+            tests/bench/test_image_backed_harbor.py \
             tests/bench/test_harbor_notice_coverage.py \
             tests/test_harbor_contrast_matrix.py \
             tests/harness/test_track_b_cli_harness.py \
