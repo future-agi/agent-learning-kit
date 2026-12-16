@@ -18,9 +18,12 @@ import { RequestConfig } from "./types.js";
  * Subclass to parse + validate a typed response.
  */
 export abstract class ResponseHandler<T = any, U = any> {
+    static readonly _classifyRejectedResponse: boolean = false;
+
     static parse<T, U>(response: AxiosResponse, handlerClass: typeof ResponseHandler): T | U {
-        if (!response || response.status !== 200) {
-            handlerClass._handleError(response);
+        const status = response?.status;
+        if (!response || status !== 200) {
+            handlerClass._handleError(response, status);
         }
         return handlerClass._parseSuccess(response);
     }
@@ -29,8 +32,9 @@ export abstract class ResponseHandler<T = any, U = any> {
         throw new Error("_parseSuccess must be implemented by subclass");
     }
 
-    static _handleError(response: AxiosResponse): never {
-        const status = response?.status || 500;
+    static _handleError(response: AxiosResponse, capturedStatus?: unknown): never {
+        const rawStatus = capturedStatus !== undefined ? capturedStatus : response?.status;
+        const status = (typeof rawStatus === "number" ? rawStatus : 0) || 500;
         let message: string | undefined;
         if (response?.data) {
             const d = response.data as any;
@@ -201,20 +205,43 @@ export class HttpClient {
                         ResponseHandler._handleError(response);
                     }
                     return response;
-                } catch (error) {
+                } catch (caught) {
+                    let error: unknown = caught;
+                    let caughtStatus: unknown;
+                    let hasCaughtStatus = false;
+                    if (caught instanceof AxiosError && caught.response) {
+                        caughtStatus = caught.response.status;
+                        hasCaughtStatus = true;
+                        // Opt-in classification of rejected Axios responses so a handler
+                        // such as EvalRefreshResponseHandler classifies rejected responses
+                        // identically to resolved ones without altering error families for
+                        // other handlers. A rejection always stays an error.
+                        if (responseHandler && responseHandler._classifyRejectedResponse) {
+                            try {
+                                if (caughtStatus !== 200) {
+                                    responseHandler._handleError(caught.response, caughtStatus);
+                                }
+                            } catch (classified) {
+                                error = classified;
+                            }
+                        }
+                    }
                     // Non-retryable errors
                     if (
                         error instanceof DatasetNotFoundError ||
                         error instanceof InvalidAuthError ||
                         Boolean((error as any)?.__nonRetryable) ||
                         error instanceof UnsafeRedirectError ||
-                        (error instanceof AxiosError && error.response?.status === 401)
+                        (hasCaughtStatus && caughtStatus === 401)
                     ) {
                         throw error;
                     }
                     if (attempt === retryAttempts - 1 || (isWrite && !failedBeforeSend(error))) {
                         if (error instanceof AxiosError && error.response) {
-                            ResponseHandler._handleError(error.response);
+                            ResponseHandler._handleError(
+                                error.response,
+                                hasCaughtStatus ? caughtStatus : undefined
+                            );
                         }
                         throw error;
                     }

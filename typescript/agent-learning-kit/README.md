@@ -75,6 +75,8 @@ finished, and `EVALUATION_REQUEST_FAILED` means the request did not complete.
 The backend's explanation text is not returned (`metadata.explanation`, when
 present, is an empty object), so code migrated from `@future-agi/ai-evaluation`
 should not read explanations from `reason`.
+A failed or refused row may also carry `error_code`, a typed failure code from
+the server to branch on; it is `undefined` when the server sends none.
 
 ## Features
 

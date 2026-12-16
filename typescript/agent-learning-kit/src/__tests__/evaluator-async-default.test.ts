@@ -1,7 +1,15 @@
-import { Evaluator, EvalResponseHandler } from '../evaluator';
-import { BoundedExecutor, HttpClient, HttpMethod, ResponseHandler } from '../core';
+import { Evaluator, EvalResponseHandler, isEvaluationHttpError } from '../evaluator';
+import { EvalTemplateManager } from '../manager';
+import {
+    BoundedExecutor, DatasetNotFoundError, HttpClient, HttpMethod, InvalidAuthError, RateLimitError,
+    ResponseHandler, SDKException, ServerError, ServiceUnavailableError,
+} from '../core';
 
-import axios from 'axios';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import axios, { AxiosError } from 'axios';
 import { __clearRegistryCache, loadRegistry } from '../core/cloudRegistry.js';
 
 jest.mock('axios');
@@ -61,14 +69,14 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
     let sleeps: number[];
     let getCalls: { id: string; timeout: number; at: number }[];
 
-    // Routes the spied transport like the real client: POST returns the raw
-    // response (no handler), GETs go through the handler the evaluator passes.
+    // Routes the spied transport like the real client: the POST reply (HTTP 200)
+    // and the GETs go through the handler the evaluator passes.
     const route = (post: any, gets: Record<string, Reply[]>, getCostMs = 0) => {
         mockRequest.mockImplementation(async (config: any, handler?: any) => {
             if (config.method === HttpMethod.POST) {
                 if (post instanceof Error) throw post;
-                if (handler) return post;
-                return { status: 200, data: post };
+                const reply = { status: 200, data: post };
+                return handler ? ResponseHandler.parse(reply as any, handler) : reply;
             }
             const id = config.params.eval_id;
             getCalls.push({ id, timeout: config.timeout, at: now });
@@ -80,6 +88,21 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         });
     };
     const posts = () => mockRequest.mock.calls.filter(call => call[0].method === HttpMethod.POST);
+    // The async submission's handler: a 200 reply comes back as the same raw
+    // response (so the acknowledgement keeps its eval_ids), and a refusal is
+    // read as for a blocking request, keeping its top-level error_code.
+    const expectSubmitHandler = (handler: any) => {
+        expect(typeof handler).toBe('function');
+        expect(handler).not.toBe(EvalResponseHandler);
+        const reply = { status: 200, data: ack(['id-a']) };
+        expect(ResponseHandler.parse(reply as any, handler)).toBe(reply);
+        let refused: unknown;
+        try {
+            ResponseHandler.parse({ status: 402, data: { status: false, error_code: 'INSUFFICIENT_CREDITS' } } as any, handler);
+        } catch (error) { refused = error; }
+        expect(refused).toBeInstanceOf(Error);
+        expect(refused).toHaveProperty('errorCode', 'INSUFFICIENT_CREDITS');
+    };
     // Point the spied transport and the fake clock at this client.
     const useEvaluator = (client: Evaluator) => {
         evaluator = client;
@@ -110,7 +133,8 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         const result = await evaluator.evaluate('factual_accuracy', batchInputs, { modelName: 'test-model' });
 
         expect(posts()).toHaveLength(1);
-        expect(posts()[0]).toHaveLength(1); // no response handler: the acknowledgement keeps its eval_ids
+        // Not the blocking parser: the acknowledgement is read raw and keeps its eval_ids.
+        expectSubmitHandler(posts()[0][1]);
         expect(posts()[0][0]).toEqual({
             method: HttpMethod.POST,
             url: EVAL_URL,
@@ -146,7 +170,7 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(posts()).toHaveLength(1);
         expect(posts()[0][0].json.is_async).toBe(true);
         expect(posts()[0][0].retry_attempts).toBe(1);
-        expect(posts()[0]).toHaveLength(1);
+        expectSubmitHandler(posts()[0][1]);
         // One row, not one per character or key.
         expect(getCalls.map(call => call.id)).toEqual(['id-a']);
         expect(sleeps).toEqual([2000]);
@@ -171,7 +195,7 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         const polled = await evaluator.evaluate('factual_accuracy', singleInputs, { modelName: 'test-model' });
 
         expect(posts()).toHaveLength(1);
-        expect(posts()[0]).toHaveLength(1);
+        expectSubmitHandler(posts()[0][1]);
         expect(posts()[0][0]).toEqual({
             method: HttpMethod.POST,
             url: EVAL_URL,
@@ -538,6 +562,10 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         { inner: null, fields: { error_message: 'Too many evaluations', denial: { code: 'rate_limited' } }, message: 'Too many evaluations', code: 429 },
         { inner: 'No verdict', fields: { reason: 'Quota exhausted', denial: { code: 'FREE_TIER_LIMIT' } }, message: 'Quota exhausted', code: 402 },
         { inner: 'Worker stopped', fields: {}, message: 'Worker stopped', code: undefined },
+        { inner: null, fields: { error_message: 'Credit balance is zero', error_code: 'INSUFFICIENT_CREDITS' },
+            message: 'Credit balance is zero', code: undefined },
+        { inner: 'No verdict', fields: { reason: 'Daily cap reached', denial: { code: 'rate_limited', error_code: 'RATE_LIMITED' } },
+            message: 'Daily cap reached', code: 429 },
     ])('finalizes a failed non-record result: $message', async ({ inner, fields, message, code }) => {
         route(ack(['id-a', 'id-b']), {
             'id-a': [{ status: 200, data: { status: true, result: { eval_status: 'failed', result: inner, ...fields } } }],
@@ -550,8 +578,176 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         expect(row).toMatchObject({ eval_id: 'id-a', output: null, failure: true, reason: 'EVALUATION_FAILED' });
         expect(row?.error_message).toBe(message);
         expect(row?.status_code).toBe(code);
+        // A code on the poll result object or in its denial is not the row's own
+        // record, so it is never read.
+        expect(row).not.toHaveProperty('error_code');
         expect(JSON.stringify(result)).not.toContain(message);
         expect(result.eval_results[1]?.output).toBe(0.3);
+    });
+
+    // The shared failed fixture with extra fields on its polled record.
+    const failedWith = (id: string, value: number | null, fields: Record<string, unknown>): Reply => {
+        const { data } = failed(id, value) as { status: number; data: any };
+        return { status: 200, data: { ...data, result: { ...data.result, result: { ...data.result.result, ...fields } } } };
+    };
+    // One blocking POST answered by the real response handler; never polls.
+    const blockingReply = (reply: { status: number; data: any }) => {
+        mockRequest.mockImplementation(async (config: any, handler?: any) => {
+            if (config.method !== HttpMethod.POST) throw new Error('unexpected GET');
+            return ResponseHandler.parse(reply as any, handler);
+        });
+    };
+
+    it('carries the typed error_code of a failed polled row, with or without a verdict value', async () => {
+        route(ack(['id-a', 'id-b', 'id-c']), {
+            'id-a': [failedWith('id-a', null, { error_code: 'INSUFFICIENT_CREDITS' })],
+            'id-b': [failedWith('id-b', 0.1, { error_code: 'INSUFFICIENT_CREDITS' })],
+            'id-c': [completed('id-c', 0.5)],
+        });
+
+        const result = await evaluator.evaluate('factual_accuracy', { query: ['q1', 'q2', 'q3'], response: ['r1', 'r2', 'r3'] });
+
+        // No verdict value: the failed fallback row.
+        expect(result.eval_results[0]).toEqual({
+            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_FAILED', runtime: 0, eval_id: 'id-a',
+            status_code: 402, error_code: 'INSUFFICIENT_CREDITS',
+        });
+        // A value on a failed record: the row mapped by the blocking parser.
+        expect(result.eval_results[1]).toMatchObject({
+            eval_id: 'id-b', output: null, failure: true, reason: 'EVALUATION_FAILED', status_code: 402, error_code: 'INSUFFICIENT_CREDITS',
+        });
+        expect(result.eval_results[2]).not.toHaveProperty('error_code');
+        expect(result.eval_results[0]?.error_message).toBe('BACKEND_DENIAL_TEXT');
+        // The code is a public field and serialises; backend text still does not.
+        const text = JSON.stringify(result);
+        expect(text).toContain('"error_code":"INSUFFICIENT_CREDITS"');
+        expect(text).not.toContain('BACKEND_DENIAL_TEXT');
+        expect(text).not.toContain('BACKEND_DENIAL_CODE');
+    });
+
+    it('adds no error_code key when the server sends none, polled or blocking', async () => {
+        route(ack(['id-a', 'id-b', 'id-c']), {
+            'id-a': [completed('id-a', 0.5)], 'id-b': [failed('id-b', null)], 'id-c': [failed('id-c', 0.1)],
+        });
+        const polled = await evaluator.evaluate('factual_accuracy', { query: ['q1', 'q2', 'q3'], response: ['r1', 'r2', 'r3'] });
+        for (const row of polled.eval_results) {
+            expect(row).not.toHaveProperty('error_code');
+            expect(Object.keys(row!)).not.toContain('error_code');
+        }
+        expect(JSON.stringify(polled)).not.toContain('error_code');
+
+        mockRequest.mockReset();
+        blockingReply({ status: 200, data: { status: true, result: [{ evaluations: [
+            { eval_id: 'id-a', name: 'factual_accuracy', output_type: 'score', value: 0.8 },
+            { eval_id: 'id-b', name: 'factual_accuracy', output_type: 'score', value: 0.2, failure: true },
+            { eval_id: 'id-c', name: 'factual_accuracy', failure: true, value: null },
+        ] }] } });
+        const blocking = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        expect(blocking.eval_results).toHaveLength(3);
+        for (const row of blocking.eval_results) expect(row).not.toHaveProperty('error_code');
+
+        mockRequest.mockReset();
+        blockingReply({ status: 200, data: { status: false, result: 'BACKEND_REFUSAL_TEXT' } });
+        const refused = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        expect(refused).toStrictEqual({
+            eval_results: [{ name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0 }],
+            status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings: [],
+        });
+    });
+
+    it.each([
+        // An HTTP 200 is not a refusal status: its body code is not read.
+        { kind: 'a status:false reply', reply: { status: 200, data: { status: false, result: 'BACKEND_REFUSAL_TEXT', error_code: 'INSUFFICIENT_CREDITS' } },
+            errorCode: undefined },
+        { kind: 'an HTTP 402 reply', reply: { status: 402, data: { status: false, result: 'BACKEND_REFUSAL_TEXT', error_code: 'INSUFFICIENT_CREDITS' } },
+            errorCode: 'INSUFFICIENT_CREDITS' },
+        // Only the top-level body is read: a code on its result is not.
+        { kind: 'an HTTP 429 reply with the code on its result', reply: { status: 429, data: { status: false, result: { error_code: 'INSUFFICIENT_CREDITS' } } },
+            errorCode: undefined },
+    ])('reads the error_code of a blocking refusal: $kind', async ({ reply, errorCode }) => {
+        blockingReply(reply);
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+
+        expect(posts()).toHaveLength(1);
+        expect(getCalls).toEqual([]);
+        expect(result).toStrictEqual({
+            eval_results: [{
+                name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0,
+                ...(errorCode === undefined ? {} : { error_code: errorCode }),
+            }],
+            status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings: [],
+        });
+        expect(JSON.stringify(result)).not.toContain('BACKEND_REFUSAL_TEXT');
+    });
+
+    it('carries the error_code of failed blocking rows and of refused async submissions', async () => {
+        blockingReply({ status: 200, data: { status: true, result: [{ evaluations: [
+            { eval_id: 'id-a', name: 'factual_accuracy', output_type: 'score', value: 0.2, failure: true, error_code: 'JUDGE_ERROR' },
+            { eval_id: 'id-b', name: 'factual_accuracy', failure: true, value: null, denial: { code: 'FREE_TIER_LIMIT', error_code: 'INSUFFICIENT_CREDITS' } },
+            { eval_id: 'id-c', name: 'factual_accuracy', output_type: 'score', value: 0.9, error_code: 'NOT_FAILED' },
+        ] }] } });
+        const blocking = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        expect(blocking.eval_results[0]).toMatchObject({ eval_id: 'id-a', failure: true, reason: 'EVALUATION_FAILED', error_code: 'JUDGE_ERROR' });
+        // A code nested in a denial is never read.
+        expect(blocking.eval_results[1]).toEqual({
+            output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0,
+        });
+        // Only a failed row carries a code.
+        expect(blocking.eval_results[2]).toMatchObject({ eval_id: 'id-c', output: 0.9, failure: false });
+        expect(blocking.eval_results[2]).not.toHaveProperty('error_code');
+
+        mockRequest.mockReset();
+        route({ status: false, result: 'BACKEND_REFUSAL_TEXT', error_code: 'INSUFFICIENT_CREDITS' }, {});
+        const refused = await evaluator.evaluate('factual_accuracy', batchInputs);
+        expect(getCalls).toEqual([]);
+        // A 200 status:false submission is not a refusal status: no code.
+        expect(refused.eval_results).toStrictEqual([{
+            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0,
+        }]);
+
+        mockRequest.mockReset();
+        route({ status: true, result: [{ evaluations: [
+            { name: 'factual_accuracy', error_code: 'INSUFFICIENT_CREDITS' }, { name: 'factual_accuracy', eval_id: 'id-b' },
+        ] }] }, { 'id-b': [completed('id-b', 0.4)] });
+        const partial = await evaluator.evaluate('factual_accuracy', batchInputs);
+        expect(partial.eval_results[0]).toEqual({
+            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0,
+            error_code: 'INSUFFICIENT_CREDITS',
+        });
+        expect(partial.eval_results[1]).not.toHaveProperty('error_code');
+    });
+
+    it.each([
+        ['a number', 42], ['an empty string', ''], ['null', null], ['an object', { code: 'X' }], ['an array', ['X']], ['a boolean', true],
+    ])('ignores an error_code that is %s, leaving the row otherwise unchanged', async (_label, bad) => {
+        route(ack(['id-a', 'id-b']), {
+            'id-a': [failedWith('id-a', null, { error_code: bad, denial: { code: 'BACKEND_DENIAL_CODE', error_code: bad } })],
+            'id-b': [{ status: 200, data: { status: true, result: { eval_status: 'failed', result: null, error_code: bad } } }],
+        });
+        const polled = await evaluator.evaluate('factual_accuracy', batchInputs);
+        expect(polled.eval_results[0]).toEqual({
+            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_FAILED', runtime: 0, eval_id: 'id-a', status_code: 402,
+        });
+        expect(polled.eval_results[1]).toEqual({
+            name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_FAILED', runtime: 0, eval_id: 'id-b',
+        });
+        for (const row of polled.eval_results) expect(row).not.toHaveProperty('error_code');
+
+        mockRequest.mockReset();
+        blockingReply({ status: 402, data: { status: false, result: 'BACKEND_REFUSAL_TEXT', error_code: bad } });
+        const refused = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        expect(refused.eval_results).toStrictEqual([
+            { name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0 },
+        ]);
+
+        mockRequest.mockReset();
+        blockingReply({ status: 200, data: { status: true, result: [{ evaluations: [
+            { eval_id: 'id-a', name: 'factual_accuracy', output_type: 'score', value: 0.2, failure: true, error_code: bad },
+        ] }] } });
+        const blocking = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+        expect(blocking.eval_results[0]).toMatchObject({ eval_id: 'id-a', failure: true, reason: 'EVALUATION_FAILED' });
+        expect(blocking.eval_results[0]).not.toHaveProperty('error_code');
     });
 
     it('keeps the batch failed but discards the score from a failed execution', async () => {
@@ -699,5 +895,545 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
             eval_results: [{ name: 'factual_accuracy', output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID', runtime: 0 }],
             status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings: [],
         });
+    });
+
+    // The error_code contract shared with the Python SDK: one fixture, a
+    // verbatim copy of tests/fixtures/eval_error_code_contract.json. Every case
+    // runs through evaluate() over the real transport (HttpClient.request over a
+    // stub axios), so each response handler runs as it does in production.
+    type ContractCase = {
+        name: string;
+        kind: 'refusal' | 'polled_failed' | 'blocking_row' | 'batch_denial' | 'refusal_200' | 'ack_refused';
+        status?: number;
+        body: unknown;
+        expected_error_code: string | null;
+    };
+    const contractCases: ContractCase[] = JSON.parse(
+        fs.readFileSync(path.join(__dirname, 'fixtures', 'eval_error_code_contract.json'), 'utf8'));
+    const realTransport = (reply: (config: any) => { status: number; data: unknown }) => {
+        const axiosRequest = jest.fn(async (config: any) => reply(config));
+        const transport = {
+            _axiosInstance: { request: axiosRequest },
+            _executor: new BoundedExecutor(1, 1),
+            _defaultTimeout: 200, _defaultRetryAttempts: 3, _defaultRetryDelay: 1,
+        };
+        mockRequest.mockImplementation((config: any, handler?: any) =>
+            HttpClient.prototype.request.call(transport as any, config, handler));
+        return axiosRequest;
+    };
+    const expectCode = (row: unknown, expected: string | null) => {
+        if (expected === null) expect(row).not.toHaveProperty('error_code');
+        else expect(row).toHaveProperty('error_code', expected);
+    };
+
+    it('loads the shared contract fixture with every case kind', () => {
+        expect(contractCases.length).toBeGreaterThan(0);
+        expect(new Set(contractCases.map(c => c.kind)))
+            .toEqual(new Set(['refusal', 'polled_failed', 'blocking_row', 'batch_denial', 'refusal_200', 'ack_refused']));
+        for (const c of contractCases) {
+            expect(typeof c.name).toBe('string');
+            expect(c.expected_error_code === null || (typeof c.expected_error_code === 'string' && c.expected_error_code !== '')).toBe(true);
+        }
+    });
+
+    it('keeps its contract fixture byte-identical to the Python copy', () => {
+        const own = fs.readFileSync(path.join(__dirname, 'fixtures', 'eval_error_code_contract.json'));
+        const python = fs.readFileSync(
+            path.resolve(__dirname, '../../../../tests/fixtures/eval_error_code_contract.json'));
+        expect(own.equals(python)).toBe(true);
+    });
+
+    it.each(contractCases)('follows the error_code contract: $name', async c => {
+        const status = c.status ?? 200;
+        if (c.kind === 'refusal' || c.kind === 'batch_denial') {
+            // The same refusal to the default async submit and to a blocking request.
+            const inputs = c.kind === 'batch_denial' ? batchInputs : singleInputs;
+            for (const isAsync of [undefined, false]) {
+                const sent = realTransport(() => ({ status, data: c.body }));
+                const result = await evaluator.evaluate('factual_accuracy', inputs, isAsync === undefined ? {} : { isAsync });
+                expect(sent).toHaveBeenCalledTimes(1);
+                expect(sent.mock.calls[0][0].data.is_async).toBe(isAsync === undefined);
+                expect(result.status).toBe('incomplete');
+                expect(result.eval_results.length).toBeGreaterThan(0);
+                // Every refused row carries the reply's top-level code, or none.
+                for (const row of result.eval_results) {
+                    expect(row).toMatchObject({ output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED' });
+                    expectCode(row, c.expected_error_code);
+                }
+            }
+        } else if (c.kind === 'polled_failed') {
+            const sent = realTransport(config => config.method === HttpMethod.POST
+                ? { status: 200, data: ack(['id-a']) } : { status, data: c.body });
+            const result = await evaluator.evaluate('factual_accuracy', singleInputs);
+            expect(sent.mock.calls.map(([config]) => config.method)).toEqual([HttpMethod.POST, HttpMethod.GET]);
+            expect(result.eval_results).toHaveLength(1);
+            expect(result.eval_results[0]).toMatchObject({ eval_id: 'id-a', output: null, failure: true, reason: 'EVALUATION_FAILED' });
+            expectCode(result.eval_results[0], c.expected_error_code);
+        } else if (c.kind === 'refusal_200') {
+            // An HTTP 200 with status:false, to the default async submit and to a
+            // blocking request: not a refusal status, so no row carries a code.
+            for (const isAsync of [undefined, false]) {
+                const sent = realTransport(() => ({ status, data: c.body }));
+                const result = await evaluator.evaluate('factual_accuracy', singleInputs, isAsync === undefined ? {} : { isAsync });
+                expect(sent).toHaveBeenCalledTimes(1);
+                expect(sent.mock.calls[0][0].data.is_async).toBe(isAsync === undefined);
+                expect(result.eval_results).toHaveLength(1);
+                expect(result.eval_results[0]).toMatchObject({ output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED' });
+                expectCode(result.eval_results[0], c.expected_error_code);
+            }
+        } else if (c.kind === 'ack_refused') {
+            // The default async submission is acknowledged with one entry that has
+            // no usable eval_id (absent or blank): never polled, keeps its own code.
+            const sent = realTransport(() => ({ status, data: c.body }));
+            const result = await evaluator.evaluate('factual_accuracy', singleInputs);
+            expect(sent.mock.calls.map(([config]) => config.method)).toEqual([HttpMethod.POST]);
+            expect(sent.mock.calls[0][0].data.is_async).toBe(true);
+            expect(result.eval_results).toHaveLength(1);
+            expect(result.eval_results[0]).toMatchObject({ output: null, failure: true, reason: 'EVALUATION_RESULT_INVALID' });
+            expect(result.eval_results[0]).not.toHaveProperty('eval_id');
+            expectCode(result.eval_results[0], c.expected_error_code);
+        } else {
+            const sent = realTransport(() => ({ status, data: c.body }));
+            const result = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+            expect(sent).toHaveBeenCalledTimes(1);
+            expect(result.eval_results).toHaveLength(1);
+            expect(result.eval_results[0]).toMatchObject({ failure: true, reason: 'EVALUATION_FAILED' });
+            expectCode(result.eval_results[0], c.expected_error_code);
+        }
+    });
+
+    // Only a status of 400 or more refuses the async submission; any other
+    // reply is the acknowledgement, read raw and polled.
+    it.each([201])('reads an HTTP %i reply to the async submission as the acknowledgement', async status => {
+        const done = completed('id-a', 0.4) as { status: number; data: unknown };
+        const sent = realTransport(config => config.method === HttpMethod.POST
+            ? { status, data: ack(['id-a']) } : done);
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs);
+
+        expect(sent.mock.calls.map(([config]) => config.method)).toEqual([HttpMethod.POST, HttpMethod.GET]);
+        expect(sent.mock.calls[0][0].data.is_async).toBe(true);
+        expect(result.status).toBe('completed');
+        expect(result.eval_results.map(row => [row?.eval_id, row?.output, row?.reason, row?.failure]))
+            .toEqual([['id-a', 0.4, 'EVALUATION_COMPLETED', false]]);
+    });
+
+    // A 302 without Location over the configured HttpClient (real axios, a
+    // loopback server): the client's own status setting delivers it to the
+    // submit handler as the acknowledgement, and the acknowledged id is polled.
+    it('reads an HTTP 302 reply without Location over the configured HttpClient as the acknowledgement', async () => {
+        const evalPath = new URL(EVAL_URL).pathname;
+        const received: { method: string | undefined; path: string; evalId: string | null; isAsync: unknown }[] = [];
+        const server = http.createServer((req, res) => {
+            const chunks: Buffer[] = [];
+            req.on('data', (chunk: Buffer) => chunks.push(chunk));
+            req.on('end', () => {
+                const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+                const body: any = chunks.length > 0 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+                const evalId = url.searchParams.get('eval_id');
+                received.push({ method: req.method, path: url.pathname, evalId, isAsync: body?.is_async });
+                const [code, data]: [number, unknown] = req.method === 'POST'
+                    ? [302, ack(['id-a'])]
+                    : evalId === 'id-a'
+                        ? [200, (completed('id-a', 0.4) as { status: number; data: unknown }).data]
+                        : [404, { status: false, result: 'unknown eval_id' }];
+                res.writeHead(code, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(data));
+            });
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+        const loopback = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        // HttpClient builds its own axios instance from its own settings; only
+        // the module-wide axios stub is replaced, for this one construction.
+        // Disable proxy discovery so a runner's HTTP(S)_PROXY never hijacks 127.0.0.1.
+        const realAxios = jest.requireActual<typeof import('axios')>('axios').default;
+        jest.spyOn(axios, 'create').mockImplementationOnce(config => realAxios.create({ ...config, proxy: false }));
+        const client = new HttpClient({ baseUrl: loopback, timeout: 2_000, retryAttempts: 1 });
+        const origin = new URL(EVAL_URL).origin;
+        mockRequest.mockImplementation(async (config: any, handler?: any) => {
+            const url = String(config.url);
+            if (!url.startsWith(origin)) throw new Error(`unexpected request URL ${url}`);
+            return client.request({ ...config, url: loopback + url.slice(origin.length) }, handler);
+        });
+
+        try {
+            const result = await evaluator.evaluate('factual_accuracy', singleInputs);
+
+            expect(received).toEqual([
+                { method: 'POST', path: evalPath, evalId: null, isAsync: true },
+                { method: 'GET', path: evalPath, evalId: 'id-a', isAsync: undefined },
+            ]);
+            expect(result.status).toBe('completed');
+            expect(result.eval_results.map(row => [row?.eval_id, row?.output, row?.reason, row?.failure]))
+                .toEqual([['id-a', 0.4, 'EVALUATION_COMPLETED', false]]);
+        } finally {
+            await client.close();
+            const closed = new Promise<void>(resolve => server.close(() => resolve()));
+            if (typeof (server as any).closeAllConnections === 'function') {
+                (server as any).closeAllConnections();
+            }
+            await closed;
+        }
+    });
+
+    it('keeps loopback requests off HTTP_PROXY and closes cleanly without closeAllConnections', async () => {
+        const previousProxy = process.env.HTTP_PROXY;
+        const previousNoProxy = process.env.NO_PROXY;
+        process.env.HTTP_PROXY = 'http://127.0.0.1:1';
+        delete process.env.NO_PROXY;
+
+        const server = http.createServer((req, res) => {
+            req.resume();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+        const loopback = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const realAxios = jest.requireActual<typeof import('axios')>('axios').default;
+        jest.spyOn(axios, 'create').mockImplementationOnce(config => realAxios.create({ ...config, proxy: false }));
+        const client = new HttpClient({ baseUrl: loopback, timeout: 2_000, retryAttempts: 1 });
+
+        try {
+            const response: any = await client.request({ method: HttpMethod.GET, url: `${loopback}/ping` });
+            expect(response.status).toBe(200);
+            expect(response.data).toEqual({ ok: true });
+        } finally {
+            if (previousProxy === undefined) delete process.env.HTTP_PROXY;
+            else process.env.HTTP_PROXY = previousProxy;
+            if (previousNoProxy === undefined) delete process.env.NO_PROXY;
+            else process.env.NO_PROXY = previousNoProxy;
+            await client.close();
+            // Simulate Node 18.0/18.1 where closeAllConnections does not exist.
+            const compatServer: any = Object.create(server);
+            compatServer.closeAllConnections = undefined;
+            const closed = new Promise<void>(resolve => server.close(() => resolve()));
+            if (typeof compatServer.closeAllConnections === 'function') {
+                compatServer.closeAllConnections();
+            }
+            await closed;
+        }
+    });
+
+    it('refuses an HTTP 403 as InvalidAuthError, to the async submission and to a blocking request', async () => {
+        for (const isAsync of [undefined, false]) {
+            mockRequest.mockClear();
+            const sent = realTransport(() => ({ status: 403, data: { status: false, result: 'Forbidden', error_code: 'FORBIDDEN' } }));
+
+            const result = await evaluator.evaluate('factual_accuracy', singleInputs, isAsync === undefined ? {} : { isAsync });
+
+            expect(sent).toHaveBeenCalledTimes(1);
+            expect(sent.mock.calls[0][0].data.is_async).toBe(isAsync === undefined);
+            const post = mockRequest.mock.calls.findIndex(call => call[0].method === HttpMethod.POST);
+            expect(post).toBeGreaterThanOrEqual(0);
+            await expect(mockRequest.mock.results[post].value).rejects.toBeInstanceOf(InvalidAuthError);
+            // The refused row carries no code.
+            expect(result.eval_results).toHaveLength(1);
+            expect(result.eval_results[0]).toMatchObject({ output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED' });
+            expect(result.eval_results[0]).not.toHaveProperty('error_code');
+        }
+    });
+
+    it('never gives a blocking row the code of its failed parent group', async () => {
+        realTransport(() => ({ status: 200, data: { status: true, result: [{
+            failure: true, error_code: 'PARENT_CODE',
+            evaluations: [{ name: 'factual_accuracy', output_type: 'score', value: 0.2 }],
+        }] } }));
+
+        const result = await evaluator.evaluate('factual_accuracy', singleInputs, { isAsync: false });
+
+        expect(result.eval_results[0]).toMatchObject({ output: 0.2, failure: true, reason: 'EVALUATION_FAILED' });
+        expect(result.eval_results[0]).not.toHaveProperty('error_code');
+    });
+});
+
+describe('Evaluator.getExecution on an HTTP error', () => {
+    const RETRY_DELAY_MS = 7;
+    const notFound = {
+        status: false, type: 'validation_error', code: 'invalid', detail: 'Evaluation not found.',
+        message: 'Evaluation not found.', error: 'Evaluation not found.', result: 'Evaluation not found.',
+    };
+
+    // The real HttpClient.request retry loop (3 attempts, backoff from
+    // RETRY_DELAY_MS) over a stub axios instance that gives `replies` in turn
+    // and then repeats the last. A function reply builds a fresh response for
+    // each request; a `reject` reply is the value the stub rejects with.
+    type TransportReply =
+        | { status: number; data: any; headers: Record<string, string> }
+        | { reject: unknown }
+        | (() => unknown);
+    const withTransport = (...replies: TransportReply[]) => {
+        let sent = 0;
+        const axiosRequest = jest.fn(async (_config: any) => {
+            const reply = replies[Math.min(sent++, replies.length - 1)];
+            if (typeof reply === 'function') return reply();
+            if ('reject' in reply) throw reply.reject;
+            return reply;
+        });
+        const transport = {
+            _axiosInstance: { request: axiosRequest },
+            _executor: new BoundedExecutor(1, 1),
+            _defaultTimeout: 200, _defaultRetryAttempts: 3, _defaultRetryDelay: RETRY_DELAY_MS,
+        };
+        const client = new Evaluator({ fiApiKey: 'fixture', fiSecretKey: 'fixture' });
+        ((client as any).request as jest.Mock).mockReset().mockImplementation(
+            (config: any, handler?: any) => HttpClient.prototype.request.call(transport as any, config, handler));
+        return { client, axiosRequest, transport };
+    };
+    // The backoff delays the transport waited, in order.
+    const backoffOf = async (run: () => Promise<unknown>) => {
+        const timers = jest.spyOn(global, 'setTimeout');
+        try {
+            const error = await run().then(() => null, (rejected: any) => rejected);
+            const delays = timers.mock.calls.map(call => call[1]).filter(ms => typeof ms === 'number' && ms > 0 && ms % RETRY_DELAY_MS === 0);
+            return { error, delays };
+        } finally {
+            timers.mockRestore();
+        }
+    };
+
+    it('reads the JSON not-found 400 exactly once and rejects with its status and content type', async () => {
+        const { client, axiosRequest } = withTransport({ status: 400, data: notFound, headers: { 'content-type': 'application/json' } });
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(1);
+        expect(axiosRequest.mock.calls[0]).toEqual([expect.objectContaining({ method: HttpMethod.GET, url: EVAL_URL, params: { eval_id: 'id-a' } })]);
+        expect(delays).toEqual([]);
+        expect(error).toBeInstanceOf(DatasetNotFoundError);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBe(400);
+        expect(error.contentType).toBe('application/json');
+        expect(error.cause).toBeUndefined();
+        expect(JSON.stringify(error)).not.toContain('Evaluation not found.');
+    });
+
+    it.each([
+        { kind: 'non-JSON 400', status: 400, data: '<html><body>Bad Request</body></html>', type: 'text/html; charset=utf-8', contentType: 'text/html' },
+        { kind: 'JSON 400 that is not the not-found error', status: 400, data: { status: false, message: 'Bad Request' }, type: 'application/json', contentType: 'application/json' },
+        { kind: 'non-JSON 502', status: 502, data: '<html><body>Bad Request</body></html>', type: 'text/html', contentType: 'text/html' },
+    ])('retries a $kind under the transport backoff, then rejects with its status and content type', async ({ status, data, type, contentType }) => {
+        const { client, axiosRequest } = withTransport({ status, data, headers: { 'content-type': type } });
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        expect(delays).toEqual([RETRY_DELAY_MS, RETRY_DELAY_MS * 2]);
+        expect(error).toBeInstanceOf(SDKException);
+        expect(error).not.toBeInstanceOf(DatasetNotFoundError);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBe(status);
+        expect(error.contentType).toBe(contentType);
+        expect(error.cause).toBeUndefined();
+        expect(JSON.stringify(error)).not.toContain('Bad Request');
+    });
+
+    it.each([
+        { status: 429, family: RateLimitError, code: 'RATE_LIMIT_EXCEEDED' },
+        { status: 503, family: ServiceUnavailableError, code: 'SERVICE_UNAVAILABLE' },
+        { status: 500, family: ServerError, code: 'SERVER_ERROR' },
+        { status: 502, family: ServerError, code: 'SERVER_ERROR' },
+        { status: 504, family: ServerError, code: 'SERVER_ERROR' },
+    ])('retries a $status, then rejects in its existing error family with its status and content type', async ({ status, family, code }) => {
+        const { client, axiosRequest } = withTransport({
+            status, data: { status: false, message: 'PRIVATE_BODY_TEXT' }, headers: { 'content-type': 'application/json; charset=utf-8' },
+        });
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        expect(delays).toEqual([RETRY_DELAY_MS, RETRY_DELAY_MS * 2]);
+        expect(error).toBeInstanceOf(family);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.getErrorCode()).toBe(code);
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBe(status);
+        expect(error.contentType).toBe('application/json');
+        expect(error.cause).toBeUndefined();
+        expect(JSON.stringify(error)).not.toContain('PRIVATE_BODY_TEXT');
+    });
+
+    it.each([401, 403])('reads a %d exactly once and rejects with InvalidAuthError carrying its status and content type', async status => {
+        const { client, axiosRequest } = withTransport({
+            status, data: { detail: 'PRIVATE_BODY_TEXT' }, headers: { 'content-type': 'application/json' },
+        });
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(1);
+        expect(delays).toEqual([]);
+        expect(error).toBeInstanceOf(InvalidAuthError);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.getErrorCode()).toBe('INVALID_FI_CLIENT_AUTHENTICATION');
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBe(status);
+        expect(error.contentType).toBe('application/json');
+        expect(error.cause).toBeUndefined();
+        expect(JSON.stringify(error)).not.toContain('PRIVATE_BODY_TEXT');
+    });
+
+    it('reads a 202 pending envelope once as a pending handle, without backoff', async () => {
+        const { client, axiosRequest } = withTransport({
+            status: 202,
+            data: { status: true, result: { eval_status: 'pending', result: 'Evaluation is being processed.' } },
+            headers: { 'content-type': 'application/json' },
+        });
+        let handle: any;
+
+        const { error, delays } = await backoffOf(async () => { handle = await client.getExecution('id-a'); });
+
+        expect(error).toBeNull();
+        expect(axiosRequest).toHaveBeenCalledTimes(1);
+        expect(delays).toEqual([]);
+        expect(handle.id).toBe('id-a');
+        expect(handle.status).toBe('pending');
+    });
+
+    it('retries a 404 for a newly submitted id and returns the execution once it reads', async () => {
+        const { client, axiosRequest } = withTransport(
+            { status: 404, data: '<html><body>Not Found</body></html>', headers: { 'content-type': 'text/html' } },
+            { status: 200, data: (completed('id-a', 0.75) as { data: any }).data, headers: { 'content-type': 'application/json' } },
+        );
+        let handle: any;
+
+        const { error, delays } = await backoffOf(async () => { handle = await client.getExecution('id-a'); });
+
+        expect(error).toBeNull();
+        expect(axiosRequest).toHaveBeenCalledTimes(2);
+        expect(delays).toEqual([RETRY_DELAY_MS]);
+        expect(handle.id).toBe('id-a');
+        expect(handle.status).toBe('completed');
+        expect(handle.result).toMatchObject({ eval_id: 'id-a', output: 0.75 });
+    });
+
+    it('classifies an Axios rejection carrying the JSON not-found 400 with the refresh handler and reads it once', async () => {
+        const rejected = Object.assign(new AxiosError(), {
+            response: { status: 400, data: notFound, headers: { 'content-type': 'application/json' } },
+        });
+        const { client, axiosRequest } = withTransport({ reject: rejected });
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(1);
+        expect(delays).toEqual([]);
+        expect(error).toBeInstanceOf(DatasetNotFoundError);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.getErrorCode()).toBe('EVALUATION_NOT_FOUND');
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBe(400);
+        expect(error.contentType).toBe('application/json');
+        expect(JSON.stringify(error)).not.toContain('Evaluation not found.');
+    });
+
+    it('classifies an Axios rejection carrying a 502 with the refresh handler and retries it', async () => {
+        const rejected = Object.assign(new AxiosError(), {
+            response: { status: 502, data: '<html><body>PRIVATE_BODY_TEXT</body></html>', headers: { 'content-type': 'text/html' } },
+        });
+        const { client, axiosRequest } = withTransport({ reject: rejected });
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        expect(delays).toEqual([RETRY_DELAY_MS, RETRY_DELAY_MS * 2]);
+        expect(error).toBeInstanceOf(ServerError);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBe(502);
+        expect(error.contentType).toBe('text/html');
+        expect(JSON.stringify(error)).not.toContain('PRIVATE_BODY_TEXT');
+    });
+
+    it.each([
+        { secondRead: 202, label: '202 (never accepts an HTTP error as a successful read)' },
+        { secondRead: 401, label: '401 (never turns a retryable 502 into a terminal auth error)' },
+        { secondRead: 'PRIVATE_STATUS_TEXT', label: 'private text (never leaks into the error)' },
+    ])('reads response.status strictly once per attempt even if the second read returns $label', async ({ secondRead }) => {
+        const readCounts: number[] = [];
+        const changing = () => {
+            let reads = 0;
+            const index = readCounts.push(0) - 1;
+            return {
+                get status() {
+                    reads += 1;
+                    readCounts[index] = reads;
+                    return reads === 1 ? 502 : secondRead;
+                },
+                data: { status: true, result: { eval_status: 'pending', result: 'should not be accepted' } },
+                headers: { 'content-type': 'text/html' },
+            };
+        };
+        const { client, axiosRequest } = withTransport(changing);
+
+        const { error, delays } = await backoffOf(() => client.getExecution('id-a'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        expect(delays).toEqual([RETRY_DELAY_MS, RETRY_DELAY_MS * 2]);
+        expect(readCounts).toEqual([1, 1, 1]);
+        expect(error).toBeInstanceOf(ServerError);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.status).toBe(502);
+        expect(JSON.stringify(error)).not.toContain('PRIVATE_STATUS_TEXT');
+    });
+
+    it('preserves typed RateLimitError on rejected 429 responses outside execution refresh (list_evaluations)', async () => {
+        const rejected = Object.assign(new AxiosError(), {
+            response: { status: 429, data: { message: 'rate limited' }, headers: { 'content-type': 'application/json' } },
+        });
+        const { client, axiosRequest } = withTransport({ reject: rejected });
+
+        const { error, delays } = await backoffOf(() => client.list_evaluations());
+
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        expect(delays).toEqual([RETRY_DELAY_MS, RETRY_DELAY_MS * 2]);
+        expect(error).toBeInstanceOf(RateLimitError);
+        expect(error.getErrorCode()).toBe('RATE_LIMIT_EXCEEDED');
+    });
+
+    it('preserves typed ServiceUnavailableError on rejected 503 responses outside execution refresh (getTemplate)', async () => {
+        const rejected = Object.assign(new AxiosError(), {
+            response: { status: 503, data: { message: 'service unavailable' }, headers: { 'content-type': 'application/json' } },
+        });
+        const { axiosRequest, transport } = withTransport({ reject: rejected });
+        const manager = new EvalTemplateManager({ fiApiKey: 'fixture', fiSecretKey: 'fixture' });
+        jest.spyOn(manager as any, 'request').mockImplementation(
+            (config: any, handler?: any) => HttpClient.prototype.request.call(transport as any, config, handler));
+
+        const { error, delays } = await backoffOf(() => manager.getTemplate('tpl-1'));
+
+        expect(axiosRequest).toHaveBeenCalledTimes(3);
+        expect(delays).toEqual([RETRY_DELAY_MS, RETRY_DELAY_MS * 2]);
+        expect(error).toBeInstanceOf(ServiceUnavailableError);
+        expect(error.getErrorCode()).toBe('SERVICE_UNAVAILABLE');
+    });
+
+    it('narrows only refresh HTTP errors with isEvaluationHttpError', () => {
+        expect(isEvaluationHttpError(new Error('plain'))).toBe(false);
+        expect(isEvaluationHttpError(new ServerError('not from refresh'))).toBe(false);
+        expect(isEvaluationHttpError(null)).toBe(false);
+        expect(isEvaluationHttpError({ status: 502, contentType: 'text/html' })).toBe(false);
+    });
+
+    it('validates one read of a rejected error\'s status and content type before copying them', async () => {
+        const { client } = withTransport({ status: 418, data: '', headers: { 'content-type': 'text/plain' } });
+        const { error: transportError } = await backoffOf(() => client.getExecution('id-a'));
+        // An error of the same class whose getters give text on their first read.
+        const faulty = Object.create(Object.getPrototypeOf(transportError));
+        for (const [key, later] of [['status', 502], ['contentType', 'text/html']] as const) {
+            let reads = 0;
+            Object.defineProperty(faulty, key, {
+                get: () => (reads++ === 0 ? 'PRIVATE_METADATA_TEXT' : later), enumerable: true,
+            });
+        }
+        ((client as any).request as jest.Mock).mockReset().mockRejectedValue(faulty);
+
+        const error = await client.getExecution('id-a').then(() => null, (rejected: any) => rejected);
+
+        expect(error).not.toBe(faulty);
+        expect(isEvaluationHttpError(error)).toBe(true);
+        expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
+        expect(error.status).toBeNull();
+        expect(error.contentType).toBeNull();
+        expect(JSON.stringify(error)).not.toContain('PRIVATE_METADATA_TEXT');
     });
 });

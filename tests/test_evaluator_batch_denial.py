@@ -21,11 +21,14 @@ waits in real time. ``is_async=False`` stays one blocking request.
 from __future__ import annotations
 
 import json
+import pickle
 import socket
 import threading
+import traceback
 import uuid
 from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -47,7 +50,10 @@ from fi.evals.streaming import (
 from fi.evals.types import BatchRunResult, EvalResult
 from fi._alk_internal.utils.errors import (
     DatasetNotFoundError,
+    EvaluationBadRequestError,
     EvaluationBatchDenied,
+    EvaluationHTTPError,
+    EvaluationRefused,
     InvalidAuthError,
     InvalidValueType,
     MissingAuthError,
@@ -2453,3 +2459,501 @@ def test_agent_learn_eval_cli_run_quiet_exits_one_when_an_evaluation_raises(
     assert failure in streams.err
     assert failure not in streams.out
     assert backend.posts == []
+
+
+# ---------------------------------------------------------------------------
+# get_eval_result typed HTTP errors, pickle round-trip, and 500 single-decode
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("reply, error, content_type, code", [
+    (_not_found(), EvaluationBadRequestError, "application/json", "invalid"),
+    (_HTML_400, EvaluationBadRequestError, "text/html", None),
+    (
+        (404, b"<html><body>Not Found</body></html>", {"Content-Type": "text/html"}),
+        EvaluationRefused, "text/html", None,
+    ),
+    (
+        (502, b"<html><body>Bad Gateway</body></html>", {"Content-Type": "text/html"}),
+        EvaluationHTTPError, "text/html", None,
+    ),
+    (
+        (500, {"status": False, "code": "server_error", "message": "Server error."}),
+        EvaluationHTTPError, "application/json", "server_error",
+    ),
+], ids=["json-400-not-found", "html-400", "html-404", "html-502", "json-500"])
+def test_get_eval_result_raises_the_typed_error_for_an_http_error(
+    reply, error, content_type, code
+):
+    with _FakeBackend([], {"row-0": [reply]}) as backend:
+        with pytest.raises(error) as raised:
+            _evaluator(backend).get_eval_result("row-0")
+
+    # The submit path's mapping, not a parsed error body.
+    assert type(raised.value) is error
+    assert isinstance(raised.value, EvaluationHTTPError)
+    assert raised.value.status_code == reply[0]
+    assert raised.value.content_type == content_type
+    assert raised.value.code == code
+    assert backend.gets == ["row-0"]
+
+
+def test_get_eval_result_returns_the_payload_of_a_2xx():
+    reply = _row("row-0", "completed", "Passed")
+    with _FakeBackend([], {"row-0": [reply]}) as backend:
+        payload = _evaluator(backend).get_eval_result("row-0")
+
+    assert payload == reply[1]
+    assert backend.gets == ["row-0"]
+
+
+_BODY_MARKER = "BODY-MARKER-5c1e9a"
+
+
+@pytest.mark.parametrize("reply", [
+    (
+        502,
+        f"<html><body>{_BODY_MARKER}</body></html>".encode(),
+        {"Content-Type": "text/html"},
+    ),
+    (400, {"status": False, "code": "invalid", "message": _BODY_MARKER, "detail": _BODY_MARKER}),
+    (404, {"status": False, "message": _BODY_MARKER, "result": _BODY_MARKER}),
+], ids=["html-502", "json-400", "json-404"])
+def test_get_eval_result_error_text_never_includes_the_response_body(reply):
+    with _FakeBackend([], {"row-0": [reply]}) as backend:
+        with pytest.raises(EvaluationHTTPError) as raised:
+            _evaluator(backend).get_eval_result("row-0")
+
+    error = raised.value
+    assert str(error) == "Could not read the evaluation result"
+    assert error.status_code == reply[0]
+    assert error.__cause__ is None and error.__context__ is None
+    formatted = "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    for text in (str(error), repr(error), formatted):
+        assert _BODY_MARKER not in text
+    assert backend.gets == ["row-0"]
+
+
+@pytest.mark.parametrize("payload", [
+    {},
+    {
+        "status": False,
+        "message": "forbidden",
+        "completed_results": [_completed(0)],
+        "failed_index": 1,
+    },
+], ids=["plain", "with-completed-results"])
+def test_get_eval_result_raises_invalid_auth_for_a_403(payload):
+    with _FakeBackend([], {"row-0": [(403, payload)]}) as backend:
+        with pytest.raises(InvalidAuthError) as raised:
+            _evaluator(backend).get_eval_result("row-0")
+
+    assert type(raised.value) is InvalidAuthError
+    assert backend.gets == ["row-0"]
+
+
+def test_get_eval_result_raises_the_base_http_error_for_a_408():
+    reply = (408, {"status": False, "code": "timeout", "message": "Request timed out."})
+    with _FakeBackend([], {"row-0": [reply]}) as backend:
+        with pytest.raises(EvaluationHTTPError) as raised:
+            _evaluator(backend).get_eval_result("row-0")
+
+    assert type(raised.value) is EvaluationHTTPError
+    assert raised.value.status_code == 408
+    assert raised.value.content_type == "application/json"
+    assert raised.value.code == "timeout"
+    assert backend.gets == ["row-0"]
+
+
+@pytest.mark.parametrize("completed", [0, 1], ids=["empty", "one"])
+def test_get_eval_result_429_with_completed_results_raises_the_http_error(completed):
+    reply = (
+        429,
+        {
+            "status": False,
+            "code": "rate_limited",
+            "message": "Evaluation rate limit reached.",
+            "completed_results": [_completed(i) for i in range(completed)],
+            "failed_index": completed,
+        },
+    )
+    with _FakeBackend([], {"row-0": [reply]}) as backend:
+        with pytest.raises(EvaluationHTTPError) as raised:
+            _evaluator(backend).get_eval_result("row-0")
+
+    assert type(raised.value) is EvaluationRefused
+    assert not isinstance(raised.value, EvaluationBatchDenied)
+    assert raised.value.status_code == 429
+    assert raised.value.content_type == "application/json"
+    assert raised.value.code == "rate_limited"
+    assert backend.gets == ["row-0"]
+
+
+def test_get_eval_result_error_body_too_deep_to_decode_still_raises_the_http_error():
+    depth = 100_000
+    reply = (502, b"[" * depth + b"]" * depth, {"Content-Type": "application/json"})
+    with _FakeBackend([], {"row-0": [reply]}) as backend:
+        with pytest.raises(EvaluationHTTPError) as raised:
+            _evaluator(backend).get_eval_result("row-0")
+
+    assert type(raised.value) is EvaluationHTTPError
+    assert raised.value.status_code == 502
+    assert raised.value.content_type == "application/json"
+    assert raised.value.code is None
+
+
+def test_500_submission_decodes_json_once_and_handles_deep_body_without_resubmitting(monkeypatch):
+    # Case 1: ordinary 500 JSON that does not qualify for no-progress retry is decoded once.
+    decode_calls = 0
+    real_json = Response.json
+
+    def counting_json(self, *args, **kwargs):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_json(self, *args, **kwargs)
+
+    monkeypatch.setattr(Response, "json", counting_json)
+    reply_500 = (500, {"status": False, "code": "server_error", "message": "Internal error."})
+    with _FakeBackend([reply_500]) as backend:
+        batch = _evaluate(backend, ["a"], is_async=False)
+
+    assert len(backend.posts) == 1
+    assert decode_calls == 1
+    row, = batch.eval_results
+    assert row.output is None and row.poll_failure == "request_error"
+
+    # Case 2: deeply nested 500 body does not raise RecursionError and is not resubmitted.
+    decode_calls = 0
+    depth = 100_000
+    deep_500 = (500, b"[" * depth + b"]" * depth, {"Content-Type": "application/json"})
+    with _FakeBackend([deep_500]) as backend:
+        batch = _evaluate(backend, ["a"], is_async=False)
+
+    assert len(backend.posts) == 1
+    assert decode_calls == 1
+    row, = batch.eval_results
+    assert row.output is None and row.poll_failure == "request_error"
+
+
+@pytest.mark.parametrize("error", [
+    EvaluationHTTPError(
+        "Could not read the evaluation result",
+        status_code=502,
+        content_type="text/html",
+        code=None,
+    ),
+    EvaluationRefused(
+        "Could not read the evaluation result",
+        status_code=429,
+        content_type="application/json",
+        code="rate_limited",
+        server_error_code="RATE_LIMITED",
+    ),
+    EvaluationBadRequestError(
+        "Could not read the evaluation result",
+        content_type="application/json",
+        code="invalid",
+        server_error_code="BAD_REQUEST",
+    ),
+], ids=["http-error", "refused", "bad-request"])
+def test_http_errors_survive_a_pickle_round_trip(error):
+    copy = pickle.loads(pickle.dumps(error))
+
+    assert type(copy) is type(error)
+    assert str(copy) == str(error)
+    assert copy.args == error.args
+    assert copy.status_code == error.status_code
+    assert copy.content_type == error.content_type
+    assert copy.code == error.code
+    assert getattr(copy, "server_error_code", None) == getattr(error, "server_error_code", None)
+    assert copy.get_error_code() == error.get_error_code()
+
+
+# ---------------------------------------------------------------------------
+# The optional typed failure code (error_code) the server may send for a failed row.
+# ---------------------------------------------------------------------------
+
+# The public row fields as serialised before error_code existed, in order.
+PUBLIC_ROW_FIELDS = [
+    "name", "output", "reason", "runtime", "output_type", "eval_id", "model",
+    "error_localizer_enabled", "error_localizer", "skipped_step", "refusal_code",
+    "status_code", "status", "error", "usage",
+]
+
+# Values that are not a non-empty string: each is ignored (error_code stays None).
+UNUSABLE_ERROR_CODES = ["", 123, True, ["JUDGE_TIMEOUT"], {"code": "JUDGE_TIMEOUT"}]
+
+
+@pytest.mark.parametrize("with_record", [True, False], ids=["record", "no-record"])
+def test_failed_polled_row_carries_the_server_error_code(with_record):
+    if with_record:
+        failed_reply = _row(
+            "row-0", "failed", None,
+            error_message="Judge model timed out.", error_code="JUDGE_TIMEOUT",
+        )
+    else:
+        failed_reply = (200, {"status": True, "result": {
+            "eval_status": "failed", "result": "Judge model timed out.",
+            "error_code": "JUDGE_TIMEOUT",
+        }})
+    polls = {"row-0": [failed_reply], "row-1": [_row("row-1", "completed", "Passed")]}
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    assert len(backend.posts) == 1 and backend.gets == ["row-0", "row-1"]
+    failed, passed = result.eval_results
+    assert (failed.eval_id, failed.output, failed.reason) == ("row-0", None, "Judge model timed out.")
+    assert failed.poll_failure == "failed"
+    if not with_record:
+        # A code on the poll result around a row is not the row's: no record, no code.
+        assert failed.error_code is None
+        assert list(failed.model_dump()) == PUBLIC_ROW_FIELDS
+        return
+    assert failed.error_code == "JUDGE_TIMEOUT"
+    assert failed.model_dump()["error_code"] == "JUDGE_TIMEOUT"
+    assert list(failed.model_dump()) == PUBLIC_ROW_FIELDS + ["error_code"]
+    assert "error_code='JUDGE_TIMEOUT'" in repr(failed)
+    # The completed row in the same batch has no code.
+    assert passed.output == "Passed" and passed.error_code is None
+    assert "error_code" not in passed.model_dump()
+
+
+def test_row_without_an_error_code_serialises_and_compares_as_before():
+    polls = {
+        "row-0": [_row("row-0", "failed", None, error_message="Worker stopped")],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    failed, passed = result.eval_results
+    assert failed.poll_failure == "failed" and passed.output == "Passed"
+    for row in (failed, passed):
+        assert row.error_code is None
+        assert list(row.model_dump()) == PUBLIC_ROW_FIELDS
+        assert "error_code" not in row.model_dump_json()
+        assert "error_code" not in repr(row)
+    assert [list(row) for row in result.model_dump()["eval_results"]] == [PUBLIC_ROW_FIELDS] * 2
+    assert failed == EvalResult(
+        name=EVAL_NAME, output=None, reason="Worker stopped", runtime=7,
+        output_type="Pass/Fail", eval_id="row-0", model="turing_flash",
+    )
+
+    # Built directly: no code means the earlier shape; a code is part of equality.
+    bare = EvalResult(name=EVAL_NAME, eval_id="row-0", reason="Worker stopped")
+    assert list(bare.model_dump()) == PUBLIC_ROW_FIELDS
+    assert bare == EvalResult(**bare.model_dump())
+    coded = EvalResult(**bare.model_dump(), error_code="JUDGE_TIMEOUT")
+    assert coded.model_dump() == {**bare.model_dump(), "error_code": "JUDGE_TIMEOUT"}
+    assert coded != bare and bare != coded
+
+
+@pytest.mark.parametrize("is_async, sent", [(None, True), (False, False)], ids=["default", "sync"])
+@pytest.mark.parametrize("status", [400, 402, 429, 422])
+def test_refusal_carries_the_server_error_code(status, is_async, sent):
+    body = {"status": False, "message": "quota exhausted", "error_code": "QUOTA_EXHAUSTED"}
+    with _FakeBackend([(status, body)]) as backend:
+        batch = _evaluate(backend, ["a"], is_async=is_async)
+
+    assert [post["is_async"] for post in backend.posts] == [sent]
+    assert backend.gets == []
+    row, = batch.eval_results
+    assert row.output is None and row.status_code == status
+    assert row.poll_failure == "request_error"
+    assert row.error_code == "QUOTA_EXHAUSTED"
+    assert row.model_dump()["error_code"] == "QUOTA_EXHAUSTED"
+
+
+def test_blocking_batch_denial_refused_rows_carry_the_server_error_code():
+    status, body = _denial(402, completed=1)
+    body["error_code"] = "FREE_TIER_LIMIT_REACHED"
+    with _FakeBackend([(status, body)]) as backend:
+        batch = _evaluate(backend, ["a", "b", "c"], is_async=False)
+
+    assert len(backend.posts) == 1
+    completed, *refused = batch.eval_results
+    # The item that ran keeps its own (absent) code; the refused items get the denial's.
+    assert completed.output == "Passed" and completed.error_code is None
+    assert len(refused) == 2
+    assert all(row.status_code == 402 and row.poll_failure == "request_error" for row in refused)
+    assert [row.error_code for row in refused] == ["FREE_TIER_LIMIT_REACHED"] * 2
+
+
+@pytest.mark.parametrize("sent, kept", [("ROW_CODE", "ROW_CODE")] + [(v, None) for v in UNUSABLE_ERROR_CODES])
+def test_blocking_row_keeps_only_a_non_empty_string_error_code(sent, kept):
+    # One blocking reply: a row marked failed (as in the shared fixture) with the
+    # code under test, and a passed row that also sends a usable code.
+    failed_record = {**_completed(0), "output": "Failed", "failure": True, "error_code": sent}
+    passed_record = {**_completed(1), "error_code": "ROW_CODE"}
+    reply = (200, {"status": True, "result": [{"evaluations": [failed_record, passed_record]}]})
+    with _FakeBackend([reply]) as backend:
+        failed, passed = _evaluate(backend, ["a", "b"], is_async=False).eval_results
+
+    assert [post["is_async"] for post in backend.posts] == [False]
+    # Both rows are still the server's verdicts.
+    assert (failed.eval_id, failed.output, failed.reason) == ("eval-0", "Failed", "finished item 0")
+    assert (passed.eval_id, passed.output, passed.reason) == ("eval-1", "Passed", "finished item 1")
+    assert failed.poll_failure is passed.poll_failure is None
+    # A failed row keeps only a non-empty string code; a passed row never has one.
+    assert failed.error_code == kept
+    assert passed.error_code is None
+    assert "error_code" not in passed.model_dump()
+
+
+@pytest.mark.parametrize("value", UNUSABLE_ERROR_CODES)
+def test_unusable_error_code_is_ignored_on_a_failed_polled_row(value):
+    polls = {
+        "row-0": [_row("row-0", "failed", None, error_message="Worker stopped", error_code=value)],
+        "row-1": [_row("row-1", "completed", "Passed")],
+    }
+    with _FakeBackend([_accepted("row-0", "row-1")], polls) as backend:
+        result = _evaluate(backend, ["a", "b"])
+
+    failed, passed = result.eval_results
+    # Still the failed row with its reason, not an "invalid" one.
+    assert failed.poll_failure == "failed" and failed.reason == "Worker stopped"
+    assert failed.error_code is None
+    assert list(failed.model_dump()) == PUBLIC_ROW_FIELDS
+    assert passed.output == "Passed"
+
+
+# The error_code contract shared with the TypeScript SDK (an identical copy of the
+# fixture lives in its __tests__/fixtures). Every case runs through evaluate().
+CONTRACT_CASES = json.loads(
+    (Path(__file__).parent / "fixtures" / "eval_error_code_contract.json").read_text(encoding="utf-8")
+)
+
+
+def test_error_code_contract_fixture_copies_are_byte_identical():
+    project_root = Path(__file__).parents[1]
+    # An unpacked sdist has PKG-INFO at its root and ships no typescript/ tree; a
+    # checkout has typescript/, so a missing TypeScript copy there still fails.
+    if (project_root / "PKG-INFO").is_file() and not (project_root / "typescript").exists():
+        pytest.skip("an unpacked Python sdist does not include the TypeScript SDK")
+    python_copy = Path(__file__).parent / "fixtures" / "eval_error_code_contract.json"
+    typescript_copy = (
+        project_root / "typescript" / "agent-learning-kit" / "src" / "__tests__"
+        / "fixtures" / "eval_error_code_contract.json"
+    )
+    # Both SDK suites read their own copy; the two hold the same bytes.
+    assert python_copy.read_bytes() == typescript_copy.read_bytes()
+
+
+def _failed_record(**extra) -> dict:
+    return {"eval_id": "row-0", "name": EVAL_NAME, "output": None, "error_message": "Worker stopped.", **extra}
+
+
+def _denied_batch(status: int, **extra) -> dict:
+    return {"status": False, "code": "rate_limited" if status == 429 else "FREE_TIER_LIMIT",
+            "message": "Evaluation refused by a usage limit.",
+            "completed_results": [_completed(0)], "failed_index": 1, **extra}
+
+
+# Python-only cases in the same shape: further bodies a code is or is not read from.
+EXTRA_CONTRACT_CASES = [
+    {"name": "refusal_402_empty_code_ignored", "kind": "refusal", "status": 402,
+     "body": {"status": False, "message": "refused", "error_code": ""}, "expected_error_code": None},
+    {"name": "polled_failed_code_nested_in_denial_ignored", "kind": "polled_failed",
+     "body": {"status": True, "result": {"eval_status": "FAILED", "result": _failed_record(
+         denial={"code": "FREE_TIER_LIMIT", "error_code": "NESTED_IN_DENIAL"})}},
+     "expected_error_code": None},
+    {"name": "polled_failed_code_on_the_poll_result_around_the_record_ignored", "kind": "polled_failed",
+     "body": {"status": True, "result": {"eval_status": "failed", "error_code": "OUTER_RESULT_CODE",
+                                         "result": _failed_record()}},
+     "expected_error_code": None},
+    {"name": "polled_failed_without_a_record_has_no_code", "kind": "polled_failed",
+     "body": {"status": True, "result": {"eval_status": "failed", "result": "Worker stopped.",
+                                         "error_code": "OUTER_RESULT_CODE"}},
+     "expected_error_code": None},
+    {"name": "blocking_failed_row_ignores_its_parent_group_code", "kind": "blocking_row", "status": 200,
+     "body": {"status": True, "result": [{"status": "failed", "error_code": "PARENT_GROUP_CODE",
+                                          "evaluations": [{**_failed_record(), "status": "failed"}]}]},
+     "expected_error_code": None},
+    {"name": "batch_denial_429_with_completed_rows_top_level_code_kept", "kind": "batch_denial",
+     "status": 429, "body": _denied_batch(429, error_code="RATE_LIMITED"), "expected_error_code": "RATE_LIMITED"},
+    {"name": "batch_denial_402_code_nested_in_denial_ignored", "kind": "batch_denial", "status": 402,
+     "body": _denied_batch(402, denial={"code": "FREE_TIER_LIMIT", "error_code": "NESTED_IN_DENIAL"}),
+     "expected_error_code": None},
+]
+
+# A refusal or denial answers the POST, so it is checked with is_async unset and
+# False; a polled row needs is_async unset, a blocking row is_async=False.
+CONTRACT_MODES = {
+    "refusal": [None, False], "batch_denial": [None, False],
+    "polled_failed": [None], "blocking_row": [False],
+    # An HTTP 200 with status:false answers the POST in either mode; an async
+    # acknowledgement only answers the default async submission.
+    "refusal_200": [None, False], "ack_refused": [None],
+}
+
+
+@pytest.mark.parametrize("case, is_async", [
+    pytest.param(case, is_async, id=f"{source}-{case['name']}-{'default' if is_async is None else 'sync'}")
+    for source, cases in (("shared", CONTRACT_CASES), ("python", EXTRA_CONTRACT_CASES))
+    for case in cases for is_async in CONTRACT_MODES[case["kind"]]
+])
+def test_error_code_contract(case, is_async):
+    reply = (case.get("status", 200), case["body"])
+    expected = case["expected_error_code"]
+    if case["kind"] == "polled_failed":
+        with _FakeBackend([_accepted("row-0")], {"row-0": [reply]}) as backend:
+            row, = _evaluate(backend, ["a"]).eval_results
+        assert backend.gets == ["row-0"]
+        assert row.poll_failure == "failed" and row.eval_id == "row-0"
+        assert row.error_code == expected
+        return
+    if case["kind"] == "refusal_200":
+        # A 200 is not a refusal status: whatever rows come back (none, or one
+        # error row), none carries a code.
+        with _FakeBackend([reply]) as backend:
+            rows = _evaluate(backend, ["a"], is_async=is_async).eval_results
+        assert len(backend.posts) == 1 and backend.gets == []
+        assert expected is None
+        assert [row.error_code for row in rows] == [None] * len(rows)
+        return
+    if case["kind"] == "ack_refused":
+        # The acknowledgement's one entry has no usable eval_id (absent or
+        # blank): it is never polled and keeps its own record's code.
+        with _FakeBackend([reply]) as backend:
+            row, = _evaluate(backend, ["a"]).eval_results
+        assert [post["is_async"] for post in backend.posts] == [True] and backend.gets == []
+        assert row.eval_id is None and row.output is None and row.poll_failure == "invalid"
+        assert row.error_code == expected
+        return
+
+    # A batch denial is sent two rows more than it reports completed.
+    completed_results = case["body"].get("completed_results")
+    completed = len(completed_results) if isinstance(completed_results, list) else 0
+    inputs = ["a"] * (completed + 2 if case["kind"] == "batch_denial" else 1)
+    with _FakeBackend([reply]) as backend:
+        rows = _evaluate(backend, inputs, is_async=is_async).eval_results
+
+    assert len(backend.posts) == 1 and backend.gets == []
+    if case["kind"] == "blocking_row":
+        row, = rows
+        assert row.error_code == expected
+        return
+    if isinstance(completed_results, list):
+        # A partial denial: completed rows keep their own (absent) code, the
+        # refused rows get the reply's top-level one.
+        assert len(rows) == completed + 2
+        assert [row.error_code for row in rows[:completed]] == [None] * completed
+        rows = rows[completed:]
+    else:
+        # A refusal without completed_results refuses the request as one row.
+        assert len(rows) == 1
+    for row in rows:
+        assert row.output is None and row.poll_failure == "request_error"
+        assert row.error_code == expected
+
+
+@pytest.mark.parametrize("value", UNUSABLE_ERROR_CODES)
+def test_unusable_error_code_is_ignored_on_a_refusal(value):
+    body = {"status": False, "message": "quota exhausted", "error_code": value}
+    with _FakeBackend([(402, body)]) as backend:
+        row, = _evaluate(backend, ["a"], is_async=False).eval_results
+
+    assert row.status_code == 402 and row.poll_failure == "request_error"
+    assert "quota exhausted" in row.reason
+    assert row.error_code is None

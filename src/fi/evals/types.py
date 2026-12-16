@@ -3,7 +3,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 from requests.exceptions import Timeout as RequestTimeout
 
 warnings.filterwarnings("ignore", message='Field name "schema" in .* shadows an attribute in parent "BaseModel"')
@@ -150,6 +150,28 @@ class EvalResult(BaseModel):
     poll_failure: Optional[Literal["unfinished", "failed", "invalid", "request_error"]] = Field(
         default=None, exclude=True, repr=False
     )
+    error_code: Optional[str] = Field(
+        default=None,
+        description=(
+            "Typed failure code the eval server sent for a failed, refused or "
+            "denied row, so callers can branch on the failure type. None when "
+            "the server sent none (older servers never do). Left out of "
+            "serialised output and repr while None."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_error_code(self, handler):
+        # A row without a code serialises exactly as it did before the field existed.
+        data = handler(self)
+        if self.error_code is None and isinstance(data, dict):
+            data.pop("error_code", None)
+        return data
+
+    def __repr_args__(self):
+        for name, value in super().__repr_args__():
+            if name != "error_code" or value is not None:
+                yield name, value
 
     def __eq__(self, other: object) -> bool:
         # BaseModel compares even excluded fields. Keep row equality based on
