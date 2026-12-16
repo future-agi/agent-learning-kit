@@ -91,7 +91,9 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
 
     beforeEach(() => {
         __clearRegistryCache();
-        (axios.get as jest.Mock).mockReset().mockResolvedValue({ data: { result: [
+        // The registry fetches through a private axios.create() instance.
+        (axios.create as jest.Mock).mockReturnValue(axios);
+        (axios.get as jest.Mock).mockReset().mockResolvedValue({ status: 200, data: { result: [
             { name: 'factual_accuracy', config: { required_keys: ['query', 'response'] } },
             { name: 'agent_fixture', eval_type: 'agent', config: { required_keys: ['query', 'response'] } },
         ] } });
@@ -392,11 +394,12 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
     ])('sends an explicit isAsync=false POST exactly once through the real transport on a $kind', async ({ reply }) => {
         // The real HttpClient.request retry loop over a stub axios instance.
         const axiosRequest = jest.fn(reply);
-        const transport = {
+        const transport = Object.assign(Object.create(HttpClient.prototype), {
+            _baseUrl: 'https://api.futureagi.com',
             _axiosInstance: { request: axiosRequest },
             _executor: new BoundedExecutor(1, 1),
             _defaultTimeout: 200, _defaultRetryAttempts: 3, _defaultRetryDelay: 1,
-        };
+        });
         const realRequest = (config: any, handler?: any) => HttpClient.prototype.request.call(transport as any, config, handler);
 
         // Control: without retry_attempts this transport retries an idempotent GET three times.
