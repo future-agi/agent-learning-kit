@@ -377,6 +377,7 @@ class FakeOciRegistry:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
         server_ssl.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
         self._server.socket = server_ssl.wrap_socket(
             self._server.socket, server_side=True
