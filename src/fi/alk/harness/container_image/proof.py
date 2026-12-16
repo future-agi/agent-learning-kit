@@ -12,6 +12,7 @@ from ..releases import WORLD
 from ..scenario import Scenario, Step
 from ..world.snapshot import MANIFEST, restore as restore_world_snapshot
 from .models import (
+    TRUSTED_PROBE_SOURCES,
     ContainerImageError,
     ContainerImageInspection,
     ContainerProofReport,
@@ -19,6 +20,7 @@ from .models import (
     validate_pinned_image_ref,
     validate_runtime,
 )
+from .oci import verify_oci_image_digest
 from .probe import verify_docker_image_digest
 from .world_builder import (
     compute_world_state_digest,
@@ -95,11 +97,12 @@ def _check_pinned_image(
     *,
     verify_digest: Callable[[str], str] | None = None,
 ) -> ProofCheck:
-    """Verify the inspection came from a real pinned Docker image.
+    """Verify the inspection came from a real pinned container image (Docker or OCI registry).
 
-    Fixture probes ALWAYS fail this check. Deserialized inspections that claim
-    ``probe_source="docker"`` without in-process attestation are re-verified live
-    via ``verify_docker_image_digest`` so caller-set fields are never trusted blindly.
+    Fixture probes ALWAYS fail this check. Deserialized inspections that claim a trusted
+    ``probe_source`` without in-process attestation are re-verified live via
+    ``verify_oci_image_digest`` (for ``oci_registry``) or ``verify_docker_image_digest``
+    (for ``docker``) so caller-set fields are never trusted blindly.
     """
     try:
         validated_ref = validate_pinned_image_ref(inspection.image_ref)
@@ -109,11 +112,11 @@ def _check_pinned_image(
             name="starts_from_pinned_image", passed=False, detail=str(exc)
         )
 
-    if inspection.probe_source != "docker":
+    if inspection.probe_source not in TRUSTED_PROBE_SOURCES:
         return ProofCheck(
             name="starts_from_pinned_image",
             passed=False,
-            detail="fixture probe did not start a pinned Docker image",
+            detail="fixture probe did not start a pinned container image",
         )
 
     pinned_digest = validated_ref.split("@", 1)[1]
@@ -123,22 +126,26 @@ def _check_pinned_image(
             return ProofCheck(
                 name="starts_from_pinned_image",
                 passed=True,
-                detail=f"verified pinned Docker RepoDigest {resolved}",
+                detail=f"verified pinned {inspection.probe_source} digest {resolved}",
             )
         return ProofCheck(
             name="starts_from_pinned_image",
             passed=False,
-            detail=f"Docker image digest {resolved!r} does not match pinned {pinned_digest}",
+            detail=f"container image digest {resolved!r} does not match pinned {pinned_digest}",
         )
 
-    verifier = verify_digest or verify_docker_image_digest
+    verifier = verify_digest or (
+        verify_oci_image_digest
+        if inspection.probe_source == "oci_registry"
+        else verify_docker_image_digest
+    )
     try:
         live_digest = verifier(validated_ref)
     except ContainerImageError as exc:
         return ProofCheck(
             name="starts_from_pinned_image",
             passed=False,
-            detail=f"live Docker digest verification failed: {exc.detail}",
+            detail=f"live {inspection.probe_source} digest verification failed: {exc.detail}",
         )
     if not isinstance(live_digest, str) or not live_digest.endswith(
         f"@{pinned_digest}"
@@ -146,12 +153,12 @@ def _check_pinned_image(
         return ProofCheck(
             name="starts_from_pinned_image",
             passed=False,
-            detail=f"live Docker RepoDigest {live_digest!r} does not match pinned {pinned_digest}",
+            detail=f"live {inspection.probe_source} digest {live_digest!r} does not match pinned {pinned_digest}",
         )
     return ProofCheck(
         name="starts_from_pinned_image",
         passed=True,
-        detail=f"live-verified pinned Docker RepoDigest {live_digest}",
+        detail=f"live-verified pinned {inspection.probe_source} digest {live_digest}",
     )
 
 
