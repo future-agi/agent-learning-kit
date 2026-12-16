@@ -26,6 +26,7 @@ from pydantic import (
     JsonValue,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -469,6 +470,23 @@ def provider_owns_tool_execution(job: Any) -> bool:
         ProviderExecutionMode.ENVIRONMENT_BACKED,
         ProviderExecutionMode.PROVIDER_IMPORT,
     }
+
+
+def provider_records_run_tools(provider_metadata: Mapping[str, Any] | None) -> bool:
+    """`provider_owns_tool_execution`, read from the provider records a bundle was built with instead of from the
+    job: an import, a lifecycle, or a connect-only agent on a managed connector. The two must agree, so a
+    certify-only that has only the records reads the tools as the build's job did; change them together."""
+    records = provider_metadata or {}
+    connect_only = records.get("provider_connect_only")
+    return (
+        isinstance(records.get("provider_import"), dict)
+        or isinstance(records.get("provider_lifecycle"), dict)
+        or (
+            isinstance(connect_only, dict)
+            and str(connect_only.get("connector") or "").strip().lower()
+            in PROVIDER_MANAGED_CONNECTORS
+        )
+    )
 
 
 class ArtifactLevel(str, Enum):
@@ -1167,6 +1185,14 @@ class HarnessFailure(BaseModel):
     message: str
     retryable: bool = False
     details: dict[str, JsonValue] = Field(default_factory=dict)
+    cause: FailureCause | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if self.cause is None:
+            data.pop("cause", None)
+        return data
 
     @property
     def owner(self) -> FailureOwner:
@@ -1273,4 +1299,5 @@ __all__ = [
     "SourceVisibility",
     "WebsiteSource",
     "provider_owns_tool_execution",
+    "provider_records_run_tools",
 ]

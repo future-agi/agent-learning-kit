@@ -53,9 +53,13 @@ from fi.alk.harness.benchmark_world_dispatch import (
 from fi.alk.harness.outbound import ScenarioStatus, build_result_receipt
 
 
-def _build_synthetic_tau_airline_checkout(root: Path) -> Path:
-    """Create a minimal, self-contained upstream tau-bench airline checkout for offline tests."""
-    env_dir = root / "tau_bench" / "envs" / "airline"
+def _build_synthetic_tau_airline_checkout(
+    root: Path, *, domain: str = "airline"
+) -> Path:
+    """Create a minimal, self-contained upstream tau-bench checkout (airline or retail) for offline tests."""
+    if domain not in ("airline", "retail"):
+        raise ValueError(f"unsupported synthetic tau domain: {domain!r}")
+    env_dir = root / "tau_bench" / "envs" / domain
     (env_dir / "data").mkdir(parents=True)
     (env_dir / "tools").mkdir(parents=True)
 
@@ -149,6 +153,142 @@ def _build_synthetic_tau_airline_checkout(root: Path) -> Path:
         "        return RewardResult(reward=1.0 if (final_hash == expected_hash and outputs_ok) else 0.0)\n",
         encoding="utf-8",
     )
+
+    if domain == "retail":
+        (env_dir / "data" / "orders.json").write_text(
+            json.dumps(
+                {
+                    "#W1001": {
+                        "order_id": "#W1001",
+                        "user_id": "u1",
+                        "status": "pending",
+                        "items": [{"product_id": "p1", "name": "Mug", "price": 12.5}],
+                    },
+                    "#W1002": {
+                        "order_id": "#W1002",
+                        "user_id": "u2",
+                        "status": "delivered",
+                        "items": [{"product_id": "p2", "name": "Lamp", "price": 45.0}],
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (env_dir / "data" / "products.json").write_text(
+            json.dumps(
+                {
+                    "p1": {"name": "Mug", "price": 12.5},
+                    "p2": {"name": "Lamp", "price": 45.0},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (env_dir / "data" / "users.json").write_text(
+            json.dumps(
+                {
+                    "u1": {"name": "Alice", "email": "alice@example.com"},
+                    "u2": {"name": "Bob", "email": "bob@example.com"},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (env_dir / "wiki.md").write_text(
+            "# Retail Support Policy\nOnly pending orders may be cancelled.\n",
+            encoding="utf-8",
+        )
+        (env_dir / "rules.py").write_text(
+            'RULES = ["Check order status before cancelling.", "Confirm cancellation reason."]\n',
+            encoding="utf-8",
+        )
+        (env_dir / "tools" / "__init__.py").write_text(
+            "from .get_order_details import GetOrderDetails\n"
+            "from .cancel_pending_order import CancelPendingOrder\n"
+            "ALL_TOOLS = [GetOrderDetails, CancelPendingOrder]\n",
+            encoding="utf-8",
+        )
+        (env_dir / "tools" / "get_order_details.py").write_text(
+            "import json\n"
+            "from tau_bench.envs.tool import Tool\n"
+            "class GetOrderDetails(Tool):\n"
+            "    @staticmethod\n"
+            "    def invoke(data, order_id):\n"
+            "        order = data['orders'].get(order_id)\n"
+            "        if not order:\n"
+            "            return 'Error: order not found'\n"
+            "        return json.dumps(order)\n"
+            "    @staticmethod\n"
+            "    def get_info():\n"
+            "        return {\n"
+            "            'type': 'function',\n"
+            "            'function': {\n"
+            "                'name': 'get_order_details',\n"
+            "                'description': 'Get the status and details of an order.',\n"
+            "                'parameters': {\n"
+            "                    'type': 'object',\n"
+            "                    'properties': {'order_id': {'type': 'string'}},\n"
+            "                    'required': ['order_id'],\n"
+            "                },\n"
+            "            },\n"
+            "        }\n",
+            encoding="utf-8",
+        )
+        (env_dir / "tools" / "cancel_pending_order.py").write_text(
+            "import json\n"
+            "from tau_bench.envs.tool import Tool\n"
+            "class CancelPendingOrder(Tool):\n"
+            "    @staticmethod\n"
+            "    def invoke(data, order_id, reason):\n"
+            "        order = data['orders'].get(order_id)\n"
+            "        if not order:\n"
+            "            return 'Error: order not found'\n"
+            "        if order['status'] != 'pending':\n"
+            "            return 'Error: non-pending order cannot be cancelled'\n"
+            "        order['status'] = 'cancelled'\n"
+            "        order['cancel_reason'] = reason\n"
+            "        return json.dumps(order)\n"
+            "    @staticmethod\n"
+            "    def get_info():\n"
+            "        return {\n"
+            "            'type': 'function',\n"
+            "            'function': {\n"
+            "                'name': 'cancel_pending_order',\n"
+            "                'description': 'Cancel a pending order.',\n"
+            "                'parameters': {\n"
+            "                    'type': 'object',\n"
+            "                    'properties': {\n"
+            "                        'order_id': {'type': 'string'},\n"
+            "                        'reason': {'type': 'string'},\n"
+            "                    },\n"
+            "                    'required': ['order_id', 'reason'],\n"
+            "                },\n"
+            "            },\n"
+            "        }\n",
+            encoding="utf-8",
+        )
+        (env_dir / "tasks_train.py").write_text("TASKS_TRAIN = []\n", encoding="utf-8")
+        (env_dir / "tasks_dev.py").write_text("TASKS_DEV = []\n", encoding="utf-8")
+        (env_dir / "tasks_test.py").write_text(
+            "from tau_bench.types import Action, Task\n"
+            "TASKS_TEST = [\n"
+            "    Task(\n"
+            "        user_id='u1',\n"
+            "        instruction='Please check and cancel my pending order #W1001 because I no longer need it.',\n"
+            "        actions=[\n"
+            "            Action(name='get_order_details', kwargs={'order_id': '#W1001'}),\n"
+            "            Action(name='cancel_pending_order', kwargs={'order_id': '#W1001', 'reason': 'no longer needed'}),\n"
+            "        ],\n"
+            "        outputs=['#W1001', 'cancelled'],\n"
+            "    ),\n"
+            "]\n",
+            encoding="utf-8",
+        )
+        return root
 
     # Airline domain data, wiki, rules, tools, and test tasks
     (env_dir / "data" / "flights.json").write_text(

@@ -427,7 +427,7 @@ jobs:
         # Unpinned install resolves OpenTelemetry SDK >= 1.40 so real Span.end() -> _on_ending dispatch is exercised.
         run: >-
           python -c "import opentelemetry.sdk.trace as t; assert hasattr(t.SpanProcessor, '_on_ending'), 'expected OTel SDK >= 1.40'"
-          && python -m pytest -q tests/test_otel_and_namespace_packaging.py
+          && python -m pytest -q tests/test_otel_and_namespace_packaging.py tests/test_cli_wheel_packaging.py
       - name: Build and install the wheel in a clean environment
         if: matrix.dependencies == 'newest'
         run: |
@@ -441,6 +441,15 @@ jobs:
           "$RUNNER_TEMP/kit-venv/bin/python" -I -m pytest -q --import-mode=importlib
           "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_default_practice_manifest_uses_committed_routing_table"
           "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_packaged_routing_table_matches_example_bytes"
+      - name: Verify fi.cli and fi.cli.output from the installed wheel outside the checkout
+        if: matrix.dependencies == 'newest'
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -c "from fi.cli.output import format_results, ResultReporter; import fi.cli.main"
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli --help > /dev/null
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli.main --help > /dev/null
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m fi.cli.main --version
+          "$RUNNER_TEMP/kit-venv/bin/alk" --help > /dev/null
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2, so
@@ -613,6 +622,7 @@ jobs:
               tests/harness/test_provider_import.py \
               tests/harness/test_provider_drift.py \
               tests/harness/test_provider_binding_cleaning_rule.py \
+              tests/harness/test_benchmark_provider_proxy.py \
               tests/harness/test_multi_agent_compatibility_references.py \
               tests/harness/test_source_folder.py \
               tests/test_harness_refusals.py \
@@ -1099,6 +1109,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest -q -rs --color=no \
+            tests/harness/test_benchmark_provider_proxy.py \
             tests/harness/test_benchmark_user_agent_runtime.py \
             tests/test_bench.py \
             tests/test_bench_artifact_in.py \

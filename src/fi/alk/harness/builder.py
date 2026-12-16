@@ -947,6 +947,7 @@ def open_for_building(
             source_root=str(source.workdir() if source is not None else ""),
             deferred_runtime=True,
             external_runtime=getattr(source, "kind", "") == "provider",
+            isolate_source=True,
         )
     servers: dict[str, ToolServer] = {
         **work.spec.servers,

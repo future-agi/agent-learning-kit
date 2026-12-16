@@ -870,11 +870,11 @@ def _digit_splits(value: str) -> set[int]:
     return splits
 
 
-# A number as text: an optional sign, a currency (a symbol, a code or a word, before or after), thousands commas, a
-# fraction. A leading zero (`007`) is an identifier's, never a number's.
+# A leading zero (`007`) is an identifier's, never a bare number's.
 _NUMBER_TEXT = re.compile(
-    r"^(?P<sign>[-+]?)(?P<before>US\$|[$€£₹]|[A-Za-z]{3}(?=\s?\d))?\s?"
-    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?)\s?(?P<after>[A-Za-z]+\.?)?$"
+    r"(?P<sign>[-+]?)(?:(?P<before>US\$|[$€£₹]|[A-Za-z]{3})(?P<currency_sign>[-+]?))?\s*"
+    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?|\.\d+)"
+    r"\s*(?P<after>%|[A-Za-z]+\.?)?"
 )
 # A currency symbol and the ISO 4217 code it stands for; any other currency is written as its code.
 _CURRENCIES = {"$": "USD", "us$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
@@ -889,27 +889,31 @@ _CURRENCY_CODES = frozenset(
 )
 
 
-def _number(value: Any) -> tuple[str, decimal.Decimal] | None:
-    """A number and the currency it is written in ("" for none), by symbol or ISO code: `$89` and `89 USD` are one
-    currency. A word after the number (`89 dollars`, `89 items`) makes it something other than an amount."""
+@dataclass(frozen=True)
+class _Amount:
+    value: decimal.Decimal
+    currency: str = ""
+    unit: str = ""
+
+
+def _number(value: Any) -> _Amount | None:
+    """Read a quantity with a normalized unit and an ISO currency code."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float, decimal.Decimal)):
-        return "", decimal.Decimal(str(value))
-    found = _NUMBER_TEXT.match(value.strip()) if isinstance(value, str) else None
-    if not found or (found["before"] and found["after"]):
+        return _Amount(decimal.Decimal(str(value)))
+    found = _NUMBER_TEXT.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not found or (found["sign"] and found["currency_sign"]):
         return None
-    marker = found["before"] or found["after"] or ""
+    sign = found["sign"] or found["currency_sign"] or ""
+    marker, unit = found["before"] or "", found["after"] or ""
+    if not marker and unit.upper() in _CURRENCY_CODES:
+        marker, unit = unit, ""
+    unit = unit.rstrip(".").casefold()
     currency = _CURRENCIES.get(marker.casefold(), marker.upper())
     if currency and currency not in _CURRENCY_CODES:
         return None
-    return currency, decimal.Decimal(found["sign"] + found["digits"].replace(",", ""))
-
-
-def _same_amount(mine: tuple[str, decimal.Decimal], theirs: tuple[str, decimal.Decimal]) -> bool:
-    """One amount: the same number, and never two different currencies. A bare number matches an amount in one
-    currency, since the world often holds the number and the person says the currency."""
-    return mine[1] == theirs[1] and (not mine[0] or not theirs[0] or mine[0] == theirs[0])
+    return _Amount(decimal.Decimal(sign + found["digits"].replace(",", "")), currency, unit)
 
 
 def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None:
@@ -926,10 +930,10 @@ def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None
 
 def same_value(first: Any, second: Any) -> bool:
     """Whether two values are the same value however they were written: a number by its value (`89`, `89.0`,
-    `"$89.00"`, `"89 USD"`; two different currencies never match), an ISO 8601 date or time by its value
-    (`14:00` and `14:00:00`), and any other text as `same_id` reads it (case and separators ignored). A date said in
-    words is compared as text: write the reference in the form the world holds. Lists and objects compare item by
-    item.
+    `"$89.00"`, `"89 USD"`; two different currencies never match), a quantity by its number and unit (`2.50%` and
+    `2.5%`), an ISO 8601 date or time by its value (`14:00` and `14:00:00`), and any other text as `same_id`
+    reads it (case and separators ignored). A date said in words is compared as text: write the reference in the
+    form the world holds. Lists and objects compare item by item.
 
     It never makes two different values the same: another number, moment or id is still different."""
     if first is None or second is None:
@@ -950,12 +954,17 @@ def same_value(first: Any, second: Any) -> bool:
             and len(first) == len(second)
             and all(same_value(one, two) for one, two in zip(first, second))
         )
-    amounts = _number(first), _number(second)
-    if amounts[0] is not None and amounts[1] is not None:
-        return _same_amount(*amounts)
+    mine, theirs = _number(first), _number(second)
+    if mine is not None and theirs is not None and not (mine.unit or theirs.unit):
+        # A bare number may match a currency amount.
+        return mine.value == theirs.value and (
+            not mine.currency or not theirs.currency or mine.currency == theirs.currency
+        )
     moments = _iso(first), _iso(second)
     if moments[0] is not None and moments[1] is not None:
         return moments[0] == moments[1]
+    if mine is not None and theirs is not None:
+        return mine == theirs
     return same_id(first, second)
 
 
@@ -1244,8 +1253,8 @@ def evaluate_authored(
 class _Db:
     """The handler's `db`: the same methods as the world's, each answered by the parent."""
 
-    def __init__(self, session: dict[str, Any] | None = None) -> None:
-        self.state = None
+    def __init__(self, session: dict[str, Any] | None = None, state: Any = None) -> None:
+        self.state = state
         # The world's per-episode session (ADK's `tool_context.state`), sent with each call and sent back after it.
         self.session = {} if session is None else session
 
@@ -1414,6 +1423,8 @@ def _serve_agent(descriptor: int) -> None:
     sys.path[:0] = [path for path in init.get("import_paths") or [] if path not in sys.path]
     # A sealed handler imports `call_agent_tool` and `settled` from the world's runtime; they are defined here.
     sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
+    # Restore close-on-exec so subprocesses spawned by customer code never inherit the RPC socket.
+    os.set_inheritable(descriptor, False)
     channel = socket.socket(fileno=descriptor)
     _PROTOCOL_IN = channel.makefile("r", encoding="utf-8")
     _PROTOCOL_OUT = channel.makefile("w", encoding="utf-8")
@@ -1451,7 +1462,10 @@ def main() -> None:
                 _send({"outcome": result})
                 continue
             call = request["call"]
-            db = _Db(decode(call["session"]) if "session" in call else None)
+            db = _Db(
+                decode(call["session"]) if "session" in call else None,
+                state=decode(call["state"]) if "state" in call else None,
+            )
             with track_interrupt() as interrupted:
                 try:
                     with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
@@ -1469,11 +1483,64 @@ def main() -> None:
         return
 
 
-def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
-    """The call's answer, with the session as the handler left it for a call that brought one; an answer over the
-    parent's limit fails as this call's alone."""
+class NonJsonState(Exception):
+    """Raised when adopted `db.state` is not plain JSON (named without `Error` so no refusal signature claims it)."""
+
+
+def _is_plain_json_tree(value: Any) -> bool:
+    """True when `value` contains only exact JSON-native containers and scalars (no sets, tuples, or int keys)."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind in (type(None), bool, int, float, str):
+            continue
+        if kind is list:
+            stack.extend(node)
+            continue
+        if kind is dict:
+            for key, item in node.items():
+                if type(key) is not str:
+                    return False
+                stack.append(item)
+            continue
+        return False
+    return True
+
+
+def _validate_plain_json_state(value: Any) -> Any:
+    """Validate `db.state` is strictly plain JSON before returning it across the handler child socket."""
     try:
-        _send({**answer, **({"session": encode(db.session)} if "session" in call else {})})
+        frozen = json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise NonJsonState(
+            f"adopted state must be plain JSON (got {type(value).__name__}): {exc}"
+        ) from None
+    if not _is_plain_json_tree(value):
+        raise NonJsonState(
+            "adopted state does not survive a plain JSON round-trip "
+            "(for example sets, tuples, non-string dict keys, or custom objects)"
+        )
+    return json.loads(frozen)
+
+
+def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
+    """The call's answer, with the session and adopted state as the handler left them for a call that brought them;
+    an answer over the parent's limit fails as this call's alone."""
+    extra: dict[str, Any] = {}
+    if "session" in call:
+        extra["session"] = encode(db.session)
+    if "state" in call:
+        try:
+            validated_state = _validate_plain_json_state(db.state)
+        except NonJsonState as exc:
+            if "result" in answer:
+                _send({"raised": _raised(exc)})
+                return
+        else:
+            extra["state"] = encode(validated_state)
+    try:
+        _send({**answer, **extra})
     except MessageTooLarge as exc:
         _send({"raised": _raised(exc)})
 

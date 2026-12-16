@@ -124,6 +124,8 @@ def folder_for(destination: Path, name: str) -> Path:
 def document_for(scenario: Scenario) -> dict:
     """One scenario as JSON: everything about it except the code, which lives in its own files."""
     body = scenario.model_dump()
+    if scenario.limits is not None:
+        body["limits"] = scenario.limits.model_dump(exclude_unset=True)
     body.pop("setup_code", None)
     body.pop("ready_code", None)
     # Written only when set, so a suite saved before must_pass existed reads as unchanged.
@@ -458,8 +460,8 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
     return path
 
 
-def read_all(destination: Path) -> list[Scenario]:
-    """Every scenario on disk, read from the folders."""
+def read_all(destination: Path, *, unreadable: list[str] | None = None) -> list[Scenario]:
+    """Read the suite and optionally collect the folder names that could not be loaded."""
     root = Path(destination) / SCENARIOS
     if not root.exists():
         return []
@@ -470,11 +472,11 @@ def read_all(destination: Path) -> list[Scenario]:
         try:
             scenario = read_folder(destination, folder.name)
         except Exception:
-            # A folder we cannot read is skipped rather than crashing the stage: the rest of the
-            # suite is still usable, and the gap shows up as a missing scenario.
-            continue
+            scenario = None
         if scenario is not None:
             found.append(scenario)
+        elif unreadable is not None:
+            unreadable.append(folder.name)
     return found
 
 

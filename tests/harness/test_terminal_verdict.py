@@ -8,6 +8,7 @@ it protects rather than the branch it covers.
 from __future__ import annotations
 
 from fi.alk.harness.judge import UNMEASURED
+from fi.alk.harness.ors_adapter import grading_status
 from fi.alk.harness.terminal_verdict import (
     REWARD_DEFINITION,
     Decision,
@@ -60,11 +61,75 @@ def test_unreadable_evidence_and_an_undecided_judge_are_different_faults() -> No
     )
     assert unreadable.status is Status.ERRORED
     assert unreadable.failure_code == "evidence_unmeasured"
-    assert "refunded" in (unreadable.failure_detail or "")
+    assert unreadable.failure_detail == "a sub-goal's evidence could not be read: refunded"
+    assert (
+        unreadable.operator_detail
+        == "a sub-goal's evidence could not be read: refunded: the action log was empty"
+    )
 
     undecided = decide([_Result(held=None, reason="the judge abstained", judged=True)])
     assert undecided.status is Status.ERRORED
     assert undecided.failure_code == "judge_undecided"
+    assert undecided.operator_detail is None
+
+
+def test_unmeasured_reason_never_leaks_to_trainer_facing_detail() -> None:
+    """Raw check exceptions or reference values stay on operator_detail, never failure_detail."""
+    decision = decide(
+        [
+            _Result(
+                "refunded",
+                held=None,
+                reason=f"{UNMEASURED}ValueError: expected secret_answer_42",
+                judged=False,
+            )
+        ]
+    )
+    assert decision.failure_code == "evidence_unmeasured"
+    assert decision.failure_detail == "a sub-goal's evidence could not be read: refunded"
+    assert "secret_answer_42" not in (decision.failure_detail or "")
+    assert "ValueError" not in (decision.failure_detail or "")
+    assert decision.operator_detail == (
+        "a sub-goal's evidence could not be read: refunded: ValueError: expected secret_answer_42"
+    )
+    trainer_status = grading_status(decision)
+    assert trainer_status["detail"] == "a sub-goal's evidence could not be read: refunded"
+    assert "secret_answer_42" not in (trainer_status["detail"] or "")
+
+
+def test_empty_unmeasured_reason_has_no_trailing_colon() -> None:
+    """An UNMEASURED prefix with nothing after it formats cleanly without a trailing colon."""
+    bare = decide([_Result("refunded", held=None, reason=UNMEASURED, judged=False)])
+    spaces = decide([_Result("refunded", held=None, reason=f"{UNMEASURED}   ", judged=False)])
+    for decision in (bare, spaces):
+        assert decision.failure_code == "evidence_unmeasured"
+        assert decision.operator_detail == "a sub-goal's evidence could not be read: refunded"
+        assert not (decision.operator_detail or "").endswith(": ")
+        assert not (decision.operator_detail or "").endswith(":")
+
+
+def test_decision_positional_provenance_is_preserved() -> None:
+    """Existing callers pass provenance as the 4th positional argument."""
+    provenance = {"task": "t1"}
+    decision = Decision(Status.ERRORED, "environment_failed", "x", provenance)
+    assert decision.provenance == provenance
+    assert decision.operator_detail is None
+
+
+def test_multiple_unmeasured_reasons_are_semicolon_separated() -> None:
+    """Semicolons separate sub-goal reasons that may themselves contain commas."""
+    decision = decide(
+        [
+            _Result("a", held=None, reason=f"{UNMEASURED}log unreadable, retry later", judged=False),
+            _Result("b", held=None, reason=f"{UNMEASURED}records missing, timeout", judged=False),
+        ]
+    )
+    assert decision.failure_code == "evidence_unmeasured"
+    assert decision.failure_detail == "a sub-goal's evidence could not be read: a, b"
+    assert decision.operator_detail == (
+        "a sub-goal's evidence could not be read: "
+        "a: log unreadable, retry later; b: records missing, timeout"
+    )
 
 
 def test_one_undecided_judge_among_unmeasured_results_is_a_judge_fault() -> None:
@@ -76,6 +141,9 @@ def test_one_undecided_judge_among_unmeasured_results_is_a_judge_fault() -> None
         ]
     )
     assert decision.failure_code == "judge_undecided"
+    assert decision.failure_detail == "a judged sub-goal was not decided"
+    assert decision.operator_detail == "a judged sub-goal was not decided (unmeasured: a: no log)"
+    assert "the judge abstained" not in (decision.operator_detail or "")
 
 
 def test_a_judged_sub_goal_whose_evidence_was_absent_reads_as_unmeasured() -> None:

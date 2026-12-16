@@ -429,9 +429,11 @@ def _apt_installed_tokens(dockerfile_text: str) -> set[str]:
 
 
 def test_static_parity_desktop_apps_match_dockerfiles_and_e2b_checks() -> None:
+    assert not (REPO_ROOT / "Dockerfile.hosted.desktop").exists(), (
+        "Dockerfile.hosted.desktop was unified into Dockerfile.hosted"
+    )
     hosted_df = (REPO_ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
-    desktop_df = (REPO_ROOT / "Dockerfile.hosted.desktop").read_text(encoding="utf-8")
-    desktop_apt_tokens = _apt_installed_tokens(desktop_df)
+    hosted_apt_tokens = _apt_installed_tokens(hosted_df)
 
     for app in DESKTOP_APPS:
         if app.binary == "alk-chromium":
@@ -440,9 +442,9 @@ def test_static_parity_desktop_apps_match_dockerfiles_and_e2b_checks() -> None:
                 hosted_df,
             ), "alk-chromium symlink missing from Dockerfile.hosted"
         else:
-            assert app.binary in desktop_apt_tokens, (
+            assert app.binary in hosted_apt_tokens, (
                 f"DESKTOP_APPS binary {app.binary!r} not installed in "
-                f"Dockerfile.hosted.desktop (found: {sorted(desktop_apt_tokens)})"
+                f"Dockerfile.hosted (found: {sorted(hosted_apt_tokens)})"
             )
 
     # e2b-template.py _desktop_checks() includes desktop-app-inventory check

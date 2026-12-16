@@ -5442,6 +5442,36 @@ def test_a_worker_s_door_row_and_its_span_are_one_call(monkeypatch) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("declared", "framework"),
+    [
+        ([{"id": "r1", "name": "Researcher"}, {"id": "r2", "name": "Researcher"}], "Researcher"),
+        ([{"id": "billing"}], "BillingAgent"),
+        ([{"id": "billing", "name": "Accounts"}], "BillingAgent"),
+    ],
+)
+def test_worker_channel_pairs_with_an_unresolved_framework_name(tmp_path, monkeypatch, declared, framework):
+    workers = [{**worker, "binding": "separate"} for worker in declared]
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": workers}))
+    channel = workers[0]["id"]
+    door = _door_call("lookup", channel, 10.0, order=5)
+    span = _span_call("lookup", framework, 9.9, order=5)
+    monkeypatch.setattr(cr, "_read_file_tool_calls", lambda *args, **kwargs: ([], [span]))
+    calls = cr.collect_seam_calls(
+        _runtime(), cr.EvidenceSeam.TOOL_TRACE, [door],
+        worker_names=cr.contract_worker_names(tmp_path),
+    )
+    (graded,) = cr.graded_calls(calls)
+    assert (graded.worker_id, graded.channel, graded.seen_by) == (channel, channel, ["span"])
+
+
+def test_worker_channel_does_not_pair_with_another_declared_worker():
+    door = _door_call("lookup", "r1", 10.0, order=5)
+    span = _span_call("lookup", "r2", 9.9, order=5)
+    calls = cr._merge_span_calls([door], [span], {"r1": "", "r2": ""})
+    assert len(cr.graded_calls(calls)) == 2
+
+
 def test_a_stopped_voice_call_is_marked_sealed_before_it_delivers_what_it_kept(tmp_path: Path) -> None:
     """The engine hung up on the stop with its report: the scheduler is told the call is sealed before the uploads, so
     a platform slower than the seal bound never loses it."""
@@ -5545,6 +5575,30 @@ def test_a_retry_that_rewords_free_text_but_writes_the_same_record_is_a_duplicat
     # compared too, whatever its name.
     assert duplicate_commits(log) == []
     assert duplicate_commits(log, [{**solution[0], "arguments": {"order": 7, "amount": 500}}]) == []
+
+
+@pytest.mark.parametrize(
+    "tool_fields",
+    [{"name": "refund", "agent_tool": "refund_order"}, {"name": "refund_order"}],
+    ids=["proxy", "chat"],
+)
+def test_a_reworded_retry_uses_the_reference_tools_fields_when_the_route_differs(tool_fields):
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    first = {
+        **_logged("refund", {"order_id": "1043", "note": "late delivery"}, error="response_lost", action_id="a1"),
+        "action": "orders.1043.refund",
+        **tool_fields,
+    }
+    retry = {**first, "arguments": {"order_id": "1043", "note": "arrived late"}, "error": "", "action_id": "a2"}
+    solution = [{
+        "tool": "refund_order",
+        "arguments": {"order_id": "1043", "note": "any"},
+        "fixed": {"order_id": "caller"},
+    }]
+
+    [found] = duplicate_commits([first, retry], solution)
+    assert (found["action"], found["first_action_id"], found["repeat_action_id"]) == ("orders.1043.refund", "a1", "a2")
 
 
 def test_an_identical_retry_is_a_duplicate_even_when_the_solution_fixes_a_field_the_call_does_not_carry():
@@ -8399,3 +8453,34 @@ def test_uploaded_files_pairs_each_recording_attempt(tmp_path: Path) -> None:
         by_path[str(customer)],
         by_path[str(assistant)],
     }
+
+
+def test_build_spec_vapi_missing_target_id_raises_typed_call_aborted(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.hosted_scheduler import (
+        _CODE_DOMAIN,
+        _NOT_RUN_AGAIN,
+        FailureDomain,
+        _call_aborted_code,
+    )
+
+    with pytest.raises(CallAborted, match="vapi_target_id_unavailable") as exc_info:
+        cr._build_spec(
+            run_id="run-1",
+            room_name="room-1",
+            agent_name="refund-desk",
+            doc={"persona": {"name": "Polite caller"}},
+            livekit_url="wss://example.invalid",
+            call_timeout_seconds=30.0,
+            run_seconds=60.0,
+            recordings_root=tmp_path,
+            simulator_config={},
+            environ={},
+            connector="vapi",
+            provider_target_id="",
+        )
+    assert exc_info.value.code == "vapi_target_id_unavailable"
+    assert _call_aborted_code(exc_info.value) == "vapi_target_id_unavailable"
+    assert _CODE_DOMAIN["vapi_target_id_unavailable"] is FailureDomain.ENVIRONMENT
+    assert "vapi_target_id_unavailable" in _NOT_RUN_AGAIN

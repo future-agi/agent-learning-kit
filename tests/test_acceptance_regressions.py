@@ -146,6 +146,8 @@ def test_vapi_polling_window_matches_caller_and_callee_numbers(tmp_path: Path) -
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/phone-number":
+            return httpx.Response(403)
         requests.append(request)
         return httpx.Response(
             200,
@@ -198,6 +200,79 @@ def test_vapi_polling_window_matches_caller_and_callee_numbers(tmp_path: Path) -
     assert requests[0].url.path == "/call"
     assert "createdAtGt" in str(requests[0].url)
     assert "createdAtLt" in str(requests[0].url)
+
+
+@pytest.mark.parametrize(
+    ("callee", "expected_call_id"),
+    [("+14155550200", "call-1"), ("+14155550202", None)],
+    ids=["saved-number", "unlisted-number"],
+)
+def test_vapi_polling_window_requires_a_confirmed_callee(
+    tmp_path: Path, callee: str, expected_call_id: str | None
+) -> None:
+    caller = "+14155550100"
+    lookups = 0
+    calls = [
+        {
+            "id": f"call-{i}",
+            "customer": {"number": caller},
+            "phoneNumberId": f"number-{i}",
+            "createdAt": f"2026-07-30T10:00:0{i}Z",
+        }
+        for i in (1, 2)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.url.path == "/phone-number":
+            lookups += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "number-2", "number": "+14155550201"},
+                    {"id": "number-1", "number": "+1 (415) 555-0200"},
+                ],
+            )
+        if request.url.path == "/call/call-1":
+            return httpx.Response(200, json={"status": "ended"})
+        assert request.url.path == "/call"
+        return httpx.Response(200, json=calls)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            base_url="https://api.vapi.ai", transport=httpx.MockTransport(handler)
+        ) as client:
+            source = VapiEvidenceSource(
+                ProviderEvidenceConfig(
+                    provider="vapi",
+                    call_id_source="polling_window",
+                    polling_window_seconds=60,
+                    poll_deadline_seconds=0.01,
+                    poll_interval_seconds=0.01,
+                ),
+                api_key="test-key",
+                client=client,
+            )
+            await source.connect(
+                EvidenceContext(
+                    run_id="run-vapi",
+                    test_case_id="case-vapi",
+                    case_directory=tmp_path,
+                    started_at=datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
+                    caller_phone=caller,
+                    callee_phone=callee,
+                )
+            )
+            result = await source.fetch_final()
+            if expected_call_id is None:
+                assert not result.summary.available
+                assert result.summary.metadata["reason"] == "vapi_call_not_matched"
+            else:
+                assert result.summary.available
+                assert result.summary.metadata["call_id"] == expected_call_id
+
+    asyncio.run(run())
+    assert lookups == 1
 
 
 def test_vapi_teardown_evidence_keeps_raw_reason_and_marks_sdk_source(

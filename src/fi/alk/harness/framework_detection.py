@@ -388,6 +388,7 @@ _ROWS = (
         builders=("Agent", "MCPApp"),
     ),
 )
+_RUNNERS = frozenset({"InMemoryRunner", "RealtimeRunner", "Runner"})
 _NAMED_FRAMEWORKS = frozenset(row.result for row in _ROWS if row.label is None)
 _ROW_BY_FRAMEWORK = {row.framework: row for row in _ROWS}
 
@@ -598,6 +599,8 @@ class _FileScan:
         self.aliases: dict[str, set[tuple[str, ...]]] = {}
         self._alias_count = 0
         self.found: dict[tuple[str, str], int] = {}
+        # A runner identifies the framework but takes an agent someone else may have built.
+        self.has_non_runner_build = False
         self.has_row_import = False
         self.ignored_builders: frozenset[str] = frozenset()
         self.imports_outside = False
@@ -760,11 +763,18 @@ class _FileScan:
             self.found.setdefault((row.framework, "import"), line)
             if kind == "mention":
                 continue
-            if row.builders and any(
-                part in row.builders and part not in self.ignored_builders
-                for part in full[taken:]
-            ):
+            matched_builder = next(
+                (
+                    part
+                    for part in full[taken:]
+                    if part in row.builders and part not in self.ignored_builders
+                ),
+                None,
+            )
+            if matched_builder is not None:
                 self.found.setdefault((row.framework, "builds"), line)
+                if matched_builder not in _RUNNERS:
+                    self.has_non_runner_build = True
             elif row.invokers and any(
                 part in row.invokers and part not in self.ignored_builders
                 for part in full[taken:]
@@ -773,6 +783,7 @@ class _FileScan:
             elif row.label is not None and not row.builders and kind == "call":
                 # Fallback for an `other` row with no explicit builder list.
                 self.found.setdefault((row.framework, "builds"), line)
+                self.has_non_runner_build = True
             if (
                 row.result == "langchain"
                 and full[0] != "langchain_core"

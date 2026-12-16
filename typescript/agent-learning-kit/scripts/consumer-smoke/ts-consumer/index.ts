@@ -1,11 +1,12 @@
 import {
   evaluate, list_evaluations, get_eval_result, evaluate_pipeline, get_pipeline_results, protect,
+  isEvaluationHttpError,
   type AggregationFunction, type BatchRunResult, type BulkDeleteResponse,
   type CompositeChildAxis, type CompositeChildResult, type CompositeChildSummary,
   type CompositeCreateResponse, type CompositeDetailResponse, type CompositeExecutionResponse,
   type ConfigParam, type ConfigPossibleValues, type CreateCompositeOptions, type CreateTemplateOptions,
   type DatapointFieldAnnotation, type EvalResult, type EvalResultMetric, type EvalTemplate,
-  type EvalTemplateOutputType, type EvalType, type EvaluateOptions, type EvaluatorConfig,
+  type EvalTemplateOutputType, type EvalType, type EvaluateOptions, type EvaluationHttpError, type EvaluatorConfig,
   type ExecuteCompositeOptions, type ExecutionKind, type ExecutionStatus,
   type GroundTruthConfigData, type GroundTruthConfigResponse, type GroundTruthDataResponse,
   type GroundTruthDeleteResponse, type GroundTruthItemResponse, type GroundTruthListResponse,
@@ -22,13 +23,13 @@ import { evaluate as evaluateAlias, type BatchRunResult as AliasResult } from '@
 import { LocalEvaluator, AutoEvalPipeline, Scanner, StreamingEvaluator } from '@future-agi/agent-learning-kit/local';
 import { LocalEvaluator as LocalAlias } from '@future-agi/agent-learning-kit/evals/local';
 
-// Pin every one of the 57 type-only root names without executing a backend call.
+// Pin every one of the 58 type-only root names without executing a backend call.
 export type RootTypeContract = [
   AggregationFunction, BatchRunResult, BulkDeleteResponse, CompositeChildAxis, CompositeChildResult,
   CompositeChildSummary, CompositeCreateResponse, CompositeDetailResponse, CompositeExecutionResponse,
   ConfigParam, ConfigPossibleValues, CreateCompositeOptions, CreateTemplateOptions, DatapointFieldAnnotation,
   EvalResult, EvalResultMetric, EvalTemplate, EvalTemplateOutputType, EvalType, EvaluateOptions,
-  EvaluatorConfig, ExecuteCompositeOptions, ExecutionKind, ExecutionStatus, GroundTruthConfigData,
+  EvaluationHttpError, EvaluatorConfig, ExecuteCompositeOptions, ExecutionKind, ExecutionStatus, GroundTruthConfigData,
   GroundTruthConfigResponse, GroundTruthDataResponse, GroundTruthDeleteResponse, GroundTruthItemResponse,
   GroundTruthListResponse, GroundTruthRoleMappingResponse, GroundTruthSearchResponse, GroundTruthStatusResponse,
   GroundTruthUploadResponse, GroundTruthVariableMappingResponse, JudgeResult, ListTemplatesOptions,
@@ -54,10 +55,13 @@ export function checkPublicTypes() {
   const local = new LocalEvaluator().evaluate('contains', [{ response: 'answer' }], { keyword: 'answer' });
   const localAlias: LocalEvaluator = new LocalAlias();
   const constructors = [AutoEvalPipeline, Scanner, StreamingEvaluator];
+  const err: unknown = new Error('test');
+  const httpMeta: { status: number | null; contentType: string | null } | null =
+    isEvaluationHttpError(err) ? { status: err.status, contentType: err.contentType } : null;
   // Negative controls ensure the declarations do not degrade to any.
   // @ts-expect-error modelName is a string, not a number
   evaluate('Factual Accuracy', { response: ['answer'] }, { modelName: 1 });
   // @ts-expect-error inputs is required
   evaluate('Factual Accuracy');
-  return { run, alias, names, result, pipeline, results, guarded, local, localAlias, constructors };
+  return { run, alias, names, result, pipeline, results, guarded, local, localAlias, constructors, httpMeta };
 }

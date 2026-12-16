@@ -90,6 +90,7 @@ from .job import (
     CUA_ENDPOINT,
     ArtifactLevel,
     ExecutionMode,
+    FailureCause,
     FailureDomain,
     HarnessArtifactPolicy,
     HarnessFailure,
@@ -110,6 +111,7 @@ from .process_runtime import (
     ProcessRuntimeError,
     ProcessRuntimeProvider,
     RuntimeEndpoint,
+    build_output_path,
     hosted_user_resolution,
 )
 from .judge import judge_sub_goal as _judge_sub_goal
@@ -682,7 +684,7 @@ def load_build_output(work_directory: Path) -> dict[str, Any]:
     """`write_build_output` (process_runtime.py) writes `<work_directory>/artifacts/build.json`.
     Read fresh each call — cheap, and the row counts are immutable after baseline freeze, so
     re-reading is simpler than a cache invalidation story for the same modest cost."""
-    path = work_directory / "artifacts" / "build.json"
+    path = build_output_path(work_directory)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -2199,7 +2201,7 @@ class OutboundAdapter:
         transcript/recording.  Previously the adapter only uploaded a log when an event was
         rejected, so every otherwise-successful complete manifest was deterministically rejected.
         """
-        build_path = work_directory / "build.json"
+        build_path = build_output_path(work_directory)
         build = (
             build_path.read_bytes()
             if build_path.is_file()
@@ -2919,6 +2921,7 @@ async def run_job(
         message: str,
         retryable: bool | None = None,
         details: dict | None = None,
+        cause: FailureCause | None = None,
     ) -> int:
         # routed through `_finish` -- terminal event first, pool close (bounded) after, for
         # every pre-run failure branch too, not just the post-run ones `_finish` already covered.
@@ -2932,6 +2935,8 @@ async def run_job(
             failure["retryable"] = retryable
         if details is not None:
             failure["details"] = details
+        if cause is not None:
+            failure["cause"] = cause.value
         return await _finish(HarnessStage.FAILED, failure=failure, complete=True)
 
     try:
@@ -3201,6 +3206,7 @@ async def run_job(
                 code=_section_2f_code(exc.code),
                 message=message,
                 details=details,
+                cause=exc.cause,
             )
         except Exception as exc:  # noqa: BLE001 - genuinely untyped -> infrastructure is the honest default
             if adapter.is_fenced:
@@ -3546,6 +3552,7 @@ async def run_job(
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
             rl_attempt=rl_attempt,
+            pinned_clock=_composed_from_release(bundle_dir),
         )
         result: RunResult = await scheduler.run(scenarios)
 
@@ -3574,6 +3581,13 @@ async def run_job(
                 complete=True,
                 scheduler_result=(scheduler, result),
             )
+        if (all_errored := _all_errored_failure(result)) is not None:
+            return await _finish(
+                HarnessStage.FAILED,
+                failure=all_errored,
+                complete=True,
+                scheduler_result=(scheduler, result),
+            )
         # `complete: true` only on a genuine, nothing-cut-short COMPLETED terminal.
         return await _finish(
             HarnessStage.COMPLETED, complete=True, scheduler_result=(scheduler, result)
@@ -3598,6 +3612,44 @@ async def run_job(
                         "call runner close failed in the run_job finally backstop"
                     )
         restore_sigterm()
+
+
+def _all_errored_failure(result: RunResult) -> dict[str, Any] | None:
+    """Return a FAILED terminal payload when every receipt in ``result`` errored.
+
+    Takes the ``domain``/``code``/``message`` of the first receipt failure in the environment or agent domain,
+    else of the first failure (as the scheduler's own abort prefers them over infrastructure, so the job's domain
+    does not depend on scenario order), falling back to ``infrastructure`` / ``all_trials_errored`` when no
+    receipt carries a failure.
+    """
+    if not result.receipts or not all(
+        receipt.status == "errored" for receipt in result.receipts
+    ):
+        return None
+    failures = [
+        receipt.failure for receipt in result.receipts if receipt.failure is not None
+    ]
+    first_failure = next(
+        (
+            failure
+            for failure in failures
+            if failure.domain
+            in {FailureDomain.ENVIRONMENT.value, FailureDomain.AGENT.value}
+        ),
+        failures[0] if failures else None,
+    )
+    return {
+        "domain": first_failure.domain
+        if first_failure is not None
+        else FailureDomain.INFRASTRUCTURE.value,
+        "stage": HarnessStage.RUNNING.value,
+        "code": first_failure.code
+        if first_failure is not None
+        else "all_trials_errored",
+        "message": first_failure.message
+        if first_failure is not None
+        else "every scenario ended with an errored receipt",
+    }
 
 
 # =================================================================================================
