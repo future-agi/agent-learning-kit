@@ -719,7 +719,7 @@ export class Evaluator extends APIKeyAuth {
             let code: string | undefined;
             try {
                 if (error instanceof EvalRefusedError) code = failureCode({ error_code: error.errorCode });
-            } catch { /* A hostile rejected value is not a diagnostic channel. */ }
+            } catch { /* An unexpected rejected value is not a diagnostic channel. */ }
             return {
                 eval_results: [withFailureCode({ name: evalName, output: null, failure: true, reason: 'EVALUATION_REQUEST_FAILED', runtime: 0 }, code)],
                 status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE', warnings,
@@ -759,7 +759,7 @@ export class Evaluator extends APIKeyAuth {
             let code: string | undefined;
             try {
                 code = error instanceof EvalRefusedError ? failureCode({ error_code: error.errorCode }) : undefined;
-            } catch { /* A hostile rejected value is not a diagnostic channel. */ }
+            } catch { /* An unexpected rejected value is not a diagnostic channel. */ }
             return notSubmitted('EVALUATION_REQUEST_FAILED', code);
         }
         if (!body || typeof body !== 'object' || (body.status !== undefined && body.status !== true)) {

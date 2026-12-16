@@ -1415,18 +1415,18 @@ describe('Evaluator.getExecution on an HTTP error', () => {
         const { client } = withTransport({ status: 418, data: '', headers: { 'content-type': 'text/plain' } });
         const { error: transportError } = await backoffOf(() => client.getExecution('id-a'));
         // An error of the same class whose getters give text on their first read.
-        const hostile = Object.create(Object.getPrototypeOf(transportError));
+        const faulty = Object.create(Object.getPrototypeOf(transportError));
         for (const [key, later] of [['status', 502], ['contentType', 'text/html']] as const) {
             let reads = 0;
-            Object.defineProperty(hostile, key, {
+            Object.defineProperty(faulty, key, {
                 get: () => (reads++ === 0 ? 'PRIVATE_METADATA_TEXT' : later), enumerable: true,
             });
         }
-        ((client as any).request as jest.Mock).mockReset().mockRejectedValue(hostile);
+        ((client as any).request as jest.Mock).mockReset().mockRejectedValue(faulty);
 
         const error = await client.getExecution('id-a').then(() => null, (rejected: any) => rejected);
 
-        expect(error).not.toBe(hostile);
+        expect(error).not.toBe(faulty);
         expect(isEvaluationHttpError(error)).toBe(true);
         expect(error.message).toBe('EVALUATION_REQUEST_FAILED');
         expect(error.status).toBeNull();
