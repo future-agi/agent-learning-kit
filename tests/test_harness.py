@@ -1240,6 +1240,7 @@ def test_runtime_replaces_a_placeholder_google_credential_mount(tmp_path, monkey
                 }
             ]
         },
+        source_roots=(str(tmp_path),),
     )
 
     assert mounts == [
@@ -1271,6 +1272,7 @@ def test_runtime_refuses_invalid_google_credentials_before_a_call(
                     }
                 ]
             },
+            source_roots=(str(tmp_path),),
         )
 
 

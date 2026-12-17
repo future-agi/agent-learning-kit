@@ -994,6 +994,7 @@ def test_hosted_runtime_rejects_raw_google_host_path(tmp_path, monkeypatch) -> N
         provisioning._runtime_credential_mounts(
             {"GOOGLE_APPLICATION_CREDENTIALS": "/etc/vertex/creds.json"},
             {"volumes": [{"source": "/dev/null", "target": "/etc/vertex/creds.json"}]},
+            source_roots=(str(tmp_path),),
         )
 
 
@@ -1013,6 +1014,7 @@ def test_hosted_runtime_accepts_provider_authorized_google_file(
     mounts = provisioning._runtime_credential_mounts(
         {"GOOGLE_APPLICATION_CREDENTIALS": "/etc/vertex/creds.json"},
         {"volumes": [{"source": "/dev/null", "target": "/etc/vertex/creds.json"}]},
+        source_roots=(str(tmp_path),),
     )
 
     assert mounts == [
