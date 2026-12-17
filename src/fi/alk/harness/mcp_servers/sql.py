@@ -35,40 +35,81 @@ server = FastMCP("sql", log_level="WARNING")
     annotations=ToolAnnotations(readOnlyHint=True),
 )
 def query(sql: str) -> dict[str, Any]:
-    rows: list[dict[str, Any]] = []
-    size = 0
-    truncated = False
     with psycopg.connect(
         os.environ["WORLD_READER_URL"],
         options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
     ) as connection:
         connection.read_only = True
-        # One cursor holds one statement: a second one after a `;` is refused instead of run. Rows
-        # past the caps are never sent.
-        with connection.cursor(name="query") as cursor:
-            deadline = monotonic() + STATEMENT_TIMEOUT_MS / 1000
-            cursor.execute(sql)
-            columns = _distinct([column.name for column in cursor.description or []])
-            while True:
-                # Each FETCH gets only the time left for this query, including the first FETCH
-                # after the cursor is declared. A zero statement_timeout would mean unlimited.
-                remaining_ms = int((deadline - monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    raise psycopg.errors.QueryCanceled("query deadline exceeded")
+        return run_query(connection, sql)
+
+
+def run_query(connection: psycopg.Connection[Any], sql: str) -> dict[str, Any]:
+    """Execute one read-only SQL statement through a bounded server-side cursor."""
+    rows: list[dict[str, Any]] = []
+    size = 0
+    truncated = False
+    # One cursor holds one statement: a second one after a `;` is refused instead of run. Rows
+    # past the caps are never sent.
+    with connection.cursor(name="query") as cursor:
+        deadline = monotonic() + STATEMENT_TIMEOUT_MS / 1000
+        connection.execute(
+            "SELECT pg_catalog.set_config('statement_timeout', %s, true)",
+            (str(STATEMENT_TIMEOUT_MS),),
+        )
+        cursor.execute(sql)
+        columns = _distinct([column.name for column in cursor.description or []])
+        while True:
+            # Each FETCH gets only the time left for this query, including the first FETCH
+            # after the cursor is declared. A zero statement_timeout would mean unlimited.
+            remaining_ms = int((deadline - monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise psycopg.errors.QueryCanceled("query deadline exceeded")
+            connection.execute(
+                "SELECT pg_catalog.set_config('statement_timeout', %s, true)",
+                (str(remaining_ms),),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                break
+            record = dict(zip(columns, row, strict=True))
+            size += len(json.dumps(record, default=str))
+            if len(rows) == ROW_CAP or size > BYTE_CAP:
+                truncated = True
+                break
+            rows.append(record)
+    return {"columns": columns, "rows": rows, "truncated": truncated}
+
+
+def query_on_connection(
+    connection: psycopg.Connection[Any],
+    sql: str,
+    *,
+    reader_role: str = "world_reader",
+) -> dict[str, Any]:
+    """Run one read-only SQL query on an existing connection under ``reader_role``.
+
+    Keeping a routed read on the caller's transaction lets it observe writes from
+    earlier steps in the same bound call while preserving ``reader_role``'s table
+    grants and bounded read-only cursor.
+    """
+    from psycopg import pq
+    from psycopg import sql as psql
+
+    previous_timeout = connection.execute("SHOW statement_timeout").fetchone()
+    try:
+        with connection.transaction():
+            connection.execute(
+                psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(reader_role))
+            )
+            return run_query(connection, sql)
+    finally:
+        if connection.info.transaction_status != pq.TransactionStatus.INERROR:
+            connection.execute("RESET ROLE")
+            if previous_timeout is not None:
                 connection.execute(
                     "SELECT pg_catalog.set_config('statement_timeout', %s, true)",
-                    (str(remaining_ms),),
+                    (str(previous_timeout[0]),),
                 )
-                row = cursor.fetchone()
-                if row is None:
-                    break
-                record = dict(zip(columns, row, strict=True))
-                size += len(json.dumps(record, default=str))
-                if len(rows) == ROW_CAP or size > BYTE_CAP:
-                    truncated = True
-                    break
-                rows.append(record)
-    return {"columns": columns, "rows": rows, "truncated": truncated}
 
 
 def _distinct(names: list[str]) -> list[str]:
