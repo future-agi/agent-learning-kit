@@ -420,15 +420,19 @@ def _names_a_file(entry: Any, defined: Any) -> bool:
     return isinstance(spec, dict) and bool(spec.get("file"))
 
 
+_REMOTE_PREFIXES = ("github.com/", "git@")
+
+
 def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -> bool:
     """True when ``path`` resolves inside one of the job's folders (its source, then the folder of
-    its compose file). A relative path is read from ``base``, a folder of the first root. A URL is
-    never inside, and with no folder given nothing absolute is."""
+    its compose file). A relative path is read from ``base``, a folder of the first root. A URL,
+    or a name Compose reads as a remote repository, is never inside, and with no folder given
+    nothing absolute is."""
     text = str(path)
     # A path with a variable is refused, as an ``env_file`` path is.
     if not text or "$" in text or "$" in (base or ""):
         return False
-    if "://" in text or text.startswith("git@"):
+    if "://" in text or text.lower().startswith(_REMOTE_PREFIXES):
         return False
     anchor = roots[0] if roots else "/.alk-no-source"
     readings = _readings(posixpath.join(anchor, base or "", text))
