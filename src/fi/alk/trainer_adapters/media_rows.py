@@ -571,25 +571,16 @@ class MediaForward:
             return args, kwargs
 
         ids_np = _to_numpy(input_ids)
-        # During autoregressive model.generate() decode steps (KV cache active and 1 new token),
-        # media embeddings were already injected during prefill — pass through without advancing cursor.
-        pkv = kwargs.get("past_key_values")
-        if pkv is not None and ids_np.ndim == 2 and ids_np.shape[1] == 1:
-            cache_pos = kwargs.get("cache_position")
-            is_decode = True
-            if cache_pos is not None:
-                try:
-                    cp_np = _to_numpy(cache_pos)
-                    is_decode = bool(cp_np.size > 0 and int(cp_np.flat[0]) > 0)
-                except Exception:  # noqa: BLE001
-                    is_decode = True
-            elif hasattr(pkv, "get_seq_length"):
-                try:
-                    is_decode = int(pkv.get_seq_length()) > 0
-                except Exception:  # noqa: BLE001
-                    is_decode = True
-            if is_decode:
-                return args, kwargs
+        # During autoregressive model.generate() decode steps (KV cache or cache_position active,
+        # 1 newly generated token, and prefill already consumed the batch), media embeddings were
+        # already injected during prefill — pass through without advancing the cursor.
+        if (
+            self._cursor > 0
+            and ids_np.ndim == 2
+            and ids_np.shape[1] == 1
+            and (kwargs.get("past_key_values") is not None or kwargs.get("cache_position") is not None)
+        ):
+            return args, kwargs
         batch_size = int(ids_np.shape[0])
         if attention_mask is None:
             attention_mask = np.ones_like(ids_np, dtype=np.int64)
