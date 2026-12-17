@@ -1117,3 +1117,90 @@ def test_ts_create_openai_and_options_variable_patterns(
         nested_not_param, ["src/agent.ts"], "custom_loop"
     )
     assert "OPENAI_API_KEY" in res_nested["env_vars"]["required"]
+
+    nested_string_call = tmp_path / "nested_string_call"
+    _write(
+        nested_string_call,
+        {
+            "package.json": json.dumps(
+                {"name": "nested-string-call", "dependencies": {"openai": "^4.0.0"}}
+            ),
+            "src/agent.ts": (
+                "import OpenAI from 'openai';\n"
+                "const meta = { config: { apiKey: String(process.env.OTHER) } };\n"
+                "const config = { baseURL: 'https://proxy.example.com' };\n"
+                "if (config.apiKey === '') { console.log(meta); }\n"
+                "export const client = new OpenAI(config);\n"
+            ),
+        },
+    )
+    res_string_call = analyze_env_and_runtime(
+        nested_string_call, ["src/agent.ts"], "custom_loop"
+    )
+    assert "OPENAI_API_KEY" in res_string_call["env_vars"]["required"]
+
+    local_plus_default = tmp_path / "local_plus_default"
+    _write(
+        local_plus_default,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "local-plus-default",
+                    "dependencies": {"ai": "^4.0.0", "@ai-sdk/openai": "^1.0.0"},
+                }
+            ),
+            "src/agent.ts": (
+                "import { generateText } from 'ai';\n"
+                "import { openai, createOpenAI } from '@ai-sdk/openai';\n"
+                "const local = createOpenAI({ baseURL: 'http://localhost:11434/v1' });\n"
+                "export async function run(useLocal: boolean) {\n"
+                "  return generateText({ model: useLocal ? local('llama3') : openai('gpt-4o'), prompt: 'hi' });\n"
+                "}\n"
+            ),
+        },
+    )
+    res_local_default = analyze_env_and_runtime(
+        local_plus_default, ["src/agent.ts"], "vercel_ai"
+    )
+    assert "OPENAI_API_KEY" in res_local_default["env_vars"]["required"]
+
+    scoped_opts = tmp_path / "scoped_opts"
+    _write(
+        scoped_opts,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "scoped-opts",
+                    "dependencies": {
+                        "openai": "^4.0.0",
+                        "@langchain/openai": "^0.5.0",
+                    },
+                }
+            ),
+            "src/agent.ts": (
+                "import OpenAI from 'openai';\n"
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "export function withKey(opts: { apiKey: string }) {\n"
+                "  return new OpenAI(opts);\n"
+                "}\n"
+                "export function withoutKey() {\n"
+                "  const opts = { model: 'gpt-4o-mini' };\n"
+                "  return new ChatOpenAI(opts);\n"
+                "}\n"
+            ),
+        },
+    )
+    res_scoped = analyze_env_and_runtime(scoped_opts, ["src/agent.ts"], "langchain")
+    assert "OPENAI_API_KEY" in res_scoped["env_vars"]["required"]
+
+
+def test_ts_text_openai_explicit_key_scan_is_fast_and_bounded() -> None:
+    no_openai = "const cfg = { a: 1, b: { c: 2 } };\n" * 5_000
+    t0 = time.monotonic()
+    assert ser._ts_text_openai_calls_all_pass_api_key(no_openai) is False
+    assert time.monotonic() - t0 < 0.25
+
+    adversarial = "x: {\n" * 200_000 + "const k = { apiKey: 'v' }; new OpenAI(x)\n"
+    t1 = time.monotonic()
+    assert ser._ts_text_openai_calls_all_pass_api_key(adversarial) is False
+    assert time.monotonic() - t1 < 0.5

@@ -3079,7 +3079,9 @@ def _strip_quotes(text: str) -> str:
 _TS_OPENAI_CTOR_NAMES = frozenset(
     {"OpenAI", "ChatOpenAI", "OpenAIEmbeddings", "OpenAILLM", "createOpenAI", "openai"}
 )
+_TS_OPENAI_CTOR_BYTES = tuple(name.encode("ascii") for name in _TS_OPENAI_CTOR_NAMES)
 _TS_API_KEY_PROPS = frozenset({"apiKey", "openAIApiKey", "api_key"})
+_TS_API_KEY_PROP_BYTES = tuple(prop.encode("ascii") for prop in _TS_API_KEY_PROPS)
 _TS_OPENAI_CALL_RE = re.compile(
     r"\b(ChatOpenAI|OpenAIEmbeddings|OpenAILLM|OpenAI|createOpenAI|openai)\s*\("
 )
@@ -3093,14 +3095,25 @@ _TS_OBJ_VAR_ASSIGN_RE = re.compile(
     r"(?:\b(?:const|let|var)[ \t]+|(?:^|[;\n])[ \t]*)([A-Za-z_$][A-Za-z0-9_$]*)(?:[ \t]*:[^=\n]{0,80})?[ \t]*=[ \t]*\{"
 )
 _TS_PROP_API_KEY_ASSIGN_RE = re.compile(
-    r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.(?:apiKey|openAIApiKey|api_key)[ \t]*="
+    r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.(?:apiKey|openAIApiKey|api_key)[ \t]*=(?!=)"
 )
 _TS_TYPED_PARAM_OBJ_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\??[ \t]*:[ \t]*\{")
 _TS_TYPED_PARAM_API_KEY_RE = re.compile(
-    r"(?:^|[{;,\s])['\"]?(?:apiKey|openAIApiKey|api_key)['\"]?[ \t]*:[ \t]*(?:string|String)\b"
+    r"(?:^|[{;,\s])['\"]?(?:apiKey|openAIApiKey|api_key)['\"]?[ \t]*:[ \t]*string\b(?![ \t]*\()"
 )
 _TS_IDENT_ONLY_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 _TS_SPREAD_IDENT_RE = re.compile(r"\.\.\.[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)\b")
+_TS_SCOPE_TYPES = frozenset(
+    {
+        "program",
+        "function_declaration",
+        "function_expression",
+        "arrow_function",
+        "method_definition",
+        "generator_function_declaration",
+        "generator_function",
+    }
+)
 _TS_WRAPPER_TYPES = frozenset(
     {
         "parenthesized_expression",
@@ -3142,8 +3155,26 @@ def _ts_callee_name(node: Any, src: bytes) -> tuple[str, bool]:
     return "", False
 
 
+def _ts_ident_in_scope(
+    name: str,
+    scope_chain: tuple[int, ...],
+    scoped_set: set[tuple[int, str]],
+    declared_in_scope: set[tuple[int, str]],
+) -> bool:
+    for sid in reversed(scope_chain):
+        if (sid, name) in scoped_set:
+            return True
+        if (sid, name) in declared_in_scope:
+            return False
+    return False
+
+
 def _ts_object_has_api_key_prop(
-    obj_node: Any, src: bytes, vars_with_key: frozenset[str] = frozenset()
+    obj_node: Any,
+    src: bytes,
+    scope_chain: tuple[int, ...] = (),
+    scoped_vars_with_key: set[tuple[int, str]] | None = None,
+    declared_in_scope: set[tuple[int, str]] | None = None,
 ) -> bool:
     obj = _ts_unwrap_expr(obj_node)
     if obj is None or obj.type != "object":
@@ -3159,13 +3190,22 @@ def _ts_object_has_api_key_prop(
         elif ch.type == "shorthand_property_identifier":
             if _ts_text(ch, src).strip() in _TS_API_KEY_PROPS:
                 return True
-        elif ch.type == "spread_element" and vars_with_key:
+        elif (
+            ch.type == "spread_element"
+            and scoped_vars_with_key
+            and declared_in_scope is not None
+        ):
             for inner in ch.named_children:
                 unwrapped = _ts_unwrap_expr(inner)
                 if (
                     unwrapped is not None
                     and unwrapped.type == "identifier"
-                    and _ts_text(unwrapped, src).strip() in vars_with_key
+                    and _ts_ident_in_scope(
+                        _ts_text(unwrapped, src).strip(),
+                        scope_chain,
+                        scoped_vars_with_key,
+                        declared_in_scope,
+                    )
                 ):
                     return True
     return False
@@ -3194,37 +3234,67 @@ def _ts_object_type_has_api_key_prop(type_node: Any, src: bytes) -> bool:
     return False
 
 
-def _ts_arg_passes_api_key(arg: Any, src: bytes, vars_with_key: frozenset[str]) -> bool:
-    if _ts_object_has_api_key_prop(arg, src, vars_with_key):
+def _ts_arg_passes_api_key(
+    arg: Any,
+    src: bytes,
+    scope_chain: tuple[int, ...],
+    scoped_vars_with_key: set[tuple[int, str]],
+    declared_in_scope: set[tuple[int, str]],
+) -> bool:
+    if _ts_object_has_api_key_prop(
+        arg, src, scope_chain, scoped_vars_with_key, declared_in_scope
+    ):
         return True
     unwrapped = _ts_unwrap_expr(arg)
     return (
         unwrapped is not None
         and unwrapped.type == "identifier"
-        and _ts_text(unwrapped, src).strip() in vars_with_key
+        and _ts_ident_in_scope(
+            _ts_text(unwrapped, src).strip(),
+            scope_chain,
+            scoped_vars_with_key,
+            declared_in_scope,
+        )
     )
 
 
 def _ts_ast_openai_calls_all_pass_api_key(root: Any, src: bytes) -> bool:
-    custom_factory_bindings: set[str] = set()
-    vars_with_key: set[str] = set()
-    obj_var_nodes: list[tuple[str, Any]] = []
+    if not any(k in src for k in _TS_API_KEY_PROP_BYTES):
+        return False
+    if not any(tok in src for tok in _TS_OPENAI_CTOR_BYTES):
+        return False
 
-    stack: list[Any] = [root]
+    scoped_factory_bindings: set[tuple[int, str]] = set()
+    scoped_vars_with_key: set[tuple[int, str]] = set()
+    declared_in_scope: set[tuple[int, str]] = set()
+    obj_var_nodes: list[tuple[str, Any, tuple[int, ...]]] = []
+    factory_assigns: list[tuple[str, tuple[int, ...]]] = []
+    prop_key_assigns: list[tuple[str, tuple[int, ...]]] = []
+    openai_calls: list[tuple[str, str, bool, Any, tuple[int, ...]]] = []
+
+    stack: list[tuple[Any, tuple[int, ...]]] = [(root, (root.id,))]
     while stack:
-        node = stack.pop()
+        node, scope_chain = stack.pop()
         ntype = node.type
+        cur_scope = scope_chain[-1]
+        next_chain = (
+            scope_chain + (node.id,)
+            if ntype in _TS_SCOPE_TYPES and node.id != cur_scope
+            else scope_chain
+        )
         if ntype == "variable_declarator":
             lhs = node.child_by_field_name("name")
             rhs = _ts_unwrap_expr(node.child_by_field_name("value"))
-            if lhs is not None and lhs.type == "identifier" and rhs is not None:
+            if lhs is not None and lhs.type == "identifier":
                 vname = _ts_text(lhs, src).strip()
-                if rhs.type == "call_expression":
-                    cname, _ = _ts_callee_name(rhs, src)
-                    if cname == "createOpenAI":
-                        custom_factory_bindings.add(vname)
-                elif rhs.type == "object":
-                    obj_var_nodes.append((vname, rhs))
+                declared_in_scope.add((cur_scope, vname))
+                if rhs is not None:
+                    if rhs.type == "call_expression":
+                        cname, _ = _ts_callee_name(rhs, src)
+                        if cname == "createOpenAI":
+                            scoped_factory_bindings.add((cur_scope, vname))
+                    elif rhs.type == "object":
+                        obj_var_nodes.append((vname, rhs, scope_chain))
         elif ntype == "assignment_expression":
             lhs = node.child_by_field_name("left")
             rhs = _ts_unwrap_expr(node.child_by_field_name("right"))
@@ -3234,9 +3304,9 @@ def _ts_ast_openai_calls_all_pass_api_key(root: Any, src: bytes) -> bool:
                     if rhs.type == "call_expression":
                         cname, _ = _ts_callee_name(rhs, src)
                         if cname == "createOpenAI":
-                            custom_factory_bindings.add(vname)
+                            factory_assigns.append((vname, scope_chain))
                     elif rhs.type == "object":
-                        obj_var_nodes.append((vname, rhs))
+                        obj_var_nodes.append((vname, rhs, scope_chain))
                 elif lhs.type == "member_expression":
                     obj_n = lhs.child_by_field_name("object")
                     prop_n = lhs.child_by_field_name("property")
@@ -3246,56 +3316,88 @@ def _ts_ast_openai_calls_all_pass_api_key(root: Any, src: bytes) -> bool:
                         and prop_n is not None
                         and _ts_text(prop_n, src).strip() in _TS_API_KEY_PROPS
                     ):
-                        vars_with_key.add(_ts_text(obj_n, src).strip())
+                        prop_key_assigns.append(
+                            (_ts_text(obj_n, src).strip(), scope_chain)
+                        )
         elif ntype in ("required_parameter", "optional_parameter"):
             pat = node.child_by_field_name("pattern")
             tann = node.child_by_field_name("type")
-            if (
-                pat is not None
-                and pat.type == "identifier"
-                and _ts_object_type_has_api_key_prop(tann, src)
-            ):
-                vars_with_key.add(_ts_text(pat, src).strip())
-        stack.extend(node.children)
+            if pat is not None and pat.type == "identifier":
+                vname = _ts_text(pat, src).strip()
+                declared_in_scope.add((cur_scope, vname))
+                if _ts_object_type_has_api_key_prop(tann, src):
+                    scoped_vars_with_key.add((cur_scope, vname))
+        elif ntype in ("new_expression", "call_expression"):
+            name, is_bare = _ts_callee_name(node, src)
+            if name in _TS_OPENAI_CTOR_NAMES:
+                openai_calls.append(
+                    (
+                        ntype,
+                        name,
+                        is_bare,
+                        node.child_by_field_name("arguments"),
+                        scope_chain,
+                    )
+                )
+        for ch in node.children:
+            stack.append((ch, next_chain))
+
+    if not openai_calls:
+        return False
+
+    for fname, s_chain in factory_assigns:
+        target_scope = s_chain[-1]
+        for sid in reversed(s_chain):
+            if (sid, fname) in declared_in_scope:
+                target_scope = sid
+                break
+        scoped_factory_bindings.add((target_scope, fname))
+
+    for obj_name, s_chain in prop_key_assigns:
+        target_scope = s_chain[-1]
+        for sid in reversed(s_chain):
+            if (sid, obj_name) in declared_in_scope:
+                target_scope = sid
+                break
+        scoped_vars_with_key.add((target_scope, obj_name))
 
     for _ in range(3):
         added = False
-        frozen_now = frozenset(vars_with_key)
-        for vname, obj_n in obj_var_nodes:
-            if vname not in vars_with_key and _ts_object_has_api_key_prop(
-                obj_n, src, frozen_now
+        for vname, obj_n, s_chain in obj_var_nodes:
+            target_scope = s_chain[-1]
+            for sid in reversed(s_chain):
+                if (sid, vname) in declared_in_scope:
+                    target_scope = sid
+                    break
+            key = (target_scope, vname)
+            if key not in scoped_vars_with_key and _ts_object_has_api_key_prop(
+                obj_n, src, s_chain, scoped_vars_with_key, declared_in_scope
             ):
-                vars_with_key.add(vname)
+                scoped_vars_with_key.add(key)
                 added = True
         if not added:
             break
 
-    frozen_vars = frozenset(vars_with_key)
     found = 0
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        ntype = node.type
-        if ntype in ("new_expression", "call_expression"):
-            name, is_bare = _ts_callee_name(node, src)
-            if (
-                ntype == "call_expression"
-                and is_bare
-                and name == "openai"
-                and "openai" in custom_factory_bindings
-            ):
-                stack.extend(node.children)
-                continue
-            if name in _TS_OPENAI_CTOR_NAMES:
-                found += 1
-                args_node = node.child_by_field_name("arguments")
-                has_key = args_node is not None and any(
-                    _ts_arg_passes_api_key(arg, src, frozen_vars)
-                    for arg in args_node.named_children
-                )
-                if not has_key:
-                    return False
-        stack.extend(node.children)
+    for ntype, name, is_bare, args_node, s_chain in openai_calls:
+        if (
+            ntype == "call_expression"
+            and is_bare
+            and name == "openai"
+            and _ts_ident_in_scope(
+                "openai", s_chain, scoped_factory_bindings, declared_in_scope
+            )
+        ):
+            continue
+        found += 1
+        has_key = args_node is not None and any(
+            _ts_arg_passes_api_key(
+                arg, src, s_chain, scoped_vars_with_key, declared_in_scope
+            )
+            for arg in args_node.named_children
+        )
+        if not has_key:
+            return False
     return found > 0
 
 
@@ -3354,23 +3456,42 @@ def _ts_text_arg_passes_api_key(arg_text: str, vars_with_key: set[str]) -> bool:
 
 
 def _ts_text_openai_calls_all_pass_api_key(content: str) -> bool:
-    custom_factory_bindings = {
-        m.group(1) for m in _TS_CREATE_OPENAI_BIND_RE.finditer(content)
-    }
-    vars_with_key: set[str] = {
+    if not any(k in content for k in _TS_API_KEY_PROPS):
+        return False
+    if _TS_OPENAI_CALL_RE.search(content) is None:
+        return False
+    custom_factory_bindings = (
+        {m.group(1) for m in _TS_CREATE_OPENAI_BIND_RE.finditer(content)}
+        if "createOpenAI" in content
+        else set()
+    )
+    prop_key_vars: set[str] = {
         m.group(1) for m in _TS_PROP_API_KEY_ASSIGN_RE.finditer(content)
     }
+    vars_with_key: set[str] = set(prop_key_vars)
+    scan_budget = 65_536
     obj_var_bodies: list[tuple[str, str]] = []
     for vm in _TS_OBJ_VAR_ASSIGN_RE.finditer(content):
-        end = _ts_scan_balanced(content, vm.end(), "{", "}")
+        if scan_budget <= 0:
+            break
+        span = min(4096, scan_budget)
+        end = _ts_scan_balanced(content, vm.end(), "{", "}", max_len=span)
+        scan_budget -= (end - vm.end()) if end is not None else span
         if end is not None:
             obj_var_bodies.append((vm.group(1), content[vm.end() - 1 : end]))
+    typed_param_vars: set[str] = set()
     for vm in _TS_TYPED_PARAM_OBJ_RE.finditer(content):
-        end = _ts_scan_balanced(content, vm.end(), "{", "}")
+        if scan_budget <= 0:
+            break
+        span = min(4096, scan_budget)
+        end = _ts_scan_balanced(content, vm.end(), "{", "}", max_len=span)
+        scan_budget -= (end - vm.end()) if end is not None else span
         if end is not None and _TS_TYPED_PARAM_API_KEY_RE.search(
             content[vm.end() - 1 : end]
         ):
-            vars_with_key.add(vm.group(1))
+            typed_param_vars.add(vm.group(1))
+    obj_var_names = {vname for vname, _ in obj_var_bodies}
+    vars_with_key.update(typed_param_vars - obj_var_names)
     for _ in range(3):
         added = False
         for vname, body in obj_var_bodies:
@@ -3381,6 +3502,13 @@ def _ts_text_openai_calls_all_pass_api_key(content: str) -> bool:
                 added = True
         if not added:
             break
+    unkeyed_obj_vars = {
+        vname
+        for vname, body in obj_var_bodies
+        if vname not in prop_key_vars
+        and not _ts_text_arg_passes_api_key(body, vars_with_key)
+    }
+    vars_with_key.difference_update(unkeyed_obj_vars)
 
     found = 0
     for m in _TS_OPENAI_CALL_RE.finditer(content):
@@ -3490,9 +3618,7 @@ def _extract_ts_env_fallback(
             line = content.count("\n", 0, m.start()) + 1
             for pref, mkey in MODEL_PREFIX_TO_KEY.items():
                 if f'"{pref}' in arg_txt or f"'{pref}" in arg_txt:
-                    if mkey == "OPENAI_API_KEY" and (
-                        has_custom_base_url or has_azure_in_file or has_explicit_api_key
-                    ):
+                    if mkey == "OPENAI_API_KEY" and has_explicit_api_key:
                         continue
                     collector.cloud_llm_signals = True
                     collector.record(
@@ -4654,11 +4780,7 @@ def _extract_ts_env_ast(
                     arg_txt = _ts_text(args_node, src)
                     for pref, mkey in MODEL_PREFIX_TO_KEY.items():
                         if f'"{pref}' in arg_txt or f"'{pref}" in arg_txt:
-                            if mkey == "OPENAI_API_KEY" and (
-                                has_custom_base_url
-                                or has_azure_in_file
-                                or has_explicit_api_key
-                            ):
+                            if mkey == "OPENAI_API_KEY" and has_explicit_api_key:
                                 continue
                             collector.cloud_llm_signals = True
                             in_cond = _in_provider_branch(node) or is_provider_file
