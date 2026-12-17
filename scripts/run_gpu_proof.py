@@ -1106,21 +1106,45 @@ def _load_fleurs_kn_splits(
 
     from datasets import Audio, load_dataset, load_from_disk  # type: ignore[import-not-found]
 
+    def _decode_audio_field(audio_obj: Any) -> tuple[np.ndarray, int] | None:
+        if audio_obj is None:
+            return None
+        if isinstance(audio_obj, Mapping):
+            if "array" in audio_obj and audio_obj["array"] is not None:
+                arr = np.asarray(audio_obj["array"], dtype=np.float32)
+                sr = int(audio_obj.get("sampling_rate") or 16000)
+                return arr, sr
+            raw_b = audio_obj.get("bytes")
+            if isinstance(raw_b, (bytes, bytearray)) and raw_b:
+                import io as _io
+                import soundfile as _sf  # type: ignore[import-not-found]
+
+                data, sr = _sf.read(_io.BytesIO(bytes(raw_b)), dtype="float32")
+                arr = np.asarray(data, dtype=np.float32)
+                if arr.ndim > 1:
+                    arr = arr.mean(axis=1)
+                return arr, int(sr)
+        if hasattr(audio_obj, "get_all_samples"):
+            samples = audio_obj.get_all_samples()
+            arr = np.asarray(samples.data.cpu().numpy() if hasattr(samples.data, "cpu") else samples.data, dtype=np.float32)
+            if arr.ndim > 1:
+                arr = arr.mean(axis=0)
+            return arr, int(getattr(samples, "sample_rate", 16000))
+        return None
+
     def _extract_rows(ds_iter: Any, split_name: str, limit: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for idx, row in enumerate(ds_iter):
-            if idx >= limit:
+            if len(out) >= limit:
                 break
-            audio_obj = row.get("audio")
-            if isinstance(audio_obj, Mapping) and "array" in audio_obj:
-                arr = np.asarray(audio_obj["array"], dtype=np.float32)
-                sr = int(audio_obj.get("sampling_rate") or 16000)
-            else:
+            decoded = _decode_audio_field(row.get("audio"))
+            if decoded is None:
                 continue
+            arr, sr = decoded
             ref = str(row.get("transcription") or row.get("raw_transcription") or "").strip()
             if not ref:
                 continue
-            tid = f"kn_in_{split_name}_{row.get('id', idx)}"
+            tid = f"kn_in_{split_name}_{row.get('id', idx)}_{idx}"
             out.append(
                 {
                     "task_id": tid,
@@ -1146,15 +1170,15 @@ def _load_fleurs_kn_splits(
             )
         else:
             ds_dict = load_from_disk(str(ds_path))
-        train_ds = ds_dict["train"].cast_column("audio", Audio(sampling_rate=16000))
-        test_ds = ds_dict["test"].cast_column("audio", Audio(sampling_rate=16000))
+        train_ds = ds_dict["train"].cast_column("audio", Audio(decode=False))
+        test_ds = ds_dict["test"].cast_column("audio", Audio(decode=False))
     else:
         train_ds = load_dataset(
             "google/fleurs", "kn_in", split="train", streaming=True
-        ).cast_column("audio", Audio(sampling_rate=16000))
+        ).cast_column("audio", Audio(decode=False))
         test_ds = load_dataset(
             "google/fleurs", "kn_in", split="test", streaming=True
-        ).cast_column("audio", Audio(sampling_rate=16000))
+        ).cast_column("audio", Audio(decode=False))
 
     train_rows = _extract_rows(train_ds, "train", max(1, int(args.train_limit)))
     test_rows = _extract_rows(test_ds, "test", max(1, int(args.eval_limit)))
