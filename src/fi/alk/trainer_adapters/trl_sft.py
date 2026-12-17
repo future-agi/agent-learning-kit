@@ -20,8 +20,13 @@ Provides:
 from __future__ import annotations
 
 import collections
+import inspect
+import json
+import re
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from .. import trainer as sdk
@@ -654,16 +659,17 @@ def build_sft_config(
         except ImportError as exc:
             raise TrainerError(
                 "trl is required to materialize SFTConfig; install the optional extra: "
-                "pip install 'fi-agent-learning-kit[trainer-sft]'"
+                "pip install 'agent-learning-kit[trainer-sft]'"
             ) from exc
-        sft_cfg = SFTConfig(**sft_kwargs)
+        filtered_sft_kwargs = _filter_kwargs_for_callable(SFTConfig, sft_kwargs)
+        sft_cfg = SFTConfig(**filtered_sft_kwargs)
         if peft_kwargs is not None:
             try:
                 from peft import LoraConfig  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise TrainerError(
                     "peft is required for LoRA SFTConfig; install the optional extra: "
-                    "pip install 'fi-agent-learning-kit[trainer-sft]'"
+                    "pip install 'agent-learning-kit[trainer-sft]'"
                 ) from exc
             peft_cfg = LoraConfig(**peft_kwargs)
 
@@ -676,6 +682,413 @@ def build_sft_config(
     )
 
 
+_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+
+
+def _filter_kwargs_for_callable(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only kwargs accepted by ``fn`` unless ``fn`` accepts ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    out: dict[str, Any] = {}
+    for key, val in kwargs.items():
+        if key in params:
+            out[key] = val
+        elif key == "max_length" and "max_seq_length" in params and "max_seq_length" not in kwargs:
+            out["max_seq_length"] = val
+    return out
+
+
+def find_latest_checkpoint(output_dir: str | Path) -> str | None:
+    """Return the highest-step ``checkpoint-<N>`` directory under ``output_dir``, or ``None``."""
+    root = Path(output_dir)
+    if not root.is_dir():
+        return None
+    best_step = -1
+    best_path: Path | None = None
+    for entry in root.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _CHECKPOINT_DIR_RE.match(entry.name)
+        if not match:
+            continue
+        step = int(match.group(1))
+        if step > best_step:
+            best_step = step
+            best_path = entry
+    return str(best_path) if best_path is not None else None
+
+
+def _resolve_torch_dtype(torch_mod: Any, dtype: Any) -> Any:
+    if not isinstance(dtype, str):
+        return dtype
+    key = dtype.strip().lower()
+    mapping = {
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+        "fp16": "float16",
+        "float16": "float16",
+        "fp32": "float32",
+        "float32": "float32",
+    }
+    attr = mapping.get(key)
+    if attr and hasattr(torch_mod, attr):
+        return getattr(torch_mod, attr)
+    raise TrainerError(f"unsupported compute dtype {dtype!r}")
+
+
+def build_quantization_config(
+    *,
+    load_in_4bit: bool = True,
+    bnb_4bit_quant_type: str = "nf4",
+    bnb_4bit_use_double_quant: bool = True,
+    bnb_4bit_compute_dtype: Any = "bfloat16",
+) -> Any:
+    """Lazily construct a 4-bit ``transformers.BitsAndBytesConfig`` for QLoRA training."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise TrainerError(
+            "torch is required for 4-bit QLoRA quantization; install torch and bitsandbytes"
+        ) from exc
+    try:
+        from transformers import BitsAndBytesConfig  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise TrainerError(
+            "transformers is required for BitsAndBytesConfig; install 'transformers' and 'bitsandbytes'"
+        ) from exc
+
+    compute_dtype = _resolve_torch_dtype(torch, bnb_4bit_compute_dtype)
+    return BitsAndBytesConfig(
+        load_in_4bit=bool(load_in_4bit),
+        bnb_4bit_quant_type=str(bnb_4bit_quant_type),
+        bnb_4bit_use_double_quant=bool(bnb_4bit_use_double_quant),
+        bnb_4bit_compute_dtype=compute_dtype,
+    )
+
+
+def build_sft_trainer(
+    *,
+    model: Any,
+    train_dataset: Any,
+    tokenizer: Any | None = None,
+    processing_class: Any | None = None,
+    eval_dataset: Any | None = None,
+    output_dir: str = "outputs/sft",
+    full_ft: bool = False,
+    quantize_4bit: bool = False,
+    bnb_4bit_quant_type: str = "nf4",
+    bnb_4bit_use_double_quant: bool = True,
+    bnb_4bit_compute_dtype: Any = "bfloat16",
+    gradient_checkpointing: bool = True,
+    learning_rate: float | None = None,
+    max_steps: int = -1,
+    num_train_epochs: float = 1.0,
+    per_device_train_batch_size: int = 1,
+    gradient_accumulation_steps: int = 4,
+    max_length: int = 2048,
+    lora_r: int = 16,
+    lora_alpha: int = 32,
+    lora_dropout: float = 0.05,
+    lora_target_modules: Sequence[str] = DEFAULT_LORA_TARGET_MODULES,
+    bf16: bool | None = None,
+    optim: str | None = None,
+    logging_steps: int = 1,
+    save_steps: int = 25,
+    save_total_limit: int = 3,
+    seed: int = 42,
+    mask_think_prefix: bool = True,
+    callbacks: Sequence[Any] | None = None,
+    model_init_kwargs: Mapping[str, Any] | None = None,
+    sft_config_kwargs: Mapping[str, Any] | None = None,
+    trainer_kwargs: Mapping[str, Any] | None = None,
+) -> Any:
+    """Construct a real ``trl.SFTTrainer`` wired with :class:`AssistantOnlySFTCollator` and LoRA/QLoRA.
+
+    All ``torch`` / ``transformers`` / ``trl`` / ``peft`` / ``bitsandbytes`` imports happen lazily
+    inside this function so CPU-only installs remain clean.
+    """
+    try:
+        from trl import SFTTrainer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise TrainerError(
+            "trl is required for build_sft_trainer; install the optional extra: "
+            "pip install 'agent-learning-kit[trainer-sft]'"
+        ) from exc
+
+    model_name = (
+        str(model)
+        if isinstance(model, str)
+        else str(getattr(model, "name_or_path", None) or type(model).__name__)
+    )
+
+    proc = processing_class if processing_class is not None else tokenizer
+    if proc is None and isinstance(model, str):
+        try:
+            from transformers import AutoTokenizer  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise TrainerError(
+                "transformers is required to auto-load tokenizer for model IDs; "
+                "install 'transformers' or pass tokenizer/processing_class explicitly"
+            ) from exc
+        proc = AutoTokenizer.from_pretrained(model)
+        if getattr(proc, "pad_token", None) is None and getattr(proc, "eos_token", None) is not None:
+            proc.pad_token = proc.eos_token
+
+    if proc is None:
+        raise TrainerError(
+            "build_sft_trainer requires tokenizer or processing_class when model is an instantiated object"
+        )
+
+    resolved_model = model
+    if quantize_4bit and isinstance(model, str):
+        try:
+            import torch  # type: ignore[import-not-found]
+            from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise TrainerError(
+                "torch and transformers are required for 4-bit QLoRA model loading"
+            ) from exc
+        bnb_cfg = build_quantization_config(
+            load_in_4bit=True,
+            bnb_4bit_quant_type=bnb_4bit_quant_type,
+            bnb_4bit_use_double_quant=bnb_4bit_use_double_quant,
+            bnb_4bit_compute_dtype=bnb_4bit_compute_dtype,
+        )
+        load_kwargs: dict[str, Any] = {
+            "quantization_config": bnb_cfg,
+            "device_map": "auto",
+            "torch_dtype": _resolve_torch_dtype(torch, bnb_4bit_compute_dtype),
+            **dict(model_init_kwargs or {}),
+        }
+        resolved_model = AutoModelForCausalLM.from_pretrained(model, **load_kwargs)
+        if not full_ft:
+            try:
+                from peft import prepare_model_for_kbit_training  # type: ignore[import-not-found]
+            except ImportError:
+                prepare_model_for_kbit_training = None
+            if callable(prepare_model_for_kbit_training):
+                resolved_model = prepare_model_for_kbit_training(
+                    resolved_model,
+                    use_gradient_checkpointing=bool(gradient_checkpointing),
+                )
+    elif isinstance(model, str) and model_init_kwargs:
+        try:
+            from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise TrainerError(
+                "transformers is required to load model with model_init_kwargs"
+            ) from exc
+        resolved_model = AutoModelForCausalLM.from_pretrained(model, **dict(model_init_kwargs))
+
+    extra_sft: dict[str, Any] = {
+        "gradient_checkpointing": bool(gradient_checkpointing),
+        "save_total_limit": int(save_total_limit),
+        "report_to": "none",
+    }
+    if gradient_checkpointing:
+        extra_sft["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+    if optim is not None:
+        extra_sft["optim"] = str(optim)
+    elif quantize_4bit:
+        extra_sft["optim"] = "paged_adamw_8bit"
+    if sft_config_kwargs:
+        extra_sft.update(dict(sft_config_kwargs))
+
+    bundle = build_sft_config(
+        output_dir=output_dir,
+        model_name=model_name,
+        full_ft=full_ft,
+        learning_rate=learning_rate,
+        max_steps=max_steps,
+        num_train_epochs=num_train_epochs,
+        per_device_train_batch_size=per_device_train_batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        max_length=max_length,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        lora_target_modules=lora_target_modules,
+        bf16=bf16,
+        logging_steps=logging_steps,
+        save_steps=save_steps,
+        seed=seed,
+        materialize_trl=True,
+        **extra_sft,
+    )
+
+    collator = AssistantOnlySFTCollator(
+        proc,
+        max_length=max_length,
+        mask_think_prefix=mask_think_prefix,
+    )
+
+    resolved_train_ds: Any = train_dataset
+    if isinstance(train_dataset, SFTDataset):
+        try:
+            from datasets import Dataset  # type: ignore[import-not-found]
+        except ImportError:
+            resolved_train_ds = train_dataset.to_list()
+        else:
+            resolved_train_ds = Dataset.from_list(train_dataset.to_list())
+
+    init_kwargs: dict[str, Any] = {
+        "model": resolved_model,
+        "args": bundle.sft_config,
+        "train_dataset": resolved_train_ds,
+        "data_collator": collator,
+    }
+    if eval_dataset is not None:
+        init_kwargs["eval_dataset"] = eval_dataset
+    if bundle.peft_config is not None:
+        init_kwargs["peft_config"] = bundle.peft_config
+    if callbacks:
+        init_kwargs["callbacks"] = list(callbacks)
+
+    try:
+        sig = inspect.signature(SFTTrainer.__init__)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    if "processing_class" in params or accepts_var_kw:
+        init_kwargs["processing_class"] = proc
+    elif "tokenizer" in params:
+        init_kwargs["tokenizer"] = proc
+
+    if trainer_kwargs:
+        init_kwargs.update(dict(trainer_kwargs))
+
+    return SFTTrainer(**init_kwargs)
+
+
+def _extract_curve_entries(
+    log_history: Sequence[Mapping[str, Any]] | None,
+    *,
+    phase: str = "sft",
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for idx, raw in enumerate(log_history or ()):
+        if not isinstance(raw, Mapping):
+            continue
+        entry: dict[str, Any] = {
+            "phase": phase,
+            "step": int(raw.get("step", idx + 1)),
+        }
+        for key in (
+            "epoch",
+            "loss",
+            "train_loss",
+            "eval_loss",
+            "learning_rate",
+            "grad_norm",
+            "reward",
+            "rewards/mean",
+            "kl",
+            "wall_time_sec",
+        ):
+            if key in raw and raw[key] is not None:
+                try:
+                    entry[key] = float(raw[key])
+                except (TypeError, ValueError):
+                    pass
+        entries.append(entry)
+    return entries
+
+
+def run_sft_training(
+    *,
+    model: Any,
+    train_dataset: Any,
+    tokenizer: Any | None = None,
+    processing_class: Any | None = None,
+    eval_dataset: Any | None = None,
+    output_dir: str | Path = "outputs/sft",
+    resume_from_checkpoint: bool | str | Path | None = True,
+    save_adapter: bool = True,
+    curve_path: str | Path | None = None,
+    **builder_kwargs: Any,
+) -> dict[str, Any]:
+    """Build and run a real TRL ``SFTTrainer``, auto-resuming from checkpoints for Spot resilience."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    trainer = build_sft_trainer(
+        model=model,
+        train_dataset=train_dataset,
+        tokenizer=tokenizer,
+        processing_class=processing_class,
+        eval_dataset=eval_dataset,
+        output_dir=str(out_dir),
+        **builder_kwargs,
+    )
+
+    resolved_ckpt: str | None
+    if resume_from_checkpoint is True:
+        resolved_ckpt = find_latest_checkpoint(out_dir)
+    elif isinstance(resume_from_checkpoint, (str, Path)):
+        resolved_ckpt = str(resume_from_checkpoint)
+    else:
+        resolved_ckpt = None
+
+    t0 = time.monotonic()
+    train_output = trainer.train(resume_from_checkpoint=resolved_ckpt)
+    wall_time_sec = round(time.monotonic() - t0, 3)
+
+    if save_adapter and hasattr(trainer, "save_model") and callable(trainer.save_model):
+        trainer.save_model(str(out_dir))
+        proc = processing_class if processing_class is not None else tokenizer
+        if proc is None:
+            proc = getattr(trainer, "processing_class", None) or getattr(trainer, "tokenizer", None)
+        if proc is not None and hasattr(proc, "save_pretrained") and callable(proc.save_pretrained):
+            proc.save_pretrained(str(out_dir))
+
+    state = getattr(trainer, "state", None)
+    raw_history = getattr(state, "log_history", None) if state is not None else None
+    curve = _extract_curve_entries(raw_history, phase="sft")
+
+    global_step = int(
+        getattr(train_output, "global_step", None)
+        or (getattr(state, "global_step", 0) if state is not None else 0)
+        or len(curve)
+    )
+    train_loss = getattr(train_output, "training_loss", None)
+    if train_loss is not None:
+        train_loss = float(train_loss)
+
+    dest_curve = Path(curve_path) if curve_path is not None else (out_dir / "training_curve.json")
+    dest_curve.parent.mkdir(parents=True, exist_ok=True)
+    curve_payload = {
+        "schema_version": "futureagi.training-curve.v1",
+        "phase": "sft",
+        "output_dir": str(out_dir),
+        "resumed_from": resolved_ckpt,
+        "global_step": global_step,
+        "train_loss": train_loss,
+        "wall_time_sec": wall_time_sec,
+        "steps": curve,
+    }
+    dest_curve.write_text(json.dumps(curve_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    return {
+        "output_dir": str(out_dir),
+        "adapter_dir": str(out_dir),
+        "resumed_from": resolved_ckpt,
+        "global_step": global_step,
+        "train_loss": train_loss,
+        "wall_time_sec": wall_time_sec,
+        "curve_path": str(dest_curve),
+        "curve": curve,
+        "trainer_class": type(trainer).__name__,
+    }
+
+
 __all__ = [
     "DEFAULT_FULL_FT_LEARNING_RATE",
     "DEFAULT_LORA_LEARNING_RATE",
@@ -686,6 +1099,10 @@ __all__ = [
     "RunStopped",
     "SFTConfigBundle",
     "SFTDataset",
+    "build_quantization_config",
     "build_sft_config",
+    "build_sft_trainer",
+    "find_latest_checkpoint",
+    "run_sft_training",
     "sft_dataset",
 ]

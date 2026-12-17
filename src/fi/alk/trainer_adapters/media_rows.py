@@ -691,6 +691,255 @@ def verify_media_sensitivity(
     return gain
 
 
+def _strip_media_from_messages(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build a text-only control conversation by removing image/audio parts."""
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, Observation):
+            out.append({**msg, "content": content.text or ""})
+        elif isinstance(content, list):
+            text_parts: list[dict[str, Any]] = []
+            for part in content:
+                if isinstance(part, Media):
+                    continue
+                if isinstance(part, str):
+                    text_parts.append({"type": "text", "text": part})
+                elif isinstance(part, Mapping):
+                    if part.get("type") in ("image", "audio"):
+                        continue
+                    clean = {k: v for k, v in part.items() if k != "_alk_media"}
+                    text_parts.append(clean)
+            if not text_parts:
+                text_parts = [{"type": "text", "text": ""}]
+            out.append({**msg, "content": text_parts})
+        else:
+            out.append(dict(msg))
+    return out
+
+
+def _move_row_media_to_device(row: RowMedia, device: Any) -> RowMedia:
+    """Return a shallow copy of ``row`` with any torch feature tensors moved to ``device``."""
+    if device is None or not row.features:
+        return row
+    moved_segments: list[dict[str, Any]] = []
+    for seg in row.features:
+        moved_seg: dict[str, Any] = {}
+        for k, v in seg.items():
+            if _is_torch_tensor(v):
+                moved_seg[k] = v.to(device=device)
+            else:
+                moved_seg[k] = v
+        moved_segments.append(moved_seg)
+    moved = RowMedia(
+        media=list(row.media),
+        features=moved_segments,
+        token_fields={k: list(v) for k, v in row.token_fields.items()},
+        placeholders=row.placeholders,
+        digest=row.digest,
+    )
+    moved.refresh_digest()
+    return moved
+
+
+def _resolve_model_device(model: Any, device: Any | None) -> Any:
+    if device is not None:
+        return device
+    dev = getattr(model, "device", None)
+    if dev is not None:
+        return dev
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        try:
+            first_param = next(iter(params_fn()), None)
+        except Exception:  # noqa: BLE001
+            first_param = None
+        if first_param is not None:
+            return getattr(first_param, "device", None)
+    return None
+
+
+def _compute_completion_mean_logp(
+    torch_mod: Any,
+    model: Any,
+    prompt_ids: Sequence[int],
+    comp_ids: Sequence[int],
+    *,
+    row_media: RowMedia | None,
+    placeholder_ids: Collection[int],
+    device: Any,
+) -> float:
+    if not prompt_ids:
+        raise TrainerError("guard G5 failed: empty prompt_ids")
+    if not comp_ids:
+        raise TrainerError("guard G5 failed: empty completion_ids")
+
+    full_ids = [int(x) for x in prompt_ids] + [int(x) for x in comp_ids]
+    tensor_kwargs: dict[str, Any] = {"dtype": torch_mod.long}
+    if device is not None:
+        tensor_kwargs["device"] = device
+    input_ids = torch_mod.tensor([full_ids], **tensor_kwargs)
+    attention_mask = torch_mod.ones_like(input_ids)
+
+    with torch_mod.no_grad():
+        if row_media is not None and row_media.has_media:
+            with MediaForward(model, [row_media], placeholder_ids=placeholder_ids):
+                outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+        else:
+            outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+
+    logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+    prompt_len = len(prompt_ids)
+    comp_len = len(comp_ids)
+    pred_logits = logits[0, prompt_len - 1 : prompt_len - 1 + comp_len, :].float()
+    log_probs = torch_mod.log_softmax(pred_logits, dim=-1)
+    target = torch_mod.tensor(
+        [int(x) for x in comp_ids],
+        dtype=torch_mod.long,
+        device=getattr(pred_logits, "device", device),
+    )
+    token_logps = log_probs.gather(-1, target.unsqueeze(-1)).squeeze(-1)
+    return float(token_logps.mean().item())
+
+
+def verify_media_affects_logprobs(
+    model: Any,
+    processor: Any,
+    messages: Sequence[Mapping[str, Any]],
+    completion_text: str | None = None,
+    *,
+    completion_ids: Sequence[int] | None = None,
+    media_items: Sequence[Media] = (),
+    min_gain: float | None = None,
+    max_new_tokens: int = 32,
+    device: Any | None = None,
+) -> dict[str, Any]:
+    """Live Guard G5: run real forward passes with and without media and verify log-prob gain.
+
+    Renders ``messages`` through ``processor`` via :func:`render`, optionally generates the
+    policy's own completion when neither ``completion_ids`` nor ``completion_text`` is supplied,
+    measures mean completion token log-probability with media (injected via :class:`MediaForward`)
+    versus a matched text-only control without media, and enforces :func:`verify_media_sensitivity`.
+
+    Returns a JSON-serializable proof dictionary recording the exact log-prob delta.
+    """
+    torch_mod = _try_import_torch()
+    if torch_mod is None:
+        raise TrainerError(
+            "torch is required for verify_media_affects_logprobs; install torch before running G5 live check"
+        )
+
+    prompt_ids, row_media = render(
+        processor,
+        messages,
+        media_items=media_items,
+        add_generation_prompt=True,
+    )
+    if not row_media.has_media:
+        raise TrainerError("guard G5 failed: rendered messages produced no multimodal features")
+
+    resolved_device = _resolve_model_device(model, device)
+    device_row = _move_row_media_to_device(row_media, resolved_device)
+    pids = placeholder_token_ids(processor)
+
+    was_training = bool(getattr(model, "training", False))
+    if hasattr(model, "eval") and callable(model.eval):
+        model.eval()
+    try:
+        comp_ids: list[int]
+        if completion_ids is not None:
+            comp_ids = [int(x) for x in completion_ids]
+        elif completion_text is not None:
+            tok = getattr(processor, "tokenizer", processor)
+            encode_fn = getattr(tok, "encode", None)
+            if not callable(encode_fn):
+                raise TrainerError("guard G5 failed: processor/tokenizer has no encode() method")
+            try:
+                comp_ids = [int(x) for x in encode_fn(completion_text, add_special_tokens=False)]
+            except TypeError:
+                comp_ids = [int(x) for x in encode_fn(completion_text)]
+        else:
+            tensor_kwargs: dict[str, Any] = {"dtype": torch_mod.long}
+            if resolved_device is not None:
+                tensor_kwargs["device"] = resolved_device
+            prompt_tensor = torch_mod.tensor([prompt_ids], **tensor_kwargs)
+            prompt_mask = torch_mod.ones_like(prompt_tensor)
+            with torch_mod.no_grad():
+                with MediaForward(model, [device_row], placeholder_ids=pids):
+                    generated = model.generate(
+                        input_ids=prompt_tensor,
+                        attention_mask=prompt_mask,
+                        max_new_tokens=int(max_new_tokens),
+                        do_sample=False,
+                    )
+            gen_ids = _to_1d_int_list(generated)
+            comp_ids = gen_ids[len(prompt_ids) :]
+
+        if not comp_ids:
+            raise TrainerError("guard G5 failed: model produced empty completion for media probe")
+
+        mean_logp_with = _compute_completion_mean_logp(
+            torch_mod,
+            model,
+            prompt_ids,
+            comp_ids,
+            row_media=device_row,
+            placeholder_ids=pids,
+            device=resolved_device,
+        )
+
+        # Matched text-only control (no media placeholders / features).
+        text_only_messages = _strip_media_from_messages(messages)
+        no_media_prompt_ids, _ = render(
+            processor,
+            text_only_messages,
+            add_generation_prompt=True,
+        )
+        if not no_media_prompt_ids:
+            no_media_prompt_ids = list(prompt_ids)
+
+        mean_logp_without = _compute_completion_mean_logp(
+            torch_mod,
+            model,
+            no_media_prompt_ids,
+            comp_ids,
+            row_media=None,
+            placeholder_ids=(),
+            device=resolved_device,
+        )
+    finally:
+        if was_training and hasattr(model, "train") and callable(model.train):
+            model.train()
+
+    has_audio = device_row.has_audio
+    floor = (
+        float(min_gain)
+        if min_gain is not None
+        else (DEFAULT_AUDIO_MIN_GAIN if has_audio else DEFAULT_IMAGE_MIN_GAIN)
+    )
+    gain = verify_media_sensitivity(
+        mean_logp_with,
+        mean_logp_without,
+        has_audio=has_audio,
+        min_gain=floor,
+    )
+    return {
+        "guard": "G5",
+        "passed": True,
+        "modality": "audio" if has_audio else "image",
+        "processor": _processor_name(processor),
+        "placeholders": device_row.placeholders,
+        "feature_digest": device_row.digest,
+        "completion_tokens": len(comp_ids),
+        "mean_logp_with_media": round(mean_logp_with, 6),
+        "mean_logp_without_media": round(mean_logp_without, 6),
+        "logp_gain_nats_per_token": round(gain, 6),
+        "min_gain_floor": float(floor),
+    }
+
+
 __all__ = [
     "DEFAULT_AUDIO_MIN_GAIN",
     "DEFAULT_IMAGE_MIN_GAIN",
@@ -705,5 +954,6 @@ __all__ = [
     "observation_to_content_parts",
     "placeholder_token_ids",
     "render",
+    "verify_media_affects_logprobs",
     "verify_media_sensitivity",
 ]

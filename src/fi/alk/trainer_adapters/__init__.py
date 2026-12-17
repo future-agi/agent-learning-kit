@@ -46,7 +46,11 @@ from .trl_sft import (
     AssistantOnlySFTCollator,
     SFTConfigBundle,
     SFTDataset,
+    build_quantization_config,
     build_sft_config,
+    build_sft_trainer,
+    find_latest_checkpoint,
+    run_sft_training,
     sft_dataset,
 )
 
@@ -69,10 +73,14 @@ __all__ = [
     "TokenTrace",
     "branches_from_calls",
     "build_grpo_batch",
+    "build_quantization_config",
     "build_sft_config",
+    "build_sft_trainer",
     "classify",
     "difficulty_report",
+    "find_latest_checkpoint",
     "make_path_b_rollout_func",
+    "run_sft_training",
     "sft_dataset",
     "subgoal_mean",
 ]
