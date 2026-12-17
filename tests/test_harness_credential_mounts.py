@@ -257,14 +257,14 @@ def test_placeholder_google_credential_still_falls_back_to_the_operators_file(
 # Through start_runtime: the platform file reaches the run; a refusal reaches it before any run.
 
 
-def _start(tmp_path: Path, monkeypatch, config: dict, **overrides):
+def _start(job: Path, monkeypatch, config: dict, **overrides):
     provisioning.ProvisionedEnvironment(
-        source=str(tmp_path),
-        compose_file=str(tmp_path / "compose.json"),
+        source=str(job),
+        compose_file=str(job / "compose.json"),
         project="credential-mounts",
         runtime_services=["agent-runtime"],
         running=True,
-    ).save(tmp_path)
+    ).save(job)
     monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
     seen: dict[str, tuple[str, ...]] = {}
     monkeypatch.setattr(
@@ -283,33 +283,33 @@ def _start(tmp_path: Path, monkeypatch, config: dict, **overrides):
             "running" if arguments and arguments[0] == "inspect" else ""
         ),
     )
-    provisioning.start_runtime(tmp_path, **overrides)
+    provisioning.start_runtime(job, **overrides)
     return seen.get("arguments", ())
 
 
 def test_start_runtime_mounts_the_platforms_file_for_an_approved_name(
-    tmp_path, outside, monkeypatch
+    job, outside, monkeypatch
 ):
-    theirs = _file(tmp_path, "theirs.key")
+    theirs = _file(job, "theirs.key")
     platform = _file(outside, "platform.key")
     monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", KEY)
     _operator_value(monkeypatch, KEY, platform)
     config = {"services": {"agent-runtime": {"environment": {KEY: str(theirs)}}}}
 
-    arguments = _start(tmp_path, monkeypatch, config)
+    arguments = _start(job, monkeypatch, config)
 
     assert f"{platform.resolve()}:/run/harness-secrets/platform.key:ro" in arguments
     assert not any(str(theirs.resolve()) in argument for argument in arguments)
 
 
 def test_start_runtime_refuses_a_file_outside_the_job_before_it_runs(
-    tmp_path, outside, monkeypatch
+    job, outside, monkeypatch
 ):
     stray = _file(outside, "stray.key")
     config = {"services": {"agent-runtime": {"environment": {KEY: str(stray)}}}}
 
     with pytest.raises(provisioning.ProvisionError, match=KEY):
-        _start(tmp_path, monkeypatch, config)
+        _start(job, monkeypatch, config)
 
 
 # The Google fallback in start_runtime takes its value from the caller or the runtime
@@ -317,22 +317,22 @@ def test_start_runtime_refuses_a_file_outside_the_job_before_it_runs(
 
 
 def test_the_google_fallback_is_refused_for_an_unapproved_hosted_run(
-    tmp_path, outside, monkeypatch
+    job, outside, monkeypatch
 ):
     operators = _google_file(outside, "operators.json")
     monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
     config = {"services": {"agent-runtime": {"environment": {}}}}
 
     with pytest.raises(provisioning.ProvisionError, match="credential-file control"):
-        _start(tmp_path, monkeypatch, config, overrides={GOOGLE: str(operators)})
+        _start(job, monkeypatch, config, overrides={GOOGLE: str(operators)})
 
 
 def test_the_google_fallback_mounts_the_operators_file_on_a_local_run(
-    tmp_path, outside, monkeypatch
+    job, outside, monkeypatch
 ):
     operators = _google_file(outside, "operators.json")
     config = {"services": {"agent-runtime": {"environment": {}}}}
 
-    arguments = _start(tmp_path, monkeypatch, config, overrides={GOOGLE: str(operators)})
+    arguments = _start(job, monkeypatch, config, overrides={GOOGLE: str(operators)})
 
     assert f"{operators.resolve()}:/run/harness-secrets/operators.json:ro" in arguments
