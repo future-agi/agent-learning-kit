@@ -337,6 +337,24 @@ _MODEL_KEYS: dict[tuple[str, ...], tuple[str, ...]] = {
     ("ChatMistralAI",): ("MISTRAL_API_KEY",),
     ("ChatCohere",): ("CO_API_KEY",),
 }
+_SDK_CALL_KEYS: dict[tuple[str, ...], tuple[str, ...]] = {
+    **{tail: keys for tail, (_, keys) in _CLIENTS.items() if keys},
+    **_MODEL_KEYS,
+}
+_CLIENT_MODEL_KEYS = frozenset(
+    key for keys in _SDK_CALL_KEYS.values() for key in keys
+)
+_SDK_KEY_KWARGS = frozenset(
+    {
+        "api_key",
+        "openai_api_key",
+        "anthropic_api_key",
+        "google_api_key",
+        "groq_api_key",
+        "mistral_api_key",
+        "cohere_api_key",
+    }
+)
 _PY_SDK_SELF_PACKAGES = frozenset(
     {
         "openai",
@@ -3582,6 +3600,164 @@ def _python_env_reads(
         return None
 
 
+def _sdk_call_keys(call: ast.Call) -> tuple[str, ...]:
+    if any(kw.arg in _SDK_KEY_KWARGS for kw in call.keywords):
+        return ()
+    parts: list[str] = []
+    cur: ast.AST = call.func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    if not parts:
+        return ()
+    parts.reverse()
+    if len(parts) >= 2:
+        pair = (parts[-2], parts[-1])
+        if pair in _SDK_CALL_KEYS:
+            return _SDK_CALL_KEYS[pair]
+    return _SDK_CALL_KEYS.get((parts[-1],), ())
+
+
+def _canonical_provider_key(key: str) -> str:
+    return "GOOGLE_API_KEY" if key == "GEMINI_API_KEY" else key
+
+
+def _branch_sdk_keys(stmts: list[ast.stmt]) -> set[str]:
+    found: set[str] = set()
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call):
+            for key in _sdk_call_keys(node):
+                found.add(_canonical_provider_key(key))
+        stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _if_splits_sdk_providers(stmt: ast.If) -> bool:
+    branches: list[list[ast.stmt]] = []
+    cur: ast.If | None = stmt
+    while cur is not None:
+        branches.append(cur.body)
+        if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+            cur = cur.orelse[0]
+        else:
+            if cur.orelse:
+                branches.append(cur.orelse)
+            cur = None
+    if len(branches) < 2:
+        return False
+    non_empty = [ks for branch in branches if (ks := _branch_sdk_keys(branch))]
+    return len(non_empty) >= 2 and len(set().union(*non_empty)) >= 2
+
+
+def _match_splits_sdk_providers(stmt: ast.AST) -> bool:
+    cases = getattr(stmt, "cases", None)
+    if not cases or len(cases) < 2:
+        return False
+    non_empty = [ks for case in cases if (ks := _branch_sdk_keys(case.body))]
+    return len(non_empty) >= 2 and len(set().union(*non_empty)) >= 2
+
+
+def _conditional_sdk_keys(
+    data: bytes, candidate_keys: set[str], work: _Work
+) -> dict[str, int]:
+    if len({_canonical_provider_key(k) for k in candidate_keys}) < 2:
+        return {}
+    if len(data) > _MAX_AST_BYTES:
+        return {}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(data)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+
+    plain: set[str] = set()
+    cond: dict[str, int] = {}
+    match_cls = getattr(ast, "Match", None)
+
+    def _visit_expr(expr: ast.AST, in_branch: bool) -> None:
+        stack: list[ast.AST] = [expr]
+        while stack:
+            node = stack.pop()
+            work.charge(1)
+            if isinstance(node, ast.Call):
+                for key in _sdk_call_keys(node):
+                    if key not in candidate_keys:
+                        continue
+                    if in_branch:
+                        line = getattr(node, "lineno", 1) or 1
+                        prev = cond.get(key)
+                        if prev is None or line < prev:
+                            cond[key] = line
+                    else:
+                        plain.add(key)
+            stack.extend(ast.iter_child_nodes(node))
+
+    def _visit_block(stmts: list[ast.stmt], in_branch: bool) -> None:
+        for stmt in stmts:
+            work.charge(1)
+            if isinstance(stmt, ast.If):
+                branch = in_branch or _if_splits_sdk_providers(stmt)
+                _visit_expr(stmt.test, in_branch)
+                _visit_block(stmt.body, branch)
+                if stmt.orelse:
+                    _visit_block(stmt.orelse, branch)
+            elif match_cls is not None and isinstance(stmt, match_cls):
+                subject = getattr(stmt, "subject", None)
+                branch = in_branch or _match_splits_sdk_providers(stmt)
+                if subject is not None:
+                    _visit_expr(subject, in_branch)
+                for case in getattr(stmt, "cases", ()):
+                    guard = getattr(case, "guard", None)
+                    if guard is not None:
+                        _visit_expr(guard, branch)
+                    _visit_block(case.body, branch)
+            elif isinstance(stmt, ast.Try):
+                _visit_block(stmt.body, in_branch)
+                for handler in stmt.handlers:
+                    _visit_block(handler.body, True)
+                if stmt.orelse:
+                    _visit_block(stmt.orelse, in_branch)
+                if stmt.finalbody:
+                    _visit_block(stmt.finalbody, in_branch)
+            elif isinstance(
+                stmt,
+                (
+                    ast.FunctionDef,
+                    ast.AsyncFunctionDef,
+                    ast.ClassDef,
+                    ast.For,
+                    ast.AsyncFor,
+                    ast.While,
+                    ast.With,
+                    ast.AsyncWith,
+                ),
+            ):
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.expr):
+                        _visit_expr(child, in_branch)
+                _visit_block(stmt.body, in_branch)
+                orelse = getattr(stmt, "orelse", None)
+                if orelse:
+                    _visit_block(orelse, in_branch)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.expr):
+                        _visit_expr(child, in_branch)
+
+    try:
+        _visit_block(tree.body, False)
+    except (_OverBudget, RecursionError):
+        return {}
+    return {k: line for k, line in cond.items() if k not in plain}
+
+
 def _file_env_reads(
     token_reads: dict[str, tuple[EnvKind, int]], parsed: dict[str, tuple[EnvKind, int]] | None
 ) -> dict[str, tuple[EnvKind, int]]:
@@ -3746,6 +3922,14 @@ def _python_facts(
         if collect_env
         else {}
     )
+    if collect_env and len(keys & _CLIENT_MODEL_KEYS) >= 2:
+        cond_sdk = _conditional_sdk_keys(data, keys & _CLIENT_MODEL_KEYS, work)
+        if cond_sdk:
+            keys = set(keys) - set(cond_sdk)
+            for name, line in cond_sdk.items():
+                prev = reads.get(name)
+                if prev is None or (prev[0] != "required" and prev[1] <= 0):
+                    reads[name] = ("optional", line)
     key_line = (
         min((line for _, line in (*builds, *clients, *models)), default=0)
         if keys or framework_keys

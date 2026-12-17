@@ -654,3 +654,205 @@ def test_ts_object_url_host_baseurl_and_sentry_dsn_stay_optional(
     assert "SERVICE_BASE_URL" not in req
     assert "SENTRY_DSN" not in req
     assert "LANGFUSE_SECRET_KEY" not in req
+
+
+def test_provider_branch_sdk_switch_emits_either_or_choice_across_scan_and_preflight(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from fi.alk.harness.agent_scan import _merge_env_runtime_into_row
+    from fi.alk.harness.scan_document import Row, finish
+    from fi.alk.harness.scan_walk import walk_repo
+    from fi.alk.harness.static_analyzer import analyze_target
+
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                "import os\n"
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                'PROVIDER_NAME = os.environ.get("APP_PROVIDER", "") or (\n'
+                '    "anthropic" if os.environ.get("ANTHROPIC_API_KEY") else "openai"\n'
+                ")\n"
+                "_CLIENT = None\n"
+                "def _client():\n"
+                "    global _CLIENT\n"
+                "    if _CLIENT is None:\n"
+                '        if PROVIDER_NAME == "anthropic":\n'
+                "            import anthropic\n"
+                "            _CLIENT = anthropic.Anthropic()\n"
+                "        else:\n"
+                "            _CLIENT = OpenAI()\n"
+                "    return _CLIENT\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+
+    er = analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
+    assert er["env_vars"]["required"] == []
+    assert er["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    sa = analyze_target(tmp_path, use_llm_fallback=False)
+    assert sa["env_vars"]["required"] == []
+    assert sa["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    walked = walk_repo(tmp_path, deadline=time.monotonic() + 30, upload=True)
+    assert len(walked.agents) == 1
+    cand = walked.agents[0]
+    row = Row(
+        candidate=cand,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    standalone_body, _ = finish(
+        rows=[row], commit_sha=None, truncated=False, root_name="source", error=None
+    )
+    standalone_agent = json.loads(standalone_body)["agents"][0]
+    assert standalone_agent["required_env_names"] == []
+    assert standalone_agent["required_env_choices"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    merged_row = _merge_env_runtime_into_row(row, er)
+    merged_body, _ = finish(
+        rows=[merged_row],
+        commit_sha=None,
+        truncated=False,
+        root_name="source",
+        error=None,
+    )
+    merged_agent = json.loads(merged_body)["agents"][0]
+    assert merged_agent["required_env_names"] == []
+    assert merged_agent["required_env_choices"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+
+def test_generic_if_and_match_sdk_switches_emit_either_or_while_single_lazy_init_stays_required(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from fi.alk.harness.scan_document import Row, finish
+    from fi.alk.harness.scan_walk import walk_repo
+
+    if_dir = tmp_path / "if_switch"
+    _write(
+        if_dir,
+        {
+            "agent.py": (
+                "from langchain_anthropic import ChatAnthropic\n"
+                "from langchain_openai import ChatOpenAI\n"
+                "from langgraph.graph import StateGraph\n"
+                "def build_llm(use_claude: bool):\n"
+                "    if use_claude:\n"
+                "        return ChatAnthropic()\n"
+                "    else:\n"
+                "        return ChatOpenAI()\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    er_if = analyze_env_and_runtime(if_dir, ["agent.py"], "langgraph")
+    assert er_if["env_vars"]["required"] == []
+    assert er_if["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    match_dir = tmp_path / "match_switch"
+    _write(
+        match_dir,
+        {
+            "agent.py": (
+                "from anthropic import Anthropic\n"
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                "def pick(kind: str):\n"
+                "    match kind:\n"
+                '        case "a":\n'
+                "            return Anthropic()\n"
+                "        case _:\n"
+                "            return OpenAI()\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    er_match = analyze_env_and_runtime(match_dir, ["agent.py"], "langgraph")
+    assert er_match["env_vars"]["required"] == []
+    assert er_match["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    singleton_dir = tmp_path / "singleton"
+    _write(
+        singleton_dir,
+        {
+            "agent.py": (
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                "_CLIENT = None\n"
+                "def _client():\n"
+                "    global _CLIENT\n"
+                "    if _CLIENT is None:\n"
+                "        _CLIENT = OpenAI()\n"
+                "    return _CLIENT\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    walked_single = walk_repo(
+        singleton_dir, deadline=time.monotonic() + 30, upload=True
+    )
+    row_single = Row(
+        candidate=walked_single.agents[0],
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    body_single, _ = finish(
+        rows=[row_single],
+        commit_sha=None,
+        truncated=False,
+        root_name="singleton",
+        error=None,
+    )
+    assert json.loads(body_single)["agents"][0]["required_env_names"] == [
+        "OPENAI_API_KEY"
+    ]
+
+    both_dir = tmp_path / "both_unconditional"
+    _write(
+        both_dir,
+        {
+            "agent.py": (
+                "from anthropic import Anthropic\n"
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                "chat = Anthropic()\n"
+                "embedder = OpenAI()\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    walked_both = walk_repo(both_dir, deadline=time.monotonic() + 30, upload=True)
+    row_both = Row(
+        candidate=walked_both.agents[0],
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    body_both, _ = finish(
+        rows=[row_both], commit_sha=None, truncated=False, root_name="both", error=None
+    )
+    assert json.loads(body_both)["agents"][0]["required_env_names"] == [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ]

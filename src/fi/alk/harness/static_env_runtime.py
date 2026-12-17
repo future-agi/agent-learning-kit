@@ -2807,10 +2807,74 @@ def _extract_python_env_ast(
                     )
                     return
 
+    def _if_splits_sdk_providers(stmt: ast.If) -> bool:
+        if not isinstance(stmt, ast.If):
+            return False
+        branches: list[list[ast.stmt]] = []
+        cur: ast.If | None = stmt
+        while cur is not None:
+            branches.append(cur.body)
+            if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                cur = cur.orelse[0]
+            else:
+                if cur.orelse:
+                    branches.append(cur.orelse)
+                cur = None
+        if len(branches) < 2:
+            return False
+        per_branch = [_branch_llm_sdk_keys(b) for b in branches]
+        non_empty = [ks for ks in per_branch if ks]
+        return len(non_empty) >= 2 and len(set().union(*non_empty)) >= 2
+
+    def _branch_llm_sdk_keys(stmts: list[ast.stmt]) -> set[str]:
+        found: set[str] = set()
+        stack: list[ast.AST] = list(stmts)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(cur, ast.Call):
+                fn = _dotted_name(cur.func)
+                if fn:
+                    leaf = fn.split(".")[-1]
+                    has_key = any(
+                        kw.arg
+                        in (
+                            "api_key",
+                            "openai_api_key",
+                            "anthropic_api_key",
+                            "google_api_key",
+                            "groq_api_key",
+                        )
+                        for kw in cur.keywords
+                    )
+                    if not has_key:
+                        if leaf in PY_CONSTRUCTOR_SDK_KEYS:
+                            for k in PY_CONSTRUCTOR_SDK_KEYS[leaf]:
+                                if k in CORE_LLM_PROVIDER_KEYS:
+                                    found.add(k)
+                        elif leaf in (
+                            "ChatGoogleGenerativeAI",
+                            "GenerativeModel",
+                            "GoogleLLMService",
+                            "GeminiMultimodalLiveLLMService",
+                        ):
+                            found.add("GOOGLE_API_KEY")
+            stack.extend(ast.iter_child_nodes(cur))
+        return found
+
+    def _match_splits_sdk_providers(stmt: ast.AST) -> bool:
+        cases = getattr(stmt, "cases", None)
+        if not cases or len(cases) < 2:
+            return False
+        non_empty = [ks for c in cases if (ks := _branch_llm_sdk_keys(c.body))]
+        return len(non_empty) >= 2 and len(set().union(*non_empty)) >= 2
+
     def _walk_block(
         stmts: list[ast.stmt],
         in_provider_branch: bool,
     ) -> None:
+        match_cls = getattr(ast, "Match", None)
         for stmt in stmts:
             if isinstance(stmt, ast.Assign):
                 if (
@@ -2833,11 +2897,29 @@ def _extract_python_env_ast(
                 if stmt.value is not None:
                     _walk_expr(stmt.value, in_provider_branch)
             elif isinstance(stmt, ast.If):
-                branch_flag = in_provider_branch or _is_provider_if_test(stmt.test)
+                branch_flag = (
+                    in_provider_branch
+                    or _is_provider_if_test(stmt.test)
+                    or _if_splits_sdk_providers(stmt)
+                )
                 _walk_expr(stmt.test, in_provider_branch)
                 _walk_block(stmt.body, branch_flag)
                 if stmt.orelse:
                     _walk_block(stmt.orelse, branch_flag)
+            elif match_cls is not None and isinstance(stmt, match_cls):
+                subject = getattr(stmt, "subject", None)
+                branch_flag = (
+                    in_provider_branch
+                    or (subject is not None and _is_provider_if_test(subject))
+                    or _match_splits_sdk_providers(stmt)
+                )
+                if subject is not None:
+                    _walk_expr(subject, in_provider_branch)
+                for case in getattr(stmt, "cases", ()):
+                    guard = getattr(case, "guard", None)
+                    if guard is not None:
+                        _walk_expr(guard, branch_flag)
+                    _walk_block(case.body, branch_flag)
             elif isinstance(stmt, ast.Try):
                 _walk_block(stmt.body, in_provider_branch)
                 for h in stmt.handlers:
@@ -4982,8 +5064,12 @@ def _reconcile_env_vars(
                     optional.add(name)
                     continue
 
+        is_cond_only_sdk = ev.sdk_conditional and (
+            not ev.sdk_implicit or (ev.sdk_from_import and not ev.sdk_from_ctor)
+        )
         if ev.optional_explicit and not (
-            ev.sdk_implicit and (is_llm or is_voice or name.startswith("LIVEKIT_"))
+            (ev.sdk_implicit or (is_cond_only_sdk and not ev.template_commented))
+            and (is_llm or is_voice or name.startswith("LIVEKIT_"))
         ):
             if (
                 ev.soft_required
@@ -5001,7 +5087,9 @@ def _reconcile_env_vars(
                 optional.add(name)
             continue
 
-        if (ev.conditional_required or ev.sdk_conditional) and not ev.sdk_implicit:
+        if (ev.conditional_required or is_cond_only_sdk) and (
+            not ev.sdk_implicit or is_cond_only_sdk
+        ):
             if is_llm:
                 if (
                     name == "OPENAI_API_KEY"
