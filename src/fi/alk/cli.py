@@ -6770,10 +6770,24 @@ def _scenario(args: Sequence[str]) -> int:
             )
             component_paths: list[str] = []
             if parsed.components_dir:
+                from fi.alk.studio._policy_scenarios import _safe_ident
+
                 cdir = Path(parsed.components_dir).expanduser().resolve()
                 cdir.mkdir(parents=True, exist_ok=True)
+                used_stems: set[str] = set()
                 for comp in bundle.components:
-                    cpath = cdir / f"{comp['rule_id']}.json"
+                    base_stem = _safe_ident(str(comp.get("rule_id") or ""))
+                    stem = base_stem
+                    suffix = 2
+                    while stem in used_stems:
+                        stem = f"{base_stem}_{suffix}"
+                        suffix += 1
+                    used_stems.add(stem)
+                    cpath = (cdir / f"{stem}.json").resolve()
+                    if cpath.parent != cdir:
+                        raise ValueError(
+                            f"Refusing to write component outside components directory: {cpath}"
+                        )
                     _write_structured_file(cpath, comp)
                     component_paths.append(str(cpath))
             refs: list[str] = []

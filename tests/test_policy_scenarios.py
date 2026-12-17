@@ -293,3 +293,58 @@ def test_cli_scenario_from_policy_synth_and_coverage_end_to_end(
     assert gen_out["mode"] == "policy_document"
     assert gen_out["rules_extracted"] == 3
     assert gen_out_path.is_file()
+
+
+def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fi.alk import studio
+    from fi.alk.studio._policy_scenarios import PolicyScenarioBundle
+
+    dummy_policy = tmp_path / "policy.txt"
+    dummy_policy.write_text("placeholder", encoding="utf-8")
+    comp_dir = tmp_path / "nested" / "components"
+    outside_escape = tmp_path / "nested" / "escape.json"
+    abs_target = tmp_path / "abs_target.json"
+
+    fake_bundle = PolicyScenarioBundle(
+        source=str(dummy_policy),
+        source_kind="text",
+        rules=(),
+        scenarios=(),
+        components=(
+            {"rule_id": "../escape", "name": "c1"},
+            {"rule_id": "escape", "name": "c2"},
+            {"rule_id": "/tmp/abs", "name": "c3"},
+            {"rule_id": str(abs_target.with_suffix("")), "name": "c4"},
+        ),
+        coverage={},
+    )
+    monkeypatch.setattr(
+        studio, "scenarios_from_policy", lambda *_a, **_k: fake_bundle
+    )
+
+    rc = main(
+        [
+            "scenario",
+            "from-policy",
+            "--policy",
+            str(dummy_policy),
+            "--components-dir",
+            str(comp_dir),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    written = [Path(p) for p in payload["component_files"]]
+    assert len(written) == 4
+    assert len({p.name for p in written}) == 4
+    resolved_dir = comp_dir.resolve()
+    for path in written:
+        assert path.is_file()
+        assert path.resolve().parent == resolved_dir
+    assert not outside_escape.exists()
+    assert not abs_target.exists()
+    assert not Path("/tmp/abs.json").exists()
