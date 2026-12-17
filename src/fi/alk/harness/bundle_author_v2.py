@@ -9911,64 +9911,6 @@ def _manifest_schema_version(manifest_file: Path) -> str | None:
     return version if isinstance(version, str) else None
 
 
-def _reseal_scenarios_v1(
-    authoring_root: Path,
-    bundle: Path,
-    *,
-    skip: frozenset[str],
-    reviewed_source_pin: dict[str, str | None] | None,
-) -> str:
-    """Reseal edited scenarios into a ``futureagi.environment-bundle.v1`` bundle."""
-    from .bundle import load_bundle, seal_bundle
-
-    manifest = load_bundle(bundle, verify=False)
-    reviewed_source = load_review_pin(authoring_root)
-    if reviewed_source_pin is None and reviewed_source != (manifest.metadata or {}).get(
-        "reviewed_source"
-    ):
-        raise BundleAuthorError(
-            "source_snapshot_changed: the approved source pin changed"
-        )
-    scenarios_dir = authoring_root / "scenarios"
-    count = (
-        sum(1 for path in scenarios_dir.iterdir() if path.is_dir())
-        if scenarios_dir.is_dir()
-        else 0
-    )
-    staging = Path(tempfile.mkdtemp(prefix=".environment-bundle.", dir=authoring_root))
-    try:
-        shutil.rmtree(staging)
-        shutil.copytree(bundle, staging)
-        (staging / BUNDLE_V2_MANIFEST).unlink()
-        shutil.rmtree(staging / "scenarios", ignore_errors=True)
-        _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
-        if (authoring_root / CATALOGUE).is_file():
-            shutil.copy2(authoring_root / CATALOGUE, staging / CATALOGUE)
-        metadata = dict(manifest.metadata or {})
-        if reviewed_source_pin is not None:
-            (staging / PIN_FILE).write_text(
-                json.dumps(reviewed_source_pin, sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            metadata["reviewed_source"] = reviewed_source_pin
-        resealed = seal_bundle(
-            staging, manifest.model_copy(update={"metadata": metadata})
-        )
-        load_bundle(staging, verify=True)
-        previous = bundle.with_name(bundle.name + ".previous")
-        shutil.rmtree(previous, ignore_errors=True)
-        from .authoring_entrypoint import RL_SERVE_FILE
-
-        bundle.rename(previous)
-        staging.rename(bundle)
-        (authoring_root / RL_SERVE_FILE).unlink(missing_ok=True)
-        shutil.rmtree(previous)
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return resealed.digest
-
-
 def reseal_scenarios(
     authoring: str | Path,
     *,
@@ -9991,14 +9933,13 @@ def reseal_scenarios(
     manifest_file = bundle / BUNDLE_V2_MANIFEST
     if not manifest_file.is_file():
         return None
-    if _manifest_schema_version(manifest_file) == BUNDLE_SCHEMA_VERSION:
-        return _reseal_scenarios_v1(
-            authoring_root,
-            bundle,
-            skip=skip,
-            reviewed_source_pin=reviewed_source_pin,
-        )
-    manifest = load_bundle_v2(bundle)
+    is_v1 = _manifest_schema_version(manifest_file) == BUNDLE_SCHEMA_VERSION
+    if is_v1:
+        from .bundle import load_bundle, seal_bundle
+
+        manifest: Any = load_bundle(bundle, verify=False)
+    else:
+        manifest = load_bundle_v2(bundle)
     reviewed_source = load_review_pin(authoring_root)
     if reviewed_source_pin is None and reviewed_source != (manifest.metadata or {}).get(
         "reviewed_source"
@@ -10006,8 +9947,14 @@ def reseal_scenarios(
         raise BundleAuthorError(
             "source_snapshot_changed: the approved source pin changed"
         )
-    count = sum(1 for path in (authoring_root / "scenarios").iterdir() if path.is_dir())
+    scenarios_dir = authoring_root / "scenarios"
+    count = (
+        sum(1 for path in scenarios_dir.iterdir() if path.is_dir())
+        if scenarios_dir.is_dir()
+        else 0
+    )
     staging = Path(tempfile.mkdtemp(prefix=".environment-bundle.", dir=authoring_root))
+    world_changed = False
     try:
         shutil.rmtree(staging)
         shutil.copytree(bundle, staging)
@@ -10016,46 +9963,58 @@ def reseal_scenarios(
         _copy_scenarios(authoring_root, staging, count=count, skip=skip, sealed=bundle)
         if (authoring_root / CATALOGUE).is_file():
             shutil.copy2(authoring_root / CATALOGUE, staging / CATALOGUE)
-        compiled, processes, metadata = _carry_contract(
-            authoring_root, staging, manifest
-        )
-        seed = _reseeded(manifest, authoring_root, staging)
-        world_changed = seed is not manifest.seed
-        metadata = {
-            key: value
-            for key, value in metadata.items()
-            if key not in {"sealed_from", "contract_compiled"}
-        }
         if reviewed_source_pin is not None:
             (staging / PIN_FILE).write_text(
-                json.dumps(reviewed_source_pin, sort_keys=True, separators=(",", ":")),
+                json.dumps(
+                    reviewed_source_pin, sort_keys=True, separators=(",", ":")
+                ),
                 encoding="utf-8",
             )
-            metadata["reviewed_source"] = reviewed_source_pin
-        if compiled and _carries_world(authoring_root, staging):
-            # Unstamped, the platform never replays this bundle for an edit.
-            metadata["sealed_from"] = sealed_from(authoring_root)
-            contract = authoring_root / "contract.json"
-            if contract.is_file():
-                # Tells the platform this reseal compiled what the contract derives.
-                metadata["contract_compiled"] = hashlib.sha256(
-                    contract.read_bytes()
-                ).hexdigest()
-        resealed = manifest.model_copy(
-            update={
-                "files": _files(staging),
-                "seed": seed,
-                "metadata": metadata,
-                "processes": processes,
+        if is_v1:
+            metadata = dict(manifest.metadata or {})
+            if reviewed_source_pin is not None:
+                metadata["reviewed_source"] = reviewed_source_pin
+            resealed: Any = seal_bundle(
+                staging, manifest.model_copy(update={"metadata": metadata})
+            )
+            load_bundle(staging, verify=True)
+        else:
+            compiled, processes, metadata = _carry_contract(
+                authoring_root, staging, manifest
+            )
+            seed = _reseeded(manifest, authoring_root, staging)
+            world_changed = seed is not manifest.seed
+            metadata = {
+                key: value
+                for key, value in metadata.items()
+                if key not in {"sealed_from", "contract_compiled"}
             }
-        )
-        resealed = resealed.model_copy(update={"digest": seal_bundle_v2(resealed)})
-        (staging / BUNDLE_V2_MANIFEST).write_text(
-            json.dumps(resealed.model_dump(mode="json"), indent=2, sort_keys=True)
-            + "\n",
-            encoding="utf-8",
-        )
-        load_bundle_v2(staging)
+            if reviewed_source_pin is not None:
+                metadata["reviewed_source"] = reviewed_source_pin
+            if compiled and _carries_world(authoring_root, staging):
+                # Unstamped, the platform never replays this bundle for an edit.
+                metadata["sealed_from"] = sealed_from(authoring_root)
+                contract = authoring_root / "contract.json"
+                if contract.is_file():
+                    # Tells the platform this reseal compiled what the contract derives.
+                    metadata["contract_compiled"] = hashlib.sha256(
+                        contract.read_bytes()
+                    ).hexdigest()
+            resealed = manifest.model_copy(
+                update={
+                    "files": _files(staging),
+                    "seed": seed,
+                    "metadata": metadata,
+                    "processes": processes,
+                }
+            )
+            resealed = resealed.model_copy(update={"digest": seal_bundle_v2(resealed)})
+            (staging / BUNDLE_V2_MANIFEST).write_text(
+                json.dumps(resealed.model_dump(mode="json"), indent=2, sort_keys=True)
+                + "\n",
+                encoding="utf-8",
+            )
+            load_bundle_v2(staging)
         previous = bundle.with_name(bundle.name + ".previous")
         shutil.rmtree(previous, ignore_errors=True)
         from .authoring_entrypoint import RL_SERVE_FILE
@@ -10067,7 +10026,7 @@ def reseal_scenarios(
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    if (resealed.metadata or {}).get("generic_harness") == "v1":
+    if not is_v1 and (resealed.metadata or {}).get("generic_harness") == "v1":
         _recertify_scenarios(
             authoring_root,
             bundle_digest=resealed.digest,
