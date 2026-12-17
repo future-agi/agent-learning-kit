@@ -16,6 +16,7 @@ import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from .base import ToolSpec
 
@@ -310,6 +311,176 @@ def outside_refusal(root: str | Path | Sequence[str | Path]) -> str:
     )
 
 
+_READ_ONLY_FILE_TOOLS = ("Read", "Glob", "Grep")
+# A `..` in a glob, braces included, which resolving the glob as a path does not see.
+_CLIMBS = re.compile(r"(^|[/{,])\.\.($|[/},])")
+# A pair of braces with no braces inside it: a glob's innermost alternatives.
+_INNERMOST_BRACES = re.compile(r"\{([^{}]*)\}")
+# The most patterns a glob's braces may stand for and still be checked one by one.
+_MOST_GLOB_ALTERNATIVES = 64
+# The most entries a search's folder may hold and still be checked for links out.
+_MOST_SEARCHED_ENTRIES = 100_000
+
+
+def _glob_alternatives(pattern: str) -> list[str] | None:
+    """Every pattern a glob's braces stand for, the innermost pair expanded first, or
+    None when there would be more than ``_MOST_GLOB_ALTERNATIVES`` of them, a pair
+    holds ``..``, or the pattern holds a backslash. A pair with no comma counts as
+    braces too, which can only add patterns to check."""
+    # A backslash can escape a brace, comma or dot, which this expansion reads as is.
+    if "\\" in pattern:
+        return None
+    found: list[str] = []
+    pending = [pattern]
+    while pending:
+        one = pending.pop()
+        braces = _INNERMOST_BRACES.search(one)
+        if braces is None:
+            found.append(one)
+            continue
+        # A range such as {-..0} can stand for "." and "/", which no one pattern shows.
+        if ".." in braces.group(1):
+            return None
+        parts = braces.group(1).split(",")
+        if len(found) + len(pending) + len(parts) > _MOST_GLOB_ALTERNATIVES:
+            return None
+        head, tail = one[: braces.start()], one[braces.end() :]
+        pending.extend(f"{head}{part}{tail}" for part in parts)
+    return found
+
+
+def _roots_label(root: str | tuple[str, ...]) -> str:
+    roots = read_roots(root)
+    if len(roots) == 1:
+        return f"{roots[0]}, the agent's source"
+    return " and ".join(roots) if len(roots) == 2 else ", ".join(roots)
+
+
+def _link_out_of(folder: Path, root: str | tuple[str, ...]) -> bool | None:
+    """Whether any entry under ``folder`` is a link that resolves outside every
+    folder in ``root``, or None when the folders searched hold more entries than
+    ``_MOST_SEARCHED_ENTRIES``, too many to check. A link that resolves to a folder
+    inside ``root`` is searched too, at its resolved path and once each, since a
+    tool that follows links goes on through it. A folder that cannot be listed
+    holds nothing a search could read either."""
+    bases = [os.path.realpath(one) for one in read_roots(root)]
+    insides = [base.rstrip(os.sep) + os.sep for base in bases]
+    pending = [os.path.realpath(folder)]
+    listed: set[str] = set()
+    seen = 0
+    while pending:
+        current = pending.pop()
+        if current in listed:
+            continue
+        listed.add(current)
+        try:
+            with os.scandir(current) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > _MOST_SEARCHED_ENTRIES:
+                return None
+            if entry.is_symlink():
+                target = os.path.realpath(entry.path)
+                if not any(
+                    target == base or target.startswith(inside)
+                    for base, inside in zip(bases, insides)
+                ):
+                    return True
+                if os.path.isdir(target):
+                    pending.append(target)
+            elif entry.is_dir(follow_symlinks=False):
+                pending.append(os.path.realpath(entry.path))
+    return False
+
+
+def _search_tree_refusal(
+    tool: str, arguments: dict[str, Any], base: Path, root: str | tuple[str, ...]
+) -> str:
+    """Why a Grep or Glob would reach outside ``root`` through a link in the folder
+    it searches, or empty when it would not, or is no search."""
+    if tool not in ("Grep", "Glob"):
+        return ""
+    found = _link_out_of(_resolved(str(arguments.get("path") or "."), base), root)
+    if found is None:
+        return (
+            f"That search covers more than {_MOST_SEARCHED_ENTRIES} entries, too many "
+            f"to check for links leading outside {_roots_label(root)}. Search a "
+            "narrower folder under it, naming that folder as the path."
+        )
+    if found:
+        return (
+            f"That search would reach a link that leads outside {_roots_label(root)}, "
+            "and this session reads only what is in that folder. Search a "
+            "folder under the source that holds no such link, naming that folder as "
+            "the path."
+        )
+    return ""
+
+
+def source_refusal(
+    tool: str,
+    arguments: dict[str, Any],
+    root: str | tuple[str, ...],
+    cwd: str | None = None,
+    *,
+    check_search_tree: bool = True,
+) -> str:
+    """Why a file call would read outside ``root``, the one folder its session reads,
+    or empty when it would not. A relative path resolves in ``cwd``, the session's own
+    folder, as the tool itself resolves it, and in ``root`` without one. A search
+    given no path searches that folder, and a Glob is judged by every pattern its
+    braces stand for. A Glob whose braces hold a range is refused, since a range can
+    stand for a folder above, and so is one that holds a backslash, since an escape
+    can do the same. A named path that holds a ``..`` segment is refused too: read
+    through a link inside the source it can resolve inside the source with links
+    followed, yet lead out of it where a tool collapses ``..`` before following
+    links. A Grep or Glob is refused where the folder it searches holds a link
+    that leads outside ``root``, since the tool may follow it, and where that
+    folder holds too many entries to check."""
+    if tool not in _READ_ONLY_FILE_TOOLS:
+        return ""
+    base = Path(cwd or read_roots(root)[0])
+    paths = [
+        str(arguments.get(key) or "")
+        for key in ("file_path", "path", "notebook_path")
+        if arguments.get(key)
+    ]
+    if any(".." in Path(one).parts for one in paths):
+        return outside_refusal(root)
+    if tool in ("Grep", "Glob") and not arguments.get("path"):
+        paths.append(".")
+    if any(outside_root(one, root, base) for one in paths):
+        return outside_refusal(root)
+    pattern = str(arguments.get("pattern") or "") if tool == "Glob" else ""
+    if not pattern:
+        return (
+            _search_tree_refusal(tool, arguments, base, root)
+            if check_search_tree
+            else ""
+        )
+    if _CLIMBS.search(pattern):
+        return outside_refusal(root)
+    searched = _resolved(str(arguments.get("path") or "."), base)
+    alternatives = _glob_alternatives(pattern)
+    if alternatives is None:
+        return (
+            "That pattern holds a backslash or a brace range, or its braces stand for "
+            f"more than {_MOST_GLOB_ALTERNATIVES} patterns, which cannot be checked "
+            f"against {_roots_label(root)}. Search with fewer alternatives at a "
+            "time, each one named in full, without escapes."
+        )
+    if any(
+        _CLIMBS.search(one) or outside_root(one, root, searched) for one in alternatives
+    ):
+        return outside_refusal(root)
+    return (
+        _search_tree_refusal(tool, arguments, base, root) if check_search_tree else ""
+    )
+
+
 def _walk(root: Path):
     """Every file under root, skipping the trees nobody means when they say 'the repo'."""
     stack = [root]
@@ -341,8 +512,10 @@ def file_tools(cwd: str | None, read_root: str | tuple[str, ...] | None = None) 
         path = _resolved(raw, base)
         if secret_path(raw, base):
             return _error(SECRET_REFUSAL)
-        if read_root and outside_root(raw, read_root, base):
-            return _error(outside_refusal(read_root))
+        if read_root:
+            refusal = source_refusal("Read", args, read_root, str(base))
+            if refusal:
+                return _error(refusal)
         if not path.is_file():
             return _error(f"{path} is not a file that exists")
         try:
@@ -368,8 +541,10 @@ def file_tools(cwd: str | None, read_root: str | tuple[str, ...] | None = None) 
         root = _resolved(str(args.get("path") or "."), base)
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
-        if read_root and outside_root(str(args.get("path") or "."), read_root, base):
-            return _error(outside_refusal(read_root))
+        if read_root:
+            refusal = source_refusal("Glob", args, read_root, str(base), check_search_tree=False)
+            if refusal:
+                return _error(refusal)
         if not root.is_dir():
             return _error(f"{root} is not a directory that exists")
         matches = []
@@ -396,8 +571,10 @@ def file_tools(cwd: str | None, read_root: str | tuple[str, ...] | None = None) 
         root = _resolved(str(args.get("path") or "."), base)
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
-        if read_root and outside_root(str(args.get("path") or "."), read_root, base):
-            return _error(outside_refusal(read_root))
+        if read_root:
+            refusal = source_refusal("Grep", args, read_root, str(base), check_search_tree=False)
+            if refusal:
+                return _error(refusal)
         wanted = str(args.get("glob") or "")
         hits: list[str] = []
         targets = [root] if root.is_file() else list(_walk(root)) if root.is_dir() else []
