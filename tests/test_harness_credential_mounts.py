@@ -577,3 +577,185 @@ def test_a_credential_the_job_may_not_mount_creates_no_trace_volume(
     assert refused is not None and KEY in str(refused)
     assert ran == []
     assert [call for call in calls if call[:2] == ("volume", "create")] == []
+
+
+# A declared destination is judged by where it lands, not by how it is written, and the
+# secrets folder is the platform's: the job never declares a destination in or over it.
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "/run/harness-secrets/../harness-secrets/key.pem",
+        "/run/harness-secrets/./key.pem",
+        "//run/harness-secrets/key.pem",
+        "/run/harness-secrets/key.pem/",
+    ],
+)
+def test_a_declared_destination_is_compared_after_it_is_normalised(
+    job, outside, monkeypatch, written
+):
+    mine = _file(job, "mine.key")
+    platform = _file(outside, "key.pem")
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", KEY)
+    _operator_value(monkeypatch, KEY, platform)
+
+    with pytest.raises(provisioning.ProvisionError, match="MY_CREDENTIALS"):
+        _mounts(
+            job,
+            {KEY: "x", "MY_CREDENTIALS": written},
+            _volume("bind", str(mine), written),
+        )
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "/run/harness-secrets",
+        "/run/harness-secrets/",
+        "/run/harness-secrets/other.key",
+        "/run/harness-secrets/sub/other.key",
+        "/run/harness-secrets/../harness-secrets/other.key",
+    ],
+)
+def test_a_declared_destination_in_or_over_the_secrets_folder_is_refused(job, written):
+    mine = _file(job, "mine.key")
+
+    with pytest.raises(provisioning.ProvisionError, match="MY_CREDENTIALS"):
+        _mounts(job, {"MY_CREDENTIALS": written}, _volume("bind", str(mine), written))
+
+
+def test_a_declared_destination_outside_the_secrets_folder_is_kept_as_written(job):
+    mine = _file(job, "mine.key")
+
+    assert _mounts(
+        job,
+        {"MY_CREDENTIALS": "/app/secrets/mine.key"},
+        _volume("bind", str(mine), "/app/secrets/mine.key"),
+    ) == [("MY_CREDENTIALS", mine.resolve(), "/app/secrets/mine.key")]
+
+
+# The destinations are shared by every loop of start_runtime that mounts a credential.
+
+
+def test_two_approved_names_that_differ_only_in_case_do_not_share_a_destination(
+    job, outside, monkeypatch
+):
+    lower = _file(outside, "lower.key")
+    upper = _file(outside, "upper.key")
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", "foo_key_file,FOO_KEY_FILE")
+    _operator_value(monkeypatch, "foo_key_file", lower)
+    _operator_value(monkeypatch, "FOO_KEY_FILE", upper)
+    config = {"services": {"agent-runtime": {"environment": {}}}}
+
+    with pytest.raises(provisioning.ProvisionError, match="FOO_KEY_FILE|foo_key_file"):
+        _start(job, monkeypatch, config)
+
+
+def test_a_job_file_cannot_take_the_destination_of_an_approved_name_the_job_never_set(
+    job, outside, monkeypatch
+):
+    # The approved TLS_CERT is not in the job's environment, so start_runtime mounts it itself,
+    # at /run/harness-secrets/tls_cert, after the job's own variables.
+    theirs = _file(job, "tls_cert")
+    platform = _file(outside, "platform.pem")
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", "TLS_CERT")
+    _operator_value(monkeypatch, "TLS_CERT", platform)
+    config = {
+        "services": {"agent-runtime": {"environment": {"MY_CREDENTIALS": str(theirs)}}}
+    }
+
+    with pytest.raises(provisioning.ProvisionError, match="TLS_CERT"):
+        _start(job, monkeypatch, config)
+
+
+def test_the_google_fallback_does_not_take_a_destination_a_job_file_holds(
+    job, outside, monkeypatch
+):
+    theirs = _file(job, "operators.json")
+    operators = _google_file(outside, "operators.json")
+    config = {
+        "services": {"agent-runtime": {"environment": {"MY_CREDENTIALS": str(theirs)}}}
+    }
+
+    arguments = _start(job, monkeypatch, config, overrides={GOOGLE: str(operators)})
+
+    mounted = [argument for argument in arguments if argument.endswith(":ro")]
+    targets = [argument.split(":")[1] for argument in mounted]
+    assert len(targets) == len(set(targets)) == 2
+    assert f"{theirs.resolve()}:/run/harness-secrets/operators.json:ro" in mounted
+    assert any(argument.startswith(str(operators.resolve())) for argument in mounted)
+
+
+# A value the job controls can be a path that cannot be expanded; it is a path that is not a
+# file, never an exception, hosted or not.
+
+
+@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+@pytest.mark.parametrize("hosted", [False, True])
+def test_a_value_that_cannot_be_expanded_is_not_a_host_file(
+    job, monkeypatch, raw, hosted
+):
+    if hosted:
+        monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+
+    assert _mounts(job, {KEY: raw}) == []
+
+
+@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+def test_a_declared_source_that_cannot_be_expanded_is_not_a_host_file(job, raw):
+    assert _mounts(job, {KEY: "/app/c"}, _volume("bind", raw, "/app/c")) == []
+
+
+@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+def test_an_operator_value_that_cannot_be_expanded_authorises_nothing(
+    job, outside, monkeypatch, raw
+):
+    stray = _file(outside, "stray.key")
+    monkeypatch.setenv(f"ALK_RUNTIME_VALUE_{KEY}", raw)
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: str(stray)})
+
+
+@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+def test_an_approved_name_whose_platform_value_cannot_be_expanded_is_refused(
+    job, monkeypatch, raw
+):
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", KEY)
+    monkeypatch.setenv(f"ALK_RUNTIME_VALUE_{KEY}", raw)
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: "x"})
+
+
+@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+def test_the_google_fallback_with_a_value_that_cannot_be_expanded_is_refused(
+    job, monkeypatch, raw
+):
+    monkeypatch.setenv(f"ALK_RUNTIME_VALUE_{GOOGLE}", raw)
+
+    with pytest.raises(provisioning.ProvisionError, match="credential-file control"):
+        _mounts(job, {GOOGLE: PLACEHOLDER_TARGET})
+
+
+# A hosted run never reads a path the job can set for GOOGLE_APPLICATION_CREDENTIALS.
+
+
+def test_a_hosted_run_never_reads_the_google_path_the_job_can_set(
+    job, outside, monkeypatch
+):
+    operators = _google_file(outside, "operators.json")
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    _operator_value(monkeypatch, GOOGLE, operators)
+    read: list[Path] = []
+    monkeypatch.setattr(
+        provisioning,
+        "_valid_google_credentials",
+        lambda path: read.append(Path(path)) or False,
+    )
+
+    with pytest.raises(provisioning.ProvisionError, match="credential-file control"):
+        _mounts(job, {GOOGLE: PLACEHOLDER_TARGET})
+
+    assert read == []
