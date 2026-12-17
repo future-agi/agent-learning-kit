@@ -762,3 +762,81 @@ def test_a_hosted_run_never_reads_the_google_path_the_job_can_set(
         _mounts(job, {GOOGLE: PLACEHOLDER_TARGET})
 
     assert read == []
+
+
+# The two hosted routes, driven through start_runtime: nothing reaches docker's arguments.
+
+
+def test_start_runtime_mounts_nothing_for_a_hosted_named_volume_naming_a_worker_file(
+    job, outside, monkeypatch
+):
+    _file(outside, "worker.key")
+    monkeypatch.chdir(outside)
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    _operator_value(monkeypatch, KEY, Path("worker.key"))
+    config = {
+        "services": {
+            "agent-runtime": {
+                "environment": {KEY: "/app/c"},
+                **_volume("volume", "worker.key", "/app/c"),
+            }
+        }
+    }
+
+    arguments = _start(job, monkeypatch, config)
+
+    assert not any(argument.endswith(":ro") for argument in arguments)
+    assert not any("worker.key" in argument for argument in arguments)
+
+
+def test_start_runtime_refuses_a_hosted_bind_outside_the_job_at_the_compose_check(
+    job, outside, monkeypatch
+):
+    # The Compose validator refuses a bind outside the project before any mount is built, so
+    # this route is closed twice: here, and in the mount function (the cases above).
+    stray = _file(outside, "stray.key")
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    _operator_value(monkeypatch, KEY, stray)
+    config = {
+        "services": {
+            "agent-runtime": {
+                "environment": {KEY: "/app/c"},
+                **_volume("bind", str(stray), "/app/c"),
+            }
+        }
+    }
+
+    with pytest.raises(provisioning.ProvisionError, match="forbidden host access"):
+        _start(job, monkeypatch, config)
+
+
+# A path that leaves the job by a folder link, or by ``~``, is outside it.
+
+
+def test_a_file_through_a_linked_folder_that_leaves_the_job_is_refused(job, outside):
+    _file(outside, "stray.key")
+    (job / "linked").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: str(job / "linked" / "stray.key")})
+
+
+def test_a_dotdot_that_leaves_the_job_is_refused(job, outside):
+    _file(outside, "stray.key")
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: f"{job}/../outside/stray.key"})
+
+
+def test_a_home_path_is_judged_by_the_file_it_names(job, outside, monkeypatch):
+    mine = _file(job, "mine.key")
+    _file(outside, "stray.key")
+    monkeypatch.setenv("HOME", str(job))
+
+    assert _mounts(job, {KEY: "~/mine.key"}) == [
+        (KEY, mine.resolve(), "/run/harness-secrets/mine.key")
+    ]
+
+    monkeypatch.setenv("HOME", str(outside))
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: "~/stray.key"})

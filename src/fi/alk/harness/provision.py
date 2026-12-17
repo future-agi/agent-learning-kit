@@ -2967,8 +2967,9 @@ def _job_credential_source(
 ) -> Path:
     """``source`` resolved, if it is a file of the job or the operator's own file for ``name``.
 
-    The resolved path is the one returned to be mounted, so a link cannot change between the
-    check and the mount. The operator's file is an absolute path the operator configured, and
+    The resolved path is the one returned to be mounted, so the path checked is the path
+    mounted. Docker walks that path again when it mounts it, so a link changed in between on a
+    local run is not covered. The operator's file is an absolute path the operator configured, and
     only on a local run: in a hosted run the same value can come from the job.
     """
     resolved = Path(os.path.realpath(source))
