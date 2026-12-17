@@ -425,6 +425,8 @@ def source_refusal(
     arguments: dict[str, Any],
     root: str | tuple[str, ...],
     cwd: str | None = None,
+    *,
+    check_search_tree: bool = True,
 ) -> str:
     """Why a file call would read outside ``root``, the one folder its session reads,
     or empty when it would not. A relative path resolves in ``cwd``, the session's own
@@ -454,7 +456,11 @@ def source_refusal(
         return outside_refusal(root)
     pattern = str(arguments.get("pattern") or "") if tool == "Glob" else ""
     if not pattern:
-        return _search_tree_refusal(tool, arguments, base, root)
+        return (
+            _search_tree_refusal(tool, arguments, base, root)
+            if check_search_tree
+            else ""
+        )
     if _CLIMBS.search(pattern):
         return outside_refusal(root)
     searched = _resolved(str(arguments.get("path") or "."), base)
@@ -470,7 +476,9 @@ def source_refusal(
         _CLIMBS.search(one) or outside_root(one, root, searched) for one in alternatives
     ):
         return outside_refusal(root)
-    return _search_tree_refusal(tool, arguments, base, root)
+    return (
+        _search_tree_refusal(tool, arguments, base, root) if check_search_tree else ""
+    )
 
 
 def _walk(root: Path):
@@ -534,7 +542,7 @@ def file_tools(cwd: str | None, read_root: str | tuple[str, ...] | None = None) 
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
         if read_root:
-            refusal = source_refusal("Glob", args, read_root, str(base))
+            refusal = source_refusal("Glob", args, read_root, str(base), check_search_tree=False)
             if refusal:
                 return _error(refusal)
         if not root.is_dir():
@@ -564,7 +572,7 @@ def file_tools(cwd: str | None, read_root: str | tuple[str, ...] | None = None) 
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
         if read_root:
-            refusal = source_refusal("Grep", args, read_root, str(base))
+            refusal = source_refusal("Grep", args, read_root, str(base), check_search_tree=False)
             if refusal:
                 return _error(refusal)
         wanted = str(args.get("glob") or "")

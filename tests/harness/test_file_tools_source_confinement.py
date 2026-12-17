@@ -20,7 +20,8 @@ def _make_tree(tmp_path: Path) -> tuple[Path, Path]:
 
 def _tools(source: Path) -> dict:
     return {
-        spec.name: spec.handler for spec in file_tools(str(source), read_root=str(source))
+        spec.name: spec.handler
+        for spec in file_tools(str(source), read_root=str(source))
     }
 
 
@@ -77,27 +78,61 @@ def test_file_tools_refuse_direct_and_chained_symlinks_leaving_source_root(
 
     direct = source / "direct_escape.py"
     direct.symlink_to(outside / "other.py")
+    outside_dir = source / "escape_dir"
+    outside_dir.symlink_to(outside, target_is_directory=True)
+
+    # Default source_refusal (Claude external-tool gate) refuses trees holding an escaping link.
+    assert "leads outside" in source_refusal(
+        "Grep", {"pattern": "VALUE"}, str(source), str(source)
+    )
+    assert "leads outside" in source_refusal(
+        "Glob", {"pattern": "*.py"}, str(source), str(source)
+    )
 
     async def check_direct() -> None:
         read_res = await tools["Read"]({"file_path": "direct_escape.py"})
         assert read_res.get("is_error") is True
+        # Explicit search path pointing outside via symlink is refused.
+        for tool_name, args in (
+            ("Glob", {"pattern": "*.py", "path": "escape_dir"}),
+            ("Grep", {"pattern": "SECRET", "path": "escape_dir"}),
+            ("Grep", {"pattern": "SECRET", "path": "direct_escape.py"}),
+        ):
+            res = await tools[tool_name](args)
+            assert res.get("is_error") is True
+            assert "outside" in res["content"][0]["text"]
+        # Whole-root Python file_tools walk skips symlinks instead of aborting valid in-source search.
         glob_res = await tools["Glob"]({"pattern": "*.py"})
-        assert glob_res.get("is_error") is True
-        grep_res = await tools["Grep"]({"pattern": "VALUE"})
-        assert grep_res.get("is_error") is True
+        assert not glob_res.get("is_error")
+        assert "agent.py" in glob_res["content"][0]["text"]
+        assert "direct_escape.py" not in glob_res["content"][0]["text"]
+        assert "other.py" not in glob_res["content"][0]["text"]
+        grep_res = await tools["Grep"]({"pattern": "SECRET"})
+        assert not grep_res.get("is_error")
+        assert grep_res["content"][0]["text"] == "no lines match 'SECRET'"
 
     asyncio.run(check_direct())
     direct.unlink()
+    outside_dir.unlink()
 
     # Chain through an in-source directory symlink into a subfolder holding an escaping link.
     (source / "sub" / "nested_escape.py").symlink_to(outside / "other.py")
     (source / "chain_dir").symlink_to(source / "sub", target_is_directory=True)
 
+    assert "leads outside" in source_refusal(
+        "Grep", {"pattern": "VALUE", "path": "chain_dir"}, str(source), str(source)
+    )
+
     async def check_chained() -> None:
+        read_res = await tools["Read"]({"file_path": "chain_dir/nested_escape.py"})
+        assert read_res.get("is_error") is True
         glob_res = await tools["Glob"]({"pattern": "*.py", "path": "chain_dir"})
-        assert glob_res.get("is_error") is True
-        grep_res = await tools["Grep"]({"pattern": "VALUE", "path": "chain_dir"})
-        assert grep_res.get("is_error") is True
+        assert not glob_res.get("is_error")
+        assert "helper.py" in glob_res["content"][0]["text"]
+        assert "nested_escape.py" not in glob_res["content"][0]["text"]
+        grep_res = await tools["Grep"]({"pattern": "SECRET", "path": "chain_dir"})
+        assert not grep_res.get("is_error")
+        assert grep_res["content"][0]["text"] == "no lines match 'SECRET'"
 
     asyncio.run(check_chained())
 
