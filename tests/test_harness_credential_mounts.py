@@ -168,9 +168,7 @@ def test_a_link_inside_the_job_that_leaves_it_is_refused(job, outside):
         _mounts(job, {KEY: str(link)})
 
 
-def test_a_folder_that_only_starts_with_the_jobs_name_is_outside_it(
-    tmp_path, job
-):
+def test_a_folder_that_only_starts_with_the_jobs_name_is_outside_it(tmp_path, job):
     neighbour = tmp_path / f"{job.name}-evil"
     neighbour.mkdir()
     stray = _file(neighbour, "stray.key")
