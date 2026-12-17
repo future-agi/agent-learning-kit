@@ -856,3 +856,79 @@ def test_generic_if_and_match_sdk_switches_emit_either_or_while_single_lazy_init
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
     ]
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_ts_explicit_api_key_is_scoped_to_openai_constructors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_fallback: bool
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr(ser, "_get_ts_parser", lambda _suffix: None)
+
+    other_client = tmp_path / "other_client"
+    _write(
+        other_client,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "other-client",
+                    "dependencies": {
+                        "@langchain/openai": "^0.5.0",
+                        "@pinecone-database/pinecone": "^3.0.0",
+                    },
+                }
+            ),
+            "src/agent.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import { Pinecone } from '@pinecone-database/pinecone';\n"
+                "const pc = new Pinecone({ apiKey: process.env.PINECONE_API_KEY! });\n"
+                "export const llm = new ChatOpenAI({ model: 'gpt-4o-mini' });\n"
+            ),
+        },
+    )
+    res_other = analyze_env_and_runtime(other_client, ["src/agent.ts"], "langchain")
+    assert "OPENAI_API_KEY" in res_other["env_vars"]["required"]
+
+    explicit_openai = tmp_path / "explicit_openai"
+    _write(
+        explicit_openai,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "explicit-openai",
+                    "dependencies": {"@langchain/openai": "^0.5.0"},
+                }
+            ),
+            "src/agent.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "export function build(cfg: { apiKey: string }) {\n"
+                "  return new ChatOpenAI({ model: 'gpt-4o-mini', apiKey: cfg.apiKey });\n"
+                "}\n"
+            ),
+        },
+    )
+    res_explicit = analyze_env_and_runtime(
+        explicit_openai, ["src/agent.ts"], "langchain"
+    )
+    assert "OPENAI_API_KEY" not in res_explicit["env_vars"]["required"]
+
+    mixed_openai = tmp_path / "mixed_openai"
+    _write(
+        mixed_openai,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "mixed-openai",
+                    "dependencies": {"@langchain/openai": "^0.5.0", "openai": "^4.0.0"},
+                }
+            ),
+            "src/agent.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import OpenAI from 'openai';\n"
+                "export const custom = new ChatOpenAI({ model: 'gpt-4o-mini', apiKey: 'k' });\n"
+                "export const fallback = new OpenAI();\n"
+            ),
+        },
+    )
+    res_mixed = analyze_env_and_runtime(mixed_openai, ["src/agent.ts"], "langchain")
+    assert "OPENAI_API_KEY" in res_mixed["env_vars"]["required"]

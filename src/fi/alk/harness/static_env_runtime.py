@@ -3076,6 +3076,107 @@ def _strip_quotes(text: str) -> str:
     return t
 
 
+_TS_OPENAI_CTOR_NAMES = frozenset(
+    {"OpenAI", "ChatOpenAI", "OpenAIEmbeddings", "OpenAILLM", "createOpenAI", "openai"}
+)
+_TS_API_KEY_PROPS = frozenset({"apiKey", "openAIApiKey", "api_key"})
+_TS_OPENAI_CALL_RE = re.compile(
+    r"\b(?:ChatOpenAI|OpenAIEmbeddings|OpenAILLM|OpenAI|createOpenAI|openai)\s*\("
+)
+_TS_OPENAI_EXPLICIT_KEY_RE = re.compile(
+    r"(?:^|[{,\s])['\"]?(?:apiKey|openAIApiKey|api_key)['\"]?\s*(?::|,|\})"
+)
+
+
+def _ts_object_has_api_key_prop(obj_node: Any, src: bytes) -> bool:
+    if obj_node is None or obj_node.type != "object":
+        return False
+    for ch in obj_node.named_children:
+        if ch.type == "pair":
+            knode = ch.child_by_field_name("key")
+            if knode is not None and _strip_quotes(_ts_text(knode, src)) in _TS_API_KEY_PROPS:
+                return True
+        elif ch.type == "shorthand_property_identifier":
+            if _ts_text(ch, src).strip() in _TS_API_KEY_PROPS:
+                return True
+    return False
+
+
+def _ts_ast_openai_calls_all_pass_api_key(root: Any, src: bytes) -> bool:
+    found = 0
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        ntype = node.type
+        if ntype in ("new_expression", "call_expression"):
+            callee = node.child_by_field_name(
+                "constructor" if ntype == "new_expression" else "function"
+            )
+            name = ""
+            if callee is not None:
+                if callee.type == "identifier":
+                    name = _ts_text(callee, src).strip()
+                elif callee.type == "member_expression":
+                    prop = callee.child_by_field_name("property")
+                    if prop is not None:
+                        name = _ts_text(prop, src).strip()
+            if name in _TS_OPENAI_CTOR_NAMES:
+                found += 1
+                args_node = node.child_by_field_name("arguments")
+                has_key = args_node is not None and any(
+                    _ts_object_has_api_key_prop(arg, src)
+                    for arg in args_node.named_children
+                )
+                if not has_key:
+                    return False
+        stack.extend(node.children)
+    return found > 0
+
+
+def _ts_text_openai_calls_all_pass_api_key(content: str) -> bool:
+    found = 0
+    n = len(content)
+    for m in _TS_OPENAI_CALL_RE.finditer(content):
+        prefix = content[max(0, m.start() - 24) : m.start()]
+        if re.search(r"\b(?:function|class|interface|type|import|from)\s+$", prefix):
+            continue
+        depth = 1
+        i = m.end()
+        limit = min(n, i + 4096)
+        in_str = ""
+        while i < limit and depth > 0:
+            ch = content[i]
+            if in_str:
+                if ch == "\\" and i + 1 < limit:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = ""
+            else:
+                if ch in ("'", '"', "`"):
+                    in_str = ch
+                elif ch == "/" and i + 1 < limit and content[i + 1] == "/":
+                    nl = content.find("\n", i + 2, limit)
+                    i = limit if nl == -1 else nl + 1
+                    continue
+                elif ch == "/" and i + 1 < limit and content[i + 1] == "*":
+                    end_c = content.find("*/", i + 2, limit)
+                    i = limit if end_c == -1 else end_c + 2
+                    continue
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        if depth != 0:
+            return False
+        found += 1
+        arg_text = content[m.end() : i - 1]
+        if not _TS_OPENAI_EXPLICIT_KEY_RE.search(arg_text):
+            return False
+    return found > 0
+
+
 def _extract_ts_env_fallback(
     content: str,
     rel: str,
@@ -3095,7 +3196,7 @@ def _extract_ts_env_fallback(
         )
     )
     has_azure_in_file = "AZURE_OPENAI_" in content
-    has_explicit_api_key = bool(re.search(r"\b(?:apiKey|openAIApiKey)\s*:", content))
+    has_explicit_api_key = _ts_text_openai_calls_all_pass_api_key(content)
     is_core = is_entrypoint or Path(rel).name.lower() in (
         "env.ts",
         "env.js",
@@ -3539,7 +3640,7 @@ def _extract_ts_env_ast(
         )
     )
     has_azure_in_file = "AZURE_OPENAI_" in content
-    has_explicit_api_key = bool(re.search(r"\b(?:apiKey|openAIApiKey)\s*:", content))
+    has_explicit_api_key = _ts_ast_openai_calls_all_pass_api_key(root, src)
 
     env_obj_aliases: set[str] = set()
     var_to_env: dict[str, tuple[str, int]] = {}
