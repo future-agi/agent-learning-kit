@@ -2928,7 +2928,10 @@ def _valid_google_credentials(path: Path) -> bool:
 
 
 def _runtime_credential_mounts(
-    service_environment: dict[str, str], service_config: dict[str, Any]
+    service_environment: dict[str, str],
+    service_config: dict[str, Any],
+    *,
+    source_roots: tuple[str, ...],
 ) -> list[tuple[str, Path, str]]:
     """Resolve credential variables to real host files and their container targets.
 
@@ -3098,7 +3101,7 @@ def start_runtime(
     # credential contents in harness artifacts.
     mounted_credentials: set[str] = set()
     for name, source, target in _runtime_credential_mounts(
-        service_environment, service_config
+        service_environment, service_config, source_roots=_source_roots(environment)
     ):
         arguments.extend(_credential_volume(source, target))
         injected[name] = target
