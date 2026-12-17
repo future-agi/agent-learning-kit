@@ -301,7 +301,7 @@ def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from fi.alk import studio
-    from fi.alk.studio._policy_scenarios import PolicyScenarioBundle
+    from fi.alk.studio._policy_scenarios import PolicyRuleSet, PolicyScenarioBundle
 
     dummy_policy = tmp_path / "policy.txt"
     dummy_policy.write_text("placeholder", encoding="utf-8")
@@ -310,7 +310,7 @@ def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
     abs_target = tmp_path / "abs_target.json"
 
     fake_bundle = PolicyScenarioBundle(
-        rule_set="",
+        rule_set=PolicyRuleSet(source_name=str(dummy_policy), source_sha256=str(dummy_policy), format="", rules=()),
         scenarios=(),
         components=(
             {"rule_id": "../escape", "name": "c1"},
@@ -318,7 +318,7 @@ def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
             {"rule_id": "/tmp/abs", "name": "c3"},
             {"rule_id": str(abs_target.with_suffix("")), "name": "c4"},
         ),
-        rule_map="",
+        rule_map={},
         coverage={},
     )
     monkeypatch.setattr(
@@ -337,7 +337,7 @@ def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
     )
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    written = [Path(p) for p in payload["component_files"]]
+    written = [Path(p) for p in payload["components_written"]]
     assert len(written) == 4
     assert len({p.name for p in written}) == 4
     resolved_dir = comp_dir.resolve()
