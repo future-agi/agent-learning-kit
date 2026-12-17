@@ -1,4 +1,4 @@
-"""Offline demo of static model-file inspection and unsafe pickle detection (PAR-AL47)."""
+"""Offline demo of static model-file inspection and unsafe pickle detection."""
 
 from __future__ import annotations
 

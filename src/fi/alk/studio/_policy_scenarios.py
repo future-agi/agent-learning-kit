@@ -1,4 +1,4 @@
-"""Policy-document-to-scenario extraction and explicit rule coverage (ALK-24)."""
+"""Policy-document-to-scenario extraction and explicit rule coverage."""
 
 from __future__ import annotations
 

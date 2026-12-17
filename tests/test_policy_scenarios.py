@@ -1,4 +1,4 @@
-"""Tests for policy-document-to-scenario generation and rule coverage (ALK-24 / OME-2672)."""
+"""Tests for policy-document-to-scenario generation and rule coverage."""
 
 from __future__ import annotations
 

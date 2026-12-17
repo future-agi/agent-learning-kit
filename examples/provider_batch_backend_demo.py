@@ -1,4 +1,4 @@
-"""Offline demo of ProviderBatchBackend (PAR-AL64) using httpx.MockTransport."""
+"""Offline demo of ProviderBatchBackend using httpx.MockTransport."""
 
 from __future__ import annotations
 

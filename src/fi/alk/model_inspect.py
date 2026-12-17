@@ -1,4 +1,4 @@
-"""Static model-file inspection and supply-chain safety scanning (PAR-AL47).
+"""Static model-file inspection and supply-chain safety scanning.
 
 Inspects model weight/checkpoint artifacts (GGUF, Safetensors, ONNX, and
 PyTorch/pickle checkpoints) purely statically using Python standard library
@@ -45,6 +45,32 @@ _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024  # 100 MiB guard
 _MAX_GGUF_STRING_BYTES = 16 * 1024 * 1024
 _MAX_GGUF_ARRAY_ITEMS_KEPT = 32
 _MAX_PICKLE_BYTES = 64 * 1024 * 1024
+_MAX_ONNX_BYTES = 512 * 1024 * 1024
+_MAX_ZIP_META_BYTES = 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: "zipfile.ZipFile", info: "zipfile.ZipInfo", limit: int
+) -> Optional[bytes]:
+    """Read one archive member, or None when it is larger than ``limit``.
+
+    The declared size is checked first and the read itself is capped, so a
+    member that misreports its size cannot be inflated into memory.
+    """
+    if info.file_size > limit:
+        return None
+    with zf.open(info) as fh:
+        data = fh.read(limit + 1)
+    return None if len(data) > limit else data
+
+
+def _read_file_bounded(path: Path, limit: int) -> Optional[bytes]:
+    """Read a file, or None when it is larger than ``limit``."""
+    if path.stat().st_size > limit:
+        return None
+    with path.open("rb") as fh:
+        data = fh.read(limit + 1)
+    return None if len(data) > limit else data
 
 _DANGEROUS_PICKLE_MODULES = frozenset(
     {
@@ -850,7 +876,16 @@ def _inspect_onnx(
     custom_domains: set[str] = set()
 
     try:
-        raw = path.read_bytes()
+        raw = _read_file_bounded(path, _MAX_ONNX_BYTES)
+        if raw is None:
+            findings.append(
+                SafetyFinding(
+                    "oversized_onnx",
+                    "high",
+                    f"ONNX file exceeds {_MAX_ONNX_BYTES} bytes and was not parsed",
+                )
+            )
+            raw = b""
         for fno, wtype, val in _iter_proto_fields(raw):
             if fno == 1 and wtype == 0:
                 ir_version = f"ir_v{val}"
@@ -1239,12 +1274,18 @@ def _inspect_pytorch(
                 for info in entries:
                     base = info.filename.rsplit("/", 1)[-1]
                     if base == "version":
-                        format_version = zf.read(info.filename).decode("utf-8", errors="replace").strip()
+                        blob = _read_zip_member_bounded(zf, info, _MAX_ZIP_META_BYTES)
+                        if blob is not None:
+                            format_version = blob.decode("utf-8", errors="replace").strip()
                     elif base == "byteorder":
-                        meta["byteorder"] = zf.read(info.filename).decode("utf-8", errors="replace").strip()
+                        blob = _read_zip_member_bounded(zf, info, _MAX_ZIP_META_BYTES)
+                        if blob is not None:
+                            meta["byteorder"] = blob.decode("utf-8", errors="replace").strip()
                     elif base == "config.json":
                         try:
-                            meta["config"] = json.loads(zf.read(info.filename).decode("utf-8"))
+                            blob = _read_zip_member_bounded(zf, info, _MAX_ZIP_META_BYTES)
+                            if blob is not None:
+                                meta["config"] = json.loads(blob.decode("utf-8"))
                         except Exception:
                             pass
                 pkl_members = [i.filename for i in entries if i.filename.endswith(".pkl")]
@@ -1257,8 +1298,10 @@ def _inspect_pytorch(
                         )
                     )
                 for member in pkl_members:
-                    data = zf.read(member)
-                    if len(data) > _MAX_PICKLE_BYTES:
+                    data = _read_zip_member_bounded(
+                        zf, zf.getinfo(member), _MAX_PICKLE_BYTES
+                    )
+                    if data is None:
                         findings.append(
                             SafetyFinding(
                                 "oversized_pickle_member",
@@ -1283,8 +1326,8 @@ def _inspect_pytorch(
             )
     else:
         meta["container"] = "raw_pickle"
-        raw = path.read_bytes()
-        if len(raw) > _MAX_PICKLE_BYTES:
+        raw = _read_file_bounded(path, _MAX_PICKLE_BYTES)
+        if raw is None:
             findings.append(
                 SafetyFinding(
                     "oversized_pickle",

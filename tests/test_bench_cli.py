@@ -1,4 +1,4 @@
-"""CLI and bundled suite coverage for ``agent-learn bench`` (BH-07, ALK-22 / OME-2672).
+"""CLI and bundled suite coverage for ``agent-learn bench``.
 
 Exercises arg dispatch, the agent/submission resolution, exit-code mapping, the
 ``bench``/``benchmark`` aliases, bundled suite listing/aliases, local-precedence

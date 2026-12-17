@@ -1,4 +1,4 @@
-"""Offline mocked unit tests for ProviderBatchBackend (PAR-AL64 / OME-2672)."""
+"""Offline mocked unit tests for ProviderBatchBackend."""
 
 from __future__ import annotations
 

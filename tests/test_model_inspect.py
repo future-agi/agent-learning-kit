@@ -1,4 +1,4 @@
-"""Unit tests for static model-file inspection (PAR-AL47 / OME-2672)."""
+"""Unit tests for static model-file inspection."""
 
 from __future__ import annotations
 
@@ -375,3 +375,37 @@ def test_cli_inspect_model_and_directory_strict_mode(
     help_text = capsys.readouterr().out
     assert "GGUF" in help_text and "safetensors" in help_text
     assert "harness" in help_text
+
+
+def _forbid_unbounded_read(*_args: object, **_kwargs: object) -> bytes:
+    raise AssertionError("an unbounded read was attempted")
+
+
+def test_oversized_pickle_inputs_are_refused_before_being_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(model_inspect, "_MAX_PICKLE_BYTES", 64)
+    monkeypatch.setattr(zipfile.ZipFile, "read", _forbid_unbounded_read)
+    monkeypatch.setattr(Path, "read_bytes", _forbid_unbounded_read)
+
+    archive = tmp_path / "big.pt"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big/data.pkl", b"\x00" * 4096)
+    report = model_inspect.inspect_model_file(archive)
+    assert "oversized_pickle_member" in {f.code for f in report.safety_findings}
+
+    raw = tmp_path / "big.pkl"
+    raw.write_bytes(b"\x00" * 4096)
+    report = model_inspect.inspect_model_file(raw)
+    assert "oversized_pickle" in {f.code for f in report.safety_findings}
+
+
+def test_oversized_onnx_is_not_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(model_inspect, "_MAX_ONNX_BYTES", 32)
+    monkeypatch.setattr(Path, "read_bytes", _forbid_unbounded_read)
+    onnx = tmp_path / "big.onnx"
+    onnx.write_bytes(b"\x08\x07" + b"\x00" * 256)
+    report = model_inspect.inspect_model_file(onnx)
+    assert "oversized_onnx" in {f.code for f in report.safety_findings}
