@@ -470,8 +470,10 @@ def _find_chromium_binary(explicit: str | None = None) -> str:
 
 
 def _find_katex_dir(explicit: Path | None = None) -> Path | None:
+    env_dir = os.environ.get("ALK_KATEX_DIR")
     candidates = [
         explicit,
+        Path(env_dir) if env_dir else None,
         Path("/opt/katex"),
         Path("/usr/share/katex"),
         Path("/usr/local/share/katex"),
@@ -480,6 +482,21 @@ def _find_katex_dir(explicit: Path | None = None) -> Path | None:
         if cand and (cand / "katex.min.js").is_file() and (cand / "katex.min.css").is_file():
             return cand.resolve()
     return None
+
+
+def chromium_katex_available(
+    *,
+    chromium_bin: str | None = None,
+    katex_dir: Path | None = None,
+) -> tuple[str | None, Path | None]:
+    """Return ``(chromium_path, katex_dir)`` if headless Chromium and local KaTeX exist."""
+    resolved_bin: str | None = None
+    try:
+        resolved_bin = _find_chromium_binary(chromium_bin)
+    except RuntimeError:
+        resolved_bin = None
+    resolved_katex = _find_katex_dir(katex_dir)
+    return resolved_bin, resolved_katex
 
 
 def _build_katex_html(latex: str, *, katex_dir: Path | None) -> str:
@@ -520,13 +537,19 @@ def render_expression_chromium(
     *,
     chromium_bin: str | None = None,
     katex_dir: Path | None = None,
+    require_katex: bool = False,
     width: int = 768,
     height: int = 160,
     timeout_s: float = 30.0,
 ) -> bytes:
-    """Render a LaTeX expression to RGB PNG bytes using headless Chromium (+ local KaTeX if present)."""
+    """Render a LaTeX expression to RGB PNG bytes using headless Chromium (+ local KaTeX)."""
     binary = _find_chromium_binary(chromium_bin)
     resolved_katex = _find_katex_dir(katex_dir)
+    if require_katex and resolved_katex is None:
+        raise RuntimeError(
+            "latex_katex_missing: local KaTeX dist (katex.min.js + katex.min.css) is required "
+            "for typeset math rendering (set ALK_KATEX_DIR or pass --katex-dir)."
+        )
     page_html = _build_katex_html(latex, katex_dir=resolved_katex)
 
     with tempfile.TemporaryDirectory(prefix="alk-latex-render-") as td:
@@ -581,18 +604,65 @@ def _select_entries(limit: int | None) -> list[FixtureEntry]:
 def mint_fixture(
     out_dir: str | Path,
     *,
-    renderer: Literal["pillow", "chromium"] = "pillow",
+    renderer: Literal["auto", "pillow", "chromium"] = "auto",
     chromium_bin: str | None = None,
     katex_dir: Path | None = None,
+    require_typeset: bool = False,
     limit: int | None = None,
     write_images: bool = False,
     seal: bool = False,
     name: str = "latex_ocr_fixture",
     max_blind: int = 40,
 ) -> dict[str, Any]:
-    """Render the CC0 LaTeX-OCR fixture dataset to Parquet + JSONL and optionally seal it."""
+    """Render the CC0 LaTeX-OCR fixture dataset to Parquet + JSONL and optionally seal it.
+
+    With ``renderer="auto"`` (default), renders real typeset math via headless Chromium +
+    local KaTeX whenever both are available, and falls back to Pillow plain-text rendering
+    only when ``require_typeset=False`` (explicitly flagging ``typeset_math=False`` and
+    ``plain_text_fallback=True`` in the returned summary and JSONL metadata).
+    """
     import pyarrow as pa
     import pyarrow.parquet as pq
+
+    resolved_chromium, resolved_katex = chromium_katex_available(
+        chromium_bin=chromium_bin, katex_dir=katex_dir
+    )
+    if renderer == "auto":
+        if resolved_chromium is not None and resolved_katex is not None:
+            effective_renderer: Literal["pillow", "chromium"] = "chromium"
+        elif require_typeset:
+            raise RuntimeError(
+                "latex_typeset_renderer_unavailable: Chromium and local KaTeX are required for "
+                "real typeset math rendering (pass --renderer pillow for offline plain-text fallback)."
+            )
+        else:
+            effective_renderer = "pillow"
+    elif renderer == "chromium":
+        if require_typeset and (resolved_chromium is None or resolved_katex is None):
+            raise RuntimeError(
+                "latex_typeset_renderer_unavailable: Chromium and local KaTeX are required when "
+                "require_typeset=True."
+            )
+        effective_renderer = "chromium"
+    elif renderer == "pillow":
+        if require_typeset:
+            raise RuntimeError(
+                "latex_typeset_renderer_unavailable: pillow renders raw LaTeX source text, "
+                "not typeset math (forbidden when require_typeset=True)."
+            )
+        effective_renderer = "pillow"
+    else:
+        raise ValueError(
+            f"unsupported renderer {renderer!r}; expected 'auto', 'pillow', or 'chromium'"
+        )
+
+    typeset_math = bool(effective_renderer == "chromium" and resolved_katex is not None)
+    plain_text_fallback = not typeset_math
+    renderer_label = (
+        "chromium+katex"
+        if typeset_math
+        else ("chromium_plain_text_fallback" if effective_renderer == "chromium" else "pillow_plain_text_fallback")
+    )
 
     out_path = Path(out_dir).resolve()
     parquet_dir = out_path / "parquet"
@@ -606,16 +676,15 @@ def mint_fixture(
     jsonl_lines: list[str] = []
 
     for entry in entries:
-        if renderer == "pillow":
+        if effective_renderer == "pillow":
             png_bytes = render_expression_pillow(entry.text)
-        elif renderer == "chromium":
+        else:
             png_bytes = render_expression_chromium(
                 entry.text,
-                chromium_bin=chromium_bin,
-                katex_dir=katex_dir,
+                chromium_bin=resolved_chromium or chromium_bin,
+                katex_dir=resolved_katex or katex_dir,
+                require_katex=require_typeset,
             )
-        else:
-            raise ValueError(f"unsupported renderer {renderer!r}; expected 'pillow' or 'chromium'")
 
         image_rel: str | None = None
         if write_images:
@@ -641,6 +710,8 @@ def mint_fixture(
             "domain": entry.domain,
             "text": entry.text,
             "license": "CC0-1.0",
+            "renderer": renderer_label,
+            "typeset_math": typeset_math,
         }
         if image_rel is not None:
             meta_row["image_path"] = image_rel
@@ -669,7 +740,10 @@ def mint_fixture(
     summary: dict[str, Any] = {
         "name": name,
         "license": "CC0-1.0",
-        "renderer": renderer,
+        "renderer": effective_renderer,
+        "renderer_label": renderer_label,
+        "typeset_math": typeset_math,
+        "plain_text_fallback": plain_text_fallback,
         "total": len(entries),
         "counts": {split: len(rows) for split, rows in rows_by_split.items()},
         "parquet_files": parquet_files,
@@ -745,9 +819,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="Output directory for Parquet, JSONL, and bundle.")
     parser.add_argument(
         "--renderer",
-        choices=("pillow", "chromium"),
-        default="pillow",
-        help="Image renderer (default: pillow for offline/CI; chromium for KaTeX in E2B).",
+        choices=("auto", "chromium", "pillow"),
+        default="auto",
+        help="Image renderer (default: auto = Chromium+KaTeX when available, else pillow plain-text fallback).",
+    )
+    parser.add_argument(
+        "--require-typeset",
+        action="store_true",
+        help="Fail closed unless real Chromium+KaTeX typeset math rendering is available.",
     )
     parser.add_argument("--chromium-bin", default=None, help="Path to Chromium binary (chromium mode).")
     parser.add_argument("--katex-dir", type=Path, default=None, help="Local KaTeX dist directory.")
@@ -763,6 +842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         renderer=args.renderer,
         chromium_bin=args.chromium_bin,
         katex_dir=args.katex_dir,
+        require_typeset=args.require_typeset,
         limit=args.limit,
         write_images=args.write_images,
         seal=args.seal,

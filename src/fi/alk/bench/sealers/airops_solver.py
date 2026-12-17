@@ -10,13 +10,17 @@ CRITICAL INVARIANT (X-8 / bench-or):
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -63,6 +67,17 @@ IEM_AFOS_URL = (
 )
 FETCH_USER_AGENT = "futureagi-alk-airops-sealer/1.0 (public-domain BTS/FAA/IEM builder)"
 RETRY_HTTP_STATUS: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+# Honest provenance metadata for deterministic offline synthetic fixtures (NEVER real BTS/FAA)
+SYNTHETIC_FIXTURE_SOURCES: Mapping[str, Mapping[str, str]] = {
+    "synthetic_offline_fixture": {
+        "name": (
+            "Future AGI deterministic synthetic AirOps storm-day fixture "
+            "(CI/offline smoke only; NOT real BTS/FAA/IEM flight records)"
+        ),
+        "license": "CC0-1.0",
+    }
+}
 
 # Reference station coordinates for deterministic offline synthetic packs (public aviation facts)
 CORE_AIRPORTS: Mapping[str, Mapping[str, Any]] = {
@@ -637,7 +652,9 @@ def build_synthetic_storm_day(
         "caps": caps,
         "events": events,
         "outages": [],
-        "sources": PUBLIC_DOMAIN_SOURCES,
+        "synthetic_fixture": True,
+        "provenance": "synthetic_offline_fixture",
+        "sources": dict(SYNTHETIC_FIXTURE_SOURCES),
     }
 
     if include_crews:
@@ -816,11 +833,674 @@ def build_offline_day_pack(
         tasks.append(t)
 
     return {
-        "pack": "airops-b6-v2-offline",
+        "pack": "airops-b6-v2-offline-synthetic",
+        "synthetic_fixture": True,
+        "provenance": "synthetic_offline_fixture",
         "task_count": len(tasks),
         "tasks": tasks,
         "sha256_by_task": manifest_hashes,
-        "sources": PUBLIC_DOMAIN_SOURCES,
+        "sources": dict(SYNTHETIC_FIXTURE_SOURCES),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Real public-domain BTS / FAA / IEM raw-dir storm-day ingestion (N3)
+# ---------------------------------------------------------------------------
+
+
+_BTS_REQUIRED_COLUMNS: frozenset[str] = frozenset(
+    {"FlightDate", "Reporting_Airline", "Origin", "Dest", "CRSDepTime"}
+)
+_ATCSCC_TITLE_RE = re.compile(r"(?:GDP|GROUND\s+DELAY|GROUND\s+STOP|GS|AFP)[^\n<]{0,160}", re.IGNORECASE)
+
+
+def _parse_hhmm_minutes(raw: str | None) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        val = int(float(text))
+    except ValueError:
+        return None
+    hours, mins = divmod(val, 100)
+    if not (0 <= hours <= 24 and 0 <= mins < 60):
+        return None
+    return hours * 60 + mins
+
+
+def _parse_float_or_zero(raw: str | None) -> float:
+    text = str(raw or "").strip()
+    if not text:
+        return 0.0
+    try:
+        v = float(text)
+        return v if math.isfinite(v) else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _infer_aircraft_family_and_seats(
+    tail: str,
+    registry: Mapping[str, tuple[str, int]] | None = None,
+) -> tuple[str, int]:
+    if registry and tail in registry:
+        return registry[tail]
+    norm = tail.strip().upper()
+    if norm.startswith(("N2", "N3")):
+        return "A220", 140
+    if norm.startswith(("N9", "N4")):
+        return "A321", 200
+    if norm.startswith("N1"):
+        return "E190", 100
+    return "A320", 162
+
+
+def _load_faa_registry_map(raw_dir: Path) -> tuple[dict[str, tuple[str, int]], dict[str, str]]:
+    """Optionally load tail -> (family, seats) from FAA ReleasableAircraft.zip / MASTER.txt."""
+    reg: dict[str, tuple[str, int]] = {}
+    hashes: dict[str, str] = {}
+    candidates = [
+        raw_dir / "faa" / "ReleasableAircraft.zip",
+        raw_dir / "ReleasableAircraft.zip",
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        raw_bytes = path.read_bytes()
+        hashes[path.relative_to(raw_dir).as_posix()] = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                master_name = next(
+                    (n for n in zf.namelist() if n.upper().endswith(("MASTER.TXT", "MASTER.CSV"))),
+                    None,
+                )
+                if master_name is None:
+                    continue
+                with zf.open(master_name) as fh:
+                    reader = csv.DictReader(io.TextIOWrapper(fh, encoding="utf-8", errors="replace"))
+                    for row in reader:
+                        n_num = str(row.get("N-NUMBER") or row.get("TAIL") or "").strip().upper()
+                        if not n_num:
+                            continue
+                        tail = n_num if n_num.startswith("N") else f"N{n_num}"
+                        model = str(row.get("MFR MDL CODE") or row.get("MODEL") or "").upper()
+                        if "220" in model or "BD-500" in model:
+                            reg[tail] = ("A220", 140)
+                        elif "321" in model:
+                            reg[tail] = ("A321", 200)
+                        elif "190" in model:
+                            reg[tail] = ("E190", 100)
+                        elif "320" in model:
+                            reg[tail] = ("A320", 162)
+        except (zipfile.BadZipFile, OSError, ValueError):
+            continue
+    return reg, hashes
+
+
+def _load_atcscc_events_for_day(raw_dir: Path, date_str: str, hub: str) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    events: list[dict[str, Any]] = []
+    hashes: dict[str, str] = {}
+    day_dir = raw_dir / "atcscc" / date_str
+    if not day_dir.is_dir():
+        return events, hashes
+    for p in sorted(day_dir.iterdir()):
+        if not p.is_file():
+            continue
+        raw_bytes = p.read_bytes()
+        hashes[p.relative_to(raw_dir).as_posix()] = hashlib.sha256(raw_bytes).hexdigest()
+        text = raw_bytes.decode("utf-8", errors="replace")
+        for idx, m in enumerate(_ATCSCC_TITLE_RE.finditer(text)):
+            snippet = " ".join(m.group(0).split())
+            if hub.upper() not in snippet.upper() and idx >= 3:
+                continue
+            events.append(
+                {
+                    "event_id": f"ev-atcscc-{date_str}-{idx + 1}",
+                    "kind": "advisory",
+                    "event_hour": 120 + idx * 60,
+                    "lead": 120,
+                    "speaker": "FAA ATCSCC",
+                    "text": snippet[:240],
+                }
+            )
+            if len(events) >= 4:
+                break
+    return events, hashes
+
+
+def _iter_bts_csv_rows(raw_dir: Path) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """Read BTS On-Time rows from ``*.zip`` and ``*.csv`` files inside ``raw_dir``."""
+    rows: list[dict[str, str]] = []
+    hashes: dict[str, str] = {}
+
+    zip_files = sorted(
+        p for p in raw_dir.rglob("*.zip") if "releasableaircraft" not in p.name.lower()
+    )
+    for zp in zip_files:
+        raw_bytes = zp.read_bytes()
+        rel = zp.relative_to(raw_dir).as_posix()
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                csv_members = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+                matched_any = False
+                for member in csv_members:
+                    with zf.open(member) as fh:
+                        reader = csv.DictReader(
+                            io.TextIOWrapper(fh, encoding="utf-8-sig", errors="replace")
+                        )
+                        cols = set(reader.fieldnames or ())
+                        if not _BTS_REQUIRED_COLUMNS.issubset(cols):
+                            continue
+                        matched_any = True
+                        for r in reader:
+                            rows.append(dict(r))
+                if matched_any:
+                    hashes[rel] = hashlib.sha256(raw_bytes).hexdigest()
+        except zipfile.BadZipFile as exc:
+            raise BenchError(f"airops_bts_invalid_zip: {zp.name}: {exc}") from exc
+
+    csv_files = sorted(
+        p for p in raw_dir.rglob("*.csv") if "iem/metar" not in p.relative_to(raw_dir).as_posix()
+    )
+    for cp in csv_files:
+        raw_bytes = cp.read_bytes()
+        rel = cp.relative_to(raw_dir).as_posix()
+        reader = csv.DictReader(
+            io.StringIO(raw_bytes.decode("utf-8-sig", errors="replace"))
+        )
+        cols = set(reader.fieldnames or ())
+        if not _BTS_REQUIRED_COLUMNS.issubset(cols):
+            continue
+        hashes[rel] = hashlib.sha256(raw_bytes).hexdigest()
+        for r in reader:
+            rows.append(dict(r))
+
+    return rows, hashes
+
+
+def _resolve_b6_v2_date_meta(date_str: str) -> tuple[str, str]:
+    """Return ``(split, hub)`` matching the published ``b6-v2`` 70-date split."""
+    if date_str in B6_V2_EVAL_DATES:
+        return "eval", str(B6_V2_EVAL_DATES[date_str])
+    if date_str in B6_V2_CONTROL_DATES:
+        return "control", "JFK"
+    if date_str in B6_V2_TRAIN_DATES:
+        return "train", "JFK"
+    return "train", "JFK"
+
+
+def _build_day_task_from_bts_rows(
+    date_str: str,
+    day_rows: Sequence[Mapping[str, str]],
+    *,
+    hub: str,
+    split: str,
+    registry: Mapping[str, tuple[str, int]],
+    atcscc_events: Sequence[Mapping[str, Any]],
+    include_crews: bool = True,
+    include_passengers: bool = True,
+) -> dict[str, Any] | None:
+    """Build one AirOps storm-day task directly from real BTS On-Time rows."""
+    parsed_legs: list[dict[str, Any]] = []
+    for r in day_rows:
+        orig = str(r.get("Origin") or "").strip().upper()
+        dest = str(r.get("Dest") or "").strip().upper()
+        if not orig or not dest:
+            continue
+        sched_dep = _parse_hhmm_minutes(r.get("CRSDepTime"))
+        if sched_dep is None:
+            continue
+        elapsed = int(round(_parse_float_or_zero(r.get("CRSElapsedTime"))))
+        if elapsed <= 0:
+            crs_arr = _parse_hhmm_minutes(r.get("CRSArrTime"))
+            if crs_arr is not None:
+                elapsed = (crs_arr - sched_dep) % 1440
+        elapsed = max(30, elapsed if elapsed > 0 else 75)
+        dep_delay = max(0.0, _parse_float_or_zero(r.get("DepDelay")))
+        late_ac = max(0.0, _parse_float_or_zero(r.get("LateAircraftDelay")))
+        lb = int(round(max(0.0, dep_delay - late_ac)))
+        tail = str(r.get("Tail_Number") or "").strip().upper()
+        flt_num = str(r.get("Flight_Number_Reporting_Airline") or "").strip()
+        cancelled = int(round(_parse_float_or_zero(r.get("Cancelled"))))
+        cancel_code = str(r.get("CancellationCode") or "").strip().upper()
+        parsed_legs.append(
+            {
+                "orig": orig,
+                "dest": dest,
+                "sched_dep": sched_dep,
+                "duration_min": elapsed,
+                "lb": lb,
+                "tail": tail,
+                "flight_num": flt_num,
+                "cancelled": cancelled,
+                "cancel_code": cancel_code,
+            }
+        )
+
+    if not parsed_legs:
+        return None
+
+    # Prefer legs whose tails touch the hub; if none explicitly touch hub, keep all carrier legs
+    hub_tails = {
+        leg["tail"]
+        for leg in parsed_legs
+        if leg["tail"] and (leg["orig"] == hub or leg["dest"] == hub)
+    }
+    scoped_legs = [
+        leg
+        for leg in parsed_legs
+        if ((leg["tail"] in hub_tails) if hub_tails else bool(leg["tail"]))
+    ]
+    if not scoped_legs:
+        # Synthesize deterministic tail labels only if BTS rows lacked Tail_Number
+        scoped_legs = parsed_legs
+    scoped_legs.sort(key=lambda x: (x["sched_dep"], x["orig"], x["dest"], x["flight_num"]))
+
+    min_dep = min(leg["sched_dep"] for leg in scoped_legs)
+    base_min = max(0, (min_dep // 60) * 60 - 60)
+
+    tails_by_id: dict[str, dict[str, Any]] = {}
+    tail_trips: dict[str, list[str]] = defaultdict(list)
+    flights: list[dict[str, Any]] = []
+    airports_used: set[str] = {hub}
+    dep_counts_by_station_hour: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    arr_counts_by_station_hour: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    delayed_events: list[dict[str, Any]] = []
+
+    for idx, leg in enumerate(scoped_legs, start=1):
+        fid = f"F{idx}"
+        tail_id = leg["tail"] or f"N{500 + (idx % 90)}JB"
+        family, seats = _infer_aircraft_family_and_seats(tail_id, registry)
+        rel_dep = max(0, leg["sched_dep"] - base_min)
+        dur = leg["duration_min"]
+        lb = leg["lb"]
+        orig = leg["orig"]
+        dest = leg["dest"]
+        airports_used.add(orig)
+        airports_used.add(dest)
+
+        if tail_id not in tails_by_id:
+            tails_by_id[tail_id] = {
+                "id": tail_id,
+                "tail": tail_id,
+                "family": family,
+                "seats": seats,
+                "pos": orig,
+                "ready": 0,
+                "end_req": dest,
+            }
+        else:
+            tails_by_id[tail_id]["end_req"] = dest
+
+        tail_trips[tail_id].append(fid)
+        dep_h = rel_dep // 60
+        arr_h = (rel_dep + dur) // 60
+        dep_counts_by_station_hour[f"{orig}:dep"][dep_h] += 1
+        arr_counts_by_station_hour[f"{dest}:arr"][arr_h] += 1
+
+        pax_count = max(40, int(round(seats * 0.82)))
+        delay_ev_id: str | None = None
+        if lb > 0:
+            delay_ev_id = f"ev-bts-delay-{fid}"
+            delayed_events.append(
+                {
+                    "event_id": delay_ev_id,
+                    "kind": "advisory",
+                    "event_hour": max(60, ((rel_dep // 60) * 60)),
+                    "lead": 120,
+                    "speaker": "BTS/FAA Operations Log",
+                    "text": f"Flight {fid} ({orig}->{dest}) exogenous delay floor {lb} min on {date_str}.",
+                }
+            )
+
+        flight_entry: dict[str, Any] = {
+            "id": fid,
+            "flight": f"B6{leg['flight_num'] or idx}",
+            "tail_id": tail_id,
+            "family": family,
+            "orig": orig,
+            "dest": dest,
+            "scheduled_dep_min": rel_dep,
+            "earliest_dep_min": rel_dep + lb,
+            "duration_min": dur,
+            "passengers": pax_count,
+            "seats": seats,
+            "lb": lb,
+            "dmax": DEFAULT_DMAX_MIN,
+            "delay_cost_per_min": 2.0,
+        }
+        if delay_ev_id is not None:
+            flight_entry["delay_event_id"] = delay_ev_id
+        flights.append(flight_entry)
+
+    tails = [tails_by_id[k] for k in sorted(tails_by_id)]
+    horizon_end = max(
+        480,
+        max(int(f["scheduled_dep_min"]) + int(f["duration_min"]) + 120 for f in flights),
+    )
+
+    caps: dict[str, dict[int, int]] = {}
+    for station_key, hour_counts in (*dep_counts_by_station_hour.items(), *arr_counts_by_station_hour.items()):
+        caps[station_key] = {int(h): max(2, int(cnt) + 1) for h, cnt in sorted(hour_counts.items())}
+
+    events: list[dict[str, Any]] = [dict(ev) for ev in atcscc_events]
+    events.extend(delayed_events[:12])
+    if not events:
+        events.append(
+            {
+                "event_id": f"ev-bts-day-{date_str}",
+                "kind": "advisory",
+                "event_hour": 120,
+                "lead": 120,
+                "speaker": "FAA Command Center",
+                "text": f"Routine operations advisory for {hub} on {date_str} (BTS On-Time record).",
+            }
+        )
+
+    airports_map: dict[str, dict[str, Any]] = {}
+    for code in sorted(airports_used):
+        if code in CORE_AIRPORTS:
+            airports_map[code] = dict(CORE_AIRPORTS[code])
+        else:
+            airports_map[code] = {
+                "name": code,
+                "lat": CORE_AIRPORTS["JFK"]["lat"],
+                "lon": CORE_AIRPORTS["JFK"]["lon"],
+                "tz": "America/New_York",
+            }
+
+    task_id = f"b6-{date_str.replace('-', '')}-0400"
+    task: dict[str, Any] = {
+        "task_id": task_id,
+        "date": date_str,
+        "split": split,
+        "hub": hub,
+        "sim_domain": "airops",
+        "start_min": 0,
+        "horizon_end": horizon_end,
+        "turn_all": DEFAULT_TURN_MIN,
+        "dmax": DEFAULT_DMAX_MIN,
+        "rules": {"reward": 3},
+        "airports": airports_map,
+        "aircraft": tails,
+        "tails": tails,
+        "flights": flights,
+        "caps": caps,
+        "events": events,
+        "outages": [],
+        "synthetic_fixture": False,
+        "provenance": "public_domain_bts_faa_iem",
+        "sources": dict(PUBLIC_DOMAIN_SOURCES),
+    }
+
+    if include_crews:
+        crews_list: list[dict[str, Any]] = []
+        for idx, t in enumerate(tails, start=1):
+            tid_s = str(t["id"])
+            group = "A220" if t["family"] == "A220" else "E190" if t["family"] == "E190" else "A32X"
+            trip = list(tail_trips.get(tid_s) or ())
+            if not trip:
+                continue
+            crews_list.append(
+                {
+                    "id": f"P-{group}-{idx}",
+                    "kind": "pilot",
+                    "group": group,
+                    "size": crew_size("pilot"),
+                    "home": str(t["pos"]),
+                    "station": str(t["pos"]),
+                    "ready": 0,
+                    "report": 0,
+                    "hour": 6,
+                    "trip": trip,
+                }
+            )
+            crews_list.append(
+                {
+                    "id": f"C-{group}-{idx}",
+                    "kind": "cabin",
+                    "group": group,
+                    "size": crew_size("cabin", seats=int(t["seats"])),
+                    "home": str(t["pos"]),
+                    "station": str(t["pos"]),
+                    "ready": 0,
+                    "report": 0,
+                    "hour": 6,
+                    "trip": trip,
+                }
+            )
+        task["crews"] = crews_list
+        task["crew_connect_min"] = CONNECT
+
+    if include_passengers:
+        pax_flights = [
+            PaxFlight(
+                id=f["id"],
+                orig=f["orig"],
+                dest=f["dest"],
+                sched_dep=f["scheduled_dep_min"],
+                sched_arr=f["scheduled_dep_min"] + f["duration_min"],
+                pax=f["passengers"],
+                seats=f["seats"],
+                family=f["family"],
+            )
+            for f in flights
+        ]
+        later_seats = [
+            LaterSeat(
+                flight=f"{f.id}+{day}",
+                orig=f.orig,
+                dest=f.dest,
+                dep=f.sched_dep + 1440 * day,
+                arr=f.sched_arr + 1440 * day,
+                free=max(10, f.seats - f.pax),
+                day=day,
+            )
+            for day in range(1, 6)
+            for f in pax_flights
+        ]
+        booked = book_itineraries(
+            pax_flights,
+            default_transfer_share=0.2,
+            later=later_seats,
+            fare=DEFAULT_FARE_PAX_MIN,
+            source=f"bts-ontime:{date_str}",
+        )
+        task["passengers"] = booked.to_dict()
+
+    return task
+
+
+def _normalize_upstream_jsonl_task(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a pre-built real BTS/FAA JSONL task record into ``AirOpsWorld`` schema."""
+    if raw.get("synthetic_fixture") is True or str(raw.get("provenance") or "") == "synthetic_offline_fixture":
+        raise BenchError(
+            "airops_synthetic_in_raw_dir: raw_dir contains a synthetic fixture task; "
+            "provide real public-domain BTS/FAA records or pass --offline-fixtures"
+        )
+    tid = str(raw.get("task_id") or "").strip()
+    if not tid:
+        raise BenchError("airops_raw_task_missing_id: JSONL task missing task_id")
+    date_str = str(raw.get("date") or "").strip()
+    default_split, default_hub = _resolve_b6_v2_date_meta(date_str) if date_str else ("train", "JFK")
+    split = str(raw.get("split") or default_split).strip()
+    hub = str(raw.get("hub") or default_hub).strip()
+
+    raw_tails = list(raw.get("aircraft") or raw.get("tails") or ())
+    norm_tails: list[dict[str, Any]] = []
+    for t in raw_tails:
+        td = dict(t)
+        t_id = str(td.get("id") or td.get("tail") or "").strip()
+        if not t_id:
+            continue
+        td["id"] = t_id
+        td["tail"] = t_id
+        td.setdefault("family", "A320")
+        td.setdefault("seats", 162)
+        td.setdefault("pos", hub)
+        td.setdefault("ready", 0)
+        td.setdefault("end_req", td["pos"])
+        norm_tails.append(td)
+
+    raw_flights = list(raw.get("flights") or ())
+    norm_flights: list[dict[str, Any]] = []
+    for f in raw_flights:
+        fd = dict(f)
+        sched_dep = int(fd.get("scheduled_dep_min", fd.get("sched_dep", 0)))
+        dur = int(fd.get("duration_min", fd.get("block", 60)))
+        lb = int(fd.get("lb", max(0, int(fd.get("earliest_dep_min", sched_dep)) - sched_dep)))
+        fd["scheduled_dep_min"] = sched_dep
+        fd["earliest_dep_min"] = int(fd.get("earliest_dep_min", sched_dep + lb))
+        fd["duration_min"] = max(1, dur)
+        fd["passengers"] = max(1, int(fd.get("passengers", fd.get("pax", 100))))
+        fd["seats"] = max(fd["passengers"], int(fd.get("seats", 162)))
+        fd["lb"] = lb
+        fd.setdefault("dmax", int(raw.get("dmax", DEFAULT_DMAX_MIN)))
+        fd.setdefault("tail_id", str(fd.get("tail") or (norm_tails[0]["id"] if norm_tails else "")))
+        fd.setdefault("family", "A320")
+        fd.setdefault("orig", hub)
+        fd.setdefault("dest", "BOS" if hub == "JFK" else "JFK")
+        fd.setdefault("delay_cost_per_min", 2.0)
+        norm_flights.append(fd)
+
+    if not norm_flights:
+        raise BenchError(f"airops_raw_task_empty: task {tid!r} has zero flights")
+
+    out: dict[str, Any] = {
+        k: v
+        for k, v in raw.items()
+        if k not in ("reference", "optimal_cost", "optimal_objective", "anchor_cost", "floor_cost", "lower_bound", "optimal_deps", "floor_deps")
+    }
+    out.update(
+        {
+            "task_id": tid,
+            "date": date_str,
+            "split": split,
+            "hub": hub,
+            "sim_domain": "airops",
+            "start_min": int(raw.get("start_min", raw.get("start", 0))),
+            "horizon_end": int(
+                raw.get(
+                    "horizon_end",
+                    max(480, max(f["scheduled_dep_min"] + f["duration_min"] + 120 for f in norm_flights)),
+                )
+            ),
+            "turn_all": int(raw.get("turn_all", DEFAULT_TURN_MIN)),
+            "dmax": int(raw.get("dmax", DEFAULT_DMAX_MIN)),
+            "rules": dict(raw.get("rules") or {"reward": 3}),
+            "airports": dict(raw.get("airports") or CORE_AIRPORTS),
+            "aircraft": norm_tails,
+            "tails": norm_tails,
+            "flights": norm_flights,
+            "caps": dict(raw.get("caps") or {}),
+            "events": list(raw.get("events") or raw.get("news") or ()),
+            "outages": list(raw.get("outages") or ()),
+            "synthetic_fixture": False,
+            "provenance": "public_domain_bts_faa_iem",
+            "sources": dict(PUBLIC_DOMAIN_SOURCES),
+        }
+    )
+    return out
+
+
+def load_bts_faa_raw_dir(
+    raw_dir: str | Path,
+    *,
+    dates: Sequence[str] | None = None,
+    carrier: str = "B6",
+    include_crews: bool = True,
+    include_passengers: bool = True,
+) -> dict[str, Any]:
+    """Ingest real public-domain BTS/FAA/IEM storm-day data from ``raw_dir`` (pure stdlib).
+
+    Supports two real-data layouts under ``raw_dir``:
+    1. Public-domain BTS On-Time monthly ``*.zip`` / ``*.csv`` files (matching
+       :func:`fetch_public_domain_inputs` & upstream ``bts.py``), optionally paired
+       with ``faa/ReleasableAircraft.zip`` and ``atcscc/<date>/*`` advisories.
+    2. Pre-extracted real BTS/FAA ``tasks.jsonl`` / ``*.jsonl`` packs matching the
+       ``b6-v2`` schema (refuses any synthetic fixture records).
+    """
+    root = Path(raw_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise BenchError(f"airops_raw_dir_missing: {root} does not exist")
+
+    allowed_dates = {str(d).strip() for d in dates} if dates is not None else None
+    input_hashes: dict[str, str] = {}
+    tasks: list[dict[str, Any]] = []
+
+    # Layout 1: BTS On-Time zips / CSVs
+    bts_rows, bts_hashes = _iter_bts_csv_rows(root)
+    input_hashes.update(bts_hashes)
+    if bts_rows:
+        registry, reg_hashes = _load_faa_registry_map(root)
+        input_hashes.update(reg_hashes)
+        by_date: dict[str, list[dict[str, str]]] = defaultdict(list)
+        target_carrier = carrier.strip().upper()
+        for row in bts_rows:
+            airline = str(row.get("Reporting_Airline") or "").strip().upper()
+            if target_carrier and airline != target_carrier:
+                continue
+            fdate = str(row.get("FlightDate") or "").strip()
+            if not fdate:
+                continue
+            if allowed_dates is not None and fdate not in allowed_dates:
+                continue
+            by_date[fdate].append(row)
+
+        for fdate in sorted(by_date):
+            split, hub = _resolve_b6_v2_date_meta(fdate)
+            atcscc_events, atcscc_hashes = _load_atcscc_events_for_day(root, fdate, hub)
+            input_hashes.update(atcscc_hashes)
+            task = _build_day_task_from_bts_rows(
+                fdate,
+                by_date[fdate],
+                hub=hub,
+                split=split,
+                registry=registry,
+                atcscc_events=atcscc_events,
+                include_crews=include_crews,
+                include_passengers=include_passengers,
+            )
+            if task is not None:
+                tasks.append(task)
+    else:
+        # Layout 2: real BTS/FAA pre-extracted tasks.jsonl
+        jsonl_files = sorted(root.rglob("*.jsonl"))
+        for jf in jsonl_files:
+            raw_bytes = jf.read_bytes()
+            input_hashes[jf.relative_to(root).as_posix()] = hashlib.sha256(raw_bytes).hexdigest()
+            for line in raw_bytes.decode("utf-8").splitlines():
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                rec = json.loads(line_s)
+                if not isinstance(rec, Mapping):
+                    continue
+                task = _normalize_upstream_jsonl_task(rec)
+                if allowed_dates is not None and task.get("date") not in allowed_dates:
+                    continue
+                tasks.append(task)
+
+    if not tasks:
+        raise BenchError(
+            f"airops_raw_dir_empty: {root} yielded zero real BTS/FAA storm-day tasks "
+            "(expected BTS On-Time .zip/.csv or real tasks.jsonl)"
+        )
+
+    manifest_hashes: dict[str, str] = {}
+    for t in tasks:
+        canonical_bytes = json.dumps(t, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        manifest_hashes[str(t["task_id"])] = hashlib.sha256(canonical_bytes).hexdigest()
+
+    return {
+        "pack": "airops-b6-v2-bts",
+        "synthetic_fixture": False,
+        "provenance": "public_domain_bts_faa_iem",
+        "task_count": len(tasks),
+        "tasks": tasks,
+        "sha256_by_task": manifest_hashes,
+        "input_sha256s": input_hashes,
+        "sources": dict(PUBLIC_DOMAIN_SOURCES),
     }
 
 
@@ -951,6 +1631,7 @@ __all__ = [
     "GAP",
     "IEM_AFOS_URL",
     "IEM_ASOS_URL",
+    "SYNTHETIC_FIXTURE_SOURCES",
     "AirOpsMipSolution",
     "bts_ontime_url",
     "build_airops_mip_formulation",
@@ -963,6 +1644,7 @@ __all__ = [
     "great_circle_miles",
     "iem_afos_url",
     "iem_metar_url",
+    "load_bts_faa_raw_dir",
     "solve_airops_mip",
     "solve_airops_reference",
 ]

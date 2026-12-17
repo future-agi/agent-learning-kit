@@ -3052,8 +3052,8 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                 "Multi-step retrosynthesis route planning against a frozen dual "
                 "reaction library with strict per-task train-reaction masking."
             ),
-            upstream="huggingface.co/datasets/LiteFold/RetroEnv-Curated",
-            upstream_url="https://huggingface.co/datasets/LiteFold/RetroEnv-Curated",
+            upstream="huggingface.co/datasets/LiteFold/RetroEnv",
+            upstream_url="https://huggingface.co/datasets/LiteFold/RetroEnv",
             license="CC-BY-4.0",
             default_revision="v1.0.0",
             latest_revision="v1.0.0",
@@ -3069,14 +3069,14 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             grader_label="RetroEnv Route Verifier",
             metric_name="pass@1",
             default_repeats=1,
-            upstream_total_tasks=13800,
-            default_splits=BenchmarkSplits(train=13200, test=600),
+            upstream_total_tasks=78505,
+            default_splits=BenchmarkSplits(train=75224, validation=1079, test=2202),
             access_status="coming_soon",
             access_label="Coming soon · CC-BY-4.0",
             access_note=(
-                "Retrosynthesis runner wired with 3 reference tasks; full 13,800-task "
-                "CC-BY-4.0 curated pack (13,200 train / 600 eval: val150+core150+heldout300) "
-                "requires a sealed release bundle on disk."
+                "Retrosynthesis runner supports full sealed LiteFold/RetroEnv releases "
+                "(78,505 tasks: 75,224 train / 1,079 validation / 2,202 test; CC-BY-4.0, "
+                "RDKit required); load a sealed release bundle on disk to serve the full pack."
             ),
             default_runtime_config={"max_turns": 32, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 32, "timeout_seconds": 120},
@@ -3133,9 +3133,10 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             access_status="coming_soon",
             access_label="Coming soon · CC-BY-SA-4.0",
             access_note=(
-                "Discrete-event runner wired with 3 reference tasks; full 1,100-task "
-                "PortSimEnv dock-v1 pack (1,050 train / 50 eval; CC-BY-SA-4.0 Barcelona call data) "
-                "requires a sealed release bundle on disk."
+                "Discrete-event PortSim runner loads sealed Port de Barcelona weekly berth packs "
+                "with verifier-side CP-SAT reference optima (CC-BY-SA-4.0); full upstream "
+                "PortSimEnv dock-v1 pack is 1,100 tasks (1,050 train / 50 eval). Load a sealed "
+                "release bundle on disk."
             ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
@@ -3190,9 +3191,9 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             access_status="coming_soon",
             access_label="Coming soon · Apache-2.0",
             access_note=(
-                "Discrete-event runner wired with 2 reference tasks; full 70-task "
-                "AirOpsEnv b6-v2 pack (44 train / 26 eval+control) requires a sealed "
-                "release bundle on disk."
+                "Discrete-event AirOps runner loads sealed b6-v2 storm-day packs (70 days: "
+                "44 train / 26 eval+control) ingested from public-domain BTS/FAA/IEM data with "
+                "verifier-side HiGHS MIP reference optima. Load a sealed release bundle on disk."
             ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},

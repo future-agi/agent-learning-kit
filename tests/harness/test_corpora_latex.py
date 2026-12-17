@@ -583,3 +583,46 @@ def test_p2_l_latex_ocr_adapter_enforces_byo_only_even_with_custom_license() -> 
     fixture_adapter.validate_hosted_allowed(hosted=True)
     validate_license(fixture_adapter.license(), hosted=True)
 
+
+def test_mint_latex_fixture_auto_renderer_prefers_chromium_katex_and_flags_pillow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N9: auto renderer picks Chromium+KaTeX when available, flags pillow plain-text fallback, and fails closed under require_typeset."""
+    minter = _load_minter_module()
+
+    # 1. Explicit pillow fallback is clearly flagged as non-typeset
+    pil_summary = minter.mint_fixture(tmp_path / "pil_out", renderer="pillow", limit=4)
+    assert pil_summary["renderer"] == "pillow"
+    assert pil_summary["renderer_label"] == "pillow_plain_text_fallback"
+    assert pil_summary["typeset_math"] is False
+    assert pil_summary["plain_text_fallback"] is True
+
+    # 2. Without Chromium/KaTeX, require_typeset=True fails closed
+    monkeypatch.setattr(minter, "chromium_katex_available", lambda **_kw: (None, None))
+    with pytest.raises(RuntimeError, match="latex_typeset_renderer_unavailable"):
+        minter.mint_fixture(tmp_path / "fail_out", renderer="auto", require_typeset=True, limit=4)
+
+    # 3. With Chromium + KaTeX available, renderer="auto" defaults to Chromium+KaTeX typeset math
+    fake_katex = tmp_path / "katex"
+    fake_katex.mkdir()
+    (fake_katex / "katex.min.js").write_text("// katex\n", encoding="utf-8")
+    (fake_katex / "katex.min.css").write_text("/* katex */\n", encoding="utf-8")
+    chromium_calls: list[str] = []
+
+    def _fake_chromium_render(latex: str, **kwargs: Any) -> bytes:
+        chromium_calls.append(latex)
+        return minter.render_expression_pillow(latex)
+
+    monkeypatch.setattr(
+        minter, "chromium_katex_available", lambda **_kw: ("/usr/local/bin/alk-chromium", fake_katex)
+    )
+    monkeypatch.setattr(minter, "render_expression_chromium", _fake_chromium_render)
+
+    auto_summary = minter.mint_fixture(tmp_path / "auto_out", renderer="auto", limit=4)
+    assert auto_summary["renderer"] == "chromium"
+    assert auto_summary["renderer_label"] == "chromium+katex"
+    assert auto_summary["typeset_math"] is True
+    assert auto_summary["plain_text_fallback"] is False
+    assert len(chromium_calls) == 4
+
+

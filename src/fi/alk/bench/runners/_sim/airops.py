@@ -244,12 +244,22 @@ def known_airops_task(
     revealed = set(revealed_event_ids)
     out = copy.deepcopy(dict(task))
     out["reference"] = {}
-    out.pop("optimal_cost", None)
-    out.pop("naive_cost", None)
-    out.pop("optimal_plan", None)
-    out.pop("unavoidable_cost", None)
-    out.pop("anchor_cost", None)
-    out.pop("floor_cost", None)
+    for _hidden in (
+        "optimal_cost",
+        "optimal_objective",
+        "naive_cost",
+        "optimal_plan",
+        "unavoidable_cost",
+        "anchor_cost",
+        "floor_cost",
+        "lower_bound",
+        "optimal_deps",
+        "floor_deps",
+        "proven_optimal",
+        "solver_reference",
+        "reference_status",
+    ):
+        out.pop(_hidden, None)
 
     out["events"] = [
         ev for ev in (out.get("events") or ()) if str(ev.get("event_id") or "") in revealed

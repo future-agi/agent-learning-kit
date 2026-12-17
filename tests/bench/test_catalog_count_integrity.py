@@ -178,18 +178,22 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert portsim.category == "operations"
     assert portsim.license == "CC-BY-SA-4.0"
     assert "CC-BY-SA-4.0" in portsim.access_label
+    assert "3 reference tasks" not in portsim.access_note
 
     airops = get_public_benchmark("airops")
     assert airops.upstream == "huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv"
     assert airops.upstream_total_tasks == 70
     assert airops.default_splits == BenchmarkSplits(train=44, test=26)
+    assert "2 reference tasks" not in airops.access_note
 
     retro = get_public_benchmark("retro-env")
-    assert retro.upstream == "huggingface.co/datasets/LiteFold/RetroEnv-Curated"
-    assert retro.upstream_total_tasks == 13800
-    assert retro.default_splits == BenchmarkSplits(train=13200, test=600)
+    assert retro.upstream == "huggingface.co/datasets/LiteFold/RetroEnv"
+    assert retro.upstream_total_tasks == 78505
+    assert retro.default_splits == BenchmarkSplits(train=75224, validation=1079, test=2202)
     assert retro.license == "CC-BY-4.0"
     assert "CC-BY-4.0" in retro.access_label
+    assert "3 reference tasks" not in retro.access_note
+    assert "13,800" not in retro.access_note
 
     smol = get_public_benchmark("smoldataenvs")
     assert smol.upstream == "huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train"

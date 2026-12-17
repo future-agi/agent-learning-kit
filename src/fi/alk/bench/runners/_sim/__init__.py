@@ -11,6 +11,7 @@ from .airops import (
     LOOK,
     STEP,
     AirOpsWorld,
+    airops_reward,
     known_airops_task,
 )
 from .clock import (
@@ -180,6 +181,7 @@ __all__ = [
     "PortSimWorld",
     "ShippingLineState",
     "Watch",
+    "airops_reward",
     "anchor_wait_cost",
     "apply_known_wind",
     "audit_watch_log",

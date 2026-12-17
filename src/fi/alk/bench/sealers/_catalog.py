@@ -232,8 +232,10 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         reward_unit="cer",
         cost_mode="add",
         reward_shape="graded_cer",
+        # Upstream sarvamai/indic-ocr-bench publishes 6,908 test + 1,173 small
+        # (mapped to validation by SarvamOcrAdapter) = 8,081 total evaluation rows.
         upstream_total_tasks=8_081,
-        upstream_splits={"train": 0, "validation": 0, "test": 8_081},
+        upstream_splits={"train": 0, "validation": 1_173, "test": 6_908},
         offline_self_contained=False,
         require_upstream_license=True,
         upstream_source="huggingface.co/datasets/sarvamai/indic-ocr-bench",
@@ -267,7 +269,8 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         commercial_use=True,
         hosted_allowed=True,
         attribution=(
-            "LiteFold/RetroEnv-Curated (CC BY 4.0) derived from PaRoutes v2 "
+            "LiteFold/RetroEnv (CC BY 4.0; full 78,505-task release: 75,224 train / "
+            "1,079 validation / 2,202 test) derived from PaRoutes v2 "
             "(CC BY 4.0, Zenodo 7341155) and Lowe's USPTO reactions (CC0-1.0); "
             "stock identifiers do not guarantee commercial availability"
         ),
@@ -280,10 +283,10 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         reward_unit="route_score",
         cost_mode="add",
         reward_shape="graded",
-        upstream_total_tasks=13_800,
-        upstream_splits={"train": 13_200, "validation": 150, "test": 450},
+        upstream_total_tasks=78_505,
+        upstream_splits={"train": 75_224, "validation": 1_079, "test": 2_202},
         offline_self_contained=False,
-        upstream_source="huggingface.co/datasets/LiteFold/RetroEnv-Curated",
+        upstream_source="huggingface.co/datasets/LiteFold/RetroEnv",
     ),
     BundleSpec(
         name="scott_wu_math",
@@ -412,7 +415,7 @@ _ALL_SPECS: tuple[BundleSpec, ...] = (
         reward_shape="exp_gap",
         upstream_total_tasks=70,
         upstream_splits={"train": 44, "validation": 0, "test": 26},
-        offline_self_contained=True,
+        offline_self_contained=False,
         upstream_source="huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
     ),
     BundleSpec(
@@ -1052,6 +1055,7 @@ def _seal_indexed_corpus_bundle(
     sealed_at: str,
     offline_fixture_used: bool = False,
     upstream_license_text: str | None = None,
+    extra_metadata: Mapping[str, Any] | None = None,
 ) -> SealedBundleRecord:
     """Index Parquet ``source_root`` with ``adapter`` and seal into uniform ``dist/<bundle>/``."""
     with tempfile.TemporaryDirectory(prefix=f"alk-index-{spec.name}-") as td:
@@ -1103,6 +1107,7 @@ def _seal_indexed_corpus_bundle(
                 "alk_commit": alk_commit,
                 "sealed_at": sealed_at,
                 "offline_fixture_used": bool(offline_fixture_used),
+                **(dict(extra_metadata) if extra_metadata else {}),
             },
         )
         roster = CorpusRoster(
@@ -1477,7 +1482,6 @@ def _seal_latex_ocr_fixture(
     alk_commit: str,
     sealed_at: str,
 ) -> SealedBundleRecord:
-    del offline_fixtures
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -1495,6 +1499,8 @@ def _seal_latex_ocr_fixture(
             hosted=hosted,
             alk_commit=alk_commit,
             sealed_at=sealed_at,
+            offline_fixture_used=False,
+            extra_metadata={"latex_renderer": "prebuilt_raw_dir", "typeset_math": True},
         )
 
     repo_root = _repo_root()
@@ -1502,6 +1508,10 @@ def _seal_latex_ocr_fixture(
 
     with tempfile.TemporaryDirectory(prefix="alk-mint-latex-") as td:
         tmp_out = Path(td)
+        used_plain_text_fallback = False
+        renderer_label = "chromium+katex"
+        typeset_math = True
+
         if mint_script is not None and mint_script.is_file():
             mod_spec = importlib.util.spec_from_file_location("_alk_mint_latex_fixture", mint_script)
             if mod_spec is None or mod_spec.loader is None:
@@ -1509,9 +1519,50 @@ def _seal_latex_ocr_fixture(
             mod = importlib.util.module_from_spec(mod_spec)
             sys.modules[mod_spec.name] = mod
             mod_spec.loader.exec_module(mod)
-            mod.mint_fixture(tmp_out, renderer="pillow", seal=False)
+
+            chromium_bin, katex_dir = mod.chromium_katex_available()
+            if chromium_bin is not None and katex_dir is not None:
+                mint_summary = mod.mint_fixture(
+                    tmp_out,
+                    renderer="chromium",
+                    chromium_bin=chromium_bin,
+                    katex_dir=katex_dir,
+                    require_typeset=True,
+                    seal=False,
+                )
+                typeset_math = bool(mint_summary.get("typeset_math", True))
+                used_plain_text_fallback = not typeset_math
+                renderer_label = str(mint_summary.get("renderer_label") or "chromium+katex")
+            else:
+                if hosted and not offline_fixtures:
+                    raise BenchError(
+                        "sealer_latex_typeset_unavailable: hosted latex_ocr_fixture sealing requires "
+                        "Chromium and local KaTeX (ALK_CHROMIUM_BIN / ALK_KATEX_DIR or /opt/katex) "
+                        "to render real typeset math rather than raw LaTeX source text. "
+                        "Pass --raw-dir with pre-rendered Parquet or --offline-fixtures for "
+                        "PIL plain-text fallback."
+                    )
+                mint_summary = mod.mint_fixture(
+                    tmp_out,
+                    renderer="pillow",
+                    require_typeset=False,
+                    seal=False,
+                )
+                typeset_math = False
+                used_plain_text_fallback = True
+                renderer_label = str(
+                    mint_summary.get("renderer_label") or "pillow_plain_text_fallback"
+                )
             parquet_dir = tmp_out / "parquet"
         else:
+            if hosted and not offline_fixtures:
+                raise BenchError(
+                    "sealer_latex_typeset_unavailable: scripts/mint_latex_fixture.py not found; "
+                    "pass --raw-dir with pre-rendered Parquet or --offline-fixtures."
+                )
+            used_plain_text_fallback = True
+            typeset_math = False
+            renderer_label = "pillow_plain_text_fallback"
             parquet_dir = tmp_out / "parquet"
             parquet_dir.mkdir(parents=True, exist_ok=True)
             rows = [
@@ -1544,6 +1595,12 @@ def _seal_latex_ocr_fixture(
             hosted=hosted,
             alk_commit=alk_commit,
             sealed_at=sealed_at,
+            offline_fixture_used=used_plain_text_fallback,
+            extra_metadata={
+                "latex_renderer": renderer_label,
+                "typeset_math": typeset_math,
+                "plain_text_fallback": used_plain_text_fallback,
+            },
         )
 
 
@@ -1557,28 +1614,121 @@ def _seal_airops_bts(
     alk_commit: str,
     sealed_at: str,
 ) -> SealedBundleRecord:
-    del raw_dir, offline_fixtures
-    from ..runners.discrete_event import DiscreteEventOpsRunner
-    from .airops_solver import PUBLIC_DOMAIN_SOURCES, build_offline_day_pack
+    from ..runners.discrete_event import (
+        DiscreteEventOpsRunner,
+        airops_pack_entry_to_task_pair,
+    )
+    from .airops_solver import (
+        PUBLIC_DOMAIN_SOURCES,
+        SYNTHETIC_FIXTURE_SOURCES,
+        build_offline_day_pack,
+        load_bts_faa_raw_dir,
+        solve_airops_reference,
+    )
 
     lic = _enforce_hosted_gate(spec, hosted=hosted)
-    pack = build_offline_day_pack(include_train=True)
-    tasks = list(pack["tasks"])
-    train_ids = [t["task_id"] for t in tasks if t["split"] == "train"]
-    test_ids = [t["task_id"] for t in tasks if t["split"] != "train"]
+    _require_valid_raw_dir(spec, raw_dir)
 
-    runner = DiscreteEventOpsRunner(benchmark_id="airops")
+    if raw_dir is None:
+        if not offline_fixtures:
+            raise BenchError(
+                "sealer_raw_dir_required: airops_bts requires --raw-dir "
+                "<public-domain BTS/FAA/IEM dir> or --offline-fixtures"
+            )
+        pack = build_offline_day_pack(include_train=True)
+        is_synthetic = True
+    else:
+        pack = load_bts_faa_raw_dir(raw_dir, include_crews=True, include_passengers=True)
+        is_synthetic = bool(pack.get("synthetic_fixture", False))
+
+    raw_tasks = list(pack["tasks"])
+    task_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    public_pack_tasks: list[dict[str, Any]] = []
+    solved_count = 0
+    proven_count = 0
+    solver_name: str | None = None
+    solver_version: str | None = None
+
+    for raw_task in raw_tasks:
+        ref: dict[str, Any] | None = None
+        try:
+            ref = solve_airops_reference(raw_task)
+            solved_count += 1
+            if ref.get("proven_optimal"):
+                proven_count += 1
+            solver_name = str(ref.get("solver") or "highs-mip")
+            solver_version = str(ref.get("highspy_version") or "unknown")
+        except BenchError as exc:
+            if not is_synthetic and hosted and not offline_fixtures:
+                raise BenchError(
+                    f"sealer_solver_required: airops_bts hosted sealing requires HiGHS "
+                    f"(bench-or extra / highspy) to compute reference optima for "
+                    f"{raw_task.get('task_id')!r}: {exc}"
+                ) from exc
+            ref = None
+
+        world_init, vf = airops_pack_entry_to_task_pair(raw_task, reference=ref)
+        task_pairs.append((world_init, vf))
+        # Public pack entry NEVER carries verifier-only optima/reference!
+        public_pack_tasks.append(world_init)
+
+    all_references_solved = bool(task_pairs) and solved_count == len(task_pairs)
+    all_proven_optimal = bool(task_pairs) and proven_count == len(task_pairs)
+    used_offline_fixture = bool(is_synthetic or not all_references_solved)
+
+    runner = DiscreteEventOpsRunner(
+        benchmark_id="airops",
+        sim_domain="airops",
+        upstream_revision="b6-v2-bts" if not is_synthetic else "b6-v2-offline-synthetic",
+        _tasks=task_pairs,
+        _source_mode="sealed_bts_faa" if not is_synthetic else "sealed_offline_synthetic",
+    )
     try:
         tools_payload = runner.list_tools()
-        runner.seal_release_bundle(bundle_dir / "shards")
+        seal_info = runner.seal_release_bundle(bundle_dir / "shards")
     finally:
         runner.close()
 
-    _write_json(bundle_dir / "shards" / "airops_day_pack.json", pack)
-    extra_attr = (
-        "## Public Domain Data Sources\n"
-        + "\n".join(f"- **{k}**: {v}" for k, v in sorted(PUBLIC_DOMAIN_SOURCES.items()))
-    )
+    split_counter = Counter(str(w.get("split") or "test") for w, _ in task_pairs)
+    norm_splits = _normalize_split_counts(split_counter)
+    test_ids = [
+        str(w["task_id"])
+        for w, _ in task_pairs
+        if str(w.get("split") or "test").strip().lower() not in ("train", "rl")
+    ]
+
+    public_pack_doc: dict[str, Any] = {
+        "pack": pack["pack"],
+        "synthetic_fixture": is_synthetic,
+        "provenance": (
+            "synthetic_offline_fixture" if is_synthetic else "public_domain_bts_faa_iem"
+        ),
+        "task_count": len(public_pack_tasks),
+        "tasks": public_pack_tasks,
+        "sha256_by_task": pack["sha256_by_task"],
+        "reference_solver": solver_name,
+        "reference_solver_version": solver_version,
+        "all_references_solved": all_references_solved,
+        "all_proven_optimal": all_proven_optimal,
+        "sources": dict(SYNTHETIC_FIXTURE_SOURCES if is_synthetic else PUBLIC_DOMAIN_SOURCES),
+    }
+    if not is_synthetic and pack.get("input_sha256s"):
+        public_pack_doc["input_sha256s"] = dict(pack["input_sha256s"])
+    _write_json(bundle_dir / "shards" / "airops_day_pack.json", public_pack_doc)
+
+    if is_synthetic:
+        extra_attr = (
+            "## Offline Synthetic Fixture Notice\n"
+            "- This bundle was sealed with `--offline-fixtures` using deterministic synthetic "
+            "storm-day tasks (`build_synthetic_storm_day`), NOT real BTS/FAA/IEM flight records. "
+            "It is rejected under strict `--hosted` verification."
+        )
+    else:
+        extra_attr = (
+            "## Public Domain Data Sources\n"
+            + "\n".join(f"- **{k}**: {v}" for k, v in sorted(PUBLIC_DOMAIN_SOURCES.items()))
+        )
+
     return _write_standard_runner_bundle(
         bundle_dir,
         spec,
@@ -1586,22 +1736,40 @@ def _seal_airops_bts(
         tools_payload=tools_payload,
         policy_payload={
             "pack": pack["pack"],
-            "sources": dict(PUBLIC_DOMAIN_SOURCES),
+            "synthetic_fixture": is_synthetic,
+            "provenance": (
+                "synthetic_offline_fixture" if is_synthetic else "public_domain_bts_faa_iem"
+            ),
+            "sources": dict(SYNTHETIC_FIXTURE_SOURCES if is_synthetic else PUBLIC_DOMAIN_SOURCES),
             "far117_crew_legality": True,
             "passenger_itineraries": True,
             "jetblue_text_redistributed": False,
+            "reference_solver": solver_name,
+            "reference_solver_version": solver_version,
+            "all_references_solved": all_references_solved,
+            "all_proven_optimal": all_proven_optimal,
+            "solved_task_count": solved_count,
+            "proven_optimal_count": proven_count,
         },
-        split_counts={"train": len(train_ids), "validation": 0, "test": len(test_ids)},
+        split_counts=norm_splits,
         blind_handles=test_ids,
         corpus_payload={
             "bundle": spec.name,
             "pack": pack["pack"],
-            "task_count": len(tasks),
+            "runner_kind": "discrete_event_ops",
+            "synthetic_fixture": is_synthetic,
+            "task_count": len(task_pairs),
+            "split_counts": norm_splits,
             "sha256_by_task": pack["sha256_by_task"],
+            "environment_release_digest": seal_info["environment_release_digest"],
+            "suite_release_digest": seal_info["suite_release_digest"],
         },
         alk_commit=alk_commit,
         sealed_at=sealed_at,
+        env_digest_override=seal_info["environment_release_digest"],
+        suite_digest_override=seal_info["suite_release_digest"],
         attribution_extra=extra_attr,
+        offline_fixture_used=used_offline_fixture,
     )
 
 
@@ -1615,13 +1783,17 @@ def _seal_portsim_barcelona(
     alk_commit: str,
     sealed_at: str,
 ) -> SealedBundleRecord:
-    from ..runners.discrete_event import DiscreteEventOpsRunner
+    from ..runners.discrete_event import (
+        DiscreteEventOpsRunner,
+        portsim_pack_entry_to_task_pair,
+    )
     from .berth_solver import (
         BARCELONA_ATTRIBUTION,
         BARCELONA_CAVEAT,
         QUAYS,
         load_barcelona_csv,
         mint_weekly_pack,
+        solve_reference,
     )
 
     lic = _enforce_hosted_gate(spec, hosted=hosted)
@@ -1656,7 +1828,13 @@ def _seal_portsim_barcelona(
             }
         )
         minted_tasks: list[dict[str, Any]] = []
+        task_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         seen_task_ids: set[str] = set()
+        solved_count = 0
+        proven_count = 0
+        solver_name: str | None = None
+        solver_version: str | None = None
+
         for quay, year, week in quay_weeks:
             task, pack_meta = mint_weekly_pack(
                 all_calls,
@@ -1664,34 +1842,80 @@ def _seal_portsim_barcelona(
                 week,
                 year=year,
                 source_sha256=combined_sha,
+                solve=False,
             )
             if not task.ships:
                 continue
             task_id = task.task_id
             if task_id in seen_task_ids:
                 task_id = f"bcn-{quay}-{year}-w{week:02d}"
+                task.task_id = task_id
             seen_task_ids.add(task_id)
+
+            ref: dict[str, Any] | None = None
+            try:
+                ref = solve_reference(task, require_optimal=bool(hosted and not offline_fixtures))
+                task.reference = ref
+                solved_count += 1
+                if ref.get("proven_optimal"):
+                    proven_count += 1
+                solver_name = str(ref.get("solver") or "ortools-cpsat")
+                solver_version = str(ref.get("ortools_version") or "unknown")
+            except BenchError as exc:
+                if hosted and not offline_fixtures:
+                    raise BenchError(
+                        f"sealer_solver_required: portsim_barcelona hosted sealing requires "
+                        f"OR-Tools CP-SAT (bench-or extra / ortools) to compute reference "
+                        f"optima for {task_id!r}: {exc}"
+                    ) from exc
+                ref = None
+
             task_dict = task.to_dict(public=True)
             task_dict["task_id"] = task_id
             meta_copy = dict(pack_meta)
             meta_copy["task_id"] = task_id
-            minted_tasks.append(
-                {
-                    "task_id": task_id,
-                    "split": task.split,
-                    "quay": task.quay,
-                    "year": year,
-                    "week": task.week,
-                    "ship_count": len(task.ships),
-                    "task": task_dict,
-                    "meta": meta_copy,
-                }
-            )
+            meta_copy["reference_solved"] = ref is not None
+            meta_copy["proven_optimal"] = bool(ref.get("proven_optimal", False)) if ref else False
+            meta_copy["solver"] = str(ref.get("solver")) if ref else None
+            if ref and ref.get("ortools_version"):
+                meta_copy["ortools_version"] = str(ref["ortools_version"])
+
+            entry = {
+                "task_id": task_id,
+                "split": task.split,
+                "quay": task.quay,
+                "year": year,
+                "week": task.week,
+                "ship_count": len(task.ships),
+                "task": task_dict,
+                "meta": meta_copy,
+            }
+            minted_tasks.append(entry)
+            task_pairs.append(portsim_pack_entry_to_task_pair(entry, reference=ref))
+
         if not minted_tasks:
             raise BenchError(
                 f"portsim_barcelona raw_dir {raw_dir} yielded zero valid weekly berth packs "
                 f"for quays {sorted(QUAYS)}"
             )
+
+        all_references_solved = solved_count == len(minted_tasks)
+        all_proven_optimal = proven_count == len(minted_tasks)
+        used_offline_fixture = not all_references_solved
+
+        runner = DiscreteEventOpsRunner(
+            benchmark_id="portsim",
+            sim_domain="portsim",
+            upstream_revision="barcelona-csv-v1",
+            _tasks=task_pairs,
+            _source_mode="sealed_barcelona_csv",
+        )
+        try:
+            tools_payload = runner.list_tools()
+            seal_info = runner.seal_release_bundle(bundle_dir / "shards")
+        finally:
+            runner.close()
+
         split_counter = Counter(str(item["split"]) for item in minted_tasks)
         norm_splits = _normalize_split_counts(split_counter)
         blind_ids = [
@@ -1705,14 +1929,13 @@ def _seal_portsim_barcelona(
                 "pack": "portsim_barcelona_csv",
                 "source_csv_count": len(csv_files),
                 "source_sha256": combined_sha,
+                "reference_solver": solver_name,
+                "reference_solver_version": solver_version,
+                "all_references_solved": all_references_solved,
+                "all_proven_optimal": all_proven_optimal,
                 "tasks": minted_tasks,
             },
         )
-        runner = DiscreteEventOpsRunner(benchmark_id="portsim")
-        try:
-            tools_payload = runner.list_tools()
-        finally:
-            runner.close()
         return _write_standard_runner_bundle(
             bundle_dir,
             spec,
@@ -1724,6 +1947,12 @@ def _seal_portsim_barcelona(
                 "offline_bundled_subset": False,
                 "source_csv_count": len(csv_files),
                 "source_sha256": combined_sha,
+                "reference_solver": solver_name,
+                "reference_solver_version": solver_version,
+                "all_references_solved": all_references_solved,
+                "all_proven_optimal": all_proven_optimal,
+                "solved_task_count": solved_count,
+                "proven_optimal_count": proven_count,
             },
             split_counts=norm_splits,
             blind_handles=blind_ids,
@@ -1731,6 +1960,8 @@ def _seal_portsim_barcelona(
                 "bundle": spec.name,
                 "runner_kind": "discrete_event_ops",
                 "split_counts": norm_splits,
+                "environment_release_digest": seal_info["environment_release_digest"],
+                "suite_release_digest": seal_info["suite_release_digest"],
                 "tasks": [
                     {
                         "task_id": item["task_id"],
@@ -1743,8 +1974,10 @@ def _seal_portsim_barcelona(
             },
             alk_commit=alk_commit,
             sealed_at=sealed_at,
+            env_digest_override=seal_info["environment_release_digest"],
+            suite_digest_override=seal_info["suite_release_digest"],
             attribution_extra=f"## Port de Barcelona Notice\n- {BARCELONA_ATTRIBUTION}\n- {BARCELONA_CAVEAT}",
-            offline_fixture_used=False,
+            offline_fixture_used=used_offline_fixture,
         )
 
     if not offline_fixtures:
@@ -1771,6 +2004,8 @@ def _seal_portsim_barcelona(
             "meteocat_redistributed": False,
             "barcelona_caveat": BARCELONA_CAVEAT,
             "offline_bundled_subset": True,
+            "all_references_solved": False,
+            "all_proven_optimal": False,
         },
         split_counts={"train": len(train_tasks), "validation": 0, "test": len(test_tasks)},
         blind_handles=[t.task_id for t in test_tasks],
@@ -3076,7 +3311,7 @@ def verify_sealed_bundle(
                     root / "shards" / "portsim_barcelona_packs.json"
                 ).is_file()
 
-                if suite_tar.is_file() and env_tar.is_file() and not has_json_pack:
+                if suite_tar.is_file() and env_tar.is_file():
                     actual_suite_tar_digest = "sha256:" + _sha256_file(suite_tar)
                     actual_env_tar_digest = "sha256:" + _sha256_file(env_tar)
                     if suite_digest != actual_suite_tar_digest:
@@ -3092,6 +3327,14 @@ def verify_sealed_bundle(
                         )
                         suite_ok = False
                     observed_splits, observed_total = _recount_tar_runner_tasks(env_tar, suite_tar)
+                    if has_json_pack:
+                        json_splits, json_total = _recount_json_runner_tasks(root)
+                        if json_total != observed_total or json_splits != observed_splits:
+                            errors.append(
+                                f"pack JSON / release tarball mismatch: json={json_total} ({json_splits}) "
+                                f"vs tar={observed_total} ({observed_splits})"
+                            )
+                            suite_ok = False
                 else:
                     suite_core_recomputed = {k: v for k, v in raw_suite.items() if k != "digest"}
                     expected_suite_digest = "sha256:" + _sha256_bytes(
@@ -3198,6 +3441,26 @@ def verify_sealed_bundle(
                     "environment/image_map.json (re-seal with --image-manifest from template certification)"
                 )
                 fixture_gate_ok = False
+        if name in ("portsim_barcelona", "airops_bts"):
+            policy_path = root / "environment" / "policy.json"
+            if policy_path.is_file():
+                try:
+                    pol = json.loads(policy_path.read_text(encoding="utf-8"))
+                    if isinstance(pol, Mapping):
+                        if pol.get("synthetic_fixture") is True:
+                            errors.append(
+                                f"synthetic_fixture_not_allowed_for_hosted: bundle {name!r} "
+                                "contains synthetic fixture data"
+                            )
+                            fixture_gate_ok = False
+                        if pol.get("all_references_solved") is not True:
+                            errors.append(
+                                f"unsolved_reference_optima_not_allowed_for_hosted: bundle {name!r} "
+                                "requires solver-computed reference optima (bench-or extra)"
+                            )
+                            fixture_gate_ok = False
+                except (OSError, ValueError):
+                    pass
     checks["offline_fixture_gate"] = fixture_gate_ok
 
     # 7. Catalog manifest cross-check

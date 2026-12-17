@@ -815,8 +815,18 @@ def mint_weekly_pack(
     split: str | None = None,
     with_cranes: bool = True,
     source_sha256: str = "",
+    solve: bool = False,
+    time_limit: float = 60.0,
+    workers: int = 8,
+    require_optimal: bool = True,
+    max_gap: float = 0.01,
 ) -> tuple[BerthTask, dict[str, Any]]:
-    """Mint a clean one-week ``BerthTask`` and derived 264h other-traffic occupancy vector."""
+    """Mint a clean one-week ``BerthTask`` and derived 264h other-traffic occupancy vector.
+
+    When ``solve=True``, also invokes :func:`solve_reference` (requiring optional
+    ``bench-or`` / ``ortools``) and populates ``task.reference`` (verifier-only; stripped
+    by ``task.to_dict(public=True)``) plus solver provenance in ``pack_meta``.
+    """
     if quay not in QUAYS:
         raise BenchError(f"unknown Barcelona quay {quay!r}; expected one of {sorted(QUAYS)}")
     q = QUAYS[quay]
@@ -946,7 +956,7 @@ def mint_weekly_pack(
         blocks=blocks,
         rules=rules,
     )
-    pack_meta = {
+    pack_meta: dict[str, Any] = {
         "task_id": task.task_id,
         "license_spdx": BARCELONA_LICENSE_SPDX,
         "attribution": BARCELONA_ATTRIBUTION,
@@ -954,7 +964,27 @@ def mint_weekly_pack(
         "source_sha256": source_sha256,
         "record_trims": trims,
         "other_traffic_occupancy": occupancy,
+        "reference_solved": False,
+        "proven_optimal": False,
+        "solver": None,
     }
+    if solve and task.ships:
+        ref = solve_reference(
+            task,
+            time_limit=time_limit,
+            workers=workers,
+            require_optimal=require_optimal,
+            max_gap=max_gap,
+        )
+        task.reference = ref
+        pack_meta.update(
+            {
+                "reference_solved": True,
+                "proven_optimal": bool(ref.get("proven_optimal", False)),
+                "solver": str(ref.get("solver") or "ortools-cpsat"),
+                "ortools_version": str(ref.get("ortools_version") or "unknown"),
+            }
+        )
     return task, pack_meta
 
 

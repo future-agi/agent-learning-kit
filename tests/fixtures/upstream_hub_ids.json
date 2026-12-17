@@ -8,10 +8,10 @@
       "excerpt": "- FineEnvs/SmolDataEnvs-harbor-train",
       "consumers": ["public_benchmarks:smoldataenvs", "harbor_suite:smoldataenvs"]
     },
-    "huggingface.co/datasets/LiteFold/RetroEnv-Curated": {
+    "huggingface.co/datasets/LiteFold/RetroEnv": {
       "source_file": "09-retroenv/project.yaml",
-      "line": 26,
-      "excerpt": "- LiteFold/RetroEnv-Curated      # the four curated splits: train, validation, test, heldout",
+      "line": 27,
+      "excerpt": "- LiteFold/RetroEnv              # the full release: tasks, known routes, stock, reaction library",
       "consumers": ["public_benchmarks:retro-env"]
     },
     "huggingface.co/datasets/FineEnvs/PortSimEnv": {

@@ -53,6 +53,7 @@ from ._sim import (
     WATCH_BULLETIN_NOTE,
     AirOpsWorld,
     PortSimWorld,
+    airops_reward,
     export_schedule_state,
     message_agent_tool_schema,
     score_for_rules,
@@ -64,6 +65,322 @@ from ._sim import (
 GRADER_KIND_SIM_SCHEDULE = "discrete_event_schedule_verifier"
 SUPPORTED_SIM_BENCHMARKS: frozenset[str] = frozenset({"portsim", "airops"})
 PASS_SCORE_THRESHOLD = 0.75
+
+PORTSIM_PACK_FILENAME = "portsim_barcelona_packs.json"
+AIROPS_PACK_FILENAME = "airops_day_pack.json"
+
+_BUILTIN_PORTSIM_IDS: frozenset[str] = frozenset(
+    {"portsim-standard-1", "portsim-closure-2", "portsim-kf"}
+)
+_BUILTIN_AIROPS_IDS: frozenset[str] = frozenset({"airops-recovery-1", "airops-kf"})
+
+FORBIDDEN_AGENT_REFERENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "reference",
+        "optimal_cost",
+        "optimal_objective",
+        "naive_cost",
+        "optimal_plan",
+        "unavoidable_cost",
+        "anchor_cost",
+        "floor_cost",
+        "lower_bound",
+        "optimal_deps",
+        "floor_deps",
+        "proven_optimal",
+        "solver_reference",
+        "reference_status",
+    }
+)
+
+
+def _normalize_ops_split(raw_split: str | None) -> tuple[str, str]:
+    """Return ``(canonical_split, source_split)`` where eval/control map to ``test``."""
+    src = str(raw_split or "test").strip().lower() or "test"
+    if src in ("train", "rl"):
+        return "train", src
+    if src in ("validation", "val", "dev"):
+        return "validation", src
+    return "test", src
+
+
+def _strip_forbidden_reference_fields(doc: dict[str, Any]) -> dict[str, Any]:
+    for forbidden in FORBIDDEN_AGENT_REFERENCE_KEYS:
+        doc.pop(forbidden, None)
+    return doc
+
+
+def portsim_pack_entry_to_task_pair(
+    entry: Mapping[str, Any],
+    *,
+    reference: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Convert a minted PortSim Barcelona weekly pack entry into ``(world_init, verifier)``."""
+    inner = entry.get("task") if isinstance(entry.get("task"), Mapping) else entry
+    meta = entry.get("meta") if isinstance(entry.get("meta"), Mapping) else {}
+
+    tid = str(entry.get("task_id") or inner.get("task_id") or "").strip()
+    if not tid:
+        raise BenchError("portsim pack entry missing non-empty task_id")
+
+    canonical_split, source_split = _normalize_ops_split(
+        str(entry.get("split") or inner.get("split") or "test")
+    )
+    rules = copy.deepcopy(dict(inner.get("rules") or {"reward": 3}))
+    if "reward" not in rules:
+        rules["reward"] = 3
+    validate_reward_version(rules)
+
+    first_section = int(inner.get("first_section", 1))
+    last_section = int(inner.get("last_section", max(first_section, 2)))
+    max_crane_cap = max(7, int(rules.get("crane_pool", 7)))
+
+    if isinstance(inner.get("berths"), list) and inner["berths"]:
+        berths = [copy.deepcopy(dict(b)) for b in inner["berths"]]
+    else:
+        berths = [
+            {"id": f"S{sec}", "section": sec, "max_cranes": max_crane_cap}
+            for sec in range(first_section, last_section + 1)
+        ]
+
+    if isinstance(inner.get("vessels"), list) and inner["vessels"]:
+        vessels = [copy.deepcopy(dict(v)) for v in inner["vessels"]]
+    else:
+        vessels = []
+        for s in inner.get("ships") or ():
+            sd = dict(s)
+            sid = sd.get("id", len(vessels))
+            arr = int(sd.get("arrival", 0))
+            handling = max(1, int(sd.get("handling", 4)))
+            vessels.append(
+                {
+                    "id": f"S{sid}",
+                    "ship_id": int(sid) if str(sid).isdigit() else len(vessels),
+                    "name": str(sd.get("name") or f"ship-{sid}"),
+                    "imo": str(sd.get("imo") or ""),
+                    "eta": arr,
+                    "scheduled_eta": arr,
+                    "duration": handling,
+                    "due": int(sd.get("due", arr + handling)),
+                    "length_m": float(sd.get("length_m", 200.0)),
+                    "sections": int(sd.get("sections", 1)),
+                    "planned_hour": sd.get("planned_hour"),
+                    "planned_section": sd.get("planned_section"),
+                    "min_cranes": int(sd.get("min_cranes") or 1),
+                    "max_cranes": int(sd.get("max_cranes") or 4),
+                    "std_cranes": int(sd.get("std_cranes") or 1),
+                    "workload": sd.get("workload"),
+                    "weight": float(sd.get("weight", 1.0)),
+                    "berth_deadline": sd.get("berth_deadline"),
+                    "deadline_penalty": float(sd.get("deadline_penalty", 0.0)),
+                }
+            )
+
+    if isinstance(inner.get("closed_blocks"), list):
+        closed_blocks = [copy.deepcopy(dict(cb)) for cb in inner["closed_blocks"]]
+    else:
+        closed_blocks = []
+        for b in inner.get("blocks") or ():
+            bd = dict(b)
+            b_first = int(bd.get("first", first_section))
+            b_last = int(bd.get("last", b_first))
+            for sec in range(b_first, b_last + 1):
+                closed_blocks.append(
+                    {
+                        "berth_id": f"S{sec}",
+                        "start": int(bd.get("start", 0)),
+                        "end": int(bd.get("end", 0)),
+                        "kind": str(bd.get("kind") or "closed"),
+                        "label": str(bd.get("label") or ""),
+                    }
+                )
+
+    horizon_end = int(
+        inner.get(
+            "horizon_end",
+            max(168, max((int(v["eta"]) + int(v["duration"]) for v in vessels), default=168)),
+        )
+    )
+
+    world_init: dict[str, Any] = {
+        "task_id": tid,
+        "split": canonical_split,
+        "source_split": source_split,
+        "sim_domain": "portsim",
+        "quay": str(entry.get("quay") or inner.get("quay") or ""),
+        "terminal": str(inner.get("terminal") or ""),
+        "first_section": first_section,
+        "last_section": last_section,
+        "section_m": float(inner.get("section_m", 42.0)),
+        "week": int(entry.get("week") or inner.get("week") or 0),
+        "week_start_utc": str(inner.get("week_start_utc") or ""),
+        "horizon_end": horizon_end,
+        "bulletin_hours": int(inner.get("bulletin_hours", 6)),
+        "rules": copy.deepcopy(rules),
+        "berths": berths,
+        "vessels": vessels,
+        "events": copy.deepcopy(list(inner.get("events") or ())),
+        "closed_blocks": closed_blocks,
+    }
+    _strip_forbidden_reference_fields(world_init)
+
+    raw_ref: Mapping[str, Any] | None = (
+        reference
+        if isinstance(reference, Mapping)
+        else (
+            entry.get("reference")
+            if isinstance(entry.get("reference"), Mapping)
+            else (
+                inner.get("reference")
+                if isinstance(inner.get("reference"), Mapping)
+                else None
+            )
+        )
+    )
+    opt_val = float(raw_ref["optimal_cost"]) if raw_ref and "optimal_cost" in raw_ref else 0.0
+    naive_val = (
+        float(raw_ref["naive_cost"])
+        if raw_ref and "naive_cost" in raw_ref
+        else opt_val + float(rules.get("gap_k", DEFAULT_GAP_K))
+    )
+    vf: dict[str, Any] = {
+        "task_id": tid,
+        "split": canonical_split,
+        "source_split": source_split,
+        "rules": copy.deepcopy(rules),
+        "optimal_objective": opt_val,
+        "optimal_cost": opt_val,
+        "naive_cost": naive_val,
+        "lower_bound": float(raw_ref["lower_bound"]) if raw_ref and "lower_bound" in raw_ref else opt_val,
+        "unavoidable_cost": float(raw_ref.get("unavoidable_cost", 0.0)) if raw_ref else 0.0,
+        "gap_k": float(rules.get("gap_k", DEFAULT_GAP_K)),
+        "proven_optimal": bool(raw_ref.get("proven_optimal", False)) if raw_ref else bool(meta.get("proven_optimal", False)),
+        "solver": str(raw_ref.get("solver") or meta.get("solver") or "") or None if (raw_ref or meta) else None,
+        "solver_version": str(raw_ref.get("ortools_version") or meta.get("ortools_version") or "") or None if (raw_ref or meta) else None,
+        "reference_status": (
+            "proven_optimal"
+            if raw_ref and raw_ref.get("proven_optimal")
+            else ("gap_bounded" if raw_ref and "optimal_cost" in raw_ref else "unsolved_offline_fixture")
+        ),
+        "known_failure": False,
+        "expected_verdict": "pass",
+    }
+    if raw_ref and raw_ref.get("optimal_plan") is not None:
+        vf["optimal_plan"] = copy.deepcopy(raw_ref["optimal_plan"])
+    if raw_ref:
+        vf["reference"] = copy.deepcopy(dict(raw_ref))
+    return world_init, vf
+
+
+def airops_pack_entry_to_task_pair(
+    entry: Mapping[str, Any],
+    *,
+    reference: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Convert an AirOps storm-day pack entry into ``(world_init, verifier)``."""
+    inner = entry.get("task") if isinstance(entry.get("task"), Mapping) else entry
+    tid = str(entry.get("task_id") or inner.get("task_id") or "").strip()
+    if not tid:
+        raise BenchError("airops pack entry missing non-empty task_id")
+
+    canonical_split, source_split = _normalize_ops_split(
+        str(entry.get("split") or inner.get("split") or "test")
+    )
+    world_init = copy.deepcopy(dict(inner))
+    world_init["task_id"] = tid
+    world_init["split"] = canonical_split
+    world_init["source_split"] = source_split
+    world_init["sim_domain"] = "airops"
+    rules = copy.deepcopy(dict(world_init.get("rules") or {"reward": 3}))
+    if "reward" not in rules:
+        rules["reward"] = 3
+    validate_reward_version(rules)
+    world_init["rules"] = rules
+
+    raw_ref: Mapping[str, Any] | None = (
+        reference
+        if isinstance(reference, Mapping)
+        else (
+            entry.get("reference")
+            if isinstance(entry.get("reference"), Mapping)
+            else (
+                inner.get("reference")
+                if isinstance(inner.get("reference"), Mapping)
+                else None
+            )
+        )
+    )
+    _strip_forbidden_reference_fields(world_init)
+
+    vf: dict[str, Any] = {
+        "task_id": tid,
+        "split": canonical_split,
+        "source_split": source_split,
+        "rules": copy.deepcopy(rules),
+        "gap_k": float(rules.get("gap_k", DEFAULT_GAP_K)),
+        "unavoidable_cost": 0.0,
+        "known_failure": False,
+        "expected_verdict": "pass",
+    }
+    if raw_ref and "anchor_cost" in raw_ref:
+        anchor_val = float(raw_ref["anchor_cost"])
+        floor_val = float(raw_ref.get("floor_cost", anchor_val))
+        vf.update(
+            {
+                "anchor_cost": anchor_val,
+                "floor_cost": floor_val,
+                "optimal_objective": anchor_val,
+                "optimal_cost": anchor_val,
+                "lower_bound": float(raw_ref.get("lower_bound", floor_val)),
+                "proven_optimal": bool(raw_ref.get("proven_optimal", False)),
+                "solver": str(raw_ref.get("solver") or "highs-mip"),
+                "solver_version": str(raw_ref.get("highspy_version") or "unknown"),
+                "reference_status": (
+                    "proven_optimal" if raw_ref.get("proven_optimal") else "gap_bounded"
+                ),
+                "reference": copy.deepcopy(dict(raw_ref)),
+            }
+        )
+        if raw_ref.get("optimal_deps") is not None:
+            vf["optimal_deps"] = copy.deepcopy(raw_ref["optimal_deps"])
+        if raw_ref.get("floor_deps") is not None:
+            vf["floor_deps"] = copy.deepcopy(raw_ref["floor_deps"])
+    else:
+        vf.update(
+            {
+                "optimal_objective": float(raw_ref.get("optimal_cost", 0.0)) if raw_ref else 0.0,
+                "naive_cost": float(raw_ref.get("naive_cost", 523.0)) if raw_ref else 523.0,
+                "proven_optimal": False,
+                "solver": None,
+                "solver_version": None,
+                "reference_status": "unsolved_offline_fixture",
+            }
+        )
+    return world_init, vf
+
+
+def load_discrete_event_pack_tasks(
+    pack_path: str | Path,
+) -> tuple[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Load PortSim or AirOps tasks from ``portsim_barcelona_packs.json`` or ``airops_day_pack.json``."""
+    p = Path(pack_path)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(doc, Mapping) or not isinstance(doc.get("tasks"), list):
+        raise BenchError(f"invalid discrete-event pack JSON: {p}")
+    pack_name = str(doc.get("pack") or p.name).lower()
+    is_airops = "airops" in pack_name or p.name == AIROPS_PACK_FILENAME
+    sim_domain = "airops" if is_airops else "portsim"
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for item in doc["tasks"]:
+        if not isinstance(item, Mapping):
+            continue
+        if is_airops:
+            pairs.append(airops_pack_entry_to_task_pair(item))
+        else:
+            pairs.append(portsim_pack_entry_to_task_pair(item))
+    if not pairs:
+        raise BenchError(f"discrete-event pack {p} yielded zero valid tasks")
+    return sim_domain, pairs
 
 
 def _bundled_portsim_tasks() -> list[tuple[dict[str, Any], dict[str, Any]]]:
@@ -409,10 +726,10 @@ class DiscreteEventOpsRunner:
 
         if _agent_tasks is not None:
             for k, v in _agent_tasks.items():
-                self._agent_tasks[str(k)] = copy.deepcopy(dict(v))
+                self._agent_tasks[str(k)] = _strip_forbidden_reference_fields(copy.deepcopy(dict(v)))
             for k, v in (_world_inits or {}).items():
                 if isinstance(v, Mapping):
-                    self._world_inits[str(k)] = copy.deepcopy(dict(v))
+                    self._world_inits[str(k)] = _strip_forbidden_reference_fields(copy.deepcopy(dict(v)))
             for k, v in (_verifier_tasks or {}).items():
                 self._verifier_tasks[str(k)] = copy.deepcopy(dict(v))
         else:
@@ -431,10 +748,13 @@ class DiscreteEventOpsRunner:
                 validate_reward_version(t_dict.get("rules"))
                 validate_reward_version(vf_dict.get("rules"))
                 tid = str(t_dict["task_id"])
-                split = str(t_dict.get("split") or "test")
+                canonical_split, source_split = _normalize_ops_split(
+                    str(t_dict.get("split") or "test")
+                )
+                if "source_split" in t_dict and str(t_dict.get("source_split") or "").strip():
+                    source_split = str(t_dict["source_split"]).strip().lower()
                 # Strip any reference/optimum fields from world_init!
-                for forbidden in ("reference", "optimal_cost", "optimal_objective", "naive_cost", "optimal_plan", "unavoidable_cost"):
-                    t_dict.pop(forbidden, None)
+                _strip_forbidden_reference_fields(t_dict)
                 prompt = (
                     f"You are operating the {self._sim_domain} discrete-event scheduler for task {tid}.\n"
                     f"{WATCH_BULLETIN_NOTE}\n"
@@ -444,11 +764,14 @@ class DiscreteEventOpsRunner:
                 self._agent_tasks[tid] = {
                     "task_id": tid,
                     "benchmark_id": self.benchmark_id,
-                    "split": split,
+                    "split": canonical_split,
                     "domain": self.domain,
                     "prompt": prompt,
                     "rules": copy.deepcopy(dict(t_dict.get("rules") or {"reward": 3})),
-                    "metadata": {"sim_domain": self._sim_domain},
+                    "metadata": {
+                        "sim_domain": self._sim_domain,
+                        "source_split": source_split,
+                    },
                 }
                 self._world_inits[tid] = t_dict
                 self._verifier_tasks[tid] = vf_dict
@@ -553,9 +876,11 @@ class DiscreteEventOpsRunner:
 
     def list_tasks(self, split: str | None = "test") -> list[BenchmarkTaskSpec]:
         out: list[BenchmarkTaskSpec] = []
+        target = split.strip().lower() if isinstance(split, str) else None
         for tid, payload in self._agent_tasks.items():
-            t_split = str(payload.get("split") or "test")
-            if split is not None and t_split != split:
+            t_split = str(payload.get("split") or "test").strip().lower()
+            src_split = str((payload.get("metadata") or {}).get("source_split") or t_split).strip().lower()
+            if target is not None and target not in (t_split, src_split):
                 continue
             out.append(self._task_spec_for_id(tid))
         return out
@@ -803,16 +1128,25 @@ class DiscreteEventOpsRunner:
         gap_k = float(vf.get("gap_k", DEFAULT_GAP_K))
         unavoidable = float(vf.get("unavoidable_cost", 0.0))
 
-        score = score_for_rules(
-            rules,
-            cost=float(charge_split.get("charged_cost", 0.0)),
-            feasible=bool(charge_split.get("feasible", False)),
-            clean_fraction=float(charge_split.get("clean_fraction", 0.0)),
-            optimum=optimum,
-            naive=naive,
-            gap_k=gap_k,
-            unavoidable=unavoidable,
-        )
+        if self._sim_domain == "airops" and "anchor_cost" in vf and "floor_cost" in vf:
+            score = airops_reward(
+                cost=float(charge_split.get("charged_cost", 0.0)),
+                anchor=float(vf["anchor_cost"]),
+                floor=float(vf["floor_cost"]),
+                feasible=bool(charge_split.get("feasible", False)),
+                clean_fraction=float(charge_split.get("clean_fraction", 0.0)),
+            )
+        else:
+            score = score_for_rules(
+                rules,
+                cost=float(charge_split.get("charged_cost", 0.0)),
+                feasible=bool(charge_split.get("feasible", False)),
+                clean_fraction=float(charge_split.get("clean_fraction", 0.0)),
+                optimum=optimum,
+                naive=naive,
+                gap_k=gap_k,
+                unavoidable=unavoidable,
+            )
         passed = bool(charge_split.get("feasible") and score >= PASS_SCORE_THRESHOLD)
         episode_payload: dict[str, Any] = {
             "schedule_state": dict(schedule_state),
@@ -1003,6 +1337,33 @@ class DiscreteEventOpsRunner:
         }
 
     @classmethod
+    def _find_sealed_pack_json(cls, target: Path) -> Path | None:
+        if target.is_file() and target.name in (PORTSIM_PACK_FILENAME, AIROPS_PACK_FILENAME):
+            return target
+        candidates: list[Path] = []
+        if target.is_dir():
+            candidates.extend(
+                [
+                    target / PORTSIM_PACK_FILENAME,
+                    target / AIROPS_PACK_FILENAME,
+                    target / "shards" / PORTSIM_PACK_FILENAME,
+                    target / "shards" / AIROPS_PACK_FILENAME,
+                ]
+            )
+        elif target.is_file():
+            parent = target.parent
+            candidates.extend(
+                [
+                    parent / PORTSIM_PACK_FILENAME,
+                    parent / AIROPS_PACK_FILENAME,
+                ]
+            )
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    @classmethod
     def from_sealed_release(
         cls,
         env_archive: str | Path,
@@ -1013,9 +1374,59 @@ class DiscreteEventOpsRunner:
         max_turns: int | None = None,
         load_verifier: bool = True,
     ) -> DiscreteEventOpsRunner:
+        raw_path = Path(env_archive).expanduser().resolve()
+
+        # Case 1: direct pack JSON or directory containing only pack JSON (no release tarball)
+        if raw_path.is_file() and raw_path.name in (PORTSIM_PACK_FILENAME, AIROPS_PACK_FILENAME):
+            sim_domain, pairs = load_discrete_event_pack_tasks(raw_path)
+            runner = cls(
+                benchmark_id=sim_domain,
+                sim_domain=sim_domain,
+                upstream_revision="sealed-pack",
+                max_turns=max_turns,
+                _tasks=pairs,
+                _source_mode="sealed_pack_json",
+                _verification_mode=VERIFICATION_MODE_BUNDLED_SUITE,
+            )
+            if not load_verifier:
+                runner._verifier_tasks.clear()
+            return runner
+
+        effective_env_archive: str | Path = env_archive
+        effective_suite_archive: str | Path | None = suite_archive
+        if raw_path.is_dir():
+            shards_env_tar = raw_path / "shards" / "environment_release.tar.gz"
+            shards_suite_tar = raw_path / "shards" / "suite_release.tar.gz"
+            direct_env_tar = raw_path / "environment_release.tar.gz"
+            direct_suite_tar = raw_path / "suite_release.tar.gz"
+            if shards_env_tar.is_file():
+                effective_env_archive = shards_env_tar
+                if effective_suite_archive is None and suite_path is None and load_verifier and shards_suite_tar.is_file():
+                    effective_suite_archive = shards_suite_tar
+            elif direct_env_tar.is_file():
+                effective_env_archive = direct_env_tar
+                if effective_suite_archive is None and suite_path is None and load_verifier and direct_suite_tar.is_file():
+                    effective_suite_archive = direct_suite_tar
+            elif not (raw_path / "world" / "world_config.json").is_file():
+                pack_json = cls._find_sealed_pack_json(raw_path)
+                if pack_json is not None:
+                    sim_domain, pairs = load_discrete_event_pack_tasks(pack_json)
+                    runner = cls(
+                        benchmark_id=sim_domain,
+                        sim_domain=sim_domain,
+                        upstream_revision="sealed-pack",
+                        max_turns=max_turns,
+                        _tasks=pairs,
+                        _source_mode="sealed_pack_json",
+                        _verification_mode=VERIFICATION_MODE_BUNDLED_SUITE,
+                    )
+                    if not load_verifier:
+                        runner._verifier_tasks.clear()
+                    return runner
+
         env_root, suite_root, temp_dir = _resolve_unpacked_release_dirs(
-            env_archive,
-            suite_archive=suite_archive,
+            effective_env_archive,
+            suite_archive=effective_suite_archive,
             suite_path=suite_path,
             expected_env_digest=expected_env_digest,
         )
@@ -1032,9 +1443,37 @@ class DiscreteEventOpsRunner:
             agent_tasks, world_inits, _, verifier_tasks = _load_scenarios_from_roots(
                 env_root, suite_root, load_verifier=load_verifier
             )
+            sim_domain = str(cfg.get("sim_domain") or "portsim")
+            loaded_ids = set(agent_tasks.keys())
+            builtin_ids = _BUILTIN_AIROPS_IDS if sim_domain == "airops" else _BUILTIN_PORTSIM_IDS
+            # Backward-compatible upgrade for any sealed release dir whose tarball only
+            # carried the 2-3 built-ins while sitting alongside a sealed pack JSON file.
+            pack_json = cls._find_sealed_pack_json(Path(effective_env_archive).expanduser().resolve())
+            if pack_json is None:
+                pack_json = cls._find_sealed_pack_json(env_root)
+            if pack_json is not None and loaded_ids <= builtin_ids:
+                pack_domain, pairs = load_discrete_event_pack_tasks(pack_json)
+                if temp_dir is not None:
+                    temp_dir.cleanup()
+                    temp_dir = None
+                runner = cls(
+                    benchmark_id=str(cfg["benchmark_id"]),
+                    sim_domain=pack_domain,
+                    upstream_revision=str(cfg.get("upstream_revision") or "sealed"),
+                    max_turns=max_turns if max_turns is not None else cfg.get("default_max_turns"),
+                    _tasks=pairs,
+                    _source_mode=str(cfg.get("source_mode") or "sealed_release"),
+                    _verification_mode=str(
+                        cfg.get("verification_mode") or VERIFICATION_MODE_BUNDLED_SUITE
+                    ),
+                )
+                if not load_verifier:
+                    runner._verifier_tasks.clear()
+                return runner
+
             return cls(
                 benchmark_id=str(cfg["benchmark_id"]),
-                sim_domain=str(cfg.get("sim_domain") or "portsim"),
+                sim_domain=sim_domain,
                 upstream_revision=str(cfg.get("upstream_revision") or "sealed"),
                 max_turns=max_turns if max_turns is not None else cfg.get("default_max_turns"),
                 _agent_tasks=agent_tasks,
@@ -1131,9 +1570,15 @@ register_benchmark_runner(
 )
 
 __all__ = [
+    "AIROPS_PACK_FILENAME",
+    "FORBIDDEN_AGENT_REFERENCE_KEYS",
     "GRADER_KIND_SIM_SCHEDULE",
     "PASS_SCORE_THRESHOLD",
+    "PORTSIM_PACK_FILENAME",
     "SUPPORTED_SIM_BENCHMARKS",
     "DiscreteEventOpsEpisode",
     "DiscreteEventOpsRunner",
+    "airops_pack_entry_to_task_pair",
+    "load_discrete_event_pack_tasks",
+    "portsim_pack_entry_to_task_pair",
 ]

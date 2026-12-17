@@ -132,11 +132,24 @@ def test_registry_covers_exact_15_hosted_and_4_byo_only_bundles() -> None:
         assert spec.license_text_sha256 == license_text_sha256(spec.spdx)
         assert spec.attribution.strip()
 
-    # Specific license / attribution contracts from §5.1 & §6
+    # Specific license / attribution contracts from §5.1 & §6 (plus N3, N7, N8)
     assert BUNDLE_SPECS["airops_bts"].spdx == "CC0-1.0"
     assert BUNDLE_SPECS["airops_bts"].license_text_sha256 == license_text_sha256("CC0-1.0")
     assert "17 U.S.C." in BUNDLE_SPECS["airops_bts"].attribution
+    assert BUNDLE_SPECS["airops_bts"].offline_self_contained is False
     assert BUNDLE_SPECS["sarvam_indic_ocr"].evaluation_only is True
+    assert BUNDLE_SPECS["sarvam_indic_ocr"].upstream_splits == {
+        "train": 0,
+        "validation": 1_173,
+        "test": 6_908,
+    }
+    assert BUNDLE_SPECS["retro_env"].upstream_source == "huggingface.co/datasets/LiteFold/RetroEnv"
+    assert BUNDLE_SPECS["retro_env"].upstream_total_tasks == 78_505
+    assert BUNDLE_SPECS["retro_env"].upstream_splits == {
+        "train": 75_224,
+        "validation": 1_079,
+        "test": 2_202,
+    }
     assert BUNDLE_SPECS["openai_math_lean"].image_backed is True
     assert BUNDLE_SPECS["street_geolocation"].cost_mode == "multiply"
     assert BUNDLE_SPECS["street_geolocation"].reward_shape == "mixture"
@@ -153,8 +166,8 @@ def test_registry_covers_exact_15_hosted_and_4_byo_only_bundles() -> None:
         assert BUNDLE_SPECS[unverified].spdx == "UNVERIFIED"
         assert BUNDLE_SPECS[unverified].license_text_sha256 is None
 
-    # Honest hosted ceiling (~1.18M), NEVER 12,172,041
-    assert 1_100_000 <= HOSTED_UPSTREAM_CEILING <= 1_250_000
+    # Honest hosted ceiling (~1.25M with full 78,505 RetroEnv), NEVER 12,172,041
+    assert 1_200_000 <= HOSTED_UPSTREAM_CEILING <= 1_300_000
     assert HOSTED_UPSTREAM_CEILING != 12_172_041
 
 
@@ -260,12 +273,11 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
     by_name = {entry["name"]: entry for entry in catalog["bundles"]}
     assert set(by_name.keys()) == set(ALL_BUNDLES)
 
-    # Exact full counts for all offline-self-contained packs
+    # Exact full counts for all offline-self-contained packs (airops_bts requires real BTS/FAA
+    # raw_dir per N3; latex_ocr_fixture requires Chromium+KaTeX for typeset math per N9).
     expected_full_counts = {
         "scott_wu_math": (3639, 0, 200),
-        "latex_ocr_fixture": (200, 0, 40),
         "watercolour": (60, 0, 12),
-        "airops_bts": (44, 0, 26),
         "wordle": (40, 0, 10),
         "jupyter_agent": (36, 0, 10),
         "designworld": (9, 0, 3),
@@ -279,6 +291,19 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
         assert entry["split_counts"] == {"train": tr, "validation": va, "test": te}
         assert entry["backed_task_count"] == tr + va + te
         assert entry["backed_task_count"] == entry["upstream_total_tasks"]
+
+    # AirOps offline synthetic fallback seals 70 tasks but MUST flag offline_fixture_used=True (N3)
+    airops_entry = by_name["airops_bts"]
+    assert airops_entry["sealed"] is True
+    assert airops_entry["offline_fixture_used"] is True
+    assert airops_entry["split_counts"] == {"train": 44, "validation": 0, "test": 26}
+    assert airops_entry["backed_task_count"] == 70
+
+    # LaTeX fixture seals 240 tasks; flags offline_fixture_used=True if PIL fallback was used (N9)
+    latex_entry = by_name["latex_ocr_fixture"]
+    assert latex_entry["sealed"] is True
+    assert latex_entry["split_counts"] == {"train": 200, "validation": 0, "test": 40}
+    assert latex_entry["backed_task_count"] == 240
 
     # External-data bundles record ACTUAL offline-fixture counts, never inflated upstream counts
     for ext_name in ("fleurs_asr", "sarvam_indic_ocr", "street_geolocation", "smoldataenvs", "retro_env", "portsim_barcelona", "openai_math_lean"):
@@ -361,6 +386,7 @@ def test_seal_all_offline_fixtures_and_verify_all_hosted_zero_cloud_calls(
         "smoldataenvs",
         "retro_env",
         "portsim_barcelona",
+        "airops_bts",
         "openai_math_lean",
     }
     assert expected_fixture_bundles.issubset(set(strict_report["failed_bundles"]))
@@ -674,8 +700,16 @@ def test_openai_math_lean_requires_certified_image_manifest_and_honors_it(
     assert v.ok is True, v.errors
 
 
-def test_portsim_barcelona_honors_raw_dir_csv_via_berth_solver(tmp_path: Path) -> None:
-    """P2-13: portsim_barcelona loads real Barcelona CSV from --raw-dir and marks offline_fixture_used=False."""
+def test_portsim_barcelona_honors_raw_dir_csv_via_berth_solver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-13 + N1 + N2: portsim_barcelona fails closed without CP-SAT under hosted, solves at seal time, and round-trips via DiscreteEventOpsRunner."""
+    from fi.alk.bench.runners.discrete_event import (
+        FORBIDDEN_AGENT_REFERENCE_KEYS,
+        DiscreteEventOpsRunner,
+    )
+    from fi.alk.bench.sealers import berth_solver
+
     raw_dir = tmp_path / "bcn_csv"
     raw_dir.mkdir()
     csv_text = (
@@ -685,6 +719,37 @@ def test_portsim_barcelona_honors_raw_dir_csv_via_berth_solver(tmp_path: Path) -
     )
     (raw_dir / "barcelona_2024.csv").write_text(csv_text, encoding="utf-8")
 
+    # N2: Without OR-Tools CP-SAT installed, hosted sealing MUST fail closed (never stamp fake optima)
+    def _raise_missing_ortools(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise BenchError("solve_reference requires optional 'bench-or' dependency (ortools)")
+
+    monkeypatch.setattr(berth_solver, "solve_reference", _raise_missing_ortools)
+    with pytest.raises(BenchError, match="sealer_solver_required"):
+        seal_all_bundles(
+            tmp_path / "dist_no_solver",
+            bundles=["portsim_barcelona"],
+            hosted=True,
+            raw_dirs={"portsim_barcelona": raw_dir},
+        )
+
+    # N2: With CP-SAT reference solver available, every task gets verifier-side proven optimum
+    solved_ids: list[str] = []
+
+    def _stub_solve_reference(task: Any, **_kwargs: Any) -> dict[str, Any]:
+        solved_ids.append(task.task_id)
+        return {
+            "naive_cost": 120,
+            "naive_plan": [{"ship": s.id, "hour": s.arrival, "section": task.first_section} for s in task.ships],
+            "optimal_cost": 15,
+            "optimal_plan": [{"ship": s.id, "hour": s.arrival, "section": task.first_section} for s in task.ships],
+            "lower_bound": 15,
+            "proven_optimal": True,
+            "solver": "ortools-cpsat",
+            "ortools_version": "9.15.6755-stub",
+        }
+
+    monkeypatch.setattr(berth_solver, "solve_reference", _stub_solve_reference)
+
     dist_dir = tmp_path / "dist_portsim"
     res = seal_all_bundles(
         dist_dir,
@@ -692,6 +757,7 @@ def test_portsim_barcelona_honors_raw_dir_csv_via_berth_solver(tmp_path: Path) -
         hosted=True,
         raw_dirs={"portsim_barcelona": raw_dir},
     )
+    assert sorted(solved_ids) == ["bcn-36A-w01", "bcn-36A-w05"]
     entry = next(e for e in res["catalog"]["bundles"] if e["name"] == "portsim_barcelona")
     assert entry["sealed"] is True
     assert entry["offline_fixture_used"] is False
@@ -705,6 +771,368 @@ def test_portsim_barcelona_honors_raw_dir_csv_via_berth_solver(tmp_path: Path) -
         allow_offline_fixtures=False,
     )
     assert v.ok is True, v.errors
+
+    # N1: Round-trip via DiscreteEventOpsRunner.from_sealed_release serves the 2 sealed Barcelona tasks,
+    # NOT the 3 built-ins, and keeps verifier-side optimum hidden from agent observations!
+    runner = DiscreteEventOpsRunner.from_sealed_release(
+        dist_dir / "portsim_barcelona" / "shards" / "environment_release.tar.gz",
+        suite_archive=dist_dir / "portsim_barcelona" / "shards" / "suite_release.tar.gz",
+    )
+    try:
+        all_specs = runner.list_tasks(split=None)
+        assert sorted(t.task_id for t in all_specs) == ["bcn-36A-w01", "bcn-36A-w05"]
+        assert [t.task_id for t in runner.list_tasks(split="train")] == ["bcn-36A-w01"]
+        assert [t.task_id for t in runner.list_tasks(split="test")] == ["bcn-36A-w05"]
+        assert [t.task_id for t in runner.list_tasks(split="eval")] == ["bcn-36A-w05"]
+
+        # Verifier side carries the CP-SAT optimum & provenance
+        vf_eval = runner._verifier_tasks["bcn-36A-w05"]
+        assert vf_eval["optimal_objective"] == 15.0
+        assert vf_eval["proven_optimal"] is True
+        assert vf_eval["solver"] == "ortools-cpsat"
+
+        # Agent episode sees Barcelona vessels & berths, NEVER verifier optimum/reference
+        ep = runner.open_episode("bcn-36A-w05")
+        try:
+            st = json.loads(ep.call_tool("get_state", {}).output)
+            kt = st["known_task"]
+            assert not (FORBIDDEN_AGENT_REFERENCE_KEYS - {"reference"}).intersection(kt.keys())
+            assert kt.get("reference") in (None, {})
+            assert "optimal_plan" not in json.dumps(st)
+            assert "15" != str(kt.get("optimal_cost"))
+            berths = kt["berths"]
+            vessels = kt["vessels"]
+            assert len(vessels) == 1
+            assign_step = ep.call_tool(
+                "assign_berth",
+                {
+                    "vessel_id": vessels[0]["id"],
+                    "berth_id": berths[0]["id"],
+                    "start_hour": vessels[0]["eta"],
+                    "cranes": 1,
+                },
+            )
+            assert assign_step.error is False
+            fin_step = ep.call_tool("finalize_schedule", {})
+            assert fin_step.finished is True
+            verdict = ep.grade()
+            assert verdict["grading_status"] == "graded"
+            assert verdict["passed"] is True
+            assert verdict["reward"] is not None and verdict["reward"] >= 0.75
+        finally:
+            ep.close()
+    finally:
+        runner.close()
+
+    # Also verify directory-level from_sealed_release(bundle_dir) works identically
+    runner_dir = DiscreteEventOpsRunner.from_sealed_release(dist_dir / "portsim_barcelona")
+    try:
+        assert sorted(t.task_id for t in runner_dir.list_tasks(split=None)) == [
+            "bcn-36A-w01",
+            "bcn-36A-w05",
+        ]
+    finally:
+        runner_dir.close()
+
+
+def test_airops_bts_real_raw_dir_highs_solver_roundtrip_and_synthetic_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N1 + N2 + N3: AirOps requires real BTS/FAA raw_dir + HiGHS under hosted, flags synthetic fixtures, and serves sealed packs."""
+    from fi.alk.bench.runners.discrete_event import (
+        FORBIDDEN_AGENT_REFERENCE_KEYS,
+        DiscreteEventOpsRunner,
+    )
+    from fi.alk.bench.sealers import airops_solver
+
+    # 1. N3: Without --raw-dir and without --offline-fixtures, airops_bts MUST fail closed
+    with pytest.raises(BenchError, match="sealer_raw_dir_required"):
+        seal_bundle(
+            "airops_bts",
+            tmp_path / "dist_no_raw" / "airops_bts",
+            hosted=True,
+            raw_dir=None,
+            offline_fixtures=False,
+        )
+
+    # 2. N3 + N1: --offline-fixtures stamps offline_fixture_used=True + synthetic provenance,
+    # fails strict hosted verify, and still serves all 70 pack tasks (NOT the 2 built-ins)
+    synth_dist = tmp_path / "dist_synth"
+    synth_res = seal_all_bundles(
+        synth_dist,
+        bundles=["airops_bts"],
+        hosted=True,
+        offline_fixtures=True,
+    )
+    synth_entry = next(e for e in synth_res["catalog"]["bundles"] if e["name"] == "airops_bts")
+    assert synth_entry["offline_fixture_used"] is True
+    assert synth_entry["backed_task_count"] == 70
+    assert synth_entry["split_counts"] == {"train": 44, "validation": 0, "test": 26}
+    synth_policy = json.loads(
+        (synth_dist / "airops_bts" / "environment" / "policy.json").read_text(encoding="utf-8")
+    )
+    assert synth_policy["synthetic_fixture"] is True
+    assert synth_policy["provenance"] == "synthetic_offline_fixture"
+    assert "bts" not in synth_policy["sources"]
+
+    strict_v = verify_sealed_bundle(
+        synth_dist / "airops_bts",
+        hosted=True,
+        catalog_entry=synth_entry,
+        allow_offline_fixtures=False,
+    )
+    assert strict_v.ok is False
+    assert any("offline_fixture_not_allowed_for_hosted" in e for e in strict_v.errors)
+
+    synth_runner = DiscreteEventOpsRunner.from_sealed_release(synth_dist / "airops_bts")
+    try:
+        assert len(synth_runner.list_tasks(split=None)) == 70
+        assert len(synth_runner.list_tasks(split="train")) == 44
+        assert len(synth_runner.list_tasks(split="test")) == 26
+        assert "airops-recovery-1" not in synth_runner.available_task_ids()
+    finally:
+        synth_runner.close()
+
+    # 3. N3 + N2 + N1: Real BTS On-Time CSV in --raw-dir (1 eval date + 1 train date)
+    raw_dir = tmp_path / "bts_raw"
+    (raw_dir / "bts").mkdir(parents=True)
+    (raw_dir / "atcscc" / "2022-12-07").mkdir(parents=True)
+    (raw_dir / "atcscc" / "2022-12-07" / "list.html").write_text(
+        "<html><body>JFK GROUND DELAY PROGRAM AVG 45 MIN</body></html>\n",
+        encoding="utf-8",
+    )
+    bts_csv = (
+        "FlightDate,Reporting_Airline,Tail_Number,Flight_Number_Reporting_Airline,"
+        "Origin,Dest,CRSDepTime,CRSArrTime,CRSElapsedTime,DepDelay,LateAircraftDelay,Cancelled,CancellationCode\n"
+        "2022-12-07,B6,N501JB,101,JFK,BOS,0800,0915,75,45,0,0,\n"
+        "2022-12-07,B6,N501JB,102,BOS,JFK,1030,1145,75,0,0,0,\n"
+        "2023-06-24,B6,N201JB,201,JFK,FLL,0900,1145,165,30,0,0,\n"
+        "2023-06-24,B6,N201JB,202,FLL,JFK,1300,1545,165,0,0,0,\n"
+    )
+    (raw_dir / "bts" / "ontime_sample.csv").write_text(bts_csv, encoding="utf-8")
+
+    # Without HiGHS installed, hosted sealing MUST fail closed (N2)
+    def _raise_missing_highs(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise BenchError("airops_highs_unavailable: install bench-or (highspy)")
+
+    monkeypatch.setattr(airops_solver, "solve_airops_reference", _raise_missing_highs)
+    with pytest.raises(BenchError, match="sealer_solver_required"):
+        seal_all_bundles(
+            tmp_path / "dist_bts_no_highs",
+            bundles=["airops_bts"],
+            hosted=True,
+            raw_dirs={"airops_bts": raw_dir},
+        )
+
+    # With HiGHS reference solver available, seals cleanly with offline_fixture_used=False
+    solved_airops: list[str] = []
+
+    def _stub_highs_ref(task: Any, **_kwargs: Any) -> dict[str, Any]:
+        solved_airops.append(str(task["task_id"]))
+        return {
+            "anchor_cost": 250,
+            "floor_cost": 180,
+            "lower_bound": 250.0,
+            "proven_optimal": True,
+            "optimal_deps": {f["id"]: f["earliest_dep_min"] for f in task["flights"]},
+            "floor_deps": {f["id"]: f["earliest_dep_min"] for f in task["flights"]},
+            "solver": "highs-mip",
+            "highspy_version": "1.10.0-stub",
+        }
+
+    monkeypatch.setattr(airops_solver, "solve_airops_reference", _stub_highs_ref)
+    real_dist = tmp_path / "dist_bts_real"
+    real_res = seal_all_bundles(
+        real_dist,
+        bundles=["airops_bts"],
+        hosted=True,
+        raw_dirs={"airops_bts": raw_dir},
+    )
+    assert sorted(solved_airops) == ["b6-20221207-0400", "b6-20230624-0400"]
+    real_entry = next(e for e in real_res["catalog"]["bundles"] if e["name"] == "airops_bts")
+    assert real_entry["offline_fixture_used"] is False
+    assert real_entry["backed_task_count"] == 2
+    assert real_entry["split_counts"] == {"train": 1, "validation": 0, "test": 1}
+
+    real_v = verify_sealed_bundle(
+        real_dist / "airops_bts",
+        hosted=True,
+        catalog_entry=real_entry,
+        allow_offline_fixtures=False,
+    )
+    assert real_v.ok is True, real_v.errors
+
+    # Round-trip via DiscreteEventOpsRunner.from_sealed_release serves the 2 real BTS tasks
+    real_runner = DiscreteEventOpsRunner.from_sealed_release(
+        real_dist / "airops_bts" / "shards" / "environment_release.tar.gz",
+        suite_archive=real_dist / "airops_bts" / "shards" / "suite_release.tar.gz",
+    )
+    try:
+        assert sorted(t.task_id for t in real_runner.list_tasks(split=None)) == [
+            "b6-20221207-0400",
+            "b6-20230624-0400",
+        ]
+        vf_eval = real_runner._verifier_tasks["b6-20221207-0400"]
+        assert vf_eval["anchor_cost"] == 250.0
+        assert vf_eval["floor_cost"] == 180.0
+        assert vf_eval["proven_optimal"] is True
+        assert vf_eval["solver"] == "highs-mip"
+
+        ep = real_runner.open_episode("b6-20221207-0400")
+        try:
+            st = json.loads(ep.call_tool("get_state", {}).output)
+            kt = st["known_task"]
+            assert not (FORBIDDEN_AGENT_REFERENCE_KEYS - {"reference"}).intersection(kt.keys())
+            assert kt.get("reference") in (None, {})
+            assert "optimal_deps" not in json.dumps(st)
+            assert "anchor_cost" not in json.dumps(st)
+            fin = ep.call_tool("finalize_schedule", {})
+            assert fin.finished is True
+            verdict = ep.grade()
+            assert verdict["grading_status"] == "graded"
+            assert verdict["reward"] is not None
+        finally:
+            ep.close()
+    finally:
+        real_runner.close()
+
+
+def test_discrete_event_from_sealed_release_upgrades_legacy_pack_json_over_builtins(
+    tmp_path: Path,
+) -> None:
+    """N1: If a legacy shards/ dir has built-in tarballs alongside a sealed pack JSON, from_sealed_release serves the pack."""
+    from fi.alk.bench.runners.discrete_event import DiscreteEventOpsRunner
+
+    shards = tmp_path / "legacy_portsim" / "shards"
+    builtin_runner = DiscreteEventOpsRunner(benchmark_id="portsim")
+    try:
+        builtin_runner.seal_release_bundle(shards)
+    finally:
+        builtin_runner.close()
+
+    pack_doc = {
+        "pack": "portsim_barcelona_csv",
+        "tasks": [
+            {
+                "task_id": f"bcn-36A-w{w:02d}",
+                "split": "eval" if w == 5 else "train",
+                "quay": "36A",
+                "week": w,
+                "task": {
+                    "task_id": f"bcn-36A-w{w:02d}",
+                    "split": "eval" if w == 5 else "train",
+                    "quay": "36A",
+                    "terminal": "BEST",
+                    "first_section": 2,
+                    "last_section": 6,
+                    "section_m": 42.0,
+                    "week": w,
+                    "week_start_utc": "2024-01-01T00:00:00Z",
+                    "ships": [
+                        {
+                            "id": 0,
+                            "name": f"SHIP-{w}",
+                            "imo": "9000001",
+                            "length_m": 220.0,
+                            "sections": 5,
+                            "arrival": 10,
+                            "handling": 8,
+                            "planned_hour": 10,
+                            "planned_section": 2,
+                            "due": 18,
+                        }
+                    ],
+                    "blocks": [],
+                    "rules": {"reward": 3},
+                },
+            }
+            for w in (1, 2, 3, 4, 5)
+        ],
+    }
+    (shards / "portsim_barcelona_packs.json").write_text(json.dumps(pack_doc), encoding="utf-8")
+
+    loaded = DiscreteEventOpsRunner.from_sealed_release(
+        shards / "environment_release.tar.gz",
+        suite_archive=shards / "suite_release.tar.gz",
+    )
+    try:
+        ids = sorted(t.task_id for t in loaded.list_tasks(split=None))
+        assert ids == [f"bcn-36A-w{w:02d}" for w in (1, 2, 3, 4, 5)]
+        assert "portsim-standard-1" not in ids
+    finally:
+        loaded.close()
+
+
+def test_latex_ocr_fixture_hosted_requires_chromium_katex_and_passes_when_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N9: _seal_latex_ocr_fixture fails closed without Chromium+KaTeX under hosted, and seals typeset_math=True when present."""
+    pytest.importorskip("PIL")
+    pytest.importorskip("pyarrow")
+    import importlib.util as _ilu
+
+    repo_root = Path(__file__).resolve().parents[2]
+    mint_script = repo_root / "scripts" / "mint_latex_fixture.py"
+
+    # 1. Without Chromium/KaTeX and without --offline-fixtures -> hosted fails closed
+    monkeypatch.setenv("ALK_CHROMIUM_BIN", "/nonexistent/chromium")
+    monkeypatch.setenv("ALK_KATEX_DIR", "/nonexistent/katex")
+    orig_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if "chrom" in cmd else orig_which(cmd))
+    with pytest.raises(BenchError, match="sealer_latex_typeset_unavailable"):
+        seal_bundle(
+            "latex_ocr_fixture",
+            tmp_path / "dist_fail" / "latex_ocr_fixture",
+            hosted=True,
+            offline_fixtures=False,
+        )
+
+    # 2. With Chromium + KaTeX present (mocked render for fast CI) -> seals typeset_math=True, offline_fixture_used=False
+    fake_katex = tmp_path / "opt_katex"
+    fake_katex.mkdir()
+    (fake_katex / "katex.min.js").write_text("// katex\n", encoding="utf-8")
+    (fake_katex / "katex.min.css").write_text("/* katex */\n", encoding="utf-8")
+    fake_chrome = tmp_path / "alk-chromium"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    real_exec = _ilu.spec_from_file_location
+
+    def _patched_spec(name: str, location: Any, *a: Any, **kw: Any) -> Any:
+        spec = real_exec(name, location, *a, **kw)
+        if spec is not None and spec.loader is not None and Path(location) == mint_script:
+            orig_exec_module = spec.loader.exec_module
+
+            def _wrapped_exec(mod: Any) -> None:
+                orig_exec_module(mod)
+                mod.chromium_katex_available = lambda **_k: (str(fake_chrome), fake_katex)
+                mod.render_expression_chromium = lambda latex, **_k: mod.render_expression_pillow(latex)
+
+            spec.loader.exec_module = _wrapped_exec  # type: ignore[method-assign]
+        return spec
+
+    monkeypatch.setattr(_ilu, "spec_from_file_location", _patched_spec)
+    dist_ok = tmp_path / "dist_typeset"
+    res = seal_all_bundles(
+        dist_ok,
+        bundles=["latex_ocr_fixture"],
+        hosted=True,
+        offline_fixtures=False,
+    )
+    entry = next(e for e in res["catalog"]["bundles"] if e["name"] == "latex_ocr_fixture")
+    assert entry["sealed"] is True
+    assert entry["offline_fixture_used"] is False
+    assert entry["backed_task_count"] == 240
+    suite, _doc, _blind = load_corpus_suite(dist_ok / "latex_ocr_fixture" / "suite", verify_hosted_license=True)
+    assert (suite.metadata or {}).get("typeset_math") is True
+    assert (suite.metadata or {}).get("latex_renderer") == "chromium+katex"
+
+    v_ok = verify_sealed_bundle(
+        dist_ok / "latex_ocr_fixture",
+        hosted=True,
+        catalog_entry=entry,
+        allow_offline_fixtures=False,
+    )
+    assert v_ok.ok is True, v_ok.errors
 
 
 def test_verify_seal_catches_consistent_count_tamper_spdx_relabel_and_duplicate_manifest(
