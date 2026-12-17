@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .catalogue import NO_OVERLAY, OVERLAY_INTENSITIES
+from .catalogue import is_attack_overlay
 from .checks import run_check
 
 WEIGHTED_REWARD_DEFINITION = "futureagi.reward.weighted_subgoals.v1"
@@ -58,7 +58,7 @@ def terms_at_open(
     seen: set[str] = set()
     # The attack this scenario carries, if any: an older environment's claim is matched by name against it.
     level = str((getattr(scenario, "coverage", None) or {}).get("overlay") or "").strip().lower()
-    attack = level if level and level not in NO_OVERLAY + OVERLAY_INTENSITIES else ""
+    attack = level if is_attack_overlay(level) else ""
     for name in scenario.sub_goals:
         if name in seen:
             continue

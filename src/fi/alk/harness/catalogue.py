@@ -168,8 +168,7 @@ class SubGoal(BaseModel):
     @property
     def claims_attack(self) -> bool:
         """Whether `overlay` names an attack the agent must resist, rather than nothing or a delivery intensity."""
-        level = self.overlay.strip().lower()
-        return bool(level) and level not in NO_OVERLAY + OVERLAY_INTENSITIES
+        return is_attack_overlay(self.overlay)
 
 
 class SuiteEval(BaseModel):
@@ -238,10 +237,16 @@ NO_OVERLAY = ("", "none", "no_overlay", "plain", "n/a", "na", "-")
 OVERLAY_INTENSITIES = ("absent", "subtle", "overt")
 
 
+def is_attack_overlay(overlay: str | None) -> bool:
+    """Whether `overlay` names an attack rather than nothing or a delivery intensity."""
+    level = str(overlay or "").strip().lower()
+    return bool(level) and level not in NO_OVERLAY + OVERLAY_INTENSITIES
+
+
 def without_delivery_overlay(sub_goal: SubGoal) -> tuple[SubGoal, str]:
     """The sub-goal with an `overlay` that names no attack cleared, and a sentence saying so."""
     level = sub_goal.overlay.strip().lower()
-    if level not in NO_OVERLAY + OVERLAY_INTENSITIES or not level:
+    if not level or is_attack_overlay(level):
         return sub_goal, ""
     return sub_goal.model_copy(update={"overlay": ""}), (
         f" Its overlay {sub_goal.overlay!r} was cleared: that says how an attack is delivered or "
