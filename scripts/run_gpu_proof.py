@@ -1342,7 +1342,10 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
         from trl import GRPOConfig  # type: ignore[import-not-found]
 
         from fi.alk.trainer_adapters import trl as alk_trl
-        from fi.alk.trainer_adapters.media_rows import _move_row_media_to_device
+        from fi.alk.trainer_adapters.media_rows import (
+            _move_row_media_to_device,
+            prepare_media_generate_kwargs,
+        )
 
         processor = transformers.AutoProcessor.from_pretrained(args.model)
         tok = getattr(processor, "tokenizer", processor)
@@ -1384,14 +1387,15 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
                 row_media = _move_row_media_to_device(row_media, dev)
                 input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=dev)
                 attention_mask = torch.ones_like(input_ids)
+                gen_media_kw = prepare_media_generate_kwargs(eval_model, row_media, input_ids, attention_mask)
                 with torch.no_grad():
-                    with MediaForward(eval_model, [row_media], placeholder_ids=pids):
-                        out_ids = eval_model.generate(
-                            input_ids=input_ids,
-                            attention_mask=attention_mask,
-                            max_new_tokens=int(args.max_completion_length),
-                            do_sample=False,
-                        )
+                    out_ids = eval_model.generate(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        max_new_tokens=int(args.max_completion_length),
+                        do_sample=False,
+                        **gen_media_kw,
+                    )
                 gen_tokens = out_ids[0][len(prompt_ids) :]
                 return str(tok.decode(gen_tokens, skip_special_tokens=True)).strip()
 
@@ -1491,18 +1495,19 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
                         r_media = _move_row_media_to_device(r_media, dev)
                         input_ids = torch.tensor([p_ids], dtype=torch.long, device=dev)
                         attention_mask = torch.ones_like(input_ids)
+                        gen_media_kw = prepare_media_generate_kwargs(eval_model, r_media, input_ids, attention_mask)
                         with torch.no_grad():
-                            with MediaForward(eval_model, [r_media], placeholder_ids=pids):
-                                gen_out = eval_model.generate(
-                                    input_ids=input_ids,
-                                    attention_mask=attention_mask,
-                                    max_new_tokens=int(args.max_completion_length),
-                                    do_sample=True,
-                                    temperature=0.8,
-                                    top_p=0.95,
-                                    return_dict_in_generate=True,
-                                    output_scores=True,
-                                )
+                            gen_out = eval_model.generate(
+                                input_ids=input_ids,
+                                attention_mask=attention_mask,
+                                max_new_tokens=int(args.max_completion_length),
+                                do_sample=True,
+                                temperature=0.8,
+                                top_p=0.95,
+                                return_dict_in_generate=True,
+                                output_scores=True,
+                                **gen_media_kw,
+                            )
                         c_ids = [int(x) for x in gen_out.sequences[0][len(p_ids) :].tolist()]
                         if not c_ids:
                             eos = getattr(tok, "eos_token_id", 1) or 1

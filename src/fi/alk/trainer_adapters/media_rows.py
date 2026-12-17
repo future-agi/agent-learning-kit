@@ -792,6 +792,47 @@ def _resolve_model_device(model: Any, device: Any | None) -> Any:
     return None
 
 
+def prepare_media_generate_kwargs(
+    model: Any,
+    row_media: RowMedia,
+    input_ids: Any,
+    attention_mask: Any,
+) -> dict[str, Any]:
+    """Collate and coerce media feature tensors for direct ``model.generate(**kwargs)`` calls."""
+    if not row_media.has_media:
+        return {}
+    injected = collate([row_media], input_ids, attention_mask)
+    torch_mod = _try_import_torch() if _is_torch_tensor(input_ids) else None
+    target_device = getattr(input_ids, "device", None) if torch_mod is not None else None
+    target_dtype = None
+    if torch_mod is not None:
+        model_dtype = getattr(model, "dtype", None)
+        if model_dtype in (
+            getattr(torch_mod, "float16", None),
+            getattr(torch_mod, "bfloat16", None),
+            getattr(torch_mod, "float32", None),
+        ):
+            target_dtype = model_dtype
+    out: dict[str, Any] = {}
+    for key, value in injected.items():
+        if torch_mod is not None and isinstance(value, np.ndarray):
+            as_tensor_fn = getattr(torch_mod, "as_tensor", None) or getattr(torch_mod, "tensor", None)
+            if callable(as_tensor_fn):
+                t = as_tensor_fn(value, device=target_device) if target_device is not None else as_tensor_fn(value)
+                is_fp = getattr(t, "is_floating_point", None)
+                if target_dtype is not None and callable(is_fp) and is_fp():
+                    t = t.to(dtype=target_dtype)
+                value = t
+        elif torch_mod is not None and _is_torch_tensor(value):
+            if target_device is not None and getattr(value, "device", None) != target_device:
+                value = value.to(device=target_device)
+            is_fp = getattr(value, "is_floating_point", None)
+            if target_dtype is not None and callable(is_fp) and is_fp() and getattr(value, "dtype", None) != target_dtype:
+                value = value.to(dtype=target_dtype)
+        out[key] = value
+    return out
+
+
 def _compute_completion_mean_logp(
     torch_mod: Any,
     model: Any,
@@ -897,14 +938,15 @@ def verify_media_affects_logprobs(
                 tensor_kwargs["device"] = resolved_device
             prompt_tensor = torch_mod.tensor([prompt_ids], **tensor_kwargs)
             prompt_mask = torch_mod.ones_like(prompt_tensor)
+            gen_media_kw = prepare_media_generate_kwargs(model, device_row, prompt_tensor, prompt_mask)
             with torch_mod.no_grad():
-                with MediaForward(model, [device_row], placeholder_ids=pids):
-                    generated = model.generate(
-                        input_ids=prompt_tensor,
-                        attention_mask=prompt_mask,
-                        max_new_tokens=int(max_new_tokens),
-                        do_sample=False,
-                    )
+                generated = model.generate(
+                    input_ids=prompt_tensor,
+                    attention_mask=prompt_mask,
+                    max_new_tokens=int(max_new_tokens),
+                    do_sample=False,
+                    **gen_media_kw,
+                )
             gen_ids = _to_1d_int_list(generated)
             comp_ids = gen_ids[len(prompt_ids) :]
 
