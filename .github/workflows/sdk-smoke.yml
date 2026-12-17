@@ -818,6 +818,7 @@ jobs:
               tests/harness/test_corpora_latex.py \
               tests/harness/test_geoguesser_full.py \
               tests/harness/test_multilingual_c9.py \
+              tests/harness/test_fleurs_remote_index.py \
               tests/harness/test_desktop_cua_tasks.py \
               tests/harness/test_license_texts.py \
               tests/harness/test_document_verifier.py \

@@ -665,17 +665,21 @@ def select_blind_handles(
     doc: CorpusDocument,
     *,
     index_dir: Path,
-    source_root: Path,
+    source_root: Path | None = None,
     adapter: CorpusAdapter,
     max_blind: int = MAX_BLIND_TASKS,
+    access: CorpusAccess | None = None,
+    verify_render: bool = True,
+    fetcher: FetcherFn | None = None,
+    resolver: ResolverFn | None = None,
 ) -> tuple[list[str], int]:
     """Select up to ``max_blind`` frozen test handles with equal group quotas, distinct documents
-    first, verifying every selected blind task loads and renders cleanly at seal time.
+    first. When ``verify_render=True`` (default for local corpora), also verifies every selected
+    blind task loads and renders cleanly at seal time. For remote-lazy indexed corpora
+    (``verify_render=False``), selection reads ONLY local SQLite index shards (zero media download).
 
     Returns ``(blind_handles, replaced_failures_count)``.
     """
-    import pyarrow.parquet as pq
-
     roster = CorpusRoster(doc.snapshot, doc.groups)
     test_groups = [(g_idx, g) for g_idx, g in enumerate(doc.groups) if g.split == "test" and g.count > 0]
     if not test_groups:
@@ -701,7 +705,17 @@ def select_blind_handles(
     selected: list[str] = []
     seen_docs: set[str] = set()
     replaced_failures = 0
-    access = CorpusAccess(root=source_root)
+    if verify_render:
+        import pyarrow.parquet as pq
+
+        effective_access = (
+            access
+            if access is not None
+            else (CorpusAccess(root=source_root) if source_root is not None else CorpusAccess())
+        )
+    else:
+        pq = None  # type: ignore[assignment]
+        effective_access = None
     index_access = CorpusAccess(root=index_dir)
     shard_cache = ShardDiskCache()
     try:
@@ -729,21 +743,25 @@ def select_blind_handles(
                         task = ShardReader(shard_path).read_task(ordinal)
                         if not allow_dup_docs and task.document_id in seen_docs:
                             continue
-                        # Verify task actually loads and renders cleanly.
-                        try:
-                            src = doc.sources[task.source_file]
-                            with open_source_file(access, src) as fp:
-                                pf = pq.ParquetFile(fp)
-                                tbl = pf.read_row_group(
-                                    task.row_group, columns=[adapter.MEDIA_COLUMN]
-                                )
-                                raw = _extract_raw_media_bytes(
-                                    tbl[adapter.MEDIA_COLUMN].to_pylist()[task.row_offset]
-                                )
-                            adapter.render_observation(task, raw, doc.render)
-                        except Exception:  # noqa: BLE001
-                            replaced_failures += 1
-                            continue
+                        if verify_render:
+                            # Verify task actually loads and renders cleanly.
+                            try:
+                                assert effective_access is not None
+                                src = doc.sources[task.source_file]
+                                with open_source_file(
+                                    effective_access, src, fetcher=fetcher, resolver=resolver
+                                ) as fp:
+                                    pf = pq.ParquetFile(fp)
+                                    tbl = pf.read_row_group(
+                                        task.row_group, columns=[adapter.MEDIA_COLUMN]
+                                    )
+                                    raw = _extract_raw_media_bytes(
+                                        tbl[adapter.MEDIA_COLUMN].to_pylist()[task.row_offset]
+                                    )
+                                adapter.render_observation(task, raw, doc.render)
+                            except Exception:  # noqa: BLE001
+                                replaced_failures += 1
+                                continue
                         selected.append(roster.format_handle("test", g.key, ordinal))
                         seen_docs.add(task.document_id)
                         progressed = True

@@ -62,17 +62,28 @@ class CorpusUnavailable(OrsError):
 
 @dataclass(frozen=True)
 class CorpusAccess:
-    """Where corpus Parquet & shard bytes come from. Exactly one of ``root``, ``urls``, ``base_url`` is set."""
+    """Where corpus Parquet & shard bytes come from.
+
+    At most one of ``root``, ``urls``, or ``base_url`` may be set. When ``allow_remote_sources``
+    is ``True`` (the default), a :class:`SourceFile` carrying a pinned ``remote_url`` can be opened
+    directly via :class:`RangeFile` even when no local Parquet file exists under ``root`` or when
+    none of ``root``/``urls``/``base_url`` is set.
+    """
 
     root: Path | None = None
     urls: Mapping[str, str] | None = None
     base_url: str | None = None
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    allow_remote_sources: bool = True
 
     def __post_init__(self) -> None:
         set_count = sum(x is not None for x in (self.root, self.urls, self.base_url))
-        if set_count != 1:
-            raise ValueError("CorpusAccess requires exactly one of root, urls, or base_url")
+        if set_count > 1:
+            raise ValueError("CorpusAccess accepts at most one of root, urls, or base_url")
+        if set_count == 0 and not self.allow_remote_sources:
+            raise ValueError(
+                "CorpusAccess requires one of root, urls, or base_url when allow_remote_sources=False"
+            )
         if self.base_url is not None and not self.base_url.startswith("https://"):
             raise ValueError("CorpusAccess.base_url must use https://")
         if self.urls is not None:
@@ -80,7 +91,8 @@ class CorpusAccess:
                 if not str(u).startswith("https://"):
                     raise ValueError(f"CorpusAccess.urls[{rel!r}] must use https://")
 
-    def resolve_local(self, rel_path: str) -> Path | None:
+    def resolve_local_optional(self, rel_path: str) -> Path | None:
+        """Return safe local path if ``root`` is set and file exists; ``None`` if absent."""
         if self.root is None:
             return None
         base = Path(self.root).resolve()
@@ -90,6 +102,14 @@ class CorpusAccess:
         except ValueError as exc:
             raise CorpusUnavailable("corpus path outside root") from exc
         if not candidate.is_file():
+            return None
+        return candidate
+
+    def resolve_local(self, rel_path: str) -> Path | None:
+        if self.root is None:
+            return None
+        candidate = self.resolve_local_optional(rel_path)
+        if candidate is None:
             raise CorpusUnavailable("corpus object missing")
         return candidate
 
@@ -213,8 +233,204 @@ class RangeResponse:
     body: bytes
 
 
+@dataclass(frozen=True)
+class RemoteObjectMeta:
+    """Probed metadata for one remote HTTPS Parquet object."""
+
+    url: str
+    final_url: str
+    size: int
+    etag: str | None = None
+
+
 FetcherFn = Callable[[str, Mapping[str, str]], RangeResponse]
 TransportFactoryFn = Callable[[Mapping[tuple[str, int], str]], httpx.BaseTransport]
+
+_TRANSIENT_PROBE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+
+def _parse_retry_after(raw: str | None, *, default: float, cap: float = 15.0) -> float:
+    if not raw:
+        return min(default, cap)
+    try:
+        val = float(raw.strip())
+        if val > 0:
+            return min(val, cap)
+    except ValueError:
+        pass
+    return min(default, cap)
+
+
+def probe_remote_parquet(
+    url: str,
+    *,
+    headers: Mapping[str, str] = (),  # type: ignore[assignment]
+    fetcher: FetcherFn | None = None,
+    resolver: ResolverFn | None = None,
+    transport_factory: TransportFactoryFn | None = None,
+    timeout_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS,
+    max_retries: int = 4,
+    backoff_seconds: float = 0.5,
+) -> RemoteObjectMeta:
+    """Probe remote HTTPS Parquet ``(final_url, size, etag)`` with SSRF IP pinning & redirect follow.
+
+    When ``fetcher`` is supplied (e.g. in offline tests), issues a single ``Range: bytes=0-0``
+    request through ``fetcher`` and reads total size from ``Content-Range`` and ``ETag`` from headers.
+    """
+    hdrs = dict(headers) if isinstance(headers, Mapping) else {}
+    if fetcher is not None:
+        validate_remote_url(url, resolver=resolver)
+        resp = fetcher(url, {**hdrs, "Range": "bytes=0-0"})
+        if resp.status != 206:
+            raise CorpusUnavailable("corpus remote probe rejected")
+        cr = _header_ci(resp.headers, "Content-Range")
+        if not cr:
+            raise CorpusUnavailable("corpus response missing Content-Range")
+        match = _CONTENT_RANGE_RE.match(cr.strip())
+        if not match:
+            raise CorpusUnavailable("corpus response malformed Content-Range")
+        total = int(match.group(3))
+        etag = _header_ci(resp.headers, "ETag")
+        return RemoteObjectMeta(
+            url=url,
+            final_url=url,
+            size=total,
+            etag=etag.strip() if etag else None,
+        )
+
+    orig_host = (urlparse(url).hostname or "").lower()
+    attempts = max(1, int(max_retries))
+    last_err: Exception | None = None
+
+    for attempt in range(attempts):
+        current_url = url
+        deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+        retry_sleep: float | None = None
+        fallback_to_range = False
+        try:
+            for _ in range(5):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CorpusUnavailable("corpus storage request timed out")
+
+                hop_host, hop_port, pinned_ip = _validate_and_resolve_remote_url(
+                    current_url, resolver=resolver
+                )
+                req_headers = dict(hdrs)
+                if hop_host.lower() != orig_host:
+                    req_headers = {
+                        k: v
+                        for k, v in req_headers.items()
+                        if k.lower() in _CROSS_HOST_ALLOWED_HEADERS
+                    }
+
+                pinned_map = {(hop_host.lower(), hop_port): pinned_ip}
+                transport = (
+                    transport_factory(pinned_map)
+                    if transport_factory is not None
+                    else _PinnedIPTransport(pinned_map)
+                )
+                with httpx.Client(
+                    transport=transport,
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=httpx.Timeout(remaining),
+                ) as client:
+                    resp = client.head(current_url, headers=req_headers)
+
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc:
+                        break
+                    current_url = str(resp.url.join(loc))
+                    continue
+
+                if resp.status_code in _TRANSIENT_PROBE_STATUSES and attempt + 1 < attempts:
+                    retry_sleep = _parse_retry_after(
+                        _header_ci(resp.headers, "Retry-After"),
+                        default=float(backoff_seconds) * (2**attempt),
+                    )
+                    break
+
+                if resp.status_code == 405:
+                    fallback_to_range = True
+                    break
+
+                if resp.status_code != 200:
+                    raise CorpusUnavailable("corpus remote probe rejected")
+
+                resp_headers = dict(resp.headers)
+                accept_ranges = _header_ci(resp_headers, "Accept-Ranges")
+                if accept_ranges is not None and accept_ranges.strip().lower() == "none":
+                    raise CorpusUnavailable("corpus remote object does not support byte ranges")
+
+                cl_raw = _header_ci(resp_headers, "Content-Length")
+                if cl_raw is None:
+                    fallback_to_range = True
+                    break
+                try:
+                    size = int(cl_raw.strip())
+                except ValueError as exc:
+                    raise CorpusUnavailable("corpus response invalid Content-Length") from exc
+                if size <= 0:
+                    raise CorpusUnavailable("corpus response invalid Content-Length")
+                etag = _header_ci(resp_headers, "ETag")
+                return RemoteObjectMeta(
+                    url=url,
+                    final_url=current_url,
+                    size=size,
+                    etag=etag.strip() if etag else None,
+                )
+            else:
+                raise CorpusUnavailable("corpus storage redirect limit exceeded")
+        except CorpusUnavailable:
+            raise
+        except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            last_err = exc
+            if attempt + 1 < attempts and backoff_seconds > 0:
+                time.sleep(float(backoff_seconds) * (2**attempt))
+            continue
+
+        if retry_sleep is not None:
+            time.sleep(retry_sleep)
+            continue
+
+        if fallback_to_range:
+            # Fallback to 1-byte Range GET to read Content-Range total and ETag.
+            r_resp = _default_http_fetch(
+                current_url,
+                {
+                    **(
+                        hdrs
+                        if (urlparse(current_url).hostname or "").lower() == orig_host
+                        else {}
+                    ),
+                    "Range": "bytes=0-0",
+                },
+                expected_status=206,
+                max_bytes=1,
+                deadline_seconds=timeout_seconds,
+                resolver=resolver,
+                transport_factory=transport_factory,
+            )
+            cr = _header_ci(r_resp.headers, "Content-Range")
+            if not cr:
+                raise CorpusUnavailable("corpus response missing Content-Range")
+            match = _CONTENT_RANGE_RE.match(cr.strip())
+            if not match:
+                raise CorpusUnavailable("corpus response malformed Content-Range")
+            total = int(match.group(3))
+            etag = _header_ci(r_resp.headers, "ETag")
+            return RemoteObjectMeta(
+                url=url,
+                final_url=current_url,
+                size=total,
+                etag=etag.strip() if etag else None,
+            )
+
+        raise CorpusUnavailable("corpus storage redirect limit exceeded")
+
+    raise CorpusUnavailable("corpus storage temporarily unreachable") from last_err
 
 
 def _default_http_fetch(
@@ -494,6 +710,19 @@ class RangeFile(io.RawIOBase):
         return data
 
 
+def _headers_for_remote_source(access: CorpusAccess, target_url: str) -> Mapping[str, str]:
+    """Forward ``access.headers`` only when they target the same host (avoid leaking bucket creds)."""
+    if not access.headers:
+        return {}
+    if access.base_url is None and access.urls is None:
+        return access.headers
+    target_host = (urlparse(target_url).hostname or "").lower()
+    if access.base_url is not None:
+        base_host = (urlparse(access.base_url).hostname or "").lower()
+        return access.headers if base_host == target_host else {}
+    return {}
+
+
 def open_source_file(
     access: CorpusAccess,
     source: SourceFile,
@@ -501,18 +730,37 @@ def open_source_file(
     fetcher: FetcherFn | None = None,
     resolver: ResolverFn | None = None,
 ) -> Any:
-    """Open a Parquet source file either from local mount or via strict ``RangeFile``."""
-    local = access.resolve_local(source.path)
+    """Open a Parquet source file either from local mount or via strict ``RangeFile``.
+
+    Resolution priority:
+    1. Local file under ``access.root`` (if ``access.root`` is set and the file exists on disk).
+    2. Explicit per-file grant in ``access.urls[source.path]``.
+    3. Pinned ``source.remote_url`` when ``access.allow_remote_sources`` is ``True``.
+    4. ``access.base_url / source.path``.
+    """
+    local = access.resolve_local_optional(source.path)
     if local is not None:
         if local.stat().st_size != source.size:
             raise CorpusUnavailable("corpus source size mismatch")
         return local.open("rb")
-    url = access.resolve_url(source.path)
+
+    if access.urls is not None and source.path in access.urls:
+        url = str(access.urls[source.path])
+        req_headers: Mapping[str, str] = access.headers
+    elif source.remote_url is not None and access.allow_remote_sources:
+        url = source.remote_url
+        req_headers = _headers_for_remote_source(access, url)
+    elif access.root is not None:
+        raise CorpusUnavailable("corpus object missing")
+    else:
+        url = access.resolve_url(source.path)
+        req_headers = access.headers
+
     return RangeFile(
         url,
         size=source.size,
         etag=source.etag,
-        headers=access.headers,
+        headers=req_headers,
         fetcher=fetcher,
         resolver=resolver,
     )
@@ -838,11 +1086,13 @@ __all__ = [
     "FetcherFn",
     "RangeFile",
     "RangeResponse",
+    "RemoteObjectMeta",
     "ResolverFn",
     "RowGroupCache",
     "RowGroupLease",
     "ShardDiskCache",
     "fetch_shard_bytes",
     "open_source_file",
+    "probe_remote_parquet",
     "validate_remote_url",
 ]

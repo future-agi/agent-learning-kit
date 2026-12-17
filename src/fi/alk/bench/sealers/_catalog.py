@@ -47,10 +47,17 @@ from ...harness.corpora.adapters import (
     SarvamOcrAdapter,
     StreetGeolocationAdapter,
 )
-from ...harness.corpora.index import index_corpus
+from ...harness.corpora.index import (
+    DEFAULT_REMOTE_MAX_WORKERS,
+    discover_hf_fleurs_parquet_sources,
+    fleurs_remote_row_transform,
+    index_corpus,
+    index_remote_corpus,
+)
 from ...harness.corpora.licenses import SPDX_TEXTS, license_text_sha256
 from ...harness.corpora.manifest import (
     COMMERCIAL_HOSTABLE_SPDX,
+    DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES,
     MAX_BLIND_TASKS,
     UNVERIFIED_SPDX,
     CorpusLicense,
@@ -777,6 +784,25 @@ def _make_synthetic_jpeg(label: str, *, size: tuple[int, int] = (512, 256)) -> b
     return buf.getvalue()
 
 
+_HF_FLEURS_URIS: frozenset[str] = frozenset(
+    {"hf://google/fleurs", "hf://datasets/google/fleurs"}
+)
+
+
+def _is_remote_hf_uri(raw_dir: str | Path | None) -> bool:
+    return isinstance(raw_dir, str) and raw_dir.strip().lower().startswith("hf://")
+
+
+def _validate_remote_hf_uri(spec: BundleSpec, raw_uri: str) -> None:
+    cleaned = raw_uri.strip().rstrip("/")
+    if spec.name == "fleurs_asr" and cleaned in _HF_FLEURS_URIS:
+        return
+    raise BenchError(
+        f"sealer_remote_hf_unsupported: remote URI {raw_uri!r} is not supported for bundle {spec.name!r} "
+        f"(supported: fleurs_asr with hf://google/fleurs)"
+    )
+
+
 def _require_valid_raw_dir(spec: BundleSpec, raw_dir: Path | None) -> Path | None:
     """Fail loudly if a caller-supplied ``raw_dir`` does not exist or is not a directory."""
     if raw_dir is not None and not raw_dir.is_dir():
@@ -1048,7 +1074,7 @@ def _seal_indexed_corpus_bundle(
     bundle_dir: Path,
     *,
     adapter: Any,
-    source_root: Path,
+    source_root: Path | None,
     verifier_id: str,
     hosted: bool,
     alk_commit: str,
@@ -1056,18 +1082,55 @@ def _seal_indexed_corpus_bundle(
     offline_fixture_used: bool = False,
     upstream_license_text: str | None = None,
     extra_metadata: Mapping[str, Any] | None = None,
+    remote_sources: Sequence[Any] | None = None,
+    row_transform: Any | None = None,
+    dedupe_row_keys: bool = False,
+    max_workers: int = DEFAULT_REMOTE_MAX_WORKERS,
+    max_row_group_bytes: int | None = None,
+    fetcher: Any | None = None,
+    resolver: Any | None = None,
 ) -> SealedBundleRecord:
-    """Index Parquet ``source_root`` with ``adapter`` and seal into uniform ``dist/<bundle>/``."""
+    """Index local or remote Parquet sources with ``adapter`` and seal into uniform ``dist/<bundle>/``."""
     with tempfile.TemporaryDirectory(prefix=f"alk-index-{spec.name}-") as td:
         index_dir = Path(td) / "index"
-        report = index_corpus(adapter, source_root, index_dir)
-        blind_handles, replaced = select_blind_handles(
-            report.document,
-            index_dir=index_dir,
-            source_root=source_root,
-            adapter=adapter,
-            max_blind=MAX_BLIND_TASKS,
-        )
+        is_remote = remote_sources is not None
+        if is_remote:
+            report = index_remote_corpus(
+                adapter,
+                remote_sources,  # type: ignore[arg-type]
+                index_dir,
+                max_row_group_bytes=(
+                    int(max_row_group_bytes)
+                    if max_row_group_bytes is not None
+                    else DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES
+                ),
+                max_workers=max_workers,
+                row_transform=row_transform,
+                dedupe_row_keys=dedupe_row_keys,
+                fetcher=fetcher,
+                resolver=resolver,
+            )
+            blind_handles, replaced = select_blind_handles(
+                report.document,
+                index_dir=index_dir,
+                source_root=None,
+                adapter=adapter,
+                max_blind=MAX_BLIND_TASKS,
+                verify_render=False,
+            )
+        else:
+            assert source_root is not None
+            idx_kwargs: dict[str, Any] = {}
+            if max_row_group_bytes is not None:
+                idx_kwargs["max_row_group_bytes"] = int(max_row_group_bytes)
+            report = index_corpus(adapter, source_root, index_dir, **idx_kwargs)
+            blind_handles, replaced = select_blind_handles(
+                report.document,
+                index_dir=index_dir,
+                source_root=source_root,
+                adapter=adapter,
+                max_blind=MAX_BLIND_TASKS,
+            )
         bundle_dir.mkdir(parents=True, exist_ok=True)
         shards_dir = bundle_dir / "shards"
         shards_dir.mkdir(parents=True, exist_ok=True)
@@ -1081,14 +1144,27 @@ def _seal_indexed_corpus_bundle(
             name=spec.name,
             adapter_name=adapter.name,
         )
-        proofs = {
-            "engine": "corpus_index",
+        proofs: dict[str, Any] = {
+            "engine": "corpus_remote_index" if is_remote else "corpus_index",
             "snapshot": report.document.snapshot,
             "document_overlap": 0,
             "blind_load_failures": 0,
             "blind_replaced_candidates": replaced,
             "blind_count": len(blind_handles),
+            "media_bytes_read": report.media_bytes_read,
         }
+        if is_remote:
+            proofs["remote_lazy_index"] = True
+            proofs["remote_source_count"] = len(report.document.sources)
+        remote_meta: dict[str, Any] = (
+            {
+                "remote_lazy_index": True,
+                "remote_source_count": len(report.document.sources),
+                "media_bytes_read": report.media_bytes_read,
+            }
+            if is_remote
+            else {}
+        )
         sealed = seal_corpus_suite(
             bundle_dir / "suite",
             name=spec.name,
@@ -1107,6 +1183,7 @@ def _seal_indexed_corpus_bundle(
                 "alk_commit": alk_commit,
                 "sealed_at": sealed_at,
                 "offline_fixture_used": bool(offline_fixture_used),
+                **remote_meta,
                 **(dict(extra_metadata) if extra_metadata else {}),
             },
         )
@@ -2122,14 +2199,51 @@ def _seal_fleurs_asr(
     offline_fixtures: bool,
     alk_commit: str,
     sealed_at: str,
+    remote_hf: bool = False,
+    languages: Sequence[str] | None = None,
+    max_workers: int = DEFAULT_REMOTE_MAX_WORKERS,
+    max_row_group_bytes: int | None = None,
+    remote_sources: Sequence[Any] | None = None,
+    fetcher: Any | None = None,
+    resolver: Any | None = None,
 ) -> SealedBundleRecord:
-    import numpy as np
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
     _enforce_hosted_gate(spec, hosted=hosted)
     _require_valid_raw_dir(spec, raw_dir)
     adapter = FleursAdapter()
+
+    if remote_hf or remote_sources is not None:
+        try:
+            sources = (
+                list(remote_sources)
+                if remote_sources is not None
+                else discover_hf_fleurs_parquet_sources(
+                    languages=languages,
+                    resolver=resolver,
+                )
+            )
+            return _seal_indexed_corpus_bundle(
+                spec,
+                bundle_dir,
+                adapter=adapter,
+                source_root=None,
+                verifier_id=spec.verifier_id,
+                hosted=hosted,
+                alk_commit=alk_commit,
+                sealed_at=sealed_at,
+                offline_fixture_used=False,
+                remote_sources=sources,
+                row_transform=fleurs_remote_row_transform,
+                dedupe_row_keys=True,
+                max_workers=max_workers,
+                max_row_group_bytes=max_row_group_bytes,
+                fetcher=fetcher,
+                resolver=resolver,
+                extra_metadata=(
+                    {"languages_filter": sorted(set(languages))} if languages else None
+                ),
+            )
+        except ReleaseError as exc:
+            raise BenchError(f"sealer_remote_index_failed: {exc}") from exc
 
     if raw_dir is not None:
         return _seal_indexed_corpus_bundle(
@@ -2145,9 +2259,13 @@ def _seal_fleurs_asr(
 
     if not offline_fixtures:
         raise BenchError(
-            "sealer_raw_dir_required: fleurs_asr requires --raw-dir <prepared FLEURS parquet dir> "
-            "or --offline-fixtures"
+            "sealer_raw_dir_required: fleurs_asr requires --remote-hf, "
+            "--raw-dir <prepared FLEURS parquet dir | hf://google/fleurs>, or --offline-fixtures"
         )
+
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
     wav_bytes = encode_pcm16_wav(np.zeros(16_000, dtype=np.float32), 16_000)
     rows = [
@@ -2602,6 +2720,13 @@ def seal_bundle(
     alk_commit: str | None = None,
     sealed_at: str | None = None,
     image_manifest: str | Path | None = None,
+    remote_hf: bool = False,
+    languages: Sequence[str] | None = None,
+    max_workers: int = DEFAULT_REMOTE_MAX_WORKERS,
+    max_row_group_bytes: int | None = None,
+    remote_sources: Sequence[Any] | None = None,
+    fetcher: Any | None = None,
+    resolver: Any | None = None,
 ) -> SealedBundleRecord:
     """Seal one named bundle into ``out_dir`` (enforcing hosted license compliance)."""
     spec = get_bundle_spec(name)
@@ -2609,8 +2734,21 @@ def seal_bundle(
     sealer = SEALERS[spec.name]
     commit = alk_commit or _detect_alk_commit()
     ts = sealed_at or _utc_now_iso()
-    raw_path = Path(raw_dir).expanduser().resolve() if raw_dir is not None else None
-    _require_valid_raw_dir(spec, raw_path)
+
+    use_remote_hf = bool(remote_hf) or remote_sources is not None
+    raw_path: Path | None = None
+    if _is_remote_hf_uri(raw_dir):
+        _validate_remote_hf_uri(spec, str(raw_dir))
+        use_remote_hf = True
+    elif raw_dir is not None:
+        raw_path = Path(raw_dir).expanduser().resolve()
+        _require_valid_raw_dir(spec, raw_path)
+
+    if use_remote_hf and spec.name != "fleurs_asr":
+        raise BenchError(
+            f"sealer_remote_hf_unsupported: bundle {spec.name!r} does not support --remote-hf"
+        )
+
     img_manifest_path = (
         Path(image_manifest).expanduser().resolve() if image_manifest is not None else None
     )
@@ -2628,6 +2766,14 @@ def seal_bundle(
     }
     if spec.name == "openai_math_lean":
         kwargs["image_manifest"] = img_manifest_path
+    if spec.name == "fleurs_asr":
+        kwargs["remote_hf"] = use_remote_hf
+        kwargs["languages"] = languages
+        kwargs["max_workers"] = max_workers
+        kwargs["max_row_group_bytes"] = max_row_group_bytes
+        kwargs["remote_sources"] = remote_sources
+        kwargs["fetcher"] = fetcher
+        kwargs["resolver"] = resolver
     return sealer(spec, target_dir, **kwargs)
 
 
@@ -2879,19 +3025,30 @@ def seal_all_bundles(
     alk_commit: str | None = None,
     sealed_at: str | None = None,
     image_manifest: str | Path | None = None,
+    remote_hf: bool = False,
+    languages: Sequence[str] | None = None,
+    max_workers: int = DEFAULT_REMOTE_MAX_WORKERS,
+    max_row_group_bytes: int | None = None,
+    remote_sources: Sequence[Any] | None = None,
+    fetcher: Any | None = None,
+    resolver: Any | None = None,
 ) -> dict[str, Any]:
     """Seal selected (or all hosted) bundles and emit catalog + GCS upload manifests."""
     root = Path(out_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     commit = alk_commit or _detect_alk_commit()
     ts = sealed_at or _utc_now_iso()
-    raw_map: dict[str, Path] = {}
+    raw_map: dict[str, str | Path] = {}
     for k, v in (raw_dirs or {}).items():
         bname = str(k).strip()
         spec_for_raw = get_bundle_spec(bname)
-        resolved_raw = Path(v).expanduser().resolve()
-        _require_valid_raw_dir(spec_for_raw, resolved_raw)
-        raw_map[bname] = resolved_raw
+        if _is_remote_hf_uri(v):
+            _validate_remote_hf_uri(spec_for_raw, str(v))
+            raw_map[bname] = str(v).strip()
+        else:
+            resolved_raw = Path(v).expanduser().resolve()
+            _require_valid_raw_dir(spec_for_raw, resolved_raw)
+            raw_map[bname] = resolved_raw
 
     if bundles is not None:
         selected = [str(b).strip() for b in bundles if str(b).strip()]
@@ -2907,7 +3064,15 @@ def seal_all_bundles(
         for name in selected:
             spec = get_bundle_spec(name)
             raw_for_bundle = raw_map.get(name)
-            if not spec.offline_self_contained and raw_for_bundle is None and not offline_fixtures:
+            use_remote_for_bundle = (
+                (bool(remote_hf) or remote_sources is not None) and name == "fleurs_asr"
+            ) or _is_remote_hf_uri(raw_for_bundle)
+            if (
+                not spec.offline_self_contained
+                and raw_for_bundle is None
+                and not offline_fixtures
+                and not use_remote_for_bundle
+            ):
                 # Skip external-data bundles unless explicitly requested in --bundles or --offline-fixtures.
                 if bundles is not None:
                     raise BenchError(
@@ -2923,6 +3088,13 @@ def seal_all_bundles(
                 alk_commit=commit,
                 sealed_at=ts,
                 image_manifest=image_manifest,
+                remote_hf=use_remote_for_bundle,
+                languages=languages if name == "fleurs_asr" else None,
+                max_workers=max_workers,
+                max_row_group_bytes=max_row_group_bytes if name == "fleurs_asr" else None,
+                remote_sources=remote_sources if name == "fleurs_asr" else None,
+                fetcher=fetcher if name == "fleurs_asr" else None,
+                resolver=resolver if name == "fleurs_asr" else None,
             )
             sealed_records[name] = record
 

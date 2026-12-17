@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ...harness.corpora.index import DEFAULT_REMOTE_MAX_WORKERS
 from .._errors import BenchError
 from ._catalog import (
     DEFAULT_GCS_BUCKET,
@@ -29,6 +30,18 @@ def _parse_bundles_arg(raw: str | None) -> list[str] | None:
     if raw is None or not raw.strip():
         return None
     return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _parse_languages_arg(items: Sequence[str] | None) -> list[str] | None:
+    if not items:
+        return None
+    out: list[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out or None
 
 
 def _parse_raw_dirs_arg(items: Sequence[str] | None) -> dict[str, str]:
@@ -49,9 +62,57 @@ def _parse_raw_dirs_arg(items: Sequence[str] | None) -> dict[str, str]:
     return out
 
 
+def _cmd_seal_one(args: argparse.Namespace) -> int:
+    bundle = str(args.bundle).strip()
+    raw_dirs: dict[str, str] = {}
+    if args.raw_dir:
+        raw_dirs[bundle] = str(args.raw_dir).strip()
+    languages = _parse_languages_arg(args.languages)
+    max_rg_bytes = (
+        int(float(args.max_row_group_mb) * 1024 * 1024)
+        if args.max_row_group_mb is not None
+        else None
+    )
+    result = seal_all_bundles(
+        args.out,
+        bundles=[bundle],
+        manifest_only=False,
+        offline_fixtures=bool(args.offline_fixtures),
+        raw_dirs=raw_dirs or None,
+        hosted=not bool(args.byo),
+        bucket=args.bucket,
+        prefix=args.prefix,
+        image_manifest=args.image_manifest,
+        remote_hf=bool(args.remote_hf),
+        languages=languages,
+        max_workers=int(args.max_workers),
+        max_row_group_bytes=max_rg_bytes,
+    )
+    summary = {
+        "bundle": bundle,
+        "bundle_dir": str(Path(result["out_dir"]) / bundle),
+        "out_dir": result["out_dir"],
+        "sealed_bundles": result["sealed_bundles"],
+        "hosted_backed_task_total": result["catalog"]["hosted_backed_task_total"],
+        "catalog_manifest_path": result["catalog_manifest_path"],
+        "gcs_upload_manifest_path": result["gcs_upload_manifest_path"],
+        "gcs_object_count": result["gcs_upload_manifest"]["object_count"],
+        "gcs_total_bytes": result["gcs_upload_manifest"]["total_bytes"],
+        "one_command": result["gcs_upload_manifest"]["one_command"],
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
 def _cmd_seal_all(args: argparse.Namespace) -> int:
     bundles = _parse_bundles_arg(args.bundles)
     raw_dirs = _parse_raw_dirs_arg(args.raw_dir)
+    languages = _parse_languages_arg(args.languages)
+    max_rg_bytes = (
+        int(float(args.max_row_group_mb) * 1024 * 1024)
+        if args.max_row_group_mb is not None
+        else None
+    )
     result = seal_all_bundles(
         args.out,
         bundles=bundles,
@@ -62,6 +123,10 @@ def _cmd_seal_all(args: argparse.Namespace) -> int:
         bucket=args.bucket,
         prefix=args.prefix,
         image_manifest=args.image_manifest,
+        remote_hf=bool(args.remote_hf),
+        languages=languages,
+        max_workers=int(args.max_workers),
+        max_row_group_bytes=max_rg_bytes,
     )
     summary = {
         "out_dir": result["out_dir"],
@@ -140,6 +205,78 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_one = sub.add_parser(
+        "seal",
+        help="Seal one named bundle (supports --remote-hf for zero-media-download HF indexing).",
+    )
+    p_one.add_argument("bundle", help="Bundle name to seal (e.g. fleurs_asr).")
+    p_one.add_argument(
+        "--out",
+        default="dist",
+        help="Output dist/ directory (bundle written to <out>/<bundle>; default: dist).",
+    )
+    p_one.add_argument(
+        "--hosted",
+        action="store_true",
+        default=True,
+        help="Enforce commercial hosted license allowlist (default: enabled).",
+    )
+    p_one.add_argument(
+        "--byo",
+        action="store_true",
+        help="Customer BYO mode (disables --hosted gate; default enforces hosted compliance).",
+    )
+    p_one.add_argument(
+        "--remote-hf",
+        action="store_true",
+        default=False,
+        help="Index directly from remote Hugging Face HTTPS Parquet URLs via HTTP-206 Range requests.",
+    )
+    p_one.add_argument(
+        "--raw-dir",
+        default=None,
+        help="Local raw data directory or remote HF URI (e.g. hf://google/fleurs).",
+    )
+    p_one.add_argument(
+        "--languages",
+        action="append",
+        default=None,
+        help="Optional comma-separated or repeatable language filter (e.g. kn_in,en_us; default: all).",
+    )
+    p_one.add_argument(
+        "--max-workers",
+        type=int,
+        default=DEFAULT_REMOTE_MAX_WORKERS,
+        help=f"Max concurrent workers for remote Parquet indexing (default: {DEFAULT_REMOTE_MAX_WORKERS}).",
+    )
+    p_one.add_argument(
+        "--max-row-group-mb",
+        type=float,
+        default=None,
+        help="Optional max row group size in MiB for remote Parquet indexing.",
+    )
+    p_one.add_argument(
+        "--offline-fixtures",
+        action="store_true",
+        help="Allow deterministic offline synthetic fixtures for external-data bundles.",
+    )
+    p_one.add_argument(
+        "--image-manifest",
+        default=None,
+        help="Path to a certified template release JSON or task-image-map.v1 file.",
+    )
+    p_one.add_argument(
+        "--bucket",
+        default=DEFAULT_GCS_BUCKET,
+        help=f"Target GCS staging bucket URI for upload manifest (default: {DEFAULT_GCS_BUCKET}).",
+    )
+    p_one.add_argument(
+        "--prefix",
+        default=DEFAULT_GCS_PREFIX,
+        help=f"Target GCS object prefix (default: {DEFAULT_GCS_PREFIX}).",
+    )
+    p_one.set_defaults(func=_cmd_seal_one)
+
     p_seal = sub.add_parser(
         "seal-all",
         help="Seal hosted bundles and emit catalog_manifest.json + gcs_upload_manifest.json.",
@@ -161,10 +298,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow deterministic offline synthetic fixtures for external-data bundles.",
     )
     p_seal.add_argument(
+        "--remote-hf",
+        action="store_true",
+        default=False,
+        help="Use remote HF HTTP-206 lazy indexing for supported corpora (e.g. fleurs_asr).",
+    )
+    p_seal.add_argument(
+        "--languages",
+        action="append",
+        default=None,
+        help="Optional comma-separated or repeatable language filter for multilingual corpora.",
+    )
+    p_seal.add_argument(
+        "--max-workers",
+        type=int,
+        default=DEFAULT_REMOTE_MAX_WORKERS,
+        help=f"Max concurrent workers for remote Parquet indexing (default: {DEFAULT_REMOTE_MAX_WORKERS}).",
+    )
+    p_seal.add_argument(
+        "--max-row-group-mb",
+        type=float,
+        default=None,
+        help="Optional max row group size in MiB for remote Parquet indexing.",
+    )
+    p_seal.add_argument(
         "--raw-dir",
         action="append",
         default=[],
-        help="Repeatable <bundle_name>=<path> mapping for external raw data directories.",
+        help="Repeatable <bundle_name>=<path|hf://google/fleurs> mapping for external raw data.",
     )
     p_seal.add_argument(
         "--image-manifest",

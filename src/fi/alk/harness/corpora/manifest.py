@@ -15,6 +15,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, overload
+from urllib.parse import urlparse
 
 from pydantic import Field, JsonValue, model_validator
 
@@ -50,6 +51,7 @@ UNVERIFIED_SPDX = "UNVERIFIED"
 MAX_CORPUS_SOURCES = 5_000
 MAX_BLIND_TASKS = 400
 DEFAULT_MAX_ROW_GROUP_BYTES = 256 * 1024 * 1024  # 256 MB
+DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB (HF auto-converted Parquet)
 
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _GROUP_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -67,6 +69,7 @@ class SourceFile(_Strict):
     size: int = Field(ge=0)
     etag: str | None = None
     sha256: str | None = None
+    remote_url: str | None = None
 
     @model_validator(mode="after")
     def _check_source(self) -> SourceFile:
@@ -75,6 +78,17 @@ class SourceFile(_Strict):
             raise ValueError(f"source {self.path!r} must pin at least one of etag or sha256")
         if self.sha256 is not None and not _SHA256_HEX.match(self.sha256):
             raise ValueError(f"source {self.path!r} sha256 must be 64 lowercase hex chars")
+        if self.remote_url is not None:
+            url = self.remote_url.strip()
+            if not url or url != self.remote_url or any(ch.isspace() for ch in url):
+                raise ValueError(
+                    f"source {self.path!r} remote_url must be a clean https:// URL without whitespace"
+                )
+            parsed = urlparse(url)
+            if parsed.scheme.lower() != "https" or not parsed.hostname:
+                raise ValueError(
+                    f"source {self.path!r} remote_url must use https:// with a valid host"
+                )
         return self
 
 
@@ -175,6 +189,13 @@ def compute_corpus_snapshot(document: CorpusDocument | Mapping[str, Any]) -> str
         else dict(document)
     )
     raw.pop("snapshot", None)
+    if isinstance(raw.get("sources"), list):
+        raw["sources"] = [
+            {k: v for k, v in s.items() if not (k == "remote_url" and v is None)}
+            if isinstance(s, Mapping)
+            else s
+            for s in raw["sources"]
+        ]
     return hashlib.sha256(canonical_json_bytes(raw)).hexdigest()
 
 
@@ -617,6 +638,7 @@ __all__ = [
     "BYO_ONLY_SPDX",
     "COMMERCIAL_HOSTABLE_SPDX",
     "DEFAULT_MAX_ROW_GROUP_BYTES",
+    "DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES",
     "MAX_BLIND_TASKS",
     "MAX_CORPUS_SOURCES",
     "UNVERIFIED_SPDX",

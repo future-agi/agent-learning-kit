@@ -946,7 +946,7 @@ def _bench(args: Sequence[str]) -> int:
         return _bench_import_public(args[1:])
     if args and args[0] == "from-repo":
         return _bench_from_repo(args[1:])
-    if args and args[0] in {"seal-all", "verify-seal", "seal-retro"}:
+    if args and args[0] in {"seal", "seal-all", "verify-seal", "seal-retro"}:
         from .bench.sealers._cli import main as sealers_main
 
         return sealers_main(list(args))

@@ -10,10 +10,18 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .adapters import ADAPTERS, get_adapter
-from .index import index_corpus, repack_parquet
+from .index import (
+    DEFAULT_REMOTE_MAX_WORKERS,
+    discover_hf_fleurs_parquet_sources,
+    fleurs_remote_row_transform,
+    index_corpus,
+    index_remote_corpus,
+    repack_parquet,
+)
 from .prep import PREP_ADAPTERS, prepare_fleurs, prepare_nayana
 from .manifest import (
     DEFAULT_MAX_ROW_GROUP_BYTES,
+    DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES,
     MAX_BLIND_TASKS,
     CorpusDocument,
     CorpusRoster,
@@ -93,13 +101,45 @@ def _cmd_repack(args: argparse.Namespace) -> int:
 
 def _cmd_index(args: argparse.Namespace) -> int:
     adapter = get_adapter(args.adapter)
-    report = index_corpus(
-        adapter,
-        args.root,
-        args.out,
-        max_row_group_bytes=int(args.max_row_group_mb * 1024 * 1024),
-        seed=args.seed,
-    )
+    if args.remote_hf:
+        if args.adapter != "fleurs":
+            raise ValueError(f"--remote-hf is currently supported for adapter 'fleurs', not {args.adapter!r}")
+        langs = (
+            [p.strip() for item in args.languages for p in item.split(",") if p.strip()]
+            if args.languages
+            else None
+        )
+        remote_sources = discover_hf_fleurs_parquet_sources(languages=langs)
+        max_rg = (
+            int(args.max_row_group_mb * 1024 * 1024)
+            if args.max_row_group_mb is not None
+            else DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES
+        )
+        report = index_remote_corpus(
+            adapter,
+            remote_sources,
+            args.out,
+            max_row_group_bytes=max_rg,
+            seed=args.seed,
+            max_workers=args.max_workers,
+            row_transform=fleurs_remote_row_transform,
+            dedupe_row_keys=True,
+        )
+    else:
+        if not args.root:
+            raise ValueError("index requires --root <dir> (or --remote-hf for remote HF indexing)")
+        max_rg = (
+            int(args.max_row_group_mb * 1024 * 1024)
+            if args.max_row_group_mb is not None
+            else DEFAULT_MAX_ROW_GROUP_BYTES
+        )
+        report = index_corpus(
+            adapter,
+            args.root,
+            args.out,
+            max_row_group_bytes=max_rg,
+            seed=args.seed,
+        )
     print(
         json.dumps(
             {
@@ -108,6 +148,7 @@ def _cmd_index(args: argparse.Namespace) -> int:
                 "total_tasks": report.total_tasks,
                 "groups": len(report.document.groups),
                 "shards": len(report.document.shards),
+                "sources": len(report.document.sources),
                 "written_shards": report.written_shards,
                 "reused_shards": report.reused_shards,
                 "skipped_by_reason": report.skipped_by_reason,
@@ -227,13 +268,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_index = sub.add_parser("index", help="Build metadata-only 20k-task SQLite index shards.")
     p_index.add_argument("--adapter", required=True, choices=sorted(ADAPTERS))
-    p_index.add_argument("--root", required=True)
+    p_index.add_argument("--root", default=None)
     p_index.add_argument("--out", required=True)
+    p_index.add_argument("--remote-hf", action="store_true", default=False)
+    p_index.add_argument("--languages", nargs="+", default=None)
+    p_index.add_argument("--max-workers", type=int, default=DEFAULT_REMOTE_MAX_WORKERS)
     p_index.add_argument("--seed", type=int, default=None)
     p_index.add_argument(
         "--max-row-group-mb",
         type=float,
-        default=DEFAULT_MAX_ROW_GROUP_BYTES / (1024 * 1024),
+        default=None,
     )
     p_index.set_defaults(func=_cmd_index)
 
