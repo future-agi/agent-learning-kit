@@ -17062,6 +17062,32 @@ def test_a_credential_bind_is_refused_where_its_folder_is_not_shown(
     assert str(tmp_path) not in message
 
 
+@pytest.mark.parametrize("docker_fails", [True, False])
+def test_a_credential_bind_is_refused_by_name_when_the_runner_cannot_be_read(
+    monkeypatch, tmp_path, docker_fails
+):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+
+    def docker(*_args, **_kwargs):
+        if docker_fails:
+            raise provisioning.ProvisionError("docker inspect failed")
+        return "not json"
+
+    monkeypatch.setattr(provisioning, "_docker", docker)
+
+    with pytest.raises(provisioning.ProvisionError) as refused:
+        provisioning._credential_volume(tmp_path / "key.json", "/run/k")
+
+    message = str(refused.value)
+    assert message == (
+        "a credential file the harness mounts could not be placed: the runner container "
+        "could not be inspected (check ALK_RUNNER_CONTAINER)"
+    )
+    assert str(tmp_path) not in message
+
+
 def test_every_credential_bind_at_runtime_start_goes_through_the_check():
     import ast
     import inspect

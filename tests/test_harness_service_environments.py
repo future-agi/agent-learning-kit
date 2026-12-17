@@ -4514,9 +4514,6 @@ def _unproven_cases(tmp_path):
 @pytest.mark.parametrize(
     "case",
     [
-        "inspect fails",
-        "unreadable answer",
-        "not a list",
         "no covering mount",
         "sibling folder is not a cover",
         "named volume",
@@ -4538,6 +4535,56 @@ def test_a_bind_is_refused_where_the_host_path_is_not_shown(
     message = str(refused.value)
     assert "agent: bind not shown at the same path on the Docker host" in message
     assert source not in message and "/srv/host-jobs" not in message
+
+
+_UNREADABLE = {
+    "inspect fails": "docker inspect failed",
+    "unreadable answer": "answer not readable",
+    "not a list": "answer not readable",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_UNREADABLE))
+def test_a_bind_is_refused_by_name_when_the_runner_cannot_be_read(
+    monkeypatch, tmp_path, caplog, case
+):
+    source, compose_folder = _job_folders(tmp_path)
+    _runner_mounts(monkeypatch, _unproven_cases(tmp_path)[case])
+
+    with caplog.at_level("WARNING"), pytest.raises(ProvisionError) as refused:
+        _validate_compose_security(_with_bind(), (source, compose_folder))
+
+    message = str(refused.value)
+    assert (
+        "agent: bind not checked: the runner container could not be inspected "
+        "(check ALK_RUNNER_CONTAINER)"
+    ) in message
+    assert "not shown at the same path" not in message
+    assert source not in message
+    assert _UNREADABLE[case] in caplog.text
+    assert "ALK_RUNNER_CONTAINER" in caplog.text
+    assert source not in caplog.text
+
+
+@pytest.mark.parametrize("key", ["secrets", "configs"])
+def test_a_file_spec_is_refused_by_name_when_the_runner_cannot_be_read(
+    monkeypatch, tmp_path, key
+):
+    source, _ = _job_folders(tmp_path)
+    _runner_mounts(monkeypatch, ProvisionError("docker inspect failed"))
+
+    with pytest.raises(ProvisionError, match=f"agent: {key} file not checked: the runner"):
+        _validate_compose_security(_with_file_spec(key), source)
+
+
+def test_an_error_docker_does_not_raise_is_not_taken_for_an_unreadable_runner(
+    monkeypatch, tmp_path
+):
+    source, _ = _job_folders(tmp_path)
+    _runner_mounts(monkeypatch, RuntimeError("not docker's"))
+
+    with pytest.raises(RuntimeError, match="not docker's"):
+        _validate_compose_security(_with_bind(), source)
 
 
 @pytest.mark.parametrize("key", ["secrets", "configs"])
