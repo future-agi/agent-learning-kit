@@ -1,3 +1,21 @@
+---
+kind: agent-learning.docs-page.v1
+track: simulate
+objective: reliability
+stage: simulate
+backing:
+  - examples/sdk_framework_adapter_realtime_trace.py
+artifact_kinds: []
+commands:
+  - python examples/sdk_framework_adapter_realtime_trace.py artifacts/realtime-trace.json
+postcondition: python -c "from fi.alk.harness.hosted_scheduler import PROVIDER_RATE_LIMITED; assert PROVIDER_RATE_LIMITED == 'provider_rate_limited'; print('ok')"
+claims: []
+doctor_checks:
+  - missing_engine_modules
+  - public_boundary_passed
+opt_in_lane: false
+---
+
 # Vapi and Retell targets in the hosted harness
 
 The hosted harness supports two deliberately separate modes for Vapi and Retell.
@@ -124,6 +142,16 @@ The platform automatically permits the Vapi or Retell API and call transport dom
 matching run-scoped API key is present. Provider keys remain encrypted at rest, are materialized
 only into the hosted attempt, and are never stored in the bundle or lifecycle receipt.
 
+When a hosted run has the live-listen monitor callback (`CALL_MONITOR`) active so someone can
+listen live from the Future AGI dashboard, ALK passes a per-call
+`assistantOverrides.monitorPlan.listenEnabled: true` override on Vapi call creation (`POST /call`)
+so Vapi returns a short-lived `monitor.listenUrl` (emitted via the v1.4 `call_monitor` event). This
+override applies only to the individual call and never modifies the saved Vapi assistant
+definition; local and CLI runs do not set `CALL_MONITOR` and do not send it. ALK keeps `listen_url`
+strictly in process memory and never writes it to the on-disk event spool or logs. See
+[Hosted Outbound Event Vocabulary (v1.4)](../reference/hosted-outbound-channels.md) for the
+`call_monitor` payload and redaction rules.
+
 ## Observed target metrics
 
 After a Vapi or Retell call ends, ALK fetches the provider's final call record and reports the
@@ -144,3 +172,15 @@ Missing manifests, missing declared secrets, invalid receipts, unavailable callb
 non-zero lifecycle commands fail before calls begin as environment or infrastructure failures.
 They are not reported as agent-quality failures. Cleanup runs before process teardown on success,
 failure, or cancellation.
+
+When Vapi or Retell returns a retryable HTTP `429` or `503` during call creation, ALK parses the
+`Retry-After` header (clamped to `0..3600` seconds) and pauses new call dispatch for that provider
+through `ProviderPauseGate`. The worker immediately emits a v1.4 `provider_paused` event
+(`{provider, status_code, retry_after_s, queued}`), holds queued calls instead of failing them,
+retries after the cooldown, and emits `provider_resumed` (`{provider}`) once dispatch resumes. If
+retries exhaust or cancellation interrupts the pause, the affected trial closes with an `errored`
+receipt carrying `failure.code = "provider_rate_limited"` and `failure.domain = "connectivity"`.
+`provider_rate_limited` is treated as a connectivity fault: it is never scored as an agent-quality
+failure and is not billed. See
+[Hosted Outbound Event Vocabulary (v1.4)](../reference/hosted-outbound-channels.md) for the full
+v1.4 outbound event contract and backwards-compatibility rules.
