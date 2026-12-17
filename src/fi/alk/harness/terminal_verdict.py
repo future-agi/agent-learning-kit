@@ -41,6 +41,7 @@ from enum import Enum
 from typing import Any, Mapping, Protocol, Sequence, TypeVar
 
 from .judge import INCONCLUSIVE, UNMEASURED
+from .reward_weighting import validate_score_inputs
 
 # The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
 # every reward names the rules that scored it and two rewards are comparable only when it matches
@@ -339,23 +340,9 @@ def scored_decision(
     ``Decision(Status.ERRORED, "evidence_unmeasured", ...)``, as every grader does.
     """
 
-    def number(value: Any) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
-
-    if not isinstance(passed, bool):
-        raise ValueError("passed is a bool")
-    if not number(score) or not 0.0 <= score <= 1.0:
-        raise ValueError("score is a number from 0.0 to 1.0")
-    if threshold is not None and (not number(threshold) or not 0.0 < threshold <= 1.0):
-        raise ValueError("threshold is a number above 0.0 and at most 1.0")
-    if not isinstance(verifier, str) or not verifier.strip():
-        raise ValueError("verifier is the verifier's id")
-    if not isinstance(gate, bool):
-        raise ValueError("gate is a bool")
-    if gate and passed:
-        raise ValueError("a gated trial cannot pass")
-    threshold_f = float(threshold) if threshold is not None else None
-    verifier_id = verifier.strip()
+    score_f, threshold_f, verifier_id = validate_score_inputs(
+        passed, score, verifier, gate=gate, threshold=threshold
+    )
     return Decision(
         status=Status.PASSED if passed else Status.FAILED,
         # Where every caller of the official reward reads which verifier scored it, and at what pass mark.
@@ -363,7 +350,7 @@ def scored_decision(
             **(provenance or {}),
             "verifier": {"id": verifier_id, "pass_threshold": threshold_f},
         },
-        score=float(score),
+        score=score_f,
         score_threshold=threshold_f,
         score_gate=gate,
         score_verifier=verifier_id,

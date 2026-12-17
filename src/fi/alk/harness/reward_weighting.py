@@ -154,6 +154,34 @@ def weighted_reward(
     }
 
 
+def _finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+
+
+def validate_score_inputs(
+    passed: Any,
+    score: Any,
+    verifier: Any,
+    *,
+    gate: Any = False,
+    threshold: Any = None,
+) -> tuple[float, float | None, str]:
+    """Validate continuous-score inputs shared by `scored_reward` and `terminal_verdict.scored_decision`."""
+    if not isinstance(passed, bool):
+        raise ValueError("passed is a bool")
+    if not _finite_number(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("score is a number from 0.0 to 1.0")
+    if threshold is not None and (not _finite_number(threshold) or not 0.0 < threshold <= 1.0):
+        raise ValueError("threshold is a number above 0.0 and at most 1.0")
+    if not isinstance(verifier, str) or not verifier.strip():
+        raise ValueError("verifier is the verifier's id")
+    if not isinstance(gate, bool):
+        raise ValueError("gate is a bool")
+    if gate and passed:
+        raise ValueError("a gated trial cannot pass")
+    return float(score), (float(threshold) if threshold is not None else None), verifier.strip()
+
+
 def scored_reward(
     *,
     passed: bool,
@@ -162,23 +190,12 @@ def scored_reward(
     gate: bool = False,
     threshold: Any = None,
 ) -> dict[str, Any]:
-    def number(value: Any) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
-
-    if (
-        not isinstance(passed, bool)
-        or not number(score)
-        or not 0.0 <= score <= 1.0
-        or (threshold is not None and (not number(threshold) or not 0.0 < threshold <= 1.0))
-        or not isinstance(verifier, str)
-        or not verifier.strip()
-        or not isinstance(gate, bool)
-        or (passed and gate)
-    ):
+    try:
+        score, threshold_f, verifier_id = validate_score_inputs(
+            passed, score, verifier, gate=gate, threshold=threshold
+        )
+    except ValueError:
         return no_value(SCORE_INVALID)
-
-    score = float(score)
-    threshold_f = float(threshold) if threshold is not None else None
     if gate:
         value, reason = 0.0, "verifier_gate"
     elif threshold_f is None:
@@ -203,5 +220,5 @@ def scored_reward(
         "value": value,
         "reason": reason,
         "partial_cap": PARTIAL_CAP,
-        "score": {"value": score, "pass_threshold": threshold_f, "verifier_id": verifier.strip()},
+        "score": {"value": score, "pass_threshold": threshold_f, "verifier_id": verifier_id},
     }
