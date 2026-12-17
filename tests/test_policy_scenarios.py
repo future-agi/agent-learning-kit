@@ -310,9 +310,7 @@ def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
     abs_target = tmp_path / "abs_target.json"
 
     fake_bundle = PolicyScenarioBundle(
-        source=str(dummy_policy),
-        source_kind="text",
-        rules=(),
+        rule_set="",
         scenarios=(),
         components=(
             {"rule_id": "../escape", "name": "c1"},
@@ -320,6 +318,7 @@ def test_cli_from_policy_components_dir_confines_and_dedups_rule_ids(
             {"rule_id": "/tmp/abs", "name": "c3"},
             {"rule_id": str(abs_target.with_suffix("")), "name": "c4"},
         ),
+        rule_map="",
         coverage={},
     )
     monkeypatch.setattr(
