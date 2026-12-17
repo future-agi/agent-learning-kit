@@ -2156,6 +2156,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
+        "seal_provider_metadata",
+    ): (
+        2,
+        _READS
+        + " (reseals manifest.json with prior provider metadata before writing runtime evidence, not the contract)",
+    ),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once",
         "shutil.copyfile",
     ): (
         1,
@@ -2300,8 +2309,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "checks contract.json is there; writes the job state",
     ),
     ("fi.alk.harness.source_data_invariants", "author_invariants", "write_text"): (
-        2,
+        1,
         _READS + " (the invariants file)",
+    ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_record_not_applicable",
+    ): (
+        2,
+        _READS + " (writes the not-applicable invariants file)",
     ),
     # Copies: each carries the authoring contract.json, already cleaned, into a bundle.
     ("fi.alk.harness.bundle", "export_session_bundle", "Path.replace"): (1, _COPIES),
@@ -2728,6 +2745,14 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "HttpChatCallRunner._run",
         "_drive_conversation",
     ): (1, _TRACE),
+    (
+        "fi.alk.harness.retell_chat_call_runner",
+        "RetellChatCallRunner._run",
+        "_bind_call",
+    ): (
+        2,
+        "registers the active call id for the world-door / benchmark provider proxy, not the contract",
+    ),
     (
         "fi.alk.harness.retell_chat_call_runner",
         "RetellChatCallRunner._run",

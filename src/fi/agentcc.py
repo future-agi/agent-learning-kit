@@ -61,6 +61,56 @@ def gateway() -> Gateway | None:
     return Gateway(base_url=base_url.rstrip("/"), api_key=api_key)
 
 
+# The execution-scoped key the platform gives hosted authoring, so it can meter authoring
+# from the gateway's own record of each call rather than from a ledger the sandbox writes.
+AUTHORING_KEY_ENV = "ALK_AUTHORING_GATEWAY_API_KEY"
+# The platform names the builder chat's spend ledger here (harness.spend.JOURNAL_ALIAS).
+_LEDGER_ENV = "ALK_SPEND_JOURNAL"
+_keeps_authoring_ledger = False
+
+
+def keep_authoring_ledger(active: bool) -> None:
+    """Say whether this process keeps an authoring spend ledger (``harness.spend.journal_to``)."""
+    global _keeps_authoring_ledger
+    _keeps_authoring_ledger = bool(active)
+
+
+def authoring_api_key() -> str:
+    """The scoped authoring key, in a process that authors; otherwise ``""``.
+
+    A process authors when it keeps an authoring spend ledger: the build, adaptation, design
+    and builder chat do; the run phase does not. Those are exactly the calls the platform
+    billed as authoring from that ledger, so metering them on this key changes no one's bill.
+    The run phase's simulated customer and judge, billed as text usage, keep the simulator
+    key even when this one is in their environment.
+    """
+    key = os.environ.get(AUTHORING_KEY_ENV, "").strip()
+    if not key:
+        return ""
+    if _keeps_authoring_ledger or os.environ.get(_LEDGER_ENV, "").strip():
+        return key
+    return ""
+
+
+def authoring_gateway() -> Gateway | None:
+    """The gateway for an authoring call: the scoped key where this process authors, else ``gateway()``."""
+    key = authoring_api_key()
+    if not key:
+        return gateway()
+    base_url = os.environ.get("AGENTCC_BASE_URL", "").strip() or DEFAULT_BASE_URL
+    return Gateway(base_url=base_url.rstrip("/"), api_key=key)
+
+
+def drop_authoring_identity() -> None:
+    """Remove the scoped key from a process that only runs, and from what it starts.
+
+    For the run phase's entrypoint: it authors nothing, so nothing it runs, or spawns, may
+    carry the key whatever ledger it later keeps.
+    """
+    os.environ.pop(AUTHORING_KEY_ENV, None)
+    keep_authoring_ledger(False)
+
+
 def vendor_model(model: str) -> str:
     """The vendor's own name for a gateway model: ``vertex_ai/gemini-3.7-flash`` is ``gemini-3.7-flash``.
 

@@ -42,7 +42,7 @@ from .egress_proxy import (
     is_forbidden_ip,
     is_numeric_ipv4_host,
 )
-from .job import FailureDomain, HarnessFailure, HarnessStage
+from .job import CUA_ENDPOINT, FailureDomain, HarnessFailure, HarnessStage, SourceKind
 from .releases import ReleaseError, validate_site_host
 from .url_gym.determinism import (
     DEFAULT_LOCALE,
@@ -1118,6 +1118,24 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
     )
 
 
+def remote_cua_surface(job: Any) -> Literal["browser", "desktop"] | None:
+    """The surface a remote ``cua_endpoint`` agent drives, or ``None`` for every other agent."""
+    if job is None:
+        return None
+    source = getattr(job, "source", None)
+    agent = getattr(job, "agent", None)
+    if (
+        getattr(source, "kind", None) is not SourceKind.REMOTE
+        or str(getattr(agent, "connector", "") or "").strip().lower() != CUA_ENDPOINT
+    ):
+        return None
+    return (
+        "desktop"
+        if desktop_config(getattr(job, "metadata", None)).enabled
+        else "browser"
+    )
+
+
 def surface_config(metadata: Mapping[str, Any] | None) -> SurfaceConfig:
     """Parse and validate all browser/desktop settings from job metadata."""
     if not isinstance(metadata, Mapping):
@@ -1324,15 +1342,3 @@ def refuse_saved_contract(folder: Path, metadata: Mapping[str, Any] | None) -> s
         return None
     write_failure_file(failure, folder)
     return failure.code
-
-
-DEFAULT_E2B_BROWSER_TEMPLATE = "alk-hosted"
-DEFAULT_E2B_DESKTOP_TEMPLATE = "alk-hosted-desktop"
-
-
-def e2b_template_for_needs(environment_needs: tuple[str, ...] | list[str] | frozenset[str] | set[str] | None) -> str:
-    """Select the E2B sandbox template matching the contract's ``environment_needs`` (P1-7)."""
-    needs = {str(n).lower() for n in (environment_needs or ())}
-    if "desktop" in needs:
-        return os.environ.get("ALK_E2B_DESKTOP_TEMPLATE") or DEFAULT_E2B_DESKTOP_TEMPLATE
-    return os.environ.get("ALK_E2B_TEMPLATE") or DEFAULT_E2B_BROWSER_TEMPLATE

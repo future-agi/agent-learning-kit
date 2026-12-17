@@ -37,6 +37,7 @@ from .bundle import CapabilityProtocol
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
+    REMOTE_CUA_PACKAGING,
     BundleFileV2,
     EnvironmentBundleV2,
     ManagedEngine,
@@ -258,7 +259,6 @@ def preflight_bundle(
             manifest, secret_refs, policy_endpoint=policy_endpoint
         )  # 5
         _verify_provider_lifecycle(manifest)  # 5
-        _verify_provider_import(manifest)  # 5
         _verify_depends_on(manifest)  # 5
         _verify_engine_catalog(manifest)  # 5
         _verify_fixed_port_not_reserved(manifest)  # 5 / §2b
@@ -269,6 +269,7 @@ def preflight_bundle(
         _verify_reserved_names(bundle_dir, manifest)  # 5
         _verify_seed_files_on_disk_and_listed(bundle_dir, manifest, files)  # 5
 
+    _verify_provider_import(manifest)  # 5
     _verify_no_sql_store(manifest)  # 6
     _verify_resource_sanity(manifest, parallelism=parallelism)  # 7
 
@@ -684,11 +685,15 @@ def _verify_secret_purposes(
         for process in manifest.processes
         if isinstance(process, SourceProcess)
     )
+    remote_cua_claims_target_provider = (
+        manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+    )
     guest_claims_target_provider = (
         process_claims_target_provider
         or lifecycle_claims_target_provider
         or provider_import_claims_target_provider
         or connect_only_claims_target_provider
+        or remote_cua_claims_target_provider
     )
     # On RL Path B, the platform omits the agent's model target_provider key so PolicyRelay supplies
     # the loopback token instead; non-agent processes (e.g. svc-tools) and non-model lifecycle
@@ -766,19 +771,35 @@ def _verify_provider_import(manifest: EnvironmentBundleV2) -> None:
         )
     if spec.request_binding:
         # Only per-tool admission puts the world secret on the clone's tools, and the runner
-        # registers each call's token in the world's PostgreSQL.
+        # registers each call's token in the world's PostgreSQL or active-call file.
         if spec.admission != "per_tool":
             raise PreflightError(
                 "bundle_manifest_invalid",
                 "provider_import request_binding requires admission 'per_tool'",
             )
-        if not any(
+        has_postgres = any(
             item.protocol is CapabilityProtocol.POSTGRES
             for item in manifest.capabilities.values()
-        ):
+        )
+        public_process = next(
+            (
+                process
+                for process in manifest.processes
+                if isinstance(process, SourceProcess)
+                and process.name == capability.service
+            ),
+            None,
+        )
+        has_active_call_file = (
+            public_process is not None
+            and public_process.environment.get("ALK_BENCHMARK_ACTIVE_CALL_FILE")
+            == "{{WORLD_DIR}}/benchmark_active_call.json"
+        )
+        if not (has_postgres or has_active_call_file):
             raise PreflightError(
                 "capability_unresolved",
-                "provider_import request_binding requires a postgres capability",
+                "provider_import request_binding requires a postgres capability or "
+                "ALK_BENCHMARK_ACTIVE_CALL_FILE on the public capability service",
             )
 
 

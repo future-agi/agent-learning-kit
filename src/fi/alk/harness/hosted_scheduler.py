@@ -45,6 +45,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
@@ -55,7 +56,7 @@ from .egress_failure import (
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FailureDomain, HarnessStage, JobSkill
+from .job import FAILURE_CODE_DOMAIN, FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -71,6 +72,9 @@ from .world_door import (
     worker_due,
 )
 from .judge import judge_sub_goal as _judge
+from .scenario_clock import CHECKS_HELD, TOKENS_HELD, anchor_of, checks_fix_dates
+from .scenario_clock import dated_scenario, has_tokens, run_offset, sends_dates, shift_world
+from .scenario_dates import clock_date, may_have_passed, passed_dates
 from .outbound import (
     HostedAttemptSupersededError,
     HostedChannelFailedError,
@@ -647,8 +651,9 @@ CANCEL_SEAL_ENV = "ALK_CANCEL_SEAL_SECONDS"
 _CANCEL_SEAL_DEFAULT_SECONDS = 15.0
 _CANCEL_POLL_SECONDS = 0.5
 # After a stop, a call that already sealed gets this long past the seal bound to deliver what it kept (uploads through a
-# platform that is busy with the stop itself), then it is cut like any other.
-_SEALED_DELIVERY_SECONDS = 60.0
+# platform that is busy with the stop itself), then it is cut like any other. Kept within the 45s platform cancel-seal
+# cap together with `_CANCEL_SEAL_DEFAULT_SECONDS` (15s + 30s = 45s).
+_SEALED_DELIVERY_SECONDS = 30.0
 # How often a call's watcher reads the trial's worker deadlines, for a worker the app serves as its own process.
 _WORKER_STOP_POLL_SECONDS = 0.5
 
@@ -916,61 +921,19 @@ class OutboundPort(Protocol):
 # (domain infrastructure).
 
 WORKER_LIMITS_NOT_ENFORCED = "worker_limits_not_enforced"
+SCENARIO_DATES_PASSED = "scenario_dates_passed"
+# How long reading the world's clock before a call may take; past it the trial runs as usual, and its world is
+# discarded afterwards because the read's thread is left running on it (M13).
+CLOCK_READ_TIMEOUT_SECONDS = 10.0
+CLOCK_READ_ABANDONED = "the world's clock read overran its budget; its thread was left running on this world"
 
-_CODE_DOMAIN: dict[str, FailureDomain] = {
-    "setup_crashed": FailureDomain.SIMULATOR,
-    "setup_timeout": FailureDomain.SIMULATOR,
-    "ready_timeout": FailureDomain.SIMULATOR,
-    "check_timeout": FailureDomain.SIMULATOR,
-    "ready_not_ready": FailureDomain.SIMULATOR,
-    "ready_broken": FailureDomain.SIMULATOR,
-    "check_broken": FailureDomain.SIMULATOR,
-    "judge_undecided": FailureDomain.SIMULATOR,
-    "caller_off_script": FailureDomain.SIMULATOR,
-    "duplicate_commit": FailureDomain.AGENT,
-    "evidence_unmeasured": FailureDomain.SIMULATOR,
-    "evidence_missing": FailureDomain.SIMULATOR,
-    "actor_missing": FailureDomain.SIMULATOR,
-    # The scenario relies on worker limits the environment's sealed world door cannot hold; rebuilding it fixes that.
-    "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
-    "world_usage": FailureDomain.SIMULATOR,
-    "world_unavailable": FailureDomain.ENVIRONMENT,
-    "site_reset_failed": FailureDomain.ENVIRONMENT,
-    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
-    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
-    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
-    "state_too_large": FailureDomain.SIMULATOR,
-    "call_failed": FailureDomain.INFRASTRUCTURE,
-    # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
-    # like `call_failed`, so it retries once on a fresh world (run-178's post-recovery deliveries
-    # give a retry genuine success probability); classified scenario-errored, never world
-    # retirement (C3 §7 decision 2).
-    "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
-    "target_agent_failed": FailureDomain.AGENT,
-    "policy_bypassed": FailureDomain.AGENT,
-    "trainer_policy_unreachable": FailureDomain.TRAINER,
-    "target_agent_stalled": FailureDomain.AGENT,
-    "target_agent_tool_failed": FailureDomain.AGENT,
-    "egress_blocked": FailureDomain.AGENT,
-    "target_auth_failed": FailureDomain.AGENT,
-    "target_timeout": FailureDomain.AGENT,
-    "target_protocol_error": FailureDomain.AGENT,
-    "policy_protocol_error": FailureDomain.AGENT,
-    "simulator_stalled": FailureDomain.SIMULATOR,
-    "driver_crashed": FailureDomain.SIMULATOR,
-    # The person stopped the run: never retried, never scored, never infrastructure.
-    "user_canceled": FailureDomain.PLATFORM_SYNC,
-    "usage_exhausted": FailureDomain.PLATFORM_SYNC,
-    "usage_check_failed": FailureDomain.PLATFORM_SYNC,
-    "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
-}
+_CODE_DOMAIN: dict[str, FailureDomain] = FAILURE_CODE_DOMAIN
 _NOT_RUN_AGAIN = frozenset(
     {
         "text_rehearsal_no_reply",
         "text_rehearsal_unsupported_transport",
         "text_rehearsal_call_actors_unsupported",
+        "vapi_target_id_unavailable",
     }
 )
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
@@ -1322,6 +1285,10 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("world_error") == EvidenceUnavailable.__name__:
+                    raise EvidenceUnavailable(
+                        "the world's action log could not be read"
+                    )
                 error_types = {
                     error.__name__: error
                     for error in (
@@ -1386,7 +1353,9 @@ async def _invoke(
         # own accepted tradeoff; its world is discarded rather than reused (M13).
         raise _PhaseTimeout(phase) from exc
     except EvidenceUnavailable as exc:
-        raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        if phase == "check":
+            raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        raise _PhaseCrashed(phase, exc) from exc
     except WorldUnavailable as exc:
         raise _PhaseWorldGone(phase, exc) from exc
     except WorldStateTooLarge as exc:
@@ -2601,6 +2570,8 @@ class HostedScheduler:
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
         rl_attempt: int | None = None,
         judge_max_concurrency: int | None = None,
+        pinned_clock: bool = True,
+        today: Callable[[], date] | None = None,
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
@@ -2611,6 +2582,16 @@ class HostedScheduler:
             if simulated_sites is not None
             else list(getattr(pool, "simulated_sites", ()))
         )
+        # The bundle was composed from sealed releases (a prebuilt environment and its suite): its world runs at the
+        # clock it was sealed with, so the dates its scenarios fix stay consistent and are never held as passed.
+        # True unless the caller says otherwise, so a caller that does not wire it never holds a prebuilt world.
+        self._pinned_clock = pinned_clock
+        # Worlds whose clock read overran and left its thread running on them: discarded once their trial ends.
+        self._abandoned_reads: set[int] = set()
+        # The run's date, injected so a test never depends on the wall clock.
+        self._today = today or (lambda: datetime.now(timezone.utc).date())
+        # The date the run's dates are moved to, read once with its first trial so every scenario agrees.
+        self._run_day: date | None = None
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
         self._worker_names = dict(worker_names or {})
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
@@ -3421,6 +3402,9 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+            # Taken before any await: this world is still this trial's alone.
+            read_abandoned = world_index in self._abandoned_reads
+            self._abandoned_reads.discard(world_index)
 
             if isinstance(outcome, _DeferredJudge):
                 deferred = outcome
@@ -3435,7 +3419,12 @@ class HostedScheduler:
                     )
                     # Release the world slot BEFORE async LLM judging so the next scenario's world
                     # reset and call overlap judging instead of idling behind judge latency.
-                    await self._pool.release(world_index)
+                    if read_abandoned:
+                        await self._pool.mark_unhealthy(
+                            world_index, cause=CLOCK_READ_ABANDONED
+                        )
+                    else:
+                        await self._pool.release(world_index)
                     world_resolved = True
                     if self._pool.fenced is not None:
                         return None
@@ -3499,9 +3488,14 @@ class HostedScheduler:
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
                 if not world_resolved:
-                    if outcome.mark_unhealthy:
+                    if outcome.mark_unhealthy or read_abandoned:
                         await self._pool.mark_unhealthy(
-                            world_index, cause=outcome.failure.message
+                            world_index,
+                            cause=(
+                                outcome.failure.message
+                                if outcome.mark_unhealthy
+                                else CLOCK_READ_ABANDONED
+                            ),
                         )
                     else:
                         await self._pool.release(world_index)
@@ -3585,7 +3579,7 @@ class HostedScheduler:
             # world is fine) or a non-retryable fault from `_fault()`. For the latter, an
             # exception/overrun code means the world is half-applied and must be discarded rather
             # than handed to the next scenario; `ready_not_ready` is a clean verdict and keeps
-            # `release()`.
+            # `release()`. A world whose clock read was abandoned is discarded the same way.
             if not world_resolved:
                 if (
                     outcome.failure is not None
@@ -3593,6 +3587,10 @@ class HostedScheduler:
                 ):
                     await self._pool.mark_unhealthy(
                         world_index, cause=outcome.failure.message
+                    )
+                elif read_abandoned:
+                    await self._pool.mark_unhealthy(
+                        world_index, cause=CLOCK_READ_ABANDONED
                     )
                 else:
                     await self._pool.release(world_index)
@@ -3754,13 +3752,34 @@ class HostedScheduler:
                 sub_goals=_unjudged(scenario.sub_goals),
             )
 
+        # A stopped run never waits on the world's clock.
+        passed: list[str] = []
+        if not self._cancel_requested():
+            scenario, passed = await self._at_run_date(scenario, world, read_only, world_index)
         if self._cancel_requested():
-            # Stopped before this call started: nothing ran, nothing to seal.
+            # Stopped before this call started: nothing ran, nothing to seal. A stop wins over a date hold, so a
+            # stopped run reads as cancelled.
             return self._fault(
                 scenario,
                 world_index,
                 attempt,
                 _failure(USER_CANCELED, USER_CANCELED_MESSAGE),
+                sub_goals=_unjudged(scenario.sub_goals),
+                call=None,
+                retry=False,
+            )
+        if passed:
+            # Fixes a date the run's date has passed, so no agent can pass it: held, every check unmeasured, and no
+            # call is placed for it.
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    SCENARIO_DATES_PASSED,
+                    "inconclusive: scenario problem, not the agent's: "
+                    + "; ".join(passed),
+                ),
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=None,
                 retry=False,
@@ -4076,14 +4095,15 @@ class HostedScheduler:
         calls = graded_calls(
             call_outcome.calls
         )  # m12: `folder.py::_RUNNABLE` expects a list, not a tuple.
+        requires_tool_evidence = getattr(scenario, "requires_tool_evidence", True)
+        if getattr(scenario, "starts_with", None) and not getattr(self._call_runner, "sends_starts_with", False):
+            # Without the event this is an ordinary call: its sub-goals still need their tool evidence.
+            requires_tool_evidence = getattr(scenario, "needs_tool_action", requires_tool_evidence)
         if not calls and (
             call_outcome.tool_capture_failed
             or (
                 not call_outcome.evidence_collected
-                and (
-                    self._require_tool_workflow
-                    or getattr(scenario, "requires_tool_evidence", True)
-                )
+                and (self._require_tool_workflow or requires_tool_evidence)
             )
         ):
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
@@ -4173,6 +4193,7 @@ class HostedScheduler:
         sub_goal_results: list[SubGoalResult] = []
         judged_pending: list[tuple[int, Any]] = []
         checked: dict[int, _Verdict] = {}
+        lacking_evidence: set[str] = set()
         check_handle = world.read_only()
         broken_failure: ReceiptFailure | None = None
         for goal in scenario.sub_goals:
@@ -4299,6 +4320,7 @@ class HostedScheduler:
             if outcome.unmeasured is not None and (
                 not goal.judged or getattr(goal, "both", False)
             ):
+                lacking_evidence.add(goal.name)
                 # The check read the world's action log and the log could not be read: no verdict on missing evidence.
                 sub_goal_results.append(
                     SubGoalResult(
@@ -4443,6 +4465,7 @@ class HostedScheduler:
                     judged_pending=judged_pending,
                     checked=checked,
                     broken_failure=broken_failure,
+                    lacking_evidence=frozenset(lacking_evidence),
                     note=note,
                     evidence=evidence,
                     surface_browser=surface_browser,
@@ -4468,6 +4491,7 @@ class HostedScheduler:
             judged_pending=judged_pending,
             checked=checked,
             broken_failure=broken_failure,
+            lacking_evidence=frozenset(lacking_evidence),
             note=note,
             evidence=evidence,
             surface_browser=surface_browser,
@@ -4491,6 +4515,7 @@ class HostedScheduler:
         judged_pending: list[tuple[int, Any]],
         checked: dict[int, _Verdict],
         broken_failure: ReceiptFailure | None,
+        lacking_evidence: frozenset[str] = frozenset(),
         note: str | None,
         evidence: bool,
         surface_browser: Any,
@@ -4542,13 +4567,48 @@ class HostedScheduler:
                         "actions": list(call_outcome.world_actions),
                         "briefs": dict(call_outcome.actor_briefs),
                     }
-                joint_verdicts, off_script, caused = await self._judge_jointly(
-                    [goal for _, goal in judged_pending],
-                    check_handle,
-                    calls,
-                    call_outcome,
-                    offered,
-                )
+                # Batch only goals that see the same worker's actions. The empty subject
+                # is the whole trial. An omitted verdict falls back with the same calls.
+                from .call_runner import is_worker_call
+
+                judge_groups: dict[str, tuple[Sequence[Any], list[Any]]] = {}
+                for _, goal in judged_pending:
+                    subject = getattr(goal, "worker", "")
+                    if subject not in judge_groups:
+                        subject_calls: Sequence[Any] = (
+                            [
+                                one
+                                for one in calls
+                                if is_worker_call(
+                                    one, subject, self._worker_names.get(subject, "")
+                                )
+                            ]
+                            if subject
+                            else calls
+                        )
+                        judge_groups[subject] = (subject_calls, [])
+                    judge_groups[subject][1].append(goal)
+
+                verdicts: dict[tuple[str, str], Any] = {}
+                alone: list[tuple[str, Any, Sequence[Any]]] = []
+                for subject, (subject_calls, goals) in judge_groups.items():
+                    decided, note_off_script, note_caused = await self._judge_jointly(
+                        goals,
+                        check_handle,
+                        subject_calls,
+                        call_outcome,
+                        offered,
+                    )
+                    off_script = off_script or note_off_script
+                    caused = caused | note_caused
+                    verdicts.update(
+                        {(subject, name): value for name, value in decided.items()}
+                    )
+                    alone.extend(
+                        (subject, g, subject_calls)
+                        for g in goals
+                        if g.name not in decided
+                    )
                 try:
                     accepted = inspect.signature(self._judge).parameters
                 except (TypeError, ValueError):
@@ -4557,7 +4617,7 @@ class HostedScheduler:
                     name: value for name, value in offered.items() if name in accepted
                 }
 
-                async def _settle(goal: Any) -> Any:
+                async def _settle(goal: Any, subject_calls: Sequence[Any]) -> Any:
                     # Awaited, not called inline: calling an injected judge whose signature does
                     # not match raises while the coroutines are still being built, which is
                     # outside `gather`'s net and errors the scenario. Inside a coroutine it is
@@ -4565,25 +4625,23 @@ class HostedScheduler:
                     return await self._judge(
                         goal,
                         check_handle,
-                        calls,
+                        subject_calls,
                         messages=call_outcome.messages,
                         **context,
                     )
 
-                alone = [
-                    goal
-                    for _, goal in judged_pending
-                    if goal.name not in joint_verdicts
-                ]
                 settled = await asyncio.gather(
-                    *(_settle(goal) for goal in alone), return_exceptions=True
+                    *(_settle(g, selected) for _, g, selected in alone),
+                    return_exceptions=True,
                 )
-                verdicts = {
-                    **joint_verdicts,
-                    **{goal.name: outcome for goal, outcome in zip(alone, settled)},
-                }
+                verdicts.update(
+                    {
+                        (subject, g.name): value
+                        for (subject, g, _), value in zip(alone, settled)
+                    }
+                )
             for slot, goal in judged_pending:
-                outcome = verdicts[goal.name]
+                outcome = verdicts[getattr(goal, "worker", ""), goal.name]
                 if isinstance(outcome, BaseException):
                     logger.warning("judge could not run for %s: %r", goal.name, outcome)
                     held, why = None, ""
@@ -4842,10 +4900,11 @@ class HostedScheduler:
                 goal.name
                 for goal in scenario.sub_goals
                 if _missing_evidence(goal, call_outcome)
-            ),
+            )
+            | lacking_evidence,
         )
         if not decision.graded:
-            ungraded_message = decision.failure_detail or ""
+            ungraded_message = decision.operator_detail or decision.failure_detail or ""
             ungraded_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
                 ungraded_message = append_egress_blocked_note(
@@ -4968,6 +5027,136 @@ class HostedScheduler:
                     ),
                 )
         return replace(outcome, call=updated_call)
+
+    async def _passed_dates(self, scenario: Scenario, world: ReadOnlyWorld, world_index: int) -> list[str]:
+        """What the scenario's reference fixes that the run's date has passed, on a world that records its own clock
+        and was not composed from sealed releases (`pinned_clock`). Best effort: anything that goes wrong reading the
+        clock reads as no clock, so this never faults a trial. A read that overran its budget left its thread running
+        on the world, so the world is marked to be discarded once the trial ends (M13), never reused."""
+        if self._pinned_clock:
+            return []
+        try:
+            solution = getattr(scenario, "solution", None) or ()
+            run_date = self._today()
+            if not may_have_passed(solution, run_date=run_date):
+                # No fixed date is behind the run's date: nothing to check, so the world is not read.
+                return []
+            state = await self._clock_state(world, world_index)
+            world_now = clock_date(state.get("clock"))
+            return passed_dates(solution, run_date=run_date, world_now=world_now)
+        except Exception as exc:  # noqa: BLE001 - a world with no readable clock is checked for nothing
+            logger.info(
+                "scenario %s: world clock not read (%s); its dates are not checked",
+                scenario.scenario_key,
+                type(exc).__name__,
+            )
+            return []
+
+    async def _clock_state(self, world: ReadOnlyWorld, world_index: int) -> Any:
+        """The world's clock table, read within `CLOCK_READ_TIMEOUT_SECONDS`; raises when it cannot be read."""
+        started, finished = threading.Event(), threading.Event()
+
+        def read_clock() -> Any:
+            started.set()
+            try:
+                return world.state("clock")
+            finally:
+                finished.set()
+
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._executor, read_clock),
+                timeout=CLOCK_READ_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            # Only a read still running left a thread on the world: one never started was cancelled in the
+            # queue, and a timeout the read raised itself ended with it.
+            if started.is_set() and not finished.is_set():
+                self._abandoned_reads.add(world_index)
+            raise
+
+    async def _at_run_date(
+        self, scenario: Scenario, world: World, read_only: ReadOnlyWorld, world_index: int
+    ) -> tuple[Scenario, list[str]]:
+        """The scenario to run, and what still holds it.
+
+        Under a runner that can tell its caller (`shift_dates`), an authored world whose
+        reference fixes a date the run has passed is moved by whole weeks to the run's date
+        (`scenario_clock`), noted for this trial alone (its execution key). Nothing moves
+        while no fixed date has passed. A move that cannot be made whole holds the trial as
+        before; one that failed after writing also discards the world. A `{date:...}` token
+        the run cannot render holds the trial."""
+        hook = getattr(self._call_runner, "shift_dates", None)
+        tokens = has_tokens(scenario)
+        if hook is None or (self._pinned_clock and not tokens):
+            passed = await self._passed_dates(scenario, read_only, world_index)
+            return scenario, passed or ([TOKENS_HELD] if tokens else [])
+        keys = (scenario.scenario_key,)
+        hook(keys, None, 0)
+        if self._run_day is None:
+            self._run_day = self._today()
+        solution = getattr(scenario, "solution", None) or ()
+        if not tokens and not may_have_passed(solution, run_date=self._run_day):
+            # No fixed date is behind the run's date: the world is not even read.
+            return scenario, []
+        try:
+            anchor = anchor_of(await self._clock_state(read_only, world_index))
+        except Exception as exc:  # noqa: BLE001 - an unreadable clock checks nothing
+            failed, anchor = type(exc).__name__, None
+            logger.info("%s: world clock not read (%s)", scenario.scenario_key, failed)
+        if anchor is None:
+            return scenario, [TOKENS_HELD] if tokens else []
+        rendered = dated_scenario(scenario, 0, anchor) if tokens else scenario
+        passed = passed_dates(
+            getattr(rendered, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=None if self._pinned_clock else anchor,
+        )
+        if tokens and has_tokens(scenario, sealed_only=True):
+            # Sealed code cannot be rendered: it would use the token as written.
+            return rendered, [*passed, TOKENS_HELD]
+        if not passed:
+            if tokens:
+                hook(keys, anchor, 0)
+            return rendered, []
+        if checks_fix_dates(scenario):
+            return rendered, [*passed, CHECKS_HELD]
+        if sends_dates(
+            scenario,
+            sends_fixture=getattr(self._call_runner, "sends_fixture", True),
+            projects_voice_fixture=getattr(self._call_runner, "projects_voice_fixture", False) is True,
+            sends_starts_with=getattr(self._call_runner, "sends_starts_with", True),
+            replays_pre_run=getattr(self._call_runner, "replays_pre_run", True),
+        ):
+            # It would tell the agent its old dates in a moved world: held as before.
+            return rendered, passed
+        days = run_offset(anchor, self._run_day, pinned=False)
+        dated = dated_scenario(scenario, days, anchor)
+        if dated is scenario:
+            # Not a dataclass or model: its reference cannot move with the world.
+            return rendered, passed
+        loop = asyncio.get_running_loop()
+        try:
+            moved = await asyncio.wait_for(
+                loop.run_in_executor(self._executor, shift_world, world, days),
+                timeout=SETUP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - writes may have landed: discard
+            self._abandoned_reads.add(world_index)
+            return scenario, [
+                f"its dates could not be moved {days} days to the run date "
+                f"({type(exc).__name__}); re-author the case with dates after the "
+                "run date"
+            ]
+        if not moved:
+            return rendered, passed
+        hook(keys, anchor, days)
+        return dated, passed_dates(
+            getattr(dated, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=anchor + timedelta(days=days),
+        )
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:

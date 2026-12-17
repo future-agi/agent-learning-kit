@@ -303,6 +303,7 @@ def _read_atspi_tree(
     *,
     dbus_address: str | None = None,
     max_nodes: int = 120,
+    run_kwargs: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Linux AT-SPI2 accessibility tree snapshot with roles, names, states, and screen bounding boxes."""
     script = (
@@ -358,24 +359,30 @@ def _read_atspi_tree(
         "  pass\n"
         "print(json.dumps(out))\n"
     )
-    extra: dict[str, str] = {
-        "DISPLAY": display,
-        "GTK_MODULES": "gail:atk-bridge",
-        "NO_AT_BRIDGE": "0",
-        "ACCESSIBILITY_ENABLED": "1",
-    }
-    if xauthority:
-        extra["XAUTHORITY"] = xauthority
-    if dbus_address:
-        extra["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+    if run_kwargs is not None:
+        sub_kwargs: dict[str, Any] = dict(run_kwargs)
+    else:
+        extra: dict[str, str] = {
+            "DISPLAY": display,
+            "GTK_MODULES": "gail:atk-bridge",
+            "NO_AT_BRIDGE": "0",
+            "ACCESSIBILITY_ENABLED": "1",
+        }
+        if xauthority:
+            extra["XAUTHORITY"] = xauthority
+        if dbus_address:
+            extra["DBUS_SESSION_BUS_ADDRESS"] = dbus_address
+        sub_kwargs = {
+            "env": sanitized_child_env(extra),
+            "capture_output": True,
+            "text": True,
+            "check": False,
+        }
     try:
         done = subprocess.run(
-            ["/usr/bin/python3", "-c", script],
-            env=sanitized_child_env(extra),
-            capture_output=True,
-            text=True,
+            ["/usr/bin/python3", "-I", "-c", script],
             timeout=3.0,
-            check=False,
+            **sub_kwargs,
         )
         if done.returncode == 0 and done.stdout.strip():
             parsed = json.loads(done.stdout.strip())
@@ -461,9 +468,12 @@ class DesktopSession:
         self._action_lock = threading.RLock()
         self._actions: list[dict[str, Any]] = []
         self._display_num: int | None = None
+        self._harness_xauth_dir: Path | None = None
+        self._harness_xauthority: str | None = None
         self._xauth_dir: Path | None = None
         self._xauthority: str | None = None
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
+        self._dbus_dir: Path | None = None
         self._dbus_proc: subprocess.Popen[bytes] | None = None
         self._dbus_address: str | None = None
         self._atspi_proc: subprocess.Popen[bytes] | None = None
@@ -587,7 +597,7 @@ class DesktopSession:
 
     @property
     def xauthority(self) -> str | None:
-        return self._xauthority
+        return self._harness_xauthority or self._xauthority
 
     @property
     def daemon_url(self) -> str:
@@ -633,25 +643,52 @@ class DesktopSession:
             xvfb_bin = shutil.which("Xvfb")
             if not xvfb_bin:
                 raise FileNotFoundError(
-                    "Xvfb is not installed; run Desktop agents inside Dockerfile.hosted.desktop."
+                    "Xvfb is not installed; run Desktop agents in the hosted image (Dockerfile.hosted)."
                 )
             self.desktop_dir.mkdir(parents=True, exist_ok=True)
             self.workspace_dir.mkdir(parents=True, exist_ok=True)
             self._display_num = _allocate_display()
             disp = self.display
 
+            self._harness_xauth_dir = Path(tempfile.mkdtemp(prefix="alk-x11-"))
+            os.chmod(self._harness_xauth_dir, 0o700)
+            harness_xauth_path = self._harness_xauth_dir / ".Xauthority"
+            self._harness_xauthority = _create_xauthority(harness_xauth_path, disp)
+
             self._xauth_dir = self.desktop_dir / f".xauth-{secrets.token_hex(12)}"
+            self._xauth_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self._xauth_dir, 0o700)
             xauth_path = self._xauth_dir / ".Xauthority"
-            self._xauthority = _create_xauthority(xauth_path, disp)
+            if self._harness_xauthority:
+                cookie_bytes = harness_xauth_path.read_bytes()
+                fd = os.open(
+                    xauth_path,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.write(fd, cookie_bytes)
+                finally:
+                    os.close(fd)
+                os.chmod(xauth_path, 0o600)
+                self._xauthority = str(xauth_path)
+            else:
+                self._xauthority = None
             if (
                 self._uid is not None
                 and self._gid is not None
                 and can_drop_privileges()
             ):
+                if not self._xauthority:
+                    raise RuntimeError(
+                        "xauth failed to generate Xauthority cookie under PER_USER isolation"
+                    )
                 for path in (self.desktop_dir, self.workspace_dir, self._xauth_dir):
                     safe_chown(path, self._uid, self._gid)
-                if self._xauthority:
-                    safe_chown(xauth_path, self._uid, self._gid)
+                safe_chown(xauth_path, self._uid, self._gid)
 
             xvfb_cmd = [
                 xvfb_bin,
@@ -694,8 +731,14 @@ class DesktopSession:
                     # Write an 8-byte RFB DES-auth key atomically at mode 0600 (no cleartext
                     # password on disk or in argv; DES is bijective over 8-byte RFB blocks).
                     auth_file = self.desktop_dir / ".vncauth"
+                    auth_file.unlink(missing_ok=True)
                     fd = os.open(
-                        auth_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                        auth_file,
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
                     )
                     try:
                         os.write(fd, secrets.token_bytes(8))
@@ -802,6 +845,7 @@ class DesktopSession:
         os.chmod(sock_dir, 0o700)
         if self._uid is not None and self._gid is not None and can_drop_privileges():
             safe_chown(sock_dir, self._uid, self._gid)
+        self._dbus_dir = sock_dir
         sock_path = sock_dir / "bus"
         address = f"unix:path={sock_path}"
         popen_kw = self._popen_kwargs(self._x11_env())
@@ -818,12 +862,14 @@ class DesktopSession:
             )
         except OSError as exc:
             logger.warning("dbus-daemon failed to start: %s", exc)
+            self._dbus_dir = None
             shutil.rmtree(sock_dir, ignore_errors=True)
             return
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             if self._dbus_proc.poll() is not None:
                 self._dbus_proc = None
+                self._dbus_dir = None
                 shutil.rmtree(sock_dir, ignore_errors=True)
                 return
             if sock_path.exists():
@@ -833,6 +879,7 @@ class DesktopSession:
         if not self._dbus_address:
             _kill_proc_group(self._dbus_proc)
             self._dbus_proc = None
+            self._dbus_dir = None
             shutil.rmtree(sock_dir, ignore_errors=True)
             return
         # Launch at-spi-bus-launcher so GTK/Qt/Chromium apps register into this display's AT-SPI2 bus.
@@ -883,8 +930,20 @@ class DesktopSession:
             extra["XDG_STATE_HOME"] = str(Path(home_dir) / ".local" / "state")
         if self._xauthority:
             extra["XAUTHORITY"] = self._xauthority
+        if self._dbus_dir is not None:
+            extra["XDG_RUNTIME_DIR"] = str(self._dbus_dir)
         if self._dbus_address:
             extra["DBUS_SESSION_BUS_ADDRESS"] = self._dbus_address
+        return sanitized_child_env(extra)
+
+    def _harness_x11_env(self) -> dict[str, str]:
+        """Minimal X11 client env for harness-owned observation subprocesses (scrot, ffmpeg, wmctrl)."""
+        extra: dict[str, str] = {"DISPLAY": self.display}
+        if self._harness_xauth_dir is not None:
+            extra["HOME"] = str(self._harness_xauth_dir)
+        xauth = self._harness_xauthority or self._xauthority
+        if xauth:
+            extra["XAUTHORITY"] = xauth
         return sanitized_child_env(extra)
 
     def _await_x11(self, timeout: float = 10.0) -> None:
@@ -1004,8 +1063,15 @@ class DesktopSession:
 
     def screenshot(self) -> bytes:
         scrot = shutil.which("scrot")
-        env = self._x11_env()
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        env = self._harness_x11_env()
+        tmp_dir = (
+            str(self._harness_xauth_dir)
+            if self._harness_xauth_dir is not None and self._harness_xauth_dir.is_dir()
+            else None
+        )
+        with tempfile.NamedTemporaryFile(
+            suffix=".png", dir=tmp_dir, delete=False
+        ) as tmp:
             tmp_path = Path(tmp.name)
         try:
             if scrot:
@@ -1460,7 +1526,7 @@ class DesktopSession:
         try:
             done = subprocess.run(
                 [wmctrl, "-l", "-p"],
-                env=self._x11_env(),
+                env=self._harness_x11_env(),
                 capture_output=True,
                 text=True,
                 timeout=3.0,
@@ -1535,6 +1601,7 @@ class DesktopSession:
             self._xauthority,
             dbus_address=self._dbus_address,
             max_nodes=max_nodes,
+            run_kwargs=self._run_as_agent_kwargs(self._x11_env(daemon=True)),
         )
 
     def snapshot(self) -> dict[str, Any]:
@@ -1581,22 +1648,6 @@ class DesktopSession:
             if isinstance(ws_snap, Mapping) and "." in ws_snap:
                 self.workspace_dir.mkdir(parents=True, exist_ok=True)
                 saved = {k: v for k, v in ws_snap.items() if k != ".Xauthority"}
-                # Preserve the real Xauthority cookie (self._xauthority) as well as any workspace .Xauthority.
-                preserved_xauth: list[tuple[Path, bytes, int]] = []
-                candidate_paths: list[Path] = []
-                if self._xauthority:
-                    candidate_paths.append(Path(self._xauthority))
-                ws_xauth = self.workspace_dir / ".Xauthority"
-                if ws_xauth not in candidate_paths:
-                    candidate_paths.append(ws_xauth)
-                for xp in candidate_paths:
-                    if xp.is_file() and not xp.is_symlink():
-                        try:
-                            preserved_xauth.append(
-                                (xp, xp.read_bytes(), xp.stat().st_mode & 0o777)
-                            )
-                        except OSError:
-                            pass
                 # Remove current workspace entries except .Xauthority, then materialize saved snapshot cleanly.
                 current = world_files.snapshot(self.workspace_dir)
                 current.pop(".", None)
@@ -1623,11 +1674,6 @@ class DesktopSession:
                         world_files.write(
                             self.workspace_dir, rel_path, entry.data, mode=entry.mode
                         )
-                for xp, data, mode in preserved_xauth:
-                    if not xp.exists():
-                        xp.parent.mkdir(parents=True, exist_ok=True)
-                        xp.write_bytes(data)
-                        os.chmod(xp, mode or 0o600)
 
             browser_state = state.get("browser")
             if self.browser is not None and isinstance(browser_state, Mapping):
@@ -1815,8 +1861,19 @@ class DesktopSession:
             sock_p.unlink(missing_ok=True)
             if sock_p.parent.name.startswith("alk-dbus-"):
                 shutil.rmtree(sock_p.parent, ignore_errors=True)
+        elif self._dbus_dir is not None and self._dbus_dir.name.startswith("alk-dbus-"):
+            shutil.rmtree(self._dbus_dir, ignore_errors=True)
         self._dbus_address = None
+        self._dbus_dir = None
         self._xvfb_proc = None
+        if self._xauth_dir is not None:
+            shutil.rmtree(self._xauth_dir, ignore_errors=True)
+            self._xauth_dir = None
+        self._xauthority = None
+        if self._harness_xauth_dir is not None:
+            shutil.rmtree(self._harness_xauth_dir, ignore_errors=True)
+            self._harness_xauth_dir = None
+        self._harness_xauthority = None
         if self._display_num is not None:
             _release_display(self._display_num)
             self._display_num = None

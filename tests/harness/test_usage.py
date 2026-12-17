@@ -223,9 +223,14 @@ def test_usage_check_gives_up_after_six_attempts(tmp_path, monkeypatch) -> None:
 
 def test_failure_domain_for_code_stays_in_sync_with_hosted_scheduler() -> None:
     from fi.alk.harness.hosted_scheduler import _CODE_DOMAIN
-    from fi.alk.harness.job import FailureDomain
-    from fi.alk.harness.usage import _FAILURE_DOMAINS_BY_CODE, failure_domain_for_code
+    from fi.alk.harness.job import FAILURE_CODE_DOMAIN, FailureDomain
+    from fi.alk.harness.usage import failure_domain_for_code
 
-    assert failure_domain_for_code("target_agent_failed") is FailureDomain.AGENT
-    for code, domain in _FAILURE_DOMAINS_BY_CODE.items():
-        assert _CODE_DOMAIN[code] is domain
+    assert _CODE_DOMAIN is FAILURE_CODE_DOMAIN
+    for code, domain in FAILURE_CODE_DOMAIN.items():
+        assert failure_domain_for_code(code) is domain, code
+    assert failure_domain_for_code("setup_crashed") is FailureDomain.SIMULATOR
+    assert failure_domain_for_code("judge_undecided") is FailureDomain.SIMULATOR
+    assert failure_domain_for_code("caller_off_script") is FailureDomain.SIMULATOR
+    assert failure_domain_for_code("trainer_policy_unreachable") is FailureDomain.TRAINER
+    assert failure_domain_for_code("unknown_code") is FailureDomain.INFRASTRUCTURE

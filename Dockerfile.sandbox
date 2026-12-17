@@ -1,4 +1,4 @@
-FROM docker:27-cli AS docker-cli
+FROM docker:28-cli AS docker-cli
 FROM ghcr.io/astral-sh/uv:latest AS uvbin
 
 FROM python:3.12-slim-bookworm

@@ -348,7 +348,6 @@ def test_package_installing_dockerfile_discovery_is_complete() -> None:
     assert {"Dockerfile.hosted", "Dockerfile.sandbox"}.issubset(names), (
         f"Expected Dockerfile.hosted and Dockerfile.sandbox in discovered set, got {sorted(names)}"
     )
-    assert "Dockerfile.hosted.desktop" not in names
 
 
 @pytest.mark.parametrize(

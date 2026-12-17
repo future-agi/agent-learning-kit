@@ -334,17 +334,8 @@ def test_a_datadir_copy_managed_engine_is_per_world_not_job_shared() -> None:
     assert plan.port_for("postgres", 1) == 15100
 
 
-def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> None:
-    """§2b: "per-world is the only safe default" when a managed engine has no `seed.stores`
-    entry — a shared engine one world reset could otherwise corrupt for the others.
-
-    T4, p5-round1-review: a REDIS capability with no store entry (§2c: implicitly `empty`, safe
-    with no `seed` block at all) rather than the old postgres one — a postgres capability with no
-    store entry is preflight-*invalid* (`seed_missing`), so the old fixture proved this branch on
-    a manifest that could never reach the provisioner for real. `postgres`'s own `seed.stores`
-    entry (`template_database`) is left in place, unrelated to the branch under test.
-    """
-    manifest = _manifest(
+def _manifest_with_storeless_redis() -> EnvironmentBundleV2:
+    return _manifest(
         lambda body: {
             **body,
             "processes": [
@@ -368,7 +359,10 @@ def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> N
             },
         }
     )
-    plan = pr.plan_ports(manifest, instances=2)
+
+
+def test_a_managed_engine_with_no_seed_entry_at_all_defaults_to_per_world() -> None:
+    plan = pr.plan_ports(_manifest_with_storeless_redis(), instances=2)
     assert not plan.is_job_shared("cache")
     assert plan.port_for("cache", 0) != plan.port_for("cache", 1)
 
@@ -6290,6 +6284,33 @@ def test_reset_world_terminates_only_per_world_handles(tmp_path: Path) -> None:
     )  # SqlSpy answers `SELECT 1` -> 1 by default (no `answers` override).
 
 
+def test_reset_stops_storeless_redis_before_replacing_it(tmp_path: Path) -> None:
+    manifest = _manifest_with_storeless_redis()
+    redis_handles: list[FakeHandle] = []
+
+    def runner(argv, **kwargs):
+        handle = FakeHandle()
+        if argv[0] == "redis-server":
+            assert not any(previous.is_running() for previous in redis_handles)
+            redis_handles.append(handle)
+        return handle
+
+    ctx = _spawn_context(manifest, bundle_dir=tmp_path, work_directory=tmp_path, runner=runner)
+    frozen = pr.freeze_baseline(manifest, bundle_digest=manifest.digest, context=ctx)
+    world = pr._clone_or_reset_world(
+        manifest, 0, context=ctx, baseline=frozen.build_output,
+        job_shared_handles=frozen.job_shared_handles, existing_handles={},
+    )
+    handles, healthy = pr.reset_world(
+        manifest, 0, context=ctx, baseline=frozen.build_output,
+        job_shared_handles=frozen.job_shared_handles, existing_handles=world.handles,
+        keep_processes=True,
+    )
+    assert healthy
+    assert redis_handles == [world.handles["cache"].handle, handles["cache"].handle]
+    assert handles["postgres"] is world.handles["postgres"]
+
+
 def test_reset_world_sentinel_failure_reports_unhealthy_without_raising(
     tmp_path: Path,
 ) -> None:
@@ -10376,6 +10397,36 @@ def test_spawn_source_process_injects_sitecustomize_for_the_openai_agents_mark_a
     process = _source_process(
         environment={"ALK_OPENAI_AGENTS_CHAT_COMPLETIONS": "1"}
     ).model_copy(update={"run_command": [".venv/bin/python", "agent.py"]})
+    world_dir = tmp_path / "worlds" / "w0" / "svc"
+    pr.spawn_source_process(
+        process,
+        build_dir=build_dir,
+        world_dir=world_dir,
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={},
+        secret_purposes={},
+        runner=fake_runner,
+    )
+    assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(world_dir)
+    assert (world_dir / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
+
+
+def test_spawn_source_process_injects_sitecustomize_for_livekit_agent_name_alone(
+    tmp_path: Path,
+) -> None:
+    build_dir = tmp_path / "build" / "svc"
+    build_dir.mkdir(parents=True)
+    captured: dict[str, Any] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        captured.update(argv=argv, env=env)
+        return FakeHandle()
+
+    process = _source_process(
+        environment={"LIVEKIT_AGENT_NAME": "agent-w{{WORLD_INDEX}}"}
+    ).model_copy(update={"run_command": [".venv/bin/python", "agent.py", "start"]})
     world_dir = tmp_path / "worlds" / "w0" / "svc"
     pr.spawn_source_process(
         process,
@@ -14986,3 +15037,500 @@ def test_managed_dependency_exit_at_probe_timeout_stays_infrastructure() -> None
         code=ReasonCode.DEPENDS_ON_TIMEOUT,
         owner=RepairOwner.INFRASTRUCTURE,
     )
+
+
+def test_build_process_tree_shares_build_outputs_read_only_with_base_group(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import stat
+
+    from fi.alk.harness import privilege
+
+    source = tmp_path / "source"
+    source.mkdir(mode=0o700)
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "app.py").chmod(0o600)
+    source.chmod(0o700)
+
+    def fake_build_step(step, *, cwd, **kwargs):
+        venv_bin = Path(cwd) / ".venv" / "bin"
+        venv_bin.mkdir(parents=True, mode=0o700)
+        (Path(cwd) / ".venv").chmod(0o700)
+        venv_bin.chmod(0o700)
+        script = venv_bin / "tool"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o700)
+        pkg_file = Path(cwd) / ".venv" / "pkg.py"
+        pkg_file.write_text("X = 1\n", encoding="utf-8")
+        pkg_file.chmod(0o600)
+        return subprocess.CompletedProcess(step, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
+    build_dir = pr.build_process_tree(
+        _source_process(
+            working_directory=".",
+            build_commands=[["fake-install"]],
+        ),
+        source_root=source,
+        build_root=tmp_path / "build",
+        run=fake_build_step,
+        user_resolver=lambda name: types.SimpleNamespace(
+            pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(tmp_path / "home")
+        ),
+        require_declared_user=True,
+        chown=lambda *a, **k: None,
+    )
+
+    assert stat.S_IMODE(build_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "bin").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "bin" / "tool").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "pkg.py").stat().st_mode) == 0o640
+    assert stat.S_IMODE((build_dir / "app.py").stat().st_mode) == 0o640
+
+    # Under FIXED_USER isolation, share_tree_with_group is not invoked.
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.FIXED_USER)
+    fixed_build = pr.build_process_tree(
+        _source_process(
+            working_directory=".",
+            build_commands=[["fake-install"]],
+        ),
+        source_root=source,
+        build_root=tmp_path / "build-fixed",
+        run=fake_build_step,
+        user_resolver=lambda name: types.SimpleNamespace(
+            pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(tmp_path / "home")
+        ),
+        require_declared_user=True,
+        chown=lambda *a, **k: None,
+    )
+    assert stat.S_IMODE((fixed_build / ".venv").stat().st_mode) == 0o700
+
+
+def test_bundle_origin_world_door_exit_and_timeout_report_infrastructure_not_compose() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "name": "world-door",
+                        "user": "svc-door",
+                        "source_origin": "bundle",
+                        "environment": {
+                            **body["processes"][1]["environment"],
+                            "PORT": "{{PORT_world-door}}",
+                        },
+                    },
+                    {
+                        **body["processes"][2],
+                        "depends_on": ["postgres", "world-door"],
+                    },
+                ],
+                "capabilities": {
+                    **body["capabilities"],
+                    "tools": {
+                        **body["capabilities"]["tools"],
+                        "service": "world-door",
+                    },
+                },
+                "readiness": [
+                    {
+                        "capability": "tools",
+                        "path": "/health",
+                        "timeout_seconds": 5,
+                        "interval_seconds": 1,
+                    }
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Bundle-origin world-door exits before readiness probe passes -> INFRASTRUCTURE, reason=None.
+    exited_handle = FakeHandle("PermissionError: server.py\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "world-door",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("world-door", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert exit_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exit_exc.value.reason is None
+
+    # 2. Bundle-origin world-door exits at probe timeout boundary -> INFRASTRUCTURE / DEPENDS_ON_TIMEOUT.
+    class _ExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("door died at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "world-door",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("world-door", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert timeout_exc.value.code == "depends_on_timeout"
+    assert timeout_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert timeout_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 3. Same guarantee for started_check exit and timeout on a bundle-origin process.
+    started_manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "name": "world-door",
+                        "user": "svc-door",
+                        "source_origin": "bundle",
+                        "environment": {
+                            **body["processes"][1]["environment"],
+                            "PORT": "{{PORT_world-door}}",
+                        },
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    {
+                        **body["processes"][2],
+                        "depends_on": ["postgres", "world-door"],
+                    },
+                ],
+                "capabilities": {
+                    **body["capabilities"],
+                    "tools": {
+                        **body["capabilities"]["tools"],
+                        "service": "world-door",
+                    },
+                },
+            }
+        )
+    )
+    started_plan = pr.plan_ports(started_manifest, instances=1)
+
+    exited_started = FakeHandle("door crash\n")
+    exited_started.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as started_exit_exc:
+        pr.wait_for_dependency(
+            started_manifest,
+            "world-door",
+            world_index=0,
+            port_plan=started_plan,
+            spawned=pr.SpawnedWorldProcess("world-door", exited_started, 15001, 0),
+            sleep=lambda _s: None,
+        )
+    assert started_exit_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert started_exit_exc.value.reason is None
+
+    at_started_timeout = _ExitAtDeadline()
+    ticks2 = {"t": 0.0}
+
+    def _clock2() -> float:
+        if ticks2["t"] >= 1.0:
+            at_started_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as started_timeout_exc:
+        pr.wait_for_dependency(
+            started_manifest,
+            "world-door",
+            world_index=0,
+            port_plan=started_plan,
+            spawned=pr.SpawnedWorldProcess("world-door", at_started_timeout, 15001, 0),
+            clock=_clock2,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert started_timeout_exc.value.code == "depends_on_timeout"
+    assert started_timeout_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert started_timeout_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_spawn_world_remote_cua_starts_and_reuses_browser_without_svc_agent(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.browser_environment import SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"]["control_service"] = None
+        body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+        body["capabilities"] = {
+            k: v
+            for k, v in body["capabilities"].items()
+            if v["service"] in {p["name"] for p in body["processes"]}
+        }
+        body["readiness"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _manifest(_no_agent)
+    created: list[Any] = []
+
+    class _FakeBrowserSession:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    class _FakeKitBrowser:
+        def __init__(self) -> None:
+            self.started = 0
+            self.routes: dict[str, Any] = {}
+            self.browser_session = _FakeBrowserSession()
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def start(self) -> None:
+            self.started += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    def _make_browser(_world_index: int, _log: Any) -> _FakeKitBrowser:
+        inst = _FakeKitBrowser()
+        created.append(inst)
+        return inst
+
+    from dataclasses import replace as _replace
+
+    ctx = _replace(
+        _spawn_context(
+            manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work",
+        ),
+        surface_config=SurfaceConfig(local_world=True),
+        needs_browser=True,
+        browser_factory=_make_browser,
+    )
+
+    pr.spawn_world(manifest, world_index=0, context=ctx)
+    assert 0 in ctx.browsers
+    assert len(created) == 1
+    assert created[0].started == 1
+
+    # keep_surface_alive=True reuses the live session without calling start() again.
+    pr.spawn_world(manifest, world_index=0, context=ctx, keep_surface_alive=True)
+    assert len(created) == 1
+    assert created[0].started == 1
+
+
+def test_spawn_world_remote_cua_starts_desktop_and_provider_connect_only_starts_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _empty_manifest(packaging: str) -> EnvironmentBundleV2:
+        def _mutate(body: dict[str, Any]) -> dict[str, Any]:
+            body["runtime"]["control_service"] = None
+            body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+            body["capabilities"] = {
+                k: v
+                for k, v in body["capabilities"].items()
+                if v["service"] in {p["name"] for p in body["processes"]}
+            }
+            body["readiness"] = []
+            body["metadata"] = {"packaging": packaging}
+            return body
+
+        return _manifest(_mutate)
+
+    class _FakeProxy:
+        url = "http://127.0.0.1:18080"
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.routes: dict[str, Any] = {}
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def close(self) -> None:
+            return None
+
+    class _FakeDesktop:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.started = 0
+            self.browser = None
+
+        def start(self) -> None:
+            self.started += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"DISPLAY": ":99"}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("fi.alk.harness.kit_browser.BrowserProxy", _FakeProxy)
+    monkeypatch.setattr("fi.alk.harness.desktop_door.DesktopSession", _FakeDesktop)
+    monkeypatch.setattr(
+        "fi.alk.harness.adopted_browser_shim.shim_enabled_by_env", lambda: False
+    )
+
+    from dataclasses import replace as _replace
+
+    desktop_manifest = _empty_manifest(REMOTE_CUA_PACKAGING)
+    desktop_ctx = _replace(
+        _spawn_context(
+            desktop_manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work-desk",
+        ),
+        surface_config=SurfaceConfig(
+            local_world=True,
+            desktop=DesktopConfig(enabled=True, width=1280, height=800),
+        ),
+    )
+    pr.spawn_world(desktop_manifest, world_index=0, context=desktop_ctx)
+    assert 0 in desktop_ctx.desktops
+    assert desktop_ctx.desktops[0].started == 1
+
+    # provider_connect_only still starts neither browser nor desktop.
+    provider_manifest = _empty_manifest("provider_connect_only")
+    provider_ctx = _replace(
+        _spawn_context(
+            provider_manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work-prov",
+        ),
+        surface_config=SurfaceConfig(
+            local_world=True,
+            desktop=DesktopConfig(enabled=True, width=1280, height=800),
+        ),
+    )
+    pr.spawn_world(provider_manifest, world_index=0, context=provider_ctx)
+    assert provider_ctx.browsers == {}
+    assert provider_ctx.desktops == {}
+
+
+def test_clone_or_reset_world_in_place_restores_remote_cua_surface(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as _replace
+
+    from fi.alk.harness.browser_environment import SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"]["control_service"] = None
+        body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+        body["capabilities"] = {
+            k: v
+            for k, v in body["capabilities"].items()
+            if v["service"] in {p["name"] for p in body["processes"]}
+        }
+        body["readiness"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _manifest(_no_agent)
+
+    class _FakeBrowserNoLiveReset:
+        def __init__(self) -> None:
+            self.starts = 0
+            self.stops = 0
+            self.browser_session = None
+
+        def set_routes(self, _routes: dict[str, Any]) -> None:
+            return None
+
+        def start(self) -> None:
+            self.starts += 1
+
+        def stop(self) -> None:
+            self.stops += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    browser = _FakeBrowserNoLiveReset()
+    base_ctx = _spawn_context(
+        manifest,
+        instances=1,
+        bundle_dir=tmp_path,
+        work_directory=tmp_path / "work",
+    )
+    job_shared_plan = _replace(
+        base_ctx.port_plan,
+        job_shared=frozenset(p.name for p in manifest.processes),
+    )
+    ctx = _replace(
+        base_ctx,
+        port_plan=job_shared_plan,
+        surface_config=SurfaceConfig(local_world=True),
+        needs_browser=True,
+        browser_factory=lambda _wi, _log: browser,
+    )
+    # Initial spawn starts the browser once.
+    initial = pr.spawn_world(manifest, world_index=0, context=ctx)
+    assert browser.starts == 1
+    assert browser.stops == 0
+
+    baseline = pr.BuildOutput(
+        bundle_digest=manifest.digest,
+        stores=[
+            pr.StoreBaselineRecord(
+                capability=manifest.seed.stores[0].capability,
+                process_name=manifest.processes[0].name,
+                engine=manifest.processes[0].engine,
+                strategy=manifest.seed.stores[0].baseline.strategy,
+                inputs_digest=manifest.seed.stores[0].baseline.inputs_digest,
+                baseline_reference="tpl_base",
+                row_counts={},
+            ),
+        ],
+        conformance=True,
+    )
+    # In-place reset stops a non-live-reset browser, then respawn via spawn_world restarts it.
+    pr._clone_or_reset_world(
+        manifest,
+        world_index=0,
+        context=ctx,
+        baseline=baseline,
+        job_shared_handles=initial.handles,
+        existing_handles=initial.handles,
+        keep_processes=True,
+    )
+    assert browser.stops == 1
+    assert browser.starts == 2
+    assert ctx.browsers[0] is browser

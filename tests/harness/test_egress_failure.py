@@ -231,6 +231,50 @@ def test_analyze_blocked_egress_requires_network_error_or_named_host_for_proxy_c
     assert reanalyzed.note_hosts == ("telemetry.example.com",)
 
 
+@pytest.mark.parametrize(
+    "generic_error",
+    [
+        "RuntimeError: failed to connect to livekit after 16 attempts",
+        "ConnectionRefusedError: [Errno 111] Connection refused",
+        "httpx.ConnectTimeout: timed out",
+        "aiohttp.client_exceptions.ClientConnectorError: connect failed",
+        "Error: getaddrinfo ENOTFOUND",
+    ],
+)
+def test_hostless_generic_network_error_does_not_confirm_unrelated_proxy_host(
+    generic_error: str,
+) -> None:
+    analysis = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("mobile.events.data.microsoft.com",),
+        texts=(generic_error,),
+    )
+    assert analysis.confirmed_hosts == ()
+    assert analysis.note_hosts == ("mobile.events.data.microsoft.com",)
+    assert analysis.unconfirmed_proxy_hosts == ("mobile.events.data.microsoft.com",)
+
+
+@pytest.mark.parametrize(
+    "proxy_refusal",
+    [
+        "ddgs.exceptions.DDGSException: RequestError('tls handshake eof')",
+        "ProxyError: Tunnel connection failed: 403 Forbidden",
+        "aiohttp.ClientProxyConnectionError: Received HTTP code 403 from proxy",
+        "ssl.SSLEOFError: EOF occurred in violation of protocol",
+    ],
+)
+def test_hostless_proxy_refusal_signature_confirms_proxy_host(
+    proxy_refusal: str,
+) -> None:
+    analysis = analyze_blocked_egress(
+        allowed_hosts=_BASE_ALLOWLIST,
+        proxy_blocked_hosts=("html.duckduckgo.com",),
+        texts=(proxy_refusal,),
+    )
+    assert analysis.confirmed_hosts == ("html.duckduckgo.com",)
+    assert analysis.note_hosts == ()
+
+
 def test_effective_egress_allowed_hosts_reads_security_domains_fallback() -> None:
     job = SimpleNamespace(
         metadata={},

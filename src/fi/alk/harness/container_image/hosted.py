@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..releases import ReleaseError
-from .models import ContainerImageInspection
+from .models import TRUSTED_PROBE_SOURCES, ContainerImageInspection
 
 CONTAINER_IMAGE = "container-image.json"
 
@@ -62,10 +62,10 @@ def load_hosted_container_image(
             f"staged container image inspection is invalid: {exc}",
         ) from exc
 
-    if inspection.probe_source != "docker":
+    if inspection.probe_source not in TRUSTED_PROBE_SOURCES:
         raise ReleaseError(
             "fixture_seal_refused",
-            "refusing to build from a fixture probe; real Docker container image inspection is required",
+            "refusing to build from a fixture probe; real container image inspection is required",
         )
 
     if (
@@ -77,8 +77,8 @@ def load_hosted_container_image(
             "staged inspection image reference or digest does not match the job",
         )
 
-    # Attested: the platform inspected the image live via Docker and bound the
-    # staged file's sha256 into the controller-written job payload.
+    # Attested: the platform inspected the image live via Docker or OCI registry and bound
+    # the staged file's sha256 into the controller-written job payload.
     inspection.mark_docker_verified(inspection.resolved_image_digest)
     return inspection
 

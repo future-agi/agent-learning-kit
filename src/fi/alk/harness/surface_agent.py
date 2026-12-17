@@ -14,12 +14,14 @@ import asyncio
 import base64
 import ipaddress
 import json
+import logging
 import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -58,6 +60,8 @@ from .run.conversation import Exchange, Transcript
 from .usage import simulator_funding
 from .world.runtime import Call
 from .world_door import BROWSER_CUA_TOOLS, DESKTOP_CUA_TOOLS, SurfaceExecutor
+
+logger = logging.getLogger(__name__)
 
 CUA_TURN_PROTOCOL = "alk.cua-turn.v1"
 MAX_ACTIONS_PER_TURN = 10
@@ -98,7 +102,7 @@ class SurfacePolicy(Protocol):
 class SurfaceEpisodeResult:
     """Outcome of running one harness-driven surface episode."""
 
-    status: str  # "completed" | "step_budget_exhausted" | "deadline_exceeded"
+    status: str  # "completed" | "step_budget_exhausted" | "turn_budget_exhausted" | "deadline_exceeded" | "observe_timeout"
     steps: int
     turns: int
     tokens: int
@@ -114,7 +118,9 @@ async def run_surface_episode(
     task: dict[str, Any],
     tools: Sequence[PublicTool],
     max_steps: int = DEFAULT_MAX_STEPS,
+    max_turns: int | None = None,
     deadline_s: float = DEFAULT_DEADLINE_SECONDS,
+    observe_timeout_s: float | None = None,
 ) -> SurfaceEpisodeResult:
     """Run one observe -> decide -> act loop against `SurfaceExecutor`.
 
@@ -141,23 +147,55 @@ async def run_surface_episode(
             int(getattr(policy, "tokens", 0) or 0),
             int(getattr(exc, "spent_tokens", 0) or 0),
         )
+        # What the call did before it failed, so the runner can still report the call.
+        if getattr(exc, "partial_episode", None) is None:
+            exc.partial_episode = SurfaceEpisodeResult(  # type: ignore[attr-defined]
+                status="aborted",
+                steps=steps_taken,
+                turns=turns_taken,
+                tokens=exc.spent_tokens,  # type: ignore[attr-defined]
+                messages=list(messages),
+                actions=list(actions_log),
+                calls=list(calls),
+            )
         return exc
 
     try:
         while steps_taken < max_steps:
+            if max_turns is not None and turns_taken >= max_turns:
+                status = "turn_budget_exhausted"
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 status = "deadline_exceeded"
                 break
 
+            observe_budget = (
+                min(remaining, float(observe_timeout_s))
+                if observe_timeout_s is not None
+                else remaining
+            )
             try:
                 obs = await asyncio.wait_for(
                     asyncio.to_thread(executor.observe),
-                    timeout=remaining,
+                    timeout=observe_budget,
                 )
             except (TimeoutError, asyncio.TimeoutError):
-                status = "deadline_exceeded"
+                status = (
+                    "observe_timeout"
+                    if turns_taken == 0 or observe_budget < remaining
+                    else "deadline_exceeded"
+                )
                 break
+            except CallAborted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - sandbox observe failure is platform infra
+                raise _attach_spent(
+                    CallAborted(
+                        f"surface_observe_failed: {type(exc).__name__}: {exc}",
+                        code="call_failed",
+                    )
+                ) from exc
 
             turn_obs = {
                 **dict(obs),
@@ -167,7 +205,7 @@ async def run_surface_episode(
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                status = "deadline_exceeded"
+                status = "observe_timeout" if turns_taken == 0 else "deadline_exceeded"
                 break
 
             try:
@@ -295,6 +333,9 @@ async def run_surface_episode(
                 break
             if turn.done:
                 status = "completed"
+                break
+            if max_turns is not None and turns_taken >= max_turns:
+                status = "turn_budget_exhausted"
                 break
     finally:
         await policy.close()
@@ -912,6 +953,102 @@ def _surface_task_dict(
     }
 
 
+def surface_tools(browser: Any, desktop: Any) -> Sequence[PublicTool]:
+    """Return the public surface tools exposed for the attached browser/desktop surface(s)."""
+    if desktop is not None and browser is not None:
+        return DESKTOP_CUA_TOOLS + BROWSER_CUA_TOOLS
+    if desktop is not None:
+        return DESKTOP_CUA_TOOLS
+    return BROWSER_CUA_TOOLS
+
+
+def surface_task_for(
+    bundle_dir: Path,
+    scenario: Any,
+    job_metadata: Mapping[str, Any] | None,
+    *,
+    has_desktop: bool,
+) -> dict[str, Any]:
+    """Build the ``task`` payload for a surface episode from bundle scenario docs and job metadata."""
+    source_key = (
+        getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+    )
+    conversation_scenario: Any = None
+    if (bundle_dir / "scenarios").is_dir():
+        try:
+            doc = _scenario_document(bundle_dir, source_key)
+            conversation_scenario = _conversation_scenario(
+                _with_scenario_edits(
+                    doc,
+                    job_metadata,
+                    source_key,
+                )
+            )
+        except Exception:  # noqa: BLE001 - unit tests may pass synthetic scenarios without disk docs
+            conversation_scenario = None
+    return _surface_task_dict(
+        scenario,
+        conversation_scenario=conversation_scenario,
+        has_desktop=has_desktop,
+    )
+
+
+async def probe_endpoint(
+    job: Any,
+    bundle_dir: Path,
+    scenario: Scenario,
+    world: World,
+    *,
+    token: str | None,
+    deadline_s: float = 90.0,
+) -> SurfaceEpisodeResult:
+    """Run one ``alk.cua-turn.v1`` build-validation turn against a remote CUA endpoint."""
+    browser = getattr(world, "browser_session", None) if world is not None else None
+    desktop = getattr(world, "desktop_session", None) if world is not None else None
+    if browser is None and desktop is None:
+        raise CallAborted(
+            "surface_unavailable: no browser/desktop attached",
+            code="world_unavailable",
+        )
+    endpoint = str(getattr(getattr(job, "source", None), "endpoint", "") or "").strip()
+    if not endpoint:
+        raise CallAborted(
+            "cua_endpoint_missing: source.endpoint is required for cua_endpoint",
+            code="target_protocol_error",
+        )
+    policy = EndpointSurfacePolicy(
+        endpoint,
+        token=token,
+        episode_id=f"validate-{uuid.uuid4().hex[:8]}",
+    )
+    executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
+    tools = surface_tools(browser, desktop)
+    task = surface_task_for(
+        bundle_dir,
+        scenario,
+        getattr(job, "metadata", None),
+        has_desktop=desktop is not None,
+    )
+    # Reserve the full per-turn timeout for the endpoint when deadline_s permits (e.g. 30 s
+    # observe + 60 s act for the default 90 s deadline) so a slow sandbox screenshot can never
+    # starve the endpoint or be misattributed as a customer timeout.
+    observe_timeout_s = (
+        deadline_s - DEFAULT_TURN_TIMEOUT_SECONDS
+        if deadline_s > DEFAULT_TURN_TIMEOUT_SECONDS
+        else deadline_s * 0.5
+    )
+    return await run_surface_episode(
+        policy,
+        executor,
+        task=task,
+        tools=tools,
+        max_steps=10,
+        max_turns=1,
+        deadline_s=deadline_s,
+        observe_timeout_s=observe_timeout_s,
+    )
+
+
 def _episode_transcript(
     task: Mapping[str, Any],
     result: SurfaceEpisodeResult,
@@ -978,32 +1115,12 @@ class SurfaceAgentCallRunner:
                 code="world_unavailable",
             )
 
-        source_key = (
-            getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
-        )
-        conversation_scenario: Any = None
-        if (self._context.bundle_dir / "scenarios").is_dir():
-            try:
-                doc = _scenario_document(self._context.bundle_dir, source_key)
-                conversation_scenario = _conversation_scenario(
-                    _with_scenario_edits(
-                        doc,
-                        getattr(self._context.job, "metadata", None),
-                        source_key,
-                    )
-                )
-            except Exception:  # noqa: BLE001 - unit tests may pass synthetic scenarios without disk docs
-                conversation_scenario = None
-
         has_desktop = desktop is not None
-        tools: Sequence[PublicTool] = (
-            DESKTOP_CUA_TOOLS + BROWSER_CUA_TOOLS
-            if (desktop is not None and browser is not None)
-            else (DESKTOP_CUA_TOOLS if desktop is not None else BROWSER_CUA_TOOLS)
-        )
-        task = _surface_task_dict(
+        tools = surface_tools(browser, desktop)
+        task = surface_task_for(
+            self._context.bundle_dir,
             scenario,
-            conversation_scenario=conversation_scenario,
+            getattr(self._context.job, "metadata", None),
             has_desktop=has_desktop,
         )
         executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
@@ -1045,8 +1162,9 @@ class SurfaceAgentCallRunner:
             )
             transcript = _episode_transcript(task, episode)
         except CallAborted as exc:
+            # The call started: report what it kept (below), then raise.
             failure = exc
-            raise
+            episode = getattr(exc, "partial_episode", None)
         except asyncio.CancelledError as exc:
             if not self._context.stop_requested():
                 raise
@@ -1056,8 +1174,8 @@ class SurfaceAgentCallRunner:
                 f"surface_agent_failed: {type(exc).__name__}: {exc}",
                 code="target_agent_failed",
             )
+            wrapped.__cause__ = exc
             failure = wrapped
-            raise wrapped from exc
         finally:
             sealing.set()
             spent_tokens = (
@@ -1107,22 +1225,30 @@ class SurfaceAgentCallRunner:
         if transcript is not None:
             transcript.calls = list(all_calls)
             if callable(getattr(self._adapter, "upload_artifact", None)):
-                transcript_id = await self._adapter.upload_artifact(
-                    transcript.artifact(),
-                    kind=ArtifactKind.TRANSCRIPT,
-                    scenario_key=scenario.scenario_key,
-                )
-                await _upload_tool_trace(
-                    self._adapter,
-                    all_calls,
-                    scenario_key=scenario.scenario_key,
-                    binding=None,
-                    **(
-                        {"call_execution_id": call_execution_id}
-                        if call_execution_id
-                        else {}
-                    ),
-                )
+                try:
+                    transcript_id = await self._adapter.upload_artifact(
+                        transcript.artifact(),
+                        kind=ArtifactKind.TRANSCRIPT,
+                        scenario_key=scenario.scenario_key,
+                    )
+                    await _upload_tool_trace(
+                        self._adapter,
+                        all_calls,
+                        scenario_key=scenario.scenario_key,
+                        binding=None,
+                        **(
+                            {"call_execution_id": call_execution_id}
+                            if call_execution_id
+                            else {}
+                        ),
+                    )
+                except Exception:  # noqa: BLE001 - never mask the original call failure
+                    if failure is None:
+                        raise
+                    logger.warning(
+                        "surface failure artifact upload failed; keeping original failure",
+                        exc_info=True,
+                    )
 
         canonical_messages: tuple[Any, ...] = (
             tuple(episode.messages)
@@ -1138,7 +1264,9 @@ class SurfaceAgentCallRunner:
             ended_at=format_rfc3339_millis(ended),
             duration_ms=_duration_ms(started, ended),
             transcript_artifact=transcript_id,
-            stop_reason=episode.status if episode is not None else None,
+            stop_reason=(
+                episode.status if episode is not None and failure is None else None
+            ),
             messages=canonical_messages,
             evidence_collected=trace is not None,
             tool_capture_failed=trace is None,
@@ -1146,6 +1274,10 @@ class SurfaceAgentCallRunner:
         )
         if isinstance(failure, CallCancelled):
             failure.partial = replace(outcome, stop_reason="user_canceled")
+            raise failure
+        if failure is not None:
+            if failure.partial is None and failure.code != "world_unavailable":
+                failure.partial = outcome
             raise failure
         return outcome
 

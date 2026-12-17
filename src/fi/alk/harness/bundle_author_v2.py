@@ -50,9 +50,11 @@ from .source_schema.ddl import (
 )
 from .source_schema.postgres import _logical_scalar
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
+from .browser_environment import remote_cua_surface
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
+    REMOTE_CUA_PACKAGING,
     BaselineStrategy,
     BundleFileV2,
     BundleProvenanceV2,
@@ -221,6 +223,7 @@ class EnvironmentPlanV2:
     capabilities: dict[str, CapabilityV2]
     readiness: tuple[ReadinessProbeV2, ...]
     deferred_agent_settings: tuple[str, ...] = ()
+    deferred_agent_model: tuple[str, str] | None = None
     target_runtime_unavailable: str = ""
     langgraph_postgres_checkpointer: bool = False
     langgraph_checkpoint_schemas: tuple[str, ...] = ()
@@ -3310,6 +3313,8 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     if lock_manager == "pnpm":
         node_env.setdefault("npm_config_manage_package_manager_versions", "false")
         node_env.setdefault("pnpm_config_manage_package_manager_versions", "false")
+        node_env.setdefault("pnpm_config_verify_deps_before_run", "false")
+        node_env.setdefault("npm_config_verify_deps_before_run", "false")
         node_env.setdefault("COREPACK_ENABLE_STRICT", "0")
         node_env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
     workspace_build_steps: list[list[str]] = []
@@ -6628,6 +6633,7 @@ def resolve_environment_plan(
     contract_modality: str | None = None,
     contract_interface_kind: str | None = None,
     contract_runtime: dict[str, Any] | None = None,
+    contract_model: Any = None,
     runtime_dependencies: list[dict[str, Any]] | None = None,
     tool_entrypoints: list[dict[str, Any]] | None = None,
     dependencies: list[dict[str, Any]] | None = None,
@@ -6955,6 +6961,16 @@ def resolve_environment_plan(
     ):
         return EnvironmentPlanV2(
             packaging="provider_connect_only",
+            control_service=None,
+            processes=tuple(processes),
+            capabilities=capabilities,
+            readiness=tuple(readiness),
+        )
+
+    if remote_cua_surface(job) is not None:
+        # The harness drives the surface itself; there is no customer process to discover or launch.
+        return EnvironmentPlanV2(
+            packaging=REMOTE_CUA_PACKAGING,
             control_service=None,
             processes=tuple(processes),
             capabilities=capabilities,
@@ -7491,6 +7507,13 @@ def resolve_environment_plan(
             module_file = run_folder / f"{module}.py"
             if module_file.is_file():
                 _install_root_for(root, run_folder, module_file)
+        if is_command_adapter or is_graph:
+            from .chat_call_runner import _chat_target_timeout_seconds, agent_chat_timeout_seconds
+
+            deadline = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds()
+            key = "ALK_LANGGRAPH_TIMEOUT_SECONDS" if is_graph else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            # Leave time for the bridge to send its response before the caller's deadline.
+            environment[key] = str(deadline - min(1.0, deadline / 10))
         if is_graph:
             environment.update(
                 {
@@ -8034,10 +8057,12 @@ def resolve_environment_plan(
         for process in processes
     ]
     bindings: dict[str, set[str]] = {}
+    customer_bindings: dict[str, set[str]] = {}
     normalized_processes: list[ManagedProcess | SourceProcess] = []
     for process in processes:
         if not isinstance(process, SourceProcess):
             bindings[process.name] = set()
+            customer_bindings[process.name] = set()
             normalized_processes.append(process)
             continue
         purposes = {purpose.value for purpose in process.secret_purposes}
@@ -8096,10 +8121,10 @@ def resolve_environment_plan(
             for name, alias in resource.secret_aliases.items()
             if alias in secret_names
         }
+        customer_bindings[process.name] = secret_names | configured_secret_names
         bindings[process.name] = (
             {name for name, value in environment.items() if value}
-            | secret_names
-            | configured_secret_names
+            | customer_bindings[process.name]
         )
         if process.local_auth:
             bindings[process.name].add(process.local_auth.server_environment)
@@ -8129,11 +8154,24 @@ def resolve_environment_plan(
         normalized_processes.append(
             process.model_copy(update={"environment": environment})
         )
+    model_setting = ""
+    model_provider = ""
+    if isinstance(contract_model, Mapping):
+        raw_setting = contract_model.get("setting")
+        raw_provider = contract_model.get("provider")
+        model_setting = raw_setting if isinstance(raw_setting, str) else ""
+        model_provider = raw_provider if isinstance(raw_provider, str) else ""
     try:
         admission = assess_configuration(
-            runtime=runtime_model, selected=selected, supplied_by_process=bindings
+            runtime=runtime_model,
+            selected=selected,
+            supplied_by_process=bindings,
+            customer_supplied_by_process=customer_bindings,
+            model_setting=model_setting,
+            model_provider=model_provider,
         )
         deferred_agent_settings = ()
+        deferred_agent_model: tuple[str, str] | None = None
         if scenario_build and not isinstance(selected, ComposeSelection):
             # Only the target agent is idle during reviewed scenario generation.
             deferred_agent_settings = tuple(
@@ -8146,6 +8184,12 @@ def resolve_environment_plan(
                     }
                 )
             )
+            if (
+                deferred_agent_settings
+                and model_setting.strip()
+                and model_provider.strip()
+            ):
+                deferred_agent_model = (model_setting.strip(), model_provider.strip())
             admission = admission.model_copy(
                 update={
                     "missing": [
@@ -8254,6 +8298,7 @@ def resolve_environment_plan(
 
     return EnvironmentPlanV2(
         deferred_agent_settings=deferred_agent_settings,
+        deferred_agent_model=deferred_agent_model,
         packaging=packaging,
         control_service=control_name,
         processes=tuple(processes),
@@ -9203,6 +9248,7 @@ def _author_bundle_v2_impl(
         contract_modality=contract_modality,
         contract_interface_kind=contract_interface_kind,
         contract_runtime=(runtime if isinstance(runtime, dict) else None),
+        contract_model=contract_body.get("model"),
         runtime_dependencies=contract_body.get("runtime_dependencies"),
         tool_entrypoints=contract_body.get("tool_entrypoints"),
         dependencies=contract_body.get("dependencies"),
@@ -9724,6 +9770,16 @@ def _author_bundle_v2_impl(
                 **(
                     {"deferred_agent_settings": list(plan.deferred_agent_settings)}
                     if plan.deferred_agent_settings
+                    else {}
+                ),
+                **(
+                    {
+                        "deferred_agent_model": {
+                            "setting": plan.deferred_agent_model[0],
+                            "provider": plan.deferred_agent_model[1],
+                        }
+                    }
+                    if plan.deferred_agent_settings and plan.deferred_agent_model
                     else {}
                 ),
                 **(

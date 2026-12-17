@@ -943,6 +943,69 @@ def test_wall_clock_timeouts_endpoint_model_and_episode_deadline() -> None:
     assert hung_policy.closed is True
 
 
+def test_surface_timeout_keeps_started_call_and_agent_usage(tmp_path: Path) -> None:
+    import dataclasses
+
+    from fi.alk.harness.hosted_scheduler import CallOutcome
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.recorded: list[dict[str, Any]] = []
+
+        def record(self, **facts: Any) -> None:
+            self.recorded.append(facts)
+
+    class _Adapter:
+        async def upload_artifact(self, *_a: Any, **_k: Any) -> str:
+            return "sha256:t"
+
+    class _World:
+        def __init__(self) -> None:
+            self.browser_session = _FakeBrowser()
+            self.desktop_session = None
+
+    reporter = _Reporter()
+    ctx = dataclasses.replace(
+        _context(tmp_path, connector="hosted_agent", environment_needs=["browser"]),
+        usage_reporter=reporter,
+    )
+    scenario = SimpleNamespace(
+        scenario_key="sc-timeout",
+        scenario_id="id-timeout",
+        instruction="Click then time out",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:" + "0" * 64,
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+    policy = _ScriptedPolicy(
+        [
+            PolicyTurn(
+                actions=[("browser_click", {"selector": "#ok"})],
+                done=False,
+                tokens=77,
+            ),
+            CallAborted("agent endpoint timed out", code="target_timeout"),
+        ]
+    )
+    runner = SurfaceAgentCallRunner(_Adapter(), ctx, policy_factory=lambda _s: policy)
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(runner.run(scenario, runtime, world=_World()))
+
+    assert caught.value.code == "target_timeout"
+    assert isinstance(caught.value.partial, CallOutcome)
+    assert caught.value.partial.turns == 1
+    (record,) = reporter.recorded
+    assert (record["outcome"], record["amount"], record["failure_domain"]) == (
+        "failed",
+        77,
+        "agent",
+    )
+
+
 def test_tokens_recorded_before_policy_failure_and_evidence_capture_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1118,3 +1181,232 @@ def test_scheduler_failure_domains_and_lazy_policy_factory_validation(
             )
         )
     assert exc_info2.value.code == "target_protocol_error"
+
+
+def test_surface_observe_failure_is_infrastructure_not_billed_as_agent(
+    tmp_path: Path,
+) -> None:
+    import dataclasses
+
+    from fi.alk.harness.hosted_scheduler import CallOutcome
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.recorded: list[dict[str, Any]] = []
+
+        def record(self, **facts: Any) -> None:
+            self.recorded.append(facts)
+
+    class _FailingUploadAdapter:
+        async def upload_artifact(self, *_a: Any, **_k: Any) -> str:
+            raise RuntimeError("lease expired")
+
+    class _FlakyBrowser(_FakeBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._shots = 0
+
+        def screenshot(self) -> bytes:
+            self._shots += 1
+            if self._shots >= 2:
+                raise ConnectionError("cdp pipe closed")
+            return super().screenshot()
+
+    class _World:
+        def __init__(self) -> None:
+            self.browser_session = _FlakyBrowser()
+            self.desktop_session = None
+
+    class _TokenPolicy(_ScriptedPolicy):
+        def __init__(self) -> None:
+            super().__init__(
+                [
+                    PolicyTurn(
+                        actions=[("browser_click", {"selector": "#ok"})],
+                        done=False,
+                        tokens=77,
+                    ),
+                ]
+            )
+            self.tokens = 0
+
+        async def act(self, obs, *, task, tools):
+            turn = await super().act(obs, task=task, tools=tools)
+            self.tokens += turn.tokens
+            return turn
+
+    reporter = _Reporter()
+    ctx = dataclasses.replace(
+        _context(tmp_path, connector="hosted_agent", environment_needs=["browser"]),
+        usage_reporter=reporter,
+    )
+    scenario = SimpleNamespace(
+        scenario_key="sc-observe-fail",
+        scenario_id="id-observe-fail",
+        instruction="Click then sandbox observe fails",
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-0",
+        bundle_digest="sha256:" + "0" * 64,
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+    policy = _TokenPolicy()
+    runner = SurfaceAgentCallRunner(
+        _FailingUploadAdapter(),
+        ctx,
+        policy_factory=lambda _sc: policy,
+    )
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(runner.run(scenario, runtime, world=_World()))
+
+    assert caught.value.code == "call_failed"
+    assert isinstance(caught.value.partial, CallOutcome)
+    assert caught.value.partial.turns == 1
+    (record,) = reporter.recorded
+    assert (record["outcome"], record["amount"], record["failure_domain"]) == (
+        "failed",
+        77,
+        "infrastructure",
+    )
+
+
+def test_loop_stops_after_max_turns_even_with_zero_actions_non_done() -> None:
+    executor = SurfaceExecutor(browser=_FakeBrowser())
+    policy = _ScriptedPolicy(
+        [
+            PolicyTurn(actions=[], done=False, message="Thinking"),
+            PolicyTurn(actions=[], done=True, message="Should never run"),
+        ]
+    )
+    res = asyncio.run(
+        run_surface_episode(
+            policy,
+            executor,
+            task={"instruction": "Check once", "surface": "browser"},
+            tools=BROWSER_CUA_TOOLS,
+            max_steps=10,
+            max_turns=1,
+            deadline_s=30.0,
+        )
+    )
+    assert res.status == "turn_budget_exhausted"
+    assert res.turns == 1
+    assert res.steps == 0
+    assert len(policy.seen_observations) == 1
+    assert policy.closed is True
+
+
+@pytest.mark.parametrize("token", ["tok-probe-secret", None])
+def test_probe_endpoint_happy_path_headers_and_single_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str | None
+) -> None:
+    from fi.alk.harness.surface_agent import probe_endpoint
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"actions": [], "done": False, "message": "ok"})
+
+    transport = httpx.MockTransport(handler)
+    orig_init = EndpointSurfacePolicy.__init__
+
+    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("transport", transport)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(EndpointSurfacePolicy, "__init__", _patched_init)
+
+    job = _job(connector=CUA_ENDPOINT, endpoint="https://agent.example.com/turn")
+    scenario = SimpleNamespace(
+        scenario_key="sc-probe",
+        instruction="Open the portal and check status.",
+    )
+    world = SimpleNamespace(browser_session=_FakeBrowser(), desktop_session=None)
+    result = asyncio.run(
+        probe_endpoint(
+            job,
+            tmp_path,
+            scenario,
+            world,
+            token=token,
+        )
+    )
+    assert result.turns == 1
+    assert result.status == "turn_budget_exhausted"
+    assert len(seen) == 1
+    headers = seen[0].headers
+    assert headers["x-fi-episode-id"].startswith("validate-")
+    if token:
+        assert headers["authorization"] == f"Bearer {token}"
+    else:
+        assert "authorization" not in headers
+    body = json.loads(seen[0].content.decode("utf-8"))
+    assert body["protocol"] == CUA_TURN_PROTOCOL
+    assert body["episode_id"].startswith("validate-")
+
+
+def test_loop_reports_observe_timeout_distinctly_from_policy_deadline() -> None:
+    import time
+
+    class _StalledBrowser(_FakeBrowser):
+        def screenshot(self) -> bytes:
+            time.sleep(0.3)
+            return super().screenshot()
+
+    policy = _ScriptedPolicy([PolicyTurn(actions=[], done=True)])
+    res = asyncio.run(
+        run_surface_episode(
+            policy,
+            SurfaceExecutor(browser=_StalledBrowser()),
+            task={"instruction": "Slow observe", "surface": "browser"},
+            tools=BROWSER_CUA_TOOLS,
+            deadline_s=0.05,
+        )
+    )
+    assert res.status == "observe_timeout"
+    assert res.turns == 0
+    assert policy.closed is True
+
+
+def test_loop_reports_deadline_exceeded_when_later_turn_observe_crosses_run_deadline() -> (
+    None
+):
+    import time
+
+    class _NormalObserveBrowser(_FakeBrowser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def screenshot(self) -> bytes:
+            self.calls += 1
+            if self.calls >= 2:
+                time.sleep(0.08)
+            return super().screenshot()
+
+    class _SlowFirstTurnPolicy(_ScriptedPolicy):
+        async def act(self, obs, *, task, tools):
+            await asyncio.sleep(0.08)
+            return await super().act(obs, task=task, tools=tools)
+
+    policy = _SlowFirstTurnPolicy(
+        [
+            PolicyTurn(actions=[], done=False, message="Turn 1"),
+            PolicyTurn(actions=[], done=True, message="Turn 2"),
+        ]
+    )
+    res = asyncio.run(
+        run_surface_episode(
+            policy,
+            SurfaceExecutor(browser=_NormalObserveBrowser()),
+            task={"instruction": "Multi-turn deadline", "surface": "browser"},
+            tools=BROWSER_CUA_TOOLS,
+            deadline_s=0.11,
+        )
+    )
+    assert res.status == "deadline_exceeded"
+    assert res.turns == 1
+    assert policy.closed is True

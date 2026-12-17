@@ -537,6 +537,15 @@ def test_source_environment_is_reused_instead_of_rebuilt(tmp_path, monkeypatch):
     assert calls == [
         ("ps", "--status", "running", "--quiet"),
         ("--profile", "*", "config", "--format", "json"),
+        (
+            "--profile",
+            "*",
+            "config",
+            "--no-env-resolution",
+            "--no-interpolate",
+            "--format",
+            "json",
+        ),
     ]
 
 
@@ -1198,7 +1207,11 @@ def test_environment_reset_recreates_only_recorded_services_without_building(
     provisioning.reset(output)
 
     assert calls[0] == ("down", "--volumes", "--remove-orphans")
-    assert calls[1] == ("up", "--detach", "--no-build", "--wait", "db")
+    up = ("up", "--detach", "--no-build", "--wait", "db")
+    assert up in calls
+    checked = next(index for index, call in enumerate(calls) if "config" in call)
+    assert checked < calls.index(up)
+    assert not any("build" in call for call in calls)
 
 
 def test_runtime_replaces_a_placeholder_google_credential_mount(tmp_path, monkeypatch):
@@ -1227,6 +1240,7 @@ def test_runtime_replaces_a_placeholder_google_credential_mount(tmp_path, monkey
                 }
             ]
         },
+        source_roots=(str(tmp_path),),
     )
 
     assert mounts == [
@@ -1258,6 +1272,7 @@ def test_runtime_refuses_invalid_google_credentials_before_a_call(
                     }
                 ]
             },
+            source_roots=(str(tmp_path),),
         )
 
 
@@ -9393,13 +9408,19 @@ def test_a_judged_sub_goal_becomes_a_named_platform_eval():
     folder, and reusable against production traffic later without being rewritten."""
     from fi.alk.harness.run import platform_evals
 
-    name = platform_evals.eval_name("text-to-sql", "refused_dml_clearly")
-    assert name == "text-to-sql-refused_dml_clearly"
-    # The agent is in the name because uniqueness is per organisation: a bare sub-goal name
-    # would collide across every agent anybody tests.
-    assert platform_evals.eval_name("other-agent", "refused_dml_clearly") != name
-    # And the platform only accepts a restricted alphabet.
-    assert platform_evals.eval_name("Drive Thru!", "no DML") == "drive-thru--no-dml"
+    claim = "the agent explained why it could not"
+    name = platform_evals.eval_name("text-to-sql", "refused_dml_clearly", claim)
+    assert re.fullmatch(r"text-to-sql-refused_dml_clearly-[a-f0-9]{16}", name)
+    assert platform_evals.eval_name("text-to-sql", "refused_dml_clearly", claim) == name
+    assert platform_evals.eval_name("other-agent", "refused_dml_clearly", claim) != name
+    assert platform_evals.eval_name("Drive Thru!", "no DML", claim).startswith("drive-thru--no-dml-")
+
+    long_key = "sub_goal_" * 10
+    name = platform_evals.eval_name("shop", long_key, claim)
+    assert len(name) <= 64
+    assert platform_evals.eval_name("shop", long_key + "b", claim) != name
+    assert platform_evals.eval_name("shop", long_key, "a different claim") != name
+    assert platform_evals.eval_name("shop", long_key, claim, ["be brief"]) != name
 
     written = platform_evals.instructions_for(
         "the agent explained why it could not", "shop", ["never write to the database"]
@@ -9407,6 +9428,62 @@ def test_a_judged_sub_goal_becomes_a_named_platform_eval():
     # One variable, declared by being written: the platform extracts it from the instructions.
     assert "{{conversation}}" in written
     assert "never write to the database" in written
+
+
+def test_interleaved_contracts_judge_with_their_own_instructions(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi import evals
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.run import grade, platform_evals
+    from fi.alk.harness.run.conversation import Transcript
+
+    templates = {}
+    judged = []
+
+    class Manager:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def list_templates(self, *, search):
+            return SimpleNamespace(items=[templates[search]] if search in templates else [])
+
+        def create_template(self, *, name, instructions, **kwargs):
+            templates[name] = SimpleNamespace(id=name, name=name, instructions=instructions)
+
+        def update_template(self, template_id, *, instructions, model=None):
+            templates[template_id].instructions = instructions
+
+    class Evaluator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def evaluate(self, *, eval_templates, inputs, model_name):
+            judged.append(templates[eval_templates].instructions)
+            return SimpleNamespace(eval_results=[SimpleNamespace(output="Pass")])
+
+    monkeypatch.setenv("FI_API_KEY", "test-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    monkeypatch.setattr(evals, "EvalTemplateManager", Manager)
+    monkeypatch.setattr(evals, "Evaluator", Evaluator)
+    contract = AgentContract(agent="shop", hard_constraints=["use the listed prices"])
+    scenario = Scenario(name="sale", instruction="quote the price", sub_goals=[])
+    claim_a, claim_b = "gave the price", "explained the discount"
+    judge = platform_evals.judge
+
+    def judge_after_second_contract(name, record):
+        monkeypatch.setattr(platform_evals, "judge", judge)
+        grade._on_platform([(claim_b, "quote")], scenario, Transcript(), contract, "")
+        return judge(name, record)
+
+    monkeypatch.setattr(platform_evals, "judge", judge_after_second_contract)
+    verdicts = grade._on_platform([(claim_a, "quote")], scenario, Transcript(), contract, "")
+    assert judged == [
+        platform_evals.instructions_for(claim, contract.agent, contract.hard_constraints)
+        for claim in (claim_b, claim_a)
+    ]
+    name_a = platform_evals.eval_name(contract.agent, "quote", claim_a, contract.hard_constraints)
+    assert verdicts[0].by == f"{name_a} ({platform_evals.MODEL})"
 
 
 def test_a_verdict_is_read_however_it_arrives():
@@ -9595,6 +9672,9 @@ def test_platform_evals_bare_cli_atomic_precedence_and_explicit_base_url(monkeyp
             return SimpleNamespace(
                 items=[SimpleNamespace(name="agent-goal", id="t1", instructions="x")]
             )
+
+        def get_template(self, _template_id):
+            return SimpleNamespace(name="agent-goal", id="t1", instructions="x")
 
         def update_template(self, *_args, **_kwargs):
             return None
@@ -16913,3 +16993,157 @@ def test_a_built_in_billing_case_scenario_fails_a_case_on_another_invoice_or_cat
                         del step.arguments["invoice_id"]
             said = outcome(scenario, steps)
             assert not said.held and said.said.startswith("done wrong"), (key, change, said)
+
+
+def _runner_with_mounts(monkeypatch, mounts):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+    monkeypatch.setattr(
+        provisioning, "_docker", lambda *_args, **_kwargs: json.dumps(mounts)
+    )
+
+
+def test_a_credential_bind_is_written_as_before_without_a_runner_container(
+    monkeypatch, tmp_path
+):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    credential = tmp_path / "key.json"
+
+    assert provisioning._credential_volume(credential, "/run/harness-secrets/key") == [
+        "--volume",
+        f"{credential}:/run/harness-secrets/key:ro",
+    ]
+
+
+def test_a_credential_bind_is_written_where_its_folder_is_shown(monkeypatch, tmp_path):
+    from fi.alk.harness import provision as provisioning
+
+    folder = tmp_path.resolve()
+    _runner_with_mounts(
+        monkeypatch,
+        [{"Type": "bind", "Source": str(folder), "Destination": str(folder)}],
+    )
+
+    assert provisioning._credential_volume(folder / "key.json", "/run/k") == [
+        "--volume",
+        f"{folder / 'key.json'}:/run/k:ro",
+    ]
+
+
+@pytest.mark.parametrize(
+    "mounts",
+    [
+        [],
+        [{"Type": "bind", "Source": "/srv/other", "Destination": "/"}],
+        [{"Type": "volume", "Name": "secrets", "Destination": "/"}],
+    ],
+)
+def test_a_credential_bind_is_refused_where_its_folder_is_not_shown(
+    monkeypatch, tmp_path, mounts
+):
+    from fi.alk.harness import provision as provisioning
+
+    _runner_with_mounts(monkeypatch, mounts)
+
+    with pytest.raises(provisioning.ProvisionError) as refused:
+        provisioning._credential_volume(tmp_path / "key.json", "/run/k")
+
+    message = str(refused.value)
+    assert message == (
+        "a credential file the harness mounts is not at the same path on the Docker host"
+    )
+    assert str(tmp_path) not in message
+
+
+@pytest.mark.parametrize("docker_fails", [True, False])
+def test_a_credential_bind_is_refused_by_name_when_the_runner_cannot_be_read(
+    monkeypatch, tmp_path, docker_fails
+):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+
+    def docker(*_args, **_kwargs):
+        if docker_fails:
+            raise provisioning.ProvisionError("docker inspect failed")
+        return "not json"
+
+    monkeypatch.setattr(provisioning, "_docker", docker)
+
+    with pytest.raises(provisioning.ProvisionError) as refused:
+        provisioning._credential_volume(tmp_path / "key.json", "/run/k")
+
+    message = str(refused.value)
+    assert message == (
+        "a credential file the harness mounts could not be placed: the runner container "
+        "could not be inspected (check ALK_RUNNER_CONTAINER)"
+    )
+    assert str(tmp_path) not in message
+
+
+def test_runtime_trace_is_left_out_where_no_runner_mount_covers_it(
+    monkeypatch, tmp_path, caplog
+):
+    from fi.alk.harness import provision as provisioning
+
+    _runner_with_mounts(
+        monkeypatch,
+        [{"Type": "bind", "Source": "/srv/other", "Destination": "/somewhere-else"}],
+    )
+    trace = tmp_path / "case" / "agent-tool-calls.jsonl"
+
+    with caplog.at_level("INFO"):
+        assert provisioning._runtime_trace_mount(trace) == ([], "")
+        assert provisioning._runtime_trace_settings(trace) == ([], "", {}, "")
+
+    assert "tool trace not mounted" in caplog.text
+
+
+def test_runtime_trace_settings_mount_and_name_the_file_without_a_runner(
+    monkeypatch, tmp_path
+):
+    from fi.alk.harness import provision as provisioning
+
+    monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
+    trace = tmp_path / "case" / "agent-tool-calls.jsonl"
+
+    arguments, volume, settings, destination = provisioning._runtime_trace_settings(
+        trace
+    )
+
+    container = "/run/harness-trace/agent-tool-calls.jsonl"
+    assert arguments == ["--volume", f"{trace.resolve().parent}:/run/harness-trace"]
+    assert volume == ""
+    assert settings == {
+        "HARNESS_AGENT_TOOL_TRACE": container,
+        "HARNESS_TOOL_TRACE": container,
+    }
+    assert destination == str(trace.resolve())
+    assert trace.is_file()
+
+
+def test_runtime_trace_takes_the_deepest_runner_mount(monkeypatch):
+    from fi.alk.harness import provision as provisioning
+
+    _runner_with_mounts(
+        monkeypatch,
+        [
+            {
+                "Type": "volume",
+                "Name": "harness-artifacts",
+                "Destination": "/var/lib/alk-sandbox",
+            },
+            {
+                "Type": "bind",
+                "Source": "/srv/harness-artifacts",
+                "Destination": "/var/lib/alk-sandbox/artifacts",
+            },
+        ],
+    )
+
+    assert provisioning._runtime_trace_mount(
+        Path("/var/lib/alk-sandbox/artifacts/job/case/agent-tool-calls.jsonl")
+    ) == (["--volume", "/srv/harness-artifacts/job/case:/run/harness-trace"], "")

@@ -180,6 +180,7 @@ def writable_harness_source(roots: list[Path] | None = None) -> list[str]:
     return found
 
 
+_PR_SET_DUMPABLE = 4
 _PR_SET_NO_NEW_PRIVS = 38
 
 
@@ -208,6 +209,16 @@ def _load_prctl():
 
 # Loaded once at import time in the parent so preexec_fn never calls dlopen after fork().
 _PRCTL_FN, _GET_ERRNO = _load_prctl()
+
+
+def disable_dumpable() -> bool:
+    """Set PR_SET_DUMPABLE=0 on Linux so same-UID child processes cannot read /proc/<pid>/environ or ptrace us."""
+    if _PRCTL_FN is None or _GET_ERRNO is None:
+        return False
+    if _PRCTL_FN(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        err = _GET_ERRNO()
+        raise OSError(err, os.strerror(err), "prctl(PR_SET_DUMPABLE)")
+    return True
 
 
 def set_no_new_privs() -> None:

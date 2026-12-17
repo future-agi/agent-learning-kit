@@ -6,11 +6,10 @@ per fresh environment, then held fixed while the environment is repaired.
 
 from __future__ import annotations
 
-import logging
-
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -29,6 +28,7 @@ ARTIFACT = "source-data-invariants.json"
 BATCHES = "generic-harness/source-data-review-batches.json"
 _SUFFIXES = {".py", ".sql", ".ts", ".js", ".go", ".rs", ".java"}
 _EXCLUDED = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+_CHECK_TIMEOUT_SECONDS = 15
 
 
 def source_files(root: Path, folder: str = "") -> dict[str, Path]:
@@ -149,21 +149,30 @@ def violations_in_ir(world, checks: list[dict]) -> list[str]:
 
 
 _ANY = re.compile(r"=\s*ANY\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", re.IGNORECASE)
-_LITERAL = re.compile(r"('(?:[^']|'')*')")
+_QUOTED_OR_COMMENT = re.compile(
+    r"""('(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/)""", re.DOTALL
+)
+_NUMERIC_CAST = re.compile(
+    r"(?<![\w.$:])(?P<operand>(?!end\b)[a-z_]\w*(?:\s*\.\s*[a-z_]\w*)*"
+    r"|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)"
+    r"\s*::\s*(?:numeric|decimal|float|real|double\s+precision)\b(?!\s*[(\[])",
+    re.IGNORECASE,
+)
 
 
 def sqlite_dialect(sql: str) -> str:
     """Postgres invariant SQL as SQLite can run it on a saved world, where arrays are JSON.
 
-    Rewrites ILIKE, ``= ANY(array)``, ``::`` casts, ``~`` and ``!~`` (REGEXP, see
-    ``sqlite_regexp``), ``btrim`` and the empty array literal; SQLite refuses anything else.
+    Rewrites ILIKE, ``= ANY(array)``, simple numeric casts, ``~`` and ``!~`` (REGEXP,
+    see ``sqlite_regexp``), ``btrim`` and the empty array literal. Other casts are left
+    for SQLite to refuse rather than changing the meaning of the check.
     """
     sql = sql.replace("'{}'", "'[]'")
     sql = _ANY.sub(r"IN (SELECT value FROM json_each(\1))", sql)
-    parts = _LITERAL.split(sql)
+    parts = _QUOTED_OR_COMMENT.split(sql)
     for index in range(0, len(parts), 2):
         part = re.sub(r"\bILIKE\b", "LIKE", parts[index], flags=re.IGNORECASE)
-        part = re.sub(r"::\s*\w+(?:\[\])?", "", part)
+        part = _NUMERIC_CAST.sub(r"CAST(\g<operand> AS REAL)", part)
         part = part.replace("!~", " NOT REGEXP ")
         part = re.sub(r"(?<![<>])~", " REGEXP ", part)
         parts[index] = re.sub(r"\bbtrim\s*\(", "trim(", part, flags=re.IGNORECASE)
@@ -230,9 +239,14 @@ async def check_invariants(
     for check in checks:
         if check.get("scenarios") and scenario_key not in check["scenarios"]:
             continue
-        rows = await asyncio.wait_for(
-            asyncio.to_thread(world.query, check["violations_sql"]), timeout=15
-        )
+        try:
+            rows = await asyncio.wait_for(
+                asyncio.to_thread(world.query, check["violations_sql"]),
+                timeout=_CHECK_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            failures.append(f"{check['name']!r} timed out. Query: {check['violations_sql']}")
+            continue
         if rows:
             failures.append(
                 f"{check['name']!r} failed ({len(rows)} violating rows"
@@ -320,6 +334,34 @@ def prune_invariant_scopes(authoring: Path) -> list[str]:
     return dropped
 
 
+def _record_not_applicable(
+    artifact: Path,
+    contract_path: Path,
+    files: dict[str, Path],
+    reason: str,
+) -> list[dict]:
+    """Persist an explicit not-applicable source-data invariant record and verify stability on reuse."""
+    evidence = {
+        "status": "not_applicable",
+        "reason": reason,
+        "checks": [],
+        "tool_execution_proven": False,
+        "contract_sha256": (
+            hashlib.sha256(contract_path.read_bytes()).hexdigest()
+            if contract_path.is_file()
+            else None
+        ),
+        "source_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in files.items()
+        },
+    }
+    if artifact.exists() and json.loads(artifact.read_text()) != evidence:
+        raise ValueError("Source or contract changed after data-free review")
+    artifact.write_text(json.dumps(evidence, indent=2) + "\n")
+    return []
+
+
 async def author_invariants(
     source: Path,
     authoring: Path,
@@ -328,6 +370,7 @@ async def author_invariants(
     endpoints=None,
     reuse_only: bool = False,
     allow_empty_on_reuse: bool = False,
+    remote_surface: str | None = None,
 ) -> list[dict]:
     files = source_files(source, saved_folder(authoring))
     scenarios = {}
@@ -339,9 +382,20 @@ async def author_invariants(
         scenarios[key] = path
     artifact = authoring / ARTIFACT
     unavailable = "Certify-only: no saved source-data invariant review to reuse"
+    contract_path = authoring / "contract.json"
+    if remote_surface and not files:
+        return _record_not_applicable(
+            artifact,
+            contract_path,
+            files,
+            (
+                f"Remote cua_endpoint agent ({remote_surface}) has no source to review; "
+                "the generated world's business tables are written by the harness and "
+                "are not certified against source"
+            ),
+        )
     # A non-relational declaration is insufficient on its own: even empty business
     # tables require SQL review. Private application state is not certified here.
-    contract_path = authoring / "contract.json"
     if contract_path.is_file():
         contract = AgentContract.model_validate_json(contract_path.read_text())
         store_kind = (
@@ -352,32 +406,15 @@ async def author_invariants(
             state = await asyncio.to_thread(world.state)
             business_tables = {name for name in state if not is_harness_table(name)}
             if not business_tables:
-                evidence = {
-                    "status": "not_applicable",
-                    "reason": (
-                        "In-process agent state has no runtime SQL business tables"
-                        if store_kind == "in_process"
-                        else "Declared non-relational store has no runtime SQL business tables; "
-                        "private application state is not certified"
-                        if non_relational_store
-                        else "No custom tools, data-store seam, dependencies or runtime business tables"
-                    ),
-                    "checks": [],
-                    "tool_execution_proven": False,
-                    "contract_sha256": hashlib.sha256(
-                        contract_path.read_bytes()
-                    ).hexdigest(),
-                    "source_sha256": {
-                        name: hashlib.sha256(path.read_bytes()).hexdigest()
-                        for name, path in files.items()
-                    },
-                }
-                if artifact.exists() and json.loads(artifact.read_text()) != evidence:
-                    raise ValueError(
-                        "Source or contract changed after data-free review"
-                    )
-                artifact.write_text(json.dumps(evidence, indent=2) + "\n")
-                return []
+                reason = (
+                    "In-process agent state has no runtime SQL business tables"
+                    if store_kind == "in_process"
+                    else "Declared non-relational store has no runtime SQL business tables; "
+                    "private application state is not certified"
+                    if non_relational_store
+                    else "No custom tools, data-store seam, dependencies or runtime business tables"
+                )
+                return _record_not_applicable(artifact, contract_path, files, reason)
             unavailable = (
                 "Certify-only: the live world has business tables, so the data-free "
                 "source review no longer applies and invariants must be authored again"

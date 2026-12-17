@@ -1270,6 +1270,8 @@ class _TestRunnerAgent(Agent):
             raise
         except Exception as exc:
             state = type(exc).__name__
+            if not self._saying:
+                self._on_reply_failed(state)
             raise
         finally:
             logger.info(
@@ -1284,6 +1286,61 @@ class _TestRunnerAgent(Agent):
     _saying: str = ""
 
     _answered_again_at: int = -1
+    _failed_reply_at: int = -1
+    _failed_reply_retries: int = 0
+
+    def _on_reply_failed(self, cause: str) -> None:
+        """A reply the model never wrote is asked for again, so one failed turn cannot end the call.
+
+        LiveKit gives up on a reply after its own retries and leaves the session listening, and
+        nothing else asks the caller to speak: the target waits for an answer that never comes
+        until the silence backstop ends the call as stalled. Asked again a bounded number of times
+        per target turn, so a provider that stays down still ends in the backstop.
+        """
+        session = self._session
+        if session is None or self._call_over or self._end_requested.is_set():
+            return
+        heard = len(_session_messages(session))
+        if self._failed_reply_at != heard:
+            self._failed_reply_at = heard
+            self._failed_reply_retries = 0
+        if self._failed_reply_retries >= _FAILED_REPLY_RETRIES:
+            logger.warning(
+                "simulator reply failed recovery exhausted cause=%s messages=%s retries=%s",
+                cause,
+                heard,
+                self._failed_reply_retries,
+            )
+            return
+        self._failed_reply_retries += 1
+        logger.warning(
+            "simulator reply failed cause=%s messages=%s; asking again retry=%s",
+            cause,
+            heard,
+            self._failed_reply_retries,
+        )
+        self._answer_again = asyncio.get_running_loop().create_task(
+            self._reply_again(heard)
+        )
+
+    async def _reply_again(self, heard: int) -> None:
+        await asyncio.sleep(_FAILED_REPLY_BACKOFF_SECONDS)
+        session = self._session
+        if session is None or self._call_over or self._end_requested.is_set():
+            logger.info("simulator failed reply recovery cancelled reason=session_ended")
+            return
+        if len(_session_messages(session)) != heard or _either_side_busy(session):
+            # The conversation moved on, or a reply is already under way: that turn answers it.
+            logger.info(
+                "simulator failed reply recovery cancelled heard=%s messages=%s agent=%s user=%s",
+                heard,
+                len(_session_messages(session)),
+                getattr(session, "agent_state", None),
+                getattr(session, "user_state", None),
+            )
+            return
+        logger.info("simulator failed reply recovery generating reply")
+        session.generate_reply()
 
     def _on_unspoken(self, text: str) -> None:
         """A reply with no words in it is dropped; the caller answers once instead of going quiet."""
@@ -1722,6 +1779,13 @@ async def _spoken_words(text: AsyncIterable[Any]) -> AsyncIterable[Any]:
 
 # Under the settled-silence floor, so the caller checks in before a quiet line is taken for the end.
 _HOLD_PATIENCE_SECONDS = 10.0
+
+# How many times the caller's reply to one target turn is asked for again after the model failed to
+# write it (each ask is itself LiveKit's full set of retries), and the pause before each ask. On dev
+# the simulator's model ran out of its 10 s deadline on all four of LiveKit's attempts for single
+# turns, while the turns around them were answered: a fresh ask usually lands.
+_FAILED_REPLY_RETRIES = 2
+_FAILED_REPLY_BACKOFF_SECONDS = 2.0
 _HOLD_CHECK_IN = (
     "The agent asked you to wait and has said nothing since. Say once, briefly and in your own "
     "words, that you are still on the line. If it had said it was transferring you or ending the "

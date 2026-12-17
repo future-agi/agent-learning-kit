@@ -5914,6 +5914,9 @@ def test_a_world_state_check_with_no_world_state_is_unmeasured_with_that_reason(
     [result] = receipt.sub_goals
     assert result.held is None and result.reason == f"{hs.UNMEASURED}The world's records could not be read."
     assert receipt.status == "errored" and receipt.failure.code == "evidence_unmeasured"
+    assert receipt.failure.message == (
+        "a sub-goal's evidence could not be read: recorded: The world's records could not be read."
+    )
     # The receipt carries the verdict itself, so the platform never reads it from the reason's wording.
     from fi.alk.harness.hosted_entrypoint import sub_goal_wire
 

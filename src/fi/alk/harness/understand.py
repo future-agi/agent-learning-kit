@@ -18,7 +18,7 @@ from .backends import DELEGATE_TOOL, WorkerSpec, tool_server
 from .config import artifact_dir, load_skill, read_only_session
 from .contract import AgentContract
 from .session import Stage
-from .sources import AgentSource
+from .sources import AgentSource, RemoteCuaSource
 from .tools import CONTRACT_SERVER, contract_tools
 
 SKILL = "understand-agent"
@@ -166,6 +166,7 @@ def job_requires_tool_entrypoints(
     Shares ``reading_settings`` and ``requires_tool_entrypoints`` with ``submit_contract`` so
     ``declare_tool`` and the contract save gate cannot drift. Never fetches a provider profile.
     """
+    from .browser_environment import remote_cua_surface
     from .job import SourceKind
     from .tools import requires_tool_entrypoints
 
@@ -174,11 +175,16 @@ def job_requires_tool_entrypoints(
     metadata = metadata if isinstance(metadata, dict) else {}
     source = getattr(job, "source", None) if job is not None else None
     is_provider_source = getattr(source, "kind", None) is SourceKind.PROVIDER
+    is_remote_cua = remote_cua_surface(job) is not None
     raw_kind = str(metadata.get("source_kind") or "repo")
     source_kind = (
         "provider"
         if is_provider_source
-        else (raw_kind if raw_kind in {"repo", "spec"} else "repo")
+        else (
+            "cua_endpoint"
+            if is_remote_cua
+            else (raw_kind if raw_kind in {"repo", "spec"} else "repo")
+        )
     )
     return requires_tool_entrypoints(
         require_setup_contract=bool(settings["require_setup_contract"])
@@ -226,6 +232,9 @@ def open_stage(
                 subfolder=source.subfolder if source.kind == "repo" else None,
                 provider_owned_state=source.kind == "provider",
                 provider_profile=profile_in_force(source),
+                declared_surface=(
+                    source.surface if isinstance(source, RemoteCuaSource) else None
+                ),
             ),
         },
         extra_builtins=source.builtin_tools(),

@@ -33,7 +33,7 @@ _LAZY_EXPORTS = {
     "run_practice_loop": "_trainer",
     "practice_report": "_assess",
     "ladder_state": "_store",
-    "run_due_reviews": "_schedule",
+    "due_reviews": "_schedule",
 }
 
 

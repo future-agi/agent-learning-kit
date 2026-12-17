@@ -796,6 +796,50 @@ def _discard_certify_report(path: Path) -> None:
         ) from exc
 
 
+def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
+    """Read the provider records (``PROVIDER_METADATA_KEYS``) of an existing sealed bundle manifest."""
+    from .authoring_runtime_validation import (
+        PROVIDER_METADATA_KEYS,
+        RuntimeValidationError,
+    )
+
+    manifest_path = output / "environment-bundle" / "manifest.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeValidationError(
+            "environment",
+            f"provider_import_prior_manifest_unreadable: {_one_line(exc)}",
+        ) from exc
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    if not isinstance(metadata, dict):
+        return {}
+    preserved: dict[str, Any] = {}
+    for key in PROVIDER_METADATA_KEYS:
+        value = metadata.get(key)
+        if isinstance(value, dict):
+            preserved[key] = dict(value)
+    if "provider_import" in preserved:
+        contract_path = output / "contract.json"
+        if contract_path.is_file():
+            from .bundle_author_v2 import _environment_tools
+
+            try:
+                contract_body = json.loads(contract_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeValidationError(
+                    "environment",
+                    f"provider_import_contract_unreadable: {_one_line(exc)}",
+                ) from exc
+            if isinstance(contract_body, dict):
+                preserved["provider_import"]["environment_tools"] = _environment_tools(
+                    contract_body
+                )
+    return preserved
+
+
 def _certify_only(args: argparse.Namespace) -> int:
     """Certify an assembled environment and suite, then seal its bundle. No model calls.
 
@@ -827,6 +871,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(
             "environment", f"Certify-only could not clear stale files: {_one_line(exc)}"
         ) from exc
+    # Read only once the one-shot credential is gone: an unreadable prior manifest stops the run here.
+    prior_provider_metadata = _read_prior_provider_metadata(output)
     try:
         job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -882,15 +928,21 @@ def _certify_only(args: argparse.Namespace) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
     invariant_warnings: list[str] = []
+    # The sealed bundle recorded a provider agent: its records are sealed into the new bundle before it is
+    # certified, and its tools stay the provider's to run, as its build read them.
+    certify = partial(
+        validate_once,
+        reuse_invariants_only=True,
+        provider_metadata=prior_provider_metadata,
+    )
     validator = (
         partial(
-            validate_once,
-            reuse_invariants_only=True,
+            certify,
             warn_on_source_invariants=True,
             invariant_warnings=invariant_warnings,
         )
         if warn_only_invariants
-        else partial(validate_once, reuse_invariants_only=True)
+        else certify
     )
     from .input_requests import AwaitingInput
 
@@ -901,7 +953,7 @@ def _certify_only(args: argparse.Namespace) -> int:
                 source,
                 output,
                 validate=(
-                    partial(validate_once, reuse_invariants_only=True, skip_invariants=True)
+                    partial(certify, skip_invariants=True)
                     if provided
                     else validator
                 ),
@@ -1148,19 +1200,22 @@ def _load_provider_import_profile(
 
 
 def agent_source_kind(job: HarnessJob, profile: dict[str, object] | None) -> str:
-    """How authoring reads the agent: `provider`, `repo` or `spec`.
+    """How authoring reads the agent: `provider`, `cua_endpoint`, `repo` or `spec`.
 
     Transport kinds such as ``archive`` and ``github`` describe how the platform acquired the
-    source. Once extracted, they are repositories. A source-free connect-only provider is the
-    exception: its fetched definition is the source of truth and must never be represented by
-    the intentionally empty /work/source directory.
+    source. Once extracted, they are repositories. A source-free connect-only provider or a
+    remote ``cua_endpoint`` is the exception: neither has customer code in ``/work/source``.
     """
+    from .browser_environment import remote_cua_surface
+
     if (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
         and profile is not None
     ):
         return "provider"
+    if remote_cua_surface(job) is not None:
+        return "cua_endpoint"
     kind = str(job.metadata.get("source_kind") or "repo")
     return kind if kind in {"repo", "spec"} else "repo"
 
@@ -1664,6 +1719,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
             and not source_free_provider
+            and source_kind != "cua_endpoint"
             and job.source.kind is not SourceKind.PROVIDER
         ):
             reviewer = threading.Thread(
@@ -1754,11 +1810,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             )
                         ),
                     }
+                from .browser_environment import remote_cua_surface
+
                 if (
                     reviewed is None
                     and (args.await_harness or skipped_authoring)
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
+                    and remote_cua_surface(runtime_job) is None
                 ):
                     try:
                         contract = load_contract(args.output.resolve())

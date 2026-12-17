@@ -17,7 +17,8 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 
 class AgentSource(Protocol):
@@ -370,6 +371,118 @@ class ProviderSource:
         )
 
 
+def _endpoint_origin(endpoint: str) -> str:
+    """Return ``scheme://host[:port]`` with any userinfo, path, query, and fragment stripped."""
+    parsed = urlsplit(str(endpoint or "").strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not scheme or not host:
+        return "<unconfigured>"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    default_port = (scheme == "https" and port == 443) or (
+        scheme == "http" and port == 80
+    )
+    if port is not None and not default_port:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+@dataclass
+class RemoteCuaSource:
+    """A remote ``alk.cua-turn.v1`` endpoint driving a browser or desktop surface.
+
+    There is no repository and no system prompt in the sandbox. Exposing only the endpoint
+    origin and surface metadata prevents the authoring model from reading an empty directory or
+    inventing tools that belong to the harness surface executor.
+    """
+
+    name: str
+    endpoint_origin: str
+    surface: Literal["browser", "desktop"]
+    viewport: tuple[int, int] = (1280, 800)
+    sites: tuple[str, ...] = ()
+    local_world: bool = True
+    scratch: Path = Path(".")
+    kind: str = "cua_endpoint"
+
+    @classmethod
+    def from_job(
+        cls,
+        job: Any,
+        *,
+        name: str,
+        scratch: Path = Path("."),
+    ) -> "RemoteCuaSource":
+        from .browser_environment import (
+            remote_cua_surface,
+            simulated_site_hosts,
+            surface_config,
+        )
+
+        surface = remote_cua_surface(job)
+        if surface is None:
+            raise ValueError("job is not a remote cua_endpoint target")
+        metadata = getattr(job, "metadata", None)
+        cfg = surface_config(metadata)
+        sim_hosts = simulated_site_hosts(metadata)
+        sites = tuple(dict.fromkeys((*sim_hosts, *cfg.allowed_sites)))
+        endpoint = str(getattr(getattr(job, "source", None), "endpoint", "") or "")
+        return cls(
+            name=name,
+            endpoint_origin=_endpoint_origin(endpoint),
+            surface=surface,
+            viewport=(cfg.viewport_width, cfg.viewport_height),
+            sites=sites,
+            local_world=bool(cfg.local_world),
+            scratch=Path(scratch),
+        )
+
+    def workdir(self) -> Path:
+        return self.scratch
+
+    def builtin_tools(self) -> tuple[str, ...]:
+        return ()
+
+    def servers(self) -> dict[str, Any]:
+        return {}
+
+    def briefing(self) -> str:
+        width, height = self.viewport
+        local_world_state = "on" if self.local_world else "off"
+        sites_text = ", ".join(self.sites) if self.sites else "none configured on the job"
+        if self.surface == "browser":
+            surface_guidance = (
+                "For this browser surface, declare at least one `mode: \"simulated\"` site "
+                "under `.test` in `surface.sites` for the web application this agent operates "
+                "(any sites configured on the job are merged in automatically)."
+            )
+        else:
+            surface_guidance = (
+                "For this desktop surface, list `desktop_apps` in `surface` if the job "
+                "implies specific desktop applications."
+            )
+        return (
+            f"This agent is a remote `alk.cua-turn.v1` CUA endpoint at `{self.endpoint_origin}`. "
+            "There is no source code repository and no system prompt to inspect.\n\n"
+            f"- Surface: `{self.surface}`\n"
+            f"- Viewport: `{width}x{height}`\n"
+            f"- Local sandbox world: `{local_world_state}`\n"
+            f"- Job site hosts: {sites_text}\n\n"
+            "Each turn the harness sends the endpoint a screenshot, current URL, accessibility "
+            "tree, and the harness's built-in surface tools, and the endpoint returns actions.\n\n"
+            "Contract rules for this remote CUA endpoint:\n"
+            "- Keep `tools` empty (`[]`): the endpoint's actions are the harness's surface tools, "
+            "not customer-defined backend tools.\n"
+            "- Omit `runtime`, `interface`, `system_prompt_from`, and `data_store`.\n"
+            f"- {surface_guidance}\n"
+            f"- `modality` (`\"chat\"`) and `environment_needs` (`[\"{self.surface}\"]`) are "
+            "determined by the job, not inferred from reading source code."
+        )
+
+
 _REGISTRY: dict[str, Callable[..., AgentSource]] = {
     "repo": lambda **kw: RepoSource(
         name=kw["name"], root=Path(kw["root"]), subfolder=kw.get("subfolder") or ""
@@ -387,6 +500,11 @@ _REGISTRY: dict[str, Callable[..., AgentSource]] = {
     "provider": lambda **kw: ProviderSource(
         name=kw["name"],
         profile=kw.get("profile") or {},
+        scratch=Path(kw.get("scratch", ".")),
+    ),
+    "cua_endpoint": lambda **kw: RemoteCuaSource.from_job(
+        kw["job"],
+        name=kw["name"],
         scratch=Path(kw.get("scratch", ".")),
     ),
 }
