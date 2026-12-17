@@ -407,7 +407,7 @@ def _decision_parts(
             results, off_script=off_script, failed_checks=failed_checks, caused_by_contradiction=caused
         )
     # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
-    if trial.user_built and str(trial.provenance.get("split") or "") == TRAIN:
+    if trial.user_built and is_train_split(trial.provenance.get("split")):
         reasons: dict[str, str] = {}
         for result in task_results(results):
             if result.held is not False:

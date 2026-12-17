@@ -146,7 +146,7 @@ def sub_goal_schema(server) -> dict:
     return schemas(server)["add_sub_goal"]["properties"]
 
 
-@pytest.mark.parametrize("build_server", ["provision", "world"])
+@pytest.mark.parametrize("build_server", ["provision", "world", "scenario"])
 def test_add_sub_goal_agrees_with_the_sub_goal_model(
     build_server: str, tmp_path
 ) -> None:
@@ -157,11 +157,12 @@ def test_add_sub_goal_agrees_with_the_sub_goal_model(
     model has to decide and why code cannot. Typed as a boolean, the reason has nowhere to go.
     """
     contract = AgentContract(agent="a")
-    server = (
-        provision_tools(contract, tmp_path)[0]
-        if build_server == "provision"
-        else world_tools(contract, tmp_path)[0]
-    )
+    if build_server == "provision":
+        server = provision_tools(contract, tmp_path)[0]
+    elif build_server == "world":
+        server = world_tools(contract, tmp_path)[0]
+    else:
+        server = scenario_tools(contract, tmp_path, tmp_path, wanted=1)[0]
     offered = sub_goal_schema(server)
     for name, annotation in SubGoal.model_fields.items():
         if name in BUILDER_OMITTED_SUB_GOAL_FIELDS:
