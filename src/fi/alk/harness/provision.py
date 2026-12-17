@@ -2927,41 +2927,76 @@ def _valid_google_credentials(path: Path) -> bool:
     return isinstance(value, dict) and bool(value)
 
 
+_CREDENTIAL_MOUNT_DIR = "/run/harness-secrets"
+
+
 def _approved_credential_mount(name: str) -> tuple[str, Path, str]:
     """The platform's file for a name it approved, under a destination the harness owns.
 
     The job's own path for the name, and any volume it declares for it, are not read.
     """
     runtime_value = runtime_configuration_value(name).strip()
-    source = Path(runtime_value).expanduser() if runtime_value else None
+    # Resolved before it is checked, so the file checked is the file mounted.
+    source = (
+        Path(os.path.realpath(Path(runtime_value).expanduser()))
+        if runtime_value
+        else None
+    )
     if source is None or not (
         _valid_google_credentials(source)
         if name.upper() == "GOOGLE_APPLICATION_CREDENTIALS"
         else source.is_file()
     ):
         raise ProvisionError(f"job-scoped credential file unavailable: {name}")
-    source = source.resolve()
-    return name, source, f"/run/harness-secrets/{source.name}"
+    return name, source, f"{_CREDENTIAL_MOUNT_DIR}/{source.name}"
 
 
-def _job_credential_source(name: str, source: Path, roots: list[Path]) -> Path:
+def _job_credential_source(
+    name: str, source: Path, roots: list[Path], *, hosted: bool = False
+) -> Path:
     """``source`` resolved, if it is a file of the job or the operator's own file for ``name``.
 
     The resolved path is the one returned to be mounted, so a link cannot change between the
-    check and the mount.
+    check and the mount. The operator's file is an absolute path the operator configured, and
+    only on a local run: in a hosted run the same value can come from the job.
     """
     resolved = Path(os.path.realpath(source))
     if any(resolved.is_relative_to(root) for root in roots):
         return resolved
-    operator_value = runtime_configuration_value(name).strip()
-    if operator_value and resolved == Path(
-        os.path.realpath(Path(operator_value).expanduser())
+    operator_value = "" if hosted else runtime_configuration_value(name).strip()
+    operator_path = Path(operator_value).expanduser() if operator_value else None
+    if (
+        operator_path is not None
+        and operator_path.is_absolute()
+        and resolved == Path(os.path.realpath(operator_path))
     ):
         return resolved
     raise ProvisionError(
         f"credential file for {name} is outside the job's folders; the harness mounts a "
         "credential file only from the job or the one configured for that name"
     )
+
+
+def _mountable(name: str, source: Path, target: str) -> None:
+    """Refuse a file name that cannot be one ``--volume`` argument, without printing the path."""
+    if any(
+        mark in part for part in (os.fspath(source), target) for mark in ":\r\n\x00"
+    ):
+        raise ProvisionError(
+            f"credential file for {name} has a name the harness cannot mount"
+        )
+
+
+def _free_target(name: str, base: str, used: set[str]) -> str:
+    """``base`` under the secrets folder, or under the variable's own folder if it is taken."""
+    target = f"{_CREDENTIAL_MOUNT_DIR}/{base}"
+    if target in used:
+        target = f"{_CREDENTIAL_MOUNT_DIR}/{name.lower()}/{base}"
+    if target in used:
+        raise ProvisionError(
+            f"credential file for {name} would be mounted where another credential file is"
+        )
+    return target
 
 
 def _runtime_credential_mounts(
@@ -2979,17 +3014,26 @@ def _runtime_credential_mounts(
 
     These binds are ``--volume`` arguments added after the Compose check, so this is where each
     one is checked. A name the platform approved takes its file only from the platform's own value,
-    never from the job's path or declared volume. Any other name may mount a file inside
-    ``source_roots`` (the job's folders) or the one file the operator configured for that name;
-    a file anywhere else is refused, naming the variable and never the path. A value that is not
-    a file on this host (an in-container path) has nothing to mount and is skipped.
+    never from the job's path or declared volume, and is placed first so its destination is its
+    own. A hosted run mounts nothing else: every value the job sets, its declared volumes
+    included, is the job's. A local run may mount, for any other name, a file inside
+    ``source_roots`` (the job's folders) or the one absolute file the operator configured for that
+    name; a file anywhere else is refused, naming the variable and never the path. A value that is
+    not a file on this host (an in-container path) has nothing to mount and is skipped. Two files
+    never share one destination.
     """
-    declared_volumes = {
-        str(volume.get("target", "")): Path(str(volume.get("source", ""))).expanduser()
-        for volume in service_config.get("volumes", [])
-        if isinstance(volume, dict) and volume.get("target") and volume.get("source")
-    }
-    mounts: list[tuple[str, Path, str]] = []
+    # Only a host bind at an absolute path can be a file of the job; a named volume is not.
+    declared_volumes: dict[str, Path] = {}
+    for volume in service_config.get("volumes", []):
+        if not isinstance(volume, dict):
+            continue
+        if str(volume.get("type") or "bind") != "bind":
+            continue
+        if not (volume.get("target") and volume.get("source")):
+            continue
+        declared = Path(str(volume["source"])).expanduser()
+        if declared.is_absolute():
+            declared_volumes[str(volume["target"])] = declared
     hosted_execution = os.environ.get("ALK_HOSTED_EXECUTION", "").strip() == "1"
     approved_secret_files = {
         name.strip()
@@ -2997,35 +3041,56 @@ def _runtime_credential_mounts(
         if name.strip()
     }
     roots = [Path(os.path.realpath(root)) for root in source_roots if root]
-    for name, value in service_environment.items():
-        if not any(marker in name.upper() for marker in ("CREDENTIAL", "KEY_FILE")):
+    credential_names = [
+        name
+        for name in service_environment
+        if any(marker in name.upper() for marker in ("CREDENTIAL", "KEY_FILE"))
+    ]
+    mounts: list[tuple[str, Path, str]] = []
+    used: set[str] = set()
+    for name in credential_names:
+        if name not in approved_secret_files:
             continue
+        approved_name, approved_source, _ = _approved_credential_mount(name)
+        approved_target = _free_target(name, approved_source.name, used)
+        _mountable(name, approved_source, approved_target)
+        used.add(approved_target)
+        mounts.append((approved_name, approved_source, approved_target))
+    for name in credential_names:
         if name in approved_secret_files:
-            mounts.append(_approved_credential_mount(name))
             continue
+        value = service_environment[name]
         configured = Path(value).expanduser()
-        target = f"/run/harness-secrets/{configured.name}"
-        source = (
-            configured if configured.is_absolute() and configured.is_file() else None
-        )
-        if hosted_execution and name not in approved_secret_files:
-            # A raw path supplied by an untrusted hosted job must never become a host bind mount.
-            # Only the provider's opaque secret-file upload flow may authorize file mounts.
-            source = None
-        if configured.is_absolute() and value in declared_volumes:
-            target = value
-            declared = declared_volumes[value]
-            source = declared if declared.is_file() else None
-        if source is not None:
-            source = _job_credential_source(name, source, roots)
+        target = f"{_CREDENTIAL_MOUNT_DIR}/{configured.name}"
+        source: Path | None = None
+        declared_target = False
+        if not hosted_execution:
+            # A raw path supplied by an untrusted hosted job must never become a host bind
+            # mount. Only the provider's opaque secret-file upload flow may authorize file
+            # mounts.
+            if configured.is_absolute() and configured.is_file():
+                source = configured
+            if configured.is_absolute() and value in declared_volumes:
+                target = value
+                declared_target = True
+                declared = declared_volumes[value]
+                source = declared if declared.is_file() else None
+            if source is not None:
+                source = _job_credential_source(
+                    name, source, roots, hosted=hosted_execution
+                )
         if name.upper() == "GOOGLE_APPLICATION_CREDENTIALS":
             if source is None or not _valid_google_credentials(source):
                 runtime_value = runtime_configuration_value(name).strip()
-                runtime = Path(runtime_value).expanduser() if runtime_value else None
+                runtime = (
+                    Path(os.path.realpath(Path(runtime_value).expanduser()))
+                    if runtime_value
+                    else None
+                )
                 if (
                     runtime is not None
                     and _valid_google_credentials(runtime)
-                    and (not hosted_execution or name in approved_secret_files)
+                    and not hosted_execution
                 ):
                     source = runtime
                     # Do not reuse a repository-owned destination when its declared mount is a
@@ -3033,15 +3098,27 @@ def _runtime_credential_mounts(
                     # even when ``docker compose run --volume`` supplies a replacement, causing
                     # the worker to see the placeholder. Platform credentials always get an
                     # ALK-owned destination that cannot collide with submitted mounts.
-                    target = f"/run/harness-secrets/{runtime.name}"
+                    target = f"{_CREDENTIAL_MOUNT_DIR}/{runtime.name}"
+                    declared_target = False
             if source is None or not _valid_google_credentials(source):
                 raise ProvisionError(
                     "the submitted runtime needs GOOGLE_APPLICATION_CREDENTIALS, but no valid "
                     "JSON credential file was mounted for this job; upload the service-account JSON "
                     "through the credential-file control"
                 )
-        if source is not None:
-            mounts.append((name, source.resolve(), target))
+        if source is None:
+            continue
+        if declared_target:
+            if target in used:
+                raise ProvisionError(
+                    f"credential file for {name} would be mounted where another credential "
+                    "file is"
+                )
+        else:
+            target = _free_target(name, target.rsplit("/", 1)[-1], used)
+        _mountable(name, source, target)
+        used.add(target)
+        mounts.append((name, source, target))
     return mounts
 
 
