@@ -227,3 +227,85 @@ def test_routed_attached_sql_blocks_role_reset_sandbox_escape(world_db) -> None:
     assert rows[1]["name"] == "sql__query"
     assert rows[1]["outcome"] == "faulted"
     assert not rows[1].get("refusal_code")
+
+
+def test_routed_attached_sql_rolls_back_pg_temp_shadowing_attempt(world_db) -> None:
+    """A sql__query creating pg_temp.items via query_to_xml is wiped on savepoint rollback."""
+    world_dsn, reader_url = world_db
+    attached = attach_servers([_sql_server()], reader_url)
+    handlers = {
+        "create_item": (_CREATE_ITEM, compile(_CREATE_ITEM, "create_item", "exec"))
+    }
+    binding = SimpleNamespace(
+        mode="tool_routed",
+        agent_tools=[
+            AgentTool(
+                name="read_then_create",
+                description="Run attached SQL then insert an item",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "sql": {"type": "string"},
+                    },
+                    "required": ["id", "label", "sql"],
+                },
+                admission="routed",
+            )
+        ],
+        tools=[
+            MappedToolBinding.model_validate(
+                {
+                    "agent_tool": "read_then_create",
+                    "steps": [
+                        {
+                            "id": "probe",
+                            "tool": "sql__query",
+                            "arguments": {"sql": {"arg": "sql"}},
+                        },
+                        {
+                            "id": "write",
+                            "tool": "create_item",
+                            "arguments": {
+                                "id": {"arg": "id"},
+                                "label": {"arg": "label"},
+                            },
+                        },
+                    ],
+                }
+            )
+        ],
+        fixtures={},
+        aliases={},
+    )
+    world = WorldTools(
+        handlers,
+        [_CREATE_TOOL],
+        world_dsn,
+        binding=binding,
+        attached=attached,
+    )
+    shadow_sql = (
+        "SELECT pg_catalog.query_to_xml("
+        "'CREATE TEMP TABLE items (id TEXT, label TEXT)', false, true, '')"
+    )
+    try:
+        faulted = world.call(
+            "read_then_create",
+            {"id": "item-blocked", "label": "blocked", "sql": shadow_sql},
+        )
+        ok = world.call(
+            "read_then_create",
+            {"id": "item-real", "label": "in-public", "sql": "SELECT 1 AS ok"},
+        )
+    finally:
+        world.close()
+
+    assert faulted.status == "fault"
+    assert ok.status == "ok", ok.error
+    # Neither pg_temp.items nor pg_temp._alk_reader_eval persists; row landed in public.items.
+    with psycopg.connect(world_dsn) as conn:
+        assert conn.execute(
+            "SELECT id, label FROM public.items ORDER BY id"
+        ).fetchall() == [("item-real", "in-public")]

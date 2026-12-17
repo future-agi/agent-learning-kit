@@ -86,7 +86,7 @@ CREATE OR REPLACE FUNCTION pg_temp._alk_reader_eval(
 ) RETURNS json
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, pg_catalog
+SET search_path = pg_catalog, public
 AS $alk_reader_eval$
 DECLARE
     cur refcursor;
@@ -148,8 +148,9 @@ def query_on_connection(
     previous_user_row = connection.execute("SELECT current_user").fetchone()
     previous_user = str(previous_user_row[0]) if previous_user_row else None
     previous_timeout = connection.execute("SHOW statement_timeout").fetchone()
+    result: dict[str, Any]
     try:
-        with connection.transaction():
+        with connection.transaction() as tx:
             connection.execute(
                 psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(reader_role))
             )
@@ -167,11 +168,16 @@ def query_on_connection(
             data = payload[0] if payload else {"rows": [], "truncated": False}
             rows = list(data.get("rows") or [])
             columns = list(rows[0].keys()) if rows and isinstance(rows[0], dict) else []
-            return {
+            result = {
                 "columns": columns,
                 "rows": rows,
                 "truncated": bool(data.get("truncated", False)),
             }
+            # Always roll back the nested savepoint so pg_temp._alk_reader_eval
+            # and any pg_temp objects created during query evaluation are wiped
+            # atomically while preserving earlier writes in the outer transaction.
+            tx.force_rollback = True
+        return result
     finally:
         if connection.info.transaction_status != pq.TransactionStatus.INERROR:
             if previous_user is not None:
