@@ -587,7 +587,7 @@ def test_seal_verify_gcs_manifest_and_remote_audio_serve(
     assert v.ok is True, v.errors
     assert v.offline_fixture_used is False
     assert v.backed_task_count == 30
-    assert v.blind_count == 3  # 3 distinct test sentence IDs (300, 301, 302)
+    assert v.blind_count == 4  # 4 distinct (lang, sentence_id) test docs across 2 languages
 
     # GCS upload manifest includes ONLY tiny sealed index/manifest files — ZERO .parquet files!
     gcs_manifest = res["gcs_upload_manifest"]

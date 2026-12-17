@@ -114,11 +114,15 @@ class FleursAdapter(CorpusAdapter):
         if not lang or sent_id is None or str(sent_id).strip() == "":
             return [], {"missing_identity": 1}
 
-        doc_id = str(sent_id).strip()
+        sent_id_str = str(sent_id).strip()
+        # Scope sentence-id split isolation per language: google/fleurs publishes independent
+        # train/validation/test splits per language over the shared 0..2008 FLORES sentence IDs
+        # (0 within-language leaks across all 102 languages; 407 cross-language split differences).
+        doc_id = f"{lang}:{sent_id_str}"
         rec_id = str(row.get("recording_id") or "").strip()
         row_key = str(
             row.get("row_key")
-            or (f"{lang}:{split}:{rec_id}" if rec_id else f"{lang}:{doc_id}:{row_group}:{row_offset}")
+            or (f"{lang}:{split}:{rec_id}" if rec_id else f"{lang}:{sent_id_str}:{row_group}:{row_offset}")
         )
         lang_name = str(row.get("language_name") or lang).strip()
 
