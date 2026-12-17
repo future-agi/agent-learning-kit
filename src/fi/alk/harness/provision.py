@@ -3211,6 +3211,8 @@ def start_runtime(
     # service an ``env_file``, and ``config`` would print the values it holds.
     agent_settings = _agent_settings_override(environment, service)
     try:
+        if trace_volume:
+            _create_trace_exchange(trace_volume, Path(trace_destination).name)
         _run(
             environment,
             *arguments,
@@ -3226,6 +3228,9 @@ def start_runtime(
             ),
             extra_files=(str(agent_settings),) if agent_settings else (),
         )
+    except BaseException:
+        _discard_trace_exchange(trace_volume, container)
+        raise
     finally:
         if agent_settings is not None:
             _remove_job_directory(agent_settings.parent)
@@ -3267,11 +3272,13 @@ def start_runtime(
                 logs = _docker(
                     "logs", "--tail", "40", container, check=False, timeout=10
                 )
+                _discard_trace_exchange(trace_volume, container)
                 raise ProvisionError(
                     f"submitted runtime {service!r} exited during startup:\n{logs}"
                 )
         time.sleep(0.25)
     else:
+        _discard_trace_exchange(trace_volume, container)
         raise ProvisionError(
             f"submitted runtime {service!r} did not become ready within 60s"
         )
@@ -3344,8 +3351,9 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
     Docker resolves bind sources on the daemon host, not inside the runner container. A path
     such as ``/var/lib/alk-sandbox`` can therefore name a Docker volume in the runner while
     accidentally naming an unrelated host directory for ``docker run --volume``. Resolve bind
-    mounts to their host source; for named-volume runners, use a one-call exchange volume that is
-    copied back on cleanup so a submitted runtime cannot inspect artifacts from another job.
+    mounts to their host source; for named-volume runners, name a one-call exchange volume (created
+    later by ``_create_trace_exchange``) that is copied back on cleanup so a submitted runtime
+    cannot inspect artifacts from another job.
     """
     configured = os.environ.get("ALK_RUNNER_CONTAINER", "").strip()
     if not configured:
@@ -3378,30 +3386,6 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
             # runtime writes there, then stop_runtime copies the one file back into the runner's
             # job volume before deleting the exchange volume.
             exchange = f"alk-trace-{uuid.uuid4().hex[:12]}"
-            _docker("volume", "create", exchange, timeout=30)
-            _docker(
-                "run",
-                "--rm",
-                "--volume",
-                f"{exchange}:/trace",
-                "--entrypoint",
-                "touch",
-                "docker:27-cli",
-                f"/trace/{trace.name}",
-                timeout=30,
-            )
-            _docker(
-                "run",
-                "--rm",
-                "--volume",
-                f"{exchange}:/trace",
-                "--entrypoint",
-                "chmod",
-                "docker:27-cli",
-                "0666",
-                f"/trace/{trace.name}",
-                timeout=30,
-            )
             return ["--volume", f"{exchange}:/run/harness-trace"], exchange
         if kind == "bind" and mount.get("Source"):
             source = Path(str(mount["Source"])) / relative
@@ -3412,11 +3396,38 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
     return [], ""
 
 
+def _create_trace_exchange(exchange: str, trace_name: str) -> None:
+    """Create the exchange volume with the one trace file in it, writable by the runtime."""
+    _docker("volume", "create", exchange, timeout=30)
+    for command in (("touch",), ("chmod", "0666")):
+        _docker(
+            "run",
+            "--rm",
+            "--volume",
+            f"{exchange}:/trace",
+            "--entrypoint",
+            command[0],
+            "docker:27-cli",
+            *command[1:],
+            f"/trace/{trace_name}",
+            timeout=30,
+        )
+
+
+def _discard_trace_exchange(exchange: str, container: str) -> None:
+    """Remove a start's exchange volume after the start failed; the runtime container goes first,
+    as a volume in use cannot be removed."""
+    if exchange:
+        _docker("rm", "--force", container, check=False)
+        _docker("volume", "rm", exchange, check=False, timeout=30)
+
+
 def _runtime_trace_settings(
     trace_path: Path,
 ) -> tuple[list[str], str, dict[str, str], str]:
-    """The tool trace's mount, exchange volume, variables and kept path for one runtime start;
-    all empty when the trace cannot be mounted."""
+    """The tool trace's mount, exchange volume name, variables and kept path for one runtime start;
+    all empty when the trace cannot be mounted. The exchange volume is created by the start, after
+    the checks, with ``_create_trace_exchange``."""
     trace = trace_path.expanduser().resolve()
     trace.parent.mkdir(parents=True, exist_ok=True)
     # The submitted runtime commonly runs as a non-root UID that is unrelated to the
