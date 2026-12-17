@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,12 @@ from fi.alk.harness.job import (
 )
 from fi.alk.harness.sources import RemoteCuaSource, resolve
 from fi.alk.harness.understand import job_requires_tool_entrypoints, open_stage
+
+
+def _extract_briefing_origin(text: str) -> str:
+    match = re.search(r"CUA endpoint at `([^`]+)`", text)
+    assert match is not None, f"missing CUA endpoint origin in text: {text!r}"
+    return match.group(1)
 
 
 def _remote_cua_job(
@@ -91,7 +98,7 @@ def test_remote_cua_source_strips_secrets_and_exposes_no_file_tools(tmp_path: Pa
     assert source.local_world is True
 
     briefing = source.briefing()
-    assert "https://agent.example.com:8443" in briefing
+    assert _extract_briefing_origin(briefing) == "https://agent.example.com:8443"
     assert "secret/path" not in briefing
     assert "leaked-123" not in briefing
     assert "user:pass" not in briefing
@@ -115,7 +122,7 @@ def test_remote_cua_source_desktop_briefing(tmp_path: Path) -> None:
     assert source.surface == "desktop"
     assert source.viewport == (1280, 720)
     briefing = source.briefing()
-    assert "https://desktop.example.com" in briefing
+    assert _extract_briefing_origin(briefing) == "https://desktop.example.com"
     assert "/turn" not in briefing
     assert "secret" not in briefing
     assert "desktop" in briefing
@@ -159,7 +166,7 @@ def test_open_stage_for_remote_cua_disables_repo_reader_and_capability_briefing(
     assert source.builtin_tools() == ()
     assert source.servers() == {}
     assert "alk.cua-turn.v1" in stage.spec.system_prompt
-    assert "https://agent.example.com" in stage.spec.system_prompt
+    assert _extract_briefing_origin(stage.spec.system_prompt) == "https://agent.example.com"
     assert "super-secret-qs" not in stage.spec.system_prompt
 
 
