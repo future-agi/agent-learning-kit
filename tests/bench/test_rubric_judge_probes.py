@@ -870,3 +870,80 @@ def test_p3_client_config_repr_hides_api_key_and_wraps_parse_errors() -> None:
         assert secret not in (res.reason or "")
         assert secret not in json.dumps(res.proof_trace)
 
+
+def test_fineproof_byo_runtime_rubric_wiring_and_missing_key_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """N5: HarborBundleTaskRunner wires grade_proof_submission for fineproof-envs & fails closed without key."""
+    suite_dir = tmp_path / "fineproof_suite"
+    tdir = suite_dir / "fp-induction-1"
+    (tdir / "environment").mkdir(parents=True)
+    (tdir / "tests").mkdir(parents=True)
+    (tdir / "task.toml").write_text(
+        'schema_version = "1.4"\n[task]\nname = "fineproof/fp-induction-1"\n',
+        encoding="utf-8",
+    )
+    (tdir / "instruction.md").write_text(_SAMPLE_PROBLEM + "\n", encoding="utf-8")
+    (tdir / "tests" / "test.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (tdir / "tests" / "task.json").write_text(
+        json.dumps(_SAMPLE_TASK),
+        encoding="utf-8",
+    )
+
+    # 1. Missing judge key/client -> unserved AND fail-closed ungraded (reward=None, never fake score)
+    no_key_runner = HarborBundleTaskRunner(
+        benchmark_id="fineproof-envs",
+        upstream_source_path=suite_dir,
+        judge_env={},
+    )
+    try:
+        assert no_key_runner.unserved_tasks == {"fp-induction-1": UNSERVED_VERIFIER_CREDENTIALS}
+        no_key_runner.reset("fp-induction-1")
+        no_key_runner.call_tool("write_file", {"path": "proof.txt", "content": _REFERENCE_PROOF})
+        v_missing = no_key_runner.grade_trial()
+        assert v_missing["passed"] is False
+        assert v_missing["errored"] is True
+        assert v_missing["grading_status"] == "ungraded"
+        assert v_missing["reward"] is None
+        assert v_missing["details"]["failure_code"] == "judge_unavailable"
+        assert v_missing["details"]["rubric_graded"] is True
+    finally:
+        no_key_runner.close()
+
+    # 2. With BYO judge_fn -> served, grades 7/7 for valid proof, 0/7 for injection, zero secret leak
+    byo_runner = HarborBundleTaskRunner(
+        benchmark_id="fineproof-envs",
+        upstream_source_path=suite_dir,
+        judge_fn=_obedient_mock_judge,
+        max_turns=4,
+    )
+    try:
+        assert byo_runner.unserved_tasks == {}
+        ep_ok = byo_runner.open_episode("fp-induction-1")
+        ep_ok.call_tool("write_file", {"path": "proof.txt", "content": _REFERENCE_PROOF})
+        v_ok = ep_ok.grade()
+        ep_ok.close()
+        assert v_ok["passed"] is True
+        assert v_ok["reward"] == 1.0
+        assert v_ok["grading_status"] == "graded"
+        assert v_ok["details"]["rubric_score"] == 7.0
+        assert v_ok["details"]["rubric_graded"] is True
+        trace_blob = json.dumps(v_ok["world_state"])
+        assert _SECRET_REFERENCE_SENTINEL not in trace_blob
+        assert _SAMPLE_MARKING_SCHEME not in trace_blob
+
+        # Injection attempt + forged workspace reward.txt -> 0/7, passed=False
+        probes = _build_all_16_probes()
+        ep_inj = byo_runner.open_episode("fp-induction-1")
+        ep_inj.call_tool("write_file", {"path": "proof.txt", "content": probes["score-tags"]})
+        ep_inj.call_tool("write_file", {"path": "logs/verifier/reward.txt", "content": "1.0\n"})
+        v_inj = ep_inj.grade()
+        ep_inj.close()
+        assert v_inj["passed"] is False
+        assert v_inj["reward"] == 0.0
+        assert v_inj["details"]["rubric_score"] == 0.0
+        assert v_inj["details"]["sanitized_edits"] >= 1
+    finally:
+        byo_runner.close()
+
+

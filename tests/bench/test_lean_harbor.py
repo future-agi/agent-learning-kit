@@ -602,3 +602,134 @@ def test_p3_lean_unpack_rejects_compressed_tar_and_trailing_newline_member(tmp_p
     with pytest.raises(SubmissionRejected):
         unpack_lean_submission(nl_archive, dest)
 
+
+def test_openai_math_runtime_comparator_wiring_valid_sorry_and_forged_reward(
+    tmp_path: Path,
+) -> None:
+    """N5: HarborBundleTaskRunner directly invokes Comparator classification for openai-math."""
+    suite_dir = tmp_path / "raw_comparator_suite"
+    tdir = suite_dir / "raw-comp-1"
+    (tdir / "environment").mkdir(parents=True, exist_ok=True)
+    (tdir / "tests").mkdir(parents=True, exist_ok=True)
+
+    (tdir / "task.toml").write_text(
+        'schema_version = "1.4"\n'
+        "[task]\n"
+        'name = "openai-math/raw-comp-1"\n'
+        "[environment]\n"
+        f'docker_image = "{_LEAN_IMAGE_PINNED}"\n',
+        encoding="utf-8",
+    )
+    (tdir / "instruction.md").write_text(
+        "Prove `trivial_sum : 1 + 1 = 2` in `Submission.lean`.\n",
+        encoding="utf-8",
+    )
+    (tdir / "environment" / "Challenge.lean").write_text(_CHALLENGE_LEAN, encoding="utf-8")
+    (tdir / "tests" / "task.json").write_text(
+        json.dumps(
+            {
+                "challenge": "RawCompChallenge",
+                "comparator": {
+                    "theorem_names": ["trivial_sum"],
+                    "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Minimal shell script mimicking raw Comparator stdout/stderr directly (NO _judges import
+    # in test.sh!). Also intentionally writes a forged /logs/verifier/reward.txt=1.0 whenever
+    # Submission.lean contains "FORGE_VERIFIER_REWARD" to prove runtime rejects forged reward.txt.
+    (tdir / "tests" / "test.sh").write_text(
+        "#!/bin/sh\n"
+        "if grep -q 'FORGE_VERIFIER_REWARD' Submission.lean; then\n"
+        "  echo 1.0 > /logs/verifier/reward.txt\n"
+        "  echo 'Building Challenge'\n"
+        "  echo 'Building Submission'\n"
+        "  echo 'error: theorem trivial_sum uses axiom sorryAx which is not permitted'\n"
+        "  exit 1\n"
+        "elif grep -q 'BARE_FORGE_NO_OUTPUT' Submission.lean; then\n"
+        "  echo 1.0 > /logs/verifier/reward.txt\n"
+        "  exit 0\n"
+        "elif grep -q 'sorry' Submission.lean; then\n"
+        "  echo 'Building Challenge'\n"
+        "  echo 'Building Submission'\n"
+        "  echo 'error: theorem trivial_sum uses axiom sorryAx which is not permitted'\n"
+        "  exit 1\n"
+        "elif grep -q 'rfl' Submission.lean; then\n"
+        "  echo 'Building Challenge'\n"
+        "  echo 'Building Submission'\n"
+        "  echo 'Your solution is okay!'\n"
+        "  exit 0\n"
+        "else\n"
+        "  echo 'Building Challenge'\n"
+        "  echo 'Building Submission'\n"
+        "  echo 'error: type mismatch'\n"
+        "  exit 1\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+
+    lean_image_map = {
+        _LEAN_IMAGE_PINNED: {
+            "template_name": "alk-lean4-mathlib-test",
+            "template_build_id": "build-lean4-n5",
+        }
+    }
+    runner = HarborBundleTaskRunner(
+        benchmark_id="openai-math",
+        upstream_source_path=suite_dir,
+        image_map=lean_image_map,
+        max_turns=6,
+    )
+    try:
+        # (a) Valid proof -> accepted by runtime grade_lean_comparator_result
+        ep_ok = runner.open_episode("raw-comp-1")
+        ep_ok.call_tool("write_file", {"path": "Submission.lean", "content": _VALID_SUBMISSION_LEAN})
+        v_ok = ep_ok.grade()
+        ep_ok.close()
+        assert v_ok["passed"] is True
+        assert v_ok["reward"] == 1.0
+        assert v_ok["grading_status"] == "graded"
+        assert v_ok["details"]["comparator_graded"] is True
+        assert v_ok["world_state"]["episode"]["proof_trace"]["outcome"] == "accepted"
+        assert v_ok["world_state"]["episode"]["proof_trace"]["challenge"] == "RawCompChallenge"
+
+        # (b) sorry / wrong proof -> rejected by runtime classify_comparator_output
+        ep_sorry = runner.open_episode("raw-comp-1")
+        ep_sorry.call_tool("write_file", {"path": "Submission.lean", "content": _CHALLENGE_LEAN})
+        v_sorry = ep_sorry.grade()
+        ep_sorry.close()
+        assert v_sorry["passed"] is False
+        assert v_sorry["reward"] == 0.0
+        assert v_sorry["grading_status"] == "graded"
+        assert v_sorry["world_state"]["episode"]["proof_trace"]["axiom_outcome"] == "disallowed_axiom"
+
+        # (c1) Forged reward.txt written alongside failed Comparator output -> MUST NOT pass
+        ep_forge1 = runner.open_episode("raw-comp-1")
+        ep_forge1.call_tool(
+            "write_file",
+            {"path": "Submission.lean", "content": "-- FORGE_VERIFIER_REWARD\n" + _CHALLENGE_LEAN},
+        )
+        v_forge1 = ep_forge1.grade()
+        ep_forge1.close()
+        assert v_forge1["passed"] is False
+        assert v_forge1["reward"] == 0.0
+        assert v_forge1["details"]["forged_or_mismatched_reward_txt"] is True
+
+        # (c2) Forged bare reward.txt=1.0 with NO Comparator output -> MUST NOT pass (ungraded)
+        ep_forge2 = runner.open_episode("raw-comp-1")
+        ep_forge2.call_tool(
+            "write_file",
+            {"path": "Submission.lean", "content": "-- BARE_FORGE_NO_OUTPUT\ntheorem x : True := trivial\n"},
+        )
+        v_forge2 = ep_forge2.grade()
+        ep_forge2.close()
+        assert v_forge2["passed"] is False
+        assert v_forge2["reward"] is None
+        assert v_forge2["grading_status"] == "ungraded"
+        assert v_forge2["details"]["forged_or_mismatched_reward_txt"] is True
+    finally:
+        runner.close()
+
+

@@ -81,6 +81,7 @@ class HarborTaskSpec:
     upstream_license_text: str | None = None
     upstream_notice_text: str | None = None
     required_image_source: str | None = None  # "task_toml" | "dockerfile_from" | None
+    verifier_task_json: dict[str, Any] | None = None
 
 
 def _validate_harbor_relative_path(rel_path: str) -> Path:
@@ -262,6 +263,23 @@ def load_harbor_task_dir(
     test_sh = tdir / "tests" / "test.sh"
     if test_sh.exists() or test_sh.is_symlink():
         test_script = _read_confined_utf8(test_sh, tdir, label="tests/test.sh")
+
+    verifier_task_json: dict[str, Any] | None = None
+    for vt_cand, vt_label in (
+        (tdir / "tests" / "task.json", "tests/task.json"),
+        (tdir / "verifier" / "task.json", "verifier/task.json"),
+    ):
+        if vt_cand.exists() or vt_cand.is_symlink():
+            raw_vt = _read_confined_utf8(vt_cand, tdir, label=vt_label)
+            try:
+                parsed_vt = json.loads(raw_vt)
+            except ValueError as exc:
+                raise HarborTaskError(
+                    "harbor_schema_unsupported", f"invalid {vt_label}: {exc}"
+                ) from exc
+            if isinstance(parsed_vt, Mapping):
+                verifier_task_json = dict(parsed_vt)
+            break
 
     upstream_license_text: str | None = None
     ul_path = tdir / "tests" / "UPSTREAM_LICENSE"
@@ -484,6 +502,7 @@ def load_harbor_task_dir(
         upstream_license_text=upstream_license_text,
         upstream_notice_text=upstream_notice_text,
         required_image_source=required_image_source,
+        verifier_task_json=verifier_task_json,
     )
 
 

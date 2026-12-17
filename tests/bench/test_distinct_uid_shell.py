@@ -521,3 +521,29 @@ def test_harbor_bundle_distinct_agent_user_sets_uid_gid_chowns_and_fails_closed(
         assert chown_calls[-1] == (ws.resolve() / "out", agent_uid, agent_gid)
     finally:
         runner.close()
+
+
+def test_dockerfile_hosted_sets_default_bench_agent_user_for_warm_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N4: Dockerfile.hosted defaults ALK_BENCH_AGENT_USER=svc-agent-0 (UID 2100) for warm cache."""
+    repo_root = Path(__file__).resolve().parents[2]
+    dockerfile_text = (repo_root / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "ALK_BENCH_AGENT_USER=svc-agent-0" in dockerfile_text
+    assert "useradd --uid $((2100 + i))" in dockerfile_text
+    assert "svc-agent-$i" in dockerfile_text
+
+    # Simulated hosted container env resolves svc-agent-0 -> UID/GID 2100 cleanly
+    monkeypatch.setattr(
+        se_mod,
+        "_resolve_user_uid_gid",
+        lambda u: (2100, 2100) if u == "svc-agent-0" else (_ for _ in ()).throw(KeyError(u)),
+    )
+    user, uid, gid = _resolve_configured_agent_user({"ALK_BENCH_AGENT_USER": "svc-agent-0"})
+    assert (user, uid, gid) == ("svc-agent-0", 2100, 2100)
+    if os.getuid() != 2100:
+        assert is_isolated_agent_uid(uid) is True
+
+    # Outside Docker (e.g., macOS dev/CI where env var is unset), returns (None, None, None)
+    assert _resolve_configured_agent_user({}) == (None, None, None)
+

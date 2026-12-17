@@ -27,11 +27,12 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...harness.terminal_verdict import Status
 from .._errors import BenchError
 from ..runner_protocol import (
     RUNNER_KIND_HARBOR_BUNDLE,
@@ -54,6 +55,17 @@ from ._harbor_task import (
     HarborTaskSpec,
     harbor_to_shell_definition,
     load_harbor_suite_with_errors,
+)
+from ._judges import (
+    BUILDING_SUBMISSION_MARKER,
+    DEFAULT_RUBRIC_TEMPLATE,
+    JudgeClientConfig,
+    JudgeUnavailable,
+    SubmissionRejected,
+    classify_comparator_output,
+    grade_lean_comparator_result,
+    grade_proof_submission,
+    validate_lean_workspace_submission,
 )
 from ._task_images import (
     TASK_IMAGE_MAP_SCHEMA,
@@ -516,6 +528,345 @@ def _grade_from_reward_file(
         _force_rmtree(verifier_root)
 
 
+_FINEPROOF_PROOF_CANDIDATES: tuple[str, ...] = (
+    "proof.txt",
+    "proof.md",
+    "solution.txt",
+    "solution.md",
+    "submission.txt",
+    "submission.md",
+)
+
+
+def _grade_openai_math_lean(
+    *,
+    workspace_dir: Path,
+    task_id: str,
+    test_script: str | None,
+    verifier_task_json: Mapping[str, Any] | None,
+    timeout_seconds: float,
+    grader_user: str | None = None,
+) -> tuple[bool, float | None, bool, str, str, dict[str, Any], dict[str, Any]]:
+    """Grade an ``openai-math`` Lean 4 submission via ``_judges/lean_grade.py`` Comparator rules.
+
+    Security invariants:
+    - Always validates workspace submission via :func:`validate_lean_workspace_submission`
+      first (rejects symlinks, missing ``Submission.lean``, path escapes, non-UTF-8).
+    - Runs held-out ``tests/test.sh`` in an isolated verifier-owned ``0o700`` directory
+      (never reading ``workspace_dir/logs/verifier/reward.txt``).
+    - Authoritatively classifies Comparator output through :func:`classify_comparator_output`
+      and :func:`grade_lean_comparator_result`, rejecting any forged or unsupported
+      ``reward.txt`` that lacks verified Comparator confirmation.
+    """
+    challenge_name = (
+        str(verifier_task_json.get("challenge") or task_id)
+        if isinstance(verifier_task_json, Mapping)
+        else task_id
+    )
+    comp_cfg = (
+        verifier_task_json.get("comparator")
+        if isinstance(verifier_task_json, Mapping)
+        and isinstance(verifier_task_json.get("comparator"), Mapping)
+        else {}
+    )
+    permitted_axioms = (
+        comp_cfg.get("permitted_axioms")
+        if isinstance(comp_cfg.get("permitted_axioms"), (list, tuple))
+        else None
+    )
+
+    if not workspace_dir.exists() or not workspace_dir.is_dir():
+        lean_res = grade_lean_comparator_result(
+            exit_code=None,
+            output="",
+            task_id=task_id,
+            challenge_name=challenge_name,
+            permitted_axioms=permitted_axioms,
+            rejected_reason="workspace missing after agent execution",
+        )
+        return (
+            False,
+            0.0,
+            False,
+            "graded",
+            lean_res.reason,
+            {"exit_code": None, "timed_out": False, "outcome": lean_res.outcome_kind},
+            {"proof_trace": lean_res.proof_trace},
+        )
+
+    try:
+        sub_info = validate_lean_workspace_submission(workspace_dir)
+    except SubmissionRejected as exc:
+        lean_res = grade_lean_comparator_result(
+            exit_code=None,
+            output="",
+            task_id=task_id,
+            challenge_name=challenge_name,
+            permitted_axioms=permitted_axioms,
+            rejected_reason=str(exc),
+        )
+        return (
+            False,
+            0.0,
+            False,
+            "graded",
+            lean_res.reason,
+            {"exit_code": None, "timed_out": False, "outcome": lean_res.outcome_kind},
+            {"proof_trace": lean_res.proof_trace},
+        )
+
+    if not test_script or not test_script.strip():
+        lean_res = grade_lean_comparator_result(
+            exit_code=None,
+            output="",
+            task_id=task_id,
+            challenge_name=challenge_name,
+            permitted_axioms=permitted_axioms,
+            submission_info=sub_info,
+        )
+        return (
+            False,
+            None,
+            False,
+            "ungraded",
+            "held-out Harbor test.sh missing or empty for openai-math",
+            {"exit_code": None, "timed_out": False, "outcome": lean_res.outcome_kind},
+            {"proof_trace": lean_res.proof_trace},
+        )
+
+    verifier_root = Path(tempfile.mkdtemp(prefix="alk_lean_verifier_"))
+    try:
+        os.chmod(verifier_root, 0o700)
+        logs_root = verifier_root / LOGS_ROOT
+        reward_path = logs_root / REWARD_FILE
+        details_path = logs_root / REWARD_DETAILS
+        reward_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(logs_root, 0o700)
+        os.chmod(reward_path.parent, 0o700)
+
+        rewritten_script = test_script.replace(
+            "/logs/verifier", str(reward_path.parent)
+        )
+        script_file = verifier_root / "run_verifier.sh"
+        script_file.write_text(rewritten_script, encoding="utf-8")
+        os.chmod(script_file, 0o700)
+
+        if grader_user:
+            uid, gid = _resolve_grader_uid_gid(grader_user)
+            _chown_tree_for_grader(workspace_dir, uid, gid)
+            _chown_tree_for_grader(verifier_root, uid, gid)
+
+        grader_env = _scrubbed_env(
+            workspace_dir,
+            {
+                "WORKSPACE_DIR": str(workspace_dir.resolve()),
+                "LOGS_DIR": str(logs_root),
+                "HARBOR_LOGS_DIR": str(logs_root),
+                "HARBOR_VERIFIER_LOGS_DIR": str(reward_path.parent),
+            },
+        )
+        shell_bin = shutil.which("bash") or "/bin/sh"
+        try:
+            rc, out, err, timed_out = _run_subprocess_bounded(
+                [shell_bin, str(script_file)],
+                cwd=workspace_dir,
+                env=grader_env,
+                timeout_seconds=timeout_seconds,
+                grader_user=grader_user,
+            )
+        except OSError as exc:
+            return (
+                False,
+                None,
+                False,
+                "ungraded",
+                f"verifier subprocess failed to spawn: {exc}",
+                {"exit_code": None, "timed_out": False},
+                {},
+            )
+
+        if timed_out:
+            lean_res = grade_lean_comparator_result(
+                exit_code=None,
+                output=(out or "") + ("\n" + err if err else ""),
+                task_id=task_id,
+                challenge_name=challenge_name,
+                permitted_axioms=permitted_axioms,
+                submission_info=sub_info,
+            )
+            return (
+                False,
+                0.0,
+                True,
+                "graded",
+                f"verifier command timed out after {timeout_seconds:g}s",
+                {
+                    "exit_code": None,
+                    "timed_out": True,
+                    "timeout_seconds": timeout_seconds,
+                    "outcome": "timeout",
+                },
+                {"proof_trace": lean_res.proof_trace},
+            )
+
+        reward_details: dict[str, Any] = {}
+        if details_path.is_file() and not details_path.is_symlink():
+            try:
+                parsed_details = json.loads(details_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_details, Mapping):
+                    reward_details = dict(parsed_details)
+            except (OSError, ValueError):
+                reward_details = {"parse_status": "reward_details_invalid_json"}
+
+        reward_txt_val: float | None = None
+        if reward_path.is_file() and not reward_path.is_symlink():
+            try:
+                parsed_r = float(reward_path.read_text(encoding="utf-8", errors="replace").strip())
+                if math.isfinite(parsed_r):
+                    reward_txt_val = parsed_r
+            except ValueError:
+                reward_txt_val = None
+
+        raw_comp_out = str(reward_details.get("comparator_output") or "").strip()
+        if not raw_comp_out:
+            combined_io = "\n".join(part for part in (out.strip(), err.strip()) if part)
+            raw_comp_out = combined_io
+
+        existing_trace = (
+            reward_details.get("proof_trace")
+            if isinstance(reward_details.get("proof_trace"), Mapping)
+            else None
+        )
+        forged_reward_rejected = False
+
+        if raw_comp_out:
+            comp_exit = (
+                reward_details.get("comparator_exit_code")
+                if isinstance(reward_details.get("comparator_exit_code"), int)
+                else rc
+            )
+            # Explicit runtime classification via _judges/lean_grade.py
+            cls_reward, _, _ = classify_comparator_output(comp_exit, raw_comp_out)
+            lean_res = grade_lean_comparator_result(
+                exit_code=comp_exit,
+                output=raw_comp_out,
+                task_id=task_id,
+                challenge_name=challenge_name,
+                permitted_axioms=permitted_axioms,
+                submission_info=sub_info,
+            )
+            if reward_txt_val is not None and reward_txt_val >= (1.0 - 1e-9) and cls_reward != 1.0:
+                forged_reward_rejected = True
+        elif existing_trace is not None:
+            trace_verdict = str(existing_trace.get("verdict_line") or "")
+            trace_rc = existing_trace.get("comparator_exit_code")
+            trace_building = bool(existing_trace.get("building_submission_reached"))
+            trace_rejected = (
+                trace_verdict if existing_trace.get("outcome") == "rejected_unpack" else None
+            )
+            reconstructed = (
+                (f"{BUILDING_SUBMISSION_MARKER}\n" if trace_building else "")
+                + (trace_verdict + "\n" if trace_verdict else "")
+            )
+            trace_axioms = (
+                existing_trace.get("permitted_axioms")
+                if isinstance(existing_trace.get("permitted_axioms"), (list, tuple))
+                else permitted_axioms
+            )
+            lean_res = grade_lean_comparator_result(
+                exit_code=trace_rc if isinstance(trace_rc, int) else None,
+                output=reconstructed,
+                task_id=task_id,
+                challenge_name=str(existing_trace.get("challenge") or challenge_name),
+                permitted_axioms=trace_axioms,
+                submission_info=sub_info,
+                rejected_reason=trace_rejected,
+            )
+            if (
+                lean_res.reward == 1.0
+                and (
+                    existing_trace.get("kernel_replay_passed") is not True
+                    or existing_trace.get("axiom_check_passed") is not True
+                )
+            ):
+                # Refuse inconsistent proof_trace claiming success without kernel/axiom checks
+                lean_res = grade_lean_comparator_result(
+                    exit_code=1,
+                    output=f"{BUILDING_SUBMISSION_MARKER}\nerror: inconsistent proof_trace kernel/axiom status\n",
+                    task_id=task_id,
+                    challenge_name=challenge_name,
+                    permitted_axioms=permitted_axioms,
+                    submission_info=sub_info,
+                )
+            if reward_txt_val is not None and reward_txt_val >= (1.0 - 1e-9) and lean_res.reward != 1.0:
+                forged_reward_rejected = True
+        else:
+            # Neither Comparator stdout/stderr nor verified proof_trace was produced:
+            # NEVER trust a bare reward.txt without Comparator confirmation!
+            lean_res = grade_lean_comparator_result(
+                exit_code=rc,
+                output="",
+                task_id=task_id,
+                challenge_name=challenge_name,
+                permitted_axioms=permitted_axioms,
+                submission_info=sub_info,
+            )
+            if reward_txt_val is not None:
+                forged_reward_rejected = True
+
+        base_details: dict[str, Any] = {
+            "exit_code": rc,
+            "timed_out": False,
+            "timeout_seconds": timeout_seconds,
+            "stdout_bytes": len(out.encode("utf-8")),
+            "stderr_bytes": len(err.encode("utf-8")),
+            "outcome": lean_res.outcome_kind,
+            "forged_or_mismatched_reward_txt": forged_reward_rejected,
+            "comparator_graded": True,
+        }
+        episode_obs = dict(reward_details)
+        episode_obs["proof_trace"] = lean_res.proof_trace
+
+        if lean_res.reward is None or lean_res.decision.status is Status.ERRORED:
+            base_details["failure_code"] = lean_res.decision.failure_code
+            return (
+                False,
+                None,
+                False,
+                "ungraded",
+                lean_res.reason,
+                base_details,
+                episode_obs,
+            )
+
+        passed = bool(lean_res.decision.status is Status.PASSED and lean_res.reward >= (1.0 - 1e-9))
+        base_details["reward_scalar"] = float(lean_res.reward)
+        return (
+            passed,
+            float(lean_res.reward),
+            False,
+            "graded",
+            lean_res.reason,
+            base_details,
+            episode_obs,
+        )
+    finally:
+        _force_rmtree(verifier_root)
+
+
+def _find_fineproof_submission(
+    workspace_dir: Path,
+    raw_artifacts: Mapping[str, Any] | str | None,
+) -> tuple[str | None, Path | None]:
+    if isinstance(raw_artifacts, Mapping) and isinstance(raw_artifacts.get("proof"), str):
+        return str(raw_artifacts["proof"]), None
+    for rel in _FINEPROOF_PROOF_CANDIDATES:
+        cand = workspace_dir / rel
+        if cand.exists() or cand.is_symlink():
+            return None, cand
+    return "", None
+
+
 # --- HarborBundleTaskRunner ----------------------------------------------------------
 
 
@@ -540,6 +891,9 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         episode_timeout_seconds: float = DEFAULT_EPISODE_TIMEOUT_S,
         suite_config: HarborSuiteConfig | None = None,
         image_map: Mapping[str, Any] | Path | str | None = None,
+        judge_client_config: JudgeClientConfig | None = None,
+        judge_fn: Callable[[str], Any] | None = None,
+        judge_env: Mapping[str, str] | None = None,
         _harbor_specs: Sequence[HarborTaskSpec] | None = None,
         _tasks: Sequence[_ShellTaskDefinition] | None = None,
         _agent_tasks: Mapping[str, Mapping[str, Any]] | None = None,
@@ -618,6 +972,11 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         self._image_map: dict[str, TaskImage] = _normalize_image_map(image_map)
         self._resolved_task_images: dict[str, TaskImage] = {}
         self._suite_upstream_notice_text: str | None = None
+        self._judge_client_config: JudgeClientConfig | None = judge_client_config
+        self._judge_fn: Callable[[str], Any] | None = judge_fn
+        self._judge_env: Mapping[str, str] | None = (
+            dict(judge_env) if judge_env is not None else None
+        )
 
         if _agent_tasks is not None:
             self._agent_tasks = {
@@ -666,7 +1025,7 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                     t.to_world_init_dict()["initial_state"]
                 )
                 self._verifier_tasks[t.task_id] = t.to_verifier_dict()
-                if cfg.requires_verifier_credentials:
+                if cfg.requires_verifier_credentials and not self._has_verifier_judge_credentials():
                     self._unserved_tasks[t.task_id] = UNSERVED_VERIFIER_CREDENTIALS
             self.source_mode = _source_mode or "harbor_task_list"
             self.source_digest = _source_digest or self._compute_suite_digest()
@@ -769,6 +1128,8 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
             vf["upstream_license_text"] = spec.upstream_license_text
         if spec.upstream_notice_text is not None:
             vf["upstream_notice_text"] = spec.upstream_notice_text
+        if spec.verifier_task_json is not None:
+            vf["verifier_task_json"] = copy.deepcopy(spec.verifier_task_json)
         self._verifier_tasks[spec.task_id] = vf
 
         resolved_img = (
@@ -792,10 +1153,27 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
         self._harbor_meta_by_task[spec.task_id] = task_meta
 
         # AD-5 / S-18 / C7: tasks needing an unmapped Docker image or unavailable verifier creds stay unserved.
-        if self._harbor_config.requires_verifier_credentials:
+        if self._harbor_config.requires_verifier_credentials and not self._has_verifier_judge_credentials():
             self._unserved_tasks[spec.task_id] = UNSERVED_VERIFIER_CREDENTIALS
         elif spec.required_image and not spec.setup_archive_sha256 and resolved_img is None:
             self._unserved_tasks[spec.task_id] = UNSERVED_IMAGE_REQUIRED
+
+    def _has_verifier_judge_credentials(self) -> bool:
+        if self._judge_fn is not None or self._judge_client_config is not None:
+            return True
+        if self._judge_env is not None:
+            try:
+                JudgeClientConfig.from_env(self._judge_env)
+                return True
+            except JudgeUnavailable:
+                return False
+        if str(os.environ.get("JUDGE_API_KEY") or "").strip():
+            try:
+                JudgeClientConfig.from_env(os.environ)
+                return True
+            except JudgeUnavailable:
+                return False
+        return False
 
     @property
     def unserved_tasks(self) -> Mapping[str, str]:
@@ -963,7 +1341,146 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 world_state=obs.to_dict(),
             )
 
+        if self.benchmark_id == "fineproof-envs":
+            # N5: Wire FineProof 0-7 rubric judge directly into runtime grading (fail-closed
+            # when BYO judge client/key is absent — never fabricate a score).
+            vt_json = (
+                vf.get("verifier_task_json")
+                if isinstance(vf.get("verifier_task_json"), Mapping)
+                else {}
+            )
+            agent_prompt = str((self._agent_tasks.get(resolved_tid) or {}).get("prompt") or "")
+            task_payload: dict[str, Any] = {
+                "id": str(vt_json.get("id") or resolved_tid),
+                "problem": str(vt_json.get("problem") or agent_prompt),
+                "marking_scheme": str(
+                    vt_json.get("marking_scheme") or vf.get("marking_scheme") or ""
+                ),
+                "reference_solution": str(
+                    vt_json.get("reference_solution") or vf.get("reference_solution") or ""
+                ),
+            }
+            proof_text, proof_path = _find_fineproof_submission(self._workspace_dir, raw_artifacts)
+            rubric_res = grade_proof_submission(
+                task_payload,
+                proof=proof_text if proof_path is None else None,
+                proof_paths=proof_path,
+                template=(
+                    str(vt_json["rubric_template"])
+                    if isinstance(vt_json.get("rubric_template"), str)
+                    and vt_json["rubric_template"].strip()
+                    else DEFAULT_RUBRIC_TEMPLATE
+                ),
+                samples=(
+                    int(vt_json["samples"])
+                    if isinstance(vt_json.get("samples"), int) and not isinstance(vt_json.get("samples"), bool)
+                    else None
+                ),
+                client_config=self._judge_client_config,
+                judge_fn=self._judge_fn,
+                env=self._judge_env if self._judge_env is not None else os.environ,
+            )
+            errored = rubric_res.decision.status is Status.ERRORED or rubric_res.reward is None
+            gstatus = "ungraded" if errored else "graded"
+            passed = bool(not errored and rubric_res.decision.status is Status.PASSED)
+            details: dict[str, Any] = {
+                "turns_used": turns_used,
+                "max_turns": self._max_turns,
+                "rubric_score": rubric_res.score,
+                "sample_scores": list(rubric_res.scores),
+                "sanitized_edits": rubric_res.sanitized_edits,
+                "rubric_graded": True,
+            }
+            if rubric_res.decision.failure_code:
+                details["failure_code"] = rubric_res.decision.failure_code
+            episode_obs: dict[str, Any] = {"proof_trace": rubric_res.proof_trace}
+            self._attach_template_provenance(resolved_tid, details, episode_obs)
+            obs = WorldObservation(
+                world_runtime=self.world_runtime,
+                grader_kind=self.grader_kind,
+                raw_verifier=details,
+                episode=episode_obs,
+                components=(
+                    {"rubric_reward": float(rubric_res.reward)}
+                    if rubric_res.reward is not None
+                    else {}
+                ),
+            )
+            verdict = build_trusted_verdict(
+                grader_kind=self.grader_kind,
+                benchmark_id=self.benchmark_id,
+                upstream_revision=self.upstream_revision,
+                task_id=resolved_tid,
+                passed=passed,
+                reward=float(rubric_res.reward) if rubric_res.reward is not None else 0.0,
+                timed_out=False,
+                errored=errored,
+                grading_status=gstatus,
+                world_runtime=self.world_runtime,
+                verification_mode=self.verification_mode,
+                reason=rubric_res.reason,
+                turns_used=turns_used,
+                max_turns=self._max_turns,
+                details=details,
+                world_state=obs.to_dict(),
+            )
+            if gstatus == "ungraded":
+                verdict["reward"] = None
+            return verdict
+
         test_script = vf.get("test_script") or vf.get("test_command")
+        if self.benchmark_id == "openai-math" and self.grader_kind == GRADER_KIND_HARBOR_REWARD_FILE:
+            timeout_s = float(
+                vf.get("verifier_timeout_seconds") or self._grader_timeout_seconds
+            )
+            passed, reward, timed_out, gstatus, reason, details, episode_obs = (
+                _grade_openai_math_lean(
+                    workspace_dir=self._workspace_dir,
+                    task_id=resolved_tid,
+                    test_script=str(test_script) if test_script else None,
+                    verifier_task_json=(
+                        vf.get("verifier_task_json")
+                        if isinstance(vf.get("verifier_task_json"), Mapping)
+                        else None
+                    ),
+                    timeout_seconds=timeout_s,
+                    grader_user=grader_user,
+                )
+            )
+            details["turns_used"] = turns_used
+            details["max_turns"] = self._max_turns
+            self._attach_template_provenance(resolved_tid, details, episode_obs)
+            obs = WorldObservation(
+                world_runtime=self.world_runtime,
+                grader_kind=self.grader_kind,
+                raw_verifier=details,
+                episode=episode_obs,
+                components=(
+                    {"lean_comparator_reward": float(reward)} if reward is not None else {}
+                ),
+            )
+            verdict = build_trusted_verdict(
+                grader_kind=self.grader_kind,
+                benchmark_id=self.benchmark_id,
+                upstream_revision=self.upstream_revision,
+                task_id=resolved_tid,
+                passed=passed,
+                reward=reward if reward is not None else 0.0,
+                timed_out=timed_out,
+                errored=(gstatus == "ungraded"),
+                grading_status=gstatus,
+                world_runtime=self.world_runtime,
+                verification_mode=self.verification_mode,
+                reason=reason,
+                turns_used=turns_used,
+                max_turns=self._max_turns,
+                details=details,
+                world_state=obs.to_dict(),
+            )
+            if gstatus == "ungraded":
+                verdict["reward"] = None
+            return verdict
+
         if self.grader_kind == GRADER_KIND_HARBOR_REWARD_FILE and test_script:
             timeout_s = float(
                 vf.get("verifier_timeout_seconds") or self._grader_timeout_seconds
