@@ -2927,6 +2927,43 @@ def _valid_google_credentials(path: Path) -> bool:
     return isinstance(value, dict) and bool(value)
 
 
+def _approved_credential_mount(name: str) -> tuple[str, Path, str]:
+    """The platform's file for a name it approved, under a destination the harness owns.
+
+    The job's own path for the name, and any volume it declares for it, are not read.
+    """
+    runtime_value = runtime_configuration_value(name).strip()
+    source = Path(runtime_value).expanduser() if runtime_value else None
+    if source is None or not (
+        _valid_google_credentials(source)
+        if name.upper() == "GOOGLE_APPLICATION_CREDENTIALS"
+        else source.is_file()
+    ):
+        raise ProvisionError(f"job-scoped credential file unavailable: {name}")
+    source = source.resolve()
+    return name, source, f"/run/harness-secrets/{source.name}"
+
+
+def _job_credential_source(name: str, source: Path, roots: list[Path]) -> Path:
+    """``source`` resolved, if it is a file of the job or the operator's own file for ``name``.
+
+    The resolved path is the one returned to be mounted, so a link cannot change between the
+    check and the mount.
+    """
+    resolved = Path(os.path.realpath(source))
+    if any(resolved.is_relative_to(root) for root in roots):
+        return resolved
+    operator_value = runtime_configuration_value(name).strip()
+    if operator_value and resolved == Path(
+        os.path.realpath(Path(operator_value).expanduser())
+    ):
+        return resolved
+    raise ProvisionError(
+        f"credential file for {name} is outside the job's folders; the harness mounts a "
+        "credential file only from the job or the one configured for that name"
+    )
+
+
 def _runtime_credential_mounts(
     service_environment: dict[str, str],
     service_config: dict[str, Any],
@@ -2939,6 +2976,13 @@ def _runtime_credential_mounts(
     harmless placeholder when run without platform secrets.  The harness replaces that placeholder
     with its platform-owned credential; repository users should not have to copy secrets into the
     submitted source tree.
+
+    These binds are ``--volume`` arguments added after the Compose check, so this is where each
+    one is checked. A name the platform approved takes its file only from the platform's own value,
+    never from the job's path or declared volume. Any other name may mount a file inside
+    ``source_roots`` (the job's folders) or the one file the operator configured for that name;
+    a file anywhere else is refused, naming the variable and never the path. A value that is not
+    a file on this host (an in-container path) has nothing to mount and is skipped.
     """
     declared_volumes = {
         str(volume.get("target", "")): Path(str(volume.get("source", ""))).expanduser()
@@ -2952,8 +2996,12 @@ def _runtime_credential_mounts(
         for name in os.environ.get("ALK_RUNTIME_SECRET_FILE_NAMES", "").split(",")
         if name.strip()
     }
+    roots = [Path(os.path.realpath(root)) for root in source_roots if root]
     for name, value in service_environment.items():
         if not any(marker in name.upper() for marker in ("CREDENTIAL", "KEY_FILE")):
+            continue
+        if name in approved_secret_files:
+            mounts.append(_approved_credential_mount(name))
             continue
         configured = Path(value).expanduser()
         target = f"/run/harness-secrets/{configured.name}"
@@ -2968,6 +3016,8 @@ def _runtime_credential_mounts(
             target = value
             declared = declared_volumes[value]
             source = declared if declared.is_file() else None
+        if source is not None:
+            source = _job_credential_source(name, source, roots)
         if name.upper() == "GOOGLE_APPLICATION_CREDENTIALS":
             if source is None or not _valid_google_credentials(source):
                 runtime_value = runtime_configuration_value(name).strip()
