@@ -17,10 +17,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-
 from fi.alk.harness import framework_detection as fd
-from fi.alk.harness import scan_walk
-from fi.alk.harness import source_folder
+from fi.alk.harness import scan_walk, source_folder
 from fi.alk.harness.scan_walk import (
     Candidate,
     WalkResult,
@@ -6365,6 +6363,287 @@ def test_every_script_rule_package_counts_as_an_sdk_of_its_own() -> None:
     packages = {package for _, rule, _ in scan_walk._JS_AGENT_RULES for package in rule}
 
     assert packages <= fd._JS_SDK_SELF_PACKAGES
+
+
+def test_nested_manage_and_setup_scripts_are_never_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n",
+            "app/manage.py": GRAPH,
+            "pkg/setup.py": GRAPH,
+            "app/agent.py": GRAPH,
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == ["app/agent.py"]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (
+            (
+                "def connect():\n"
+                "    try:\n"
+                "        host = os.environ['DB_HOST']\n"
+                "        return connect_db(host)\n"
+                "    except Exception:\n"
+                "        return None\n"
+            ),
+            {"DB_HOST": "required"},
+        ),
+        (
+            (
+                "def load():\n"
+                "    try:\n"
+                "        val = os.environ['OPT_KEY']\n"
+                "    except KeyError:\n"
+                "        val = 'fallback'\n"
+                "    return val\n"
+            ),
+            {"OPT_KEY": "optional"},
+        ),
+        (
+            (
+                "def load():\n"
+                "    try:\n"
+                "        val = os.environ['OPT_EXC']\n"
+                "    except Exception:\n"
+                "        val = 'default'\n"
+                "    return val\n"
+            ),
+            {"OPT_EXC": "optional"},
+        ),
+        (
+            (
+                "def load():\n"
+                "    try:\n"
+                "        return os.environ['OPT_RET']\n"
+                "    except KeyError:\n"
+                "        return 'fallback'\n"
+            ),
+            {"OPT_RET": "optional"},
+        ),
+        (
+            (
+                "def load():\n"
+                "    try:\n"
+                "        return os.environ['OPT_RET_EXC']\n"
+                "    except Exception:\n"
+                "        return 'default'\n"
+            ),
+            {"OPT_RET_EXC": "optional"},
+        ),
+        (
+            (
+                "from os import environ\n"
+                "from langchain_openai import ChatOpenAI\n"
+                "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
+                "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
+                "OPENAI_BASE_URL = environ.get('OPENAI_BASE_URL')\n"
+                "def build():\n"
+                "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
+                "def other():\n"
+                "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=OPENAI_BASE_URL)\n"
+            ),
+            {
+                "GROQ_API_KEY": "required",
+                "GROQ_BASE_URL": "required",
+                "OPENAI_BASE_URL": "unclear",
+            },
+        ),
+        (
+            (
+                "def init_tracing():\n"
+                "    return Langfuse(host=os.getenv('LANGFUSE_HOST'))\n"
+                "def init_svc():\n"
+                "    return Client(url=os.getenv('SERVICE_URL'))\n"
+            ),
+            {
+                "LANGFUSE_HOST": "unclear",
+                "SERVICE_URL": "unclear",
+            },
+        ),
+        (
+            (
+                "from os import environ\n"
+                "SHOW = environ.get('SHOW_TRACEBACKS', '').lower() in {'1', 'true'}\n"
+            ),
+            {"SHOW_TRACEBACKS": "optional"},
+        ),
+    ],
+    ids=[
+        "broad_try_except_exception_keeps_subscript_required",
+        "keyerror_assign_fallback_is_optional",
+        "exception_assign_fallback_is_optional",
+        "keyerror_simple_return_fallback_is_optional",
+        "exception_simple_return_fallback_is_optional",
+        "module_level_environ_get_passed_into_client_kwargs",
+        "non_secret_host_and_url_kwargs_stay_unclear",
+        "normalized_default_compare_is_optional",
+    ],
+)
+def test_try_environ_and_module_level_environ_get_classification(
+    tmp_path: Path, code: str, expected: dict[str, str]
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == expected
+
+
+def test_standalone_ts_langgraph_agent_with_dist_main_is_not_blocked_as_library(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "my-ts-support-agent",
+                    "main": "dist/graph.js",
+                    "dependencies": {"@langchain/langgraph": "^0.2.0"},
+                }
+            ),
+            "src/graph.ts": (
+                'import { StateGraph } from "@langchain/langgraph";\n'
+                "export const graph = new StateGraph({}).compile();\n"
+            ),
+        },
+    )
+
+    result = walk_repo(tmp_path, deadline=FOREVER, strict_static=True)
+
+    assert result.structural_negative_reason == ""
+    assert result.is_library_like_manifest is False
+    assert _entries(result) == ["src/graph.ts"]
+    assert _agent(result, "src/graph.ts").builds == ("langgraph",)
+
+
+def test_openai_agents_and_fastmcp_hybrid_is_not_blocked_as_pure_mcp_server(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                "[project]\nname = 'hybrid'\n"
+                "dependencies = ['openai-agents', 'fastmcp']\n"
+            ),
+            "agent.py": (
+                "from agents import Agent, Runner\n"
+                "from fastmcp import FastMCP\n"
+                "mcp = FastMCP('tools')\n"
+                "@mcp.tool()\n"
+                "def ping() -> str:\n"
+                "    return 'pong'\n"
+                "agent = Agent(name='assistant', instructions='help users')\n"
+                "def main():\n"
+                "    return Runner.run_sync(agent, 'hi')\n"
+            ),
+        },
+    )
+
+    result = walk_repo(tmp_path, deadline=FOREVER, strict_static=True)
+
+    assert result.structural_negative_reason == ""
+    assert _entries(result) == ["agent.py"]
+    assert _agent(result, "agent.py").builds == ("openai_agents",)
+
+
+def test_sentry_dsn_and_observability_optional_kwargs_stay_non_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                GRAPH
+                + "import os\n"
+                + "import sentry_sdk\n"
+                + 'sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"))\n'
+                + 'db_conn = connect(connection_string=os.getenv("DB_CONN"))\n'
+                + 'lf = Langfuse(secret_key=os.getenv("LANGFUSE_SECRET_KEY"))\n'
+                + 'hard_key = os.environ["OPENAI_API_KEY"]\n'
+            ),
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    kinds = _kinds(agent)
+
+    assert kinds["SENTRY_DSN"] == "unclear"
+    assert kinds["DB_CONN"] == "unclear"
+    assert kinds["LANGFUSE_SECRET_KEY"] == "unclear"
+    assert kinds["OPENAI_API_KEY"] == "required"
+
+
+def test_try_constructor_with_assign_none_fallback_is_optional(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                GRAPH
+                + "import os\n"
+                + "try:\n"
+                + '    client = SomeClient(api_key=os.environ["OPT_CLIENT_KEY"])\n'
+                + "except Exception:\n"
+                + "    client = None\n"
+            ),
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent)["OPT_CLIENT_KEY"] == "optional"
+
+
+@pytest.mark.parametrize(
+    ("pkg", "code", "expected_builds"),
+    [
+        (
+            "langchain",
+            'import { createAgent } from "langchain";\nexport const agent = createAgent({ model: "gpt-4o" });\n',
+            {"langchain"},
+        ),
+        (
+            "@google/adk",
+            'import { LlmAgent } from "@google/adk";\nexport const agent = new LlmAgent({ name: "helper" });\n',
+            {"google_adk"},
+        ),
+        (
+            "@voltagent/core",
+            'import { Agent } from "@voltagent/core";\nexport const agent = new Agent({ name: "helper" });\n',
+            {"voltagent", "other:voltagent"},
+        ),
+    ],
+    ids=["langchain", "google_adk", "voltagent_core"],
+)
+def test_js_agent_packages_with_dist_main_are_not_blocked_as_library(
+    tmp_path: Path, pkg: str, code: str, expected_builds: set[str]
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "my-agent-app",
+                    "main": "dist/index.js",
+                    "dependencies": {pkg: "^1.0.0"},
+                }
+            ),
+            "src/index.ts": code,
+        },
+    )
+
+    result = walk_repo(tmp_path, deadline=FOREVER, strict_static=True)
+
+    assert result.structural_negative_reason == ""
+    assert result.is_library_like_manifest is False
+    assert _entries(result) == ["src/index.ts"]
+    assert set(_agent(result, "src/index.ts").builds) & expected_builds
 
 
 def test_each_package_json_is_read_at_most_once_and_nested_sdk_self_repo_is_filtered(
