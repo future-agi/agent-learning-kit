@@ -2577,6 +2577,11 @@ def _build(tmp_path, build, secrets=None):
         ({"context": "{tmp}/escape"}, None, "agent: build.context"),
         ({"context": "https://example.com/x.git"}, None, "agent: build.context"),
         ({"context": "git@example.com:x/y.git"}, None, "agent: build.context"),
+        ({"context": "github.com/owner/repo"}, None, "agent: build.context"),
+        ({"context": "GitHub.com/owner/repo"}, None, "agent: build.context"),
+        ({"context": "git://example.com/x.git"}, None, "agent: build.context"),
+        ({"context": "ssh://git@example.com/x.git"}, None, "agent: build.context"),
+        ({"context": "http://example.com/x.git"}, None, "agent: build.context"),
         ({"context": "."}, None, None),
         (
             {"context": ".", "additional_contexts": {"h": "/"}},
@@ -2595,6 +2600,16 @@ def _build(tmp_path, build, secrets=None):
         ),
         (
             {"context": ".", "additional_contexts": {"h": "https://example.com/x"}},
+            None,
+            "agent: build.additional_contexts",
+        ),
+        (
+            {"context": ".", "additional_contexts": {"h": "github.com/owner/repo"}},
+            None,
+            "agent: build.additional_contexts",
+        ),
+        (
+            {"context": ".", "additional_contexts": ["h=github.com/owner/repo"]},
             None,
             "agent: build.additional_contexts",
         ),
