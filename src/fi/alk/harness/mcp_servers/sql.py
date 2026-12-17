@@ -80,6 +80,54 @@ def run_query(connection: psycopg.Connection[Any], sql: str) -> dict[str, Any]:
     return {"columns": columns, "rows": rows, "truncated": truncated}
 
 
+_READER_EVAL_SQL = """
+CREATE OR REPLACE FUNCTION pg_temp._alk_reader_eval(
+    q text, row_cap int, byte_cap int, timeout_ms int
+) RETURNS json
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_catalog
+AS $alk_reader_eval$
+DECLARE
+    cur refcursor;
+    rec record;
+    row_json json;
+    rows_out json[] := ARRAY[]::json[];
+    total_bytes int := 0;
+    row_count int := 0;
+    truncated boolean := false;
+    deadline timestamptz := clock_timestamp() + (timeout_ms || ' milliseconds')::interval;
+    rem_ms int;
+BEGIN
+    PERFORM pg_catalog.set_config('statement_timeout', timeout_ms::text, true);
+    OPEN cur NO SCROLL FOR EXECUTE q;
+    LOOP
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'query deadline exceeded' USING ERRCODE = '57014';
+        END IF;
+        rem_ms := GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (deadline - clock_timestamp())) * 1000)::int);
+        PERFORM pg_catalog.set_config('statement_timeout', rem_ms::text, true);
+        FETCH cur INTO rec;
+        EXIT WHEN NOT FOUND;
+        row_json := to_json(rec);
+        total_bytes := total_bytes + octet_length(row_json::text);
+        IF row_count = row_cap OR total_bytes > byte_cap THEN
+            truncated := true;
+            EXIT;
+        END IF;
+        rows_out := array_append(rows_out, row_json);
+        row_count := row_count + 1;
+    END LOOP;
+    CLOSE cur;
+    RETURN json_build_object(
+        'rows', COALESCE(array_to_json(rows_out), '[]'::json),
+        'truncated', truncated
+    );
+END;
+$alk_reader_eval$;
+"""
+
+
 def query_on_connection(
     connection: psycopg.Connection[Any],
     sql: str,
@@ -88,23 +136,50 @@ def query_on_connection(
 ) -> dict[str, Any]:
     """Run one read-only SQL query on an existing connection under ``reader_role``.
 
-    Keeping a routed read on the caller's transaction lets it observe writes from
-    earlier steps in the same bound call while preserving ``reader_role``'s table
-    grants and bounded read-only cursor.
+    Executes inside a ``pg_temp`` ``SECURITY DEFINER`` function owned by
+    ``reader_role`` so PostgreSQL enforces ``cannot set parameter "role" within
+    security-definer function`` (preventing ``set_config('role', 'none', true)``
+    sandbox escapes) while still observing uncommitted writes from earlier steps
+    in the caller's active transaction.
     """
     from psycopg import pq
     from psycopg import sql as psql
 
+    previous_user_row = connection.execute("SELECT current_user").fetchone()
+    previous_user = str(previous_user_row[0]) if previous_user_row else None
     previous_timeout = connection.execute("SHOW statement_timeout").fetchone()
     try:
         with connection.transaction():
             connection.execute(
                 psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(reader_role))
             )
-            return run_query(connection, sql)
+            connection.execute(_READER_EVAL_SQL)
+            if previous_user is not None:
+                connection.execute(
+                    psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(previous_user))
+                )
+            else:
+                connection.execute("RESET ROLE")
+            payload = connection.execute(
+                "SELECT pg_temp._alk_reader_eval(%s, %s, %s, %s)",
+                (sql, ROW_CAP, BYTE_CAP, STATEMENT_TIMEOUT_MS),
+            ).fetchone()
+            data = payload[0] if payload else {"rows": [], "truncated": False}
+            rows = list(data.get("rows") or [])
+            columns = list(rows[0].keys()) if rows and isinstance(rows[0], dict) else []
+            return {
+                "columns": columns,
+                "rows": rows,
+                "truncated": bool(data.get("truncated", False)),
+            }
     finally:
         if connection.info.transaction_status != pq.TransactionStatus.INERROR:
-            connection.execute("RESET ROLE")
+            if previous_user is not None:
+                connection.execute(
+                    psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(previous_user))
+                )
+            else:
+                connection.execute("RESET ROLE")
             if previous_timeout is not None:
                 connection.execute(
                     "SELECT pg_catalog.set_config('statement_timeout', %s, true)",

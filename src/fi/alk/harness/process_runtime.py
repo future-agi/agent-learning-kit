@@ -10220,6 +10220,7 @@ def _reset_template_database(
         statements.append(f'ALTER DATABASE "{world_db}" ALLOW_CONNECTIONS true')
         if role is not None and reader is not None:
             statements.append(f'GRANT "{READER_ROLE}" TO "{WORLD_ROLE_GROUP}"')
+            statements.append(f'GRANT TEMP ON DATABASE "{world_db}" TO "{READER_ROLE}"')
         for statement in statements:
             _call_sql(
                 sql_runner,

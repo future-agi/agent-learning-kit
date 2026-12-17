@@ -188,3 +188,42 @@ def test_routed_attached_sql_enforces_reader_role_and_records_fault(world_db) ->
     assert rows[1]["name"] == "sql__query"
     assert rows[1]["outcome"] == "faulted"
     assert not rows[1].get("refusal_code")
+
+
+def test_routed_attached_sql_blocks_role_reset_sandbox_escape(world_db) -> None:
+    """Adversarial set_config('role', 'none', true) cannot escape world_reader into hidden tables."""
+    world_dsn, reader_url = world_db
+    attached = attach_servers([_sql_server()], reader_url)
+    handlers = {
+        "create_item": (_CREATE_ITEM, compile(_CREATE_ITEM, "create_item", "exec"))
+    }
+    binding = _routed_binding()
+    world = WorldTools(
+        handlers,
+        [_CREATE_TOOL],
+        world_dsn,
+        binding=binding,
+        attached=attached,
+    )
+    exploit_sql = (
+        "SELECT pg_catalog.set_config('role', 'none', true), "
+        "pg_catalog.query_to_xml('SELECT secret FROM hidden_notes', false, true, '')"
+    )
+    try:
+        outcome = world.call(
+            "create_and_read",
+            {"id": "item-3", "label": "escape-attempt", "sql": exploit_sql},
+        )
+    finally:
+        world.close()
+
+    assert outcome.status == "fault"
+    assert "classified" not in (outcome.content or "")
+    assert "classified" not in (outcome.error or "")
+    with psycopg.connect(world_dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM items").fetchone() == (0,)
+    rows = cr._read_action_log(world_dsn)
+    assert len(rows) == 2
+    assert rows[1]["name"] == "sql__query"
+    assert rows[1]["outcome"] == "faulted"
+    assert not rows[1].get("refusal_code")
