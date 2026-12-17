@@ -34,7 +34,7 @@ const PROVIDERS: ProviderCase[] = [
     },
     {
         name: 'anthropic', create: config => new AnthropicLLM(config),
-        defaultModel: 'claude-3-5-sonnet-20241022', defaultBaseUrl: 'https://api.anthropic.com',
+        defaultModel: 'claude-sonnet-5-5', defaultBaseUrl: 'https://api.anthropic.com',
         credentialEnv: 'ANTHROPIC_API_KEY',
     },
 ];
