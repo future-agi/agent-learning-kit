@@ -9,6 +9,7 @@
  */
 import axios from "axios";
 import { snapshotBoundary } from '../local/autoeval/types.js';
+import { isRedirectStatus, locationHeader, originOf, sameOriginTarget } from './redirects.js';
 import { createHmac, randomBytes } from 'node:crypto';
 
 // Per-process HMAC prevents cache identities exposing credential material.
@@ -119,11 +120,40 @@ export async function loadRegistry(
 
     // A failed refresh invalidates old metadata; never silently reuse it.
     _CACHE.delete(key);
-    let resp;
-    try {
-        resp = await axios.get(url, { headers, timeout: 30000 });
-    } catch {
-        throw new Error('REGISTRY_UNAVAILABLE');
+    // axios never follows a redirect here: it would carry the key headers to
+    // any origin. Same-origin hops are followed below; a cross-origin one, an
+    // invalid Location or a sixth hop rejects with REGISTRY_REDIRECT_REFUSED
+    // before anything is sent to the target. A private instance (created per
+    // fetch, so it is never shared) keeps global interceptors and a host-level
+    // axios.defaults.adapter away from the keys; maxRedirects is honoured only
+    // by the Node http adapter, so that adapter is pinned.
+    const origin = originOf(url);
+    let current = url;
+    let resp: any;
+    for (let hops = 0; ; hops++) {
+        try {
+            const transport = axios.create({
+                adapter: 'http',
+                maxRedirects: 0,
+                timeout: 30000,
+                validateStatus: (s: number) => (s >= 200 && s < 300) || isRedirectStatus(s),
+            });
+            resp = await transport.get(current, { headers });
+        } catch {
+            throw new Error('REGISTRY_UNAVAILABLE');
+        }
+        let status: number | undefined;
+        try {
+            const s: unknown = resp?.status;
+            status = isRedirectStatus(s) ? s : undefined;
+        } catch { throw new Error('REGISTRY_UNAVAILABLE'); }
+        if (status === undefined) break;
+        let location: string | undefined;
+        try { location = locationHeader(resp); } catch { throw new Error('REGISTRY_UNAVAILABLE'); }
+        if (location === undefined) throw new Error('REGISTRY_UNAVAILABLE');
+        // Fixed code only: the refusal's message must never reach evaluate().
+        try { current = sameOriginTarget(status, location, current, origin, hops).href; }
+        catch { throw new Error('REGISTRY_REDIRECT_REFUSED'); }
     }
     // Axios response instances carry transport internals; only data is a
     // registry record. Access failures are sanitized before metadata capture.

@@ -1,0 +1,934 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from fi.alk.harness import static_env_runtime as ser
+from fi.alk.harness.scan_walk import walk_repo
+from fi.alk.harness.static_env_runtime import (
+    analyze_env_and_runtime,
+    analyze_env_vars,
+)
+
+GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
+
+
+def _write(folder: Path, files: dict[str, str]) -> None:
+    for relative, content in files.items():
+        path = folder / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_required"),
+    [
+        ("x = os.getenv('STRIPE_API_KEY')\n", ()),
+        ("x = os.getenv('MAYBE_KEY')\n", ()),
+        ("x = os.environ['DB_HOST']\n", ("DB_HOST",)),
+        (
+            (
+                "def connect():\n"
+                "    try:\n"
+                "        return connect_db(host=os.environ['DB_HOST'])\n"
+                "    except Exception:\n"
+                "        return None\n"
+            ),
+            ("DB_HOST",),
+        ),
+        (
+            (
+                "try:\n"
+                "    x = os.environ['OPT_KEY']\n"
+                "except KeyError:\n"
+                "    x = 'fallback'\n"
+            ),
+            (),
+        ),
+        (
+            (
+                "try:\n"
+                "    x = os.environ['OPT_EXC_KEY']\n"
+                "except Exception:\n"
+                "    x = 'default'\n"
+            ),
+            (),
+        ),
+        (
+            (
+                "def read_opt():\n"
+                "    try:\n"
+                "        return os.environ['OPT_KEY']\n"
+                "    except KeyError:\n"
+                "        return 'fallback'\n"
+            ),
+            (),
+        ),
+        (
+            "try:\n    x = os.environ['OPT_KEY']\nexcept:\n    x = 'default'\n",
+            (),
+        ),
+        (
+            (
+                "from os import environ\n"
+                "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
+                "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
+                "def make_llm():\n"
+                "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
+            ),
+            ("GROQ_API_KEY", "GROQ_BASE_URL"),
+        ),
+        (
+            "lf = Langfuse(host=os.getenv('LANGFUSE_HOST'))\n",
+            (),
+        ),
+        (
+            (
+                "port = int(os.environ.get('DB_PORT', 3306))\n"
+                "flag = os.environ.get('SHOW_ERROR_TRACEBACKS', '').lower() in {'1', 'true'}\n"
+            ),
+            (),
+        ),
+        (
+            (
+                "token = os.getenv('API_TOKEN')\n"
+                "if not token:\n"
+                "    raise ValueError('missing')\n"
+            ),
+            ("API_TOKEN",),
+        ),
+        (
+            "token = os.getenv('OPT_TOKEN')\nif token:\n    use(token)\n",
+            (),
+        ),
+        (
+            (
+                "if os.environ.get('LIVEKIT_WS_URL') and not os.environ.get('LIVEKIT_URL'):\n"
+                "    os.environ['LIVEKIT_URL'] = os.environ['LIVEKIT_WS_URL']\n"
+            ),
+            (),
+        ),
+        (
+            (
+                "def f(api_key=None):\n"
+                "    return api_key or os.getenv('DIRECT_API_KEY', 'EMPTY')\n"
+            ),
+            (),
+        ),
+    ],
+)
+def test_scan_walk_and_static_env_runtime_share_single_python_authority(
+    tmp_path: Path, code: str, expected_required: tuple[str, ...]
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = walk_repo(tmp_path, deadline=float("inf")).agents
+    er = analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
+    ev_only = analyze_env_vars(tmp_path, ["agent.py"], "langgraph")
+
+    assert sorted(agent.required_env) == sorted(expected_required)
+    assert er["env_vars"]["required"] == sorted(expected_required)
+    assert ev_only["required"] == sorted(expected_required)
+
+
+def test_th_14937_ecommerce_repro_required_and_optional_parity(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "src/__init__.py": "",
+            "src/db_connection.py": (
+                "import os\n"
+                "import openai\n"
+                "import pymysql\n"
+                "from pymysql import Error\n"
+                "from qdrant_client import QdrantClient\n"
+                "\n"
+                "def create_connection():\n"
+                "    try:\n"
+                "        return pymysql.connect(\n"
+                "            host=os.environ['DB_HOST'],\n"
+                "            port=int(os.environ.get('DB_PORT', 3306)),\n"
+                "            user=os.environ['DB_USER'],\n"
+                "            password=os.environ['DB_PASSWORD'],\n"
+                "            database=os.environ['DB_NAME'],\n"
+                "        )\n"
+                "    except Error:\n"
+                "        pass\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "    return None\n"
+                "\n"
+                "def create_qdrant_connection():\n"
+                "    if QdrantClient is None:\n"
+                "        return None\n"
+                "    try:\n"
+                "        qdrant_url = os.environ['QDRANT_BASE_URL']\n"
+                "        qdrant_api_key = os.environ['QDRANT_API_KEY']\n"
+                "        return QdrantClient(url=qdrant_url, api_key=qdrant_api_key)\n"
+                "    except Exception:\n"
+                "        return None\n"
+                "\n"
+                "NIM_API_KEY = os.environ['NIM_API_KEY']\n"
+                "NIM_BASE_URL = os.environ['NIM_BASE_URL']\n"
+                "emb_client = openai.OpenAI(base_url=NIM_BASE_URL, api_key=NIM_API_KEY)\n"
+            ),
+            "src/tools.py": (
+                "import os\n"
+                "from src.db_connection import create_connection, create_qdrant_connection\n"
+                "URL = os.environ['NIM_BASE_URL']\n"
+            ),
+            "src/agent.py": (
+                "import os\n"
+                "from os import environ\n"
+                "from langchain_openai import ChatOpenAI\n"
+                "from langgraph.graph import StateGraph\n"
+                "from src.tools import URL\n"
+                "\n"
+                "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
+                "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
+                "SHOW_ERROR_TRACEBACKS = environ.get('SHOW_ERROR_TRACEBACKS', '').lower() in {'1', 'true'}\n"
+                "print(environ.get('LANGFUSE_PUBLIC_KEY'))\n"
+                "\n"
+                "def _build_langchain_model(model: str):\n"
+                "    return ChatOpenAI(model=model, api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
+                "\n"
+                "async def run_agent():\n"
+                "    try:\n"
+                "        print(os.environ['LANGFUSE_PUBLIC_KEY'])\n"
+                "        print(bool(os.environ['LANGFUSE_SECRET_KEY']))\n"
+                "        print(os.environ['LANGFUSE_BASE_URL'])\n"
+                "        return StateGraph(dict)\n"
+                "    except Exception:\n"
+                "        return None\n"
+            ),
+        },
+    )
+
+    expected_req = [
+        "DB_HOST",
+        "DB_NAME",
+        "DB_PASSWORD",
+        "DB_USER",
+        "GROQ_API_KEY",
+        "GROQ_BASE_URL",
+        "LANGFUSE_BASE_URL",
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "NIM_API_KEY",
+        "NIM_BASE_URL",
+        "QDRANT_API_KEY",
+        "QDRANT_BASE_URL",
+    ]
+    expected_opt = ["DB_PORT", "SHOW_ERROR_TRACEBACKS"]
+
+    [agent] = walk_repo(tmp_path, deadline=float("inf")).agents
+    assert sorted(agent.required_env) == expected_req
+    assert (
+        sorted(n for n, k, _, _ in agent.env_reads if k == "optional") == expected_opt
+    )
+
+    er = analyze_env_and_runtime(tmp_path, ["src/agent.py"], "langgraph")
+    assert er["env_vars"]["required"] == expected_req
+    assert er["env_vars"]["optional"] == expected_opt
+    assert er["env_vars"]["either_or_groups"] == []
+
+
+def test_no_tree_sitter_js_ts_fallback_classifies_optional_vs_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ser, "tree_sitter", None)
+    monkeypatch.setattr(ser, "tree_sitter_javascript", None)
+    monkeypatch.setattr(ser, "tree_sitter_typescript", None)
+
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"name": "demo", "dependencies": {"openai": "^4.0.0"}}\n',
+            "src/agent.ts": (
+                "import OpenAI from 'openai';\n"
+                "const client = new OpenAI();\n"
+                "const port = process.env.PORT || '8080';\n"
+                "const host = process.env.CUSTOM_BASE_URL ?? 'https://api.example.com';\n"
+                "const mode = process.env.FEATURE_FLAG ? 'on' : 'off';\n"
+                "if (process.env.ENABLE_CACHE) { console.log('cache'); }\n"
+                "const isProd = process.env.APP_STAGE === 'prod';\n"
+                "const { OPT_VAR = 'abc' } = process.env;\n"
+                "const unused = process.env.UNUSED_SECRET_KEY;\n"
+                "const strictKey = process.env.STRICT_SERVICE_KEY!;\n"
+                "const dbUrl = process.env.DATABASE_URL?.trim() || undefined;\n"
+                "if (!dbUrl) {\n"
+                "  throw new Error('DATABASE_URL is required');\n"
+                "}\n"
+                "const lkKey = process.env.LIVEKIT_API_KEY;\n"
+                "if (lkKey === undefined) {\n"
+                "  throw new Error('LIVEKIT_API_KEY missing');\n"
+                "}\n"
+                "const reqHelper = requireEnv('REQUIRED_HELPER_TOKEN');\n"
+                "export { client, port, host, mode, isProd, OPT_VAR, unused, strictKey, dbUrl, lkKey, reqHelper };\n"
+            ),
+        },
+    )
+
+    ev = analyze_env_vars(tmp_path, ["src/agent.ts"], "openai_agents")
+    assert set(ev["required"]) == {
+        "DATABASE_URL",
+        "LIVEKIT_API_KEY",
+        "OPENAI_API_KEY",
+        "REQUIRED_HELPER_TOKEN",
+        "STRICT_SERVICE_KEY",
+    }
+    for opt_name in (
+        "APP_STAGE",
+        "CUSTOM_BASE_URL",
+        "ENABLE_CACHE",
+        "FEATURE_FLAG",
+        "OPT_VAR",
+        "PORT",
+        "UNUSED_SECRET_KEY",
+    ):
+        assert opt_name not in ev["required"]
+        assert opt_name in ev["optional"]
+
+
+def test_precision_trimming_templates_siblings_and_exclude_subfolders(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "app-a/package.json": '{"name": "app-a"}\n',
+            "app-a/src/agent.ts": (
+                "import Anthropic from '@anthropic-ai/sdk';\n"
+                "export const c = new Anthropic();\n"
+            ),
+            "app-a/.env.example": (
+                "ANTHROPIC_API_KEY=\n"
+                "UNUSED_SECRET_KEY=\n"
+                "# Daily WebRTC (leave unset for local mode)\n"
+                "DAILY_API_KEY=your_daily_key_here\n"
+            ),
+            "app-a/.env": "LEAKED_SECRET_KEY=supersecret\n",
+            "app-b/package.json": '{"name": "app-b"}\n',
+            "app-b/src/agent.ts": "const x = process.env.SIBLING_ONLY_KEY!;\n",
+            "app-b/.env.example": "SIBLING_ONLY_KEY=\n",
+        },
+    )
+
+    ev = analyze_env_vars(tmp_path, ["app-a/src/agent.ts"], "anthropic_sdk")
+    assert ev["required"] == ["ANTHROPIC_API_KEY"]
+    assert "UNUSED_SECRET_KEY" not in ev["required"]
+    assert "DAILY_API_KEY" not in ev["required"]
+    assert "SIBLING_ONLY_KEY" not in ev["required"]
+    assert "LEAKED_SECRET_KEY" not in ev["all_names"]
+
+    ev_excluded = analyze_env_vars(
+        tmp_path,
+        ["app-a/src/agent.ts"],
+        "anthropic_sdk",
+        exclude_subfolders=["app-b"],
+    )
+    assert ev_excluded["required"] == ["ANTHROPIC_API_KEY"]
+    assert "SIBLING_ONLY_KEY" not in ev_excluded["all_names"]
+
+
+def test_base_settings_multiple_required_llm_keys_stay_required(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "config.py": (
+                "from pydantic_settings import BaseSettings\n"
+                "class Settings(BaseSettings):\n"
+                "    GROQ_API_KEY: str\n"
+                "    OPENAI_API_KEY: str\n"
+                "    DEBUG: bool = False\n"
+            ),
+            "agent.py": GRAPH + "from config import Settings\n",
+        },
+    )
+
+    ev = analyze_env_vars(tmp_path, ["agent.py"], "langgraph")
+    assert ev["required"] == ["GROQ_API_KEY", "OPENAI_API_KEY"]
+    assert ev["either_or_groups"] == []
+
+
+def test_vendor_alias_suppresses_import_only_duplicate_key(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "services.ts": (
+                "import Exa from 'exa-js';\n"
+                "const apiKey = process.env.EXA_SEARCH_API_KEY;\n"
+                "if (!apiKey) {\n"
+                "  throw new Error('missing');\n"
+                "}\n"
+                "export const exa = new Exa(apiKey);\n"
+            ),
+        },
+    )
+
+    ev = analyze_env_vars(tmp_path, ["services.ts"], "vercel_ai")
+    assert ev["required"] == ["EXA_SEARCH_API_KEY"]
+    assert "EXA_API_KEY" not in ev["required"]
+
+
+def test_github_actions_runner_outputs_are_filtered_as_noise(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                GRAPH + "import os\n"
+                "repo = os.environ['GH_REPO']\n"
+                "out = os.environ['GITHUB_OUTPUT']\n"
+            ),
+        },
+    )
+
+    ev = analyze_env_vars(tmp_path, ["agent.py"], "langgraph")
+    assert ev["required"] == ["GH_REPO"]
+    assert "GITHUB_OUTPUT" not in ev["all_names"]
+
+
+def test_cold_import_without_optional_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "docker-compose.yml": "services:\n  app:\n    environment:\n      - SECRET_TOKEN=${SECRET_TOKEN:?required}\n",
+            "agent.py": GRAPH + "import os\nx = os.environ['DB_HOST']\n",
+        },
+    )
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    code = (
+        "import builtins\n"
+        "from pathlib import Path\n"
+        "blocked = {'tree_sitter', 'tree_sitter_javascript', 'tree_sitter_typescript', 'dotenv', 'dockerfile_parse'}\n"
+        "orig = builtins.__import__\n"
+        "def guard(name, *args, **kwargs):\n"
+        "    if name.split('.')[0] in blocked:\n"
+        "        raise ImportError(name)\n"
+        "    return orig(name, *args, **kwargs)\n"
+        "builtins.__import__ = guard\n"
+        "from fi.alk.harness.static_env_runtime import analyze_env_and_runtime, analyze_env_vars\n"
+        f"res = analyze_env_and_runtime(Path({str(tmp_path)!r}), ['agent.py'], 'langgraph')\n"
+        f"ev = analyze_env_vars(Path({str(tmp_path)!r}), ['agent.py'], 'langgraph')\n"
+        "assert res['env_vars']['required'] == ['DB_HOST', 'SECRET_TOKEN'], res['env_vars']\n"
+        "assert ev['required'] == ['DB_HOST', 'SECRET_TOKEN'], ev\n"
+    )
+    env = {"PYTHONPATH": str(src_root)}
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    monkeypatch.setattr(ser, "yaml", None)
+    res_no_yaml = ser.analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
+    assert res_no_yaml["env_vars"]["required"] == ["DB_HOST", "SECRET_TOKEN"]
+
+
+def test_js_runner_script_extraction_is_linear_and_immune_to_redos() -> None:
+    payload = "node " + "--import --! " * 25 + "nope"
+    t0 = time.perf_counter()
+    hit = ser._find_js_runner_target(payload)
+    script_hit = ser._extract_concrete_js_script(
+        payload, "npm", {}, [], "unknown", False, False
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert hit is None
+    assert script_hit is None
+    assert elapsed_ms < 50.0
+    assert ser._find_js_runner_target("node --import tsx src/server.ts") == (
+        "node",
+        "src/server.ts",
+    )
+
+
+def test_symlink_confinement_rejects_outside_backend_and_entrypoints(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    repo = tmp_path / "repo"
+    _write(
+        outside,
+        {
+            "requirements.txt": "torch==2.5.0\ncuda-python==12.0\n",
+            "secret.py": "import os\nOUTSIDE_LEAK = os.environ['OUTSIDE_LEAK']\n",
+        },
+    )
+    _write(
+        repo,
+        {
+            "agent.py": GRAPH + "import os\nAPP_KEY = os.environ['APP_KEY']\n",
+        },
+    )
+    (repo / "backend").symlink_to(outside, target_is_directory=True)
+    (repo / "linked_ep.py").symlink_to(outside / "secret.py")
+
+    res = analyze_env_and_runtime(
+        repo,
+        ["agent.py", "linked_ep.py", "../outside/secret.py"],
+        "langgraph",
+    )
+    assert res["env_vars"]["required"] == ["APP_KEY"]
+    assert "OUTSIDE_LEAK" not in res["env_vars"]["all_names"]
+    assert res["run_mode"]["install_command"] == ""
+    assert not any(
+        w["code"] == "gpu_cuda_required" for w in res["run_mode"]["runtime_warnings"]
+    )
+
+
+def test_pyproject_toml_date_value_does_not_crash_runtime_analysis(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                "[project]\nname = 'date-agent'\nversion = '0.1.0'\n"
+                "dependencies = ['langgraph']\n"
+                "[tool.release]\nreleased = 2026-01-15\n"
+            ),
+            "agent.py": GRAPH + "import os\nK = os.environ['MY_KEY']\n",
+        },
+    )
+
+    res = analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
+    assert res["env_vars"]["required"] == ["MY_KEY"]
+    assert res["run_mode"]["language"] == "python"
+
+
+def test_exclude_subfolders_isolates_runtime_manifests_and_package_json(
+    tmp_path: Path,
+) -> None:
+    py_repo = tmp_path / "py_repo"
+    _write(
+        py_repo,
+        {
+            "agent.py": (GRAPH + "from fastapi import FastAPI\napp = FastAPI()\n"),
+            "requirements.txt": "langgraph\nfastapi\nuvicorn\n",
+            "child_agent/package.json": json.dumps(
+                {
+                    "name": "child-web",
+                    "scripts": {"dev": "next dev"},
+                    "dependencies": {"next": "15.0.0"},
+                }
+            ),
+            "child_agent/app/route.ts": (
+                "export const k = process.env.CHILD_SECRET!;\n"
+            ),
+        },
+    )
+
+    res = analyze_env_and_runtime(
+        py_repo,
+        ["agent.py"],
+        "langgraph",
+        exclude_subfolders=("child_agent",),
+    )
+    assert "CHILD_SECRET" not in res["env_vars"]["all_names"]
+    assert res["run_mode"]["language"] == "python"
+    assert res["run_mode"]["mode"] == "http_server"
+    assert "next" not in res["run_mode"]["start_command"]
+
+    ts_repo = tmp_path / "ts_repo"
+    _write(
+        ts_repo,
+        {
+            "index.ts": (
+                "import { Agent } from '@openai/agents';\n"
+                "export const a = new Agent({ name: 'root' });\n"
+            ),
+            "apps/child_agent/package.json": json.dumps(
+                {
+                    "name": "child-app",
+                    "scripts": {"dev": "next dev"},
+                    "dependencies": {"next": "15.0.0"},
+                }
+            ),
+            "child_agent/package.json": json.dumps(
+                {
+                    "name": "child-pkg",
+                    "scripts": {"start": "node child.js"},
+                    "dependencies": {"express": "4.19.0"},
+                }
+            ),
+        },
+    )
+    ts_res = analyze_env_and_runtime(
+        ts_repo,
+        ["index.ts"],
+        "openai_agents",
+        exclude_subfolders=("child_agent", "apps/child_agent"),
+    )
+    assert "next" not in ts_res["run_mode"]["start_command"]
+    assert "child.js" not in ts_res["run_mode"]["start_command"]
+    assert ts_res["run_mode"]["install_command"] == ""
+
+
+def test_run_mode_overrides_port_bool_and_env_override_subtraction(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "futureagi.json": json.dumps(
+                {
+                    "mode": "http_server",
+                    "start_command": "uvicorn app:app --port 8080",
+                    "port": True,
+                    "env_vars": {"required": ["OPT_PROMOTED"]},
+                }
+            ),
+            ".hidden/agent.py": (
+                GRAPH + "import os\nv = os.getenv('OPT_PROMOTED', 'default')\n"
+            ),
+        },
+    )
+
+    res = analyze_env_and_runtime(tmp_path, ["./.hidden/agent.py"], "langgraph")
+    assert res["env_vars"]["required"] == ["OPT_PROMOTED"]
+    assert "OPT_PROMOTED" not in res["env_vars"]["optional"]
+    assert res["run_mode"]["mode"] == "http_server"
+    assert res["run_mode"]["port"] is not True
+
+
+def test_get_ts_parser_creates_distinct_parsers_for_thread_safety() -> None:
+    if ser.tree_sitter is None:
+        assert ser._get_ts_parser(".ts") is None
+        return
+
+    def _grab(_: int) -> int:
+        p = ser._get_ts_parser(".ts")
+        assert p is not None
+        return id(p)
+
+    p1 = ser._get_ts_parser(".ts")
+    p2 = ser._get_ts_parser(".ts")
+    assert p1 is not None and p2 is not None
+    assert p1 is not p2
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_grab, range(8)))
+    assert len(results) == 8
+
+
+def test_ts_object_url_host_baseurl_and_sentry_dsn_stay_optional(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {"name": "ts-app", "dependencies": {"ai": "^4.0.0"}}
+            ),
+            "src/agent.ts": (
+                "import { generateText } from 'ai';\n"
+                "export const cfg = {\n"
+                "  url: process.env.SERVICE_URL,\n"
+                "  host: process.env.SERVICE_HOST,\n"
+                "  baseURL: process.env.SERVICE_BASE_URL,\n"
+                "  dsn: process.env.SENTRY_DSN,\n"
+                "  secretKey: process.env.LANGFUSE_SECRET_KEY,\n"
+                "};\n"
+                "export async function run() {\n"
+                "  return generateText({ model: 'gpt-4o', prompt: 'hi' });\n"
+                "}\n"
+            ),
+        },
+    )
+
+    res = analyze_env_and_runtime(tmp_path, ["src/agent.ts"], "vercel_ai")
+    req = set(res["env_vars"]["required"])
+
+    assert "SERVICE_URL" not in req
+    assert "SERVICE_HOST" not in req
+    assert "SERVICE_BASE_URL" not in req
+    assert "SENTRY_DSN" not in req
+    assert "LANGFUSE_SECRET_KEY" not in req
+
+
+def test_provider_branch_sdk_switch_emits_either_or_choice_across_scan_and_preflight(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from fi.alk.harness.agent_scan import _merge_env_runtime_into_row
+    from fi.alk.harness.scan_document import Row, finish
+    from fi.alk.harness.scan_walk import walk_repo
+    from fi.alk.harness.static_analyzer import analyze_target
+
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                "import os\n"
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                'PROVIDER_NAME = os.environ.get("APP_PROVIDER", "") or (\n'
+                '    "anthropic" if os.environ.get("ANTHROPIC_API_KEY") else "openai"\n'
+                ")\n"
+                "_CLIENT = None\n"
+                "def _client():\n"
+                "    global _CLIENT\n"
+                "    if _CLIENT is None:\n"
+                '        if PROVIDER_NAME == "anthropic":\n'
+                "            import anthropic\n"
+                "            _CLIENT = anthropic.Anthropic()\n"
+                "        else:\n"
+                "            _CLIENT = OpenAI()\n"
+                "    return _CLIENT\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+
+    er = analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
+    assert er["env_vars"]["required"] == []
+    assert er["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    sa = analyze_target(tmp_path, use_llm_fallback=False)
+    assert sa["env_vars"]["required"] == []
+    assert sa["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    walked = walk_repo(tmp_path, deadline=time.monotonic() + 30, upload=True)
+    assert len(walked.agents) == 1
+    cand = walked.agents[0]
+    row = Row(
+        candidate=cand,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    standalone_body, _ = finish(
+        rows=[row], commit_sha=None, truncated=False, root_name="source", error=None
+    )
+    standalone_agent = json.loads(standalone_body)["agents"][0]
+    assert standalone_agent["required_env_names"] == []
+    assert standalone_agent["required_env_choices"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    merged_row = _merge_env_runtime_into_row(row, er)
+    merged_body, _ = finish(
+        rows=[merged_row],
+        commit_sha=None,
+        truncated=False,
+        root_name="source",
+        error=None,
+    )
+    merged_agent = json.loads(merged_body)["agents"][0]
+    assert merged_agent["required_env_names"] == []
+    assert merged_agent["required_env_choices"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+
+def test_generic_if_and_match_sdk_switches_emit_either_or_while_single_lazy_init_stays_required(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from fi.alk.harness.scan_document import Row, finish
+    from fi.alk.harness.scan_walk import walk_repo
+
+    if_dir = tmp_path / "if_switch"
+    _write(
+        if_dir,
+        {
+            "agent.py": (
+                "from langchain_anthropic import ChatAnthropic\n"
+                "from langchain_openai import ChatOpenAI\n"
+                "from langgraph.graph import StateGraph\n"
+                "def build_llm(use_claude: bool):\n"
+                "    if use_claude:\n"
+                "        return ChatAnthropic()\n"
+                "    else:\n"
+                "        return ChatOpenAI()\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    er_if = analyze_env_and_runtime(if_dir, ["agent.py"], "langgraph")
+    assert er_if["env_vars"]["required"] == []
+    assert er_if["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    match_dir = tmp_path / "match_switch"
+    _write(
+        match_dir,
+        {
+            "agent.py": (
+                "from anthropic import Anthropic\n"
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                "def pick(kind: str):\n"
+                "    match kind:\n"
+                '        case "a":\n'
+                "            return Anthropic()\n"
+                "        case _:\n"
+                "            return OpenAI()\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    er_match = analyze_env_and_runtime(match_dir, ["agent.py"], "langgraph")
+    assert er_match["env_vars"]["required"] == []
+    assert er_match["env_vars"]["either_or_groups"] == [
+        ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    ]
+
+    singleton_dir = tmp_path / "singleton"
+    _write(
+        singleton_dir,
+        {
+            "agent.py": (
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                "_CLIENT = None\n"
+                "def _client():\n"
+                "    global _CLIENT\n"
+                "    if _CLIENT is None:\n"
+                "        _CLIENT = OpenAI()\n"
+                "    return _CLIENT\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    walked_single = walk_repo(
+        singleton_dir, deadline=time.monotonic() + 30, upload=True
+    )
+    row_single = Row(
+        candidate=walked_single.agents[0],
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    body_single, _ = finish(
+        rows=[row_single],
+        commit_sha=None,
+        truncated=False,
+        root_name="singleton",
+        error=None,
+    )
+    assert json.loads(body_single)["agents"][0]["required_env_names"] == [
+        "OPENAI_API_KEY"
+    ]
+
+    both_dir = tmp_path / "both_unconditional"
+    _write(
+        both_dir,
+        {
+            "agent.py": (
+                "from anthropic import Anthropic\n"
+                "from langgraph.graph import StateGraph\n"
+                "from openai import OpenAI\n"
+                "chat = Anthropic()\n"
+                "embedder = OpenAI()\n"
+                "GRAPH = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    walked_both = walk_repo(both_dir, deadline=time.monotonic() + 30, upload=True)
+    row_both = Row(
+        candidate=walked_both.agents[0],
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    body_both, _ = finish(
+        rows=[row_both], commit_sha=None, truncated=False, root_name="both", error=None
+    )
+    assert json.loads(body_both)["agents"][0]["required_env_names"] == [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_ts_explicit_api_key_is_scoped_to_openai_constructors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_fallback: bool
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr(ser, "_get_ts_parser", lambda _suffix: None)
+
+    other_client = tmp_path / "other_client"
+    _write(
+        other_client,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "other-client",
+                    "dependencies": {
+                        "@langchain/openai": "^0.5.0",
+                        "@pinecone-database/pinecone": "^3.0.0",
+                    },
+                }
+            ),
+            "src/agent.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import { Pinecone } from '@pinecone-database/pinecone';\n"
+                "const pc = new Pinecone({ apiKey: process.env.PINECONE_API_KEY! });\n"
+                "export const llm = new ChatOpenAI({ model: 'gpt-4o-mini' });\n"
+            ),
+        },
+    )
+    res_other = analyze_env_and_runtime(other_client, ["src/agent.ts"], "langchain")
+    assert "OPENAI_API_KEY" in res_other["env_vars"]["required"]
+
+    explicit_openai = tmp_path / "explicit_openai"
+    _write(
+        explicit_openai,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "explicit-openai",
+                    "dependencies": {"@langchain/openai": "^0.5.0"},
+                }
+            ),
+            "src/agent.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "export function build(cfg: { apiKey: string }) {\n"
+                "  return new ChatOpenAI({ model: 'gpt-4o-mini', apiKey: cfg.apiKey });\n"
+                "}\n"
+            ),
+        },
+    )
+    res_explicit = analyze_env_and_runtime(
+        explicit_openai, ["src/agent.ts"], "langchain"
+    )
+    assert "OPENAI_API_KEY" not in res_explicit["env_vars"]["required"]
+
+    mixed_openai = tmp_path / "mixed_openai"
+    _write(
+        mixed_openai,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "mixed-openai",
+                    "dependencies": {"@langchain/openai": "^0.5.0", "openai": "^4.0.0"},
+                }
+            ),
+            "src/agent.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "import OpenAI from 'openai';\n"
+                "export const custom = new ChatOpenAI({ model: 'gpt-4o-mini', apiKey: 'k' });\n"
+                "export const fallback = new OpenAI();\n"
+            ),
+        },
+    )
+    res_mixed = analyze_env_and_runtime(mixed_openai, ["src/agent.ts"], "langchain")
+    assert "OPENAI_API_KEY" in res_mixed["env_vars"]["required"]

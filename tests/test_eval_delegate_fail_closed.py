@@ -852,6 +852,10 @@ def test_autoeval_completed_call_returning_scoreless_error(
     )
     result = AutoEvalPipeline.from_config(config).evaluate({})
 
+    if scoreless_status == "failed":
+        # A failed evaluation fails the run whatever the required pass rate.
+        expected_pass = False
+        assert any("unavailable" in err for err in result.errors)
     assert result.eval_result.batch.success_rate == 1.0  # All calls returned normally.
     assert result.passed is expected_pass
     assert result.summary["eval_success_rate"] == expected_rate
@@ -1096,9 +1100,15 @@ def test_autoeval_raised_metric_does_not_return_a_partial_pass(include_passing_m
     evaluations = [EvalConfig(name="equals")] if include_passing_metric else []
     evaluations.append(EvalConfig(name="contains", augment=True))  # requires a model
     inputs = {"response": "match", "expected_response": "match", "keyword": "match"}
-    with pytest.raises(ValueError, match="'contains' could not run") as exc:
-        _metric_pipeline(evaluations, 1.0).evaluate(inputs)
-    assert "augment=True requires a model" in str(exc.value.__cause__)
+    # Even a pass-rate of zero does not let a metric that could not run pass.
+    result = _metric_pipeline(evaluations, 0.0).evaluate(inputs)
+    assert result.passed is False
+    failed = result.metric_results[-1]
+    assert (failed.eval_name, failed.status, failed.score, failed.passed) == (
+        "contains", "failed", None, False
+    )
+    assert "augment=True requires a model" in failed.error
+    assert any("'contains'" in err for err in result.errors)
 
 
 def test_autoeval_measured_zero_still_meets_a_zero_pass_rate():
@@ -1481,13 +1491,13 @@ def test_a_local_metric_that_cannot_be_loaded_is_not_skipped(monkeypatch, raises
         AutoEvalConfig(name="lazy", evaluations=[EvalConfig("lazy_metric")], global_pass_rate=0.0)
     )
 
+    # Recorded as a failed metric, even at a pass rate of zero, and reported.
+    result = pipeline.evaluate({})
+    assert not result.passed
+    assert result.metric_results[0].status == "failed"
+    assert any("'lazy_metric'" in err for err in result.errors)
     if raises:
-        with pytest.raises(ValueError, match="Core metric 'lazy_metric' could not run: ImportError"):
-            pipeline.evaluate({})
-    else:
-        result = pipeline.evaluate({})
-        assert not result.passed
-        assert result.metric_results[0].status == "failed"
+        assert "ImportError: missing optional dependency" in result.metric_results[0].error
 
 
 def test_every_advertised_scanner_name_builds_a_scanner():

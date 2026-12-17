@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from pydantic import ValidationError
 
@@ -357,6 +357,7 @@ def peek_secret_values_for_purpose(
 def require_deferred_agent_settings(
     manifest: EnvironmentBundleV2, target_values: dict[str, str]
 ) -> None:
+    from .credentials import release_overridden_model_provider_names
     from .secrets import process_secret_environment_names, target_provider_environment
 
     required = manifest.metadata.get("deferred_agent_settings", [])
@@ -366,6 +367,16 @@ def require_deferred_agent_settings(
         if value.strip()
     )
     missing = sorted(set(required) - supplied)
+    deferred_model = manifest.metadata.get("deferred_agent_model")
+    if missing and isinstance(deferred_model, Mapping):
+        raw_setting = deferred_model.get("setting")
+        raw_provider = deferred_model.get("provider")
+        missing = release_overridden_model_provider_names(
+            missing,
+            customer_supplied=supplied,
+            model_setting=raw_setting if isinstance(raw_setting, str) else "",
+            model_provider=raw_provider if isinstance(raw_provider, str) else "",
+        )
     if missing:
         raise PreflightError("target_runtime_configuration_missing", ", ".join(missing))
 
@@ -3581,6 +3592,13 @@ async def run_job(
                 complete=True,
                 scheduler_result=(scheduler, result),
             )
+        if (all_errored := _all_errored_failure(result)) is not None:
+            return await _finish(
+                HarnessStage.FAILED,
+                failure=all_errored,
+                complete=True,
+                scheduler_result=(scheduler, result),
+            )
         # `complete: true` only on a genuine, nothing-cut-short COMPLETED terminal.
         return await _finish(
             HarnessStage.COMPLETED, complete=True, scheduler_result=(scheduler, result)
@@ -3607,6 +3625,44 @@ async def run_job(
         restore_sigterm()
 
 
+def _all_errored_failure(result: RunResult) -> dict[str, Any] | None:
+    """Return a FAILED terminal payload when every receipt in ``result`` errored.
+
+    Takes the ``domain``/``code``/``message`` of the first receipt failure in the environment or agent domain,
+    else of the first failure (as the scheduler's own abort prefers them over infrastructure, so the job's domain
+    does not depend on scenario order), falling back to ``infrastructure`` / ``all_trials_errored`` when no
+    receipt carries a failure.
+    """
+    if not result.receipts or not all(
+        receipt.status == "errored" for receipt in result.receipts
+    ):
+        return None
+    failures = [
+        receipt.failure for receipt in result.receipts if receipt.failure is not None
+    ]
+    first_failure = next(
+        (
+            failure
+            for failure in failures
+            if failure.domain
+            in {FailureDomain.ENVIRONMENT.value, FailureDomain.AGENT.value}
+        ),
+        failures[0] if failures else None,
+    )
+    return {
+        "domain": first_failure.domain
+        if first_failure is not None
+        else FailureDomain.INFRASTRUCTURE.value,
+        "stage": HarnessStage.RUNNING.value,
+        "code": first_failure.code
+        if first_failure is not None
+        else "all_trials_errored",
+        "message": first_failure.message
+        if first_failure is not None
+        else "every scenario ended with an errored receipt",
+    }
+
+
 # =================================================================================================
 # CLI -- spine §0 step 5's frozen invocation line:
 # `python -m fi.alk.harness.hosted_entrypoint /work/job.json --source /work/source --output
@@ -3622,8 +3678,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output", required=True, type=Path, help="/work/artifacts")
     args = parser.parse_args(argv)
+    from fi import agentcc
+
     from .grounding import publish_source_root
 
+    # The run phase authors nothing. The platform's step chain shares one environment with
+    # the authoring steps before it, so the scoped authoring key is dropped here: the
+    # simulated customer and the judge run on the simulator key, billed as text usage.
+    agentcc.drop_authoring_identity()
     # A `file:` source may cite the agent's own source: every proof this process runs reads it from here.
     publish_source_root(args.source)
     try:

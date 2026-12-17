@@ -4277,13 +4277,15 @@ def spawn_source_process(
     sitecustomize_hook: Path | None = None
     try:
         world_dir.mkdir(parents=True, exist_ok=True)
-        # The hook file carries two independent responsibilities (tool tracing, LiveKit
-        # worker isolation) behind one `sitecustomize.py`, so either env marker alone is
-        # enough to justify writing it -- a worker-isolation-only job must not silently miss
-        # the hook just because it happens not to also want tool tracing.
+        # The hook file carries independent responsibilities (tool tracing, LiveKit
+        # worker isolation, LiveKit agent_name override) behind one `sitecustomize.py`, so
+        # any env marker alone is enough to justify writing it -- a voice worker or
+        # worker-isolation-only job must not silently miss the hook just because it happens
+        # not to also want tool tracing.
         livekit_hook_due = (
             "HARNESS_TOOL_TRACE" in process.environment
             or "FI_WORKER_HEALTH_PORT" in process.environment
+            or "LIVEKIT_AGENT_NAME" in process.environment
             or "ALK_OPENAI_AGENTS_CHAT_COMPLETIONS" in process.environment
             or "ALK_LANGGRAPH_POSTGRES_SETUP" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment

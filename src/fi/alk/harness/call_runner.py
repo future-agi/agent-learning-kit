@@ -1181,7 +1181,11 @@ def _build_spec(
     provider_agent: simulate.AgentDefinition | None = None
     if connector == "vapi":
         if not provider_target_id:
-            raise ValueError("vapi_target_id_unavailable")
+            raise CallAborted(
+                "vapi_target_id_unavailable: connector is vapi but no assistant_id or "
+                "provider clone id is configured",
+                code="vapi_target_id_unavailable",
+            )
         provider_agent = simulate.AgentDefinition(
             name="harness-vapi-target",
             system_prompt=str(

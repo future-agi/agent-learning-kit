@@ -2156,6 +2156,15 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
+        "seal_provider_metadata",
+    ): (
+        2,
+        _READS
+        + " (reseals manifest.json with prior provider metadata before writing runtime evidence, not the contract)",
+    ),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once",
         "shutil.copyfile",
     ): (
         1,

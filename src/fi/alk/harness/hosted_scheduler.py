@@ -56,7 +56,7 @@ from .egress_failure import (
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FailureDomain, HarnessStage, JobSkill
+from .job import FAILURE_CODE_DOMAIN, FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -927,62 +927,13 @@ SCENARIO_DATES_PASSED = "scenario_dates_passed"
 CLOCK_READ_TIMEOUT_SECONDS = 10.0
 CLOCK_READ_ABANDONED = "the world's clock read overran its budget; its thread was left running on this world"
 
-_CODE_DOMAIN: dict[str, FailureDomain] = {
-    "setup_crashed": FailureDomain.SIMULATOR,
-    "setup_timeout": FailureDomain.SIMULATOR,
-    "ready_timeout": FailureDomain.SIMULATOR,
-    "check_timeout": FailureDomain.SIMULATOR,
-    "ready_not_ready": FailureDomain.SIMULATOR,
-    "ready_broken": FailureDomain.SIMULATOR,
-    "check_broken": FailureDomain.SIMULATOR,
-    "judge_undecided": FailureDomain.SIMULATOR,
-    "caller_off_script": FailureDomain.SIMULATOR,
-    "duplicate_commit": FailureDomain.AGENT,
-    "evidence_unmeasured": FailureDomain.SIMULATOR,
-    "evidence_missing": FailureDomain.SIMULATOR,
-    "actor_missing": FailureDomain.SIMULATOR,
-    # The scenario relies on worker limits the environment's sealed world door cannot hold; rebuilding it fixes that.
-    "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
-    # The scenario fixes a date the run's date has passed: no agent can pass it, so it is held, never graded.
-    "scenario_dates_passed": FailureDomain.SIMULATOR,
-    "world_usage": FailureDomain.SIMULATOR,
-    "world_unavailable": FailureDomain.ENVIRONMENT,
-    "site_reset_failed": FailureDomain.ENVIRONMENT,
-    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
-    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
-    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
-    "state_too_large": FailureDomain.SIMULATOR,
-    "call_failed": FailureDomain.INFRASTRUCTURE,
-    # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
-    # like `call_failed`, so it retries once on a fresh world (run-178's post-recovery deliveries
-    # give a retry genuine success probability); classified scenario-errored, never world
-    # retirement (C3 §7 decision 2).
-    "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
-    "target_agent_failed": FailureDomain.AGENT,
-    "policy_bypassed": FailureDomain.AGENT,
-    "trainer_policy_unreachable": FailureDomain.TRAINER,
-    "target_agent_stalled": FailureDomain.AGENT,
-    "target_agent_tool_failed": FailureDomain.AGENT,
-    "egress_blocked": FailureDomain.AGENT,
-    "target_auth_failed": FailureDomain.AGENT,
-    "target_timeout": FailureDomain.AGENT,
-    "target_protocol_error": FailureDomain.AGENT,
-    "policy_protocol_error": FailureDomain.AGENT,
-    "simulator_stalled": FailureDomain.SIMULATOR,
-    "driver_crashed": FailureDomain.SIMULATOR,
-    # The person stopped the run: never retried, never scored, never infrastructure.
-    "user_canceled": FailureDomain.PLATFORM_SYNC,
-    "usage_exhausted": FailureDomain.PLATFORM_SYNC,
-    "usage_check_failed": FailureDomain.PLATFORM_SYNC,
-    "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
-}
+_CODE_DOMAIN: dict[str, FailureDomain] = FAILURE_CODE_DOMAIN
 _NOT_RUN_AGAIN = frozenset(
     {
         "text_rehearsal_no_reply",
         "text_rehearsal_unsupported_transport",
         "text_rehearsal_call_actors_unsupported",
+        "vapi_target_id_unavailable",
     }
 )
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
@@ -4953,7 +4904,7 @@ class HostedScheduler:
             | lacking_evidence,
         )
         if not decision.graded:
-            ungraded_message = decision.failure_detail or ""
+            ungraded_message = decision.operator_detail or decision.failure_detail or ""
             ungraded_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
                 ungraded_message = append_egress_blocked_note(

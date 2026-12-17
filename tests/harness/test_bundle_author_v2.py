@@ -1295,6 +1295,84 @@ def test_reviewed_scenario_bundle_defers_target_configuration_until_run(tmp_path
     require_deferred_agent_settings(bundle, {name: "test-value" for name in names})
 
 
+def test_reviewed_scenario_bundle_releases_overridden_model_key_at_build_and_run(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.hosted_entrypoint import require_deferred_agent_settings
+    from fi.alk.harness.process_preflight import PreflightError
+    from fi.alk.harness.reviewed_build import PIN_FILE
+
+    source = tmp_path / "agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    _write_voice_contract(authoring)
+    path = authoring / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    contract["model"] = {
+        "setting": "DEFAULT_MODEL",
+        "name": "gpt-4-turbo-preview",
+        "provider": "openai",
+        "path": "agent.py",
+        "line": 1,
+    }
+    contract.setdefault("runtime", {})["required_environment"] = {
+        "agent": ["OPENAI_API_KEY"]
+    }
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    digest = "sha256:" + "4" * 64
+    (authoring / PIN_FILE).write_text(
+        json.dumps(
+            {
+                "id": "source_snapshot_" + "4" * 16,
+                "digest": digest,
+                "schema_digest": digest,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Deferred at build (no customer secrets on build job) -> released at run time when
+    # customer supplies DEFAULT_MODEL + ANTHROPIC_API_KEY.
+    deferred_bundle = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto", with_secrets=True),
+        authoring=authoring,
+        output=tmp_path / "bundle-deferred",
+        reviewed_scenarios_only=True,
+    )
+    assert deferred_bundle.metadata["deferred_agent_settings"] == ["OPENAI_API_KEY"]
+    assert deferred_bundle.metadata["deferred_agent_model"] == {
+        "setting": "DEFAULT_MODEL",
+        "provider": "openai",
+    }
+    with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
+        require_deferred_agent_settings(deferred_bundle, {"ANTHROPIC_API_KEY": "sk-ant"})
+    with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
+        require_deferred_agent_settings(
+            deferred_bundle, {"DEFAULT_MODEL": "   ", "ANTHROPIC_API_KEY": "sk-ant"}
+        )
+    require_deferred_agent_settings(
+        deferred_bundle,
+        {"DEFAULT_MODEL": "claude-sonnet-4-5", "ANTHROPIC_API_KEY": "sk-ant"},
+    )
+
+    # 2. Refs already present on reviewed build -> OPENAI_API_KEY is left out of deferred_agent_settings.
+    preconfigured_bundle = author_bundle_v2(
+        source=source,
+        job=_job(
+            connector="auto",
+            with_secrets=True,
+            secret_aliases=("DEFAULT_MODEL", "ANTHROPIC_API_KEY"),
+        ),
+        authoring=authoring,
+        output=tmp_path / "bundle-preconfigured",
+        reviewed_scenarios_only=True,
+    )
+    assert "deferred_agent_settings" not in preconfigured_bundle.metadata
+    assert "deferred_agent_model" not in preconfigured_bundle.metadata
+
+
 def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(tmp_path: Path) -> None:
     import asyncio
 
@@ -3806,6 +3884,141 @@ def test_generic_pipeline_prefers_canonical_world_ir(tmp_path: Path) -> None:
     assert (output / "contracts" / "source-model.schema.json").is_file()
     assert (output / "contracts" / "world-ir.schema.json").is_file()
     preflight_bundle(output, manifest, parallelism=1, secret_refs={})
+
+
+def test_a_certify_only_certifies_the_bundle_that_holds_the_prior_provider_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+
+    from fi.alk.harness import authoring_entrypoint
+    from fi.alk.harness import authoring_runtime_validation as arv
+
+    source = tmp_path / "source"
+    (source / "db").mkdir(parents=True)
+    (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "db" / "schema.sql").write_text(
+        "CREATE TABLE users (id TEXT PRIMARY KEY);\n", encoding="utf-8"
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps({"modality": "chat", "tools": []}), encoding="utf-8"
+    )
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source), engine="postgresql"
+    )
+    world = WorldIR.create(source_model_fingerprint=source_model.fingerprint, tables=())
+    (artifact_root / "source-model.json").write_text(
+        source_model.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    (artifact_root / "world-ir.json").write_text(
+        world.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    job = _job(connector="http", metadata={"generic_harness_v1": True})
+    job_path = tmp_path / "job.json"
+    job_path.write_text(job.model_dump_json(), encoding="utf-8")
+    built = author_bundle_v2(
+        source=source, job=job, authoring=authoring, output=tmp_path / "built"
+    )
+    # The manifest the platform sends with a certify: only its provider records are read.
+    lifecycle = {
+        "type": "vapi",
+        "process": built.runtime.control_service,
+        "public_capability": next(
+            name
+            for name, capability in built.capabilities.items()
+            if capability.protocol.value == "http"
+        ),
+        "provision": {"command": ["python", "provider_target.py", "provision"]},
+        "destroy": {"command": ["python", "provider_target.py", "destroy"]},
+    }
+    (authoring / "environment-bundle").mkdir()
+    (authoring / "environment-bundle" / "manifest.json").write_text(
+        json.dumps({"metadata": {"provider_lifecycle": lifecycle}}), encoding="utf-8"
+    )
+
+    async def validated(job, source, authoring, *, validate, **_):
+        # Validation's own order once the runtime checks pass: the prior provider records are sealed in, the
+        # bundle is frozen, and the certificate is issued for that digest.
+        bundle = tmp_path / "validated"
+        manifest = author_bundle_v2(
+            source=source, job=job, authoring=authoring, output=bundle
+        )
+        if prior := validate.keywords.get("provider_metadata"):
+            manifest = arv.seal_provider_metadata(bundle, manifest, prior)
+        shutil.copytree(bundle, artifact_root / "certified-bundle")
+        certificate = HarnessCertification.create(
+            status=CertificationStatus.CERTIFIED,
+            source=CertificationSource(
+                digest=source_fingerprint(source), schema_hash=source_model.fingerprint
+            ),
+            authoring=CertificationAuthoring(
+                contract_hash=_artifact_digest(authoring / "contract.json"),
+                world_ir_hash=world.fingerprint,
+                scenario_set_hash=_artifact_digest(authoring / "scenarios"),
+            ),
+            compiler=CertificationCompiler(
+                version="test-compiler", bundle_digest=manifest.digest
+            ),
+            runtime=CertificationRuntime(snapshot="test", validation_attempts=1),
+            checks=CertificationChecks(
+                static=CheckStatus.PASSED,
+                schema_and_seed=CheckStatus.PASSED,
+                processes=CheckStatus.PASSED,
+                chat_ingress=CheckStatus.PASSED,
+                source_invariants=CheckStatus.PASSED,
+                scenario_setup_ready="1/1",
+                tool_contract="0/0",
+                action_behavior="0/0",
+                reset_equivalence=CheckStatus.PASSED,
+                world_isolation=CheckStatus.PASSED,
+            ),
+            repairs=RepairHistory(
+                decisions=(),
+                results=(),
+                compiler_candidates_used=0,
+                environment_patches_used=0,
+                scenario_patches_used=0,
+            ),
+        )
+        (authoring / "runtime-validation.json").write_text(
+            certificate.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(arv, "validate_and_repair", validated)
+    for name, value in (
+        ("refuse_unusable_folder", False),
+        ("_prune_suite_to_catalogue", ([], {})),
+        ("_refresh_source_facts", []),
+        ("_prepare_source_data_invariants", []),
+        ("_warn_only_source_invariants", False),
+        ("_drop_stale_invariants", []),
+        ("_persist_authored_scenario_count", None),
+        ("_write_rl_serve_data", None),
+    ):
+        monkeypatch.setattr(
+            authoring_entrypoint, name, lambda *_a, _v=value, **_kw: _v
+        )
+
+    # The seal goes through the real gate, which reads the certificate against the bundle it publishes.
+    assert (
+        authoring_entrypoint._certify_only(
+            argparse.Namespace(
+                job=job_path,
+                source=source,
+                output=authoring,
+                bundle_output=tmp_path / "bundle",
+                target_secrets=None,
+                prove_scenarios=False,
+                deadline_at=None,
+                agent_document=None,
+            )
+        )
+        == 0
+    )
+    assert load_bundle_v2(tmp_path / "bundle").metadata["provider_lifecycle"] == lifecycle
 
 
 @pytest.mark.parametrize("source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE])
@@ -13424,6 +13637,49 @@ def test_native_node_admits_npm_pnpm_yarn_pinned_and_unpinned(
     assert not process.build_environment
 
 
+def test_native_node_pnpm_plan_disables_verify_deps_before_run(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_source_process
+
+    pnpm_repo = tmp_path / "pnpm_repo"
+    pnpm_repo.mkdir()
+    (pnpm_repo / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "react-agent-js",
+                "packageManager": "pnpm@11.3.0",
+                "scripts": {"start": "node server.js"},
+            }
+        )
+    )
+    (pnpm_repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (pnpm_repo / "server.js").write_text(_NODE_CHAT_SERVER)
+
+    kwargs = _node_plan_kwargs(pnpm_repo)
+    kwargs["run_override"] = ["pnpm", "start"]
+    process = _plan_source_process(pnpm_repo, **kwargs)
+    assert process.environment["pnpm_config_verify_deps_before_run"] == "false"
+    assert process.environment["npm_config_verify_deps_before_run"] == "false"
+    assert process.run_command[-4:] == ["corepack", "pnpm", "run", "start"]
+
+    # Caller-provided overrides are preserved via setdefault.
+    override_kwargs = _node_plan_kwargs(pnpm_repo)
+    override_kwargs["run_override"] = ["pnpm", "start"]
+    override_kwargs["environment"] = {"pnpm_config_verify_deps_before_run": "warn"}
+    overridden = _plan_source_process(pnpm_repo, **override_kwargs)
+    assert overridden.environment["pnpm_config_verify_deps_before_run"] == "warn"
+    assert overridden.environment["npm_config_verify_deps_before_run"] == "false"
+
+    # Non-pnpm (npm) projects do not receive pnpm-only env defaults.
+    npm_repo = tmp_path / "npm_repo"
+    npm_repo.mkdir()
+    (npm_repo / "package.json").write_text(json.dumps({"name": "npm-app"}))
+    (npm_repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n')
+    (npm_repo / "server.js").write_text(_NODE_CHAT_SERVER)
+    npm_process = _plan_source_process(npm_repo, **_node_plan_kwargs(npm_repo))
+    assert "pnpm_config_verify_deps_before_run" not in npm_process.environment
+    assert "npm_config_verify_deps_before_run" not in npm_process.environment
+
+
 def test_native_node_unpinned_yarn_berry_lock_is_refused(tmp_path: Path) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
@@ -16601,3 +16857,115 @@ def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() ->
     assert target_probe.path is None
     tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
     assert tools_probe.path == "/health"
+
+
+def test_author_bundle_v2_releases_default_model_provider_key_when_dspy_model_overridden(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from fi.alk.harness.source_schema.live import _resolve_control_process
+
+    source = tmp_path / "dspy-agent"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    contract = {
+        "modality": "chat",
+        "model": {
+            "setting": "DEFAULT_MODEL",
+            "name": "gpt-4-turbo-preview",
+            "provider": "openai",
+            "path": "agent.py",
+            "line": 1,
+        },
+        "runtime": {
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
+            "required_environment": {"agent": ["OPENAI_API_KEY"]},
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8080,
+                "path": "/chat",
+                "health_path": "/health",
+                "request_template": {"message": "{{new_message_content}}"},
+                "response_path": "reply",
+            },
+        },
+        "data_store": {"kind": "none"},
+        "tools": [],
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+
+    # With DEFAULT_MODEL + ANTHROPIC_API_KEY supplied, OPENAI_API_KEY is released and the bundle builds.
+    overridden_job = _job(
+        connector="auto",
+        with_secrets=True,
+        secret_aliases=("DEFAULT_MODEL", "ANTHROPIC_API_KEY"),
+    )
+    with caplog.at_level(logging.INFO, logger="fi.alk.harness.credentials"):
+        bundle = author_bundle_v2(
+            source=source,
+            job=overridden_job,
+            authoring=authoring,
+            output=tmp_path / "bundle-ok",
+        )
+    assert any(proc.name == "agent" for proc in bundle.processes)
+    assert (
+        "plan: OPENAI_API_KEY not required: DEFAULT_MODEL selects the model and ANTHROPIC_API_KEY is supplied"
+        in caplog.text
+    )
+
+    # source_schema.live._resolve_control_process threads contract_model identically.
+    control_proc = _resolve_control_process(source, overridden_job, contract)
+    assert control_proc.name == "agent"
+
+    # Without DEFAULT_MODEL, OPENAI_API_KEY remains required and raises target_runtime_configuration_missing.
+    missing_setting_job = _job(
+        connector="auto",
+        with_secrets=True,
+        secret_aliases=("ANTHROPIC_API_KEY",),
+    )
+    with pytest.raises(
+        BundleAuthorError, match="target_runtime_configuration_missing: agent:OPENAI_API_KEY"
+    ) as exc_info:
+        author_bundle_v2(
+            source=source,
+            job=missing_setting_job,
+            authoring=authoring,
+            output=tmp_path / "bundle-missing",
+        )
+    assert exc_info.value.reason_code == "target_runtime_configuration_missing"
+
+    # Malformed or absent contract_model stays strict and does not fail on type assumptions.
+    for bad_model in (None, "gpt-4-turbo-preview", {"setting": 1, "provider": None}):
+        with pytest.raises(
+            BundleAuthorError,
+            match="target_runtime_configuration_missing: agent:OPENAI_API_KEY",
+        ):
+            resolve_environment_plan(
+                source,
+                overridden_job,
+                contract_modality="chat",
+                contract_interface_kind="http",
+                contract_runtime=contract["runtime"],
+                contract_model=bad_model,
+            )
+
+    # A repo-declared default in alk.yaml does not count as customer-supplied; without the
+    # customer supplying DEFAULT_MODEL, OPENAI_API_KEY stays required.
+    (source / "alk.yaml").write_text(
+        "runtime:\n  environment:\n    DEFAULT_MODEL: gpt-4\n", encoding="utf-8"
+    )
+    with pytest.raises(
+        BundleAuthorError,
+        match="target_runtime_configuration_missing: agent:OPENAI_API_KEY",
+    ):
+        author_bundle_v2(
+            source=source,
+            job=missing_setting_job,
+            authoring=authoring,
+            output=tmp_path / "bundle-repo-default",
+        )

@@ -3603,6 +3603,24 @@ def test_failed_text_call_reports_partial_tokens_and_failure_domain() -> None:
     assert reporter.recorded[0]["outcome"] == "failed"
     assert reporter.recorded[0]["failure_domain"] == "simulator"
 
+    for code, domain in (
+        ("target_timeout", "agent"),
+        ("target_auth_failed", "agent"),
+        ("target_protocol_error", "agent"),
+        ("policy_protocol_error", "agent"),
+        ("simulator_stalled", "simulator"),
+        ("not_a_known_code", "infrastructure"),
+    ):
+        reporter.recorded.clear()
+        failure = CallAborted("call failed", code=code)
+        asyncio.run(record())
+        (one,) = reporter.recorded
+        assert (one["action"], one["outcome"], one["failure_domain"]) == (
+            "text_call",
+            "failed",
+            domain,
+        ), code
+
 
 def test_a_timed_out_call_with_a_real_conversation_is_graded_not_aborted(
     tmp_path: Path,
@@ -8453,3 +8471,34 @@ def test_uploaded_files_pairs_each_recording_attempt(tmp_path: Path) -> None:
         by_path[str(customer)],
         by_path[str(assistant)],
     }
+
+
+def test_build_spec_vapi_missing_target_id_raises_typed_call_aborted(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.hosted_scheduler import (
+        _CODE_DOMAIN,
+        _NOT_RUN_AGAIN,
+        FailureDomain,
+        _call_aborted_code,
+    )
+
+    with pytest.raises(CallAborted, match="vapi_target_id_unavailable") as exc_info:
+        cr._build_spec(
+            run_id="run-1",
+            room_name="room-1",
+            agent_name="refund-desk",
+            doc={"persona": {"name": "Polite caller"}},
+            livekit_url="wss://example.invalid",
+            call_timeout_seconds=30.0,
+            run_seconds=60.0,
+            recordings_root=tmp_path,
+            simulator_config={},
+            environ={},
+            connector="vapi",
+            provider_target_id="",
+        )
+    assert exc_info.value.code == "vapi_target_id_unavailable"
+    assert _call_aborted_code(exc_info.value) == "vapi_target_id_unavailable"
+    assert _CODE_DOMAIN["vapi_target_id_unavailable"] is FailureDomain.ENVIRONMENT
+    assert "vapi_target_id_unavailable" in _NOT_RUN_AGAIN

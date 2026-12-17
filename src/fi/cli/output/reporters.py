@@ -21,8 +21,9 @@ class ResultReporter:
             return
 
         # Count numeric scores (output that can be interpreted as a number)
+        completed = [r for r in results if r.poll_failure is None]
         scores = []
-        for r in results:
+        for r in completed:
             try:
                 scores.append(float(r.output))
             except (TypeError, ValueError):
@@ -33,6 +34,8 @@ class ResultReporter:
         table.add_column("value")
 
         table.add_row("Total metrics", str(total))
+        if total > len(completed):
+            table.add_row("Evaluation errors", str(total - len(completed)))
 
         if scores:
             avg = sum(scores) / len(scores)
