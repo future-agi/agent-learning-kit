@@ -50,7 +50,7 @@ from fi.simulate.agent.wrappers.http_stream import HTTPStreamSpec
 
 from ..providers.agent import _redact
 from ..providers.secret_shapes import credential_in, credential_named_arg_values_refusal
-from .observations import HttpObservation
+from .observations import HttpObservation, HttpStateSnapshotContract
 
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
@@ -1489,6 +1489,10 @@ class Runtime(BaseModel):
         default_factory=dict,
         max_length=32,
         description="Source-reviewed fixed HTTP read operations with bounded scalar parameters. Server read-only semantics require source evidence.",
+    )
+    observation_state: HttpStateSnapshotContract | None = Field(
+        default=None,
+        description="Optional provider-owned state snapshot and restore contract for native HTTP observations. When present, read-only observe() compares the provider state digest before and after each observation and restores on mismatch.",
     )
     workspaces: dict[str, str] = Field(
         default_factory=dict,
