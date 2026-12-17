@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -27,10 +28,12 @@ PLACEHOLDER_TARGET = "/etc/vertex/creds.json"
 def _clean_credential_environment(monkeypatch):
     for name in (
         "ALK_HOSTED_EXECUTION",
+        "ALK_RUNNER_CONTAINER",
         "ALK_RUNTIME_SECRET_FILE_NAMES",
         RUNTIME_CONFIGURATION_NAMES_ENV,
         GOOGLE,
         KEY,
+        "MY_CREDENTIALS",
     ):
         monkeypatch.delenv(name, raising=False)
     for name in list(os.environ):
@@ -334,3 +337,243 @@ def test_the_google_fallback_mounts_the_operators_file_on_a_local_run(
     arguments = _start(job, monkeypatch, config, overrides={GOOGLE: str(operators)})
 
     assert f"{operators.resolve()}:/run/harness-secrets/operators.json:ro" in arguments
+
+
+# A volume the job declares only counts when it is a host bind at an absolute path; a hosted job
+# never gets a mount for a name the platform did not approve, whatever it sets for that name.
+
+
+def _volume(kind: str, source: str, target: str) -> dict[str, Any]:
+    return {"volumes": [{"type": kind, "source": source, "target": target}]}
+
+
+def test_a_hosted_named_volume_cannot_name_a_file_of_the_worker(
+    job, outside, monkeypatch
+):
+    worker_file = _file(outside, "worker.key")
+    monkeypatch.chdir(outside)
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    # The job's own values reach the runtime value too, so naming the file there changes nothing.
+    _operator_value(monkeypatch, KEY, Path("worker.key"))
+
+    assert (
+        _mounts(job, {KEY: "/app/c"}, _volume("volume", worker_file.name, "/app/c"))
+        == []
+    )
+
+
+def test_a_hosted_bind_inside_the_job_is_not_mounted_for_an_unapproved_name(
+    job, monkeypatch
+):
+    mine = _file(job, "mine.key")
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+
+    assert _mounts(job, {KEY: "/app/c"}, _volume("bind", str(mine), "/app/c")) == []
+
+
+def test_a_hosted_bind_outside_the_job_is_not_mounted_whatever_the_job_sets(
+    job, outside, monkeypatch
+):
+    stray = _file(outside, "stray.key")
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    _operator_value(monkeypatch, KEY, stray)
+
+    assert _mounts(job, {KEY: "/app/c"}, _volume("bind", str(stray), "/app/c")) == []
+
+
+def test_a_hosted_job_cannot_name_a_host_file_through_its_own_value(
+    job, outside, monkeypatch
+):
+    stray = _file(outside, "stray.key")
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    _operator_value(monkeypatch, KEY, stray)
+
+    assert _mounts(job, {KEY: str(stray)}) == []
+
+
+def test_a_named_volume_is_not_a_file_of_the_working_folder(job, outside, monkeypatch):
+    _file(outside, "data")
+    monkeypatch.chdir(outside)
+
+    assert (
+        _mounts(job, {KEY: "/app/data"}, _volume("volume", "data", "/app/data")) == []
+    )
+
+
+def test_a_relative_operator_value_does_not_authorise_a_file_of_the_working_folder(
+    job, outside, monkeypatch
+):
+    config = _file(outside, "config.json")
+    monkeypatch.chdir(outside)
+    monkeypatch.setenv(f"ALK_RUNTIME_VALUE_{KEY}", "config.json")
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: str(config)})
+
+
+def test_a_bind_outside_the_job_is_refused_for_a_declared_volume(job, outside):
+    stray = _file(outside, "stray.key")
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: "/app/c"}, _volume("bind", str(stray), "/app/c"))
+
+
+def test_a_declared_bind_that_is_a_link_out_of_the_job_is_refused(job, outside):
+    stray = _file(outside, "stray.key")
+    link = job / "link.key"
+    link.symlink_to(stray)
+
+    with pytest.raises(provisioning.ProvisionError, match=KEY):
+        _mounts(job, {KEY: "/app/c"}, _volume("bind", str(link), "/app/c"))
+
+
+def test_a_declared_bind_inside_the_job_is_mounted_where_the_job_put_it(job):
+    mine = _file(job, "mine.key")
+
+    assert _mounts(job, {KEY: "/app/c"}, _volume("bind", str(mine), "/app/c")) == [
+        (KEY, mine.resolve(), "/app/c")
+    ]
+
+
+# Two files never share one destination.
+
+
+def test_a_job_file_named_like_the_platforms_gets_a_destination_of_its_own(
+    job, outside, monkeypatch
+):
+    theirs = _file(job, "key.pem")
+    platform = _file(outside, "key.pem")
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", KEY)
+    _operator_value(monkeypatch, KEY, platform)
+
+    # The job's variable comes first, so a first-come order would give it the platform's name.
+    mounts = _mounts(job, {"MY_CREDENTIALS": str(theirs), KEY: "x"})
+
+    targets = {name: target for name, _source, target in mounts}
+    assert targets[KEY] == "/run/harness-secrets/key.pem"
+    assert targets["MY_CREDENTIALS"] != targets[KEY]
+    assert targets["MY_CREDENTIALS"].startswith("/run/harness-secrets/")
+
+
+def test_two_job_files_with_one_name_get_two_destinations(job):
+    first = _file(job, "key.pem")
+    other = job / "other"
+    other.mkdir()
+    second = _file(other, "key.pem", "other\n")
+
+    mounts = _mounts(job, {"A_KEY_FILE": str(first), "B_KEY_FILE": str(second)})
+
+    targets = [target for _name, _source, target in mounts]
+    assert len(set(targets)) == 2
+    assert targets[0] == "/run/harness-secrets/key.pem"
+
+
+def test_a_declared_destination_the_platforms_file_already_holds_is_refused(
+    job, outside, monkeypatch
+):
+    mine = _file(job, "mine.key")
+    platform = _file(outside, "key.pem")
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", KEY)
+    _operator_value(monkeypatch, KEY, platform)
+    taken = "/run/harness-secrets/key.pem"
+
+    with pytest.raises(provisioning.ProvisionError, match="MY_CREDENTIALS"):
+        _mounts(
+            job,
+            {KEY: "x", "MY_CREDENTIALS": taken},
+            _volume("bind", str(mine), taken),
+        )
+
+
+# A file name that cannot be a mount argument is refused cleanly, never passed to Docker.
+
+
+@pytest.mark.parametrize("name", ["a:rw.key", "a\nb.key"])
+def test_a_file_name_that_cannot_be_a_mount_argument_is_refused_without_the_path(
+    job, name
+):
+    odd = _file(job, name)
+
+    with pytest.raises(provisioning.ProvisionError) as refused:
+        _mounts(job, {KEY: str(odd)})
+
+    assert KEY in str(refused.value)
+    assert name not in str(refused.value)
+
+
+def test_a_value_with_a_null_byte_is_not_a_host_file(job):
+    assert _mounts(job, {KEY: str(job / "a\x00b")}) == []
+    assert _mounts(job, {KEY: "/app/c"}, _volume("bind", "/a\x00b", "/app/c")) == []
+
+
+def test_a_path_is_resolved_once_with_the_link_check(job, outside, monkeypatch):
+    # A second walk of the path after the check is a window for a link to change.
+    real = _file(job, "real.key")
+    link = job / "link.key"
+    link.symlink_to(real)
+
+    def walked(_self, *_args, **_kwargs):
+        raise AssertionError("the path was walked a second time")
+
+    monkeypatch.setattr(Path, "resolve", walked)
+
+    [(_name, source, _target)] = _mounts(job, {KEY: str(link)})
+    assert source == Path(os.path.realpath(real))
+
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", GOOGLE)
+    _operator_value(monkeypatch, GOOGLE, _google_file(outside, "platform.json"))
+    [(_name, source, _target)] = _mounts(job, {GOOGLE: "x"})
+    assert source.name == "platform.json"
+
+
+# A refused credential creates no trace volume on a runner that keeps its files in named volumes.
+
+
+def _start_on_a_named_volume_runner(job: Path, monkeypatch, config: dict):
+    provisioning.ProvisionedEnvironment(
+        source=str(job),
+        compose_file=str(job / "compose.json"),
+        project="credential-mounts",
+        runtime_services=["agent-runtime"],
+        running=True,
+    ).save(job)
+    monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+    mounts = [{"Type": "volume", "Name": "jobs", "Destination": str(job.resolve())}]
+    docker_calls: list[tuple[str, ...]] = []
+    ran: list[tuple[str, ...]] = []
+
+    def docker(*arguments, **_kwargs):
+        docker_calls.append(arguments)
+        if "{{json .Mounts}}" in arguments:
+            return json.dumps(mounts)
+        return "running" if arguments[:1] == ("inspect",) else ""
+
+    def run(_environment, *arguments, **_kwargs):
+        if "run" in arguments:
+            ran.append(arguments)
+        return ""
+
+    monkeypatch.setattr(
+        provisioning, "_config", lambda _environment, process_overrides=None: config
+    )
+    monkeypatch.setattr(provisioning, "_run", run)
+    monkeypatch.setattr(provisioning, "_docker", docker)
+    try:
+        provisioning.start_runtime(job, trace_path=job / "t.jsonl")
+    except provisioning.ProvisionError as refused:
+        return docker_calls, ran, refused
+    return docker_calls, ran, None
+
+
+def test_a_credential_the_job_may_not_mount_creates_no_trace_volume(
+    job, outside, monkeypatch
+):
+    stray = _file(outside, "stray.key")
+    config = {"services": {"agent-runtime": {"environment": {KEY: str(stray)}}}}
+
+    calls, ran, refused = _start_on_a_named_volume_runner(job, monkeypatch, config)
+
+    assert refused is not None and KEY in str(refused)
+    assert ran == []
+    assert [call for call in calls if call[:2] == ("volume", "create")] == []
