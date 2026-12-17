@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 import posixpath
 import re
@@ -14,6 +15,8 @@ import socket
 import stat
 from collections.abc import Sequence
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Added by ``_config`` to the render it returns: the ``env_file`` paths of each service, read
 # from a render that does not resolve them. Not a Compose key; it never reaches ``compose run``.
@@ -363,8 +366,8 @@ def _covers(outer: str, inner: str) -> bool:
 
 def _runner_mounts() -> list[dict[str, Any]] | None:
     """The mounts of the container the harness runs in, asked of Docker now; None when the answer
-    cannot be had or read."""
-    from .provision import _docker
+    cannot be had or read, with the category logged."""
+    from .provision import ProvisionError, _docker
 
     configured = os.environ.get("ALK_RUNNER_CONTAINER", "").strip()
     runner = socket.gethostname() if configured == "self" else configured
@@ -372,9 +375,21 @@ def _runner_mounts() -> list[dict[str, Any]] | None:
         mounts = json.loads(
             _docker("inspect", "--format", "{{json .Mounts}}", runner, timeout=30)
         )
-    except Exception:
+    except (ProvisionError, ValueError) as exc:
+        category = (
+            "docker inspect failed"
+            if isinstance(exc, ProvisionError)
+            else "answer not readable"
+        )
+        logger.warning(
+            "runner container mounts not read (%s); check ALK_RUNNER_CONTAINER", category
+        )
         return None
     if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
+        logger.warning(
+            "runner container mounts not read (answer not readable); "
+            "check ALK_RUNNER_CONTAINER"
+        )
         return None
     return mounts
 
@@ -398,14 +413,17 @@ def _shown_on_docker_host(path: str, mounts: list[dict[str, Any]]) -> bool:
     return str(mount.get("Type") or "") == "bind" and source == destination
 
 
-def _folders_shown_on_docker_host(roots: tuple[str, ...]) -> bool:
+def _folders_shown_on_docker_host(roots: tuple[str, ...]) -> bool | None:
     """Docker reads a bind's source on its own host. Outside a runner container that is the path
     this module checked; inside one, each of the job's folders, as given and as resolved, must be
-    shown to sit at the same path there. Asked each time, never stored."""
+    shown to sit at the same path there. Asked each time, never stored. None when the runner's
+    mounts cannot be read, which is not the same as a folder that is not shown."""
     if not os.environ.get("ALK_RUNNER_CONTAINER", "").strip():
         return True
     mounts = _runner_mounts()
-    if mounts is None or not roots:
+    if mounts is None:
+        return None
+    if not roots:
         return False
     return all(
         _shown_on_docker_host(path, mounts)
@@ -796,12 +814,19 @@ def _validate_compose_security(
     else:
         roots = tuple(os.fspath(item) for item in source)
     root = roots[0] if roots else None
-    shown: list[bool] = []
+    shown: list[bool | None] = []
 
-    def on_docker_host() -> bool:
+    def not_on_docker_host(label: str) -> str | None:
         if not shown:
             shown.append(_folders_shown_on_docker_host(roots))
-        return shown[0]
+        if shown[0] is None:
+            return (
+                f"{label} not checked: the runner container could not be inspected "
+                "(check ALK_RUNNER_CONTAINER)"
+            )
+        if shown[0] is False:
+            return f"{label} not shown at the same path on the Docker host"
+        return None
 
     for name, service in services.items():
         if service.get("privileged"):
@@ -863,13 +888,9 @@ def _validate_compose_security(
                 for entry in entries
             ):
                 violations.append(f"{name}: {key}")
-            elif (
-                any(_names_a_file(entry, config.get(key)) for entry in entries)
-                and not on_docker_host()
-            ):
-                violations.append(
-                    f"{name}: {key} file not shown at the same path on the Docker host"
-                )
+            elif any(_names_a_file(entry, config.get(key)) for entry in entries):
+                if refusal := not_on_docker_host(f"{name}: {key} file"):
+                    violations.append(refusal)
         if service.get("devices"):
             violations.append(f"{name}: host devices")
         # Hardening only: ``seccomp=unconfined``, ``apparmor=unconfined`` or ``label=disable``
@@ -925,14 +946,9 @@ def _validate_compose_security(
             source_path = _host_path(volume)
             if source_path is not None and not _may_bind(source_path, roots):
                 violations.append(f"{name}: mount outside the project")
-            elif (
-                source_path is not None
-                and source_path != "/dev/null"
-                and not on_docker_host()
-            ):
-                violations.append(
-                    f"{name}: bind not shown at the same path on the Docker host"
-                )
+            elif source_path is not None and source_path != "/dev/null":
+                if refusal := not_on_docker_host(f"{name}: bind"):
+                    violations.append(refusal)
             if _mounts_kernel_folder(volume, root):
                 violations.append(f"{name}: /proc or /sys mount")
             if _mounts_docker_socket(volume, root):

@@ -3448,7 +3448,13 @@ def _credential_volume(source: Path | str, target: str) -> list[str]:
     harness runs in a container, Docker reads the source on its own host, so the file's folder
     must be shown at the same path there."""
     folder = os.path.dirname(os.path.abspath(os.fspath(source)))
-    if not _folders_shown_on_docker_host((folder,)):
+    shown = _folders_shown_on_docker_host((folder,))
+    if shown is None:
+        raise ProvisionError(
+            "a credential file the harness mounts could not be placed: the runner container "
+            "could not be inspected (check ALK_RUNNER_CONTAINER)"
+        )
+    if not shown:
         raise ProvisionError(
             "a credential file the harness mounts is not at the same path on the Docker host"
         )
