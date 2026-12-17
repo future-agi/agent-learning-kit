@@ -707,7 +707,8 @@ def test_a_declared_source_that_cannot_be_expanded_is_not_a_host_file(job, raw):
     assert _mounts(job, {KEY: "/app/c"}, _volume("bind", raw, "/app/c")) == []
 
 
-@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+# An environment value cannot hold a null byte, so only the unknown user can reach this.
+@pytest.mark.parametrize("raw", ["~no_such_user_ks199/c"])
 def test_an_operator_value_that_cannot_be_expanded_authorises_nothing(
     job, outside, monkeypatch, raw
 ):
@@ -718,7 +719,8 @@ def test_an_operator_value_that_cannot_be_expanded_authorises_nothing(
         _mounts(job, {KEY: str(stray)})
 
 
-@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+# An environment value cannot hold a null byte, so only the unknown user can reach this.
+@pytest.mark.parametrize("raw", ["~no_such_user_ks199/c"])
 def test_an_approved_name_whose_platform_value_cannot_be_expanded_is_refused(
     job, monkeypatch, raw
 ):
@@ -729,7 +731,8 @@ def test_an_approved_name_whose_platform_value_cannot_be_expanded_is_refused(
         _mounts(job, {KEY: "x"})
 
 
-@pytest.mark.parametrize("raw", ["~a\x00b/c", "~no_such_user_ks199/c"])
+# An environment value cannot hold a null byte, so only the unknown user can reach this.
+@pytest.mark.parametrize("raw", ["~no_such_user_ks199/c"])
 def test_the_google_fallback_with_a_value_that_cannot_be_expanded_is_refused(
     job, monkeypatch, raw
 ):
