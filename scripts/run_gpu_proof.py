@@ -141,7 +141,10 @@ class WallClockBudget:
         return self.elapsed_seconds >= self.max_wall_minutes * 60.0
 
 
-def _git_head_commit() -> str:
+def _git_head_commit(*, explicit: str = "") -> str:
+    candidate = (explicit or os.environ.get("ALK_GIT_COMMIT") or "").strip()
+    if candidate:
+        return candidate
     try:
         proc = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
@@ -155,6 +158,76 @@ def _git_head_commit() -> str:
     except Exception:  # noqa: BLE001
         pass
     return ""
+
+
+def _resolve_card_provenance(
+    args: argparse.Namespace,
+    *,
+    bundle_id: str,
+    fallback_env_digest: str = "",
+    fallback_suite_digest: str = "",
+) -> dict[str, str]:
+    """Resolve and validate Eval Card provenance fields.
+
+    For real (non-dry-run) proofs, fail closed when ``alk_commit``,
+    ``environment_digest``, or ``suite_digest`` cannot be established so no
+    unprovenanced Eval Card can ever be emitted silently.
+    """
+    alk_commit = _git_head_commit(explicit=getattr(args, "alk_commit", "") or "")
+    platform_commit = (
+        getattr(args, "platform_commit", "") or os.environ.get("PLATFORM_GIT_COMMIT") or ""
+    ).strip()
+    template_reference = (
+        getattr(args, "template_reference", "")
+        or os.environ.get("ALK_TEMPLATE_REFERENCE")
+        or ""
+    ).strip()
+    env_digest = (
+        getattr(args, "environment_digest", "")
+        or os.environ.get("ALK_ENVIRONMENT_DIGEST")
+        or fallback_env_digest
+        or ""
+    ).strip()
+    suite_digest = (
+        getattr(args, "suite_digest", "")
+        or os.environ.get("ALK_SUITE_DIGEST")
+        or fallback_suite_digest
+        or ""
+    ).strip()
+
+    manifest_path = getattr(args, "catalog_manifest", None)
+    if manifest_path:
+        raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        for entry in raw.get("bundles", []):
+            if (entry.get("name") or entry.get("bundle_id")) == bundle_id:
+                env_digest = env_digest or str(entry.get("environment_digest") or "").strip()
+                suite_digest = suite_digest or str(entry.get("suite_digest") or "").strip()
+                break
+
+    if not getattr(args, "dry_run", False):
+        missing = [
+            name
+            for name, value in (
+                ("alk_commit", alk_commit),
+                ("environment_digest", env_digest),
+                ("suite_digest", suite_digest),
+            )
+            if not value
+        ]
+        if missing:
+            raise ValueError(
+                f"Non-dry-run GPU proof refuses to emit an unprovenanced eval card; "
+                f"missing required provenance fields: {', '.join(missing)}. "
+                f"Pass --alk-commit / --catalog-manifest (or --environment-digest / --suite-digest)."
+            )
+
+    return {
+        "alk_commit": alk_commit,
+        "platform_commit": platform_commit,
+        "template_reference": template_reference,
+        "environment_digest": env_digest,
+        "suite_digest": suite_digest,
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -973,6 +1046,12 @@ def _run_retro_proof(args: argparse.Namespace, budget: WallClockBudget) -> dict[
             baseline_eps, model_name=f"{args.model} (baseline)", planned=len(heldout_ids)
         )
         ckpt_sha = _adapter_checkpoint_sha256(final_adapter_dir)
+        prov = _resolve_card_provenance(
+            args,
+            bundle_id="retro_env",
+            fallback_env_digest=env_digest,
+            fallback_suite_digest=suite_digest,
+        )
         eval_card = build_eval_card(
             env="retro_env@v1",
             version="1.0",
@@ -989,9 +1068,11 @@ def _run_retro_proof(args: argparse.Namespace, budget: WallClockBudget) -> dict[
             episodes=final_eps,
             model_name=f"{args.model}+qlora-sft-grpo",
             planned=len(heldout_ids),
-            alk_commit=_git_head_commit(),
-            environment_digest=env_digest,
-            suite_digest=suite_digest,
+            alk_commit=prov["alk_commit"],
+            platform_commit=prov["platform_commit"],
+            template_reference=prov["template_reference"],
+            environment_digest=prov["environment_digest"],
+            suite_digest=prov["suite_digest"],
             reward_definition="retro_route_score in [0,1]; pass iff valid_routes>0 and score>=0.5",
             checkpoint_sha256=ckpt_sha,
             verifier_id="retro_route.v1",
@@ -1633,6 +1714,7 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
         baseline_eps, model_name=f"{args.model} (baseline)", planned=len(test_rows)
     )
     ckpt_sha = _adapter_checkpoint_sha256(final_adapter_dir)
+    prov = _resolve_card_provenance(args, bundle_id="fleurs_asr")
     eval_card = build_eval_card(
         env="fleurs_asr@v1:kn_in",
         version="1.0",
@@ -1645,7 +1727,11 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
         episodes=final_eps,
         model_name=f"{args.model}+qlora-grpo",
         planned=len(test_rows),
-        alk_commit=_git_head_commit(),
+        alk_commit=prov["alk_commit"],
+        platform_commit=prov["platform_commit"],
+        template_reference=prov["template_reference"],
+        environment_digest=prov["environment_digest"],
+        suite_digest=prov["suite_digest"],
         reward_definition="0.8 * max(0, 1 - cer) + 0.2 * exact (error_unit=cer)",
         checkpoint_sha256=ckpt_sha,
         verifier_id="fleurs_asr.v1",
@@ -1788,6 +1874,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable 4-bit NF4 QLoRA (4-bit NF4 is ON by default for single-L4 24GB safety).",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--alk-commit", default="", help="Explicit ALK git commit SHA for Eval Card provenance.")
+    parser.add_argument("--platform-commit", default="", help="Explicit Platform git commit SHA for Eval Card provenance.")
+    parser.add_argument("--template-reference", default="", help="Hosted template image digest reference.")
+    parser.add_argument("--environment-digest", default="", help="Sealed environment_digest override.")
+    parser.add_argument("--suite-digest", default="", help="Sealed suite_digest override.")
+    parser.add_argument(
+        "--catalog-manifest",
+        default=None,
+        help="Optional catalog_manifest.json path to auto-populate sealed environment/suite digests.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",

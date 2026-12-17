@@ -671,3 +671,51 @@ def test_gpu_proof_spot_resume_and_disjoint_split_enforcement(tmp_path: Path) ->
     assert rc2 == 0
     base_after = (out_dir / "baseline_episodes.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(base_after) == len(base_before)
+
+
+def test_gpu_proof_provenance_fails_closed_for_live_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_script_module(PROOF_SCRIPT, "alk_run_gpu_proof_prov")
+    monkeypatch.delenv("ALK_GIT_COMMIT", raising=False)
+    monkeypatch.delenv("ALK_ENVIRONMENT_DIGEST", raising=False)
+    monkeypatch.delenv("ALK_SUITE_DIGEST", raising=False)
+    monkeypatch.setattr(mod, "_git_head_commit", lambda *, explicit="": explicit.strip())
+
+    args = mod.build_arg_parser().parse_args(["--proof", "fleurs_kn"])
+    with pytest.raises(ValueError, match="unprovenanced eval card"):
+        mod._resolve_card_provenance(args, bundle_id="fleurs_asr")
+
+    manifest = tmp_path / "catalog_manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "bundles": [
+                    {
+                        "name": "fleurs_asr",
+                        "environment_digest": "sha256:env123",
+                        "suite_digest": "sha256:suite456",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    args_ok = mod.build_arg_parser().parse_args(
+        [
+            "--proof",
+            "fleurs_kn",
+            "--alk-commit",
+            "42bf0f6460c5aa16e20e87983b5e9aa114faf23f",
+            "--platform-commit",
+            "40327ff9e264cee346be5fa3e727ff95548f2e2a",
+            "--template-reference",
+            "alk-hosted@sha256:5aca31d3",
+            "--catalog-manifest",
+            str(manifest),
+        ]
+    )
+    prov = mod._resolve_card_provenance(args_ok, bundle_id="fleurs_asr")
+    assert prov["alk_commit"] == "42bf0f6460c5aa16e20e87983b5e9aa114faf23f"
+    assert prov["environment_digest"] == "sha256:env123"
+    assert prov["suite_digest"] == "sha256:suite456"
