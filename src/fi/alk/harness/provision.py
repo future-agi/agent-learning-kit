@@ -578,7 +578,9 @@ def _run(
     process listings expose them. ``teardown`` tears the project down by name with no file at all:
     nothing is parsed, so nothing is interpolated and no job value is needed. ``config_text``
     is a render already checked by ``_validate_compose_security``; Compose reads it from stdin
-    instead of reading the project's files again.
+    instead of reading the project's files again, so a change the job makes after the check
+    cannot reach Compose unchecked. Callers parse stdout (JSON, a port, container ids), so stderr
+    is kept for error messages only: a warning on it would break the parse.
     """
     if teardown:
         values: dict[str, str] = {}
@@ -633,14 +635,11 @@ def _run(
             descriptor, job_file = tempfile.mkstemp(dir=job_directory)
             _write_env_file(descriptor, values)
             if config_text is not None:
-                # Run exactly the rendering that was validated. Reading the files again would let
-                # a change made after the check, by the job itself, reach Compose unchecked.
                 files = ["--project-directory", environment.source, "--file", "-"]
             else:
                 files = ["--file", environment.compose_file]
                 if environment.compose_override_file:
                     files.extend(("--file", environment.compose_override_file))
-            # Files the kit wrote itself, never the job, so they are not part of the check.
             for path in extra_files:
                 files.extend(("--file", path))
             # Giving Compose an explicit --env-file stops it reading the repository's ``.env`` by
@@ -698,9 +697,6 @@ def _run(
             raise ProvisionError(
                 f"{' '.join(command)} failed ({completed.returncode}): {shown}"
             )
-        # Callers parse what Compose prints (JSON, a port, container ids). A warning on stderr
-        # (an obsolete ``version`` key) follows the data and would break that parse, so stderr is
-        # kept for the error messages above only.
         return (completed.stdout or "").strip()
     finally:
         for directory in (job_directory, teardown_directory):
@@ -803,9 +799,15 @@ def _config(
     environment: ProvisionedEnvironment,
     process_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Compose's render of the job, with what the security check needs added to it.
+
+    Opt-in profiles are included so the agent's service is found, and ``process_overrides`` are
+    the ones a later ``compose run`` will use, so the file is rendered as it will run. The render
+    reads every ``env_file`` into ``environment`` and drops the key, so a second render with
+    ``--no-env-resolution --no-interpolate`` keeps the paths; they are put under harness keys that
+    never reach ``compose run`` and are replaced here, never taken from the submitted file.
+    """
     # Include opt-in profiles while inspecting. They are not started as infrastructure, but the
-    # harness must still discover which service is the submitted agent runtime. Pass the same
-    # ``process_overrides`` a later ``compose run`` will use to render the file as it will run.
     rendered = _run(
         environment,
         "--profile",
@@ -824,14 +826,6 @@ def _config(
         ) from exc
     if not isinstance(value, dict) or not isinstance(value.get("services"), dict):
         raise ProvisionError("Docker Compose configuration has no services")
-    # The render above reads every ``env_file`` into ``environment`` and drops the key, so the
-    # check could not see which file was read. Render once more with the files left as paths and
-    # keep only those. ``--no-env-resolution`` alone does not do this on Compose v2.40 (the files
-    # are still read), but together with ``--no-interpolate`` the key survives, merged across
-    # ``include`` and ``extends`` and made absolute. Without interpolation a path with a variable
-    # stays literal, so the check refuses it. The resolved render stays the one that runs, so
-    # the job's own files still reach its container; this key is replaced here, never taken from
-    # the submitted file.
     unresolved = _run(
         environment,
         "--profile",
@@ -860,7 +854,6 @@ def _config(
     }
     read: set[str] = set()
     refused: set[str] = set()
-    # Compose folds ``label_file`` into ``labels`` in the resolved render; this one keeps the paths.
     roots = _source_roots(environment)
     for name, service in paths["services"].items():
         listed = service.get("label_file") if isinstance(service, dict) else None
@@ -891,7 +884,6 @@ def _construct_tagged(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> 
 
 
 _TagLoader.add_multi_constructor("!", _construct_tagged)
-# Compose reads ``on`` and ``yes`` as names, where YAML 1.1 would make them booleans.
 _TagLoader.yaml_implicit_resolvers = {
     first: [item for item in resolvers if item[0] != "tag:yaml.org,2002:bool"]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
@@ -928,19 +920,14 @@ def _declared_env_file_services(
             try:
                 text = Path(path).read_text(encoding="utf-8")
             except UnicodeDecodeError:
-                # Compose reads a file saved as UTF-16 with a byte-order mark; this reads UTF-8
-                # only, so what such a file names is not known and the job is refused.
                 refused.add("Compose file is not readable text")
                 return []
             except (FileNotFoundError, NotADirectoryError):
                 return []
             except (OSError, ValueError):
-                # Compose got past this file, so a failure here is not "it is not there".
                 refused.add("Compose file could not be read")
                 return []
             if text.startswith("\ufeff\ufeff"):
-                # Compose drops two leading marks and the reader below one, so the first key of
-                # such a file is another name there and what it names goes unchecked.
                 refused.add("Compose file is not readable text")
                 return []
             try:
@@ -1002,7 +989,6 @@ def _declared_env_file_services(
         """``folder`` is where Compose reads this file's relative paths from, which is not
         always the file's own folder."""
         path = os.path.normpath(path)
-        # Both are normalised, or files that name each other would look new on every lap.
         folder = os.path.normpath(folder)
         if (path, folder) in seen:
             return
@@ -1051,8 +1037,6 @@ def _declared_env_file_services(
     for name in (environment.compose_file, environment.compose_override_file):
         if name:
             walk(os.path.join(environment.source, name), compose_folder)
-    # The harness's own override drops a dotenv the upload does not carry, so Compose reads none
-    # for that service. Only this file's reset counts, not one in a submitted file.
     if environment.compose_override_file:
         override = os.path.normpath(
             os.path.join(environment.source, environment.compose_override_file)
@@ -1205,8 +1189,6 @@ def _write_port_override(
     if not services and not reset_env_files:
         return
     lines = ["services:"]
-    # One entry per service: a service with both a missing env file and published ports would
-    # otherwise appear twice, which is not a valid mapping.
     by_name = {name: (ports, fixed) for name, ports, fixed in services}
     for name in sorted({*reset_env_files, *by_name}):
         ports, fixed_container_name = by_name.get(name, ([], False))
@@ -2773,8 +2755,6 @@ def reset(destination: str | Path) -> ProvisionedEnvironment:
         teardown=True,
     )
     started = time.monotonic()
-    # After ``down`` no job container is alive, so nothing can change the files between this
-    # check and the ``up`` below. Validate before starting anything.
     config = _config(environment)
     _validate_compose_security(
         config, source=_source_roots(environment), project=environment.project
@@ -3199,16 +3179,10 @@ def start_runtime(
         for name, value in injected.items()
         if runtime_only.get(name) != value
     }
-    # ``injected`` is applied only here, so the file validated at provision time was rendered
-    # without it. A value such as ``${HARNESS_MODE:+container:x}`` could pass that check and
-    # change meaning now; validate the file as ``compose run`` will render it, then run that
-    # same rendering instead of letting Compose read the files a second time.
     validated = _config(environment, process_overrides=process_overrides)
     _validate_compose_security(
         validated, source=_source_roots(environment), project=environment.project
     )
-    # The kit's own settings override is added after the check: it only gives the agent's
-    # service an ``env_file``, and ``config`` would print the values it holds.
     agent_settings = _agent_settings_override(environment, service)
     try:
         if trace_volume:
@@ -3218,7 +3192,6 @@ def start_runtime(
             *arguments,
             timeout=900,
             process_overrides=process_overrides,
-            # The env_file paths were for the check only; the job runs the resolved render as it was.
             config_text=json.dumps(
                 {
                     key: item
@@ -3376,7 +3349,6 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
         and str(mount.get("Destination") or "").startswith("/")
         and _covers(str(Path(str(mount["Destination"]))), str(trace.parent))
     ]
-    # The deepest mount over the folder is the one the runner writes through.
     for destination, mount in sorted(covering, key=lambda item: -len(str(item[0])))[:1]:
         relative = trace.parent.relative_to(destination)
         kind = str(mount.get("Type") or "")
@@ -3390,8 +3362,6 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
         if kind == "bind" and mount.get("Source"):
             source = Path(str(mount["Source"])) / relative
             return ["--volume", f"{source}:/run/harness-trace"], ""
-    # No runner mount places the folder on the Docker host, which could read the path as another
-    # folder. The trace is optional: leave it out and keep the backend proxy as the evidence.
     logger.info("tool trace not mounted: the runner's mounts do not place its folder")
     return [], ""
 

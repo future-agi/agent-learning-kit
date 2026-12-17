@@ -1090,7 +1090,6 @@ def _network_mode_depends_on_injected_harness_mode(tmp_path: Path, monkeypatch):
     def run(_environment, *arguments, **kwargs):
         calls.append(arguments)
         if "config" in arguments:
-            # Stands in for ``network_mode: "${HARNESS_MODE:+container:x}"``.
             overrides = kwargs.get("process_overrides") or {}
             service: dict[str, object] = {"environment": {}}
             if overrides.get("HARNESS_MODE"):
@@ -1150,13 +1149,11 @@ def test_start_runtime_refuses_a_file_that_only_reaches_out_with_injected_values
 ) -> None:
     calls = _network_mode_depends_on_injected_harness_mode(tmp_path, monkeypatch)
 
-    # Rendered without the injected variables, the file is clean ...
     environment = provisioning.ProvisionedEnvironment.load(tmp_path)
     clean = provisioning._config(environment)
     provisioning._validate_compose_security(clean)
     assert "network_mode" not in clean["services"]["agent-runtime"]
 
-    # ... and start_runtime renders it again with them, finds container:x, and never runs it.
     calls.clear()
     with pytest.raises(
         provisioning.ProvisionError, match="network_mode outside the project"
@@ -1203,8 +1200,6 @@ def test_start_runtime_runs_the_config_it_validated(
             if "-" in command:
                 stdout = kwargs.get("input") or ""
             else:
-                # start_runtime renders twice before it runs, and each render reads the file twice
-                # (resolved, then without env_file resolution); the file is swapped after.
                 file_reads += 1
                 stdout = json.dumps(clean if file_reads <= 4 else swapped)
         elif "run" in command:
@@ -1235,7 +1230,6 @@ def test_start_runtime_validates_with_exactly_the_overrides_compose_run_gets(
     )
     environment.save(tmp_path)
     monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
-    # No runner container: the trace mount then needs no Docker.
     monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
     calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
 
@@ -1264,8 +1258,6 @@ def test_start_runtime_validates_with_exactly_the_overrides_compose_run_gets(
     configs = [overrides for arguments, overrides in calls if "config" in arguments]
     runs = [overrides for arguments, overrides in calls if "run" in arguments]
     assert len(runs) == 1
-    # Every variable ``compose run`` gets is present when the file is checked, including the
-    # ones added late (trace and credential keys).
     assert "HARNESS_TOOL_TRACE" in runs[0]
     assert configs[-1] == runs[0]
 
@@ -1274,7 +1266,6 @@ def test_start_runtime_runs_when_the_file_is_clean_with_injected_values(
     tmp_path: Path, monkeypatch
 ) -> None:
     calls = _network_mode_depends_on_injected_harness_mode(tmp_path, monkeypatch)
-    # Same file, but rendered clean even with the injected values.
     original = provisioning._run
 
     def run(environment, *arguments, **kwargs):
@@ -3357,7 +3348,10 @@ def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_inse
     assert "FI_BASE_URL" not in seen_without_customer
 
 
-_CLEAN_RENDER = {"name": "trace-volume", "services": {"agent-runtime": {"environment": {}}}}
+_CLEAN_RENDER = {
+    "name": "trace-volume",
+    "services": {"agent-runtime": {"environment": {}}},
+}
 
 
 def _start_on_a_named_volume_runner(
@@ -3367,6 +3361,7 @@ def _start_on_a_named_volume_runner(
     render: dict | None = None,
     run_error: Exception | None = None,
     status: str = "running",
+    configuration_names: list[str] | None = None,
 ) -> tuple[list[tuple[str, ...]], Exception | None]:
     provisioning.ProvisionedEnvironment(
         source=str(tmp_path),
@@ -3374,6 +3369,7 @@ def _start_on_a_named_volume_runner(
         project="trace-volume",
         runtime_services=["agent-runtime"],
         running=True,
+        runtime_configuration_names=configuration_names or [],
     ).save(tmp_path)
     monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
     monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
@@ -3421,15 +3417,32 @@ def test_a_start_the_check_refuses_creates_no_trace_volume(
     assert _trace_volumes(calls, "create") == set()
 
 
-def test_a_credential_the_runner_cannot_place_creates_no_trace_volume(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("path", ["declared", "approved", "google"])
+def test_a_credential_the_runner_cannot_place_is_refused_before_any_volume(
+    tmp_path: Path, monkeypatch, path: str
 ) -> None:
-    credential = tmp_path / "credential.txt"
-    credential.write_text("canary\n")
-    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", "MY_CREDENTIAL")
-    monkeypatch.setenv("ALK_RUNTIME_VALUE_MY_CREDENTIAL", str(credential))
+    credential = tmp_path / "credential.json"
+    credential.write_text('{"canary": true}\n')
+    render = _CLEAN_RENDER
+    names = None
+    if path == "declared":
+        render = {
+            "services": {
+                "agent-runtime": {"environment": {"MY_CREDENTIAL": str(credential)}}
+            }
+        }
+    elif path == "approved":
+        monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", "MY_CREDENTIAL")
+        monkeypatch.setenv("ALK_RUNTIME_VALUE_MY_CREDENTIAL", str(credential))
+    else:
+        monkeypatch.setenv(
+            "ALK_RUNTIME_VALUE_GOOGLE_APPLICATION_CREDENTIALS", str(credential)
+        )
+        names = ["GOOGLE_APPLICATION_CREDENTIALS"]
 
-    calls, refused = _start_on_a_named_volume_runner(tmp_path, monkeypatch)
+    calls, refused = _start_on_a_named_volume_runner(
+        tmp_path, monkeypatch, render=render, configuration_names=names
+    )
 
     assert refused is not None and "same path on the Docker host" in str(refused)
     assert _trace_volumes(calls, "create") == set()
@@ -3440,13 +3453,15 @@ def test_a_start_that_fails_after_the_trace_volume_removes_it(
     tmp_path: Path, monkeypatch, failure: str
 ) -> None:
     if failure == "silence":
-        monkeypatch.setattr(provisioning.time, "monotonic", iter(range(0, 10_000, 30)).__next__)
+        ticks = iter(range(0, 10_000, 30))
+        monkeypatch.setattr(provisioning.time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(provisioning.time, "sleep", lambda _seconds: None)
+    run_error = provisioning.ProvisionError("run failed") if failure == "run" else None
 
     calls, refused = _start_on_a_named_volume_runner(
         tmp_path,
         monkeypatch,
-        run_error=provisioning.ProvisionError("run failed") if failure == "run" else None,
+        run_error=run_error,
         status={"run": "running", "exit": "exited", "silence": "created"}[failure],
     )
 
@@ -3465,4 +3480,5 @@ def test_a_start_that_succeeds_keeps_its_trace_volume(
     created = _trace_volumes(calls, "create")
     assert len(created) == 1
     assert _trace_volumes(calls, "rm") == set()
-    assert provisioning.ProvisionedEnvironment.load(tmp_path).runtime_trace_volume in created
+    kept = provisioning.ProvisionedEnvironment.load(tmp_path).runtime_trace_volume
+    assert kept in created

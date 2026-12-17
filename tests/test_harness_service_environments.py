@@ -774,8 +774,6 @@ def test_service_fields_on_the_allowlist_are_accepted():
             tmpfs=["/tmp"],
             mem_limit="1g",
             develop={"watch": [{"path": "./src", "action": "sync", "target": "/app"}]},
-            # The fields real jobs use, written out one by one (not looped over the allowlist),
-            # so dropping any of them from the allowlist turns this red.
             container_name="job-agent",
             cpus=1.5,
             extra_hosts=["a:1.2.3.4"],
@@ -790,7 +788,6 @@ def test_service_fields_on_the_allowlist_are_accepted():
             stop_signal="SIGINT",
             tty=True,
             ulimits={"nofile": {"soft": 1024, "hard": 2048}},
-            # Resource limits only; Compose renders them and nothing here reaches the host.
             blkio_config={"weight": 300},
             cpu_count=2,
             cpu_percent=50,
@@ -865,7 +862,6 @@ def _net(spec, name="job"):
 @pytest.mark.parametrize(
     ("config", "expected"),
     [
-        # network_mode
         (
             _svc(network_mode="container:other"),
             "agent: network_mode outside the project",
@@ -883,7 +879,6 @@ def _net(spec, name="job"):
         ),
         (_svc(network_mode="NONE"), "agent: network_mode outside the project"),
         (_svc(network_mode="NoNe"), "agent: network_mode outside the project"),
-        # pid and ipc
         (_svc(pid="host"), "agent: pid=host"),
         (_svc(pid="container:db"), "agent: pid outside the project"),
         (_svc(pid="service:missing"), "agent: pid outside the project"),
@@ -891,14 +886,12 @@ def _net(spec, name="job"):
         (_svc(ipc="host"), "agent: ipc=host"),
         (_svc(ipc="container:db"), "agent: ipc outside the project"),
         (_svc(ipc="service:missing"), "agent: ipc outside the project"),
-        # uts, userns_mode and cgroup
         (_svc(uts="host"), "agent: uts outside the project"),
         (_svc(uts="HOST"), "agent: uts outside the project"),
         (_svc(userns_mode="host"), "agent: userns_mode outside the project"),
         (_svc(userns_mode="HOST"), "agent: userns_mode outside the project"),
         (_svc(cgroup="host"), "agent: cgroup outside the project"),
         (_svc(cgroup="HOST"), "agent: cgroup outside the project"),
-        # volumes_from
         (
             _svc(volumes_from=["container:db"]),
             "agent: volumes_from outside the project",
@@ -913,7 +906,6 @@ def _net(spec, name="job"):
             "agent: volumes_from outside the project",
         ),
         (_svc(volumes_from=["service:db"]), "agent: volumes_from outside the project"),
-        # build
         (_svc(build={"context": ".", "network": "host"}), "agent: build.network"),
         (
             _svc(build={"context": ".", "network": "platform_default"}),
@@ -924,7 +916,6 @@ def _net(spec, name="job"):
             _svc(build={"context": ".", "entitlements": ["network.host"]}),
             "agent: build.entitlements",
         ),
-        # top-level networks
         (_net({"name": "shared", "external": True}), "network back: external"),
         (
             _net({"name": "otherproject_back"}),
@@ -948,12 +939,10 @@ def test_compose_reach_outside_the_project_is_rejected(config, expected):
 @pytest.mark.parametrize(
     "config",
     [
-        # network_mode
         _svc(network_mode="service:db"),
         _svc(network_mode="none"),
         _svc(network_mode=""),
         _svc(),
-        # pid and ipc
         _svc(pid="service:db"),
         _svc(pid=""),
         _svc(ipc="service:db"),
@@ -961,23 +950,19 @@ def test_compose_reach_outside_the_project_is_rejected(config, expected):
         _svc(ipc="private"),
         _svc(ipc="shareable"),
         _svc(ipc=""),
-        # uts, userns_mode and cgroup
         _svc(uts="private"),
         _svc(uts=""),
         _svc(userns_mode="private"),
         _svc(userns_mode=""),
         _svc(cgroup="private"),
         _svc(cgroup=""),
-        # volumes_from
         _svc(volumes_from=["db"]),
         _svc(volumes_from=["db:ro"]),
         _svc(volumes_from=["db:rw"]),
-        # build
         _svc(build={"context": "."}),
         _svc(build={"context": ".", "network": "default"}),
         _svc(build={"context": ".", "network": "none"}),
         _svc(build={"context": ".", "privileged": False, "entitlements": []}),
-        # top-level networks
         _net({"name": "job_back"}),
         _net({"name": "job_back", "driver": "bridge", "driver_opts": {}}),
         _net({"driver": "bridge", "internal": True}),
@@ -2838,7 +2823,6 @@ def test_an_env_file_outside_the_source_is_rejected(tmp_path, entry):
     "path", ["{tmp}/${ENVF:-./b.env}", "${HOME}/x.env", "{tmp}/$ENVF", "{tmp}/a$$.env"]
 )
 def test_an_env_file_path_with_a_variable_is_rejected(tmp_path, path):
-    # The check reads a render made without interpolation, so a variable could name any file.
     entry = {"path": path.replace("{tmp}", str(tmp_path)), "required": True}
     with pytest.raises(ProvisionError, match="agent: env_file path with a variable"):
         _validate_compose_security(_env_files([entry]), source=tmp_path)
@@ -2908,10 +2892,8 @@ def test_the_config_render_keeps_resolved_files_and_checks_unresolved_ones(
         _env_environment(tmp_path), process_overrides={"A": "b"}
     )
 
-    # The file that runs is the resolved one: the job's own env_file values still reach it.
     assert config["services"]["agent"]["environment"] == {"FROM_FILE": "kept"}
     assert "env_file" not in config["services"]["agent"]
-    # The check sees the unresolved render's paths.
     assert config["x-alk-env-files"] == {"agent": [str(tmp_path / "a.env")]}
     plain = [a for a, _ in seen if "--no-env-resolution" not in a]
     flagged = [a for a, _ in seen if "--no-env-resolution" in a]
@@ -2920,7 +2902,6 @@ def test_the_config_render_keeps_resolved_files_and_checks_unresolved_ones(
     for arguments in (plain[0], flagged[0]):
         assert arguments[:2] == ("--profile", "*")
         assert "config" in arguments
-    # On Compose v2.40 the env files stay as paths only with both flags.
     assert {"--no-env-resolution", "--no-interpolate"} <= set(flagged[0])
     assert "--no-interpolate" not in plain[0]
     assert all(overrides == {"A": "b"} for _, overrides in seen)
@@ -2935,7 +2916,6 @@ def test_an_env_file_outside_the_source_is_refused_after_the_config_render(
     unresolved = {"services": {"agent": {"env_file": [{"path": "/etc/hosts"}]}}}
     resolved = {
         "services": {"agent": {"environment": {"A": "b"}}},
-        # A key from the submitted file never survives: the render's own map replaces it.
         "x-alk-env-files": {"agent": ["./safe.env"]},
     }
     monkeypatch.setattr(
@@ -3156,7 +3136,6 @@ def test_a_service_with_a_missing_env_file_and_ports_gets_one_override_entry(tmp
     class Loader(yaml.SafeLoader):
         pass
 
-    # Compose's own tags are not YAML core; keep each tagged node's value.
     Loader.add_multi_constructor(
         "!",
         lambda loader, _tag, node: (
@@ -3167,17 +3146,12 @@ def test_a_service_with_a_missing_env_file_and_ports_gets_one_override_entry(tmp
             else loader.construct_mapping(node, deep=True)
         ),
     )
-    document = yaml.load(
-        generated, Loader=Loader
-    )  # a duplicate key does not parse here
+    document = yaml.load(generated, Loader=Loader)
     assert generated.count('"crawl":') == 1
     assert "env_file: !reset []" in generated
     assert "ports: !override" in generated
     assert document["services"]["crawl"]["ports"][0]["target"] == 11235
     assert document["services"]["other"]["env_file"] == []
-
-
-# --- cache entries are read as CSV with lowercase keys -------------------------------------
 
 
 def _cache_refusal(tmp_path, key, entry):
@@ -3241,9 +3215,6 @@ def test_other_cache_entries_are_accepted(tmp_path, build):
     _validate_compose_security(_svc(build=build), source=tmp_path)
 
 
-# --- /proc and /sys ---------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "source",
     [
@@ -3284,9 +3255,6 @@ def test_a_bind_beside_proc_or_sys_is_not_taken_for_them(source):
             }
         )
     assert "/proc or /sys" not in str(error.value)
-
-
-# --- runtime sockets by what the path is ----------------------------------------------------
 
 
 _RUNTIME_SOCKETS = [
@@ -3381,9 +3349,6 @@ def test_a_bind_that_is_not_a_socket_or_run_folder_is_accepted(tmp_path, volume)
     _validate_compose_security(
         {"services": {"agent": {"volumes": [volume]}}}, source=tmp_path
     )
-
-
-# --- env_file fails closed ------------------------------------------------------------------
 
 
 def _render_drops_env_file(monkeypatch, services=None):
@@ -3522,9 +3487,6 @@ def test_env_file_tags_are_read_and_the_normal_case_is_accepted(tmp_path, monkey
     _validate_compose_security(config, source=tmp_path)
 
 
-# --- deploy.resources and security_opt -------------------------------------------------------
-
-
 def test_devices_under_limits_is_an_unknown_field(tmp_path):
     with pytest.raises(ProvisionError) as error:
         _validate_compose_security(
@@ -3628,14 +3590,10 @@ def test_a_path_that_climbs_out_once_its_dots_are_folded_is_refused(tmp_path):
     source = tmp_path / "job"
     (source / "a" / "b" / "c").mkdir(parents=True)
     (source / "link").symlink_to(source / "a" / "b" / "c")
-    # Both ways of reading ``..`` have to stay inside the source.
     with pytest.raises(ProvisionError, match="agent: build.dockerfile"):
         _validate_compose_security(
             _svc(build={"context": ".", "dockerfile": "link/../../taken"}), str(source)
         )
-
-
-# --- binds stay inside the job --------------------------------------------------------------
 
 
 def _job_folder(tmp_path):
@@ -3694,9 +3652,6 @@ def test_with_no_job_folder_only_dev_null_can_be_bound():
         _validate_compose_security(_svc(volumes=["./data:/h"]))
 
 
-# --- paths with a variable, and cache entries that cannot be read ----------------------------
-
-
 @pytest.mark.parametrize(
     ("fields", "top", "violation"),
     [
@@ -3741,9 +3696,6 @@ def test_a_cache_entry_that_cannot_be_read_as_one_record_is_refused(tmp_path, en
         _validate_compose_security(
             _svc(build={"context": ".", "cache_to": [entry]}), str(tmp_path)
         )
-
-
-# --- include entries and the project's .env --------------------------------------------------
 
 
 _PLAIN = "services:\n  db:\n    image: y\n"
@@ -3800,9 +3752,6 @@ def test_an_include_inside_the_job_and_a_two_document_file_are_accepted(
     _validate_compose_security(config, source=tmp_path)
 
 
-# --- extends and label_file name files of the job only ----------------------------------------
-
-
 def _refused_project(source, monkeypatch, compose, violation, extra=None):
     config = _env_config(source, monkeypatch, compose, extra=extra)
     with pytest.raises(ProvisionError, match=violation):
@@ -3849,8 +3798,6 @@ def test_extends_from_outside_the_job_in_an_included_file_is_refused(
 def test_extends_is_read_from_the_folder_compose_reads_it_from(
     tmp_path, monkeypatch, first
 ):
-    # Under ``project_directory: .`` the path starts at the job's folder, so it leaves the job,
-    # although it would stay inside when read from the included file's own folder.
     source = _job_folder(tmp_path)
     _refused_project(
         source,
@@ -3861,8 +3808,6 @@ def test_extends_is_read_from_the_folder_compose_reads_it_from(
     )
 
 
-# Compose reads a file saved as UTF-16 with a byte-order mark, so one it names cannot be passed
-# over because this reads UTF-8 only.
 _UTF16 = {
     "little-endian": lambda text: codecs.BOM_UTF16_LE + text.encode("utf-16-le"),
     "big-endian": lambda text: codecs.BOM_UTF16_BE + text.encode("utf-16-be"),
@@ -3911,8 +3856,6 @@ def test_a_part_file_that_is_not_there_is_still_left_to_compose(tmp_path, monkey
     _validate_compose_security(config, source=source)
 
 
-# Compose strips two leading byte-order marks, the check's YAML reader strips one, so the first key
-# of such a file reads as another name there and the lines the file holds go unchecked.
 _TWO_MARKS = codecs.BOM_UTF8 * 2
 
 
@@ -3923,7 +3866,6 @@ _TWO_MARKS = codecs.BOM_UTF8 * 2
         "include:\n  - ../other-job/base.yml\n",
         "include:\n  - path: part.yml\n    env_file: ../other-job/.env\n",
         "services:\n  agent:\n    extends: {file: ../other-job/base.yml, service: db}\n",
-        # The second line is read from one column later by Compose, so ``xinclude`` is ``include``.
         "x-a: 1\nxinclude:\n  - ../other-job/base.yml\n",
     ],
     ids=["include", "include-env-file", "extends", "shifted-key"],
@@ -3965,7 +3907,6 @@ def test_a_file_that_starts_with_one_byte_order_mark_is_read_as_before(
 def test_a_part_file_that_cannot_be_opened_is_refused_not_passed_over(
     tmp_path, monkeypatch
 ):
-    # A folder where a file is named: Compose reports it, but what it would have read is not known.
     source = _job_folder(tmp_path)
     (source / "inner.yml").mkdir()
     config = _env_config(source, monkeypatch, "include:\n  - inner.yml\n")
@@ -3991,8 +3932,6 @@ def test_a_part_file_that_may_not_be_read_is_refused_not_passed_over(
 def test_a_part_file_under_a_name_that_is_not_a_folder_is_left_to_compose(
     tmp_path, monkeypatch
 ):
-    # The path check already turns most of these away; this is the read itself failing as Compose's
-    # would, which is not a file that was there.
     source = _job_folder(tmp_path)
     (source / "inner.yml").write_text("services: {}\n")
     real = Path.read_text
@@ -4010,8 +3949,6 @@ def test_a_part_file_under_a_name_that_is_not_a_folder_is_left_to_compose(
 def test_extends_is_followed_from_the_folder_compose_reads_it_from_for_env_file(
     tmp_path, monkeypatch
 ):
-    # The included file's own folder holds no base.yml; under ``project_directory: .`` the
-    # job's folder does, and its service has an env_file the render drops.
     config = _env_config(
         tmp_path,
         monkeypatch,
@@ -4071,7 +4008,6 @@ def test_extends_from_files_of_the_job_is_accepted(tmp_path, monkeypatch):
 
 
 def test_two_files_that_extend_from_each_other_are_read_once(tmp_path, monkeypatch):
-    # No service extends itself, so Compose accepts this; only the two files name each other.
     config = _env_config(
         tmp_path,
         monkeypatch,
@@ -4117,9 +4053,6 @@ def test_a_label_file_of_the_job_is_accepted(tmp_path, monkeypatch):
     source = _job_folder(tmp_path)
     config = _label_file_config(source, monkeypatch, str(source / "labels.env"))
     _validate_compose_security(config, source=source)
-
-
-# --- a writable bind cannot hold what the project reads --------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -4182,9 +4115,6 @@ def test_services_may_share_one_writable_folder(tmp_path):
     )
 
 
-# --- kernel links, local cache folders, and settings that reach past the job ------------------
-
-
 def test_a_path_that_goes_through_proc_is_refused(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "here").symlink_to("/proc/self/cwd")
@@ -4213,7 +4143,6 @@ def test_a_bind_is_read_with_its_dots_folded_too(tmp_path):
     (tmp_path / "a" / "b").mkdir(parents=True)
     (tmp_path / "lnk").symlink_to(tmp_path / "a" / "b")
     (tmp_path / "x").symlink_to("/run")
-    # Both ways of reading ``..`` are checked.
     with pytest.raises(ProvisionError, match="agent: Docker socket mount"):
         _validate_compose_security(_svc(volumes=["./lnk/../x:/h:ro"]), str(tmp_path))
 
@@ -4305,7 +4234,6 @@ _PROJECT = "fagi-harness-0a1b2c3d"
         {"build": ".", "image": "registry.example/team/agent:1"},
         {"build": {"context": ".", "tags": ["agent:1"]}},
         {"build": {"context": ".", "tags": f"{_PROJECT}-agent:1"}, "image": "agent"},
-        # The project's name with more after it is another project.
         {"build": ".", "image": f"{_PROJECT}x-agent"},
         {"build": ".", "image": f"{_PROJECT}"},
         {"build": ".", "image": f"docker.io/{_PROJECT}-agent"},
@@ -4342,7 +4270,6 @@ def test_a_built_image_named_outside_the_project_is_refused(tmp_path, service):
                 "tags": [f"{_PROJECT}-agent:1", f"{_PROJECT}/a/b:2"],
             }
         },
-        # Not built: pulling any image name is not this rule's concern.
         {"image": "my-agent:latest"},
     ],
     ids=["unnamed", "image", "case", "digest", "tags", "pulled"],
@@ -4406,11 +4333,6 @@ def test_service_names_that_look_like_booleans_keep_their_spelling(
         tmp_path, monkeypatch, "services:\n  on:\n    env_file: /etc/hosts\n"
     )
     assert config["x-alk-env-file-declared"] == ["on"]
-
-
-# A runner in a container hands Compose paths as it sees them, and Docker reads bind sources on its
-# own host. A bind or a file spec is accepted only where each of the job's folders is shown to sit
-# at the same path there; otherwise those references are refused and the rest of the job is not.
 
 
 def _job_folders(tmp_path):
@@ -4573,7 +4495,9 @@ def test_a_file_spec_is_refused_by_name_when_the_runner_cannot_be_read(
     source, _ = _job_folders(tmp_path)
     _runner_mounts(monkeypatch, ProvisionError("docker inspect failed"))
 
-    with pytest.raises(ProvisionError, match=f"agent: {key} file not checked: the runner"):
+    with pytest.raises(
+        ProvisionError, match=f"agent: {key} file not checked: the runner"
+    ):
         _validate_compose_security(_with_file_spec(key), source)
 
 
@@ -4628,7 +4552,6 @@ def test_a_folder_reached_through_a_link_must_be_shown_both_ways(monkeypatch, tm
     source, _ = _job_folders(tmp_path)
     link = tmp_path / "link"
     link.symlink_to(source)
-    # The link's own folder is shared; the folder it leads to is not.
     _runner_mounts(monkeypatch, [_bind(str(link))])
 
     with pytest.raises(ProvisionError, match="agent: bind not shown"):

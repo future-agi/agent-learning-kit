@@ -1,7 +1,8 @@
 """The rules a submitted Compose file has to pass before any container is created from it.
 
 They take a rendered config and the job's folders, and raise ``ProvisionError`` naming each
-refused setting."""
+refused setting. The rules deny by default: a service or build field the allowlists do not name is
+refused, so a field added to Compose later cannot reach the host unnoticed."""
 
 from __future__ import annotations
 
@@ -18,15 +19,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Added by ``_config`` to the render it returns: the ``env_file`` paths of each service, read
-# from a render that does not resolve them. Not a Compose key; it never reaches ``compose run``.
 _ENV_FILES_KEY = "x-alk-env-files"
-# Services whose Compose files (the file, the override and what they include or extend) name an
-# ``env_file``, read from the files themselves. ``*`` stands for a file that could not be parsed
-# but names one. Like ``_ENV_FILES_KEY`` it is the harness's own and never reaches the run.
 _ENV_FILE_DECLARED_KEY = "x-alk-env-file-declared"
-# The files the project itself is read from (Compose files and their ``.env``), and what in them
-# is refused outright. The harness's own, like the two above.
 _MODEL_FILES_KEY = "x-alk-model-files"
 _FILE_REFUSALS_KEY = "x-alk-file-refusals"
 _HARNESS_KEYS = (
@@ -55,9 +49,6 @@ _NETWORK_HINT = (
 )
 
 
-# The Docker socket, the containerd socket and every directory that holds one: a bind of any of
-# them hands the container a daemon, which undoes every rule below. A rootless daemon's socket
-# is ``/run/user/<uid>/docker.sock`` and Docker Desktop's is under ``~/.docker/run``.
 _DOCKER_SOCKET_AND_PARENTS = frozenset(
     {
         "/",
@@ -100,7 +91,6 @@ def _is_unix_socket(path: str) -> bool:
 
 
 def _is_daemon_socket_path(path: str) -> bool:
-    # ``/var/run`` is ``/run`` on a Linux host, so read both spellings of the same place.
     lexical = re.sub(r"^/var/run(?=/|$)", "/run", path)
     return (
         path in _docker_socket_paths()
@@ -151,7 +141,6 @@ def _resolved(path: str) -> str | None:
             done = posixpath.dirname(done)
             continue
         step = posixpath.join(done, part)
-        # Nothing under the kernel's folders is followed.
         if any(step == top or step.startswith(top + "/") for top in _KERNEL_FOLDERS):
             return None
         try:
@@ -183,9 +172,7 @@ def _readings(path: str) -> tuple[str, str] | None:
     return followed, folded
 
 
-# Folders the kernel fills; none of them is a job's to mount.
 _KERNEL_FOLDERS = ("/proc", "/sys")
-# As many links as Linux follows in one path.
 _MAX_LINKS = 40
 
 
@@ -219,11 +206,6 @@ def _mounts_docker_socket(volume: Any, root: str | None = None) -> bool:
     )
 
 
-# Deny by default: a service field this list does not name is refused, so a field added to
-# Compose later cannot reach the host unnoticed. Keys the function value-checks below
-# (network_mode, pid, ipc, uts, userns_mode, cgroup, volumes_from, security_opt, build, deploy,
-# logging, volumes, env_file, post_start, pre_stop) are listed; privileged and devices are refused
-# outright and are not.
 _ALLOWED_SERVICE_FIELDS = frozenset(
     {
         "image",
@@ -301,8 +283,6 @@ _ALLOWED_SERVICE_FIELDS = frozenset(
 )
 
 
-# Compose's ``build`` fields. A name not here is refused; the ones that read the host or the
-# network are value-checked in ``_build_violations``.
 _ALLOWED_BUILD_FIELDS = frozenset(
     {
         "context",
@@ -382,7 +362,8 @@ def _runner_mounts() -> list[dict[str, Any]] | None:
             else "answer not readable"
         )
         logger.warning(
-            "runner container mounts not read (%s); check ALK_RUNNER_CONTAINER", category
+            "runner container mounts not read (%s); check ALK_RUNNER_CONTAINER",
+            category,
         )
         return None
     if not isinstance(mounts, list) or not all(isinstance(m, dict) for m in mounts):
@@ -447,7 +428,6 @@ def _inside_source(path: Any, roots: tuple[str, ...], base: str | None = None) -
     or a name Compose reads as a remote repository, is never inside, and with no folder given
     nothing absolute is."""
     text = str(path)
-    # A path with a variable is refused, as an ``env_file`` path is.
     if not text or "$" in text or "$" in (base or ""):
         return False
     if "://" in text or text.lower().startswith(_REMOTE_PREFIXES):
@@ -466,8 +446,6 @@ def _cache_fields(entry: Any) -> dict[str, str] | None:
     if isinstance(entry, dict):
         pairs = [(str(name), str(value)) for name, value in entry.items()]
     else:
-        # The builder reads an entry as a CSV record, so a field may be quoted and spaces around
-        # a name or value do not count; its names are case-insensitive.
         if "\r" in str(entry) or "\n" in str(entry):
             return None
         try:
@@ -548,7 +526,6 @@ def _build_violations(
             str(item).split("=", 1) for item in contexts if "=" in str(item)
         )
     for value in contexts.values() if isinstance(contexts, dict) else [""]:
-        # Another service's image or a registry image is not the host.
         if str(value).startswith(("service:", "docker-image://")):
             continue
         if not _inside_source(value, roots):
@@ -556,8 +533,6 @@ def _build_violations(
             break
     if build.get("ssh"):
         found.append(f"{name}: build.ssh")
-    # A secret from the harness's environment or from a host file outside the source would be
-    # readable from a RUN step.
     secrets = build.get("secrets") or []
     if not isinstance(secrets, list) or not all(
         _names_own_file(entry, config.get("secrets"), roots) for entry in secrets
@@ -805,8 +780,6 @@ def _validate_compose_security(
     violations: list[str] = []
     network_rule_failed = False
     services = config["services"]
-    # The job's own folders, for the rules that compare a path with them. Without any, only an
-    # absolute path can be judged, and a rule that needs a folder treats that as outside.
     if source is None:
         roots: tuple[str, ...] = ()
     elif isinstance(source, (str, os.PathLike)):
@@ -832,7 +805,6 @@ def _validate_compose_security(
         if service.get("privileged"):
             violations.append(f"{name}: privileged")
         mode = str(service.get("network_mode") or "")
-        # Docker reads any other string, in any case, as the name of a network to join.
         if mode and mode != "none":
             if not (
                 mode.startswith("service:") and mode[len("service:") :] in services
@@ -854,7 +826,6 @@ def _validate_compose_security(
                 if value.lower() == "host"
                 else f"{name}: {key} outside the project"
             )
-        # Host namespaces: Compose's only other value is "host" (any case); a name is not read.
         for key in ("uts", "userns_mode", "cgroup"):
             value = str(service.get(key) or "")
             if value and value != "private":
@@ -880,7 +851,6 @@ def _validate_compose_security(
             if build.get("entitlements"):
                 violations.append(f"{name}: build.entitlements")
         violations.extend(_build_violations(name, build, config, roots))
-        # Both are mounted into the running container.
         for key in ("secrets", "configs"):
             entries = service.get(key) or []
             if not isinstance(entries, list) or not all(
@@ -893,8 +863,6 @@ def _validate_compose_security(
                     violations.append(refusal)
         if service.get("devices"):
             violations.append(f"{name}: host devices")
-        # Hardening only: ``seccomp=unconfined``, ``apparmor=unconfined`` or ``label=disable``
-        # would switch the container's confinement off.
         security = service.get("security_opt") or []
         if not isinstance(security, list) or any(
             str(value) not in _HARDENING_SECURITY_OPTIONS for value in security
@@ -902,14 +870,11 @@ def _validate_compose_security(
             violations.append(f"{name}: security_opt")
         violations.extend(_deploy_violations(name, service.get("deploy")))
         violations.extend(_resource_violations(name, service, project))
-        # Any other logging driver makes the daemon dial out from the host's network namespace
-        # (syslog, fluentd, gelf) or send with the daemon's own credentials (awslogs).
         logging = service.get("logging")
         if isinstance(logging, dict) and str(logging.get("driver") or "") not in (
             _LOCAL_LOGGING_DRIVERS
         ):
             violations.append(f"{name}: logging driver")
-        # A dotenv file is read into the container's environment: only the job's own are its to read.
         env_files = _env_file_paths(service.get("env_file")) + _env_file_paths(
             (config.get(_ENV_FILES_KEY) or {}).get(name)
         )
@@ -917,14 +882,9 @@ def _validate_compose_security(
             violations.append(f"{name}: env_file path with a variable")
         elif any(not _inside_source(path, roots) for path in env_files):
             violations.append(f"{name}: env_file outside the project")
-        # Fail closed: when the files themselves name an env_file for this service and no path
-        # was recorded for it, the unresolved render did not show what Compose read.
         declared = config.get(_ENV_FILE_DECLARED_KEY) or ()
         if (name in declared or "*" in declared) and not env_files:
             violations.append(f"{name}: env_file could not be checked")
-        # A lifecycle hook is an exec in the service's container. ``privileged`` gives it every
-        # capability with no seccomp or AppArmor profile, which the service's own flag refuses.
-        # ``user`` and ``environment`` stay inside the container and are accepted as on the service.
         for hook_key in ("post_start", "pre_stop"):
             for hook in service.get(hook_key) or []:
                 if not isinstance(hook, dict):
@@ -940,7 +900,7 @@ def _validate_compose_security(
             if key in _ALLOWED_SERVICE_FIELDS or key.startswith("x-"):
                 continue
             if key in ("privileged", "devices") and service.get(key):
-                continue  # already reported above
+                continue
             violations.append(f"{name}: field {key} is not allowed")
         for volume in service.get("volumes") or []:
             source_path = _host_path(volume)
@@ -953,8 +913,6 @@ def _validate_compose_security(
                 violations.append(f"{name}: /proc or /sys mount")
             if _mounts_docker_socket(volume, root):
                 violations.append(f"{name}: Docker socket mount")
-            # ``image`` mounts another image's root filesystem; ``npipe`` and ``cluster`` are
-            # not Linux mounts. Compose's own default for a long entry is ``volume`` or ``bind``.
             if isinstance(volume, dict) and str(volume.get("type") or "bind") not in {
                 "bind",
                 "volume",
@@ -967,9 +925,6 @@ def _validate_compose_security(
     for key, spec in (config.get("volumes") or {}).items():
         if not isinstance(spec, dict):
             continue
-        # A named volume is only the job's own while it is created under the job's project and
-        # driven by ``local`` without options: ``o=bind`` with a ``device`` is a host bind, and
-        # a ``subpath`` of it reaches anything below that device.
         if spec.get("external"):
             violations.append(f"volume {key}: external")
         declared = spec.get("name")
@@ -995,12 +950,10 @@ def _validate_compose_security(
         if spec.get("driver_opts"):
             violations.append(f"network {key}: driver_opts")
             network_rule_failed = True
-        # Docker chooses the addressing.
         for field in ("ipam", "enable_ipv6"):
             if spec.get(field):
                 violations.append(f"network {key}: {field}")
     if violations:
-        # ``provision`` imports this module, so its error type is read here.
         from .provision import ProvisionError
 
         raise ProvisionError(

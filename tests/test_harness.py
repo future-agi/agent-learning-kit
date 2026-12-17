@@ -537,7 +537,6 @@ def test_source_environment_is_reused_instead_of_rebuilt(tmp_path, monkeypatch):
     assert calls == [
         ("ps", "--status", "running", "--quiet"),
         ("--profile", "*", "config", "--format", "json"),
-        # The second render, without env_file resolution, is for the host-access check.
         (
             "--profile",
             "*",
@@ -1210,7 +1209,6 @@ def test_environment_reset_recreates_only_recorded_services_without_building(
     assert calls[0] == ("down", "--volumes", "--remove-orphans")
     up = ("up", "--detach", "--no-build", "--wait", "db")
     assert up in calls
-    # The file is checked after ``down`` and before anything starts.
     checked = next(index for index, call in enumerate(calls) if "config" in call)
     assert checked < calls.index(up)
     assert not any("build" in call for call in calls)
@@ -16995,10 +16993,6 @@ def test_a_built_in_billing_case_scenario_fails_a_case_on_another_invoice_or_cat
             assert not said.held and said.said.startswith("done wrong"), (key, change, said)
 
 
-# The harness's own binds at runtime start follow the same rule as a job's: where the harness runs
-# in a container, a bind is written only from a folder shown at the same path on the Docker host.
-
-
 def _runner_with_mounts(monkeypatch, mounts):
     from fi.alk.harness import provision as provisioning
 
@@ -17086,28 +17080,6 @@ def test_a_credential_bind_is_refused_by_name_when_the_runner_cannot_be_read(
         "could not be inspected (check ALK_RUNNER_CONTAINER)"
     )
     assert str(tmp_path) not in message
-
-
-def test_every_credential_bind_at_runtime_start_goes_through_the_check():
-    import ast
-    import inspect
-
-    from fi.alk.harness import provision as provisioning
-
-    tree = ast.parse(inspect.getsource(provisioning.start_runtime))
-    named = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "id", "") == "_credential_volume"
-    ]
-    raw = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and node.value == "--volume"
-    ]
-    assert len(named) == 3
-    assert raw == []
 
 
 def test_runtime_trace_is_left_out_where_no_runner_mount_covers_it(

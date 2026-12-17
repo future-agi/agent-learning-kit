@@ -68,7 +68,6 @@ def test_an_env_file_outside_the_job_is_refused_before_packaging(tmp_path):
 
 
 def test_an_env_file_outside_the_job_is_refused_by_the_real_render(tmp_path):
-    # Packaging reads only the main file, so this one reaches the check on the render.
     (tmp_path / "outside.env").write_text("A=b\n")
     part = f"services:\n  side:\n    image: {_IMAGE}\n    env_file: [../outside.env]\n"
     main = "include:\n  - part.yml\n" + _SLEEPER
@@ -147,7 +146,6 @@ def test_a_real_job_keeps_its_names_and_tears_down_only_its_own_project(tmp_path
     try:
         environment = provision(source, session)
         project = environment.project
-        # The render names the project, and an unnamed build takes a name inside it.
         assert _config(environment).get("name") == project
         built = _docker(
             "image",
@@ -158,7 +156,6 @@ def test_a_real_job_keeps_its_names_and_tears_down_only_its_own_project(tmp_path
             "{{.Repository}}",
         ).split()
         assert built and all(name.startswith(f"{project}-") for name in built), built
-        # Record what the run saw, for the report.
         print(json.dumps({"project": project, "built": built}))
     finally:
         stop(session)
