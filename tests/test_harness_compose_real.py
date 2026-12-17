@@ -90,6 +90,36 @@ def test_a_label_file_outside_the_job_is_refused_by_the_real_render(tmp_path):
     _refused(tmp_path, source, "agent: label_file outside the project")
 
 
+@pytest.mark.parametrize(
+    ("fields", "top", "message"),
+    [
+        ("network_mode: host", "", "side: network_mode=host"),
+        ("network_mode: container:other", "", "side: network_mode outside the project"),
+        ("pid: host", "", "side: pid=host"),
+        ("pid: container:other", "", "side: pid outside the project"),
+        ("ipc: host", "", "side: ipc=host"),
+        ("ipc: container:other", "", "side: ipc outside the project"),
+        (
+            "volumes_from: [container:other]",
+            "",
+            "side: volumes_from outside the project",
+        ),
+        (
+            "networks: [shared]",
+            "networks:\n  shared:\n    external: true\n",
+            "network shared: external",
+        ),
+    ],
+)
+def test_a_namespace_or_network_outside_the_job_is_refused_by_the_real_render(
+    tmp_path, fields, top, message
+):
+    part = f"services:\n  side:\n    image: {_IMAGE}\n    {fields}\n{top}"
+    main = "include:\n  - part.yml\n" + _SLEEPER
+    source = _source(tmp_path, main, **{"part.yml": part})
+    _refused(tmp_path, source, message)
+
+
 def test_an_include_with_its_own_env_file_is_refused(tmp_path):
     source = _source(
         tmp_path,
