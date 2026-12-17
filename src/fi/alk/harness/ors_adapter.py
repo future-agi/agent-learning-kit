@@ -117,6 +117,13 @@ class SplitType(str, Enum):
     TEST = "test"
 
 
+def is_train_split(split: Any) -> bool:
+    """Whether a split name or SplitType refers to the training split."""
+    if isinstance(split, SplitType):
+        return split is SplitType.TRAIN
+    return str(split or "") == SplitType.TRAIN.value
+
+
 class OrsError(RuntimeError):
     """A protocol-level refusal, carrying the status the spec assigns it.
 
@@ -668,7 +675,7 @@ def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any]
     try:
         if _use_scored_form(decision):
             # A verifier-scored trial (no sub-goal block, or 0 sub-goals without a hard zero). Train split only.
-            if str((decision.provenance or {}).get("split") or "") != "train":
+            if not is_train_split((decision.provenance or {}).get("split")):
                 return no_value(TRAIN_ONLY)
             return scored_reward(
                 passed=decision.status is Status.PASSED,

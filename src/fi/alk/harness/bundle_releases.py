@@ -51,7 +51,7 @@ from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
-from .ors_adapter import Split, SplitType
+from .ors_adapter import Split, SplitType, is_train_split
 from .prove import executes, has_actors, prepared
 from .releases import (
     WORLD,
@@ -294,7 +294,7 @@ def arm_weighted_reward(episode: Any, *, train_only: bool = True) -> None:
     trial = getattr(episode, "door", None)
     if not isinstance(trial, _Trial):
         return
-    if train_only and str(trial.provenance.get("split") or "") != TRAIN:
+    if train_only and not is_train_split(trial.provenance.get("split")):
         trial.reward_unavailable = TRAIN_ONLY
         return
     try:
