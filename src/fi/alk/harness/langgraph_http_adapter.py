@@ -768,16 +768,24 @@ _BLANK_DROPPABLE_ROLES = frozenset((_DEFAULT_ROLE, "assistant"))
 _TOOL_MESSAGE_FIELDS = ("tool_call_id", "name")
 
 
+def _decode_tool_calls(raw_tool_calls: Any) -> list[Any] | None:
+    if isinstance(raw_tool_calls, str):
+        try:
+            raw_tool_calls = json.loads(raw_tool_calls)
+        except ValueError:
+            return None
+    if isinstance(raw_tool_calls, list) and raw_tool_calls:
+        return raw_tool_calls
+    return None
+
+
 def _history_message(message: Any) -> dict[str, Any] | None:
     if not isinstance(message, dict):
         return None
     role = str(message.get("role") or _DEFAULT_ROLE).strip() or _DEFAULT_ROLE
     role_lower = role.lower()
     content = str(message.get("content") or "")
-    raw_tool_calls = message.get("tool_calls")
-    tool_calls = (
-        raw_tool_calls if isinstance(raw_tool_calls, list) and raw_tool_calls else None
-    )
+    tool_calls = _decode_tool_calls(message.get("tool_calls"))
     if (
         role_lower in _BLANK_DROPPABLE_ROLES
         and not content.strip()
