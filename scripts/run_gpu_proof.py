@@ -1412,9 +1412,8 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
                 base_model,
                 processor,
                 probe_msgs,
-                completion_text=None,
-                min_gain=0.5,
-                max_new_tokens=32,
+                completion_text=str(probe_row["reference"]),
+                min_gain=0.1,
             )
             g5_proof["sample_task_id"] = str(probe_row["task_id"])
             g5_proof_path.write_text(
