@@ -29,6 +29,7 @@ from ..providers.secret_shapes import credential_in_check_code
 CATALOGUE = "sub_goals.json"
 WEIGHT_MIN, WEIGHT_MAX = 1.0, 5.0
 ROLES = ("", "progress", "guard")
+BUILDER_OMITTED_SUB_GOAL_FIELDS = frozenset({"weight", "role"})
 
 class SubGoal(BaseModel):
     """One named thing the agent can be checked on, shared across every scenario that needs it.

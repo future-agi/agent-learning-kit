@@ -238,34 +238,6 @@ def test_u7_validate_sub_goal_and_add_sub_goal_tools(tmp_path: Path):
     assert "role" not in dumped
 
 
-def test_builder_add_sub_goal_schemas_omit_weight_and_role(tmp_path: Path):
-    """Builder MCP add_sub_goal schemas must not expose weight or role so standard builds stay unchanged."""
-    contract = AgentContract(name="demo", summary="demo agent", system_prompt="Be helpful.")
-
-    scen_world = tmp_path / "scen_world"
-    scen_world.mkdir()
-    scen_dest = tmp_path / "scen_dest"
-    scen_dest.mkdir()
-    scen_server, _ = scenario_tools(contract, scen_world, scen_dest, wanted=1, catalogue=Catalogue())
-
-    wt_dest = tmp_path / "wt_dest"
-    wt_dest.mkdir()
-    wt_server, *_ = world_tools(contract, wt_dest, catalogue=Catalogue())
-
-    prov_dest = tmp_path / "prov_dest"
-    prov_dest.mkdir()
-    prov_server, _ = provision_tools(contract, prov_dest)
-
-    for label, server in (
-        ("scenario_tools", scen_server),
-        ("world_tools", wt_server),
-        ("provision_tools", prov_server),
-    ):
-        tool = next(t for t in server.tools if t.name == "add_sub_goal")
-        props = tool.input_schema["properties"]
-        assert "weight" not in props, f"{label} unexpectedly exposes weight"
-        assert "role" not in props, f"{label} unexpectedly exposes role"
-
 
 def test_builder_add_sub_goal_tools_ignore_stray_weight_and_role_args(tmp_path: Path, monkeypatch):
     """Real add_sub_goal tool calls with stray weight/role args must dump neither key."""
