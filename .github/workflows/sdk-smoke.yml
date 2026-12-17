@@ -619,7 +619,6 @@ jobs:
               tests/test_harness_refusals.py \
               tests/test_harness_generated_runtime.py \
               tests/test_harness_service_environments.py \
-              tests/test_harness_compose_real.py \
               tests/test_harness_architecture.py \
               tests/test_harness_credentials.py \
               tests/harness/test_controller_env.py \
@@ -1043,7 +1042,7 @@ jobs:
     # Final gate for the sharded suites (preserving exact required check names and
     # test_claude_cost.py's main_jobs == ["kit-tests"] invariant) plus spend/cost and
     # LiveKit-pinned reference reruns.
-    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract, postgres-judge-snapshot]
+    needs: [kit-tests-shard, kit-tests-serial, kit-tests-timing, kit-tests-contract, postgres-judge-snapshot, compose-real]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -1214,6 +1213,46 @@ jobs:
           python -m pytest -q
           tests/harness/test_hosted_conversation.py
           -k "mirrored or real_cli or empty_store or nothing_left_to_mirror"
+
+  compose-real:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUN_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: compose-real
+      - name: Install the kit with its test dependencies
+        run: uv pip install --system --python "$(command -v python)" '.[harness-stores]' pytest pytest-asyncio
+      - name: Use the Compose that Dockerfile.sandbox ships
+        shell: bash
+        run: |
+          image="$(awk '$1 == "FROM" && $2 ~ /^docker:/ { print $2; exit }' Dockerfile.sandbox)"
+          test -n "$image"
+          docker pull "$image"
+          container="$(docker create "$image")"
+          mkdir -p "$HOME/.docker/cli-plugins"
+          docker cp "$container:/usr/local/libexec/docker/cli-plugins/docker-compose" "$HOME/.docker/cli-plugins/docker-compose"
+          docker rm "$container"
+          docker compose version
+      - name: Pull the image the accepted-path test starts
+        run: docker pull busybox:1.36
+      - name: Run the Compose rules against the real Compose, failing if they skip
+        shell: bash
+        run: |
+          python -m pytest -q -rs tests/test_harness_compose_real.py | tee pytest.out
+          ! grep -q "skipped" pytest.out
 
   before-push-scripts:
     # The tests of scripts/check_new_tests_in_ci.py and scripts/before_push.py. They build
