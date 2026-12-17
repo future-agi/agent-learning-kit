@@ -613,8 +613,29 @@ class MediaForward:
 
         injected = collate(chunk, input_ids, attention_mask)
         merged = dict(kwargs)
+        torch_mod = _try_import_torch() if _is_torch_tensor(input_ids) else None
+        target_device = getattr(input_ids, "device", None) if torch_mod is not None else None
+        target_dtype = None
+        if torch_mod is not None:
+            model_dtype = getattr(self._model, "dtype", None)
+            if model_dtype in (getattr(torch_mod, "float16", None), getattr(torch_mod, "bfloat16", None), getattr(torch_mod, "float32", None)):
+                target_dtype = model_dtype
         for key, value in injected.items():
             if merged.get(key) is None:
+                if torch_mod is not None and isinstance(value, np.ndarray):
+                    as_tensor_fn = getattr(torch_mod, "as_tensor", None) or getattr(torch_mod, "tensor", None)
+                    if callable(as_tensor_fn):
+                        t = as_tensor_fn(value, device=target_device) if target_device is not None else as_tensor_fn(value)
+                        is_fp = getattr(t, "is_floating_point", None)
+                        if target_dtype is not None and callable(is_fp) and is_fp():
+                            t = t.to(dtype=target_dtype)
+                        value = t
+                elif torch_mod is not None and _is_torch_tensor(value):
+                    if target_device is not None and getattr(value, "device", None) != target_device:
+                        value = value.to(device=target_device)
+                    is_fp = getattr(value, "is_floating_point", None)
+                    if target_dtype is not None and callable(is_fp) and is_fp() and getattr(value, "dtype", None) != target_dtype:
+                        value = value.to(dtype=target_dtype)
                 merged[key] = value
         return args, merged
 
