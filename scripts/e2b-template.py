@@ -1236,8 +1236,20 @@ def _verify_cli_harnesses(sandbox: Any) -> list[str]:
         labels.append(label)
 
     if "claude-code" not in manifest:
+        found_claude = _sandbox_command(
+            sandbox,
+            "find / -xdev -type f -name 'claude' -perm /111 2>/dev/null || true",
+            label="cli-harness-no-bundled-claude",
+            user="svc-agent",
+        ).strip()
+        if found_claude:
+            raise RuntimeError(
+                "certification failed [cli-harness-no-bundled-claude]: proprietary claude "
+                f"executable present in opt-out image: {found_claude!r}"
+            )
+        labels.append("cli-harness-no-bundled-claude")
         print(
-            "SKIPPED cli-harness-claude-code (proprietary opt-in harness not in manifest; OQ-L1)"
+            "VERIFIED cli-harness-no-bundled-claude (0 proprietary claude executables in image; OQ-L1)"
         )
     return labels
 

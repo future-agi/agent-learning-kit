@@ -153,6 +153,10 @@ ENV PIP_DEFAULT_TIMEOUT=300 \
 # The ADK instrumentor is installed without its declared dependencies: it still pins
 # google-genai<2 while google-adk 2.7 needs >=2.12, and it works against 2.12. An absent or
 # broken instrumentor is skipped at runtime, so a failure here costs tracing, never a run.
+# OQ-L1 (Legal Compliance): proprietary Claude Code is NOT baked into the default image.
+# Keep ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0 for any redistributed image; this gates both
+# the optional npm CLI harness AND strips the bundled `claude` binary inside claude-agent-sdk.
+ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0
 RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
@@ -161,6 +165,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python --no-deps 'traceai-google-adk==0.1.5' \
+    && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" != "1" ]; then \
+         rm -rf /opt/alk-venv/lib/python*/site-packages/claude_agent_sdk/_bundled; \
+       fi \
     && rm /tmp/alk-requirements.txt \
     && chmod -R a-w /opt/alk-venv
 
@@ -174,9 +181,7 @@ RUN cd /opt/mcp-servers/filesystem \
 # Pinned open-source coding CLI harnesses for Path B multi-harness RL (Codex, OpenCode,
 # Mini-SWE-Agent), installed from committed lockfiles and kept off the global PATH
 # (fi.alk.harness.cli_harness.HARNESSES invokes them by absolute path).
-# OQ-L1 (Legal Compliance): proprietary Claude Code is NOT baked into the default image.
-# Keep ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0 for any redistributed image.
-ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0
+# OQ-L1 (Legal Compliance): ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0 declared above.
 COPY cli-harnesses/package.json cli-harnesses/package-lock.json /opt/cli-harnesses/npm/
 COPY cli-harnesses/mini-swe-agent.txt /opt/cli-harnesses/mini-swe-agent.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -393,6 +398,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && printf '%s\n' "${ALK_HOSTED_SOURCE_REVISION}" > /opt/alk/build-id \
     && chmod 0444 /opt/alk/build-id \
     && chmod -R a-w /opt/alk \
+    && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" != "1" ]; then \
+         found="$(find / -xdev -type f -name 'claude' -perm /111 2>/dev/null || true)"; \
+         test -z "$found" || { echo "FORBIDDEN proprietary claude binary found: $found" >&2; exit 1; }; \
+       fi \
     && rm /tmp/alk-install-start
 
 # ALK_HANDLER_ISOLATION: a designed or released environment's handlers run in a user namespace as

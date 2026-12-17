@@ -293,6 +293,8 @@ def test_dockerfile_hosted_keeps_claude_code_opt_out_and_excludes_or_solvers() -
     hosted_df = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
     lower = hosted_df.lower()
     assert "ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0" in hosted_df
+    assert "claude_agent_sdk/_bundled" in hosted_df
+    assert "find / -xdev -type f -name 'claude' -perm /111" in hosted_df
     assert "ortools" not in lower
     assert "highspy" not in lower
 
