@@ -229,6 +229,9 @@ dev = [
   # uninstall the server out from under a working checkout.
   "fastapi>=0.115,<1",
   "uvicorn>=0.30,<1",
+  # tests/test_harness.py reads a PDF the way a design job does (the documents extra), so a
+  # checkout that runs the suite needs the reader. Repeated here, as the two above are.
+  "pypdf>=7.0.1,<8",
 ]
 
 [tool.pytest.ini_options]
