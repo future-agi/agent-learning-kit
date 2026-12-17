@@ -872,3 +872,115 @@ def test_authoring_drops_a_recorded_universal_check_only_the_seed_violates(
     assert json.loads((out / subject.ARTIFACT).read_text())["checks"] == checks
     asyncio.run(subject.check_invariants(world, checks))
     asyncio.run(subject.check_invariants(world, checks, scenario_key="book-sf"))
+
+
+def test_remote_cua_surface_with_business_tables_records_not_applicable_without_llm(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "authoring"
+    out.mkdir()
+    contract = out / "contract.json"
+    contract.write_text(
+        json.dumps(
+            {
+                "agent": "cua_agent",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(
+        state=lambda: {
+            "orders": [{"id": "ord-1", "customer_name": "Maya Lin"}],
+            "tickets": [{"id": "tkt-1", "status": "open"}],
+        }
+    )
+
+    async def _forbid_review(*_a, **_k):
+        raise AssertionError("review_missing must not run for source-less remote CUA")
+
+    monkeypatch.setattr(subject, "review_missing", _forbid_review)
+
+    assert (
+        asyncio.run(
+            subject.author_invariants(source, out, world, remote_surface="browser")
+        )
+        == []
+    )
+    review = json.loads((out / subject.ARTIFACT).read_text(encoding="utf-8"))
+    assert review["status"] == "not_applicable"
+    assert "cua_endpoint" in review["reason"]
+    assert "(browser)" in review["reason"]
+    assert review["checks"] == []
+    assert review["source_sha256"] == {}
+    assert review["contract_sha256"]
+
+    # Certify-only reuse succeeds cleanly when unchanged.
+    assert (
+        asyncio.run(
+            subject.author_invariants(
+                source,
+                out,
+                world,
+                reuse_only=True,
+                remote_surface="browser",
+            )
+        )
+        == []
+    )
+
+    # Contract mutation is still caught on reuse.
+    contract.write_text(
+        json.dumps(
+            {
+                "agent": "cua_agent_v2",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="changed"):
+        asyncio.run(
+            subject.author_invariants(
+                source,
+                out,
+                world,
+                reuse_only=True,
+                remote_surface="browser",
+            )
+        )
+
+
+def test_local_empty_source_with_business_tables_does_not_skip_invariant_review(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "authoring"
+    out.mkdir()
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "local-cua", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(
+        state=lambda: {"orders": [{"id": "ord-1"}]},
+    )
+
+    called = False
+
+    async def _fake_review(*_a, **_k):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(subject, "review_missing", _fake_review)
+    with pytest.raises(ValueError, match="declared no executable check"):
+        asyncio.run(subject.author_invariants(source, out, world))
+    assert called is True
+

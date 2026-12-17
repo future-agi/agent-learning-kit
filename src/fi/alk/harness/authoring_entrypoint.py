@@ -1200,19 +1200,22 @@ def _load_provider_import_profile(
 
 
 def agent_source_kind(job: HarnessJob, profile: dict[str, object] | None) -> str:
-    """How authoring reads the agent: `provider`, `repo` or `spec`.
+    """How authoring reads the agent: `provider`, `cua_endpoint`, `repo` or `spec`.
 
     Transport kinds such as ``archive`` and ``github`` describe how the platform acquired the
-    source. Once extracted, they are repositories. A source-free connect-only provider is the
-    exception: its fetched definition is the source of truth and must never be represented by
-    the intentionally empty /work/source directory.
+    source. Once extracted, they are repositories. A source-free connect-only provider or a
+    remote ``cua_endpoint`` is the exception: neither has customer code in ``/work/source``.
     """
+    from .browser_environment import remote_cua_surface
+
     if (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
         and profile is not None
     ):
         return "provider"
+    if remote_cua_surface(job) is not None:
+        return "cua_endpoint"
     kind = str(job.metadata.get("source_kind") or "repo")
     return kind if kind in {"repo", "spec"} else "repo"
 
@@ -1716,6 +1719,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
             and not source_free_provider
+            and source_kind != "cua_endpoint"
             and job.source.kind is not SourceKind.PROVIDER
         ):
             reviewer = threading.Thread(
@@ -1806,11 +1810,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             )
                         ),
                     }
+                from .browser_environment import remote_cua_surface
+
                 if (
                     reviewed is None
                     and (args.await_harness or skipped_authoring)
                     and runtime_job.metadata.get("generic_harness_v1") is True
                     and runtime_job.source.kind is not SourceKind.PROVIDER
+                    and remote_cua_surface(runtime_job) is None
                 ):
                     try:
                         contract = load_contract(args.output.resolve())

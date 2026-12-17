@@ -51,6 +51,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     strip_egress_blocked_note,
 )
+from .browser_environment import remote_cua_surface
 from .contract import AgentContract
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
@@ -68,6 +69,12 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+
+if TYPE_CHECKING:
+    from .hosted_entrypoint import ProcessWorldFactory
+    from .hosted_scheduler import Scenario
+    from .job import HarnessJob
+    from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider
 from .repair_controller import RepairAction, RepairOutcome
 from .voice_transport import detect_unsupported_voice_transport
 
@@ -368,16 +375,20 @@ def _write_runtime_evidence(
         from .source_data_invariants import ARTIFACT
 
         invariant_review = authoring / ARTIFACT
-        if (
-            invariant_review.is_file()
-            and json.loads(invariant_review.read_text()).get("status")
-            == "not_applicable"
-        ):
+        invariant_doc = (
+            json.loads(invariant_review.read_text())
+            if invariant_review.is_file()
+            else None
+        )
+        if isinstance(invariant_doc, dict) and invariant_doc.get("status") == "not_applicable":
             source_invariants = CheckStatus.NOT_APPLICABLE
-            limitations.append(
-                "No runtime SQL business tables were available for source invariants; "
-                "private application state is not certified by this check"
-            )
+            if remote_cua_surface(job) is not None and invariant_doc.get("reason"):
+                limitations.append(str(invariant_doc["reason"]))
+            else:
+                limitations.append(
+                    "No runtime SQL business tables were available for source invariants; "
+                    "private application state is not certified by this check"
+                )
         elif source_invariants_warnings:
             source_invariants = CheckStatus.NOT_APPLICABLE
             limitations.append(
@@ -2610,6 +2621,183 @@ class ValidationOutcome(int):
         return instance
 
 
+_REMOTE_CUA_ERROR_MAP: Mapping[str, str] = {
+    "target_auth_failed": "cua_endpoint_auth_failed",
+    "target_timeout": "cua_endpoint_timeout",
+    "target_protocol_error": "cua_endpoint_protocol_error",
+    "policy_protocol_error": "cua_endpoint_protocol_error",
+    "target_agent_failed": "cua_endpoint_unreachable",
+}
+_REMOTE_CUA_RETRYABLE_CODES = frozenset(
+    {"cua_endpoint_unreachable", "cua_endpoint_timeout"}
+)
+
+
+def _remote_cua_probe_error(
+    code: str,
+    raw_message: str,
+    *,
+    secrets: tuple[str, ...],
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+
+    redacted = outbound.redact_outbound_text(
+        raw_message, extra_secret_values=secrets
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="cua_endpoint",
+        code=code,
+        message=raw_message,
+        secret_values=secrets,
+    )
+    failure = HarnessFailure(
+        domain=FailureDomain.AGENT,
+        stage=HarnessStage.CONNECTING_AGENT,
+        code=code,
+        message=redacted,
+        retryable=code in _REMOTE_CUA_RETRYABLE_CODES,
+    )
+    return RuntimeValidationError(
+        "runtime",
+        f"{code}: {redacted}",
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+
+
+def _remote_cua_platform_error(
+    raw_message: str,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import HarnessFailure, HarnessStage
+
+    redacted = outbound.redact_outbound_text(
+        raw_message, extra_secret_values=secrets
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="cua_endpoint",
+        code="cua_surface_unavailable",
+        message=raw_message,
+        secret_values=secrets,
+    )
+    failure = HarnessFailure(
+        domain=diagnostic.domain,
+        stage=diagnostic.stage,
+        code=diagnostic.code,
+        message=redacted,
+        retryable=diagnostic.retryable,
+    )
+    return RuntimeValidationError(
+        "runtime",
+        f"{diagnostic.code}: {redacted}",
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+
+
+async def _probe_remote_cua_endpoint(
+    *,
+    job: HarnessJob,
+    bundle: Path,
+    provider: ProcessRuntimeProvider,
+    runtime: EnvironmentRuntime,
+    factory: ProcessWorldFactory,
+    work: Path,
+    scenarios: Sequence[Scenario],
+    target_secret_values: Mapping[str, str] | None,
+    redaction_values: Mapping[str, str] | None = None,
+    deadline_s: float = 90.0,
+) -> CheckStatus:
+    """Prove a remote ``cua_endpoint`` over one real ``alk.cua-turn.v1`` round trip."""
+    from .hosted_scheduler import CallAborted
+    from .surface_agent import (
+        CUA_ENDPOINT_TOKEN_SECRET,
+        probe_endpoint,
+        surface_task_for,
+    )
+
+    await provider.reset(runtime, work_directory=work)
+    world = await factory.create(runtime, rng=random.Random(job.seed or 0))
+    browser = getattr(world, "browser_session", None)
+    desktop = getattr(world, "desktop_session", None)
+    if browser is None and desktop is None:
+        raise _remote_cua_platform_error(
+            "surface_unavailable: remote CUA validation world has no browser or desktop attached"
+        )
+
+    has_desktop = desktop is not None
+    job_metadata = getattr(job, "metadata", None)
+    representative = None
+    for candidate in sorted(
+        scenarios or (),
+        key=lambda item: str(getattr(item, "scenario_key", "") or ""),
+    ):
+        task = surface_task_for(
+            bundle,
+            candidate,
+            job_metadata,
+            has_desktop=has_desktop,
+        )
+        if str(task.get("instruction") or "").strip():
+            representative = candidate
+            break
+    if representative is None:
+        raise RuntimeValidationError(
+            "scenarios",
+            "Remote CUA validation requires a representative scenario with a surface instruction",
+        )
+
+    token = (target_secret_values or {}).get(CUA_ENDPOINT_TOKEN_SECRET)
+    secrets = tuple(
+        dict.fromkeys(
+            str(value)
+            for value in (
+                token,
+                *(
+                    redaction_values.values()
+                    if isinstance(redaction_values, Mapping)
+                    else ()
+                ),
+            )
+            if value
+        )
+    )
+    try:
+        episode = await probe_endpoint(
+            job,
+            bundle,
+            representative,
+            world,
+            token=token,
+            deadline_s=deadline_s,
+        )
+    except CallAborted as exc:
+        mapped = _REMOTE_CUA_ERROR_MAP.get(exc.code)
+        if mapped is not None:
+            raise _remote_cua_probe_error(
+                mapped, str(exc), secrets=secrets
+            ) from exc
+        raise _remote_cua_platform_error(str(exc), secrets=secrets) from exc
+
+    if episode.turns >= 1:
+        return CheckStatus.PASSED
+    if episode.status == "deadline_exceeded":
+        raise _remote_cua_probe_error(
+            "cua_endpoint_timeout",
+            f"cua_endpoint completed 0 turns ({episode.status})",
+            secrets=secrets,
+        )
+    raise _remote_cua_platform_error(
+        f"surface_observe_timeout: remote CUA surface failed before first turn ({episode.status})",
+        secrets=secrets,
+    )
+
+
 async def validate_once(
     job,
     source: Path,
@@ -2684,6 +2872,8 @@ async def validate_once(
         (authoring / "generic-harness" / "runtime-readiness.json").unlink(
             missing_ok=True
         )
+        if remote_cua_surface(job) is not None:
+            return ValidationOutcome(0)
     if generic:
         from .certification import CheckStatus, GenericHarnessArtifactStore
 
@@ -3257,7 +3447,19 @@ async def validate_once(
 
                 chat_ingress = CheckStatus.NOT_APPLICABLE
                 interface = contract.runtime.interface if contract.runtime else None
-                if contract.modality != "voice":
+                if remote_cua_surface(job) is not None:
+                    chat_ingress = await _probe_remote_cua_endpoint(
+                        job=job,
+                        bundle=bundle,
+                        provider=provider,
+                        runtime=runtime,
+                        factory=factory,
+                        work=work,
+                        scenarios=scenarios,
+                        target_secret_values=target_secret_values,
+                        redaction_values=redaction_values,
+                    )
+                elif contract.modality != "voice":
                     if interface is None or interface.kind not in {
                         "http",
                         "callable",
@@ -3441,6 +3643,7 @@ async def validate_once(
                     endpoints=runtime.endpoints,
                     reuse_only=reuse_invariants_only,
                     allow_empty_on_reuse=warn_on_source_invariants,
+                    remote_surface=remote_cua_surface(job),
                 )
                 # Review probes may have effects; none belongs in the test baseline.
                 await provider.reset(runtime, work_directory=work)

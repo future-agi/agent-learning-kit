@@ -1025,3 +1025,421 @@ def test_visible_selectors_coerces_missing_to_false() -> None:
         ],
     )
     assert snap["visible_selectors"] == {"#present": True, "#absent": False}
+
+
+# --- TH-15460: End-to-end Remote CUA spine (contract -> bundle -> spawn_world -> runner) --------
+
+
+@pytest.mark.parametrize("surface", ["browser", "desktop"])
+def test_remote_cua_endpoint_end_to_end_spine_browser_and_desktop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    import httpx
+
+    from fi.alk.harness import process_runtime as pr
+    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig
+    from fi.alk.harness.bundle_author_v2 import author_bundle_v2
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+    from fi.alk.harness.call_runner import CallRunnerContext
+    from fi.alk.harness.hosted_entrypoint import _default_build_call_runner
+    from fi.alk.harness.job import (
+        CUA_ENDPOINT,
+        AgentConnection,
+        ExecutionMode,
+        HarnessJob,
+        RepositorySource,
+        RuntimeIsolation,
+        RuntimeRequirements,
+        SecretRef,
+        SourceKind,
+    )
+    from fi.alk.harness.process_preflight import preflight_bundle
+    from fi.alk.harness.surface_agent import (
+        CUA_ENDPOINT_TOKEN_SECRET,
+        EndpointSurfacePolicy,
+        SurfaceAgentCallRunner,
+    )
+
+    is_browser = surface == "browser"
+    source = tmp_path / "empty-source"
+    source.mkdir()
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": f"spine-{surface}",
+                "modality": "chat",
+                "environment_needs": [surface],
+                "surface": {
+                    "sites": (
+                        [
+                            {
+                                "name": "Portal",
+                                "host": "portal.acme.test",
+                                "mode": "simulated",
+                                "purpose": "Billing portal",
+                            }
+                        ]
+                        if is_browser
+                        else []
+                    ),
+                    "desktop_apps": [],
+                    "collateral_kinds": [],
+                },
+                "tools": [],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    import sqlite3
+
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE invoices (id TEXT PRIMARY KEY, status TEXT)")
+        database.execute("INSERT INTO invoices VALUES ('INV-42', 'pending')")
+    scenario_dir = authoring / "scenarios" / "sc-approve"
+    (scenario_dir / "checks").mkdir(parents=True)
+    (scenario_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "name": "Approve invoice",
+                "instruction": "Approve invoice INV-42.",
+                "surface_task": {
+                    "start_url": (
+                        "https://portal.acme.test/invoices" if is_browser else None
+                    ),
+                },
+                "sub_goals": ["works"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (scenario_dir / "setup.py").write_text(
+        "def setup(world):\n    return None\n", encoding="utf-8"
+    )
+    (scenario_dir / "ready.py").write_text(
+        "def ready(world):\n    return None\n", encoding="utf-8"
+    )
+    (scenario_dir / "checks" / "works.py").write_text(
+        "def check(world, calls):\n    return None\n", encoding="utf-8"
+    )
+    if is_browser:
+        (authoring / "site.json").write_text(
+            json.dumps(
+                {
+                    "host": "portal.acme.test",
+                    "name": "Portal",
+                    "kind": "static",
+                    "version": "1",
+                    "pages": ["/", "/invoices"],
+                    "seed_label": "default",
+                    "reset_method": "database",
+                }
+            ),
+            encoding="utf-8",
+        )
+        site_dir = authoring / "site"
+        site_dir.mkdir()
+        (site_dir / "index.html").write_text(
+            "<html><body>Invoice INV-42</body></html>", encoding="utf-8"
+        )
+
+    metadata: dict[str, Any] = {"generic_harness_v1": True}
+    if is_browser:
+        metadata.update(
+            {
+                "surface_works_by": "page",
+                "browser_local_world": True,
+                "simulated_sites": [{"host": "portal.acme.test", "name": "Portal"}],
+            }
+        )
+    else:
+        metadata.update(
+            {
+                "surface_works_by": "screen",
+                "desktop_environment": {"enabled": True, "width": 1280, "height": 800},
+            }
+        )
+
+    job = HarnessJob(
+        job_id=f"job-spine-{surface}",
+        run_id=f"run-spine-{surface}",
+        execution=ExecutionMode.HOSTED,
+        source=RepositorySource(
+            kind=SourceKind.REMOTE, endpoint="https://agent.example.com/turn"
+        ),
+        agent=AgentConnection(
+            connector=CUA_ENDPOINT,
+            config={},
+            secret_refs={
+                CUA_ENDPOINT_TOKEN_SECRET: SecretRef(
+                    manager="platform-vault",
+                    key="cua-token",
+                    purpose="target_provider",
+                )
+            },
+        ),
+        scenario_count=1,
+        metadata=metadata,
+        runtime=RuntimeRequirements(isolation=RuntimeIsolation.DEDICATED_VM),
+    )
+
+    bundle_dir = tmp_path / "bundle"
+    manifest = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=bundle_dir,
+    )
+    assert manifest.metadata["packaging"] == REMOTE_CUA_PACKAGING
+    assert manifest.runtime.control_service is None
+    preflight_bundle(
+        bundle_dir,
+        manifest,
+        parallelism=1,
+        secret_refs={CUA_ENDPOINT_TOKEN_SECRET: "target_provider"},
+    )
+
+    # Boot world via spawn_world (no svc-agent process in manifest).
+    work_dir = tmp_path / "work"
+    port_plan = pr.plan_ports(manifest, instances=1)
+    for proc in manifest.processes:
+        if isinstance(proc, pr.SourceProcess):
+            pr.build_tree_dir(work_dir, proc.name).mkdir(parents=True, exist_ok=True)
+
+    class _FakeProcHandle:
+        def __init__(self) -> None:
+            self.pid = 99999
+            self.returncode = None
+
+        def is_running(self) -> bool:
+            return True
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    class _FakeBrowserSurface:
+        width = 1280
+        height = 800
+
+        def __init__(self) -> None:
+            self.url = "https://portal.acme.test/invoices"
+            self.clicked: list[str] = []
+
+        def screenshot(self) -> bytes:
+            return _PNG_1X1
+
+        def current_url(self) -> str:
+            return self.url
+
+        def a11y_tree(self, max_nodes: int = 250) -> list[dict[str, Any]]:
+            return [{"role": "button", "name": "Approve"}]
+
+        def click_selector(self, selector: str) -> bool:
+            self.clicked.append(selector)
+            return True
+
+    class _FakeKitBrowser:
+        def __init__(self) -> None:
+            self.routes: dict[str, Any] = {}
+            self.browser_session = _FakeBrowserSurface()
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def start(self) -> None:
+            return None
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    class _FakeDesktopSurface:
+        width = 1280
+        height = 800
+        browser = None
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.actions: list[dict[str, Any]] = []
+
+        def start(self) -> None:
+            return None
+
+        def environment(self) -> dict[str, str]:
+            return {"DISPLAY": ":99"}
+
+        def screenshot(self) -> bytes:
+            return _PNG_1X1
+
+        def execute_action(
+            self, payload: dict[str, Any], *, actor: str = "agent"
+        ) -> dict[str, Any]:
+            if payload.get("action") == "screenshot":
+                import base64
+
+                return {
+                    "ok": True,
+                    "image_base64": base64.b64encode(_PNG_1X1).decode("ascii"),
+                    "width": self.width,
+                    "height": self.height,
+                }
+            self.actions.append(dict(payload))
+            return {"ok": True}
+
+        def close(self) -> None:
+            return None
+
+    class _FakeProxy:
+        url = "http://127.0.0.1:18080"
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.routes: dict[str, Any] = {}
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("fi.alk.harness.kit_browser.BrowserProxy", _FakeProxy)
+    monkeypatch.setattr("fi.alk.harness.desktop_door.DesktopSession", _FakeDesktopSurface)
+    monkeypatch.setattr(
+        "fi.alk.harness.adopted_browser_shim.shim_enabled_by_env", lambda: False
+    )
+
+    sim_sites = tuple(
+        (str(entry["host"]), str(entry["capability"]))
+        for entry in (manifest.metadata.get("simulated_sites") or ())
+        if isinstance(entry, dict)
+    )
+    ctx = pr.SpawnContext(
+        work_directory=work_dir,
+        port_plan=port_plan,
+        credentials={
+            proc.name: pr.EngineCredentials(username="postgres", password="pw")
+            for proc in manifest.processes
+            if isinstance(proc, pr.ManagedProcess)
+        },
+        secret_values={},
+        secret_purposes={},
+        runner=lambda *_a, **_k: _FakeProcHandle(),
+        prober=lambda *_a, **_k: True,
+        bundle_dir=bundle_dir,
+        simulated_sites=sim_sites,
+        needs_browser=is_browser,
+        surface_config=(
+            SurfaceConfig(local_world=True)
+            if is_browser
+            else SurfaceConfig(
+                local_world=True,
+                desktop=DesktopConfig(enabled=True, width=1280, height=800),
+            )
+        ),
+        browser_factory=(lambda _wi, _log: _FakeKitBrowser()) if is_browser else None,
+    )
+    spawned = pr.spawn_world(manifest, world_index=0, context=ctx)
+    if is_browser:
+        assert 0 in ctx.browsers
+        assert "portal.acme.test" in ctx.browsers[0].routes
+        world = SimpleNamespace(
+            browser_session=ctx.browsers[0].browser_session,
+            desktop_session=None,
+        )
+    else:
+        assert 0 in ctx.desktops
+        world = SimpleNamespace(
+            browser_session=None,
+            desktop_session=ctx.desktops[0],
+        )
+
+    # Run SurfaceAgentCallRunner against a MockTransport endpoint.
+    uploaded: list[tuple[Any, Any]] = []
+
+    class _Adapter:
+        async def upload_artifact(
+            self, payload: Any, *, kind: Any, scenario_key: str, **_k: Any
+        ) -> str:
+            uploaded.append((kind, scenario_key))
+            return f"art-{len(uploaded)}"
+
+    requests_seen: list[dict[str, Any]] = []
+
+    def _mock_turn(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        requests_seen.append(body)
+        if is_browser:
+            return httpx.Response(
+                200,
+                json={
+                    "actions": [
+                        {"tool": "browser_click", "arguments": {"selector": "#approve"}}
+                    ],
+                    "done": True,
+                    "message": "Approved INV-42 on portal.acme.test",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "actions": [
+                    {"tool": "desktop_click", "arguments": {"x": 200, "y": 150}}
+                ],
+                "done": True,
+                "message": "Approved INV-42 on desktop",
+            },
+        )
+
+    transport = httpx.MockTransport(_mock_turn)
+    orig_init = EndpointSurfacePolicy.__init__
+
+    def _init_with_mock_transport(self: Any, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("transport", transport)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(EndpointSurfacePolicy, "__init__", _init_with_mock_transport)
+
+    runner_ctx = CallRunnerContext(
+        job=job,
+        bundle_dir=bundle_dir,
+        work_directory=work_dir,
+        evidence_seam=manifest.runtime.evidence_seam,
+        target_provider_secret_values={CUA_ENDPOINT_TOKEN_SECRET: "tok-spine"},
+        attempt_number=1,
+    )
+    runner = _default_build_call_runner(_Adapter(), runner_ctx)
+    assert isinstance(runner, SurfaceAgentCallRunner)
+
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-spine-0",
+        bundle_digest=manifest.digest,
+        world_index=0,
+        state=RuntimeState.READY,
+        endpoints={},
+    )
+    scenario = SimpleNamespace(
+        scenario_key="sc-approve",
+        source_scenario_key="sc-approve",
+        scenario_id="id-sc-approve",
+    )
+    outcome = asyncio.run(runner.run(scenario, runtime, world=world))
+    assert outcome.turns >= 1
+    assert outcome.stop_reason == "completed"
+    assert outcome.transcript_artifact is not None
+    assert len(requests_seen) == 1
+    assert requests_seen[0]["task"]["surface"] == surface
+    if is_browser:
+        assert ctx.browsers[0].browser_session.clicked == ["#approve"]
+    else:
+        assert any(
+            act.get("x") == 200 and act.get("y") == 150
+            for act in ctx.desktops[0].actions
+        )
+    assert spawned.handles is not None

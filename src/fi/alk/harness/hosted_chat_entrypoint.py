@@ -1531,8 +1531,11 @@ class HostedChatRuntime:
         except Exception:  # noqa: BLE001 - the evals offered are optional context
             job = None
         profile = self._provider_profile(job) if job is not None else None
-        if job is not None and agent_source_kind(job, profile) == "provider":
+        resolved_kind = agent_source_kind(job, profile) if job is not None else None
+        if resolved_kind == "provider":
             source = resolve("provider", name=name, profile=profile or {}, scratch=str(self.source))
+        elif resolved_kind == "cua_endpoint":
+            source = resolve("cua_endpoint", name=name, job=job, scratch=str(self.source))
         else:
             source = resolve(
                 kind if kind in {"repo", "spec"} else "repo",

@@ -946,3 +946,191 @@ def test_agent_page_targets_ignores_blank_tabs_and_records_http_navigation() -> 
         proxy.close()
 
     assert proxy.agent_page_targets() == ["tid-harness"]
+
+
+def test_desktop_session_per_user_xauthority_separation_and_subprocesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under PER_USER isolation, harness X11 clients use a harness-owned Xauthority copy
+    while Xvfb, xdotool, D-Bus, and AT-SPI2 use the svc-agent-owned copy and UID drop."""
+    import os
+    import stat as _stat
+    import subprocess as _subprocess
+    from types import SimpleNamespace
+
+    from fi.alk.harness import desktop_door
+
+    chowned: list[tuple[Path, int, int]] = []
+    popen_calls: list[tuple[list[str], dict[str, object]]] = []
+    run_calls: list[tuple[list[str], dict[str, object]]] = []
+
+    class _FakeProc:
+        pid = 424242
+
+        def poll(self) -> None:
+            return None
+
+    def _fake_which(name: str) -> str | None:
+        return f"/usr/bin/{name}" if name in {
+            "Xvfb",
+            "xauth",
+            "scrot",
+            "ffmpeg",
+            "wmctrl",
+            "xdotool",
+            "dbus-daemon",
+        } else None
+
+    def _fake_create_xauth(path: Path, display: str) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        path.write_bytes(b"mit-magic-cookie-bytes-" + display.encode("ascii"))
+        os.chmod(path, 0o600)
+        return str(path)
+
+    def _fake_safe_chown(path: Path, uid: int, gid: int) -> None:
+        chowned.append((Path(path), uid, gid))
+
+    def _fake_popen(cmd: list[str], **kwargs: object) -> _FakeProc:
+        popen_calls.append((list(cmd), dict(kwargs)))
+        if cmd and "dbus-daemon" in cmd[0]:
+            for arg in cmd:
+                if arg.startswith("--address=unix:path="):
+                    sock = Path(arg.removeprefix("--address=unix:path="))
+                    sock.parent.mkdir(parents=True, exist_ok=True)
+                    sock.write_text("", encoding="utf-8")
+        return _FakeProc()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        run_calls.append((list(cmd), dict(kwargs)))
+        if cmd and cmd[0].endswith("scrot"):
+            out_path = Path(cmd[-1])
+            out_path.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if cmd and cmd[0].endswith("wmctrl"):
+            return SimpleNamespace(
+                returncode=0,
+                stdout="0x01000001  0 9999 host Terminal\n",
+                stderr="",
+            )
+        if cmd and cmd[0].endswith("python3"):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='[{"role": "frame", "name": "Terminal", "depth": 0}]',
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(desktop_door, "can_drop_privileges", lambda: True)
+    monkeypatch.setattr(desktop_door, "safe_chown", _fake_safe_chown)
+    monkeypatch.setattr(desktop_door, "_create_xauthority", _fake_create_xauth)
+    monkeypatch.setattr(desktop_door, "_kill_proc_group", lambda _p: None)
+    monkeypatch.setattr(desktop_door.shutil, "which", _fake_which)
+    monkeypatch.setattr(_subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(_subprocess, "run", _fake_run)
+    monkeypatch.setattr(DesktopSession, "_await_x11", lambda self, timeout=10.0: None)
+    monkeypatch.setattr(DesktopSession, "_start_daemon", lambda self: setattr(self, "_daemon_port", 19999))
+
+    session = DesktopSession(
+        tmp_path / "w0",
+        start_browser=False,
+        uid=2001,
+        gid=2001,
+    )
+    try:
+        session.start()
+
+        assert session._harness_xauth_dir is not None
+        assert session._harness_xauthority is not None
+        assert session._xauth_dir is not None
+        assert session._xauthority is not None
+        assert session._harness_xauthority != session._xauthority
+
+        # Identical cookie bytes, both 0700/0600, ONLY agent copy chowned to 2001:2001.
+        harness_cookie = Path(session._harness_xauthority)
+        agent_cookie = Path(session._xauthority)
+        assert harness_cookie.read_bytes() == agent_cookie.read_bytes()
+        assert _stat.S_IMODE(session._harness_xauth_dir.stat().st_mode) == 0o700
+        assert _stat.S_IMODE(harness_cookie.stat().st_mode) == 0o600
+        assert _stat.S_IMODE(session._xauth_dir.stat().st_mode) == 0o700
+        assert _stat.S_IMODE(agent_cookie.stat().st_mode) == 0o600
+
+        chowned_paths = {p for p, u, g in chowned if (u, g) == (2001, 2001)}
+        assert session._xauth_dir in chowned_paths
+        assert agent_cookie in chowned_paths
+        assert session._harness_xauth_dir not in chowned_paths
+        assert harness_cookie not in chowned_paths
+
+        # Property .xauthority serves harness callers (e.g. VisualRecorder); environment() serves agent.
+        assert session.xauthority == session._harness_xauthority
+        assert session.environment()["XAUTHORITY"] == session._xauthority
+
+        # Xvfb uses the agent-owned cookie and drops to uid 2001.
+        xvfb_cmd, xvfb_kw = next((c, kw) for c, kw in popen_calls if c[0].endswith("Xvfb"))
+        assert "-auth" in xvfb_cmd
+        assert xvfb_cmd[xvfb_cmd.index("-auth") + 1] == session._xauthority
+        assert xvfb_kw.get("user") == 2001
+        assert xvfb_kw.get("group") == 2001
+
+        # screenshot() runs scrot as harness (no user drop), with harness XAUTHORITY and tmpfile in harness dir.
+        png = session.screenshot()
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        scrot_cmd, scrot_kw = next((c, kw) for c, kw in run_calls if c[0].endswith("scrot"))
+        assert "user" not in scrot_kw
+        scrot_env = scrot_kw["env"]
+        assert isinstance(scrot_env, dict)
+        assert scrot_env["XAUTHORITY"] == session._harness_xauthority
+        assert scrot_env["HOME"] == str(session._harness_xauth_dir)
+        assert Path(scrot_cmd[-1]).parent == session._harness_xauth_dir
+
+        # windows() runs wmctrl as harness with harness XAUTHORITY.
+        wins = session.windows()
+        assert len(wins) == 1 and wins[0]["title"] == "Terminal"
+        wmctrl_cmd, wmctrl_kw = next((c, kw) for c, kw in run_calls if c[0].endswith("wmctrl"))
+        assert "user" not in wmctrl_kw
+        assert wmctrl_kw["env"]["XAUTHORITY"] == session._harness_xauthority  # type: ignore[index]
+
+        # _xdotool() drops to agent UID and uses agent XAUTHORITY.
+        session._xdotool("mousemove", "--", "10", "20")
+        xdo_cmd, xdo_kw = next((c, kw) for c, kw in run_calls if c[0].endswith("xdotool"))
+        assert xdo_kw.get("user") == 2001
+        assert xdo_kw["env"]["XAUTHORITY"] == session._xauthority  # type: ignore[index]
+
+        # accessibility_tree() runs python3 -I as agent UID with agent XAUTHORITY, D-Bus, and XDG_RUNTIME_DIR.
+        tree = session.accessibility_tree()
+        assert tree == [{"role": "frame", "name": "Terminal", "depth": 0}]
+        py_cmd, py_kw = next((c, kw) for c, kw in run_calls if c[0].endswith("python3"))
+        assert py_cmd[:3] == ["/usr/bin/python3", "-I", "-c"]
+        assert py_kw.get("user") == 2001
+        assert py_kw.get("group") == 2001
+        assert py_kw["env"]["XAUTHORITY"] == session._xauthority  # type: ignore[index]
+        assert py_kw["env"]["DBUS_SESSION_BUS_ADDRESS"] == session._dbus_address  # type: ignore[index]
+        assert py_kw["env"]["XDG_RUNTIME_DIR"] == str(session._dbus_dir)  # type: ignore[index]
+
+        harness_dir_before = session._harness_xauth_dir
+        agent_dir_before = session._xauth_dir
+    finally:
+        session.close()
+
+    assert not harness_dir_before.exists()
+    assert not agent_dir_before.exists()
+    assert session._harness_xauthority is None
+    assert session._xauthority is None
+    assert session.xauthority is None
+
+
+def test_desktop_session_refuses_missing_xauth_under_per_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import desktop_door
+
+    monkeypatch.setattr(desktop_door, "can_drop_privileges", lambda: True)
+    monkeypatch.setattr(desktop_door, "_create_xauthority", lambda _p, _d: None)
+    monkeypatch.setattr(desktop_door.shutil, "which", lambda n: "/usr/bin/Xvfb" if n == "Xvfb" else None)
+
+    session = DesktopSession(tmp_path / "w0", start_browser=False, uid=2001, gid=2001)
+    with pytest.raises(RuntimeError, match="xauth failed"):
+        session.start()
+    assert session._harness_xauth_dir is None
+    assert session._xauth_dir is None
+
