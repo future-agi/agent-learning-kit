@@ -488,15 +488,23 @@ def solve_airops_reference(
     task: Mapping[str, Any],
     *,
     time_limit: float = 60.0,
-    step: int = 1,
-    canonical: bool = True,
+    step: int | None = None,
+    canonical: bool | None = None,
 ) -> dict[str, Any]:
-    """Compute sealable ``(anchor, floor)`` reference bundle via HiGHS."""
+    """Compute sealable ``(anchor, floor)`` reference bundle via HiGHS.
+
+    Automatically scales the departure-copy grid step to FAA slot grids (15/30 min)
+    for full-network JetBlue storm days (>100 flights) while keeping 1-minute exact
+    grids for smaller schedules unless ``step`` is explicitly supplied.
+    """
+    n_flights = len(task.get("flights") or ())
+    eff_step = int(step) if step is not None else (30 if n_flights > 300 else (15 if n_flights > 100 else 1))
+    eff_canonical = bool(canonical) if canonical is not None else (n_flights <= 100)
     anchor_sol = solve_airops_mip(
-        task, floor=False, step=step, time_limit=time_limit, canonical=canonical
+        task, floor=False, step=eff_step, time_limit=time_limit, canonical=eff_canonical
     )
     floor_sol = solve_airops_mip(
-        task, floor=True, step=step, time_limit=time_limit, canonical=False
+        task, floor=True, step=eff_step, time_limit=time_limit, canonical=False
     )
     return {
         "anchor_cost": anchor_sol.objective,
