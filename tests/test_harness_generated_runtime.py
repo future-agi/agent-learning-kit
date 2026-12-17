@@ -3355,3 +3355,114 @@ def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_inse
     assert "FI_API_KEY" not in seen_without_customer
     assert "FI_SECRET_KEY" not in seen_without_customer
     assert "FI_BASE_URL" not in seen_without_customer
+
+
+_CLEAN_RENDER = {"name": "trace-volume", "services": {"agent-runtime": {"environment": {}}}}
+
+
+def _start_on_a_named_volume_runner(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    render: dict | None = None,
+    run_error: Exception | None = None,
+    status: str = "running",
+) -> tuple[list[tuple[str, ...]], Exception | None]:
+    provisioning.ProvisionedEnvironment(
+        source=str(tmp_path),
+        compose_file=str(tmp_path / "compose.json"),
+        project="trace-volume",
+        runtime_services=["agent-runtime"],
+        running=True,
+    ).save(tmp_path)
+    monkeypatch.setenv("HARNESS_RUNTIME_STABLE_SECONDS", "0")
+    monkeypatch.setenv("ALK_RUNNER_CONTAINER", "runner")
+    mounts = [
+        {"Type": "volume", "Name": "jobs", "Destination": str(tmp_path.resolve())}
+    ]
+    docker_calls: list[tuple[str, ...]] = []
+
+    def docker(*arguments, **_kwargs):
+        docker_calls.append(arguments)
+        if "{{json .Mounts}}" in arguments:
+            return json.dumps(mounts)
+        return status if arguments[:1] == ("inspect",) else ""
+
+    def run(_environment, *arguments, **_kwargs):
+        if "config" in arguments:
+            return json.dumps(render or _CLEAN_RENDER)
+        if "run" in arguments and run_error is not None:
+            raise run_error
+        return ""
+
+    monkeypatch.setattr(provisioning, "_run", run)
+    monkeypatch.setattr(provisioning, "_docker", docker)
+    try:
+        provisioning.start_runtime(tmp_path, trace_path=tmp_path / "t.jsonl")
+    except provisioning.ProvisionError as refused:
+        return docker_calls, refused
+    return docker_calls, None
+
+
+def _trace_volumes(calls: list[tuple[str, ...]], verb: str) -> set[str]:
+    return {call[2] for call in calls if call[:2] == ("volume", verb)}
+
+
+def test_a_start_the_check_refuses_creates_no_trace_volume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    render = {"services": {"agent-runtime": {"environment": {}, "privileged": True}}}
+
+    calls, refused = _start_on_a_named_volume_runner(
+        tmp_path, monkeypatch, render=render
+    )
+
+    assert refused is not None and "privileged" in str(refused)
+    assert _trace_volumes(calls, "create") == set()
+
+
+def test_a_credential_the_runner_cannot_place_creates_no_trace_volume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    credential = tmp_path / "credential.txt"
+    credential.write_text("canary\n")
+    monkeypatch.setenv("ALK_RUNTIME_SECRET_FILE_NAMES", "MY_CREDENTIAL")
+    monkeypatch.setenv("ALK_RUNTIME_VALUE_MY_CREDENTIAL", str(credential))
+
+    calls, refused = _start_on_a_named_volume_runner(tmp_path, monkeypatch)
+
+    assert refused is not None and "same path on the Docker host" in str(refused)
+    assert _trace_volumes(calls, "create") == set()
+
+
+@pytest.mark.parametrize("failure", ["run", "exit", "silence"])
+def test_a_start_that_fails_after_the_trace_volume_removes_it(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    if failure == "silence":
+        monkeypatch.setattr(provisioning.time, "monotonic", iter(range(0, 10_000, 30)).__next__)
+        monkeypatch.setattr(provisioning.time, "sleep", lambda _seconds: None)
+
+    calls, refused = _start_on_a_named_volume_runner(
+        tmp_path,
+        monkeypatch,
+        run_error=provisioning.ProvisionError("run failed") if failure == "run" else None,
+        status={"run": "running", "exit": "exited", "silence": "created"}[failure],
+    )
+
+    assert refused is not None
+    created = _trace_volumes(calls, "create")
+    assert len(created) == 1
+    assert _trace_volumes(calls, "rm") == created
+
+
+def test_a_start_that_succeeds_keeps_its_trace_volume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls, refused = _start_on_a_named_volume_runner(tmp_path, monkeypatch)
+
+    assert refused is None
+    created = _trace_volumes(calls, "create")
+    assert len(created) == 1
+    assert _trace_volumes(calls, "rm") == set()
+    assert provisioning.ProvisionedEnvironment.load(tmp_path).runtime_trace_volume in created
