@@ -1460,13 +1460,19 @@ def _run_fleurs_kn_proof(args: argparse.Namespace, budget: WallClockBudget) -> d
                 grpo_model = prepare_model_for_kbit_training(
                     grpo_model, use_gradient_checkpointing=True
                 )
+            has_lm_prefix = any("language_model" in n for n, _ in grpo_model.named_modules())
+            lora_targets: Any = (
+                r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$"
+                if has_lm_prefix
+                else list(DEFAULT_LORA_TARGET_MODULES)
+            )
             peft_cfg = LoraConfig(
                 r=int(args.lora_r),
                 lora_alpha=int(args.lora_alpha),
                 lora_dropout=0.05,
                 bias="none",
                 task_type="CAUSAL_LM",
-                target_modules=list(DEFAULT_LORA_TARGET_MODULES),
+                target_modules=lora_targets,
             )
             pids = placeholder_token_ids(processor)
 
