@@ -1858,10 +1858,20 @@ async def _w3_joint_judge(goals, world, calls, *, messages=(), scenario=None):
     return {g.name: ((True, "ok") if g.name == "polite" else (False, "no")) for g in goals}
 
 
-def test_u59_u60_gate_world_w3_flag_off_and_on(sealed_retail_single, tmp_path):
+def test_u59_u60_gate_world_w3_flag_off_and_on(sealed_retail_single, tmp_path, monkeypatch):
     env, suite = _build_w3(sealed_retail_single, tmp_path / "w59")
+    from fi.alk.harness.bundle_releases import BundleReleases
 
-    # U59: flag off -> not_settleable as today, nop_weighted == 0.25 recorded
+    arm_calls: list[dict[str, object]] = []
+    real_arm = BundleReleases.arm_weighted_reward
+
+    def _spy_arm(self, episode, **kwargs):
+        arm_calls.append(dict(kwargs))
+        return real_arm(self, episode, **kwargs)
+
+    monkeypatch.setattr(BundleReleases, "arm_weighted_reward", _spy_arm)
+
+    # U59: flag off -> arm_weighted_reward is NOT called, nop_weighted is None, verdict unchanged
     rep_off = gates.gate_world(
         env,
         suite,
@@ -1875,10 +1885,11 @@ def test_u59_u60_gate_world_w3_flag_off_and_on(sealed_retail_single, tmp_path):
     )
     assert len(rep_off.tasks) == 1
     assert rep_off.tasks[0].verdict == "not_settleable"
-    assert rep_off.tasks[0].nop_weighted == 0.25
+    assert rep_off.tasks[0].nop_weighted is None
     assert rep_off.fatal() is False
+    assert arm_calls == []
 
-    # U60: flag on -> vacuous_nop_weighted and fatal() is True
+    # U60: flag on -> arm_weighted_reward IS called (train_only=False), vacuous_nop_weighted, fatal() is True
     rep_on = gates.gate_world(
         env,
         suite,
@@ -1891,8 +1902,24 @@ def test_u59_u60_gate_world_w3_flag_off_and_on(sealed_retail_single, tmp_path):
         sleep=lambda seconds: None,
         require_weighted_nop_zero=True,
     )
+    assert arm_calls == [{"train_only": False}]
     assert rep_on.tasks[0].verdict == "vacuous_nop_weighted"
+    assert rep_on.tasks[0].nop_weighted == 0.25
     assert rep_on.fatal() is True
+
+    # Flag on with nop_weighted == 0.0 -> passes gate as "ok"
+    ok_verdict, ok_detail = gates._task_verdict(
+        untouched=0.0,
+        nop=0.0,
+        has_solution=True,
+        has_deterministic=True,
+        check_broken_detail=None,
+        trainer_unsolvable_detail=None,
+        ref_results=(True,),
+        nop_weighted=0.0,
+        require_weighted_nop_zero=True,
+    )
+    assert (ok_verdict, ok_detail) == ("ok", "")
 
     verdict, detail = gates._task_verdict(
         untouched=0.0,

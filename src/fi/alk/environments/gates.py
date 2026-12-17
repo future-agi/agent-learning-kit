@@ -389,10 +389,15 @@ def _evaluate_task(
     try:
         ep = releases.open_episode(world, split=None, index=None, task=task)
         try:
-            releases.arm_weighted_reward(ep, train_only=False)
+            if require_weighted_nop_zero:
+                releases.arm_weighted_reward(ep, train_only=False)
             decision = releases.grade(ep)
             nop_val = reward_for(decision) if decision is not None else None
-            nop_weighted = (decision.weighted or {}).get("value") if decision is not None else None
+            nop_weighted = (
+                (decision.weighted or {}).get("value")
+                if require_weighted_nop_zero and decision is not None
+                else None
+            )
         finally:
             ep.close()
     except TaskUnavailable:
