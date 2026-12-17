@@ -110,3 +110,16 @@ Every response field is treated as untrusted input: navigation URLs are validate
 | Invalid JSON, extra/missing fields, > 2 MiB body, > 10 actions, or message > 4000 chars | `target_protocol_error` |
 | Tool name not in request `tools` | `policy_protocol_error` |
 | Other HTTP `4xx`/`5xx` or connect failure after retry | `target_agent_failed` |
+
+## Build-Time Validation Probe
+
+Before an environment build completes, ALK runs a single-turn validation probe (`max_turns=1`, up to 10 actions, 90 s overall deadline with up to 30 s reserved for surface observation and the full 60 s per-turn timeout for the endpoint) against `<source.endpoint>` using a representative scenario and a real sandbox browser or desktop surface. Validation requests carry `X-FI-Episode-Id: validate-<id>` and the optional `Authorization: Bearer <CUA_ENDPOINT_TOKEN>` header. Any valid HTTP `200` `TurnResponse` (whether `done: true` or `done: false`) passes the probe, and the world is reset before baseline certification so probe actions do not affect stored baselines.
+
+Endpoint failures during this probe fail the build immediately as agent-owned errors (no LLM repair rounds) using closed build failure codes. Sandbox-side failures (no surface attached, screenshot/observe timeout) are platform errors and are not attributed to the endpoint.
+
+| Condition | Build Failure Code |
+|---|---|
+| HTTP `401` or `403` | `cua_endpoint_auth_failed` |
+| Endpoint did not reply within the 60 s turn timeout or before the probe deadline | `cua_endpoint_timeout` |
+| Invalid URL, non-JSON, schema violation, > 2 MiB body, > 10 actions, or disallowed tool | `cua_endpoint_protocol_error` |
+| Other HTTP `4xx`/`5xx` or connect failure after retry | `cua_endpoint_unreachable` |

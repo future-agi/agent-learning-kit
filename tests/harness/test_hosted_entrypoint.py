@@ -8763,3 +8763,110 @@ def test_a_retell_chat_trial_s_simulated_customer_is_told_its_own_moved_dates(
     assert first["instruction"] == "Book 2026-12-11, say 2026-12-11"
     assert first["persona"] == {"initial_message": "2026-12-11 please"}
     assert second["instruction"] == "Book 2026-12-18, say 2026-12-18"
+
+
+def test_remote_cua_requires_chat_ingress_and_passes_certification_when_passed(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.certification import (
+        CertificationAuthoring,
+        CertificationChecks,
+        CertificationCompiler,
+        CertificationRuntime,
+        CertificationSource,
+        CertificationStatus,
+        CheckStatus,
+        HarnessCertification,
+        requires_chat_ingress,
+        verify_runtime_certification,
+    )
+    from fi.alk.harness.job import (
+        CUA_ENDPOINT,
+        AgentConnection,
+        RepositorySource,
+        RuntimeIsolation,
+        RuntimeRequirements,
+        SourceKind,
+    )
+    from fi.alk.harness.repair_controller import RepairController
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "cua-browser",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "surface": {
+                    "sites": [
+                        {
+                            "name": "Portal",
+                            "host": "portal.acme.test",
+                            "mode": "simulated",
+                            "purpose": "Billing portal",
+                        }
+                    ],
+                    "desktop_apps": [],
+                    "collateral_kinds": [],
+                },
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob(
+        job_id="job-cua-cert",
+        run_id="run-cua-cert",
+        execution=ExecutionMode.HOSTED,
+        source=RepositorySource(
+            kind=SourceKind.REMOTE, endpoint="https://agent.example.com/turn"
+        ),
+        agent=AgentConnection(connector=CUA_ENDPOINT, config={}),
+        metadata={"generic_harness_v1": True, "browser_local_world": True},
+        runtime=RuntimeRequirements(isolation=RuntimeIsolation.DEDICATED_VM),
+    )
+    assert requires_chat_ingress(job, bundle_dir) is True
+
+    bundle_digest = "sha256:" + "a" * 64
+    source_digest = "sha256:" + "b" * 64
+    cert = HarnessCertification.create(
+        status=CertificationStatus.CERTIFIED,
+        source=CertificationSource(
+            repository="https://agent.example.com",
+            commit="none",
+            digest=source_digest,
+            schema_hash="sha256:" + "c" * 64,
+        ),
+        authoring=CertificationAuthoring(
+            contract_hash="sha256:" + "d" * 64,
+            world_ir_hash="sha256:" + "e" * 64,
+            scenario_set_hash="sha256:" + "f" * 64,
+        ),
+        compiler=CertificationCompiler(
+            version="compiler-v1",
+            bundle_digest=bundle_digest,
+        ),
+        runtime=CertificationRuntime(snapshot="snapshot-r1", validation_attempts=1),
+        checks=CertificationChecks(
+            static=CheckStatus.PASSED,
+            schema_and_seed=CheckStatus.PASSED,
+            processes=CheckStatus.PASSED,
+            chat_ingress=CheckStatus.PASSED,
+            source_invariants=CheckStatus.PASSED,
+            scenario_setup_ready="1/1",
+            tool_contract="0/0",
+            reset_equivalence=CheckStatus.PASSED,
+            world_isolation=CheckStatus.PASSED,
+        ),
+        repairs=RepairController().history,
+    )
+    cert_path = tmp_path / "certification.json"
+    cert_path.write_text(cert.model_dump_json(indent=2), encoding="utf-8")
+    verified = verify_runtime_certification(
+        cert_path,
+        bundle_digest=bundle_digest,
+        source_digest=source_digest,
+        chat_ingress_required=True,
+    )
+    assert verified.checks.chat_ingress is CheckStatus.PASSED

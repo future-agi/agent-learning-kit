@@ -723,6 +723,159 @@ def test_connect_only_provider_source_needs_no_agent_process(tmp_path: Path) -> 
     )
 
 
+@pytest.mark.parametrize(
+    ("surface", "metadata", "env_needs", "with_site"),
+    [
+        (
+            "browser",
+            {
+                "generic_harness_v1": True,
+                "surface_works_by": "page",
+                "browser_local_world": True,
+                "simulated_sites": [{"host": "portal.acme.test", "name": "Portal"}],
+            },
+            ["browser"],
+            True,
+        ),
+        (
+            "desktop",
+            {
+                "generic_harness_v1": True,
+                "surface_works_by": "screen",
+                "desktop_environment": {"enabled": True, "width": 1280, "height": 800},
+            },
+            ["desktop"],
+            False,
+        ),
+    ],
+)
+def test_remote_cua_endpoint_builds_without_customer_source_and_passes_preflight(
+    tmp_path: Path,
+    surface: str,
+    metadata: dict[str, object],
+    env_needs: list[str],
+    with_site: bool,
+) -> None:
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING, load_bundle_v2
+
+    source = tmp_path / f"empty-source-{surface}"
+    source.mkdir()
+    authoring = _authoring(tmp_path / f"authoring-{surface}")
+    contract_doc: dict[str, object] = {
+        "agent": f"cua-{surface}",
+        "modality": "chat",
+        "environment_needs": env_needs,
+        "surface": {
+            "sites": (
+                [
+                    {
+                        "name": "Portal",
+                        "host": "portal.acme.test",
+                        "mode": "simulated",
+                        "purpose": "Billing portal",
+                    }
+                ]
+                if with_site
+                else []
+            ),
+            "desktop_apps": [],
+            "collateral_kinds": [],
+        },
+        "tools": [],
+    }
+    (authoring / "contract.json").write_text(
+        json.dumps(contract_doc, indent=2), encoding="utf-8"
+    )
+    with sqlite3.connect(authoring / "world.sqlite") as database:
+        database.execute("CREATE TABLE items (id TEXT PRIMARY KEY)")
+    if with_site:
+        (authoring / "site.json").write_text(
+            json.dumps(
+                {
+                    "host": "portal.acme.test",
+                    "name": "Portal",
+                    "kind": "static",
+                    "version": "1",
+                    "pages": ["/"],
+                    "seed_label": "default",
+                    "reset_method": "database",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        site_dir = authoring / "site"
+        site_dir.mkdir(parents=True, exist_ok=True)
+        (site_dir / "index.html").write_text(
+            "<html><body><h1>Portal</h1></body></html>\n", encoding="utf-8"
+        )
+
+    job = HarnessJob.model_validate(
+        {
+            "job_id": f"cua-{surface}-job",
+            "run_id": f"cua-{surface}-run",
+            "execution": "hosted",
+            "source": {
+                "kind": "remote",
+                "endpoint": "https://agent.example.com/turn",
+            },
+            "agent": {
+                "connector": "cua_endpoint",
+                "config": {},
+                "secret_refs": {
+                    "CUA_ENDPOINT_TOKEN": {
+                        "manager": "platform-vault",
+                        "key": "cua-token",
+                        "purpose": "target_provider",
+                    }
+                },
+            },
+            "scenario_count": 1,
+            "metadata": metadata,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+    plan = resolve_environment_plan(source, job, contract_modality="chat")
+    assert plan.packaging == REMOTE_CUA_PACKAGING
+    assert plan.control_service is None
+
+    output = tmp_path / f"bundle-{surface}"
+    bundle = author_bundle_v2(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=output,
+    )
+    reloaded = load_bundle_v2(output)
+    assert reloaded.digest == bundle.digest
+    assert reloaded.runtime.control_service is None
+    assert reloaded.metadata["packaging"] == REMOTE_CUA_PACKAGING
+    assert reloaded.metadata["environment_needs"] == env_needs
+    process_names = [process.name for process in reloaded.processes]
+    assert "world-db" in process_names
+    if with_site:
+        assert "site-server" in process_names
+    # Preflight passes both with the optional token ref and without any secret ref.
+    preflight_bundle(
+        output,
+        reloaded,
+        parallelism=1,
+        secret_refs={"CUA_ENDPOINT_TOKEN": "target_provider"},
+    )
+    preflight_bundle(
+        output,
+        reloaded,
+        parallelism=1,
+        secret_refs={},
+    )
+
+
 def test_phone_connect_only_uses_platform_telephony_without_target_secret(
     tmp_path: Path,
 ) -> None:

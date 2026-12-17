@@ -351,6 +351,17 @@ async def _understand(args: argparse.Namespace) -> int:
             profile=getattr(args, "provider_profile", None) or {},
             scratch=args.path,
         )
+    elif args.kind == "cua_endpoint":
+        try:
+            source = resolve(
+                args.kind,
+                name=args.name,
+                job=job,
+                scratch=args.path,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     else:
         source = resolve(args.kind, name=args.name, root=args.path, subfolder=subfolder)
     stage, destination = open_stage(
@@ -1569,15 +1580,17 @@ async def _auto_stages(
     scenario_count = getattr(args, "count", job.scenario_count)
 
     async def check_runtime_readiness(stage_args):
+        from .browser_environment import remote_cua_surface
         from .contract import AgentContract
         from .job import SourceKind
 
         contract = AgentContract.model_validate_json(
             (destination / "contract.json").read_text(encoding="utf-8")
         )
-        if contract.modality == "voice" or job.source.kind in (
-            SourceKind.PROVIDER,
-            SourceKind.WEBSITE,
+        if (
+            contract.modality == "voice"
+            or job.source.kind in (SourceKind.PROVIDER, SourceKind.WEBSITE)
+            or remote_cua_surface(job) is not None
         ):
             print("internal chat readiness: not applicable to this target", flush=True)
             return 0
@@ -2345,7 +2358,10 @@ def build_parser() -> argparse.ArgumentParser:
     understand.add_argument("--name", required=True, help="what to call this agent")
     understand.add_argument("--path", required=True, help="where the agent is")
     understand.add_argument(
-        "--kind", default="repo", choices=supported(), help="how the agent is supplied"
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help="how the agent is supplied",
     )
     understand.add_argument("--out", default=None, help="artifact directory")
     understand.add_argument(
@@ -2513,7 +2529,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="agent name (defaults to the repository folder name)",
     )
     auto.add_argument(
-        "--kind", default="repo", choices=supported(), help="how the agent is supplied"
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help="how the agent is supplied",
     )
     auto.add_argument(
         "--out",
@@ -2583,7 +2602,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="agent name (defaults to the repository folder name)",
     )
     author.add_argument(
-        "--kind", default="repo", choices=supported(), help="how the agent is supplied"
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help="how the agent is supplied",
     )
     author.add_argument(
         "--out", required=True, help="fresh authoring artifact directory"
@@ -2601,7 +2623,10 @@ def build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--name", default=None, help=argparse.SUPPRESS)
     chat.add_argument("--path", default=None, help=argparse.SUPPRESS)
     chat.add_argument(
-        "--kind", default="repo", choices=supported(), help=argparse.SUPPRESS
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help=argparse.SUPPRESS,
     )
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)

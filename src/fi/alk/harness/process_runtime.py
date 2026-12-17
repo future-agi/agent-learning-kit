@@ -58,6 +58,7 @@ from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
 
 from .bundle import CapabilityProtocol
 from .bundle_v2 import (
+    REMOTE_CUA_PACKAGING,
     BaselineStrategy,
     CapabilityV2,
     EnvironmentBundleV2,
@@ -7244,6 +7245,32 @@ class WorldSpawnResult:
     endpoints: dict[str, RuntimeEndpoint]
 
 
+def _world_surface_environment(
+    context: SpawnContext,
+    world_index: int,
+    endpoints: dict[str, RuntimeEndpoint],
+    *,
+    keep_surface_alive: bool = False,
+) -> dict[str, str]:
+    """Start or reuse a world's browser/desktop surface and return its environment variables."""
+    if keep_surface_alive:
+        existing_browser = context.browsers.get(world_index)
+        live_session = (
+            getattr(existing_browser, "browser_session", None)
+            if existing_browser is not None
+            else None
+        )
+        is_alive_fn = (
+            getattr(live_session, "is_alive", None)
+            if live_session is not None
+            else None
+        )
+        if callable(is_alive_fn) and is_alive_fn():
+            sync_world_surface_routes(context, world_index, endpoints)
+            return dict(existing_browser.environment())
+    return world_browser_environment(context, world_index, endpoints)
+
+
 def spawn_world(
     manifest: EnvironmentBundleV2,
     *,
@@ -7371,29 +7398,12 @@ def spawn_world(
                             }
                         )
                     if browser_environment is None:
-                        if keep_surface_alive:
-                            existing_browser = context.browsers.get(world_index)
-                            live_session = (
-                                getattr(existing_browser, "browser_session", None)
-                                if existing_browser is not None
-                                else None
-                            )
-                            is_alive_fn = (
-                                getattr(live_session, "is_alive", None)
-                                if live_session is not None
-                                else None
-                            )
-                            if callable(is_alive_fn) and is_alive_fn():
-                                sync_world_surface_routes(
-                                    context, world_index, endpoints
-                                )
-                                browser_environment = dict(
-                                    existing_browser.environment()
-                                )
-                        if browser_environment is None:
-                            browser_environment = world_browser_environment(
-                                context, world_index, endpoints
-                            )
+                        browser_environment = _world_surface_environment(
+                            context,
+                            world_index,
+                            endpoints,
+                            keep_surface_alive=keep_surface_alive,
+                        )
                     agent_environment = {
                         **(
                             _egress_environment(
@@ -7445,6 +7455,16 @@ def spawn_world(
                     credentials=context.credentials,
                     prober=context.prober,
                 )
+        if (
+            browser_environment is None
+            and manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+        ):
+            browser_environment = _world_surface_environment(
+                context,
+                world_index,
+                endpoints,
+                keep_surface_alive=keep_surface_alive,
+            )
         sync_world_surface_routes(context, world_index, endpoints)
     except BaseException as exc:
         # N4, p6-review-r2 (MAJOR): a `depends_on_timeout`/`spawn_failed` partway through this
@@ -10427,7 +10447,10 @@ def _clone_or_reset_world(
             if name not in agent_process_names
         }
         kept_handles.update(new_handles)
-        if agent_process_names:
+        if (
+            agent_process_names
+            or manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
+        ):
             return spawn_world(
                 manifest,
                 world_index=world_index,

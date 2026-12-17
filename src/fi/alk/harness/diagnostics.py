@@ -311,6 +311,31 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
         ),
+        "cua_endpoint_auth_failed": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_timeout": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_protocol_error": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_endpoint_unreachable": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.AGENT,
+            retryable=False,
+        ),
+        "cua_surface_unavailable": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=False,
+        ),
     }
 )
 

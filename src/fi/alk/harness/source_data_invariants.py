@@ -334,6 +334,34 @@ def prune_invariant_scopes(authoring: Path) -> list[str]:
     return dropped
 
 
+def _record_not_applicable(
+    artifact: Path,
+    contract_path: Path,
+    files: dict[str, Path],
+    reason: str,
+) -> list[dict]:
+    """Persist an explicit not-applicable source-data invariant record and verify stability on reuse."""
+    evidence = {
+        "status": "not_applicable",
+        "reason": reason,
+        "checks": [],
+        "tool_execution_proven": False,
+        "contract_sha256": (
+            hashlib.sha256(contract_path.read_bytes()).hexdigest()
+            if contract_path.is_file()
+            else None
+        ),
+        "source_sha256": {
+            name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for name, path in files.items()
+        },
+    }
+    if artifact.exists() and json.loads(artifact.read_text()) != evidence:
+        raise ValueError("Source or contract changed after data-free review")
+    artifact.write_text(json.dumps(evidence, indent=2) + "\n")
+    return []
+
+
 async def author_invariants(
     source: Path,
     authoring: Path,
@@ -342,6 +370,7 @@ async def author_invariants(
     endpoints=None,
     reuse_only: bool = False,
     allow_empty_on_reuse: bool = False,
+    remote_surface: str | None = None,
 ) -> list[dict]:
     files = source_files(source, saved_folder(authoring))
     scenarios = {}
@@ -353,9 +382,20 @@ async def author_invariants(
         scenarios[key] = path
     artifact = authoring / ARTIFACT
     unavailable = "Certify-only: no saved source-data invariant review to reuse"
+    contract_path = authoring / "contract.json"
+    if remote_surface and not files:
+        return _record_not_applicable(
+            artifact,
+            contract_path,
+            files,
+            (
+                f"Remote cua_endpoint agent ({remote_surface}) has no source to review; "
+                "the generated world's business tables are written by the harness and "
+                "are not certified against source"
+            ),
+        )
     # A non-relational declaration is insufficient on its own: even empty business
     # tables require SQL review. Private application state is not certified here.
-    contract_path = authoring / "contract.json"
     if contract_path.is_file():
         contract = AgentContract.model_validate_json(contract_path.read_text())
         store_kind = (
@@ -366,32 +406,15 @@ async def author_invariants(
             state = await asyncio.to_thread(world.state)
             business_tables = {name for name in state if not is_harness_table(name)}
             if not business_tables:
-                evidence = {
-                    "status": "not_applicable",
-                    "reason": (
-                        "In-process agent state has no runtime SQL business tables"
-                        if store_kind == "in_process"
-                        else "Declared non-relational store has no runtime SQL business tables; "
-                        "private application state is not certified"
-                        if non_relational_store
-                        else "No custom tools, data-store seam, dependencies or runtime business tables"
-                    ),
-                    "checks": [],
-                    "tool_execution_proven": False,
-                    "contract_sha256": hashlib.sha256(
-                        contract_path.read_bytes()
-                    ).hexdigest(),
-                    "source_sha256": {
-                        name: hashlib.sha256(path.read_bytes()).hexdigest()
-                        for name, path in files.items()
-                    },
-                }
-                if artifact.exists() and json.loads(artifact.read_text()) != evidence:
-                    raise ValueError(
-                        "Source or contract changed after data-free review"
-                    )
-                artifact.write_text(json.dumps(evidence, indent=2) + "\n")
-                return []
+                reason = (
+                    "In-process agent state has no runtime SQL business tables"
+                    if store_kind == "in_process"
+                    else "Declared non-relational store has no runtime SQL business tables; "
+                    "private application state is not certified"
+                    if non_relational_store
+                    else "No custom tools, data-store seam, dependencies or runtime business tables"
+                )
+                return _record_not_applicable(artifact, contract_path, files, reason)
             unavailable = (
                 "Certify-only: the live world has business tables, so the data-free "
                 "source review no longer applies and invariants must be authored again"

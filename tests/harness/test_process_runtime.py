@@ -15277,3 +15277,260 @@ def test_bundle_origin_world_door_exit_and_timeout_report_infrastructure_not_com
         code=ReasonCode.DEPENDS_ON_TIMEOUT,
         owner=RepairOwner.INFRASTRUCTURE,
     )
+
+
+def test_spawn_world_remote_cua_starts_and_reuses_browser_without_svc_agent(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.browser_environment import SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"]["control_service"] = None
+        body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+        body["capabilities"] = {
+            k: v
+            for k, v in body["capabilities"].items()
+            if v["service"] in {p["name"] for p in body["processes"]}
+        }
+        body["readiness"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _manifest(_no_agent)
+    created: list[Any] = []
+
+    class _FakeBrowserSession:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    class _FakeKitBrowser:
+        def __init__(self) -> None:
+            self.started = 0
+            self.routes: dict[str, Any] = {}
+            self.browser_session = _FakeBrowserSession()
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def start(self) -> None:
+            self.started += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    def _make_browser(_world_index: int, _log: Any) -> _FakeKitBrowser:
+        inst = _FakeKitBrowser()
+        created.append(inst)
+        return inst
+
+    from dataclasses import replace as _replace
+
+    ctx = _replace(
+        _spawn_context(
+            manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work",
+        ),
+        surface_config=SurfaceConfig(local_world=True),
+        needs_browser=True,
+        browser_factory=_make_browser,
+    )
+
+    pr.spawn_world(manifest, world_index=0, context=ctx)
+    assert 0 in ctx.browsers
+    assert len(created) == 1
+    assert created[0].started == 1
+
+    # keep_surface_alive=True reuses the live session without calling start() again.
+    pr.spawn_world(manifest, world_index=0, context=ctx, keep_surface_alive=True)
+    assert len(created) == 1
+    assert created[0].started == 1
+
+
+def test_spawn_world_remote_cua_starts_desktop_and_provider_connect_only_starts_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.browser_environment import DesktopConfig, SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _empty_manifest(packaging: str) -> EnvironmentBundleV2:
+        def _mutate(body: dict[str, Any]) -> dict[str, Any]:
+            body["runtime"]["control_service"] = None
+            body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+            body["capabilities"] = {
+                k: v
+                for k, v in body["capabilities"].items()
+                if v["service"] in {p["name"] for p in body["processes"]}
+            }
+            body["readiness"] = []
+            body["metadata"] = {"packaging": packaging}
+            return body
+
+        return _manifest(_mutate)
+
+    class _FakeProxy:
+        url = "http://127.0.0.1:18080"
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.routes: dict[str, Any] = {}
+
+        def set_routes(self, routes: dict[str, Any]) -> None:
+            self.routes = dict(routes)
+
+        def close(self) -> None:
+            return None
+
+    class _FakeDesktop:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            self.started = 0
+            self.browser = None
+
+        def start(self) -> None:
+            self.started += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"DISPLAY": ":99"}
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("fi.alk.harness.kit_browser.BrowserProxy", _FakeProxy)
+    monkeypatch.setattr("fi.alk.harness.desktop_door.DesktopSession", _FakeDesktop)
+    monkeypatch.setattr(
+        "fi.alk.harness.adopted_browser_shim.shim_enabled_by_env", lambda: False
+    )
+
+    from dataclasses import replace as _replace
+
+    desktop_manifest = _empty_manifest(REMOTE_CUA_PACKAGING)
+    desktop_ctx = _replace(
+        _spawn_context(
+            desktop_manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work-desk",
+        ),
+        surface_config=SurfaceConfig(
+            local_world=True,
+            desktop=DesktopConfig(enabled=True, width=1280, height=800),
+        ),
+    )
+    pr.spawn_world(desktop_manifest, world_index=0, context=desktop_ctx)
+    assert 0 in desktop_ctx.desktops
+    assert desktop_ctx.desktops[0].started == 1
+
+    # provider_connect_only still starts neither browser nor desktop.
+    provider_manifest = _empty_manifest("provider_connect_only")
+    provider_ctx = _replace(
+        _spawn_context(
+            provider_manifest,
+            instances=1,
+            bundle_dir=tmp_path,
+            work_directory=tmp_path / "work-prov",
+        ),
+        surface_config=SurfaceConfig(
+            local_world=True,
+            desktop=DesktopConfig(enabled=True, width=1280, height=800),
+        ),
+    )
+    pr.spawn_world(provider_manifest, world_index=0, context=provider_ctx)
+    assert provider_ctx.browsers == {}
+    assert provider_ctx.desktops == {}
+
+
+def test_clone_or_reset_world_in_place_restores_remote_cua_surface(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace as _replace
+
+    from fi.alk.harness.browser_environment import SurfaceConfig
+    from fi.alk.harness.bundle_v2 import REMOTE_CUA_PACKAGING
+
+    def _no_agent(body: dict[str, Any]) -> dict[str, Any]:
+        body["runtime"]["control_service"] = None
+        body["processes"] = [p for p in body["processes"] if p["kind"] == "managed"]
+        body["capabilities"] = {
+            k: v
+            for k, v in body["capabilities"].items()
+            if v["service"] in {p["name"] for p in body["processes"]}
+        }
+        body["readiness"] = []
+        body["metadata"] = {"packaging": REMOTE_CUA_PACKAGING}
+        return body
+
+    manifest = _manifest(_no_agent)
+
+    class _FakeBrowserNoLiveReset:
+        def __init__(self) -> None:
+            self.starts = 0
+            self.stops = 0
+            self.browser_session = None
+
+        def set_routes(self, _routes: dict[str, Any]) -> None:
+            return None
+
+        def start(self) -> None:
+            self.starts += 1
+
+        def stop(self) -> None:
+            self.stops += 1
+
+        def environment(self) -> dict[str, str]:
+            return {"ALK_BROWSER_CDP_URL": "http://127.0.0.1:9222"}
+
+    browser = _FakeBrowserNoLiveReset()
+    base_ctx = _spawn_context(
+        manifest,
+        instances=1,
+        bundle_dir=tmp_path,
+        work_directory=tmp_path / "work",
+    )
+    job_shared_plan = _replace(
+        base_ctx.port_plan,
+        job_shared=frozenset(p.name for p in manifest.processes),
+    )
+    ctx = _replace(
+        base_ctx,
+        port_plan=job_shared_plan,
+        surface_config=SurfaceConfig(local_world=True),
+        needs_browser=True,
+        browser_factory=lambda _wi, _log: browser,
+    )
+    # Initial spawn starts the browser once.
+    initial = pr.spawn_world(manifest, world_index=0, context=ctx)
+    assert browser.starts == 1
+    assert browser.stops == 0
+
+    baseline = pr.BuildOutput(
+        bundle_digest=manifest.digest,
+        stores=[
+            pr.StoreBaselineRecord(
+                capability=manifest.seed.stores[0].capability,
+                process_name=manifest.processes[0].name,
+                engine=manifest.processes[0].engine,
+                strategy=manifest.seed.stores[0].baseline.strategy,
+                inputs_digest=manifest.seed.stores[0].baseline.inputs_digest,
+                baseline_reference="tpl_base",
+                row_counts={},
+            ),
+        ],
+        conformance=True,
+    )
+    # In-place reset stops a non-live-reset browser, then respawn via spawn_world restarts it.
+    pr._clone_or_reset_world(
+        manifest,
+        world_index=0,
+        context=ctx,
+        baseline=baseline,
+        job_shared_handles=initial.handles,
+        existing_handles=initial.handles,
+        keep_processes=True,
+    )
+    assert browser.stops == 1
+    assert browser.starts == 2
+    assert ctx.browsers[0] is browser

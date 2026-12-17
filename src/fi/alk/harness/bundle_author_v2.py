@@ -50,9 +50,11 @@ from .source_schema.ddl import (
 )
 from .source_schema.postgres import _logical_scalar
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
+from .browser_environment import remote_cua_surface
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
     BUNDLE_V2_SCHEMA_VERSION,
+    REMOTE_CUA_PACKAGING,
     BaselineStrategy,
     BundleFileV2,
     BundleProvenanceV2,
@@ -6959,6 +6961,16 @@ def resolve_environment_plan(
     ):
         return EnvironmentPlanV2(
             packaging="provider_connect_only",
+            control_service=None,
+            processes=tuple(processes),
+            capabilities=capabilities,
+            readiness=tuple(readiness),
+        )
+
+    if remote_cua_surface(job) is not None:
+        # The harness drives the surface itself; there is no customer process to discover or launch.
+        return EnvironmentPlanV2(
+            packaging=REMOTE_CUA_PACKAGING,
             control_service=None,
             processes=tuple(processes),
             capabilities=capabilities,
