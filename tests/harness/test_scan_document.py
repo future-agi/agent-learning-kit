@@ -194,6 +194,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "start_command",
         "framework_version",
         "secondary_frameworks",
+        "env_names_truncated",
     )
 
     none, _, _ = _finish([])

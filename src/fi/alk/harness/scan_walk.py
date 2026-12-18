@@ -1148,6 +1148,7 @@ class Candidate:
     evidence: tuple[tuple[str, str, int], ...]
     env_reads: tuple[tuple[str, EnvKind, str, int], ...] = ()
     providers: tuple[str, ...] = ()
+    env_names_truncated: bool = False
 
     @property
     def required_env(self) -> tuple[str, ...]:
@@ -1281,6 +1282,7 @@ class _Owned:
     has_explicit_tools: bool = False
     fallback_tools: tuple[str, ...] = ()
     js_paths: tuple[str, ...] = ()
+    env_names_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -4364,7 +4366,7 @@ def _apply_js_env_and_tools(
     explicit_tools_count: int,
     has_explicit_tools: bool,
     fallback_tools: set[str],
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, bool]:
     """Bounded JS/TS Layer 2/3 env resolution and explicit-over-fallback tool count.
 
     Layer 1 (`facts.env` / `facts.env_reads`) is already folded bounded to `ENV_NAMES_KEPT`
@@ -4372,7 +4374,7 @@ def _apply_js_env_and_tools(
     names participate in ranking and `MODEL_PROVIDER_KEYS` promotion identically on both paths.
     """
     if not js_paths:
-        return names, explicit_tools_count
+        return names, explicit_tools_count, False
     owned_js = set(js_paths)
     defs_by_name: dict[str, dict[str, list[tuple[int | str, str, EnvKind, int]]]] = {}
     call_sites: list[tuple[str, str, int | str]] = []
@@ -4447,6 +4449,7 @@ def _apply_js_env_and_tools(
                     ):
                         _update_row_read(extra_reads, env_name, kind, def_path, line)
 
+    env_truncated = False
     if extra_reads:
         for env_name, (kind, path, line) in extra_reads.items():
             _update_row_read(reads, env_name, kind, path, line)
@@ -4456,7 +4459,7 @@ def _apply_js_env_and_tools(
             held = reads.get(name)
             return _read_rank(held[0]) if held is not None else _read_rank("optional")
 
-        names = _kept_by_rank(merged, rank)
+        names, env_truncated = _kept_by_rank_with_overflow(merged, rank)
         kept_set = set(names)
         for name in [n for n in reads if n not in kept_set]:
             del reads[name]
@@ -4466,7 +4469,7 @@ def _apply_js_env_and_tools(
         if has_explicit_tools
         else min(len(fallback_tools), _TOOLS_COUNTED)
     )
-    return names, final_tools
+    return names, final_tools, env_truncated
 
 
 def _is_project_pyproject(data: bytes) -> bool:
@@ -6698,6 +6701,7 @@ class _Walk:
             ]
         owned = self._owned(subfolder, deeper, is_js=is_js)
         names = list(owned.names)
+        env_truncated = owned.env_names_truncated
         tools = owned.tools
         has_explicit_tools = owned.has_explicit_tools
         fallback_tools = set(owned.fallback_tools)
@@ -6719,7 +6723,10 @@ class _Walk:
                 if facts.js.fallback_tools:
                     fallback_tools.update(facts.js.fallback_tools)
             if facts.env:
-                names = _first_names((names, facts.env), _file_rank(reads, facts))
+                names, step_truncated = _first_names_with_overflow(
+                    (names, facts.env), _file_rank(reads, facts)
+                )
+                env_truncated = env_truncated or step_truncated
                 _keep_file_reads(reads, agent.entry, facts, names)
             if facts.tools:
                 tools = min(tools + len(facts.tools), _TOOLS_COUNTED)
@@ -6740,9 +6747,10 @@ class _Walk:
                     ):
                         fallback_tools.update(dep_facts.js.fallback_tools)
                 if dep_facts.env:
-                    names = _first_names(
+                    names, step_truncated = _first_names_with_overflow(
                         (names, dep_facts.env), _file_rank(reads, dep_facts)
                     )
+                    env_truncated = env_truncated or step_truncated
                     _keep_file_reads(reads, dep, dep_facts, names)
                 for key in _file_keys(
                     dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
@@ -6753,7 +6761,7 @@ class _Walk:
             for name in sorted(self.templates.get(folder, ())):
                 templates.setdefault(name, self.template_files[folder])
         if is_js and js_paths:
-            names, tools = _apply_js_env_and_tools(
+            names, tools, js_truncated = _apply_js_env_and_tools(
                 js_paths,
                 self.facts,
                 templates,
@@ -6764,7 +6772,11 @@ class _Walk:
                 has_explicit_tools,
                 fallback_tools,
             )
-        env_names = _env_names(names, set(templates), keys, reads)
+            env_truncated = env_truncated or js_truncated
+        env_names, final_truncated = _env_names_with_overflow(
+            names, set(templates), keys, reads
+        )
+        env_truncated = env_truncated or final_truncated
         project_file = self._projects_for(agent.entry).file_in(subfolder)
         effective_builds = (
             _effective_builds(facts, shadowed_openai=shadowed_openai)
@@ -6800,6 +6812,7 @@ class _Walk:
             ),
             partial=False,
             env_names=env_names,
+            env_names_truncated=env_truncated,
             env_reads=_row_env_reads(env_names, reads, keys, templates),
             providers=tuple(sorted(provider_set)),
             tools=tools,
@@ -6861,6 +6874,7 @@ class _Walk:
         paths = self._sorted
         start, end = _range(paths, subfolder)
         names: list[str] = []
+        env_truncated = False
         tools: set[str] = set()
         fallback_tools: set[str] = set()
         js_paths: list[str] = []
@@ -6885,9 +6899,10 @@ class _Walk:
                         if facts.js.fallback_tools and len(fallback_tools) < _TOOLS_COUNTED:
                             fallback_tools.update(facts.js.fallback_tools)
                     if facts.env:
-                        names = _first_names(
+                        names, step_truncated = _first_names_with_overflow(
                             (names, facts.env), _file_rank(reads, facts)
                         )
+                        env_truncated = env_truncated or step_truncated
                         _keep_file_reads(reads, path, facts, names)
                     if len(tools) < _TOOLS_COUNTED:
                         tools.update(facts.tools)
@@ -6904,6 +6919,7 @@ class _Walk:
             has_explicit_tools=bool(tools),
             fallback_tools=tuple(sorted(fallback_tools))[:_TOOLS_COUNTED],
             js_paths=tuple(js_paths),
+            env_names_truncated=env_truncated,
         )
         self._owned_by[cache_key] = owned
         return owned
@@ -7279,12 +7295,19 @@ def _range(paths: list[str], folder: str) -> tuple[int, int]:
     return bisect_left(paths, folder + "/"), bisect_left(paths, folder + "0")
 
 
-def _kept_by_rank(names: list[str], rank: Callable[[str], int]) -> list[str]:
+def _kept_by_rank_with_overflow(
+    names: list[str], rank: Callable[[str], int]
+) -> tuple[list[str], bool]:
     if len(names) <= ENV_NAMES_KEPT:
-        return names
+        return names, False
     order = sorted(range(len(names)), key=lambda at: (rank(names[at]), at))
     chosen = set(order[:ENV_NAMES_KEPT])
-    return [name for at, name in enumerate(names) if at in chosen]
+    return [name for at, name in enumerate(names) if at in chosen], True
+
+
+def _kept_by_rank(names: list[str], rank: Callable[[str], int]) -> list[str]:
+    kept, _ = _kept_by_rank_with_overflow(names, rank)
+    return kept
 
 
 def _read_rank(kind: EnvKind) -> int:
@@ -7304,34 +7327,49 @@ def _file_rank(
     return rank
 
 
-def _first_names(
+def _first_names_with_overflow(
     groups: Iterable[Iterable[str]], rank: Callable[[str], int] | None = None
-) -> list[str]:
-    """The first `ENV_NAMES_KEPT` distinct names in order, from groups each already in order.
-    One group stops at its first name past the last kept, so no more than that is held. With
-    ``rank``, the names kept past the cap are the best ranked, still listed in order."""
+) -> tuple[list[str], bool]:
+    """The first `ENV_NAMES_KEPT` distinct names in order, from groups each already in order,
+    plus whether any distinct name was dropped past the cap. One group stops at its first name
+    past the last kept, so no more than that is held. With ``rank``, the names kept past the
+    cap are the best ranked, still listed in order."""
     if rank is not None:
-        return _kept_by_rank(sorted({name for names in groups for name in names}), rank)
+        return _kept_by_rank_with_overflow(
+            sorted({name for names in groups for name in names}), rank
+        )
     kept: list[str] = []
+    truncated = False
     for names in groups:
         for name in names:
             if len(kept) >= ENV_NAMES_KEPT and name >= kept[-1]:
-                break
+                if name > kept[-1]:
+                    truncated = True
+                    break
+                continue
             at = bisect_left(kept, name)
             if at < len(kept) and kept[at] == name:
                 continue
             kept.insert(at, name)
             if len(kept) > ENV_NAMES_KEPT:
                 kept.pop()
+                truncated = True
+    return kept, truncated
+
+
+def _first_names(
+    groups: Iterable[Iterable[str]], rank: Callable[[str], int] | None = None
+) -> list[str]:
+    kept, _ = _first_names_with_overflow(groups, rank)
     return kept
 
 
-def _env_names(
+def _env_names_with_overflow(
     code: list[str],
     templates: set[str],
     implied: Iterable[str] = (),
     reads: dict[str, tuple[EnvKind, str, int]] | None = None,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], bool]:
     """A row's setting names: the code's first, then the names in `_SDK_SETTINGS` the code
     doesn't read that a template lists or ``implied`` holds, up to `ENV_NAMES_KEPT`, the most
     the answer file writes. ``code`` is the code's first names (`_first_names`): when it is
@@ -7359,7 +7397,20 @@ def _env_names(
             return _read_rank(read[0])
         return _read_rank("optional") if name in in_code else _read_rank("optional") + 1
 
-    return tuple(_kept_by_rank([*clean_code, *sorted(sdk - in_code)], rank))
+    kept, truncated = _kept_by_rank_with_overflow(
+        [*clean_code, *sorted(sdk - in_code)], rank
+    )
+    return tuple(kept), truncated
+
+
+def _env_names(
+    code: list[str],
+    templates: set[str],
+    implied: Iterable[str] = (),
+    reads: dict[str, tuple[EnvKind, str, int]] | None = None,
+) -> tuple[str, ...]:
+    kept, _ = _env_names_with_overflow(code, templates, implied, reads)
+    return kept
 
 
 def _implied_keys(
@@ -7793,6 +7844,7 @@ def describe_entry(
     explicit_tools: set[str] = set()
     fallback_tools: set[str] = set()
     code_names: list[str] = []
+    env_truncated = False
     for path in sorted(reading.facts):
         found = reading.facts[path]
         if found.js is not None:
@@ -7800,7 +7852,10 @@ def describe_entry(
             if found.js.fallback_tools and len(fallback_tools) < _TOOLS_COUNTED:
                 fallback_tools.update(found.js.fallback_tools)
         if found.env:
-            code_names = _first_names((code_names, found.env), _file_rank(reads, found))
+            code_names, step_truncated = _first_names_with_overflow(
+                (code_names, found.env), _file_rank(reads, found)
+            )
+            env_truncated = env_truncated or step_truncated
             _keep_file_reads(reads, path, found, code_names)
         if len(explicit_tools) < _TOOLS_COUNTED:
             explicit_tools.update(found.tools)
@@ -7828,7 +7883,7 @@ def describe_entry(
         return edges
 
     if is_js and js_paths:
-        code, tools = _apply_js_env_and_tools(
+        code, tools, js_truncated = _apply_js_env_and_tools(
             js_paths,
             reading.facts,
             reading.templates,
@@ -7839,10 +7894,14 @@ def describe_entry(
             bool(explicit_tools),
             fallback_tools,
         )
+        env_truncated = env_truncated or js_truncated
     else:
         code = code_names
         tools = min(len(explicit_tools), _TOOLS_COUNTED)
-    env_names = _env_names(code, set(reading.templates), keys, reads)
+    env_names, final_truncated = _env_names_with_overflow(
+        code, set(reading.templates), keys, reads
+    )
+    env_truncated = env_truncated or final_truncated
     entry_shadowed = facts is not None and reading.shadows_openai(entry, facts)
     project_file = projects.file_in(subfolder)
     partial = reading.partial or reading.short
@@ -7865,6 +7924,7 @@ def describe_entry(
         ),
         partial=partial,
         env_names=env_names,
+        env_names_truncated=env_truncated,
         env_reads=_row_env_reads(env_names, reads, keys, reading.templates),
         tools=tools,
         prompt_files=reading.prompt_files,

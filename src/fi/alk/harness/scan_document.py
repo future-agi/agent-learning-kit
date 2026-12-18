@@ -100,6 +100,7 @@ _OPTIONAL_AGENT_KEYS = (
     "start_command",
     "framework_version",
     "secondary_frameworks",
+    "env_names_truncated",
 )
 _INSTRUMENTATIONS = ("traceai", "opentelemetry", "none")
 _ENTRY_OPTION_KEYS = ("path", "reason")
@@ -437,10 +438,16 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         if len(cleaned_group) >= 2:
             static_groups.append(cleaned_group)
     choice_members = [env for grp in static_groups for env in grp]
+    raw_merged_env = list(
+        dict.fromkeys([*candidate.env_names, *required, *choice_members])
+    )
     merged_env = _kept_by_rank(
-        list(dict.fromkeys([*candidate.env_names, *required, *choice_members])),
+        raw_merged_env,
         _env_rank(candidate, frozenset(required), frozenset(choice_members)),
     )
+    env_names_truncated = bool(
+        getattr(candidate, "env_names_truncated", False)
+    ) or len(raw_merged_env) > len(merged_env)
     kept_env = set(merged_env)
     required = tuple(name for name in required if name in kept_env)
     required_set = set(required)
@@ -484,6 +491,7 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "confidence": _confidence(row, shares),
         "evidence": _evidence(row, shares),
         "env_names": merged_env,
+        **({"env_names_truncated": True} if env_names_truncated else {}),
         "required_env_names": list(required),
         **({"required_env_choices": choices} if choices else {}),
         **(
@@ -854,6 +862,10 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             longest=128,
             pattern=_ENV_NAME_PATTERN,
         )
+    if "env_names_truncated" in agent and not isinstance(
+        agent["env_names_truncated"], bool
+    ):
+        problems.append(f"{where}.env_names_truncated.type")
     if "required_env_names" in agent:
         problems += _texts_problems(
             agent["required_env_names"],
