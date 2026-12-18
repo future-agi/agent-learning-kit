@@ -3529,7 +3529,8 @@ def test_native_python_provisions_source_pin(tmp_path: Path, version: str, manif
     command = " ".join(process.build_commands[0])
     assert "uv " in command
     assert "--python" in command
-    assert version in command
+    minor = ".".join(version.split(".")[:2])
+    assert f"=={minor}.*" in command
     if manifest != "pyproject.toml":
         assert process.run_command == [".venv/bin/python", "agent.py"]
 
@@ -9023,9 +9024,7 @@ def test_native_runtime_honors_declared_python_version(tmp_path: Path, version: 
     )
     process = next(p for p in plan.processes if p.name == "agent")
     command = process.build_commands[0]
-    assert command[command.index("--python") + 1] == (
-        "==3.12.*,>=3.12" if version == "3.12" else "python3.12.8"
-    )
+    assert command[command.index("--python") + 1] == "==3.12.*,>=3.12"
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 @pytest.mark.parametrize("version", ["3.10+", "3.12+"])
@@ -10098,7 +10097,6 @@ def test_native_python_selects_compatible_uv_environment_without_overriding_expl
                         needs_secrets=False, version=version)
     command = plan.build_commands[0]
     assert command[command.index("--python") + 1] == (
-        "python3.13.8" if version == "3.13.8" else
         "python3.13" if version == ">=3.11" else "<3.15,==3.13.*,>=3.11"
     )
 
