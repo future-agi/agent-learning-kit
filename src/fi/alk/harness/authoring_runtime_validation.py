@@ -3333,8 +3333,40 @@ async def validate_once(
                         },
                     )
                     if result.failure:
+                        from .diagnostics import HarnessDiagnostic
+                        from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                        detail = f"{scenario.scenario_key}: {name}: {result.failure}"
+                        try:
+                            domain = FailureDomain(result.failure.domain)
+                        except ValueError:
+                            domain = FailureDomain.HARNESS
+                        try:
+                            diagnostics = (
+                                HarnessDiagnostic.create(
+                                    stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                    component="runtime_validation",
+                                    code=result.failure.code,
+                                    message=detail,
+                                ),
+                            )
+                        except ValueError:
+                            diagnostics = ()
                         raise RuntimeValidationError(
-                            phase, f"{scenario.scenario_key}: {name}: {result.failure}"
+                            phase,
+                            detail,
+                            diagnostics=diagnostics,
+                            failure=HarnessFailure(
+                                domain=domain,
+                                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                code=result.failure.code,
+                                message=detail,
+                                retryable=False,
+                                details={
+                                    "scenario_key": scenario.scenario_key,
+                                    "phase": name,
+                                },
+                            ),
                         )
                     if name == "setup":
                         source_key = (
