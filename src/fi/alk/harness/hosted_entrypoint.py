@@ -1354,7 +1354,7 @@ class OutboundAdapter:
         # Stores `None` for bytes once the offline `.bin` mirror is written so queued retries do not pin gigabytes
         # in RAM; keeps the bytes in memory only if writing the mirror failed.
         self._failed_uploads: dict[
-            str, tuple[bytes | None, ob.ArtifactKind, str | None]
+            str, tuple[bytes | Path | None, ob.ArtifactKind, str | None]
         ] = {}
         self._upload_retry_backoff: tuple[float, ...] = UPLOAD_RETRY_BACKOFF_SECONDS
         self._offline_artifact_digests: set[str] = set()
@@ -1434,33 +1434,80 @@ class OutboundAdapter:
             except OSError:
                 pass
 
+    @staticmethod
+    def _hash_bytes_sha256(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _hash_file_sha256(path: Path, *, chunk_size: int = 65536) -> tuple[str, int]:
+        hasher = hashlib.sha256()
+        total = 0
+        with path.open("rb") as stream:
+            while True:
+                chunk = stream.read(chunk_size)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                total += len(chunk)
+        return hasher.hexdigest(), total
+
     def _persist_offline_artifact(
         self,
         *,
         digest: str,
-        data: bytes,
+        data: bytes | None,
         kind: ob.ArtifactKind,
         scenario_key: str | None,
+        source_path: Path | None = None,
+        size: int | None = None,
     ) -> bool:
         root = self._spool.root / "artifacts"
         body_path = root / f"{digest}.bin"
         temporary = root / f".{digest}.{uuid.uuid4().hex}.tmp"
         try:
             root.mkdir(parents=True, exist_ok=True)
-            if not body_path.exists():
-                with temporary.open("wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.chmod(temporary, 0o600)
-                os.replace(temporary, body_path)
+            head_bytes = b""
+            actual_size = size if size is not None else (len(data) if data is not None else 0)
+            if source_path is not None and data is None:
+                if not body_path.exists():
+                    copied = 0
+                    with source_path.open("rb") as reader, temporary.open("wb") as stream:
+                        while True:
+                            chunk = reader.read(65536)
+                            if not chunk:
+                                break
+                            if not head_bytes:
+                                head_bytes = chunk[:64]
+                            stream.write(chunk)
+                            copied += len(chunk)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.chmod(temporary, 0o600)
+                    os.replace(temporary, body_path)
+                    actual_size = copied
+                else:
+                    with source_path.open("rb") as reader:
+                        head_bytes = reader.read(64)
+                    if size is None:
+                        actual_size = source_path.stat().st_size
+            else:
+                assert data is not None
+                head_bytes = data[:64]
+                actual_size = len(data)
+                if not body_path.exists():
+                    with temporary.open("wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.chmod(temporary, 0o600)
+                    os.replace(temporary, body_path)
             self._persist_offline_json(
                 Path("artifacts") / f"{digest}.json",
                 {
                     "digest": digest,
                     "kind": kind.value,
-                    "size": len(data),
-                    "content_type": ob._artifact_content_type(kind, data),
+                    "size": actual_size,
+                    "content_type": ob._artifact_content_type(kind, head_bytes),
                     "scenario_key": scenario_key,
                 },
             )
@@ -1927,9 +1974,26 @@ class OutboundAdapter:
 
     # -- artifacts (uploaded+acked BEFORE the referencing receipt) --------------------------
 
+    async def upload_artifact_file(
+        self,
+        path: Path,
+        *,
+        kind: ob.ArtifactKind,
+        scenario_key: str | None = None,
+        deadline: float | None = None,
+    ) -> str | None:
+        """Upload a file-backed artifact, streaming its sha256 hash and offline mirror
+        off the asyncio event loop without pinning raw bytes in retry memory."""
+        return await self.upload_artifact(
+            path,
+            kind=kind,
+            scenario_key=scenario_key,
+            deadline=deadline,
+        )
+
     async def upload_artifact(
         self,
-        data: bytes,
+        data: bytes | Path,
         *,
         kind: ob.ArtifactKind,
         scenario_key: str | None = None,
@@ -1955,25 +2019,73 @@ class OutboundAdapter:
                 ),
             )
             return None
-        # Tool content is masked before the digest, so the id, the offline copy, the manifest
-        # and the upload are all of the masked bytes. Bytes that can't be masked are not sent.
-        # Off the event loop: a large trace takes a measurable fraction of a second.
-        try:
-            data = await asyncio.to_thread(
-                mask_artifact, data, kind, self._extra_secret_values
-            )
-        except Exception as exc:  # noqa: BLE001 -- any failure refuses the upload
-            if self.is_fenced:
+
+        source_path: Path | None = data if isinstance(data, Path) else None
+        payload: bytes | None = None if source_path is not None else data
+        size: int
+
+        if source_path is not None:
+            from . import artifact_masking as _am
+
+            if _am._HANDLERS.get(kind) is not None:
+                try:
+                    raw_bytes = await asyncio.to_thread(source_path.read_bytes)
+                    payload = await asyncio.to_thread(
+                        mask_artifact, raw_bytes, kind, self._extra_secret_values
+                    )
+                except Exception as exc:  # noqa: BLE001 -- any failure refuses the upload
+                    if self.is_fenced:
+                        return None
+                    await self.log(
+                        level="error",
+                        message=(
+                            f"artifact upload refused: kind={kind.value}, masking failed "
+                            f"({type(exc).__name__})"
+                        ),
+                    )
+                    return None
+                digest = await asyncio.to_thread(self._hash_bytes_sha256, payload)
+                size = len(payload)
+                source_path = None
+            else:
+                try:
+                    digest, size = await asyncio.to_thread(
+                        self._hash_file_sha256, source_path
+                    )
+                except OSError as exc:
+                    if self.is_fenced:
+                        return None
+                    await self.log(
+                        level="error",
+                        message=(
+                            f"artifact upload refused: kind={kind.value}, file unreadable "
+                            f"({type(exc).__name__})"
+                        ),
+                    )
+                    return None
+        else:
+            assert payload is not None
+            # Tool content is masked before the digest, so the id, the offline copy, the manifest
+            # and the upload are all of the masked bytes. Bytes that can't be masked are not sent.
+            # Off the event loop: a large trace takes a measurable fraction of a second.
+            try:
+                payload = await asyncio.to_thread(
+                    mask_artifact, payload, kind, self._extra_secret_values
+                )
+            except Exception as exc:  # noqa: BLE001 -- any failure refuses the upload
+                if self.is_fenced:
+                    return None
+                await self.log(
+                    level="error",
+                    message=(
+                        f"artifact upload refused: kind={kind.value}, masking failed "
+                        f"({type(exc).__name__})"
+                    ),
+                )
                 return None
-            await self.log(
-                level="error",
-                message=(
-                    f"artifact upload refused: kind={kind.value}, masking failed "
-                    f"({type(exc).__name__})"
-                ),
-            )
-            return None
-        digest = hashlib.sha256(data).hexdigest()
+            digest = await asyncio.to_thread(self._hash_bytes_sha256, payload)
+            size = len(payload)
+
         if digest in self._uploaded_digests:
             return f"sha256:{digest}"
         if self.is_fenced:
@@ -1984,19 +2096,22 @@ class OutboundAdapter:
         # stuck-conservative budget is safe, an under-counted one that lets two racing uploads both
         # pass admission is not.
         async with self._artifact_budget_lock:
-            if not self._budget_tracker.would_admit(kind, len(data), digest=digest):
+            if not self._budget_tracker.would_admit(kind, size, digest=digest):
                 await self.log(
                     level="error",
                     message=(
                         f"artifact upload refused: budget exhausted (kind={kind.value}, "
-                        f"size={len(data)})"
+                        f"size={size})"
                     ),
                 )
                 return None
-            self._budget_tracker.record(kind, len(data), digest=digest)
-        mirrored = self._persist_offline_artifact(
+            self._budget_tracker.record(kind, size, digest=digest)
+        mirrored = await asyncio.to_thread(
+            self._persist_offline_artifact,
             digest=digest,
-            data=data,
+            data=payload,
+            source_path=source_path,
+            size=size,
             kind=kind,
             scenario_key=scenario_key,
         )
@@ -2006,14 +2121,35 @@ class OutboundAdapter:
                 {
                     "artifact_id": f"sha256:{digest}",
                     "kind": kind.value,
-                    "size": len(data),
+                    "size": size,
                     "scenario_key": scenario_key,
                 }
             )
+        if payload is None:
+            assert source_path is not None
+            try:
+                upload_bytes = await asyncio.to_thread(source_path.read_bytes)
+            except OSError as exc:
+                if self.is_fenced:
+                    return None
+                await self.log(
+                    level="error",
+                    message=(
+                        f"artifact upload failed ({kind.value}): file unreadable "
+                        f"({type(exc).__name__})"
+                    ),
+                )
+                return None
+        else:
+            upload_bytes = payload
         result = await asyncio.to_thread(
             self._guarded,
             lambda: self._artifacts.upload(
-                digest, data, kind=kind, scenario_key=scenario_key, deadline=deadline
+                digest,
+                upload_bytes,
+                kind=kind,
+                scenario_key=scenario_key,
+                deadline=deadline,
             ),
         )
         if result is None or result.error is not None:
@@ -2035,8 +2171,13 @@ class OutboundAdapter:
             )
             if not transient:
                 return None
+            queued_payload: bytes | Path | None = (
+                None
+                if mirrored
+                else (source_path if source_path is not None else payload)
+            )
             self._failed_uploads[digest] = (
-                None if mirrored else data,
+                queued_payload,
                 kind,
                 scenario_key,
             )
@@ -2060,8 +2201,12 @@ class OutboundAdapter:
                 # Another receipt's retry took it meanwhile.
                 continue
             data, kind, scenario_key = queued
-            if data is None:
-                body_path = self._spool.root / "artifacts" / f"{digest}.bin"
+            if data is None or isinstance(data, Path):
+                body_path = (
+                    data
+                    if isinstance(data, Path)
+                    else self._spool.root / "artifacts" / f"{digest}.bin"
+                )
                 try:
                     data = await asyncio.to_thread(body_path.read_bytes)
                 except OSError as exc:

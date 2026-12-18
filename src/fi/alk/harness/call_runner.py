@@ -7429,13 +7429,22 @@ class CallRunnerImpl:
                 if not path_str:
                     continue
                 path = Path(path_str)
-                if not path.is_file():
+                if not await asyncio.to_thread(path.is_file):
                     continue
-                artifact_id = await self._adapter.upload_artifact(
-                    path.read_bytes(),
-                    kind=kind,
-                    scenario_key=scenario_key,
-                )
+                upload_file = getattr(self._adapter, "upload_artifact_file", None)
+                if callable(upload_file):
+                    artifact_id = await upload_file(
+                        path,
+                        kind=kind,
+                        scenario_key=scenario_key,
+                    )
+                else:
+                    artifact_bytes = await asyncio.to_thread(path.read_bytes)
+                    artifact_id = await self._adapter.upload_artifact(
+                        artifact_bytes,
+                        kind=kind,
+                        scenario_key=scenario_key,
+                    )
                 uploaded_files.append((artifact_id, str(path)))
                 if artifact_id is not None:
                     recording_artifacts.append(artifact_id)
