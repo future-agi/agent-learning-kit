@@ -7,6 +7,7 @@ Command-line interface for running LLM evaluations with 60+ templates.
 import typer
 from rich.console import Console
 
+from fi.cli.commands.ci import ci_app
 from fi.cli.commands.config import config_app
 from fi.cli.commands.export import export
 from fi.cli.commands.init import init_project
@@ -34,6 +35,7 @@ app.command("validate", help="Validate configuration file")(validate)
 app.command("view", help="View evaluation results from previous runs")(view)
 app.command("export", help="Export evaluation results to file")(export)
 app.add_typer(config_app, name="config", help="Manage CLI configuration")
+app.add_typer(ci_app, name="ci", help="CI/CD commands: gate a pipeline on evaluation results")
 
 
 def _resolve_cli_version() -> tuple[str, str]:
