@@ -2754,11 +2754,15 @@ def build_process_tree(
                         domain=FailureDomain.ENVIRONMENT,
                     ) from exc
                 if _looks_like_missing_interpreter(step[0]):
+                    from fi.alk.harness.hosted_snapshot_catalog import (
+                        format_supported_runtimes_message,
+                    )
+
                     raise ProcessRuntimeError(
                         "build",
                         "runtime_unsupported",
-                        f"{step[0]!r} is not on the snapshot's PATH; the snapshot ships python "
-                        "3.11/3.12/3.13/3.14 and node 20/22 only",
+                        f"{step[0]!r} is not on the snapshot's PATH; the snapshot ships "
+                        f"{format_supported_runtimes_message()} only",
                         process=process.name,
                         domain=FailureDomain.ENVIRONMENT,
                     ) from exc

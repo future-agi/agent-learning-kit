@@ -200,6 +200,7 @@ packages = ["src/fi"]
 "examples/bench_suites/coding_command_starter.json" = "fi/alk/bench/_bundled_suites/coding_command_starter.json"
 "examples/bench_suites/voice_starter.json" = "fi/alk/bench/_bundled_suites/voice_starter.json"
 "examples/bench_suites/pull_starter.json" = "fi/alk/bench/_bundled_suites/pull_starter.json"
+"hosted-snapshot/catalog.json" = "fi/alk/harness/_bundled_hosted_snapshot_catalog.json"
 
 [tool.hatch.build.targets.sdist]
 only-include = [
@@ -207,6 +208,7 @@ only-include = [
   "tests",
   "examples",
   "docs",
+  "hosted-snapshot",
   "README.md",
   "LICENSE",
   "NOTICE",
