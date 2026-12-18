@@ -28,6 +28,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import errno
 import json
 import logging
 import math
@@ -2154,8 +2155,52 @@ def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
     )
 
 
+_BUILD_STEP_TIMEOUT_ENV = "ALK_BUILD_STEP_TIMEOUT_SECONDS"
 _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS = 600.0
 _DEFAULT_BUILD_STEP_NETWORK_RETRIES = 2
+_SHIPPED_PYTHON_VERSIONS = "3.11/3.12/3.13/3.14"
+
+_DISK_FULL_PATTERNS = (
+    re.compile(r"\bno space left on device\b", re.IGNORECASE),
+    re.compile(r"\benospc\b", re.IGNORECASE),
+)
+
+_MISSING_INTERPRETER_OUTPUT_PATTERNS = (
+    re.compile(r"\bno interpreter found\b", re.IGNORECASE),
+    re.compile(
+        r"\bin managed installations or (?:search|system) path\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bpython downloads are set to ['\"]?never['\"]?\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _default_build_step_timeout_seconds() -> float:
+    raw = (os.environ.get(_BUILD_STEP_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    if not math.isfinite(parsed) or parsed <= 0:
+        return _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    return parsed
+
+
+def _is_disk_full_failure(text: str | None) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _DISK_FULL_PATTERNS)
+
+
+def _is_missing_interpreter_build_output(text: str | None) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS)
 _TRANSIENT_BUILD_NETWORK_MARKERS = (
     "failed to fetch",
     "request failed after",
@@ -2525,7 +2570,7 @@ def build_process_tree(
     user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver,
     require_declared_user: bool = False,
     chown: user_files.Chown = user_files.chown_no_follow,
-    build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS,
+    build_step_timeout_seconds: float | None = None,
     build_step_network_retries: int = _DEFAULT_BUILD_STEP_NETWORK_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
     secret_values: dict[str, str] | None = None,
@@ -2541,6 +2586,11 @@ def build_process_tree(
     infrastructure flakiness out of model-authored environment repair without hiding source
     defects. Never partially succeeds silently past a failure.
     """
+    effective_build_step_timeout = (
+        _default_build_step_timeout_seconds()
+        if build_step_timeout_seconds is None
+        else build_step_timeout_seconds
+    )
     build_dir = build_root / process.name
     _ensure_within(build_dir, build_root, process_name=process.name, stage="build")
 
@@ -2624,6 +2674,14 @@ def build_process_tree(
     try:
         runtime_environment = prepare_runtime_environment(build_dir)
     except OSError as exc:
+        if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+            raise ProcessRuntimeError(
+                "build",
+                "build_failed",
+                f"could not prepare build caches: platform disk space limit (ENOSPC): {exc}",
+                process=process.name,
+                domain=FailureDomain.ENVIRONMENT,
+            ) from exc
         raise ProcessRuntimeError(
             "build",
             "build_failed",
@@ -2656,7 +2714,7 @@ def build_process_tree(
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=build_step_timeout_seconds,
+                    timeout=effective_build_step_timeout,
                     user=spawn_uid,
                     group=spawn_gid,
                 )
@@ -2678,9 +2736,9 @@ def build_process_tree(
                 raise ProcessRuntimeError(
                     "build",
                     "build_failed",
-                    f"build step exceeded the {build_step_timeout_seconds}s timeout: {evidence[-2000:]}",
+                    f"build step exceeded the {effective_build_step_timeout}s timeout limit: {evidence[-2000:]}",
                     process=process.name,
-                    domain=FailureDomain.AGENT,
+                    domain=FailureDomain.ENVIRONMENT,
                 ) from exc
             except FileNotFoundError as exc:
                 if not build_dir.is_dir():
@@ -2711,6 +2769,16 @@ def build_process_tree(
                     process=process.name,
                     domain=FailureDomain.AGENT,
                 ) from exc
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC or _is_disk_full_failure(str(exc)):
+                    raise ProcessRuntimeError(
+                        "build",
+                        "build_failed",
+                        f"build step hit the platform disk space limit (ENOSPC): {exc}",
+                        process=process.name,
+                        domain=FailureDomain.ENVIRONMENT,
+                    ) from exc
+                raise
             if result.returncode == 0:
                 break
             evidence = _build_step_evidence(
@@ -2771,7 +2839,7 @@ def build_process_tree(
                             build_root=build_root,
                             env=env,
                             run=run,
-                            build_step_timeout_seconds=build_step_timeout_seconds,
+                            build_step_timeout_seconds=effective_build_step_timeout,
                             build_step_network_retries=build_step_network_retries,
                             sleep=sleep,
                             spawn_uid=spawn_uid,
@@ -2797,6 +2865,27 @@ def build_process_tree(
             continue
         if result.returncode != 0:
             raw_build_log = f"{result.stderr or ''}\n{result.stdout or ''}"
+            if _is_disk_full_failure(raw_build_log):
+                raise ProcessRuntimeError(
+                    "build",
+                    "build_failed",
+                    f"build step hit the platform disk space limit (ENOSPC): {evidence[-2000:]}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                )
+            if _is_missing_interpreter_build_output(raw_build_log):
+                build_reason = _classify_build_step_failure(
+                    build_dir, process.working_directory, raw_build_log
+                )
+                raise ProcessRuntimeError(
+                    "build",
+                    "runtime_unsupported",
+                    f"requested Python interpreter is unavailable in the snapshot "
+                    f"(shipped python {_SHIPPED_PYTHON_VERSIONS}): {evidence[-2000:]}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
+                    reason=build_reason,
+                )
             if ladder is not None and not _is_transient_build_network_failure(result):
                 tier_succeeded = False
                 remaining_budget = (
@@ -2812,7 +2901,7 @@ def build_process_tree(
                         build_root=build_root,
                         env=env,
                         run=run,
-                        build_step_timeout_seconds=build_step_timeout_seconds,
+                        build_step_timeout_seconds=effective_build_step_timeout,
                         build_step_network_retries=build_step_network_retries,
                         sleep=sleep,
                         spawn_uid=spawn_uid,
@@ -7234,7 +7323,9 @@ class SpawnContext:
     user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver
     require_declared_user: bool = False
     chown: user_files.Chown = user_files.chown_no_follow
-    build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    build_step_timeout_seconds: float = field(
+        default_factory=_default_build_step_timeout_seconds
+    )
     runtime_validation: bool = False
     # §2c/§5 store command seams (below) — defaulted so every existing `SpawnContext(...)` call
     # in P5's own tests keeps working unchanged; Phase 6 callers override them with spies.
@@ -11447,7 +11538,7 @@ class ProcessRuntimeProvider:
             [str], "pwd.struct_passwd | None"
         ] = default_user_resolver,
         chown: user_files.Chown = user_files.chown_no_follow,
-        build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS,
+        build_step_timeout_seconds: float | None = None,
         token: Callable[[], str] | None = None,
         secrets_path: Path = Path("/run/futureagi/secrets.json"),
         close_wait_timeout_seconds: float = _TERMINATE_WAIT_SECONDS,
@@ -11479,7 +11570,11 @@ class ProcessRuntimeProvider:
         self._copy = copy
         self._user_resolver = user_resolver
         self._chown = chown
-        self._build_step_timeout_seconds = build_step_timeout_seconds
+        self._build_step_timeout_seconds = (
+            _default_build_step_timeout_seconds()
+            if build_step_timeout_seconds is None
+            else build_step_timeout_seconds
+        )
         self._token = token
         self._secrets_path = secrets_path
         # N12, p6-review-r2: `close()`'s own bound on the per-handle wait/kill escalation — §0.7's
