@@ -3258,6 +3258,9 @@ class HostedScheduler:
                         "tool_calls": [],
                     },
                 )
+                if leased_world is not None:
+                    await self._pool.release(world_index)
+                    leased_world = None
                 await self._emit(self._outbound.receipt(receipt), what="receipt")
                 return receipt
 
@@ -3303,6 +3306,9 @@ class HostedScheduler:
                 ):
                     current_attempt += 1
                     continue
+                if leased_world is not None:
+                    await self._pool.release(world_index)
+                    leased_world = None
                 await self._emit(self._outbound.receipt(receipt), what="receipt")
                 return receipt
         finally:
