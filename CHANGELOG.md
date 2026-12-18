@@ -4,6 +4,13 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Opt-in continuous weighted training reward (`fi.alk.harness.reward_weighting`, `fi.alk.harness.catalogue`,
+  `fi.alk.harness.ors_routes`, `fi.alk.trainer`, `fi.alk.trainer_adapters.rewards`, TH-15423):
+  - Added optional `weight` (1 to 5, default 1) and `role` (`progress`, `guard`, or empty) fields on `SubGoal`,
+    omitted from serialized `sub_goals.json` when at defaults so standard builds remain byte-identical.
+  - Added opt-in `weighted_reward="futureagi.reward.weighted_subgoals.v1"` (`WEIGHTED_REWARD_V1`) across ORS
+    `/create`, `/batch/create`, sync/async SDK clients, and TRL/veRL/Tinker trainer adapters while keeping
+    default binary `reward` semantics unchanged.
 - Unified hosted E2B template (`Dockerfile.hosted`, `scripts/e2b-template.py`):
   - Folded the Desktop CUA X11/AT-SPI runtime packages and `/opt/alk/desktop-runtime` marker directly into
     `Dockerfile.hosted` (stripping `utempter`'s setgid bit during image hardening) and deleted the separate

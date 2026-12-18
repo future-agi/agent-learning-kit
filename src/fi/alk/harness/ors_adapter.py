@@ -55,6 +55,17 @@ from .episode_driver import (
     TerminalSpec,
     ToolNotPermitted,
 )
+from .reward_weighting import (
+    COMPUTATION_FAILED,
+    DUPLICATE_WRITE,
+    GUARD_VIOLATED,
+    NOT_SUPPORTED,
+    OFF_SCRIPT,
+    TRAIN_ONLY,
+    UNGRADED,
+    no_value,
+    scored_reward,
+)
 from .terminal_verdict import REWARD_DEFINITION, Decision, Status, reward_for
 
 # A session nothing has touched for this long is abandoned: its episode is given back and it is forgotten, so a trainer
@@ -111,6 +122,13 @@ class SplitType(str, Enum):
     TEST = "test"
 
 
+def is_train_split(split: Any) -> bool:
+    """Whether a split name or SplitType refers to the training split."""
+    if isinstance(split, SplitType):
+        return split is SplitType.TRAIN
+    return str(split or "") == SplitType.TRAIN.value
+
+
 class OrsError(RuntimeError):
     """A protocol-level refusal, carrying the status the spec assigns it.
 
@@ -144,6 +162,8 @@ class Session:
     deleted: bool = False
     # Set by the terminal tool. Every later call is `episode_finished`.
     finished: bool = False
+    # Weighted reward definition id requested at `/create`, or None for plain sessions.
+    weighted_reward: str | None = None
     # Completed action results (the `RunToolOutput` JSON), keyed by task_id, for replay.
     results: dict[str, str] = field(default_factory=dict)
     # What each task_id asked for (tool and arguments), so a reused id that asks for something else is a conflict.
@@ -693,7 +713,56 @@ def delete_session(store: SessionStore, sid: str | None) -> dict[str, Any]:
     return {"sid": sid}
 
 
-def grading_status(decision: Decision) -> dict[str, Any]:
+_HARD_ZERO_REASONS = frozenset({DUPLICATE_WRITE, OFF_SCRIPT, GUARD_VIOLATED})
+
+
+def _use_scored_form(decision: Decision) -> bool:
+    """Whether a scored decision should be graded with the continuous score form instead of a sub-goal block.
+
+    ``Decision`` carries no duplicate-write or off-script flag, so a future scored grader without a ``_Trial``
+    must zero duplicate writes and off-script trials itself before returning a score.
+    """
+    if decision.score is None:
+        return False
+    if decision.weighted is None:
+        return True
+    sub_goals = decision.weighted.get("sub_goals")
+    if sub_goals is None or len(sub_goals) > 0:
+        return False
+    return decision.weighted.get("reason") not in _HARD_ZERO_REASONS
+
+
+def weighted_block(definition: str | None, decision: Decision) -> dict[str, Any] | None:
+    """The weighted reward block for a session that asked for one, else None."""
+    if definition is None:
+        return None
+    if not decision.graded:
+        return no_value(UNGRADED)
+    try:
+        if _use_scored_form(decision):
+            # A verifier-scored trial (no sub-goal block, or 0 sub-goals without a hard zero). Train split only.
+            if not is_train_split((decision.provenance or {}).get("split")):
+                return no_value(TRAIN_ONLY)
+            return scored_reward(
+                passed=decision.status is Status.PASSED,
+                score=decision.score,
+                verifier=decision.score_verifier,
+                gate=decision.score_gate,
+                threshold=decision.score_threshold,
+            )
+        if decision.weighted is not None:
+            return dict(decision.weighted)
+        return no_value(NOT_SUPPORTED)
+    except Exception:  # noqa: BLE001 - a weighted-reward bug never loses or alters the official decision
+        logger.exception("weighted_block computation failed; preserving official decision")
+        return no_value(COMPUTATION_FAILED)
+
+
+def grading_status(
+    decision: Decision,
+    *,
+    weighted: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Our extension: what the reward means, since ORS leaves null undefined.
 
     `graded` is the field a trainer must branch on. When it is false the reward is null and the
@@ -722,6 +791,8 @@ def grading_status(decision: Decision) -> dict[str, Any]:
         observations["world_state"] = world_state
     if observations:
         status["observations"] = observations
+    if weighted is not None:
+        status["weighted_reward"] = dict(weighted)
     return status
 
 
@@ -789,6 +860,7 @@ def terminal_output(
     *,
     ended: str | None = None,
     usage: Mapping[str, Any] | None = None,
+    weighted: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The terminal tool's result: the reward, `finished`, and what the reward means.
 
@@ -800,7 +872,7 @@ def terminal_output(
     metadata: dict[str, Any] = {
         # How the episode stopped (completed, step_limit, customer_done, ...), apart from its verdict.
         GRADING_FIELD: {
-            **grading_status(decision),
+            **grading_status(decision, weighted=weighted),
             **({"ended": ended} if ended else {}),
         }
     }
@@ -1029,6 +1101,7 @@ def _finish(
         blocks,
         ended=getattr(ended, "value", ended),
         usage=_usage_record(episode),
+        weighted=weighted_block(session.weighted_reward, decision),
     )
 
 

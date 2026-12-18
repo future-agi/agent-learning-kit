@@ -36,6 +36,7 @@ from .trainer import (
     _STREAM_READ_TIMEOUT,
     CORPUS_SYSTEM_PROMPT as CORPUS_SYSTEM_PROMPT,
     DEFAULT_KEEPALIVE_SECONDS,
+    WEIGHTED_REWARD_HEADER,
     ActionAmbiguous,
     BackendStarting,
     Episode,
@@ -57,6 +58,7 @@ from .trainer import (
     _root,
     _starting,
     _waited_too_long,
+    _weighted_reward_id,
     retry_terminal,
 )
 
@@ -622,6 +624,7 @@ async def async_episode(
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
     checkpoint: str | None = None,
+    weighted_reward: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -637,11 +640,13 @@ async def async_episode(
         raise TrainerError("give exactly one of index= or task=")
     if keepalive_seconds is not None and keepalive_seconds <= 0:
         raise ValueError("keepalive_seconds must be positive or None")
+    weighted = _weighted_reward_id(weighted_reward)
     base = _root(base_url)
     headers = {
         **_headers(api_key, secret_key),
         "X-Deployment": environment,
         **_label_headers(training_run, round, checkpoint),
+        **({WEIGHTED_REWARD_HEADER: weighted} if weighted else {}),
     }
     # A transport made here is closed here, after the release; one passed in belongs to the caller.
     owned = (
@@ -678,6 +683,8 @@ async def async_episode(
     else:
         opening["split"] = split
         opening["index"] = index
+    if weighted:
+        opening["weighted_reward"] = weighted
     in_session = {**headers, "X-Session-ID": session_id}
     open_episode: AsyncEpisode | None = None
     pinger: asyncio.Task[None] | None = None

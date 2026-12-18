@@ -414,12 +414,25 @@ async def group_builders(
     task_indices: Sequence[int] | None = None,
     **options: Any,
 ) -> list[FutureAgiEnvGroupBuilder]:
-    """One group per task in the split (or per explicit index for lazy 12M-scale corpora)."""
+    """One group per task in the split (or per explicit index for lazy 12M-scale corpora).
+
+    Weighted reward::
+
+        from fi.alk.trainer import WEIGHTED_REWARD_V1
+        from fi.alk.trainer_adapters import weighted_reward
+
+        builders = await group_builders(
+            "retail@retail_base", renderer, reward_fn=weighted_reward, weighted_reward=WEIGHTED_REWARD_V1
+        )
+    """
     sdk_options = {
         k: options.pop(k)
         for k in ("base_url", "api_key", "secret_key", "transport")
         if k in options
     }
+    episode_options = dict(sdk_options)
+    if "weighted_reward" in options:
+        episode_options["weighted_reward"] = options.pop("weighted_reward")
     if task_indices is not None:
         return [
             FutureAgiEnvGroupBuilder(
@@ -427,7 +440,7 @@ async def group_builders(
                 renderer,
                 {"split": split, "index": int(idx)},
                 group_size=group_size,
-                sdk_options=sdk_options,
+                sdk_options=episode_options,
                 **options,
             )
             for idx in task_indices
@@ -439,7 +452,7 @@ async def group_builders(
             renderer,
             {"task": h},
             group_size=group_size,
-            sdk_options=sdk_options,
+            sdk_options=episode_options,
             **options,
         )
         for h in handles

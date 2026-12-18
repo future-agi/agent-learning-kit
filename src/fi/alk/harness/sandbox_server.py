@@ -3466,6 +3466,12 @@ class _ServedReleases:
         handles = served.task_handles(environment, split)
         return [{"key": split, "labels": {}, "start": 0, "count": len(handles)}]
 
+    def arm_weighted_reward(self, episode, **kwargs):
+        arm = getattr(self._served(), "arm_weighted_reward", None)
+        if callable(arm):
+            return arm(episode, **kwargs)
+        return None
+
 
 def isolation_state() -> str:
     """per_user, fixed_user, or unavailable: isolation was required and not established."""

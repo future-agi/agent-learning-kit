@@ -70,6 +70,9 @@ CORPUS_SYSTEM_PROMPT = (
 
 # Our own field on a terminal result, carrying what the standard cannot express.
 GRADING_FIELD = "futureagi_grading"
+WEIGHTED_REWARD_V1 = "futureagi.reward.weighted_subgoals.v1"
+WEIGHTED_REWARD_HEADER = "X-FI-Weighted-Reward"
+WEIGHTED_REWARD_UNAVAILABLE_CODE = "weighted_reward_unavailable"
 _DEFAULT_TIMEOUT = 60.0
 # A create waits for about two lane jobs, each up to the sandbox's lane timeout (300s by default, longer for a slow-probing
 # agent): its own reset, and before it either the job ahead of it or the one failed lane its mend repairs (a create that
@@ -411,6 +414,12 @@ class EpisodeResult:
     # Each sub-goal's outcome (True, False, or None when undecided), to shape your own signal from. Not the reward:
     # the reward is ``reward``, and these never change it.
     sub_goals: Mapping[str, bool | None] | None = None
+    # The optional weighted reward, for training only, when the episode was opened with ``weighted_reward=``. None when
+    # the trial has none; ``weighted_reward_reason`` says why. Never use it to evaluate: report ``reward``.
+    weighted_reward: float | None = None
+    weighted_reward_definition: str | None = None
+    weighted_reward_reason: str | None = None
+    weighted_reward_detail: Mapping[str, Any] | None = None
     # How the episode stopped, apart from its verdict: "completed", "step_limit", "customer_done", ...
     ended: str | None = None
 
@@ -1191,6 +1200,10 @@ class Episode:
         grading = (output.get("metadata") or {}).get(GRADING_FIELD) or {}
         graded = bool(grading.get("graded"))
         reward = output.get("reward")
+        block = grading.get("weighted_reward")
+        block = block if isinstance(block, Mapping) else None
+        value = block.get("value") if block else None
+        numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
         return EpisodeResult(
             # Guard rather than trust: a null reward with graded=True would otherwise read as a
             # usable label, which is the one mistake this type exists to prevent.
@@ -1202,6 +1215,10 @@ class Episode:
             reward_definition=grading.get("reward_definition"),
             provenance=grading.get("provenance"),
             sub_goals=(grading.get("observations") or {}).get("sub_goals"),
+            weighted_reward=float(value) if graded and numeric else None,
+            weighted_reward_definition=block.get("definition") if block else None,
+            weighted_reward_reason=block.get("reason") if block else None,
+            weighted_reward_detail=block,
             ended=grading.get("ended"),
         )
 
@@ -1423,6 +1440,16 @@ def _validate_round(value: int) -> int:
     return value
 
 
+def _weighted_reward_id(weighted_reward: str | None) -> str | None:
+    if weighted_reward is None:
+        return None
+    if not isinstance(weighted_reward, str) or not weighted_reward.strip():
+        raise ValueError(
+            "weighted_reward is a reward definition id, such as fi.alk.trainer.WEIGHTED_REWARD_V1"
+        )
+    return weighted_reward.strip()
+
+
 def _label_headers(
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
@@ -1465,6 +1492,7 @@ def episode(
     training_run: str | None = None,
     round: int | None = None,  # noqa: A002
     checkpoint: str | None = None,
+    weighted_reward: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -1490,11 +1518,17 @@ def episode(
     it re-provisions, then its own reset. So ``create_timeout`` (default 660s) is how long ``/create`` is waited for; keep
     it above twice the sandbox's ``ALK_RL_LANE_TIMEOUT_SECONDS`` plus a margin.
     A create that fails or times out closes its session.
+
+    ``weighted_reward=fi.alk.trainer.WEIGHTED_REWARD_V1`` asks for the optional weighted reward: a number from 0.0 to
+    1.0 on ``result.weighted_reward`` (for an environment graded by one continuous score, that score mapped so a pass
+    is 0.5 or more) that gives partial credit for a failed train-split episode. ``result.reward`` stays the official
+    1.0 or 0.0. For training only.
     """
     if (index is None) == (task is None):
         raise TrainerError("give exactly one of index= or task=")
     if keepalive_seconds is not None and keepalive_seconds <= 0:
         raise ValueError("keepalive_seconds must be positive or None")
+    weighted = _weighted_reward_id(weighted_reward)
 
     base = _root(base_url)
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.
@@ -1502,6 +1536,7 @@ def episode(
         **_headers(api_key, secret_key),
         "X-Deployment": environment,
         **_label_headers(training_run, round, checkpoint),
+        **({WEIGHTED_REWARD_HEADER: weighted} if weighted else {}),
     }
     # A transport made here is closed here, however the episode ends; one passed in belongs to the caller.
     owned = (
@@ -1516,6 +1551,7 @@ def episode(
             split=split,
             index=index,
             task=task,
+            weighted_reward=weighted,
             keepalive_seconds=keepalive_seconds,
             own_pings=transport is None,
         ) as open_episode:
@@ -1535,6 +1571,7 @@ def _open_episode(
     split: str,
     index: int | None,
     task: str | None,
+    weighted_reward: str | None = None,
     keepalive_seconds: float | None,
     own_pings: bool,
 ) -> Iterator[Episode]:
@@ -1561,6 +1598,8 @@ def _open_episode(
     else:
         opening["split"] = split
         opening["index"] = index
+    if weighted_reward:
+        opening["weighted_reward"] = weighted_reward
     in_session = {**headers, "X-Session-ID": session_id}
     keepalive: _Keepalive | None = None
     ping_transport: RequestsTransport | None = None

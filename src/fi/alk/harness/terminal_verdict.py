@@ -38,10 +38,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-import math
 from typing import Any, Mapping, Protocol, Sequence, TypeVar
 
 from .judge import INCONCLUSIVE, UNMEASURED
+from .reward_weighting import validate_score_inputs
 
 # The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
 # every reward names the rules that scored it and two rewards are comparable only when it matches
@@ -90,8 +90,18 @@ class Decision:
     sub_goals: Mapping[str, bool | None] | None = None
     # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
     operator_detail: str | None = None
-    # Graded score in [0, 1] when the verifier measured one. None keeps today's binary behaviour.
+    # The optional weighted reward block, set only by a grader whose episode asked for it. Beside the reward above and
+    # never in place of it: `reward_for` does not read it.
+    weighted: Mapping[str, Any] | None = None
+    # A verifier's own continuous result, for a domain whose truth is a number rather than a list of sub-goals: 0.0 to
+    # 1.0, higher is better. `status` is explicit (passed by the verifier via `scored_decision`), never read by
+    # `reward_for`.
     score: float | None = None
+    score_threshold: float | None = None
+    # A must-not was broken or a known exploit was used: the trial is FAILED and its weighted reward is 0.0.
+    score_gate: bool = False
+    # The verifier's id and version, e.g. "cer.v1": two scores are comparable only when it matches.
+    score_verifier: str | None = None
 
     @property
     def graded(self) -> bool:
@@ -306,13 +316,42 @@ def reward_for(decision: Decision) -> float | None:
     infrastructure fault must reach the trainer through an error channel so the sample can be
     dropped; scoring it 0 would train against behaviour that was never judged wrong.
     """
-    if decision.status in (Status.PASSED, Status.FAILED) and decision.score is not None:
-        raw = float(decision.score)
-        if not math.isfinite(raw):
-            return None
-        return max(0.0, min(1.0, raw))
     if decision.status is Status.PASSED:
         return REWARD_PASS
     if decision.status is Status.FAILED:
         return REWARD_FAIL
     return None
+
+
+def scored_decision(
+    passed: bool,
+    score: float,
+    verifier: str,
+    gate: bool = False,
+    threshold: float | None = None,
+    *,
+    provenance: Mapping[str, Any] | None = None,
+) -> Decision:
+    """A graded decision from a verifier's own continuous score with explicit pass/fail.
+
+    ``status`` is taken directly from ``passed``, never derived from ``score >= threshold``. Raises ValueError for
+    invalid inputs or ``gate=True`` with ``passed=True``. Stamps ``provenance["verifier"]`` with the verifier id and
+    optional pass threshold. A verifier with nothing to read does not call this: it returns
+    ``Decision(Status.ERRORED, "evidence_unmeasured", ...)``, as every grader does.
+    """
+
+    score_f, threshold_f, verifier_id = validate_score_inputs(
+        passed, score, verifier, gate=gate, threshold=threshold
+    )
+    return Decision(
+        status=Status.PASSED if passed else Status.FAILED,
+        # Where every caller of the official reward reads which verifier scored it, and at what pass mark.
+        provenance={
+            **(provenance or {}),
+            "verifier": {"id": verifier_id, "pass_threshold": threshold_f},
+        },
+        score=score_f,
+        score_threshold=threshold_f,
+        score_gate=gate,
+        score_verifier=verifier_id,
+    )
