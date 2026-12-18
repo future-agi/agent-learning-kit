@@ -205,8 +205,14 @@ def snapshot(root: Path) -> dict[str, FileSnapshot]:
     return result
 
 
-def restore(root: Path, saved: dict[str, FileSnapshot]) -> None:
-    current = snapshot(root)
+def restore(
+    root: Path,
+    saved: dict[str, FileSnapshot],
+    *,
+    current: dict[str, FileSnapshot] | None = None,
+) -> None:
+    if current is None:
+        current = snapshot(root)
     current.pop(".")
     for path in sorted(
         current, key=lambda value: (value.count("/"), value), reverse=True
