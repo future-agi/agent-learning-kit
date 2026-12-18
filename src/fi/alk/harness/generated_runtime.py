@@ -2068,7 +2068,12 @@ def _copy_sanitized_context(
         nonlocal count, total
         if _sensitive_file(relative, path):
             return
-        info = path.stat()
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative.as_posix()}"
+            ) from exc
         if not stat.S_ISREG(info.st_mode):
             raise GeneratedRuntimeError(
                 f"generated_runtime_file_type_unsupported: {relative.as_posix()}"
@@ -2086,9 +2091,18 @@ def _copy_sanitized_context(
         except ValueError:
             rejected_files.append(relative.as_posix())
             return
+        except OSError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative.as_posix()}"
+            ) from exc
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target, follow_symlinks=True)
+        try:
+            shutil.copy2(path, target, follow_symlinks=True)
+        except PermissionError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative.as_posix()}"
+            ) from exc
 
     def copy_directory(
         directory: Path, relative_directory: Path, ancestors: frozenset[Path]
@@ -2105,17 +2119,27 @@ def _copy_sanitized_context(
                 f"generated_runtime_symlink_cycle: {relative_directory.as_posix()}"
             )
         next_ancestors = ancestors | {resolved_directory}
-        for path in sorted(directory.iterdir(), key=lambda item: item.name):
+        try:
+            entries = sorted(directory.iterdir(), key=lambda item: item.name)
+        except OSError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative_directory.as_posix() or '.'}"
+            ) from exc
+        for path in entries:
             relative = relative_directory / path.name
             if _context_path_excluded(relative, exclusions):
                 continue
-            if path.name in _IGNORED_DIRECTORIES and path.is_dir():
+            if (
+                path.name in _IGNORED_DIRECTORIES
+                and not path.is_symlink()
+                and path.is_dir()
+            ):
                 continue
             if path.is_symlink():
                 try:
                     resolved = path.resolve(strict=True)
                     resolved.relative_to(source)
-                except (OSError, ValueError) as exc:
+                except (OSError, RuntimeError, ValueError) as exc:
                     raise GeneratedRuntimeError(
                         f"generated_runtime_symlink_forbidden: {relative.as_posix()}"
                     ) from exc
