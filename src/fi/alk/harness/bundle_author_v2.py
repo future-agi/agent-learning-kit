@@ -70,6 +70,7 @@ from .bundle_v2 import (
     SecretPurpose,
     Seed,
     Sentinel,
+    SCENARIO_INVARIANT_FAILURES,
     SourceProcess,
     StartedCheck,
     StoreBaseline,
@@ -10321,7 +10322,8 @@ def reseal_scenarios(
             metadata = {
                 key: value
                 for key, value in metadata.items()
-                if key not in {"sealed_from", "contract_compiled"}
+                # Runtime holds describe the prior setup, seed and checks, not this reseal.
+                if key not in {"sealed_from", "contract_compiled", SCENARIO_INVARIANT_FAILURES}
             }
             if reviewed_source_pin is not None:
                 metadata["reviewed_source"] = reviewed_source_pin
