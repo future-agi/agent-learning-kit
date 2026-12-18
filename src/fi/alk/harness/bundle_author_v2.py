@@ -3705,13 +3705,113 @@ def _bounded_dockerfile(dockerfile: Path, largest: int) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def _dockerfile_run(
+@dataclass(frozen=True)
+class _DockerfileSpec:
+    command: list[str] | None
+    env: dict[str, str]
+    workdir: str | None = None
+    unapplied_runs: tuple[str, ...] = ()
+
+
+_DOCKER_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _dockerfile_logical_lines(text: str) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not current and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            current = f"{current} {stripped[:-1].rstrip()}".strip()
+        else:
+            combined = f"{current} {stripped}".strip() if current else stripped
+            if combined:
+                lines.append(combined)
+            current = ""
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _parse_dockerfile_command_arg(
+    raw: str, dockerfile: Path
+) -> tuple[bool, list[str], str]:
+    raw = raw.strip()
+    if not raw:
+        raise BundleAuthorError(f"dockerfile_command_invalid: {dockerfile}")
+    if raw.startswith("["):
+        try:
+            argv = json.loads(raw)
+        except ValueError as exc:
+            raise BundleAuthorError(
+                f"dockerfile_command_invalid: {dockerfile}"
+            ) from exc
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(item, str) for item in argv)
+        ):
+            raise BundleAuthorError(f"dockerfile_command_invalid: {dockerfile}")
+        return True, argv, raw
+    return False, ["sh", "-c", raw], raw
+
+
+def _parse_dockerfile_env(rest: str, target: dict[str, str]) -> None:
+    rest = rest.strip()
+    if not rest:
+        return
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    if not tokens:
+        return
+    if "=" in tokens[0]:
+        for token in tokens:
+            if "=" not in token:
+                continue
+            key, value = token.split("=", 1)
+            if _DOCKER_ENV_KEY_RE.match(key):
+                target[key] = value
+    else:
+        parts = rest.split(None, 1)
+        if len(parts) == 2 and _DOCKER_ENV_KEY_RE.match(parts[0]):
+            val = parts[1].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                val = val[1:-1]
+            target[parts[0]] = val
+
+
+def _resolve_dockerfile_workdir(
+    root: Path, current: Path, raw_dir: str
+) -> Path | None:
+    cleaned = raw_dir.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return None
+    root_resolved = root.resolve()
+    if cleaned.startswith("/"):
+        rel = cleaned.lstrip("/")
+        candidate = (root_resolved / rel).resolve() if rel else root_resolved
+    else:
+        candidate = (current / cleaned).resolve()
+    if not candidate.is_relative_to(root_resolved) or not candidate.is_dir():
+        return None
+    return candidate
+
+
+def _parse_dockerfile_spec(
     root: Path,
     project: Path | None = None,
     entry: Path | None = None,
     *,
     largest: int | None = None,
-) -> list[str] | None:
+) -> _DockerfileSpec:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
     # With ``largest`` (the save's reading), a Dockerfile that is a link to a file, larger than
@@ -3725,42 +3825,109 @@ def _dockerfile_run(
     else:
         text = None
     if text is None:
-        return None
-    commands = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.upper().startswith("CMD "):
-            commands.append(stripped[4:].strip())
-    if not commands:
-        return None
-    raw = commands[-1]
-    if not raw.startswith("["):
-        raise BundleAuthorError(
-            f"dockerfile_command_unsupported: {dockerfile} uses shell-form CMD"
-        )
-    try:
-        argv = json.loads(raw)
-    except ValueError as exc:
-        raise BundleAuthorError(f"dockerfile_command_invalid: {dockerfile}") from exc
-    if (
-        not isinstance(argv, list)
-        or not argv
-        or not all(isinstance(item, str) for item in argv)
-    ):
-        raise BundleAuthorError(f"dockerfile_command_invalid: {dockerfile}")
-    argv = _starting_entry(argv, root, entry)
-    if argv[0] == "python":
-        argv[0] = (
-            ".venv/bin/python" if (project / "requirements.txt").is_file() else "uv"
-        )
-        if argv[0] == "uv":
-            argv[1:1] = ["run", "--no-sync", "python"]
-    elif (
-        argv[0] in {"uvicorn", "gunicorn", "flask"}
-        and (project / "requirements.txt").is_file()
-    ):
-        argv[0] = f".venv/bin/{argv[0]}"
-    return argv
+        return _DockerfileSpec(command=None, env={})
+
+    root_resolved = root.resolve()
+    entrypoint: tuple[bool, list[str], str] | None = None
+    cmd: tuple[bool, list[str], str] | None = None
+    env: dict[str, str] = {}
+    workdir_path: Path = root_resolved
+    workdir_set = False
+    workdir_valid = True
+    unapplied_runs: list[str] = []
+
+    for line in _dockerfile_logical_lines(text):
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        instr, rest = parts[0].upper(), parts[1].strip()
+        if instr == "FROM":
+            entrypoint = None
+            cmd = None
+            env = {}
+            workdir_path = root_resolved
+            workdir_set = False
+            workdir_valid = True
+            unapplied_runs = []
+        elif instr == "ENTRYPOINT":
+            entrypoint = _parse_dockerfile_command_arg(rest, dockerfile)
+            cmd = None
+        elif instr == "CMD":
+            cmd = _parse_dockerfile_command_arg(rest, dockerfile)
+        elif instr == "ENV":
+            _parse_dockerfile_env(rest, env)
+        elif instr == "WORKDIR":
+            resolved = _resolve_dockerfile_workdir(root_resolved, workdir_path, rest)
+            if resolved is not None:
+                workdir_path = resolved
+                workdir_set = True
+                workdir_valid = True
+            else:
+                workdir_valid = False
+        elif instr == "RUN" and rest:
+            unapplied_runs.append(rest[:160])
+
+    argv: list[str] | None = None
+    is_shell_wrapper = False
+    if entrypoint is not None:
+        ep_exec, ep_argv, _ = entrypoint
+        if ep_exec:
+            if cmd is not None:
+                cmd_exec, cmd_argv, cmd_raw = cmd
+                if cmd_exec:
+                    argv = [*ep_argv, *cmd_argv]
+                else:
+                    try:
+                        extra = shlex.split(cmd_raw)
+                    except ValueError:
+                        extra = [cmd_raw]
+                    argv = [*ep_argv, *extra]
+            else:
+                argv = list(ep_argv)
+        else:
+            argv = list(ep_argv)
+            is_shell_wrapper = True
+    elif cmd is not None:
+        cmd_exec, cmd_argv, _ = cmd
+        argv = list(cmd_argv)
+        is_shell_wrapper = not cmd_exec
+
+    if argv is not None and not is_shell_wrapper:
+        argv = _starting_entry(argv, root, entry)
+        if argv[0] == "python":
+            argv[0] = (
+                ".venv/bin/python" if (project / "requirements.txt").is_file() else "uv"
+            )
+            if argv[0] == "uv":
+                argv[1:1] = ["run", "--no-sync", "python"]
+        elif (
+            argv[0] in {"uvicorn", "gunicorn", "flask"}
+            and (project / "requirements.txt").is_file()
+        ):
+            argv[0] = f".venv/bin/{argv[0]}"
+
+    workdir_rel: str | None = None
+    if workdir_set and workdir_valid and workdir_path != root_resolved:
+        workdir_rel = workdir_path.relative_to(root_resolved).as_posix()
+
+    return _DockerfileSpec(
+        command=argv,
+        env=env,
+        workdir=workdir_rel,
+        unapplied_runs=tuple(unapplied_runs),
+    )
+
+
+def _dockerfile_run(
+    root: Path,
+    project: Path | None = None,
+    entry: Path | None = None,
+    *,
+    largest: int | None = None,
+) -> list[str] | None:
+    return _parse_dockerfile_spec(
+        root, project=project, entry=entry, largest=largest
+    ).command
 
 
 def _undeclared_node_dockerfile_run(
@@ -7170,17 +7337,27 @@ def resolve_environment_plan(
             if declared_runtime:
                 port = int(interface_port) if interface_port else port
             service_language = runtime_model.language if declared_runtime else ""
+            service_df = _parse_dockerfile_spec(service_root)
+            if service_df.unapplied_runs:
+                logger.warning(
+                    "dockerfile_unapplied_run",
+                    extra={
+                        "service": service_name,
+                        "count": len(service_df.unapplied_runs),
+                        "sample": service_df.unapplied_runs[0],
+                    },
+                )
+            service_env = (
+                {**service_df.env, **environment} if service_df.env else environment
+            )
             service_command = (
                 (
                     runtime_command
                     or _compose_command(service.get("command"))
-                    or _dockerfile_run(service_root)
+                    or service_df.command
                 )
                 if declared_runtime
-                else (
-                    _compose_command(service.get("command"))
-                    or _dockerfile_run(service_root)
-                )
+                else (_compose_command(service.get("command")) or service_df.command)
             )
             service_node = _is_node(service_language, service_command or [])
             if (
@@ -7222,7 +7399,7 @@ def resolve_environment_plan(
                 control=service_name == control_name,
                 needs_secrets=needs_target_secrets and service_name == control_name,
                 port=port,
-                environment=environment,
+                environment=service_env,
                 depends_on=[item for item in depends if item != "postgres"],
                 livekit_download=is_livekit and service_name == control_name,
                 extras=runtime_model.extras if service_name == control_name else [],
@@ -7563,6 +7740,26 @@ def resolve_environment_plan(
             or is_streamlit_adapter
         ):
             raise BundleAuthorError(f"runtime_{js_runtime}_http_interface_required")
+        single_df = _parse_dockerfile_spec(
+            run_folder if subfolder else component,
+            project=component,
+            entry=named_entry,
+        )
+        if single_df.unapplied_runs:
+            logger.warning(
+                "dockerfile_unapplied_run",
+                extra={
+                    "service": "agent",
+                    "count": len(single_df.unapplied_runs),
+                    "sample": single_df.unapplied_runs[0],
+                },
+            )
+        single_env = {**single_df.env, **environment} if single_df.env else environment
+        df_run_folder = (
+            (component / single_df.workdir).resolve()
+            if single_df.workdir and not subfolder and not js_runtime
+            else None
+        )
         process = _plan_source_process(
             root,
             language=runtime_model.language,
@@ -7588,7 +7785,7 @@ def resolve_environment_plan(
             control=True,
             needs_secrets=needs_target_secrets,
             port=port,
-            environment=environment,
+            environment=single_env,
             livekit_download=is_livekit,
             extras=runtime_model.extras,
             install=runtime_model.install,
@@ -7604,17 +7801,14 @@ def resolve_environment_plan(
                 or is_asgi_adapter
                 or is_graph
                 # A framework server runs as the sandbox needs it (`langgraph dev` without its file watcher).
-                else server_command(runtime_command)
-                or (
-                    _dockerfile_run(run_folder, project=component, entry=named_entry)
-                    if subfolder
-                    else _dockerfile_run(component, entry=named_entry)
-                )
+                else server_command(runtime_command) or single_df.command
             ),
             run_folder=(
                 _python_server_run_folder(component, run_folder, runtime_command)
                 if is_http_runtime and subfolder and not js_runtime
-                else run_folder if subfolder and not js_runtime else None
+                else run_folder
+                if subfolder and not js_runtime
+                else df_run_folder
             ),
             python_version_override=input_policy.python_version_override(),
             python_extras_override=input_policy.python_extras_override(),
