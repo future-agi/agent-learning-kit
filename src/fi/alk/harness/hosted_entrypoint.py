@@ -29,6 +29,7 @@ import random
 import re
 import signal
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1329,6 +1330,7 @@ class OutboundAdapter:
         extra_secret_values: tuple[str, ...] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         flush_window_seconds: float = ob.FLUSH_WINDOW_SECONDS,
+        inline_flush_grace_seconds: float = 0.05,
     ) -> None:
         self._capabilities = capabilities
         self._spool = events_spool
@@ -1378,6 +1380,13 @@ class OutboundAdapter:
         # terminal event (`emit_terminal` below arms it itself, so no caller can forget).
         self._flush_window_seconds = flush_window_seconds
         self._flush_window_start: float | None = None
+        self._inline_flush_grace_seconds = inline_flush_grace_seconds
+        self._flush_thread_lock = threading.Lock()
+        self._flush_lock: asyncio.Lock | None = None
+        self._flush_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._flush_requested = False
+        self._bg_flush_dirty = False
+        self._bg_flush_task: asyncio.Task[None] | None = None
         # job.artifacts is only known once job.json is parsed, which happens after this
         # adapter is built (capabilities load, and the "no channel on a capabilities failure"
         # contract, must come first) -- `configure_artifacts` below is called once it's available;
@@ -1697,40 +1706,77 @@ class OutboundAdapter:
             payload={"requested": requested, "effective": effective, "reason": reason},
         )
 
+    def _get_flush_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._flush_lock is None or self._flush_lock_loop is not loop:
+            self._flush_lock = asyncio.Lock()
+            self._flush_lock_loop = loop
+        return self._flush_lock
+
     def flush_events(
         self, *, deadline: float | None = None
     ) -> ob.EventsFlushResult | None:
-        return self._guarded(lambda: self._events.flush(deadline=deadline))
+        with self._flush_thread_lock:
+            return self._guarded(lambda: self._events.flush(deadline=deadline))
 
     async def aflush_events(self, *, deadline: float | None = None) -> None:
-        result = await asyncio.to_thread(self.flush_events, deadline=deadline)
-        # a rejected event's own payload never reaches the platform any other way -- surface
-        # it via a `log` event (error) and keep the bytes recoverable as a `log`-kind artifact,
-        # keyed off `dropped_records` (captured before the spool physically drops them).
-        if result is None or not result.rejected:
-            return
-        if self._terminal_sequence is not None and any(
-            entry.get("sequence") == self._terminal_sequence
-            for entry in result.rejected
-        ):
-            # A permanent-item rejection is never retried -- the spool physically drops the record,
-            # so no later flush can ever redeliver it.
-            self._terminal_rejected = True
-        dropped_by_sequence = {
-            record.sequence: record for record in result.dropped_records
-        }
-        for entry in result.rejected:
-            sequence = entry.get("sequence")
-            await self.log(
-                level="error",
-                message=(
-                    f"event sequence={sequence} rejected by the platform: "
-                    f"{entry.get('code', 'unknown')}: {entry.get('message', '')}"
-                ),
+        self._flush_requested = True
+        async with self._get_flush_lock():
+            if not self._flush_requested and not self._spool.pending_since_watermark():
+                return
+            self._flush_requested = False
+            result = await asyncio.to_thread(self.flush_events, deadline=deadline)
+            # a rejected event's own payload never reaches the platform any other way -- surface
+            # it via a `log` event (error) and keep the bytes recoverable as a `log`-kind artifact,
+            # keyed off `dropped_records` (captured before the spool physically drops them).
+            if result is None or not result.rejected:
+                return
+            if self._terminal_sequence is not None and any(
+                entry.get("sequence") == self._terminal_sequence
+                for entry in result.rejected
+            ):
+                # A permanent-item rejection is never retried -- the spool physically drops the record,
+                # so no later flush can ever redeliver it.
+                self._terminal_rejected = True
+            dropped_by_sequence = {
+                record.sequence: record for record in result.dropped_records
+            }
+            for entry in result.rejected:
+                sequence = entry.get("sequence")
+                await self.log(
+                    level="error",
+                    message=(
+                        f"event sequence={sequence} rejected by the platform: "
+                        f"{entry.get('code', 'unknown')}: {entry.get('message', '')}"
+                    ),
+                )
+                record = dropped_by_sequence.get(sequence)
+                if record is not None:
+                    await self.upload_artifact(record.body, kind=ob.ArtifactKind.LOG)
+
+    async def _run_background_flush(self) -> None:
+        while True:
+            self._bg_flush_dirty = False
+            await self.aflush_events()
+            if self.is_fenced or not self._bg_flush_dirty:
+                break
+
+    async def _kick_event_flush(self) -> None:
+        self._bg_flush_dirty = True
+        task = self._bg_flush_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._run_background_flush())
+            task.add_done_callback(
+                lambda done: done.exception() if not done.cancelled() else None
             )
-            record = dropped_by_sequence.get(sequence)
-            if record is not None:
-                await self.upload_artifact(record.body, kind=ob.ArtifactKind.LOG)
+            self._bg_flush_task = task
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(task),
+                timeout=self._inline_flush_grace_seconds,
+            )
+        except asyncio.TimeoutError:
+            pass
 
     # -- OutboundPort (hosted_scheduler.py) ----------------------------------------------------
 
@@ -1748,7 +1794,7 @@ class OutboundAdapter:
         )
         # Sent as the call starts, not with its receipt: the platform shows the call under way, and a stop's seal
         # wait knows it is in flight.
-        await self.aflush_events()
+        await self._kick_event_flush()
 
     async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
         await self._aemit_event(
@@ -1760,7 +1806,7 @@ class OutboundAdapter:
             },
         )
         # Sent while the call is live: a stop checks this call with its provider by id.
-        await self.aflush_events()
+        await self._kick_event_flush()
 
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
@@ -2432,6 +2478,7 @@ class OutboundAdapter:
         bounded loop as `drain()` (a backlog bigger than one `EVENTS_MAX_BATCH` must not
         strand the terminal), stopping short of the manifest push -- that still belongs after
         skipped receipts, not here. Returns whether a fence was observed."""
+        self._bg_flush_dirty = False
         while True:
             before = self._spool.watermark()
             await self.aflush_events(deadline=deadline)
@@ -2457,6 +2504,7 @@ class OutboundAdapter:
         until the spool is actually empty, a fence is observed, a flush makes no further progress,
         or the deadline is gone -- whichever comes first.
         """
+        self._bg_flush_dirty = False
         while True:
             before = self._spool.watermark()
             await self.aflush_events(deadline=deadline)
