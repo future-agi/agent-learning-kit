@@ -412,6 +412,67 @@ _WRITING_TOOLS = frozenset(
     }
 )
 _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS = 5.0
+_COMMAND_POLL_INITIAL_SECONDS = 0.5
+_COMMAND_POLL_MAX_SECONDS = 5.0
+_COMMAND_POLL_BACKOFF_FACTOR = 2.0
+
+
+def _positive_env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0.0:
+        return default
+    return value
+
+
+class _CommandPollBackoff:
+    """Adaptive command-polling interval: starts at 0.5s, backs off on empty polls
+    up to a cap, resets immediately on activity, and never overshoots a deadline."""
+
+    def __init__(
+        self,
+        *,
+        initial_seconds: float | None = None,
+        max_seconds: float | None = None,
+        factor: float = _COMMAND_POLL_BACKOFF_FACTOR,
+    ) -> None:
+        self.initial_seconds = (
+            initial_seconds
+            if initial_seconds is not None
+            else _positive_env_seconds(
+                "ALK_COMMAND_POLL_INITIAL_SECONDS", _COMMAND_POLL_INITIAL_SECONDS
+            )
+        )
+        resolved_max = (
+            max_seconds
+            if max_seconds is not None
+            else _positive_env_seconds(
+                "ALK_COMMAND_POLL_MAX_SECONDS", _COMMAND_POLL_MAX_SECONDS
+            )
+        )
+        self.max_seconds = max(self.initial_seconds, resolved_max)
+        self.factor = max(1.0, factor)
+        self._current = self.initial_seconds
+
+    @property
+    def current(self) -> float:
+        return self._current
+
+    def reset(self) -> None:
+        self._current = self.initial_seconds
+
+    def next_delay(self, *, remaining: float | None = None) -> float:
+        """Return the current wait duration (bounded by remaining if given) and step up."""
+        delay = self._current
+        self._current = min(self.max_seconds, self._current * self.factor)
+        if remaining is not None:
+            return max(0.0, min(delay, remaining))
+        return delay
 
 
 def _tool_checkpoint_debounce_seconds() -> float:
@@ -2762,6 +2823,7 @@ class HostedChatRuntime:
         if self._control_only():
             await self._restore_coordinator_state()
         activity_task = asyncio.create_task(self._pump_authoring_activity())
+        poll_backoff = _CommandPollBackoff()
         try:
             while not self.stopping.is_set():
                 commands = await self.client.commands()
@@ -2772,12 +2834,16 @@ class HostedChatRuntime:
                 ]
                 if not pending:
                     if await self._carry_on():
+                        poll_backoff.reset()
                         continue
                     try:
-                        await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
+                        await asyncio.wait_for(
+                            self.stopping.wait(), timeout=poll_backoff.next_delay()
+                        )
                     except (TimeoutError, asyncio.TimeoutError):
                         continue
                     break
+                poll_backoff.reset()
                 await self._handle(pending[0])
         except ConversationLeaseEnded as ended:
             self._leave_build_with_lost_lease(ended)
@@ -3932,8 +3998,11 @@ class HostedChatRuntime:
         command_sequence: int,
     ) -> dict[str, Any] | None:
         turn = asyncio.create_task(turn)
+        poll_backoff = _CommandPollBackoff()
         while True:
-            done, _pending = await asyncio.wait({turn}, timeout=0.5)
+            done, _pending = await asyncio.wait(
+                {turn}, timeout=poll_backoff.next_delay()
+            )
             if done:
                 await turn
                 return None
@@ -3954,6 +4023,7 @@ class HostedChatRuntime:
                 continue
             if not pending:
                 continue
+            poll_backoff.reset()
             said = str(pending[0]["kind"]) not in _NOT_MESSAGES
             # While building, the person speaking stops the turn so they are answered now;
             # the build carries on after. Afterwards a new message waits for the turn to end.
@@ -4333,9 +4403,10 @@ class HostedChatRuntime:
             )
         else:
             deadline = None
+        poll_backoff = _CommandPollBackoff()
         with asking_a_person():
             while not self.stopping.is_set():
-                if deadline is not None and time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     if self._designing():
                         return await self._park_design(asked)
                     return await self._park_build(question, options, asked)
@@ -4399,7 +4470,14 @@ class HostedChatRuntime:
                     if isinstance(command_payload.get("design_edits"), dict):
                         reply["design_edits"] = command_payload["design_edits"]
                     return reply
-                await asyncio.sleep(0.5)
+                remaining = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                delay = poll_backoff.next_delay(remaining=remaining)
+                if delay > 0:
+                    await asyncio.sleep(delay)
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
         )
