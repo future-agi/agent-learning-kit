@@ -44,6 +44,7 @@ MAX_WEBSITE_MAX_STATES = 50
 MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
 _E164_PHONE = re.compile(r"^\+[1-9]\d{6,14}$")
 _WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_BROWSER_CREDENTIAL_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
 _PLATFORM_BROWSER_PROVIDER_KEYS: dict[str, frozenset[str]] = {
     "browserbase": frozenset({"ALK_BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"}),
     "steel": frozenset({"ALK_STEEL_API_KEY", "STEEL_API_KEY"}),
@@ -1008,6 +1009,21 @@ class HarnessJob(BaseModel):
                 raise ValueError("hosted_parallelism_exceeds_cpu")
             if self.artifacts.level is ArtifactLevel.LOCAL_ONLY:
                 raise ValueError("local_only_not_hosted")
+            raw_rb = (
+                self.metadata.get("remote_browser")
+                if isinstance(self.metadata, dict)
+                else getattr(self.metadata, "remote_browser", None)
+            )
+            rb = (
+                raw_rb
+                if isinstance(raw_rb, RemoteBrowserMetadata)
+                else RemoteBrowserMetadata.model_validate(raw_rb)
+                if isinstance(raw_rb, dict)
+                else None
+            )
+            rb_provider = rb.provider.strip().lower() if rb is not None else ""
+            rb_alias = (rb.credential_alias or "").strip() if rb is not None else ""
+            rb_allowed_platform_keys = _PLATFORM_BROWSER_PROVIDER_KEYS.get(rb_provider)
             for alias, reference in self.agent.secret_refs.items():
                 if reference.purpose not in {
                     "target_provider",
@@ -1032,55 +1048,50 @@ class HarnessJob(BaseModel):
                     reference.purpose == "browser_provider"
                     and reference.manager == "platform-config"
                     and reference.key not in _ALL_PLATFORM_BROWSER_PROVIDER_KEYS
+                    and not (rb is not None and alias == rb_alias)
                 ):
                     raise ValueError(
                         f"hosted_browser_provider_platform_key_mismatch: {alias}"
                     )
-            raw_rb = (
-                self.metadata.get("remote_browser")
-                if isinstance(self.metadata, dict)
-                else getattr(self.metadata, "remote_browser", None)
-            )
-            if raw_rb is not None:
-                rb = (
-                    raw_rb
-                    if isinstance(raw_rb, RemoteBrowserMetadata)
-                    else RemoteBrowserMetadata.model_validate(raw_rb)
-                    if isinstance(raw_rb, dict)
-                    else None
-                )
-                if rb is not None:
-                    rb_provider = rb.provider.strip().lower()
-                    if rb.credential_alias:
-                        cred_ref = self.agent.secret_refs.get(rb.credential_alias)
-                        if (
-                            cred_ref is not None
-                            and cred_ref.manager == "platform-config"
-                        ):
-                            allowed_keys = _PLATFORM_BROWSER_PROVIDER_KEYS.get(
-                                rb_provider
-                            )
-                            if allowed_keys is None:
-                                raise ValueError(
-                                    f"hosted_browser_provider_platform_key_forbidden: {rb_provider}"
-                                )
-                            if rb.endpoint is not None:
-                                raise ValueError(
-                                    f"hosted_browser_provider_custom_endpoint_forbidden: {rb_provider}"
-                                )
-                            if cred_ref.key not in allowed_keys:
-                                raise ValueError(
-                                    f"hosted_browser_provider_platform_key_mismatch: {rb.credential_alias}"
-                                )
-                    if rb.proxy is not None and rb.proxy.url_alias:
-                        proxy_ref = self.agent.secret_refs.get(rb.proxy.url_alias)
-                        if (
-                            proxy_ref is not None
-                            and proxy_ref.manager == "platform-config"
-                        ):
+            if rb is not None:
+                if rb_alias:
+                    cred_ref = self.agent.secret_refs.get(rb_alias)
+                    if (
+                        cred_ref is not None
+                        and cred_ref.manager == "platform-config"
+                    ):
+                        if rb_allowed_platform_keys is None:
                             raise ValueError(
-                                f"hosted_browser_proxy_platform_key_forbidden: {rb.proxy.url_alias}"
+                                f"hosted_browser_provider_platform_key_forbidden: {rb_provider}"
                             )
+                        if rb.endpoint is not None:
+                            raise ValueError(
+                                f"hosted_browser_provider_custom_endpoint_forbidden: {rb_provider}"
+                            )
+                        is_canonical_match = (
+                            cred_ref.key in rb_allowed_platform_keys
+                        )
+                        is_declared_alias_match = (
+                            cred_ref.key == rb_alias
+                            and cred_ref.key
+                            not in _ALL_PLATFORM_BROWSER_PROVIDER_KEYS
+                            and bool(
+                                _BROWSER_CREDENTIAL_ENV_NAME.fullmatch(cred_ref.key)
+                            )
+                        )
+                        if not (is_canonical_match or is_declared_alias_match):
+                            raise ValueError(
+                                f"hosted_browser_provider_platform_key_mismatch: {rb.credential_alias}"
+                            )
+                if rb.proxy is not None and rb.proxy.url_alias:
+                    proxy_ref = self.agent.secret_refs.get(rb.proxy.url_alias)
+                    if (
+                        proxy_ref is not None
+                        and proxy_ref.manager == "platform-config"
+                    ):
+                        raise ValueError(
+                            f"hosted_browser_proxy_platform_key_forbidden: {rb.proxy.url_alias}"
+                        )
             if (
                 self.source.kind is SourceKind.WEBSITE
                 and self.source.website is not None
