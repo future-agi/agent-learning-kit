@@ -211,7 +211,18 @@ _PYPROJECT_PROJECT_TOOLS = frozenset(
     }
 )
 _PACKAGE_FILE = "package.json"
-_TEMPLATES = (".env.example", ".env.sample", ".env.template")
+_TEMPLATES = (
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dev",
+    ".env.development",
+    ".env.local",
+    ".env.staging",
+    ".env.production",
+    ".env.test",
+)
+_TEMPLATE_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_TEMPLATES)}
 # The setting names an SDK reads for itself when the code passes no value, so the customer's
 # code never names them. These are the only names a template adds to a row (`_env_names`).
 # The LiveKit names and the per-provider keys of its plugins come from `credentials.py`, which
@@ -5497,7 +5508,12 @@ class _Walk:
             )
         self.reader.charge(size)
         self.templates.setdefault(folder, set()).update(names)
-        self.template_files.setdefault(folder, _join(folder, name))
+        candidate = _join(folder, name)
+        existing = self.template_files.get(folder)
+        if existing is None or _TEMPLATE_RANK.get(
+            name, len(_TEMPLATES)
+        ) < _TEMPLATE_RANK.get(posixpath.basename(existing), len(_TEMPLATES)):
+            self.template_files[folder] = candidate
 
     @staticmethod
     def _graph_targets(folder: str, data: bytes) -> list[tuple[str, str]]:
