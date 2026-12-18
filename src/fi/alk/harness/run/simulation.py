@@ -773,7 +773,9 @@ async def _spoken_to(
     # caller hydration uses record=False, and every remaining call arrived through this call's
     # private webhook. Do not erase that evidence merely because the optional trace is absent.
     # A worker trace cannot overrule a handler exception recorded by the world itself.
-    if semantic and not Transcript(calls=list(world.calls)).crashed():
+    if semantic and not any(
+        call.error for call in Transcript(calls=list(world.calls)).crashed()
+    ):
         _carry_refusal_codes(semantic, world.calls)
         world.calls = semantic
     spoken = str(case.get("transcript") or "")

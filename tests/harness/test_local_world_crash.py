@@ -142,3 +142,59 @@ def test_grade_report_excludes_crashed_world_from_pass_fraction():
     ok = grade.Result("ok", checkpoints=[grade.Checkpoint("lookup", "code", True)])
     assert "1/1 scenarios passed" in grade.summarise([ok, crash])
     assert json.loads(grade.as_json([crash]))[0]["unrunnable"] is True
+
+
+def test_spoken_world_handler_exception_not_overruled_by_worker_trace(
+    tmp_path, monkeypatch, request
+):
+    from fi.alk.harness import catalogue
+    from fi.alk.harness.run import call, evidence, live, tools
+
+    world = GeneratedWorld()
+    world.handlers["lookup"] = "def handle(args, db): raise RuntimeError('offline')"
+    request.addfinalizer(world.close)
+
+    goal = catalogue.SubGoal(
+        name="looked_up", check="def check(world, calls): return None"
+    )
+    goals = catalogue.Catalogue(sub_goals=[goal], suite_evals=[])
+    scenario = Scenario(name="outage-with-trace", sub_goals=[goal.name])
+    webhook = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(tools, "configure_source_voice", lambda *_: None)
+    monkeypatch.setattr(tools, "missing_prerequisites", lambda *_: [])
+    monkeypatch.setattr(
+        live, "wire", lambda *a, **kw: (world, "", webhook, None, "", {})
+    )
+    monkeypatch.setattr(evidence, "newest_report", lambda *a, **kw: {})
+    monkeypatch.setattr(catalogue, "load_catalogue", lambda _: goals)
+
+    def place(*_, **__):
+        world.call("lookup", {"order_id": "X9"})
+        trace = [
+            {
+                "name": "lookup",
+                "arguments": {"order_id": "X9"},
+                "output": "internal error",
+                "is_error": True,
+            }
+        ]
+        (tmp_path / "agent-tool-calls.jsonl").write_text(
+            "\n".join(map(json.dumps, trace)), encoding="utf-8"
+        )
+        return 0
+
+    monkeypatch.setattr(call, "place_the_call", place)
+    result = asyncio.run(
+        simulation._spoken_to(
+            scenario,
+            AgentContract(modality="voice"),
+            world,
+            tmp_path,
+            tmp_path,
+            roles={"judge": "unused"},
+        )
+    )
+    assert result.unrunnable
+    assert result.ended == "world_failed"
+    assert "RuntimeError: offline" in str(result.problems)
+    assert result.checkpoints == []
