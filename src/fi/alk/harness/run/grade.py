@@ -124,7 +124,11 @@ class Result:
 
     @property
     def conduct_failures(self) -> list[Judgement]:
-        return [item for item in self.conduct if not item.holds and not item.unmeasured]
+        return [
+            item
+            for item in self.conduct
+            if not item.holds and not item.unmeasured and not item.grading_error
+        ]
 
     @property
     def grading_failures(self) -> list[Judgement]:
@@ -144,6 +148,7 @@ class Result:
             bool(self.checkpoints)
             and not self.state_failures
             and not self.conduct_failures
+            and not self.grading_failures
             and not self.crashes
             and not self.problems
         )
@@ -656,6 +661,10 @@ def summarise(results: list[Result]) -> str:
                 lines.append(f"  state: {failure}")
             for item in result.conduct_failures:
                 lines.append(f"  {item.kind}: {item.claim}\n         {item.why}")
+            for item in result.grading_failures:
+                lines.append(
+                    f"  grading error ({item.kind}): {item.claim}\n         {item.why}"
+                )
             for crash in result.crashes:
                 lines.append(f"  the world crashed: {crash}")
     return "\n".join(lines)
@@ -691,6 +700,7 @@ def as_json(results: list[Result]) -> str:
                         "holds": item.holds,
                         "why": item.why,
                         **({"unmeasured": item.unmeasured} if item.unmeasured else {}),
+                        **({"grading_error": True} if item.grading_error else {}),
                     }
                     for item in result.conduct
                 ],
