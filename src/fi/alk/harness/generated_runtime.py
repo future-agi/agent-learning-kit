@@ -541,13 +541,20 @@ def _native_python_minor(
     project: SpecifierSet,
     supported: Callable[[str], bool],
 ) -> str:
-    """Substitute an unprovisioned minor with a preinstalled native Python when admitted."""
+    """Normalize exact native patch pins to their shipped minor and substitute
+    unprovisioned minors with a preinstalled native Python when admitted."""
     from packaging.version import Version
 
-    if (
-        not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
-        or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
-    ):
+    if not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared):
+        return declared
+    minor = ".".join(declared.split(".")[:2])
+    if minor in _NATIVE_PYTHONS:
+        if (
+            declared.count(".") >= 2
+            and Version(declared) in project
+            and supported(minor)
+        ):
+            return minor
         return declared
     minor_allowed = (
         Version(declared) in project
@@ -624,7 +631,7 @@ def _python_language_version(
         else:
             specifier = SpecifierSet(declared)
             candidates = (
-                (*_NATIVE_PYTHONS, "3.10", "3.9")
+                _NATIVE_PYTHONS
                 if interpreter_selector
                 else ("3.12", "3.13", "3.11", "3.10", "3.14", "3.9")
             )
