@@ -992,7 +992,7 @@ class HostedChatRuntime:
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
         self._unoffered_calls: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
-        self._last_checkpoint_at: float | None = None
+        self._last_tool_checkpoint_at: float | None = None
         self._tool_checkpoint_debounce_seconds = _tool_checkpoint_debounce_seconds()
         # The message whose turn is running, and the one whose every change the person approved.
         self._turn_message_id = ""
@@ -4524,9 +4524,9 @@ class HostedChatRuntime:
             self._write_dotfile(_LEDGER, ledger)
 
     async def _checkpoint(self, *, force: bool = True) -> dict[str, Any] | None:
-        if not force and self._last_checkpoint_at is not None:
+        if not force and self._last_tool_checkpoint_at is not None:
             if (
-                time.monotonic() - self._last_checkpoint_at
+                time.monotonic() - self._last_tool_checkpoint_at
                 < self._tool_checkpoint_debounce_seconds
             ):
                 return None
@@ -4573,12 +4573,12 @@ class HostedChatRuntime:
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
                 self._compact_turn_endings()
-                self._last_checkpoint_at = time.monotonic()
+                self._last_tool_checkpoint_at = None if force else time.monotonic()
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
-            if not force and self._last_checkpoint_at is not None:
+            if not force and self._last_tool_checkpoint_at is not None:
                 if (
-                    time.monotonic() - self._last_checkpoint_at
+                    time.monotonic() - self._last_tool_checkpoint_at
                     < self._tool_checkpoint_debounce_seconds
                 ):
                     return None
@@ -4590,7 +4590,9 @@ class HostedChatRuntime:
                 )
             else:
                 result = await self.client.checkpoint(self.workspace)
-            self._last_checkpoint_at = time.monotonic()
+            # Only per-tool checkpoints advance the tool debounce timer; turn-boundary
+            # checkpoints (force=True) reset it so the next turn's first write persists.
+            self._last_tool_checkpoint_at = None if force else time.monotonic()
             current_digest = getattr(self.client, "_last_checkpoint_digest", None)
             if (
                 not force

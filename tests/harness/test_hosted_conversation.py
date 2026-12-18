@@ -3192,20 +3192,22 @@ def test_hosted_chat_runtime_debounces_per_tool_checkpoints_but_persists_turn_bo
     runtime.workspace = workspace
     runtime.client = CountingClient()
     runtime._checkpoint_lock = asyncio.Lock()
-    runtime._last_checkpoint_at = None
+    runtime._last_tool_checkpoint_at = None
     runtime._tool_checkpoint_debounce_seconds = 60.0
     runtime._record_provider_session = lambda: False
     runtime._control_only = lambda: False
     runtime._consolidate_ending_shards = lambda: None
 
+    turn_start = asyncio.run(runtime._checkpoint(force=True))
     first = asyncio.run(runtime._checkpoint(force=False))
     second = asyncio.run(runtime._checkpoint(force=False))
     turn_end = asyncio.run(runtime._checkpoint(force=True))
 
-    assert first == {"stored": True, "call": 1}
+    assert turn_start == {"stored": True, "call": 1}
+    assert first == {"stored": True, "call": 2}
     assert second is None
-    assert turn_end == {"stored": True, "call": 2}
-    assert runtime.client.calls == 2
+    assert turn_end == {"stored": True, "call": 3}
+    assert runtime.client.calls == 3
 
     monkeypatch.setenv("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "inf")
     assert _tool_checkpoint_debounce_seconds() == _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
