@@ -485,10 +485,17 @@ def run_benchmark(
             name=result["dataset_name"] or "benchmark",
             metrics={
                 "n_tasks": aggregate.get("count", 0),
+                "n_measured": aggregate.get("measured", 0),
+                "n_void": aggregate.get("void_count", 0),
+                "partial": aggregate.get("partial", False),
                 "pass_rate": aggregate.get("pass_rate", 0.0),
                 "mean_score": aggregate.get("mean_score", 0.0),
             },
-            verdict="pass" if aggregate.get("pass_rate", 0.0) >= 0.5 else "fail",
+            verdict=(
+                "void"
+                if aggregate.get("measured", 0) == 0
+                else ("pass" if aggregate.get("pass_rate", 0.0) >= 0.5 else "fail")
+            ),
             children=[
                 (
                     f"task:{r['task_id']}",
@@ -586,26 +593,60 @@ def _result_tool_calls(result: Mapping[str, Any]) -> list:
 
 def _aggregate(per_task: Sequence[Mapping[str, Any]], evidence_class: str) -> dict:
     n = len(per_task)
-    passed = sum(1 for r in per_task if r["verdict"] == "pass")
-    mean_score = round(sum(float(r["score"]) for r in per_task) / n, 6) if n else 0.0
+    void_rows = [r for r in per_task if r.get("verdict") == "void"]
+    measured_rows = [r for r in per_task if r.get("verdict") != "void"]
+    void_count = len(void_rows)
+    measured = len(measured_rows)
+    passed = sum(1 for r in measured_rows if r.get("verdict") == "pass")
+    pass_rate = round(passed / measured, 6) if measured else 0.0
+    mean_score = (
+        round(sum(float(r["score"]) for r in measured_rows) / measured, 6)
+        if measured
+        else 0.0
+    )
+    void_reasons = [str(r.get("error") or "void") for r in void_rows]
 
     def _rollup(key: str) -> dict[str, dict]:
         out: dict[str, dict] = {}
         for r in per_task:
-            bucket = out.setdefault(str(r[key]), {"count": 0, "passed": 0, "score_sum": 0.0})
+            bucket = out.setdefault(
+                str(r[key]),
+                {
+                    "count": 0,
+                    "measured": 0,
+                    "passed": 0,
+                    "void_count": 0,
+                    "score_sum": 0.0,
+                },
+            )
             bucket["count"] += 1
-            bucket["passed"] += 1 if r["verdict"] == "pass" else 0
-            bucket["score_sum"] += float(r["score"])
+            if r.get("verdict") == "void":
+                bucket["void_count"] += 1
+            else:
+                bucket["measured"] += 1
+                bucket["passed"] += 1 if r.get("verdict") == "pass" else 0
+                bucket["score_sum"] += float(r["score"])
         for bucket in out.values():
-            bucket["mean_score"] = round(bucket.pop("score_sum") / bucket["count"], 6)
+            measured_bucket = bucket["measured"]
+            score_sum = bucket.pop("score_sum")
+            bucket["pass_rate"] = (
+                round(bucket["passed"] / measured_bucket, 6) if measured_bucket else 0.0
+            )
+            bucket["mean_score"] = (
+                round(score_sum / measured_bucket, 6) if measured_bucket else 0.0
+            )
         return dict(sorted(out.items()))
 
     any_live = any(r["evidence_class"] in _LIVE_EVIDENCE_CLASSES for r in per_task)
     any_overclaim = any(r.get("overclaim") for r in per_task)
     return {
         "count": n,
+        "measured": measured,
         "passed": passed,
-        "pass_rate": round(passed / n, 6) if n else 0.0,
+        "void_count": void_count,
+        "void_reasons": void_reasons,
+        "partial": void_count > 0,
+        "pass_rate": pass_rate,
         "mean_score": mean_score,
         "by_world_kind": _rollup("world_kind"),
         "by_difficulty": _rollup("difficulty"),
@@ -703,6 +744,8 @@ def optimize_against_dataset(
             "assignment": assignment,
             "train_mean_score": train_agg["mean_score"],
             "train_pass_rate": train_agg["pass_rate"],
+            "train_void_count": train_agg["void_count"],
+            "train_partial": train_agg["partial"],
         })
     leaderboard.sort(key=lambda r: (-r["train_mean_score"], r["candidate_index"]))
     winner = leaderboard[0]
@@ -728,6 +771,7 @@ def optimize_against_dataset(
             "winner_mean_score": winner_test["mean_score"],
             "lift": lift,
             "improved": lift > 0,
+            "partial": bool(baseline_test.get("partial") or winner_test.get("partial")),
         },
     }
     if emit_telemetry:
