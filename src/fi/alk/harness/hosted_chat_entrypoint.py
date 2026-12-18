@@ -15,7 +15,7 @@ import time
 import traceback
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -807,6 +807,111 @@ class _DeltaCleaner:
         # 4. The tail from the split is held again.
         self.held += rest
         return out
+
+
+_DELTA_FLUSH_WINDOW_SECONDS = 0.25
+_DELTA_FLUSH_MAX_BYTES = 2048
+
+
+class _DeltaCoalescer:
+    """Coalesce consecutive redacted ``assistant_delta`` chunks before POSTing.
+
+    Buffers redacted text for the same ``(message_id, stage, invocation_id)``
+    and flushes when any trigger fires:
+    - elapsed time since the first buffered chunk reaches ``max_wait_seconds`` (~250ms)
+    - buffered UTF-8 byte length reaches ``max_bytes`` (~2 KB)
+    - ``message_id``, ``stage``, or ``invocation_id`` changes
+    - a non-delta event is about to be emitted or the turn ends
+    """
+
+    def __init__(
+        self,
+        *,
+        max_wait_seconds: float = _DELTA_FLUSH_WINDOW_SECONDS,
+        max_bytes: int = _DELTA_FLUSH_MAX_BYTES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_wait_seconds = max(0.0, float(max_wait_seconds))
+        self.max_bytes = max(1, int(max_bytes))
+        self._clock = clock
+        self._chunks: list[str] = []
+        self._buffered_bytes = 0
+        self._first_at: float | None = None
+        self._message_id: str | None = None
+        self._stage = ""
+        self._invocation_id = ""
+        self._partial = True
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._chunks)
+
+    def time_until_flush(self) -> float | None:
+        if self._first_at is None:
+            return None
+        remaining = self.max_wait_seconds - (self._clock() - self._first_at)
+        return max(0.0, remaining)
+
+    def append(
+        self,
+        text: str,
+        *,
+        message_id: str,
+        stage: str,
+        invocation_id: str,
+        partial: bool,
+    ) -> list[tuple[str, str, str, str, bool]]:
+        """Buffer ``text`` and return any ready ``(message_id, stage, invocation_id, text, partial)`` flushes."""
+        if not text:
+            return []
+        ready: list[tuple[str, str, str, str, bool]] = []
+        if self._chunks and (
+            self._message_id != message_id
+            or self._stage != stage
+            or self._invocation_id != invocation_id
+        ):
+            flushed = self.flush()
+            if flushed is not None:
+                ready.append(flushed)
+        now = self._clock()
+        if self._first_at is None:
+            self._first_at = now
+            self._message_id = message_id
+            self._stage = stage
+            self._invocation_id = invocation_id
+            self._partial = partial
+        else:
+            self._partial = self._partial or partial
+        self._chunks.append(text)
+        self._buffered_bytes += len(text.encode("utf-8"))
+        if (
+            self._buffered_bytes >= self.max_bytes
+            or (now - self._first_at) >= self.max_wait_seconds
+        ):
+            flushed = self.flush()
+            if flushed is not None:
+                ready.append(flushed)
+        return ready
+
+    def flush(self) -> tuple[str, str, str, str, bool] | None:
+        if not self._chunks:
+            return None
+        combined = "".join(self._chunks)
+        result = (
+            self._message_id or "",
+            self._stage,
+            self._invocation_id,
+            combined,
+            self._partial,
+        )
+        self._chunks.clear()
+        self._buffered_bytes = 0
+        self._first_at = None
+        self._message_id = None
+        self._stage = ""
+        self._invocation_id = ""
+        self._partial = True
+        return result
 
 
 # Both the foreground coordinator and resumed stage conversations need this boundary:
@@ -4171,36 +4276,80 @@ class HostedChatRuntime:
     ) -> None:
         visible_stage = self.conversation.stage_name
         deltas = _DeltaCleaner()
+        coalescer = _DeltaCoalescer(
+            max_wait_seconds=getattr(
+                self, "_delta_flush_window_seconds", _DELTA_FLUSH_WINDOW_SECONDS
+            ),
+            max_bytes=getattr(self, "_delta_flush_max_bytes", _DELTA_FLUSH_MAX_BYTES),
+        )
         delta_stage, delta_invocation_id = visible_stage, fallback_invocation_id
+
+        async def _emit_delta(item: tuple[str, str, str, str, bool]) -> None:
+            msg_id, d_stage, d_inv, d_text, d_partial = item
+            await self.client.emit(
+                "assistant_delta",
+                message_id=msg_id,
+                stage=d_stage,
+                invocation_id=d_inv,
+                payload={"text": d_text, "partial": d_partial},
+            )
+
+        async def _flush_pending_deltas() -> None:
+            flushed = coalescer.flush()
+            if flushed is not None:
+                await _emit_delta(flushed)
+
         while True:
-            event = await queue.get()
+            timeout = coalescer.time_until_flush()
+            if timeout is not None:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=timeout)
+                except (TimeoutError, asyncio.TimeoutError):
+                    try:
+                        await _flush_pending_deltas()
+                    except ConversationLeaseEnded:
+                        pass
+                    except Exception:  # noqa: BLE001 - a lost delta flush must not end the turn.
+                        traceback.print_exc()
+                    continue
+            else:
+                event = await queue.get()
             try:
                 if event is None:
                     # The message ends here, before its assistant_message: what is held goes out.
                     rest = deltas.flush()
                     if rest:
-                        try:
-                            await self.client.emit(
-                                "assistant_delta",
-                                message_id=assistant_message_id,
-                                stage=delta_stage,
-                                invocation_id=delta_invocation_id,
-                                payload={"text": rest, "partial": True},
-                            )
-                        except ConversationLeaseEnded:
-                            pass  # The client has said so once; nothing more can reach the platform.
-                        except Exception:  # noqa: BLE001 - the pump still ends.
-                            traceback.print_exc()
+                        for item in coalescer.append(
+                            rest,
+                            message_id=assistant_message_id,
+                            stage=delta_stage,
+                            invocation_id=delta_invocation_id,
+                            partial=True,
+                        ):
+                            try:
+                                await _emit_delta(item)
+                            except ConversationLeaseEnded:
+                                pass  # The client has said so once; nothing more can reach the platform.
+                            except Exception:  # noqa: BLE001 - the pump still ends.
+                                traceback.print_exc()
+                    try:
+                        await _flush_pending_deltas()
+                    except ConversationLeaseEnded:
+                        pass  # The client has said so once; nothing more can reach the platform.
+                    except Exception:  # noqa: BLE001 - the pump still ends.
+                        traceback.print_exc()
                     return
-                if event.kind == DONE and event.detail.get("outcome") == "failed":
-                    reason = event.detail.get("stop_reason")
-                    if reason in {"read_loop", "validation_loop"}:
-                        self._terminal_turn_failure = "build_stalled"
-                    elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
-                        self._terminal_turn_failure = "build_turn_limit"
-                    turn_failures.append(
-                        str(event.detail.get("error") or "stage failed")
-                    )
+                if event.kind == DONE:
+                    await _flush_pending_deltas()
+                    if event.detail.get("outcome") == "failed":
+                        reason = event.detail.get("stop_reason")
+                        if reason in {"read_loop", "validation_loop"}:
+                            self._terminal_turn_failure = "build_stalled"
+                        elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
+                            self._terminal_turn_failure = "build_turn_limit"
+                        turn_failures.append(
+                            str(event.detail.get("error") or "stage failed")
+                        )
                 stage = str(event.detail.get("stage") or self.conversation.stage_name)
                 invocation_id = str(
                     event.detail.get("invocation_id") or fallback_invocation_id
@@ -4208,6 +4357,7 @@ class HostedChatRuntime:
                 if event.detail.get("invocation_id"):
                     self.client.turn_context["active_invocation_id"] = invocation_id
                 if stage != visible_stage:
+                    await _flush_pending_deltas()
                     await self.client.emit(
                         "stage_changed",
                         stage=stage,
@@ -4220,16 +4370,14 @@ class HostedChatRuntime:
                     shown = deltas.feed(event.text)
                     delta_stage, delta_invocation_id = stage, invocation_id
                     if shown:
-                        await self.client.emit(
-                            "assistant_delta",
+                        for item in coalescer.append(
+                            shown,
                             message_id=assistant_message_id,
                             stage=stage,
                             invocation_id=invocation_id,
-                            payload={
-                                "text": shown,
-                                "partial": bool(event.detail.get("partial")),
-                            },
-                        )
+                            partial=bool(event.detail.get("partial")),
+                        ):
+                            await _emit_delta(item)
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
                     offered = self._offered_tools()
@@ -4238,6 +4386,7 @@ class HostedChatRuntime:
                         self._unoffered_calls.add(call_id)
                         print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
                         continue
+                    await _flush_pending_deltas()
                     tool = event.tool.rsplit("__", 1)[-1]
                     self._tool_names[call_id] = tool
                     if self._nudge is not None:
@@ -4275,6 +4424,7 @@ class HostedChatRuntime:
                         self._unoffered_calls.discard(call_id)
                         print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
                         continue
+                    await _flush_pending_deltas()
                     tool = self._tool_names.get(call_id, "")
                     if tool == "check_health":
                         self._last_health = str(event.text or "")
@@ -4291,6 +4441,7 @@ class HostedChatRuntime:
                         },
                     )
                 elif event.kind == ARTIFACT:
+                    await _flush_pending_deltas()
                     await self.client.emit(
                         "tool_result",
                         stage=stage,

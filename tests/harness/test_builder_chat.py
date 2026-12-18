@@ -3760,9 +3760,10 @@ def test_every_event_the_pump_sends_loses_url_credentials(tmp_path, monkeypatch)
     assert "".join(_deltas(client)) == (
         f"Your agent posts to {_SEEN} It also reads https://hooks.example/v2"
     )
-    # The text after the last space is held until the message ends, then sent.
+    # The text after the last space is held until the message ends, then
+    # flushed (coalesced with any buffered prefix from the same chunk).
     assert client.events[-1]["kind"] == "assistant_delta"
-    assert client.events[-1]["payload"]["text"] == "https://hooks.example/v2"
+    assert client.events[-1]["payload"]["text"] == "reads https://hooks.example/v2"
     results = [one["payload"] for one in client.events if one["kind"] == "tool_result"]
     assert results[0]["text"] == f"agent.py:3: HOOK = '{_SEEN}"
     assert results[1] == {"artifact": "https://hooks.example/out/c.json"}
