@@ -421,6 +421,7 @@ JUDGE_MODE_ENV = "ALK_JUDGE_MODE"
 # Max concurrent scenario judge batches. Defaults to 1 (preserving serialized provider-backed
 # judge sessions while early world release overlaps judging with the next scenario's reset + call).
 JUDGE_MAX_CONCURRENCY_ENV = "ALK_JUDGE_MAX_CONCURRENCY"
+DEFAULT_JUDGE_MAX_CONCURRENCY_CAP = 8
 _UNSET: Any = object()
 
 
@@ -2750,28 +2751,41 @@ class HostedScheduler:
                 task.cancel()
                 raise CallCancelled()
 
+    def _default_judge_max_concurrency(self) -> int:
+        parallelism = getattr(self._pool, "effective_size", 1)
+        if (
+            not isinstance(parallelism, int)
+            or isinstance(parallelism, bool)
+            or parallelism < 1
+        ):
+            return 1
+        return max(1, min(parallelism, DEFAULT_JUDGE_MAX_CONCURRENCY_CAP))
+
     def _resolve_judge_max_concurrency(self) -> int:
         if self._judge_max_concurrency_override is not None:
             return self._judge_max_concurrency_override
+        default_concurrency = self._default_judge_max_concurrency()
         raw = os.environ.get(JUDGE_MAX_CONCURRENCY_ENV, "").strip()
         if raw:
             try:
                 parsed = int(raw)
             except ValueError:
                 logger.warning(
-                    "invalid %s=%r; falling back to default judge concurrency (1)",
+                    "invalid %s=%r; falling back to default judge concurrency (%d)",
                     JUDGE_MAX_CONCURRENCY_ENV,
                     raw,
+                    default_concurrency,
                 )
             else:
                 if parsed >= 1:
                     return parsed
                 logger.warning(
-                    "non-positive %s=%r; falling back to default judge concurrency (1)",
+                    "non-positive %s=%r; falling back to default judge concurrency (%d)",
                     JUDGE_MAX_CONCURRENCY_ENV,
                     raw,
+                    default_concurrency,
                 )
-        return 1
+        return default_concurrency
 
     async def _judge_jointly(
         self,
@@ -3440,6 +3454,7 @@ class HostedScheduler:
                         judged_pending=deferred.judged_pending,
                         checked=deferred.checked,
                         broken_failure=None,
+                        lacking_evidence=deferred.lacking_evidence,
                         note=deferred.note,
                         evidence=True,
                         surface_browser=None,
@@ -3447,7 +3462,7 @@ class HostedScheduler:
                         visual_recorder=None,
                         pre_dom_snap=None,
                         judge_semaphore=active_semaphore,
-                        judge_permit_held=True,
+                        judge_permit_held=deferred.release_judge_permit is not None,
                     )
                 finally:
                     try:
@@ -4385,19 +4400,34 @@ class HostedScheduler:
                     reason=f"{UNMEASURED}the call left no words, actions or recording to judge it from",
                     judged=True,
                 )
-        has_task_sub_goal = any(
-            (getattr(goal, "subject", "task") or "task") == "task"
-            for goal in scenario.sub_goals
-        )
         if (
             judged_pending
             and evidence
             and broken_failure is None
-            and has_task_sub_goal
             and surface_browser is None
             and surface_desktop is None
             and visual_recorder is None
         ):
+            from .world.observation import ObservationWorld
+
+            # ObservationWorld holds no live database or scratch clone, so release the leased
+            # world immediately before acquiring the judge semaphore in `_settle_judged_and_decide`.
+            if isinstance(check_handle, ObservationWorld):
+                return _DeferredJudge(
+                    scenario=scenario,
+                    world_index=world_index,
+                    attempt=attempt,
+                    call_outcome=call_outcome,
+                    calls=calls,
+                    judge_world=check_handle,
+                    cleanup=None,
+                    release_judge_permit=None,
+                    sub_goal_results=sub_goal_results,
+                    judged_pending=judged_pending,
+                    checked=checked,
+                    lacking_evidence=frozenset(lacking_evidence),
+                    note=note,
+                )
             # Acquire the judge permit BEFORE creating a scratch clone so live scratch clones
             # stay strictly bounded by `judge_max_concurrency` (acyclic order: world_index ->
             # judge_semaphore -> clone -> release(world_index) -> judge -> drop -> release permit).
@@ -4451,6 +4481,7 @@ class HostedScheduler:
                         sub_goal_results=sub_goal_results,
                         judged_pending=judged_pending,
                         checked=checked,
+                        lacking_evidence=frozenset(lacking_evidence),
                         note=note,
                     )
                 return await self._settle_judged_and_decide(
@@ -4544,7 +4575,7 @@ class HostedScheduler:
             failed_checks[goal.name] = takes_reference(goal.check)
             failed_said[goal.name] = said or ""
         if judged_pending and evidence:
-            # Bound concurrent judge batches (default 1, opt-in higher via ALK_JUDGE_MAX_CONCURRENCY)
+            # Bound concurrent judge batches (default scales with parallelism up to 8, override via ALK_JUDGE_MAX_CONCURRENCY)
             # while early world release overlaps judging with the next scenario's reset + call.
             async with contextlib.AsyncExitStack() as judge_stack:
                 if not judge_permit_held:
@@ -5277,6 +5308,7 @@ class _DeferredJudge:
     sub_goal_results: list[SubGoalResult]
     judged_pending: list[tuple[int, Any]]
     checked: dict[int, _Verdict]
+    lacking_evidence: frozenset[str] = frozenset()
     note: str | None = None
     release_judge_permit: Callable[[], None] | None = None
 
