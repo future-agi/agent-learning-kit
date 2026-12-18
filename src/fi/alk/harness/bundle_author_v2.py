@@ -121,6 +121,7 @@ from .generated_runtime import (
     python_workspace_root,
     _pyproject_document,
     _pyproject_is_installable,
+    _pyproject_is_poetry_only,
     _pyproject_supports_uv_sync,
     select_python_requirements,
     supplemental_requirements_command,
@@ -1849,7 +1850,7 @@ def _plan_python(
         raise BundleAuthorError(str(exc), reason=exc.reason) from exc
     if (
         (root / "poetry.lock").is_file()
-        and (root / "pyproject.toml").is_file()
+        and _pyproject_is_poetry_only(root / "pyproject.toml")
         and not (root / "uv.lock").is_file()
     ):
         commands = [
