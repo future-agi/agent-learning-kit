@@ -4139,6 +4139,7 @@ class Handler(BaseHTTPRequestHandler):
                 source,
                 authoring,
                 validate=validate,
+                readiness_only=True,
             )
         )
         requests = namespace["requests"]

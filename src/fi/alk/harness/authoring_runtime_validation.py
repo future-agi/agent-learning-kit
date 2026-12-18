@@ -2880,7 +2880,7 @@ async def validate_once(
         if remote_cua_surface(job) is not None:
             return ValidationOutcome(0)
     if generic:
-        from .certification import CheckStatus, GenericHarnessArtifactStore
+        from .certification import GenericHarnessArtifactStore
 
         artifact_root = authoring / "generic-harness"
         # A prior certified bundle is an output of validation, never an input to a fresh
