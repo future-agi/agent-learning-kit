@@ -1301,13 +1301,20 @@ def _source_schema_artifacts(
 ) -> list[_SourceSchemaArtifact]:
     paths = _source_schema_paths(source, contract=contract)
     if paths:
-        return [
-            _SourceSchemaArtifact(
-                relative_path=path.relative_to(source.resolve()).as_posix(),
-                sql=path.read_text(encoding="utf-8"),
+        resolved_source = source.resolve()
+        artifacts: list[_SourceSchemaArtifact] = []
+        for path in paths:
+            relative = path.relative_to(resolved_source).as_posix()
+            try:
+                sql_text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise BundleAuthorError(
+                    f"source_schema_unreadable: {relative}: {exc}"
+                ) from exc
+            artifacts.append(
+                _SourceSchemaArtifact(relative_path=relative, sql=sql_text)
             )
-            for path in paths
-        ]
+        return artifacts
     alembic_schemas = _alembic_source_schemas(source, contract=contract)
     if alembic_schemas:
         return alembic_schemas
@@ -1758,14 +1765,14 @@ def _plan_python(
     workspace_excludes = tuple((member / path).as_posix() for path in context_excludes)
     relative = context.relative_to(source).as_posix() or "."
     version_file = root / ".python-version"
-    if (
-        not version
-        and version_file.is_file()
-        and version_file.resolve().is_relative_to(source)
-    ):
-        declared = version_file.read_text(encoding="utf-8").strip()
-        if re.fullmatch(r"3\.\d+(?:\.\d+)?", declared):
-            version = declared
+    if not version:
+        try:
+            if version_file.is_file() and version_file.resolve().is_relative_to(source):
+                declared = version_file.read_text(encoding="utf-8").strip()
+                if re.fullmatch(r"3\.\d+(?:\.\d+)?", declared):
+                    version = declared
+        except (OSError, RuntimeError, UnicodeDecodeError):
+            pass
     process = _python_process(
         name=name,
         working_directory=relative,
@@ -3834,11 +3841,16 @@ def _reads_port_from_environment(root: Path) -> bool:
     """Whether the source reads ``PORT``. Without that read its port may be hard-coded."""
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
-        if path.suffix not in _SOURCE_SUFFIXES or not path.is_file():
+        if path.suffix not in _SOURCE_SUFFIXES:
             continue
         if any(part in _IGNORED_ARTIFACT_PARTS for part in relative.parts):
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            continue
         if _PORT_ENVIRONMENT_READ.search(text):
             return True
     return False
@@ -3871,14 +3883,20 @@ def _discover_callback_entrypoint(
         relative = path.relative_to(root)
         if any(part in _IGNORED_ARTIFACT_PARTS for part in relative.parts):
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            continue
         module = ".".join(relative.with_suffix("").parts)
         try:
             tree = ast.parse(text)
-        except SyntaxError as error:
+        except (SyntaxError, ValueError) as error:
             # A ``def`` at the start of a line is a module-level one.
             if (
-                _MODULE_LEVEL_CALLBACK.search(text) is not None
+                isinstance(error, SyntaxError)
+                and _MODULE_LEVEL_CALLBACK.search(text) is not None
                 and newer_syntax(text, budget=naming, line=error.lineno) is not None
             ):
                 searched.append(f"{module}:agent_callback")
@@ -3929,11 +3947,11 @@ def _langgraph_entrypoint(root: Path) -> str | None:
     """Read a source-declared Python LangGraph graph without guessing an agent script."""
 
     path = root / "langgraph.json"
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise BundleAuthorError(f"langgraph_config_invalid: {exc}") from exc
     graphs = document.get("graphs") if isinstance(document, dict) else None
     if (
@@ -6017,13 +6035,21 @@ def _mcp_toolbox_definition(root: Path) -> tuple[Path, dict[str, Any]] | None:
     with an empty tool list.
     """
 
-    source_mentions_toolbox = any(
-        "ToolboxSyncClient" in path.read_text(encoding="utf-8", errors="ignore")
-        for path in root.rglob("*.py")
-        if not any(
+    source_mentions_toolbox = False
+    for path in root.rglob("*.py"):
+        if any(
             part in _IGNORED_ARTIFACT_PARTS for part in path.relative_to(root).parts
-        )
-    )
+        ):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, RuntimeError):
+            continue
+        if "ToolboxSyncClient" in text:
+            source_mentions_toolbox = True
+            break
     if not source_mentions_toolbox:
         return None
     candidates: list[tuple[Path, dict[str, Any]]] = []
@@ -6033,8 +6059,10 @@ def _mcp_toolbox_definition(root: Path) -> tuple[Path, dict[str, Any]] | None:
         ):
             continue
         try:
+            if not path.is_file():
+                continue
             body = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError):
+        except (OSError, RuntimeError, UnicodeDecodeError, yaml.YAMLError):
             continue
         if not isinstance(body, dict):
             continue
@@ -8330,9 +8358,12 @@ def _declared_requirements(source: Path, runtime: Runtime) -> list[Any]:
     if not (component / "pyproject.toml").is_file():
         requirement_files.append("requirements.txt")
     for name in requirement_files:
-        path = (component / name).resolve()
-        if path.is_relative_to(source) and path.is_file():
-            requirements.extend(path.read_text(encoding="utf-8").splitlines())
+        try:
+            path = (component / name).resolve()
+            if path.is_relative_to(source) and path.is_file():
+                requirements.extend(path.read_text(encoding="utf-8").splitlines())
+        except (OSError, RuntimeError, UnicodeDecodeError):
+            continue
     return requirements
 
 
@@ -10402,23 +10433,48 @@ def main(argv: list[str] | None = None) -> int:
             output=args.output,
             reviewed_scenarios_only=args.reviewed_scenarios_only,
         )
-    except BundleAuthorError as exc:
-        from .input_needed import (
-            EXIT_NEEDS_INPUT,
-            missing_inputs_from_exception,
-            write_input_needed,
-        )
+    except (BundleAuthorError, GeneratedRuntimeError) as exc:
+        if isinstance(exc, BundleAuthorError):
+            from .input_needed import (
+                EXIT_NEEDS_INPUT,
+                missing_inputs_from_exception,
+                write_input_needed,
+            )
 
-        input_request = missing_inputs_from_exception(
-            exc,
-            failed_stage="validating_environment",
-            resume_stage="checks",
+            input_request = missing_inputs_from_exception(
+                exc,
+                failed_stage="validating_environment",
+                resume_stage="checks",
+            )
+            if input_request is not None:
+                write_input_needed(input_request, args.authoring.resolve())
+                print(
+                    f"input_needed: {input_request.summary}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return EXIT_NEEDS_INPUT
+        from .failure_file import write_failure_file
+        from .job import FailureDomain, HarnessFailure, HarnessStage
+        from .outbound import redact_outbound_text
+
+        raw_message = redact_outbound_text(str(exc)).strip() or type(exc).__name__
+        head = raw_message.split(":", 1)[0].strip()
+        code = (
+            head
+            if head and len(head) <= 64 and re.fullmatch(r"[a-z][a-z0-9_]*", head)
+            else "bundle_author_failed"
         )
-        if input_request is not None:
-            write_input_needed(input_request, args.authoring.resolve())
-            print(f"input_needed: {input_request.summary}", file=sys.stderr, flush=True)
-            return EXIT_NEEDS_INPUT
-        raise
+        failure = HarnessFailure(
+            domain=FailureDomain.AGENT,
+            stage=HarnessStage.GENERATING_ENVIRONMENT,
+            code=code,
+            message=raw_message[:2000],
+            retryable=False,
+        )
+        write_failure_file(failure, args.authoring.resolve())
+        print(f"{failure.code}: {failure.message}", file=sys.stderr, flush=True)
+        return EXIT_REFUSED
     return 0
 
 
