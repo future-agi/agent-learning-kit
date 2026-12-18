@@ -1008,6 +1008,7 @@ class HostedChatRuntime:
         # adds only new or changed endings, not the whole history of them.
         self._endings: dict[str, dict[str, Any]] | None = None
         self._pending_endings: dict[str, dict[str, Any]] = {}
+        self._checkpointed_journal: dict[str, str] = {}
         self._loose_ending_paths: set[Path] = set()
         self._skipped_endings: set[str] = set()
         # The rebuild command this sandbox runs.
@@ -4546,15 +4547,24 @@ class HostedChatRuntime:
                 pass
         if self._control_only():
             async with self._checkpoint_lock:
-                files = {}
-                for name in (_JOURNAL, _PENDING_QUESTION):
-                    path = self.workspace / name
-                    if path.is_file():
-                        files[name] = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(files.get(_PENDING_QUESTION), dict):
-                    files[_PENDING_QUESTION] = cleaned_pending_question(
-                        files[_PENDING_QUESTION]
-                    )
+                files: dict[str, Any] = {}
+                current_journal = self._read_journal()
+                journal_delta: dict[str, str | None] = {
+                    key: value
+                    for key, value in current_journal.items()
+                    if self._checkpointed_journal.get(key) != value
+                }
+                for key in self._checkpointed_journal:
+                    if key not in current_journal:
+                        journal_delta[key] = None
+                if journal_delta:
+                    files[_JOURNAL] = journal_delta
+                pending_path = self.workspace / _PENDING_QUESTION
+                if pending_path.is_file():
+                    pending_data = json.loads(pending_path.read_text(encoding="utf-8"))
+                    if isinstance(pending_data, dict):
+                        pending_data = cleaned_pending_question(pending_data)
+                    files[_PENDING_QUESTION] = pending_data
                 self._read_turn_endings()  # initialize once for a pre-existing workspace
                 new_endings = self._pending_endings.copy()
                 if new_endings:
@@ -4569,6 +4579,7 @@ class HostedChatRuntime:
                         }
                     ],
                 )
+                self._checkpointed_journal = dict(current_journal)
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
@@ -4630,11 +4641,24 @@ class HostedChatRuntime:
             return
         # Each entry holds only the endings added since the one before it.
         endings: dict[str, Any] = {}
+        journal_state: dict[str, str] = {}
+        has_journal = False
         for entry in entries:
-            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
+            entry_files = entry.get("files") or {}
+            added = entry_files.get(_TURN_ENDINGS)
             if isinstance(added, dict):
                 endings.update(added)
+            for journal_patch in (entry_files.get(_JOURNAL), entry.get("journal_delta")):
+                if isinstance(journal_patch, dict):
+                    for key, value in journal_patch.items():
+                        if value is None:
+                            journal_state.pop(str(key), None)
+                        else:
+                            journal_state[str(key)] = str(value)
+                    has_journal = True
         files = dict(entries[-1]["files"])
+        if has_journal:
+            files[_JOURNAL] = dict(journal_state)
         # A missing ending or a proven local replacement can bring its marker along.
         remote = self._valid_endings(endings)
         reconciled, superseded = self._load_turn_endings(remote)
@@ -4660,6 +4684,7 @@ class HostedChatRuntime:
                 path.unlink(missing_ok=True)
         path = self.workspace / _TURN_ENDINGS
         # Install the reconciled snapshot before discarding superseded local shards.
+        self._checkpointed_journal = dict(journal_state)
         self._endings = reconciled
         self._pending_endings = local_only
         if self._endings:
