@@ -6,25 +6,29 @@
 import { AbstractLLM, DEFAULT_CONFIG } from './base.js';
 import { AnthropicConfig, ChatMessage, GenerateOptions, ChatOptions } from './types.js';
 
+const ANTHROPIC_DEFAULT_MODEL = 'claude-sonnet-5-5';
+const ANTHROPIC_DEFAULT_MAX_TOKENS = 4096;
+
 /**
  * Default Anthropic configuration
  */
 const ANTHROPIC_DEFAULTS: Required<Omit<AnthropicConfig, 'apiKey'>> & { apiKey?: string } = {
     ...DEFAULT_CONFIG,
-    model: 'claude-3-5-sonnet-20241022',
+    model: ANTHROPIC_DEFAULT_MODEL,
     baseUrl: 'https://api.anthropic.com',
     apiKey: undefined
 };
 
 /**
  * AnthropicLLM - LLM client using Anthropic API.
- * Supports Claude 3, Claude 3.5, and other Anthropic models.
+ * Defaults to `claude-sonnet-5-5` with `max_tokens: 4096` and omits `temperature`
+ * unless explicitly configured or passed per call.
  *
  * @example
  * ```typescript
  * const llm = new AnthropicLLM({
  *     apiKey: 'sk-ant-...',  // or use ANTHROPIC_API_KEY env var
- *     model: 'claude-3-5-sonnet-20241022'
+ *     model: 'claude-sonnet-5-5'
  * });
  *
  * const response = await llm.generate('What is AI?');
@@ -130,16 +134,29 @@ export class AnthropicLLM extends AbstractLLM {
         });
 
         try {
-            const response = await client.messages.create({
+            const request: Record<string, unknown> = {
                 model: this.model,
                 system: systemMessage,
                 messages: nonSystemMessages.map(m => ({
                     role: m.role as 'user' | 'assistant',
                     content: m.content
                 })),
-                temperature: options.temperature ?? this.config.temperature,
-                max_tokens: options.maxTokens ?? this.config.maxTokens
-            });
+                max_tokens:
+                    options.maxTokens ??
+                    (this.explicitMaxTokens ? this.config.maxTokens : ANTHROPIC_DEFAULT_MAX_TOKENS)
+            };
+
+            const temperature =
+                options.temperature !== undefined
+                    ? options.temperature
+                    : this.explicitTemperature
+                      ? this.config.temperature
+                      : undefined;
+            if (temperature !== undefined) {
+                request.temperature = temperature;
+            }
+
+            const response = await client.messages.create(request);
 
             // Extract text from content blocks
             const content = response.content;
