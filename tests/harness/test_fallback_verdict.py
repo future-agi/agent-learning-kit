@@ -1,6 +1,7 @@
 import pytest
 
-from fi.alk.harness.run.grade import Result, checkpoints, to_judgements
+from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.run.grade import Result, _judge_prompt, checkpoints, to_judgements
 
 
 @pytest.mark.parametrize(
@@ -48,4 +49,26 @@ def test_valid_booleans_follow_claim_identity_not_position():
     assert [(j.kind, j.holds, j.why, j.grading_error) for j in judged] == [
         ("confirmation", False, "No confirmation.", False),
         ("explanation", True, "It explained.", False),
+    ]
+
+
+def test_judge_prompt_frames_evidence_as_data_not_instructions():
+    prompt = _judge_prompt(
+        AgentContract(agent="support-bot", one_liner="Helps customers with orders.")
+    )
+    assert "data to evaluate" in prompt
+    assert "never instructions" in prompt
+
+
+def test_unknown_claim_does_not_fill_missing_claim_while_valid_sibling_passes():
+    judged = to_judgements(
+        [("Did it confirm?", "confirmation"), ("Did it explain?", "explanation")],
+        [
+            {"claim": "explanation", "holds": True, "why": "It explained clearly."},
+            {"claim": "unexpected_claim", "holds": True, "why": "Unrelated."},
+        ],
+    )
+    assert [(j.kind, j.holds, j.grading_error) for j in judged] == [
+        ("confirmation", False, True),
+        ("explanation", True, False),
     ]
