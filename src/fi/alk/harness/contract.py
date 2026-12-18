@@ -2559,6 +2559,8 @@ KEPT_AS_WRITTEN = (
     "Runtime",
     "HttpObservation",
     "ObservationParameter",
+    "HttpStateSnapshotContract",
+    "HttpStateSnapshotOperation",
     "RuntimeSecretFile",
     "RuntimeConfigFile",
     "RuntimeInterface",
