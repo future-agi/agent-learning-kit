@@ -402,7 +402,12 @@ async def run_scenarios(said: Said):
     except (OSError, RuntimeError, ValueError) as failed:
         return JSONResponse({"error": str(failed)}, status_code=400)
 
-    only = [name for name in said.text.split() if name]
+    only = set(said.text.split())
+    unknown = only.difference(s.name for s in scenarios)
+    if unknown:
+        return JSONResponse(
+            {"error": f"unknown scenarios: {', '.join(sorted(unknown))}"}, 400
+        )
     chosen = [s for s in scenarios if s.name in only] if only else scenarios
 
     async def run(on_event):
