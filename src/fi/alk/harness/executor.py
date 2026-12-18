@@ -13,6 +13,7 @@ import subprocess
 from typing import Callable, Protocol
 
 from .failure_file import FAILURE_FILE
+from .runtime import RuntimeProvider, resolve_runtime_provider
 from .job import (
     FailureDomain,
     HarnessFailure,
@@ -132,6 +133,13 @@ class HarnessExecutor:
     and result artifacts.
     """
 
+    def __init__(
+        self,
+        *,
+        runtime_provider: str | RuntimeProvider | None = None,
+    ) -> None:
+        self._runtime_provider = runtime_provider
+
     async def run(
         self,
         job: HarnessJob,
@@ -141,8 +149,18 @@ class HarnessExecutor:
         model: str | None = None,
         run_model: str | None = None,
         adjustments_path: Path | None = None,
+        runtime_provider: str | RuntimeProvider | None = None,
     ) -> HarnessJobStatus:
         from .cli import _auto
+
+        chosen_provider = (
+            runtime_provider
+            if runtime_provider is not None
+            else self._runtime_provider
+        )
+        resolved_provider_name, resolved_provider = resolve_runtime_provider(
+            chosen_provider
+        )
 
         output = output.expanduser().resolve()
         source = source.expanduser().resolve()
@@ -207,6 +225,8 @@ class HarnessExecutor:
             # fail merely because they do not expose a handwritten HTTP endpoint.
             authoring_only=job.metadata.get("generic_harness_v1") is True,
             runtime_readiness=check_local_runtime_readiness,
+            runtime_provider=resolved_provider or resolved_provider_name,
+            _runtime_provider_resolved=True,
         )
         from .authoring_runtime_validation import RuntimeValidationError
 
@@ -226,9 +246,16 @@ class HarnessExecutor:
                 run_local_certified,
             )
 
+            certified_kwargs: dict[str, object] = {
+                "source": source,
+                "authoring": output,
+            }
+            if resolved_provider is not None:
+                certified_kwargs["runtime_provider"] = resolved_provider
             try:
                 status, completed_scenarios = await run_local_certified(
-                    job, source=source, authoring=output
+                    job,
+                    **certified_kwargs,
                 )
             except RuntimeValidationError as exc:
                 generic_failure = _runtime_validation_failure(exc)
@@ -303,6 +330,7 @@ class HarnessExecutor:
         output: Path,
         model: str | None = None,
         run_model: str | None = None,
+        runtime_provider: str | RuntimeProvider | None = None,
     ) -> HarnessJobStatus:
         source = await acquirer.acquire(job, workspace)
         return await self.run(
@@ -311,12 +339,23 @@ class HarnessExecutor:
             output=output,
             model=model,
             run_model=run_model,
+            runtime_provider=runtime_provider,
         )
 
 
-def run_sync(job: HarnessJob, *, source: Path, output: Path) -> HarnessJobStatus:
+def run_sync(
+    job: HarnessJob,
+    *,
+    source: Path,
+    output: Path,
+    runtime_provider: str | RuntimeProvider | None = None,
+) -> HarnessJobStatus:
     """Small synchronous adapter for job consumers that do not own an event loop."""
-    return asyncio.run(HarnessExecutor().run(job, source=source, output=output))
+    return asyncio.run(
+        HarnessExecutor(runtime_provider=runtime_provider).run(
+            job, source=source, output=output
+        )
+    )
 
 
 def _runtime_validation_failure(exc) -> HarnessFailure:
