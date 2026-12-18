@@ -217,7 +217,6 @@ _TEMPLATES = (
     ".env.template",
     ".env.dev",
     ".env.development",
-    ".env.local",
     ".env.staging",
     ".env.production",
     ".env.test",

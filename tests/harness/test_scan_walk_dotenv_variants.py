@@ -40,14 +40,14 @@ def test_walk_detects_env_dev_and_variant_template_key_names(tmp_path: Path) -> 
     )
     sub = tmp_path / "sub"
     sub.mkdir()
-    (sub / ".env.local").write_text("DEEPGRAM_API_KEY=\n", encoding="utf-8")
-    (sub / ".env.staging").write_text("TAVILY_API_KEY=\n", encoding="utf-8")
+    (sub / ".env.staging").write_text("DEEPGRAM_API_KEY=\n", encoding="utf-8")
+    (sub / ".env.production").write_text("TAVILY_API_KEY=\n", encoding="utf-8")
 
     walk = _run_walk(tmp_path)
     assert walk.templates[""] == {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}
     assert walk.template_files[""] == ".env.dev"
     assert walk.templates["sub"] == {"DEEPGRAM_API_KEY", "TAVILY_API_KEY"}
-    assert walk.template_files["sub"] == "sub/.env.local"
+    assert walk.template_files["sub"] == "sub/.env.staging"
 
     desc = _run_description(tmp_path)
     assert desc.templates["ANTHROPIC_API_KEY"] == ".env.dev"
@@ -100,6 +100,9 @@ def test_walk_prefers_env_example_over_env_dev_when_both_present(
 def test_walk_excludes_bare_dotenv_and_envrc(tmp_path: Path) -> None:
     (tmp_path / "agent.py").write_text("import openai\n", encoding="utf-8")
     (tmp_path / ".env").write_text("LEAKED_SECRET_KEY=supersecret\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text(
+        "LOCAL_SECRET_KEY=local_secret\n", encoding="utf-8"
+    )
     (tmp_path / ".envrc").write_text("export DIRENV_KEY=secret\n", encoding="utf-8")
 
     walk = _run_walk(tmp_path)
