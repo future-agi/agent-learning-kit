@@ -804,6 +804,9 @@ def tool_world(
             random.Random(0),
             http_endpoints(runtime),
             observations=contract.runtime.observations if contract.runtime else {},
+            observation_state=(
+                contract.runtime.observation_state if contract.runtime else None
+            ),
         )
     endpoint = runtime.endpoints.get("world_db")
     if endpoint is None or endpoint.protocol != "postgres":

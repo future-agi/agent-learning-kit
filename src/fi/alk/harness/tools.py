@@ -66,6 +66,7 @@ from .contract import (
     RuntimeToolService,
     RuntimeConfigFile,
     HttpObservation,
+    HttpStateSnapshotContract,
     RuntimeHttpFailureRule,
     RuntimeHttpSetupRequest,
     LocalHttpAuth,
@@ -1744,6 +1745,12 @@ def contract_tools(
     observation_schema["properties"]["parameters"]["additionalProperties"] = (
         observation_schema.pop("$defs")["ObservationParameter"]
     )
+    observation_state_schema = HttpStateSnapshotContract.model_json_schema()
+    _obs_state_op = observation_state_schema.pop("$defs")[
+        "HttpStateSnapshotOperation"
+    ]
+    observation_state_schema["properties"]["snapshot"] = _obs_state_op
+    observation_state_schema["properties"]["restore"] = _obs_state_op
 
     # Name to modality, empty or "any" for all. Refused here too, where it is still free to fix.
     offered_modality = {
@@ -2417,6 +2424,12 @@ def contract_tools(
                             "type": "object",
                             "maxProperties": 32,
                             "additionalProperties": observation_schema,
+                        },
+                        "observation_state": {
+                            **observation_state_schema,
+                            "description": Runtime.model_fields[
+                                "observation_state"
+                            ].description,
                         },
                         "workspaces": {
                             "type": "object",
