@@ -56,7 +56,7 @@ from .egress_failure import (
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FAILURE_CODE_DOMAIN, FailureDomain, HarnessStage, JobSkill
+from .job import FAILURE_CODE_DOMAIN, FailureCause, FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -796,6 +796,7 @@ class ReceiptFailure:
     code: str
     message: str
     details: dict[str, Any] | None = None
+    cause: FailureCause | None = None
 
 
 @dataclass(frozen=True)
@@ -1494,11 +1495,13 @@ class NoWorldsAvailable(RuntimeError):
         message: str,
         *,
         reason: str = "exhausted",
+        cause: FailureCause | None = None,
         code: str | None = None,
         domain: FailureDomain | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.cause = cause
         self.code = code
         self.domain = domain
 
@@ -1855,11 +1858,18 @@ class WorldPool:
                                 only_code, only_domain = only
                                 if only_domain in _SECTION_2F_NEVER_RETRIED:
                                     code, domain = only_code, only_domain
+                        causes = {
+                            getattr(self._runtimes[index], "unhealthy_cause", None)
+                            if index not in self._down_codes
+                            else None
+                            for index in self._down
+                        }
                         raise NoWorldsAvailable(
                             f"{len(self._down)}/{len(self._runtimes)} worlds unhealthy, "
                             f"none available outside {sorted(exclude)}",
                             code=code,
                             domain=domain,
+                            cause=causes.pop() if len(causes) == 1 else None,
                         )
                     if not wait:
                         raise NoWorldsAvailable(
@@ -2484,7 +2494,8 @@ def _abort_from_no_worlds(exc: NoWorldsAvailable) -> ReceiptFailure:
             code=exc.code,
             message=_truncate(str(exc)),
         )
-    return _failure("world_pool_exhausted", str(exc))
+    failure = _failure("world_pool_exhausted", str(exc))
+    return replace(failure, cause=exc.cause)
 
 
 @dataclass

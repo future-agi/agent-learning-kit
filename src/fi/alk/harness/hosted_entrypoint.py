@@ -3777,6 +3777,11 @@ async def run_job(
                     "stage": HarnessStage.RUNNING.value,
                     "code": result.aborted.code,
                     "message": result.aborted.message,
+                    **(
+                        {"cause": result.aborted.cause.value}
+                        if result.aborted.cause is not None
+                        else {}
+                    ),
                 },
                 # The scheduler has emitted the errored receipt plus synthesized skipped
                 # receipts for every scenario before reaching this branch. "complete" is an
