@@ -23,6 +23,7 @@
 - [Eval suites](docs/eval/eval-suites.md): twin=examples/sdk_task_evaluation.py kind=agent-learning.eval.v1
 - [Evaluate any task](docs/eval/evaluate-any-task.md): twin=examples/sdk_task_evaluation.py kind=agent-learning.eval.v1
 - [Judge reliability](docs/eval/judge-reliability.md): twin=examples/sdk_judge_reliability_evaluation.py kind=agent-learning.eval.v1
+- [Provider Batch API backend: delayed batch inference vs worker scheduling](docs/eval/provider-batch-backend.md): twin=examples/provider_batch_backend_demo.py kind=none
 - [Task evidence](docs/eval/task-evidence.md): twin=examples/sdk_task_evaluation_synthesis.py kind=agent-learning.artifact-evaluation.v1
 
 ## Simulate
@@ -125,6 +126,7 @@
 - [Artifact Actions: every result knows its next step](docs/prove/actions.md): twin=examples/sdk_agent_integration_optimization.py kind=agent-learning.optimization.v1
 - [Benchmark in CI: gate a merge on an honest pass_rate](docs/prove/benchmark-in-ci.md): twin=examples/bench_ci_gate.py kind=none
 - [Capability Catalogs: pin what your pipeline assumes](docs/prove/capabilities.md): twin=examples/sdk_framework_adapter_capability_profiles.py kind=agent-learning.run.v1
+- [Model-file inspection: static metadata and supply-chain checks](docs/prove/model-inspection.md): twin=examples/model_inspection_demo.py kind=none
 - [Observability: evidence that makes artifacts replayable](docs/prove/observability.md): twin=examples/sdk_framework_adapter_trace_export.py kind=agent-learning.optimization.v1
 - [Practice loop (search-backed): spaced regression replay that never weakens the veto](docs/prove/practice-loop.md): twin=examples/sdk_practice_loop.py kind=agent-learning.practice-loop.v1
 - [Release-Check in Your CI: a verdict you can re-run](docs/prove/release-check-in-your-ci.md): twin=examples/sdk_trinity_stack_probe_optimization.py kind=agent-learning.release-check.v1

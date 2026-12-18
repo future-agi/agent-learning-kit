@@ -37,6 +37,14 @@ from typing import Any
 
 # Re-exported coding-suite, error, and public-benchmark helpers (public):
 # callers should use these from ``fi.alk.bench``, not private submodules.
+from ._bundled import (
+    BUNDLED_BENCH_SUITES,
+    BundledSuiteEntry,
+    list_bundled_bench_suites,
+    load_bundled_bench_suite,
+    resolve_bench_suite_path,
+    resolve_bundled_bench_suite,
+)
 from ._coding import load_coding_suite, reference_submission
 from ._errors import BenchError
 from .hosted_benchmark_entrypoint import (
@@ -265,9 +273,15 @@ __all__ = [
     "grade_terminal_bench_task",
     "list_public_benchmarks",
     "list_registered_runner_kinds",
+    "BUNDLED_BENCH_SUITES",
+    "BundledSuiteEntry",
+    "list_bundled_bench_suites",
     "load_bench_suite",
+    "load_bundled_bench_suite",
     "load_benchmark_world_runner",
     "load_coding_suite",
+    "resolve_bench_suite_path",
+    "resolve_bundled_bench_suite",
     "load_locked_benchmark_release",
     "load_reference_trajectories",
     "load_upstream_tau2_domain",
@@ -334,17 +348,29 @@ def _tasks() -> Any:
 
 
 def load_bench_suite(suite: Mapping[str, Any] | str | Path) -> dict[str, Any]:
-    """Resolve a bench suite to a compiled TaskDataset.
+    """Resolve a bench suite (TaskDataset or coding/bench suite) from path, name, or mapping.
 
-    Accepts a path (loaded + compiled via :func:`tasks.load_task_dataset`) or an
-    already-compiled dataset mapping (returned as a shallow copy). A raw,
-    uncompiled mapping is compiled via :func:`tasks.compile_task_dataset` so the
-    Goodhart guards are enforced before any run.
+    Accepts a bundled suite name/alias (e.g. ``"coding"``, ``"codeexec"``), a file
+    path (loaded as a ``agent-learning.bench-suite.v1`` suite when marked as such,
+    or compiled via :func:`tasks.load_task_dataset`), or a mapping.
     """
 
+    from . import _coding
+
     if isinstance(suite, (str, Path)):
-        return _tasks().load_task_dataset(suite)
+        resolved = resolve_bench_suite_path(suite)
+        if resolved.is_file():
+            raw = json.loads(resolved.read_text("utf-8"))
+            if _coding.is_bench_suite(raw):
+                if str(raw.get("control") or "") in ("voice", "pull"):
+                    return dict(raw)
+                return _coding.load_coding_suite(raw)
+        return _tasks().load_task_dataset(resolved)
     if isinstance(suite, Mapping):
+        if _coding.is_bench_suite(suite):
+            if str(suite.get("control") or "") in ("voice", "pull"):
+                return dict(suite)
+            return _coding.load_coding_suite(suite)
         # A compiled dataset is idempotent under compile; compiling here keeps the
         # guard checks on the Task<->Verifier coupling no matter how it arrived.
         return _tasks().compile_task_dataset(suite)
@@ -420,7 +446,7 @@ def _read_suite_obj(
     suite: Mapping[str, Any] | str | Path,
 ) -> tuple[dict[str, Any], Path | None]:
     if isinstance(suite, (str, Path)):
-        path = Path(suite).expanduser()
+        path = resolve_bench_suite_path(suite)
         return json.loads(path.read_text("utf-8")), path
     if isinstance(suite, Mapping):
         return dict(suite), None
