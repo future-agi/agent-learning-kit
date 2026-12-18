@@ -1516,6 +1516,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             (
                 not walk.candidate_outside_side
                 or (walk.only_weak_outside_side and walk.script_outside_side)
+                or walk.unrepresented_js_agent_project
             )
             and walk.source_outside_side
             and walk.stopped == ""
@@ -1531,7 +1532,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             ):
                 return _forbidden(output)
             return _result(job, output, scan, walk, None)
-        scan.models_first = walk.candidate_outside_side
+        scan.models_first = walk.candidate_outside_side and walk.only_weak_outside_side
         outcome = await run_ai_step(
             source,
             hints=_hints(walk),
