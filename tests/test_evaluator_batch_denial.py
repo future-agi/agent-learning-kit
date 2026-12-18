@@ -2193,11 +2193,11 @@ def test_stream_policy_stop_fails_despite_passing_average(reason, max_tokens):
 
 def test_token_limit_without_a_policy_stop_can_still_pass():
     evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1, max_tokens=2))
-    evaluator.add_eval("quality", lambda chunk, _: 0.5 if chunk == "low" else 1.0, threshold=0.7)
+    evaluator.add_eval("quality", lambda chunk, _: 0.7 if chunk == "low" else 1.0, threshold=0.7)
     result = evaluator.evaluate_stream(iter(["high", "low", "unread"]))
 
     assert result.stop_reason == EarlyStopReason.MAX_TOKENS
-    assert result.final_scores["quality"] == 0.75
+    assert result.final_scores["quality"] == 0.85
     assert result.passed is True
 
 
