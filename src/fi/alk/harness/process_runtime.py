@@ -2201,6 +2201,63 @@ def _is_missing_interpreter_build_output(text: str | None) -> bool:
     if not text:
         return False
     return any(pattern.search(text) for pattern in _MISSING_INTERPRETER_OUTPUT_PATTERNS)
+_PACKAGE_INSTALL_EXECUTABLES = frozenset(
+    {
+        "npm",
+        "corepack",
+        "pnpm",
+        "yarn",
+        "bun",
+        "pip",
+        "pip3",
+        "uv",
+        "uvx",
+        "poetry",
+    }
+)
+_EGRESS_INSTALL_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\benotfound\b", re.IGNORECASE),
+    re.compile(r"\beconnrefused\b", re.IGNORECASE),
+    re.compile(r"\beai_again\b", re.IGNORECASE),
+    re.compile(r"\benetunreach\b|network is unreachable", re.IGNORECASE),
+    re.compile(r"\behostunreach\b", re.IGNORECASE),
+    re.compile(r"\beconnreset\b", re.IGNORECASE),
+    re.compile(r"\betimedout\b", re.IGNORECASE),
+    re.compile(r"temporary failure in name resolution", re.IGNORECASE),
+    re.compile(r"name or service not known|nodename nor servname provided", re.IGNORECASE),
+    re.compile(r"proxyerror|tunnel connection failed", re.IGNORECASE),
+    re.compile(r"403\s+forbidden.*(?:proxy|egress)|egress.*(?:blocked|denied|refused)", re.IGNORECASE),
+    re.compile(r"failed to establish a new connection|newconnectionerror", re.IGNORECASE),
+    re.compile(r"client error \(connect\)", re.IGNORECASE),
+)
+
+
+def _is_package_install_step(step: Sequence[str]) -> bool:
+    """Return True when a build step invokes a Python or Node package installer."""
+    tokens = [Path(tok).name.lower() for tok in step if tok]
+    if any(tok in _PACKAGE_INSTALL_EXECUTABLES for tok in tokens):
+        return True
+    # Also match `sh -c "... npm ci ..."` wrappers or `python -m pip`.
+    joined = " ".join(step).lower()
+    if " -m pip " in joined or joined.endswith(" -m pip"):
+        return True
+    if tokens and tokens[0] in {"sh", "bash"}:
+        return any(
+            re.search(rf"\b{re.escape(exe)}\b", joined)
+            for exe in _PACKAGE_INSTALL_EXECUTABLES
+        )
+    return False
+
+
+def _is_egress_or_network_install_failure(
+    step: Sequence[str], text: str | None
+) -> bool:
+    """Return True when a package-install build step failed due to egress/network refusal."""
+    if not text or not _is_package_install_step(step):
+        return False
+    return any(pattern.search(text) for pattern in _EGRESS_INSTALL_FAILURE_PATTERNS)
+
+
 _TRANSIENT_BUILD_NETWORK_MARKERS = (
     "failed to fetch",
     "request failed after",
@@ -2889,6 +2946,14 @@ def build_process_tree(
                     process=process.name,
                     domain=FailureDomain.ENVIRONMENT,
                     reason=build_reason,
+                )
+            if _is_egress_or_network_install_failure(step, raw_build_log):
+                raise ProcessRuntimeError(
+                    "build",
+                    "build_failed",
+                    f"package install blocked by sandbox network/egress policy: {evidence[-2000:]}",
+                    process=process.name,
+                    domain=FailureDomain.ENVIRONMENT,
                 )
             if ladder is not None and not _is_transient_build_network_failure(result):
                 tier_succeeded = False
