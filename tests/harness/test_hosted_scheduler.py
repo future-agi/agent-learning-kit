@@ -3627,7 +3627,7 @@ def test_cancel_after_the_first_scenario_skips_the_rest() -> None:
             FakeScenario(
                 f"s{i}", f"id-{i}", sub_goals=[FakeSubGoal("g", lambda w, c: None)]
             )
-            for i in range(3)
+            for i in range(4)
         ]
         result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
         assert result.aborted is None  # a cancel is not a job-level failure
@@ -7020,10 +7020,12 @@ def test_judge_max_concurrency_defaults_to_one_and_honors_env_override(monkeypat
             job_seed=1,
         )
         monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
-        assert scheduler._resolve_judge_max_concurrency() == 1
+        assert scheduler._resolve_judge_max_concurrency() == 2
         monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "not-a-number")
-        assert scheduler._resolve_judge_max_concurrency() == 1
+        assert scheduler._resolve_judge_max_concurrency() == 2
         monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "0")
+        assert scheduler._resolve_judge_max_concurrency() == 2
+        monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "1")
         assert scheduler._resolve_judge_max_concurrency() == 1
         monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "2")
         assert scheduler._resolve_judge_max_concurrency() == 2
@@ -7220,7 +7222,7 @@ def test_off_slot_judge_finishes_on_user_stop_and_runs_cleanup_on_external_cance
                 sub_goals=[FakeSubGoal("g", lambda w, c: None, judged="judge")],
                 requires_tool_evidence=False,
             )
-            for i in range(3)
+            for i in range(4)
         ]
         result = await scheduler.run(scenarios)
         await pool.close()
@@ -8221,3 +8223,188 @@ def test_a_job_without_skills_sends_no_skill_usage() -> None:
     receipt = _skills_run(instrumentation="traceai")
     assert receipt.status == "passed"
     assert receipt.call.skill_usage is None
+
+
+def test_default_judge_concurrency_scales_with_parallelism_and_caps_at_eight(
+    monkeypatch,
+) -> None:
+    """Unset or invalid ALK_JUDGE_MAX_CONCURRENCY scales with world parallelism up to 8."""
+    monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
+
+    async def check() -> None:
+        for worlds, expected in ((1, 1), (3, 3), (8, 8), (12, 8)):
+            out = FakeOutbound()
+            pool, _ = _pool(worlds, outbound=out)
+            await pool.start()
+            try:
+                sched = hs.HostedScheduler(
+                    pool=pool,
+                    world_factory=FakeWorldFactory(),
+                    call_runner=FakeCallRunner({}),
+                    outbound=out,
+                    job_seed=1,
+                )
+                assert sched._resolve_judge_max_concurrency() == expected
+            finally:
+                await pool.close()
+
+        out4 = FakeOutbound()
+        pool4, _ = _pool(4, outbound=out4)
+        await pool4.start()
+        try:
+            sched4 = hs.HostedScheduler(
+                pool=pool4,
+                world_factory=FakeWorldFactory(),
+                call_runner=FakeCallRunner({}),
+                outbound=out4,
+                job_seed=1,
+            )
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "2")
+            assert sched4._resolve_judge_max_concurrency() == 2
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "10")
+            assert sched4._resolve_judge_max_concurrency() == 10
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "bad")
+            assert sched4._resolve_judge_max_concurrency() == 4
+            monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "0")
+            assert sched4._resolve_judge_max_concurrency() == 4
+        finally:
+            await pool4.close()
+
+    asyncio.run(check())
+
+
+def test_concurrent_judging_scales_to_parallelism_without_env_override(
+    monkeypatch,
+) -> None:
+    """A run with parallelism W judges multiple scenarios concurrently without env override."""
+    monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
+
+    async def run_case() -> None:
+        active = 0
+        max_active = 0
+
+        async def _joint(goals, world, calls, *, messages=()):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.08)
+            active -= 1
+            return {goal.name: (True, "ok") for goal in goals}
+
+        class ObsFactory:
+            async def create(
+                self, runtime: EnvironmentRuntime, *, rng: random.Random
+            ) -> ObservationWorld:
+                return ObservationWorld(
+                    runtime.world_index, rng, endpoints={"crm": "http://127.0.0.1:9"}
+                )
+
+        class FastRunner:
+            async def run(self, sc, runtime):
+                await asyncio.sleep(0.005)
+                return _call_outcome(turns=2, calls=())
+
+        out = FakeOutbound()
+        pool, _ = _pool(3, outbound=out)
+        await pool.start()
+        try:
+            sched = hs.HostedScheduler(
+                pool=pool,
+                world_factory=ObsFactory(),
+                call_runner=FastRunner(),
+                outbound=out,
+                job_seed=7,
+                joint_judge=_joint,
+            )
+            scenarios = [
+                FakeScenario(
+                    f"s{i}",
+                    f"id-{i}",
+                    sub_goals=[FakeSubGoal("g", lambda w, c: None, judged="judge")],
+                    requires_tool_evidence=False,
+                )
+                for i in range(4)
+            ]
+            result = await sched.run(scenarios)
+        finally:
+            await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed"] * 4
+        assert max_active >= 2
+        assert max_active <= 3
+
+    asyncio.run(run_case())
+
+
+def test_evidence_only_observation_world_releases_before_waiting_on_busy_judge(
+    monkeypatch,
+) -> None:
+    """ObservationWorld releases its leased world before waiting on a saturated judge semaphore."""
+    monkeypatch.delenv(hs.JUDGE_MAX_CONCURRENCY_ENV, raising=False)
+
+    async def run_case() -> None:
+        first_judge_active = False
+        third_call_started_during_first_judge = False
+        calls_started = 0
+        judges_started = 0
+
+        class ObsFactory:
+            async def create(
+                self, runtime: EnvironmentRuntime, *, rng: random.Random
+            ) -> ObservationWorld:
+                return ObservationWorld(
+                    runtime.world_index, rng, endpoints={"crm": "http://127.0.0.1:9"}
+                )
+
+        class TrackingRunner:
+            async def run(self, sc, runtime):
+                nonlocal calls_started, third_call_started_during_first_judge
+                calls_started += 1
+                if calls_started == 4 and first_judge_active:
+                    third_call_started_during_first_judge = True
+                await asyncio.sleep(0.01)
+                return _call_outcome(turns=2, calls=())
+
+        async def _joint(goals, world, calls, *, messages=()):
+            nonlocal judges_started, first_judge_active
+            judges_started += 1
+            is_first = judges_started == 1
+            if is_first:
+                first_judge_active = True
+            try:
+                await asyncio.sleep(0.10 if is_first else 0.01)
+            finally:
+                if is_first:
+                    first_judge_active = False
+            return {goal.name: (True, "ok") for goal in goals}
+
+        out = FakeOutbound()
+        pool, _ = _pool(2, outbound=out)
+        await pool.start()
+        try:
+            sched = hs.HostedScheduler(
+                pool=pool,
+                world_factory=ObsFactory(),
+                call_runner=TrackingRunner(),
+                outbound=out,
+                job_seed=11,
+                joint_judge=_joint,
+                judge_max_concurrency=1,
+            )
+            scenarios = [
+                FakeScenario(
+                    f"voice-{i}",
+                    f"vid-{i}",
+                    sub_goals=[FakeSubGoal("tone", lambda w, c: None, judged="judge")],
+                    requires_tool_evidence=False,
+                )
+                for i in range(4)
+            ]
+            result = await sched.run(scenarios)
+        finally:
+            await pool.close()
+
+        assert [r.status for r in result.receipts] == ["passed"] * 4
+        assert third_call_started_during_first_judge is True
+
+    asyncio.run(run_case())
