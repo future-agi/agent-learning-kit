@@ -2188,6 +2188,7 @@ def classify_response(
             FailureDomain.CONNECTIVITY,
             error_code or "server_error",
             message,
+            retry_after_seconds=retry_after_seconds,
             status_code=status_code,
         )
     if 400 <= status_code < 500:
@@ -2250,6 +2251,7 @@ class RetryPolicy:
 
     initial_backoff_seconds: float = 1.0
     max_backoff_seconds: float = 15.0
+    max_retry_after_seconds: float = 120.0
     max_attempts: int = 8
 
 
@@ -2332,9 +2334,12 @@ def _perform_with_retry(
             return response, error
         delay = error.retry_after_seconds
         if delay is not None:
-            delay = min(
-                delay, retry_policy.max_backoff_seconds
-            )  # N5: clamp Retry-After
+            retry_after_cap = max(
+                retry_policy.max_backoff_seconds, retry_policy.max_retry_after_seconds
+            )
+            capped = min(delay, retry_after_cap)  # N5: clamp Retry-After
+            jitter = (1.0 - rng()) * min(5.0, capped * 0.25)
+            delay = min(retry_after_cap, capped + jitter)
         else:
             delay = compute_backoff_seconds(
                 attempt,
