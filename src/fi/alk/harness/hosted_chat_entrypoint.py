@@ -743,6 +743,71 @@ class _DeltaCleaner:
         joined = _line_starts_joined(text, found)
         return _redact(joined, hits=found)
 
+    def _shed(self) -> str:
+        # 1. The limit: feed calls this once more than _HOLD_SOFT characters are held.
+        # 2. The split, from the seam (TH-9500): None when nothing it holds is open, so the
+        #    branches below run on all of the held text; otherwise the start of the held text's
+        #    first open match that may not be cut: a key block, or a key, whose hold starts at
+        #    its URL piece when it is in one.
+        split = self._hold.shed_cut(self.held)
+        # 6. A limit of 0: the held text opens with such a match, so nothing goes out yet.
+        if split == 0:
+            return ""
+        rest = ""
+        if split is not None:
+            self.held, rest = self.held[:split], self.held[split:]
+        # 3. The branches, run on the text before the split. Before prose they run on the
+        #    joined text, and a cut keeps lines whole (`_line_cut`, cr3 H1).
+        held = head = raw = self.held
+        if not self.prose:
+            if self._spaced:
+                self.held, self._held_cut = "", None
+                return self._clean(held)
+            held = raw.translate(_URL_BREAKS)
+        starts = []
+        for start in _START.finditer(held):
+            letter = _LETTER.search(held, start.start(), start.end() - 3)
+            starts.append(letter.start() if letter else start.end() - 3)
+
+        def cut(at: int) -> tuple[str, str]:
+            # The held text before `at` (an index into `held`), cleaned, and the rest, held again.
+            if self.prose:
+                return _redact(held[:at]), held[at:]
+            if len(raw) != len(held):
+                at = self._line_cut(raw, held, at)
+            if not at:
+                return "", raw
+            # Text goes, so the held text's indexes move: a held cut no longer stands.
+            self._held_cut = None
+            return self._joined_clean(raw[:at]), raw[at:]
+
+        if not starts:
+            tail = _SCHEME_TAIL.search(held)
+            out, self.held = cut(tail.start() if tail else len(held))
+        elif _QUERY_OR_FRAGMENT.search(held, starts[0]):
+            out = _redact(held) if self.prose else self._joined_clean(raw)
+            self.held, self.dropping, self._held_cut = "", True, None
+        else:
+            out, self.held = "", raw
+            if starts[-1] > 0:
+                out, self.held = cut(starts[-1])
+            # The held text itself is counted, breaks too: the join drops them, but they are held,
+            # and the walk over them (`_line_cut`) is bounded by this.
+            if len(self.held) > _HOLD_HARD:
+                self.held, self.dropping, self._held_cut = "", True, None
+                out += _REDACTED
+        # 5. The drop rule. A key inside a held URL piece is never a cut point: the split above
+        #    is that piece's start or nothing. A split is a piece's start, so the token a branch
+        #    dropped ends before it, and no fragment of it is kept. When the text the branches
+        #    ran on ends in whitespace its last token is complete, so nothing is left to drop
+        #    and the next honest word is kept (r1 L6). Before prose a tab or a line break is no
+        #    token's end: the one-URL join removes it.
+        if self.prose and self.dropping and head[-1:].isspace():
+            self.dropping = False
+        # 4. The tail from the split is held again.
+        self.held += rest
+        return out
+
 
 _DELTA_FLUSH_WINDOW_SECONDS = 0.25
 _DELTA_FLUSH_MAX_BYTES = 2048
@@ -847,71 +912,6 @@ class _DeltaCoalescer:
         self._invocation_id = ""
         self._partial = True
         return result
-
-    def _shed(self) -> str:
-        # 1. The limit: feed calls this once more than _HOLD_SOFT characters are held.
-        # 2. The split, from the seam (TH-9500): None when nothing it holds is open, so the
-        #    branches below run on all of the held text; otherwise the start of the held text's
-        #    first open match that may not be cut: a key block, or a key, whose hold starts at
-        #    its URL piece when it is in one.
-        split = self._hold.shed_cut(self.held)
-        # 6. A limit of 0: the held text opens with such a match, so nothing goes out yet.
-        if split == 0:
-            return ""
-        rest = ""
-        if split is not None:
-            self.held, rest = self.held[:split], self.held[split:]
-        # 3. The branches, run on the text before the split. Before prose they run on the
-        #    joined text, and a cut keeps lines whole (`_line_cut`, cr3 H1).
-        held = head = raw = self.held
-        if not self.prose:
-            if self._spaced:
-                self.held, self._held_cut = "", None
-                return self._clean(held)
-            held = raw.translate(_URL_BREAKS)
-        starts = []
-        for start in _START.finditer(held):
-            letter = _LETTER.search(held, start.start(), start.end() - 3)
-            starts.append(letter.start() if letter else start.end() - 3)
-
-        def cut(at: int) -> tuple[str, str]:
-            # The held text before `at` (an index into `held`), cleaned, and the rest, held again.
-            if self.prose:
-                return _redact(held[:at]), held[at:]
-            if len(raw) != len(held):
-                at = self._line_cut(raw, held, at)
-            if not at:
-                return "", raw
-            # Text goes, so the held text's indexes move: a held cut no longer stands.
-            self._held_cut = None
-            return self._joined_clean(raw[:at]), raw[at:]
-
-        if not starts:
-            tail = _SCHEME_TAIL.search(held)
-            out, self.held = cut(tail.start() if tail else len(held))
-        elif _QUERY_OR_FRAGMENT.search(held, starts[0]):
-            out = _redact(held) if self.prose else self._joined_clean(raw)
-            self.held, self.dropping, self._held_cut = "", True, None
-        else:
-            out, self.held = "", raw
-            if starts[-1] > 0:
-                out, self.held = cut(starts[-1])
-            # The held text itself is counted, breaks too: the join drops them, but they are held,
-            # and the walk over them (`_line_cut`) is bounded by this.
-            if len(self.held) > _HOLD_HARD:
-                self.held, self.dropping, self._held_cut = "", True, None
-                out += _REDACTED
-        # 5. The drop rule. A key inside a held URL piece is never a cut point: the split above
-        #    is that piece's start or nothing. A split is a piece's start, so the token a branch
-        #    dropped ends before it, and no fragment of it is kept. When the text the branches
-        #    ran on ends in whitespace its last token is complete, so nothing is left to drop
-        #    and the next honest word is kept (r1 L6). Before prose a tab or a line break is no
-        #    token's end: the one-URL join removes it.
-        if self.prose and self.dropping and head[-1:].isspace():
-            self.dropping = False
-        # 4. The tail from the split is held again.
-        self.held += rest
-        return out
 
 
 # Both the foreground coordinator and resumed stage conversations need this boundary:
@@ -4304,7 +4304,7 @@ class HostedChatRuntime:
             if timeout is not None:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=timeout)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     try:
                         await _flush_pending_deltas()
                     except ConversationLeaseEnded:

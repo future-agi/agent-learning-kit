@@ -127,7 +127,7 @@ def test_pump_events_flushes_deltas_after_time_window_elapses(tmp_path: Path) ->
         queue.put_nowait(
             Event(kind=TEXT, text="part ", detail={"stage": "build", "partial": True})
         )
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.15)
         assert [
             kw["payload"]["text"] for kind, kw in emitted if kind == "assistant_delta"
         ] == ["first part "]
@@ -192,6 +192,10 @@ def test_pump_events_flushes_pending_deltas_before_non_delta_events(
 
 
 def test_pump_events_coalescing_preserves_secret_redaction(tmp_path: Path) -> None:
+    assert hasattr(hce._DeltaCleaner, "_shed")
+    cleaner = hce._DeltaCleaner()
+    long_text = "x" * (hce._HOLD_SOFT + 64)
+    assert cleaner.feed(long_text) + cleaner.flush() == long_text
     runtime, emitted = _make_runtime(tmp_path, flush_window=1.0, max_bytes=2048)
     raw_secret = "sk-proj-" + ("A1b2C3d4E5f6" * 4)
 
