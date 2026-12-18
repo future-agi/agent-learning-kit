@@ -45,8 +45,8 @@ single run out). There is no settings file; the variable is the switch.
 `--on platform` runs on the platform, so choosing it is the opt-in for that
 run. The legacy `AGENT_LEARNING_SYNC=auto` also opts in.
 
-Once opted in, when `AGENT_LEARNING_API_KEY` / `FUTURE_AGI_API_KEY` /
-`FI_API_KEY` resolve, ledger rows sync to your account over the existing
+Once opted in, when `FI_API_KEY` / `FUTURE_AGI_API_KEY` /
+`AGENT_LEARNING_API_KEY` resolve, ledger rows sync to your account over the existing
 fi-instrumentation-otel path (`POST {FI_BASE_URL}/tracer/v1/traces`) — the
 same collector your traces already use. The default payload is **metadata
 only**: `run_id`, kind, phase, verdicts, scores, gate outcomes, semconv
