@@ -55,7 +55,7 @@ def test_build_step_timeout_env_override_and_environment_domain(
     assert seen_timeouts == [900.0]
     assert excinfo.value.code == "build_failed"
     assert excinfo.value.domain is pr.FailureDomain.ENVIRONMENT
-    assert "900s" in str(excinfo.value)
+    assert "900.0s timeout limit" in str(excinfo.value)
 
     for invalid in ("0", "-10", "not-a-number", "nan", "inf"):
         monkeypatch.setenv("ALK_BUILD_STEP_TIMEOUT_SECONDS", invalid)

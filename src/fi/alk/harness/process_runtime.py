@@ -2736,7 +2736,7 @@ def build_process_tree(
                 raise ProcessRuntimeError(
                     "build",
                     "build_failed",
-                    f"build step exceeded the {effective_build_step_timeout:g}s build-step timeout limit: {evidence[-2000:]}",
+                    f"build step exceeded the {effective_build_step_timeout}s timeout limit: {evidence[-2000:]}",
                     process=process.name,
                     domain=FailureDomain.ENVIRONMENT,
                 ) from exc
