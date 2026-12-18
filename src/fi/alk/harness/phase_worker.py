@@ -45,6 +45,7 @@ async def main() -> None:
             world = ObservationWorld(
                 state["world_index"], rng, state.get("endpoints", {}),
                 observations=state.get("observations", {}),
+                observation_state=state.get("observation_state"),
             )
             http_client = world
         else:

@@ -56,7 +56,7 @@ from .egress_failure import (
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FailureDomain, HarnessStage, JobSkill
+from .job import FAILURE_CODE_DOMAIN, FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -73,7 +73,13 @@ from .world_door import (
 )
 from .judge import judge_sub_goal as _judge
 from .scenario_clock import CHECKS_HELD, TOKENS_HELD, anchor_of, checks_fix_dates
-from .scenario_clock import dated_scenario, has_tokens, run_offset, sends_dates, shift_world
+from .scenario_clock import (
+    dated_scenario,
+    has_tokens,
+    run_offset,
+    sends_dates,
+    shift_world,
+)
 from .scenario_dates import clock_date, may_have_passed, passed_dates
 from .outbound import (
     HostedAttemptSupersededError,
@@ -156,17 +162,12 @@ def _build_cua_t7_evidence(
                     continue
                 outcome = row.get("outcome")
                 is_committed = outcome == "committed" or (
-                    outcome is None
-                    and row.get("ok") is True
-                    and not row.get("refused")
+                    outcome is None and row.get("ok") is True and not row.get("refused")
                 )
                 if not is_committed:
                     continue
                 action_name = str(
-                    row.get("action")
-                    or row.get("name")
-                    or row.get("agent_tool")
-                    or ""
+                    row.get("action") or row.get("name") or row.get("agent_tool") or ""
                 ).strip()
                 if not action_name or action_name.startswith(("browser.", "desktop.")):
                     continue
@@ -421,6 +422,7 @@ JUDGE_MODE_ENV = "ALK_JUDGE_MODE"
 # Max concurrent scenario judge batches. Defaults to 1 (preserving serialized provider-backed
 # judge sessions while early world release overlaps judging with the next scenario's reset + call).
 JUDGE_MAX_CONCURRENCY_ENV = "ALK_JUDGE_MAX_CONCURRENCY"
+DEFAULT_JUDGE_MAX_CONCURRENCY_CAP = 8
 _UNSET: Any = object()
 
 
@@ -980,58 +982,7 @@ SCENARIO_DATES_PASSED = "scenario_dates_passed"
 CLOCK_READ_TIMEOUT_SECONDS = 10.0
 CLOCK_READ_ABANDONED = "the world's clock read overran its budget; its thread was left running on this world"
 
-_CODE_DOMAIN: dict[str, FailureDomain] = {
-    "setup_crashed": FailureDomain.SIMULATOR,
-    "setup_timeout": FailureDomain.SIMULATOR,
-    "ready_timeout": FailureDomain.SIMULATOR,
-    "check_timeout": FailureDomain.SIMULATOR,
-    "ready_not_ready": FailureDomain.SIMULATOR,
-    "ready_broken": FailureDomain.SIMULATOR,
-    "check_broken": FailureDomain.SIMULATOR,
-    "judge_undecided": FailureDomain.SIMULATOR,
-    "caller_off_script": FailureDomain.SIMULATOR,
-    "duplicate_commit": FailureDomain.AGENT,
-    "evidence_unmeasured": FailureDomain.SIMULATOR,
-    "evidence_missing": FailureDomain.SIMULATOR,
-    "actor_missing": FailureDomain.SIMULATOR,
-    # The scenario relies on worker limits the environment's sealed world door cannot hold; rebuilding it fixes that.
-    "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
-    # The scenario fixes a date the run's date has passed: no agent can pass it, so it is held, never graded.
-    "scenario_dates_passed": FailureDomain.SIMULATOR,
-    "world_usage": FailureDomain.SIMULATOR,
-    "world_unavailable": FailureDomain.ENVIRONMENT,
-    "site_reset_failed": FailureDomain.ENVIRONMENT,
-    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
-    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
-    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
-    "vapi_target_id_unavailable": FailureDomain.ENVIRONMENT,
-    "state_too_large": FailureDomain.SIMULATOR,
-    "call_failed": FailureDomain.INFRASTRUCTURE,
-    # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
-    # like `call_failed`, so it retries once on a fresh world (run-178's post-recovery deliveries
-    # give a retry genuine success probability); classified scenario-errored, never world
-    # retirement (C3 §7 decision 2).
-    "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
-    "target_agent_failed": FailureDomain.AGENT,
-    "policy_bypassed": FailureDomain.AGENT,
-    "trainer_policy_unreachable": FailureDomain.TRAINER,
-    "target_agent_stalled": FailureDomain.AGENT,
-    "target_agent_tool_failed": FailureDomain.AGENT,
-    "egress_blocked": FailureDomain.AGENT,
-    "target_auth_failed": FailureDomain.AGENT,
-    "target_timeout": FailureDomain.AGENT,
-    "target_protocol_error": FailureDomain.AGENT,
-    "policy_protocol_error": FailureDomain.AGENT,
-    "simulator_stalled": FailureDomain.SIMULATOR,
-    "driver_crashed": FailureDomain.SIMULATOR,
-    # The person stopped the run: never retried, never scored, never infrastructure.
-    "user_canceled": FailureDomain.PLATFORM_SYNC,
-    "usage_exhausted": FailureDomain.PLATFORM_SYNC,
-    "usage_check_failed": FailureDomain.PLATFORM_SYNC,
-    "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
-}
+_CODE_DOMAIN: dict[str, FailureDomain] = FAILURE_CODE_DOMAIN
 _NOT_RUN_AGAIN = frozenset(
     {
         "text_rehearsal_no_reply",
@@ -1043,7 +994,12 @@ _NOT_RUN_AGAIN = frozenset(
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
 # fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
-    {"evidence_missing", "target_agent_stalled", "simulator_stalled", "caller_off_script"}
+    {
+        "evidence_missing",
+        "target_agent_stalled",
+        "simulator_stalled",
+        "caller_off_script",
+    }
 )
 
 # C3 §4.5 step 5: unknown codes must never KeyError inside the `CallAborted` handler (that would
@@ -1690,7 +1646,9 @@ class WorldPool:
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
-    def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
+    def policy_calls(
+        self, episode: str, attempt: int | str | None = None
+    ) -> int | None:
         """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
         counter = getattr(self._provisioner, "policy_calls", None)
         if counter is None:
@@ -2576,10 +2534,9 @@ def _unjudged(sub_goals: Sequence[SubGoal]) -> tuple[SubGoalResult, ...]:
     )
 
 
-_LEAK_HEADROOM = (
-    10  # R1: spine §1's hosted `scenario_count` admission range is 1..10 -- the most
-)
-# phase threads that can ever be simultaneously abandoned (leaked) in one job.
+# Bounded headroom for abandoned (leaked) phase threads in one job; kept
+# proportional to pool parallelism rather than scaling linearly with scenario count.
+_LEAK_HEADROOM = 16
 
 
 def _abort_from_no_worlds(exc: NoWorldsAvailable) -> ReceiptFailure:
@@ -2651,7 +2608,11 @@ def _takes_keyword(fn: Any, keyword: str) -> bool:
 def _resolve_rl_attempt(rl_attempt: int | None) -> int | None:
     if rl_attempt is None:
         return None
-    if isinstance(rl_attempt, bool) or not isinstance(rl_attempt, int) or rl_attempt < 1:
+    if (
+        isinstance(rl_attempt, bool)
+        or not isinstance(rl_attempt, int)
+        or rl_attempt < 1
+    ):
         raise ValueError(f"rl_attempt must be a positive integer, got {rl_attempt!r}")
     return rl_attempt
 
@@ -2867,28 +2828,41 @@ class HostedScheduler:
                 task.cancel()
                 raise CallCancelled()
 
+    def _default_judge_max_concurrency(self) -> int:
+        parallelism = getattr(self._pool, "effective_size", 1)
+        if (
+            not isinstance(parallelism, int)
+            or isinstance(parallelism, bool)
+            or parallelism < 1
+        ):
+            return 1
+        return max(1, min(parallelism, DEFAULT_JUDGE_MAX_CONCURRENCY_CAP))
+
     def _resolve_judge_max_concurrency(self) -> int:
         if self._judge_max_concurrency_override is not None:
             return self._judge_max_concurrency_override
+        default_concurrency = self._default_judge_max_concurrency()
         raw = os.environ.get(JUDGE_MAX_CONCURRENCY_ENV, "").strip()
         if raw:
             try:
                 parsed = int(raw)
             except ValueError:
                 logger.warning(
-                    "invalid %s=%r; falling back to default judge concurrency (1)",
+                    "invalid %s=%r; falling back to default judge concurrency (%d)",
                     JUDGE_MAX_CONCURRENCY_ENV,
                     raw,
+                    default_concurrency,
                 )
             else:
                 if parsed >= 1:
                     return parsed
                 logger.warning(
-                    "non-positive %s=%r; falling back to default judge concurrency (1)",
+                    "non-positive %s=%r; falling back to default judge concurrency (%d)",
                     JUDGE_MAX_CONCURRENCY_ENV,
                     raw,
+                    default_concurrency,
                 )
-        return 1
+        return default_concurrency
 
     async def _judge_jointly(
         self,
@@ -2940,18 +2914,15 @@ class HostedScheduler:
         # thread at once (world-handle-interface.md: "its thread leaks, bounded by scenario
         # count").
         self._executor = ThreadPoolExecutor(
-            # `_LEAK_HEADROOM` alone assumes spine §1's `scenario_count` admission cap (<=10) —
-            # widen for whatever `scenarios` actually holds, or an over-cap job's overflow
-            # scenarios find the executor saturated and report `driver_crashed` for a phase that
-            # was queued, not run.
-            max_workers=max(
-                self._pool.effective_size + _LEAK_HEADROOM, len(scenarios) + 1
-            ),
+            # Size from pool parallelism plus bounded leak headroom so large suites
+            # (e.g. thousands of scenarios) never allocate a thread per scenario.
+            max_workers=self._pool.effective_size + _LEAK_HEADROOM,
             thread_name_prefix="hosted-scenario",
         )
         try:
             # Per-run semaphore so concurrent or sequential `run()` calls never share loop-bound state.
-            judge_semaphore = asyncio.Semaphore(self._resolve_judge_max_concurrency())
+            judge_concurrency = self._resolve_judge_max_concurrency()
+            judge_semaphore = asyncio.Semaphore(judge_concurrency)
 
             async def worker(index: int, scenario: Scenario) -> None:
                 # `self._pool.fenced` is the same stop-path as `abort_holder`/`cancel_requested`
@@ -3006,7 +2977,25 @@ class HostedScheduler:
                         call=context.call,
                     )
 
-            tasks = [asyncio.create_task(worker(i, s)) for i, s in enumerate(scenarios)]
+            scenario_iter = iter(enumerate(scenarios))
+            # Allow world slots + off-slot judging + one waiting-to-judge handoff to overlap
+            # without allocating one asyncio.Task per scenario for large suites.
+            worker_count = min(
+                len(scenarios),
+                max(1, self._pool.effective_size) + judge_concurrency + 1,
+            )
+
+            async def consumer() -> None:
+                for index, scenario in scenario_iter:
+                    if (
+                        abort_holder[0] is not None
+                        or self._pool.fenced is not None
+                        or self._cancel_requested()
+                    ):
+                        return
+                    await worker(index, scenario)
+
+            tasks = [asyncio.create_task(consumer()) for _ in range(worker_count)]
             watcher = asyncio.create_task(self._watch_for_stop())
             try:
                 if tasks:
@@ -3086,9 +3075,7 @@ class HostedScheduler:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _release_uploaded(
-        self, files: Iterable[tuple[str | None, str | Path]]
-    ) -> None:
+    def _release_uploaded(self, files: Iterable[tuple[str | None, str | Path]]) -> None:
         """Hosted only: remove media the platform acked or permanently refused. Local sinks keep every file."""
         acknowledged = getattr(self._outbound, "acknowledged", None)
         if not callable(acknowledged):
@@ -3337,6 +3324,9 @@ class HostedScheduler:
                         "tool_calls": [],
                     },
                 )
+                if leased_world is not None:
+                    await self._pool.release(world_index)
+                    leased_world = None
                 await self._emit(self._outbound.receipt(receipt), what="receipt")
                 return receipt
 
@@ -3466,6 +3456,9 @@ class HostedScheduler:
                 ):
                     current_attempt += 1
                     continue
+                if leased_world is not None:
+                    await self._pool.release(world_index)
+                    leased_world = None
                 await self._emit(self._outbound.receipt(receipt), what="receipt")
                 return receipt
         finally:
@@ -3563,7 +3556,9 @@ class HostedScheduler:
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
             attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
             policy_attempted_before = (
-                attempted_fn(episode) if (episode and attempted_fn is not None) else None
+                attempted_fn(episode)
+                if (episode and attempted_fn is not None)
+                else None
             )
             attempt_id: str | None = (
                 f"{self._rl_attempt}.{attempt}"
@@ -3641,6 +3636,7 @@ class HostedScheduler:
                         judged_pending=deferred.judged_pending,
                         checked=deferred.checked,
                         broken_failure=None,
+                        lacking_evidence=deferred.lacking_evidence,
                         note=deferred.note,
                         evidence=True,
                         surface_browser=None,
@@ -3648,7 +3644,7 @@ class HostedScheduler:
                         visual_recorder=None,
                         pre_dom_snap=None,
                         judge_semaphore=active_semaphore,
-                        judge_permit_held=True,
+                        judge_permit_held=deferred.release_judge_permit is not None,
                     )
                 finally:
                     try:
@@ -3956,7 +3952,9 @@ class HostedScheduler:
         # A stopped run never waits on the world's clock.
         passed: list[str] = []
         if not self._cancel_requested():
-            scenario, passed = await self._at_run_date(scenario, world, read_only, world_index)
+            scenario, passed = await self._at_run_date(
+                scenario, world, read_only, world_index
+            )
         if self._cancel_requested():
             # Stopped before this call started: nothing ran, nothing to seal. A stop wins over a date hold, so a
             # stopped run reads as cancelled.
@@ -4301,9 +4299,13 @@ class HostedScheduler:
             call_outcome.calls
         )  # m12: `folder.py::_RUNNABLE` expects a list, not a tuple.
         requires_tool_evidence = getattr(scenario, "requires_tool_evidence", True)
-        if getattr(scenario, "starts_with", None) and not getattr(self._call_runner, "sends_starts_with", False):
+        if getattr(scenario, "starts_with", None) and not getattr(
+            self._call_runner, "sends_starts_with", False
+        ):
             # Without the event this is an ordinary call: its sub-goals still need their tool evidence.
-            requires_tool_evidence = getattr(scenario, "needs_tool_action", requires_tool_evidence)
+            requires_tool_evidence = getattr(
+                scenario, "needs_tool_action", requires_tool_evidence
+            )
         if not calls and (
             call_outcome.tool_capture_failed
             or (
@@ -4590,19 +4592,34 @@ class HostedScheduler:
                     reason=f"{UNMEASURED}the call left no words, actions or recording to judge it from",
                     judged=True,
                 )
-        has_task_sub_goal = any(
-            (getattr(goal, "subject", "task") or "task") == "task"
-            for goal in scenario.sub_goals
-        )
         if (
             judged_pending
             and evidence
             and broken_failure is None
-            and has_task_sub_goal
             and surface_browser is None
             and surface_desktop is None
             and visual_recorder is None
         ):
+            from .world.observation import ObservationWorld
+
+            # ObservationWorld holds no live database or scratch clone, so release the leased
+            # world immediately before acquiring the judge semaphore in `_settle_judged_and_decide`.
+            if isinstance(check_handle, ObservationWorld):
+                return _DeferredJudge(
+                    scenario=scenario,
+                    world_index=world_index,
+                    attempt=attempt,
+                    call_outcome=call_outcome,
+                    calls=calls,
+                    judge_world=check_handle,
+                    cleanup=None,
+                    release_judge_permit=None,
+                    sub_goal_results=sub_goal_results,
+                    judged_pending=judged_pending,
+                    checked=checked,
+                    lacking_evidence=frozenset(lacking_evidence),
+                    note=note,
+                )
             # Acquire the judge permit BEFORE creating a scratch clone so live scratch clones
             # stay strictly bounded by `judge_max_concurrency` (acyclic order: world_index ->
             # judge_semaphore -> clone -> release(world_index) -> judge -> drop -> release permit).
@@ -4621,15 +4638,24 @@ class HostedScheduler:
                         check_handle,
                         allow_postgres_clone=allow_pg_clone,
                     )
-                    if abandoned.is_set() and captured is not None and captured.cleanup is not None:
+                    if (
+                        abandoned.is_set()
+                        and captured is not None
+                        and captured.cleanup is not None
+                    ):
                         try:
                             captured.cleanup()
                         except Exception as exc:  # noqa: BLE001
-                            logger.warning("abandoned judge snapshot cleanup failed: %s", type(exc).__name__)
+                            logger.warning(
+                                "abandoned judge snapshot cleanup failed: %s",
+                                type(exc).__name__,
+                            )
                         return None
                     return captured
 
-                snapshot_task = asyncio.ensure_future(asyncio.to_thread(_capture_snapshot))
+                snapshot_task = asyncio.ensure_future(
+                    asyncio.to_thread(_capture_snapshot)
+                )
                 try:
                     snapshot = await asyncio.shield(snapshot_task)
                 except BaseException:
@@ -4656,6 +4682,7 @@ class HostedScheduler:
                         sub_goal_results=sub_goal_results,
                         judged_pending=judged_pending,
                         checked=checked,
+                        lacking_evidence=frozenset(lacking_evidence),
                         note=note,
                     )
                 return await self._settle_judged_and_decide(
@@ -4749,7 +4776,7 @@ class HostedScheduler:
             failed_checks[goal.name] = takes_reference(goal.check)
             failed_said[goal.name] = said or ""
         if judged_pending and evidence:
-            # Bound concurrent judge batches (default 1, opt-in higher via ALK_JUDGE_MAX_CONCURRENCY)
+            # Bound concurrent judge batches (default scales with parallelism up to 8, override via ALK_JUDGE_MAX_CONCURRENCY)
             # while early world release overlaps judging with the next scenario's reset + call.
             async with contextlib.AsyncExitStack() as judge_stack:
                 if not judge_permit_held:
@@ -5228,9 +5255,7 @@ class HostedScheduler:
         ):
             return outcome
         calls = (
-            self._pool.policy_calls(episode)
-            if calls_after is _UNSET
-            else calls_after
+            self._pool.policy_calls(episode) if calls_after is _UNSET else calls_after
         )
         if calls is None:
             return outcome
@@ -5283,7 +5308,9 @@ class HostedScheduler:
                 )
         return replace(outcome, call=updated_call)
 
-    async def _passed_dates(self, scenario: Scenario, world: ReadOnlyWorld, world_index: int) -> list[str]:
+    async def _passed_dates(
+        self, scenario: Scenario, world: ReadOnlyWorld, world_index: int
+    ) -> list[str]:
         """What the scenario's reference fixes that the run's date has passed, on a world that records its own clock
         and was not composed from sealed releases (`pinned_clock`). Best effort: anything that goes wrong reading the
         clock reads as no clock, so this never faults a trial. A read that overran its budget left its thread running
@@ -5332,7 +5359,11 @@ class HostedScheduler:
             raise
 
     async def _at_run_date(
-        self, scenario: Scenario, world: World, read_only: ReadOnlyWorld, world_index: int
+        self,
+        scenario: Scenario,
+        world: World,
+        read_only: ReadOnlyWorld,
+        world_index: int,
     ) -> tuple[Scenario, list[str]]:
         """The scenario to run, and what still holds it.
 
@@ -5380,7 +5411,10 @@ class HostedScheduler:
         if sends_dates(
             scenario,
             sends_fixture=getattr(self._call_runner, "sends_fixture", True),
-            projects_voice_fixture=getattr(self._call_runner, "projects_voice_fixture", False) is True,
+            projects_voice_fixture=getattr(
+                self._call_runner, "projects_voice_fixture", False
+            )
+            is True,
             sends_starts_with=getattr(self._call_runner, "sends_starts_with", True),
             replays_pre_run=getattr(self._call_runner, "replays_pre_run", True),
         ):
@@ -5490,11 +5524,15 @@ def _schedule_orphan_snapshot_cleanup(snapshot_task: asyncio.Future[Any]) -> Non
             return
         cleanup = getattr(late, "cleanup", None)
         if callable(cleanup):
+
             def _run() -> None:
                 try:
                     cleanup()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("late orphan judge snapshot cleanup failed: %s", type(exc).__name__)
+                    logger.warning(
+                        "late orphan judge snapshot cleanup failed: %s",
+                        type(exc).__name__,
+                    )
 
             threading.Thread(
                 target=_run,
@@ -5532,6 +5570,7 @@ class _DeferredJudge:
     sub_goal_results: list[SubGoalResult]
     judged_pending: list[tuple[int, Any]]
     checked: dict[int, _Verdict]
+    lacking_evidence: frozenset[str] = frozenset()
     note: str | None = None
     release_judge_permit: Callable[[], None] | None = None
 

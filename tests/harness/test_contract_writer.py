@@ -2309,8 +2309,16 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "checks contract.json is there; writes the job state",
     ),
     ("fi.alk.harness.source_data_invariants", "author_invariants", "write_text"): (
-        2,
+        1,
         _READS + " (the invariants file)",
+    ),
+    (
+        "fi.alk.harness.source_data_invariants",
+        "author_invariants",
+        "_record_not_applicable",
+    ): (
+        2,
+        _READS + " (writes the not-applicable invariants file)",
     ),
     # Copies: each carries the authoring contract.json, already cleaned, into a bundle.
     ("fi.alk.harness.bundle", "export_session_bundle", "Path.replace"): (1, _COPIES),
@@ -2489,6 +2497,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     # Two: the copied contract, and the reviewed-source pin a reseal carries forward.
     ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "write_text"): (2, _COPIES),
+    ("fi.alk.harness.bundle_author_v2", "reseal_scenarios", "seal_bundle"): (
+        1,
+        _COPIES,
+    ),
     ("fi.alk.harness.compose_integration", "compile_bundle", "Path.rename"): (
         1,
         _COPIES,

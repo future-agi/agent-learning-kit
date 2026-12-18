@@ -1859,6 +1859,64 @@ def test_a_caller_left_on_hold_checks_in_once_when_nothing_follows(monkeypatch) 
     asyncio.run(answered())
     assert replies == []
 
+def test_a_failed_model_reply_is_asked_for_again_instead_of_leaving_the_caller_silent(
+    monkeypatch,
+) -> None:
+    # TH-15430: the caller's model ran out of LiveKit's retries on one turn, the session went
+    # back to listening and nothing asked the caller to speak again, so the call sat silent until
+    # the backstop ended it as stalled.
+    from livekit.agents import APIConnectionError
+    from livekit.agents.llm import ChatContext
+
+    replies: list[dict] = []
+
+    class FakeSession:
+        history = SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    type="message",
+                    role="user",
+                    text_content="Do you have an email address I can use to look you up?",
+                )
+            ]
+        )
+        agent_state = "listening"
+        user_state = "listening"
+
+        def generate_reply(self, **kwargs):
+            replies.append(kwargs)
+
+    async def failing_llm_node(self, chat_ctx, tools, model_settings):
+        raise APIConnectionError("failed to generate LLM completion after 4 attempts")
+        yield  # pragma: no cover - makes this an async generator like the real node
+
+    monkeypatch.setattr(livekit.Agent, "llm_node", failing_llm_node)
+    monkeypatch.setattr(livekit, "_FAILED_REPLY_BACKOFF_SECONDS", 0.01)
+    agent = livekit._TestRunnerAgent(
+        persona=_scenario().dataset[0], instructions="Be a customer."
+    )
+    agent._session = FakeSession()
+
+    async def failed_turn() -> None:
+        chat_ctx = ChatContext.empty()
+        chat_ctx.add_message(role="user", content="Do you have an email address?")
+        with pytest.raises(APIConnectionError):
+            async for _chunk in agent.llm_node(chat_ctx, [], None):
+                pass
+        if agent._answer_again is not None:
+            await agent._answer_again
+
+    async def scenario() -> None:
+        await failed_turn()
+        assert len(replies) == 1  # asked again, not left silent
+        # Bounded: a provider that stays down still ends in the silence backstop.
+        await failed_turn()
+        await failed_turn()
+
+    asyncio.run(scenario())
+    assert replies == [{}, {}]
+
+
 def test_terminal_listening_cancels_pending_caller_replies(monkeypatch) -> None:
     replies: list[str] = []
 

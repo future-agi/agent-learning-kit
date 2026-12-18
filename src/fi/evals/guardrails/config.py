@@ -128,6 +128,7 @@ class ScannerConfig:
     secrets: bool = True
     urls: bool = False  # Disabled by default (can be noisy)
     invisible_chars: bool = False  # Disabled by default
+    encoded_payload: bool = False  # Disabled by default
     language: Optional[LanguageConfig] = None
     topics: Optional[TopicConfig] = None
 
@@ -144,6 +145,7 @@ class ScannerConfig:
     code_injection_threshold: float = 0.7
     secrets_threshold: float = 0.7
     urls_threshold: float = 0.7
+    encoded_payload_threshold: float = 0.6
 
 
 @dataclass

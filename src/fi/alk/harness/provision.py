@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -36,6 +37,18 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
+from .compose_security import (
+    _ENV_FILE_DECLARED_KEY,
+    _ENV_FILES_KEY,
+    _FILE_REFUSALS_KEY,
+    _HARNESS_KEYS,
+    _MODEL_FILES_KEY,
+    _covers,
+    _env_file_paths,
+    _folders_shown_on_docker_host,
+    _inside_source,
+    _validate_compose_security,
+)
 from .generated_runtime import (
     GENERATED_DOCKERFILE,
     GeneratedRuntimeError,
@@ -556,6 +569,7 @@ def _run(
     timeout: int = 900,
     process_overrides: dict[str, str] | None = None,
     teardown: bool = False,
+    config_text: str | None = None,
     extra_files: tuple[str, ...] = (),
 ) -> str:
     """Run one ``docker compose`` call.
@@ -563,7 +577,11 @@ def _run(
     Runtime credentials are inherited by Compose from the job env file and selected with
     ``--env NAME``. They must never be serialized into argv, where error messages and host
     process listings expose them. ``teardown`` tears the project down by name with no file at all:
-    nothing is parsed, so nothing is interpolated and no job value is needed.
+    nothing is parsed, so nothing is interpolated and no job value is needed. ``config_text``
+    is a render already checked by ``_validate_compose_security``; Compose reads it from stdin
+    instead of reading the project's files again, so a change the job makes after the check
+    cannot reach Compose unchecked. Callers parse stdout (JSON, a port, container ids), so stderr
+    is kept for error messages only: a warning on it would break the parse.
     """
     if teardown:
         values: dict[str, str] = {}
@@ -597,6 +615,7 @@ def _run(
             text=True,
             check=False,
             timeout=timeout,
+            input=config_text,
         )
 
     try:
@@ -616,9 +635,12 @@ def _run(
             )
             descriptor, job_file = tempfile.mkstemp(dir=job_directory)
             _write_env_file(descriptor, values)
-            files = ["--file", environment.compose_file]
-            if environment.compose_override_file:
-                files.extend(("--file", environment.compose_override_file))
+            if config_text is not None:
+                files = ["--project-directory", environment.source, "--file", "-"]
+            else:
+                files = ["--file", environment.compose_file]
+                if environment.compose_override_file:
+                    files.extend(("--file", environment.compose_override_file))
             for path in extra_files:
                 files.extend(("--file", path))
             # Giving Compose an explicit --env-file stops it reading the repository's ``.env`` by
@@ -676,7 +698,7 @@ def _run(
             raise ProvisionError(
                 f"{' '.join(command)} failed ({completed.returncode}): {shown}"
             )
-        return output
+        return (completed.stdout or "").strip()
     finally:
         for directory in (job_directory, teardown_directory):
             if directory is not None:
@@ -723,6 +745,7 @@ def _start_managed_services(
                 "--remove-orphans",
                 check=False,
                 timeout=120,
+                teardown=True,
             )
 
 
@@ -773,9 +796,19 @@ def _command_failure_output(output: str, *, limit: int = 16_000) -> str:
     return f"{head}\n... {omitted} characters omitted ...\n{tail}"
 
 
-def _config(environment: ProvisionedEnvironment) -> dict[str, Any]:
+def _config(
+    environment: ProvisionedEnvironment,
+    process_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compose's render of the job, with what the security check needs added to it.
+
+    Opt-in profiles are included so the agent's service is found, and ``process_overrides`` are
+    the ones a later ``compose run`` will use, so the file is rendered as it will run. The render
+    reads every ``env_file`` into ``environment`` and drops the key, so a second render with
+    ``--no-env-resolution --no-interpolate`` keeps the paths; they are put under harness keys that
+    never reach ``compose run`` and are replaced here, never taken from the submitted file.
+    """
     # Include opt-in profiles while inspecting. They are not started as infrastructure, but the
-    # harness must still discover which service is the submitted agent runtime.
     rendered = _run(
         environment,
         "--profile",
@@ -784,6 +817,7 @@ def _config(environment: ProvisionedEnvironment) -> dict[str, Any]:
         "--format",
         "json",
         timeout=60,
+        process_overrides=process_overrides,
     )
     try:
         value = json.loads(rendered)
@@ -793,7 +827,227 @@ def _config(environment: ProvisionedEnvironment) -> dict[str, Any]:
         ) from exc
     if not isinstance(value, dict) or not isinstance(value.get("services"), dict):
         raise ProvisionError("Docker Compose configuration has no services")
+    unresolved = _run(
+        environment,
+        "--profile",
+        "*",
+        "config",
+        "--no-env-resolution",
+        "--no-interpolate",
+        "--format",
+        "json",
+        timeout=60,
+        process_overrides=process_overrides,
+    )
+    try:
+        paths = json.loads(unresolved)
+    except json.JSONDecodeError as exc:
+        raise ProvisionError(
+            f"Docker Compose returned invalid configuration: {exc}"
+        ) from exc
+    if not isinstance(paths, dict) or not isinstance(paths.get("services"), dict):
+        raise ProvisionError("Docker Compose configuration has no services")
+    value[_ENV_FILES_KEY] = {
+        str(name): listed
+        for name, service in paths["services"].items()
+        if isinstance(service, dict)
+        and (listed := _env_file_paths(service.get("env_file")))
+    }
+    read: set[str] = set()
+    refused: set[str] = set()
+    roots = _source_roots(environment)
+    for name, service in paths["services"].items():
+        listed = service.get("label_file") if isinstance(service, dict) else None
+        if not all(_inside_source(path, roots) for path in _env_file_paths(listed)):
+            refused.add(f"{name}: label_file outside the project")
+    declared = _declared_env_file_services(environment, read, refused)
+    value[_ENV_FILE_DECLARED_KEY] = sorted(declared)
+    value[_MODEL_FILES_KEY] = sorted(read)
+    value[_FILE_REFUSALS_KEY] = sorted(refused)
     return value
+
+
+class _TagLoader(yaml.SafeLoader):
+    """Reads ``!reset`` and ``!override`` (and any other Compose tag) as the value they wrap."""
+
+
+class _Reset(list):
+    """An empty ``!reset`` list: Compose drops what the files before it said."""
+
+
+def _construct_tagged(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.SequenceNode):
+        value = loader.construct_sequence(node, deep=True)
+        return _Reset() if suffix == "reset" and not value else value
+    return loader.construct_scalar(node)
+
+
+_TagLoader.add_multi_constructor("!", _construct_tagged)
+_TagLoader.yaml_implicit_resolvers = {
+    first: [item for item in resolvers if item[0] != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def _declared_env_file_services(
+    environment: ProvisionedEnvironment,
+    read: set[str] | None = None,
+    refused: set[str] | None = None,
+) -> set[str]:
+    """Services that have an ``env_file`` in the raw Compose files, whatever the render says.
+
+    Reads the file, the override and every local file named by ``include`` or ``extends``,
+    recursively. A file that cannot be parsed but contains the text ``env_file`` counts as
+    naming one for every service (``*``); one that is not there contributes nothing, because
+    Compose could not read it either; one that is not UTF-8, starts with two byte-order marks or
+    fails to read for any other reason is refused.
+
+    ``read`` collects those files and their ``.env``; ``refused`` what no project may do: a file
+    that is not readable text or YAML, an ``include``, ``extends`` or ``.env`` that leads out of the job,
+    or an ``include`` with its own ``env_file``.
+    """
+    read = set() if read is None else read
+    refused = set() if refused is None else refused
+    roots = _source_roots(environment)
+    found: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    documents: dict[str, list[dict[str, Any]]] = {}
+
+    def load(path: str) -> list[dict[str, Any]]:
+        if path not in documents:
+            documents[path] = []
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                refused.add("Compose file is not readable text")
+                return []
+            except (FileNotFoundError, NotADirectoryError):
+                return []
+            except (OSError, ValueError):
+                refused.add("Compose file could not be read")
+                return []
+            if text.startswith("\ufeff\ufeff"):
+                refused.add("Compose file is not readable text")
+                return []
+            try:
+                loaded = list(yaml.load_all(text, Loader=_TagLoader))
+            except yaml.YAMLError:
+                refused.add("Compose file is not readable YAML")
+                if "env_file" in text:
+                    found.add("*")
+                return []
+            documents[path] = [item for item in loaded if isinstance(item, dict)]
+        return documents[path]
+
+    def services_of(path: str) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            (str(name), service)
+            for document in load(path)
+            if isinstance(document.get("services"), dict)
+            for name, service in document["services"].items()
+            if isinstance(service, dict)
+        ]
+
+    def has_env_file(
+        path: str, name: str, trail: frozenset[tuple[str, str]], folder: str
+    ) -> bool:
+        """True when service ``name`` of ``path`` has an env_file itself or through extends.
+        ``folder`` is where Compose reads this file's relative paths from, and a file outside
+        the job is not read."""
+        if (path, name) in trail:
+            return False
+        for candidate, service in services_of(path):
+            if candidate != name:
+                continue
+            if _env_file_paths(service.get("env_file")):
+                return True
+            extends = service.get("extends")
+            if isinstance(extends, str):
+                extends = {"service": extends}
+            if not isinstance(extends, dict) or not extends.get("service"):
+                continue
+            target, where = path, folder
+            if extends.get("file"):
+                if not _inside_source(str(extends["file"]), roots, base=folder):
+                    continue
+                target = os.path.normpath(os.path.join(folder, str(extends["file"])))
+                where = os.path.dirname(target)
+            if has_env_file(
+                target, str(extends["service"]), trail | {(path, name)}, where
+            ):
+                return True
+        return False
+
+    def dot_env(folder: str) -> None:
+        path = os.path.join(folder, ".env")
+        read.add(path)
+        if not _inside_source(path, roots):
+            refused.add("a .env outside the project")
+
+    def walk(path: str, folder: str) -> None:
+        """``folder`` is where Compose reads this file's relative paths from, which is not
+        always the file's own folder."""
+        path = os.path.normpath(path)
+        folder = os.path.normpath(folder)
+        if (path, folder) in seen:
+            return
+        seen.add((path, folder))
+        read.add(path)
+        for name, service in services_of(path):
+            if has_env_file(path, name, frozenset(), folder):
+                found.add(name)
+            extends = service.get("extends")
+            if isinstance(extends, dict) and extends.get("file"):
+                file = str(extends["file"])
+                if not _inside_source(file, roots, base=folder):
+                    refused.add("extends outside the project")
+                    continue
+                target = os.path.join(folder, file)
+                walk(target, os.path.dirname(target))
+        for document in load(path):
+            includes = document.get("include") or []
+            for entry in includes if isinstance(includes, list) else [includes]:
+                include(entry, folder)
+
+    def include(entry: Any, folder: str) -> None:
+        spec = entry if isinstance(entry, dict) else {"path": entry}
+        if spec.get("env_file"):
+            refused.add("include with env_file")
+        targets = spec.get("path")
+        targets = targets if isinstance(targets, list) else [targets]
+        project = str(spec.get("project_directory") or "")
+        if project and not _inside_source(project, roots, base=folder):
+            refused.add("include outside the project")
+        for target in targets:
+            if not isinstance(target, str) or not target:
+                continue
+            if not _inside_source(target, roots, base=folder):
+                refused.add("include outside the project")
+                continue
+            path = os.path.join(folder, target)
+            own = os.path.join(folder, project) if project else os.path.dirname(path)
+            dot_env(own)
+            walk(path, own)
+
+    compose_folder = os.path.dirname(
+        os.path.join(environment.source, environment.compose_file)
+    )
+    dot_env(compose_folder)
+    for name in (environment.compose_file, environment.compose_override_file):
+        if name:
+            walk(os.path.join(environment.source, name), compose_folder)
+    if environment.compose_override_file:
+        override = os.path.normpath(
+            os.path.join(environment.source, environment.compose_override_file)
+        )
+        found -= {
+            name
+            for name, service in services_of(override)
+            if isinstance(service.get("env_file"), _Reset)
+        }
+    return found
 
 
 def _started_services(
@@ -883,32 +1137,10 @@ def _runtime_services(config: dict[str, Any], contract: Any | None = None) -> li
     return candidates
 
 
-def _validate_compose_security(config: dict[str, Any]) -> None:
-    """Reject host-escape primitives before any submitted container is created."""
-    violations: list[str] = []
-    for name, service in config["services"].items():
-        if service.get("privileged"):
-            violations.append(f"{name}: privileged")
-        for key in ("network_mode", "pid", "ipc"):
-            if str(service.get(key) or "").lower() == "host":
-                violations.append(f"{name}: {key}=host")
-        if service.get("devices"):
-            violations.append(f"{name}: host devices")
-        for volume in service.get("volumes") or []:
-            source = (
-                str(volume.get("source") or "")
-                if isinstance(volume, dict)
-                else str(volume)
-            )
-            if (
-                source in {"/var/run/docker.sock", "/run/docker.sock"}
-                or "docker.sock:" in source
-            ):
-                violations.append(f"{name}: Docker socket mount")
-    if violations:
-        raise ProvisionError(
-            "submitted Compose requests forbidden host access: " + ", ".join(violations)
-        )
+def _source_roots(environment: ProvisionedEnvironment) -> tuple[str, str]:
+    """The folders a job's own paths may point into: its source and the folder of the Compose
+    file it runs (a generated runtime keeps its build context beside that file, not in the source)."""
+    return (environment.source, str(Path(environment.compose_file).parent))
 
 
 def _write_port_override(
@@ -958,10 +1190,12 @@ def _write_port_override(
     if not services and not reset_env_files:
         return
     lines = ["services:"]
-    for name in reset_env_files:
-        lines.extend((f"  {json.dumps(name)}:", "    env_file: !reset []"))
-    for name, ports, fixed_container_name in services:
+    by_name = {name: (ports, fixed) for name, ports, fixed in services}
+    for name in sorted({*reset_env_files, *by_name}):
+        ports, fixed_container_name = by_name.get(name, ([], False))
         lines.append(f"  {json.dumps(name)}:")
+        if name in reset_env_files:
+            lines.append("    env_file: !reset []")
         if fixed_container_name:
             # A submitted container_name bypasses Compose project scoping and collides across
             # concurrent jobs. Compose's reset tag restores its normal project-owned name.
@@ -1038,11 +1272,15 @@ def _refresh_compose_ports(
     environment.compose_override_file = None
     _write_initial_env_file_override(destination, environment)
     config = _config(environment)
-    _validate_compose_security(config)
+    _validate_compose_security(
+        config, source=_source_roots(environment), project=environment.project
+    )
     _write_port_override(destination, environment, config)
     if environment.compose_override_file:
         config = _config(environment)
-        _validate_compose_security(config)
+        _validate_compose_security(
+            config, source=_source_roots(environment), project=environment.project
+        )
     return config
 
 
@@ -2340,7 +2578,9 @@ def provision(
             existing, "ps", "--status", "running", "--quiet", check=False, timeout=30
         ):
             config = _config(existing)
-            _validate_compose_security(config)
+            _validate_compose_security(
+                config, source=_source_roots(existing), project=existing.project
+            )
             existing.runtime_services = _runtime_services(config, contract)
             existing.services = _started_services(config, existing.runtime_services)
             existing.service_endpoints = _service_endpoints(existing, config)
@@ -2364,6 +2604,7 @@ def provision(
             "--remove-orphans",
             check=False,
             timeout=120,
+            teardown=True,
         )
 
     project = "fagi-harness-" + secrets.token_hex(4)
@@ -2387,11 +2628,15 @@ def provision(
     # half-built stack down. The reuse and replace checks only act on a running environment.
     environment.save(destination)
     config = _config(environment)
-    _validate_compose_security(config)
+    _validate_compose_security(
+        config, source=_source_roots(environment), project=environment.project
+    )
     _write_port_override(destination, environment, config)
     if environment.compose_override_file:
         config = _config(environment)
-        _validate_compose_security(config)
+        _validate_compose_security(
+            config, source=_source_roots(environment), project=environment.project
+        )
     environment.runtime_services = _runtime_services(config, contract)
     environment.services = _started_services(config, environment.runtime_services)
     if not environment.services and len(environment.runtime_services) != 1:
@@ -2428,6 +2673,7 @@ def provision(
                 "--remove-orphans",
                 check=False,
                 timeout=120,
+                teardown=True,
             )
             # Reusing the same published port cannot recover a Docker/host forwarding failure.
             # Re-render both interpolated and fixed port mappings before the second boot.
@@ -2459,6 +2705,7 @@ def provision(
             "--remove-orphans",
             check=False,
             timeout=120,
+            teardown=True,
         )
         raise
 
@@ -2506,12 +2753,15 @@ def reset(destination: str | Path) -> ProvisionedEnvironment:
         "--remove-orphans",
         check=False,
         timeout=120,
+        teardown=True,
     )
     started = time.monotonic()
+    config = _config(environment)
+    _validate_compose_security(
+        config, source=_source_roots(environment), project=environment.project
+    )
     if environment.services:
         _start_managed_services(environment, environment.services, build=False)
-    config = _config(environment)
-    _validate_compose_security(config)
     recorded_runtime = [
         name for name in environment.runtime_services if name in config["services"]
     ]
@@ -2678,8 +2928,122 @@ def _valid_google_credentials(path: Path) -> bool:
     return isinstance(value, dict) and bool(value)
 
 
+_CREDENTIAL_MOUNT_DIR = "/run/harness-secrets"
+
+
+def _expand_path(raw: str) -> Path | None:
+    """``raw`` as a path with ``~`` expanded; None if it cannot be one.
+
+    A value the job sets can hold a null byte or a ``~user`` that does not exist. Neither is a
+    file, so neither is an error of the harness's.
+    """
+    if not raw or "\x00" in raw:
+        return None
+    try:
+        return Path(raw).expanduser()
+    except (ValueError, RuntimeError):
+        return None
+
+
+def _approved_credential_mount(name: str) -> Path:
+    """The platform's own file for a name it approved.
+
+    The job's own path for the name, and any volume it declares for it, are not read. The path is
+    resolved before it is checked, so the file checked is the file mounted.
+    """
+    runtime_path = _expand_path(runtime_configuration_value(name).strip())
+    source = Path(os.path.realpath(runtime_path)) if runtime_path is not None else None
+    if source is None or not (
+        _valid_google_credentials(source)
+        if name.upper() == "GOOGLE_APPLICATION_CREDENTIALS"
+        else source.is_file()
+    ):
+        raise ProvisionError(f"job-scoped credential file unavailable: {name}")
+    return source
+
+
+def _job_credential_source(
+    name: str, source: Path, roots: list[Path], *, hosted: bool = False
+) -> Path:
+    """``source`` resolved, if it is a file of the job or the operator's own file for ``name``.
+
+    The resolved path is the one returned to be mounted, so the path checked is the path
+    mounted. Docker walks that path again when it mounts it, so a link changed in between on a
+    local run is not covered. The operator's file is an absolute path the operator configured, and
+    only on a local run: in a hosted run the same value can come from the job.
+    """
+    resolved = Path(os.path.realpath(source))
+    if any(resolved.is_relative_to(root) for root in roots):
+        return resolved
+    operator_path = (
+        None if hosted else _expand_path(runtime_configuration_value(name).strip())
+    )
+    if (
+        operator_path is not None
+        and operator_path.is_absolute()
+        and resolved == Path(os.path.realpath(operator_path))
+    ):
+        return resolved
+    raise ProvisionError(
+        f"credential file for {name} is outside the job's folders; the harness mounts a "
+        "credential file only from the job or the one configured for that name"
+    )
+
+
+def _mountable(name: str, source: Path, target: str) -> None:
+    """Refuse a file name that cannot be one ``--volume`` argument, without printing the path."""
+    if any(
+        mark in part for part in (os.fspath(source), target) for mark in ":\r\n\x00"
+    ):
+        raise ProvisionError(
+            f"credential file for {name} has a name the harness cannot mount"
+        )
+
+
+def _taken(target: str, held: set[str]) -> bool:
+    """Whether ``target`` is a destination held, or sits in one (a file) or over one (a folder)."""
+    return any(
+        target == one or target.startswith(f"{one}/") or one.startswith(f"{target}/")
+        for one in held
+    )
+
+
+def _free_target(name: str, base: str, held: set[str]) -> str:
+    """``base`` under the secrets folder, or under the variable's own folder if it is taken."""
+    target = f"{_CREDENTIAL_MOUNT_DIR}/{base}"
+    if _taken(target, held):
+        folder = name.lower()
+        target = (
+            f"{_CREDENTIAL_MOUNT_DIR}/{folder}/{base}"
+            if re.fullmatch(r"[a-z0-9_][a-z0-9_.-]*", folder)
+            else target
+        )
+    if _taken(target, held):
+        raise ProvisionError(
+            f"credential file for {name} would be mounted where another credential file is"
+        )
+    return target
+
+
+def _declared_target(name: str, target: str, held: set[str]) -> str:
+    """A destination the job declared, as it lands, if it is not in or over the platform's folder."""
+    landed = "/" + posixpath.normpath(target).lstrip("/")
+    in_the_folder = landed == _CREDENTIAL_MOUNT_DIR or landed.startswith(
+        f"{_CREDENTIAL_MOUNT_DIR}/"
+    )
+    if in_the_folder or _taken(landed, held):
+        raise ProvisionError(
+            f"credential file for {name} would be mounted where another credential file is "
+            "or in the harness's own credential folder"
+        )
+    return landed
+
+
 def _runtime_credential_mounts(
-    service_environment: dict[str, str], service_config: dict[str, Any]
+    service_environment: dict[str, str],
+    service_config: dict[str, Any],
+    *,
+    source_roots: tuple[str, ...],
 ) -> list[tuple[str, Path, str]]:
     """Resolve credential variables to real host files and their container targets.
 
@@ -2687,59 +3051,111 @@ def _runtime_credential_mounts(
     harmless placeholder when run without platform secrets.  The harness replaces that placeholder
     with its platform-owned credential; repository users should not have to copy secrets into the
     submitted source tree.
+
+    These binds are ``--volume`` arguments added after the Compose check, so this is where each
+    one is checked. A name the platform approved takes its file only from the platform's own value,
+    never from the job's path or declared volume, and is placed first so its destination is its
+    own. A hosted run mounts nothing else: every value the job sets, its declared volumes
+    included, is the job's. A local run may mount, for any other name, a file inside
+    ``source_roots`` (the job's folders) or the one absolute file the operator configured for that
+    name; a file anywhere else is refused, naming the variable and never the path. A value that is
+    not a file on this host (an in-container path) has nothing to mount and is skipped. Two files
+    never share one destination.
     """
-    declared_volumes = {
-        str(volume.get("target", "")): Path(str(volume.get("source", ""))).expanduser()
-        for volume in service_config.get("volumes", [])
-        if isinstance(volume, dict) and volume.get("target") and volume.get("source")
-    }
-    mounts: list[tuple[str, Path, str]] = []
     hosted_execution = os.environ.get("ALK_HOSTED_EXECUTION", "").strip() == "1"
+    # Only a host bind at an absolute path can be a file of the job; a named volume is not. A
+    # hosted run reads none of them.
+    declared_volumes: dict[str, Path] = {}
+    for volume in [] if hosted_execution else service_config.get("volumes", []):
+        if not isinstance(volume, dict):
+            continue
+        if str(volume.get("type") or "bind") != "bind":
+            continue
+        if not (volume.get("target") and volume.get("source")):
+            continue
+        declared = _expand_path(str(volume["source"]))
+        if declared is not None and declared.is_absolute():
+            declared_volumes[str(volume["target"])] = declared
     approved_secret_files = {
         name.strip()
         for name in os.environ.get("ALK_RUNTIME_SECRET_FILE_NAMES", "").split(",")
         if name.strip()
     }
-    for name, value in service_environment.items():
-        if not any(marker in name.upper() for marker in ("CREDENTIAL", "KEY_FILE")):
+    roots = [Path(os.path.realpath(root)) for root in source_roots if root]
+    credential_names = [
+        name
+        for name in service_environment
+        if any(marker in name.upper() for marker in ("CREDENTIAL", "KEY_FILE"))
+    ]
+    mounts: list[tuple[str, Path, str]] = []
+    used: set[str] = set()
+    for name in credential_names:
+        if name not in approved_secret_files:
             continue
-        configured = Path(value).expanduser()
-        target = f"/run/harness-secrets/{configured.name}"
-        source = (
-            configured if configured.is_absolute() and configured.is_file() else None
-        )
-        if hosted_execution and name not in approved_secret_files:
-            # A raw path supplied by an untrusted hosted job must never become a host bind mount.
-            # Only the provider's opaque secret-file upload flow may authorize file mounts.
-            source = None
-        if configured.is_absolute() and value in declared_volumes:
-            target = value
-            declared = declared_volumes[value]
-            source = declared if declared.is_file() else None
+        approved_source = _approved_credential_mount(name)
+        approved_target = _free_target(name, approved_source.name, used)
+        _mountable(name, approved_source, approved_target)
+        used.add(approved_target)
+        mounts.append((name, approved_source, approved_target))
+    for name in credential_names:
+        if name in approved_secret_files:
+            continue
+        value = service_environment[name]
+        # A raw path supplied by an untrusted hosted job must never become a host bind mount.
+        # Only the provider's opaque secret-file upload flow may authorize file mounts.
+        configured = None if hosted_execution else _expand_path(value)
+        target = f"{_CREDENTIAL_MOUNT_DIR}/{configured.name}" if configured else ""
+        source: Path | None = None
+        declared_target = False
+        if configured is not None and configured.is_absolute():
+            if configured.is_file():
+                source = configured
+            if value in declared_volumes:
+                target = value
+                declared_target = True
+                declared = declared_volumes[value]
+                source = declared if declared.is_file() else None
+            if source is not None:
+                source = _job_credential_source(
+                    name, source, roots, hosted=hosted_execution
+                )
         if name.upper() == "GOOGLE_APPLICATION_CREDENTIALS":
             if source is None or not _valid_google_credentials(source):
-                runtime_value = runtime_configuration_value(name).strip()
-                runtime = Path(runtime_value).expanduser() if runtime_value else None
-                if (
-                    runtime is not None
-                    and _valid_google_credentials(runtime)
-                    and (not hosted_execution or name in approved_secret_files)
-                ):
+                # A hosted run never reads this path: the job can set it.
+                runtime_path = (
+                    None
+                    if hosted_execution
+                    else _expand_path(runtime_configuration_value(name).strip())
+                )
+                runtime = (
+                    Path(os.path.realpath(runtime_path))
+                    if runtime_path is not None
+                    else None
+                )
+                if runtime is not None and _valid_google_credentials(runtime):
                     source = runtime
                     # Do not reuse a repository-owned destination when its declared mount is a
                     # placeholder (commonly /dev/null). Compose may retain that service mount
                     # even when ``docker compose run --volume`` supplies a replacement, causing
                     # the worker to see the placeholder. Platform credentials always get an
                     # ALK-owned destination that cannot collide with submitted mounts.
-                    target = f"/run/harness-secrets/{runtime.name}"
+                    target = f"{_CREDENTIAL_MOUNT_DIR}/{runtime.name}"
+                    declared_target = False
             if source is None or not _valid_google_credentials(source):
                 raise ProvisionError(
                     "the submitted runtime needs GOOGLE_APPLICATION_CREDENTIALS, but no valid "
                     "JSON credential file was mounted for this job; upload the service-account JSON "
                     "through the credential-file control"
                 )
-        if source is not None:
-            mounts.append((name, source.resolve(), target))
+        if source is None:
+            continue
+        if declared_target:
+            target = _declared_target(name, target, used)
+        else:
+            target = _free_target(name, target.rsplit("/", 1)[-1], used)
+        _mountable(name, source, target)
+        used.add(target)
+        mounts.append((name, source, target))
     return mounts
 
 
@@ -2839,37 +3255,23 @@ def start_runtime(
     trace_volume = ""
     trace_destination = ""
     if trace_path is not None:
-        trace = Path(trace_path).expanduser().resolve()
-        trace.parent.mkdir(parents=True, exist_ok=True)
-        # The submitted runtime commonly runs as a non-root UID that is unrelated to the
-        # sandbox runner's UID. Mounting a root-owned result directory and asking that worker to
-        # create the trace file makes otherwise-successful tools fail with PermissionError in
-        # agents that trace synchronously. Pre-create only the job-owned file and make that file
-        # writable across the container boundary; the surrounding artifact tree stays private.
-        trace.touch(exist_ok=True)
-        trace.chmod(0o666)
-        # Mount only this scenario's result folder. Agents that support the generic harness trace
-        # seam write semantic/model-facing tool events here; agents that do not simply ignore the
-        # variable and the backend proxy remains the fallback evidence source.
-        trace_arguments, trace_volume = _runtime_trace_mount(trace)
+        trace_arguments, trace_volume, trace_settings, trace_destination = (
+            _runtime_trace_settings(Path(trace_path))
+        )
         arguments.extend(trace_arguments)
-        trace_destination = str(trace)
-        container_trace = f"/run/harness-trace/{trace.name}"
-        # HARNESS_AGENT_TOOL_TRACE is the runtime-level contract. Keep the shorter historical
-        # name as a compatibility alias for submitted agents that already adopted it; both point
-        # at the same mounted file, so evidence is still collected exactly once.
-        injected["HARNESS_AGENT_TOOL_TRACE"] = container_trace
-        injected["HARNESS_TOOL_TRACE"] = container_trace
+        injected.update(trace_settings)
     # Credential paths in a repository env file name host files. Mount them into a stable,
     # read-only container location and replace only the path value; never copy or persist the
     # credential contents in harness artifacts.
     mounted_credentials: set[str] = set()
+    held_targets: set[str] = set()
     for name, source, target in _runtime_credential_mounts(
-        service_environment, service_config
+        service_environment, service_config, source_roots=_source_roots(environment)
     ):
-        arguments.extend(("--volume", f"{source}:{target}:ro"))
+        arguments.extend(_credential_volume(source, target))
         injected[name] = target
         mounted_credentials.add(name)
+        held_targets.add(target)
     # Dockerfile/generated runtimes may not declare credential variables in their image or
     # generated Compose model. Provider-authorized file references are still mounted explicitly;
     # discovery controls the env name while the provider controls the source path.
@@ -2881,15 +3283,19 @@ def start_runtime(
         }
         - mounted_credentials
     ):
-        runtime_path = runtime_configuration_value(name).strip()
-        source = Path(runtime_path).expanduser() if runtime_path else None
+        runtime_path = _expand_path(runtime_configuration_value(name).strip())
+        source = (
+            Path(os.path.realpath(runtime_path)) if runtime_path is not None else None
+        )
         valid = source is not None and source.is_file()
         if name == "GOOGLE_APPLICATION_CREDENTIALS":
             valid = bool(source is not None and _valid_google_credentials(source))
         if not valid or source is None:
             raise ProvisionError(f"job-scoped credential file unavailable: {name}")
-        target = f"/run/harness-secrets/{name.lower()}"
-        arguments.extend(("--volume", f"{source.resolve()}:{target}:ro"))
+        target = _free_target(name, name.lower(), held_targets)
+        _mountable(name, source, target)
+        arguments.extend(_credential_volume(source, target))
+        held_targets.add(target)
         injected[name] = target
         mounted_credentials.add(name)
     google_path = injected.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
@@ -2905,14 +3311,21 @@ def start_runtime(
                 "hosted credential file path rejected; upload "
                 "GOOGLE_APPLICATION_CREDENTIALS through the credential-file control"
             )
-        google_source = Path(google_path).expanduser()
-        if not _valid_google_credentials(google_source):
+        google_given = _expand_path(google_path)
+        google_source = (
+            Path(os.path.realpath(google_given)) if google_given is not None else None
+        )
+        if google_given is None or not _valid_google_credentials(google_source):
             raise ProvisionError(
                 "GOOGLE_APPLICATION_CREDENTIALS for the generated runtime is not a valid "
                 "readable JSON credential file"
             )
-        google_target = f"/run/harness-secrets/{google_source.name}"
-        arguments.extend(("--volume", f"{google_source.resolve()}:{google_target}:ro"))
+        google_target = _free_target(
+            "GOOGLE_APPLICATION_CREDENTIALS", google_given.name, held_targets
+        )
+        _mountable("GOOGLE_APPLICATION_CREDENTIALS", google_source, google_target)
+        arguments.extend(_credential_volume(google_source, google_target))
+        held_targets.add(google_target)
         injected["GOOGLE_APPLICATION_CREDENTIALS"] = google_target
     # Compose does not consistently replace a service-declared environment value when ``run -e
     # NAME`` only inherits it from the client process. Pin ALK-owned, non-secret routing values
@@ -2946,15 +3359,31 @@ def start_runtime(
         for name, value in injected.items()
         if runtime_only.get(name) != value
     }
+    validated = _config(environment, process_overrides=process_overrides)
+    _validate_compose_security(
+        validated, source=_source_roots(environment), project=environment.project
+    )
     agent_settings = _agent_settings_override(environment, service)
     try:
+        if trace_volume:
+            _create_trace_exchange(trace_volume, Path(trace_destination).name)
         _run(
             environment,
             *arguments,
             timeout=900,
             process_overrides=process_overrides,
+            config_text=json.dumps(
+                {
+                    key: item
+                    for key, item in validated.items()
+                    if key not in _HARNESS_KEYS
+                }
+            ),
             extra_files=(str(agent_settings),) if agent_settings else (),
         )
+    except BaseException:
+        _discard_trace_exchange(trace_volume, container)
+        raise
     finally:
         if agent_settings is not None:
             _remove_job_directory(agent_settings.parent)
@@ -2996,11 +3425,13 @@ def start_runtime(
                 logs = _docker(
                     "logs", "--tail", "40", container, check=False, timeout=10
                 )
+                _discard_trace_exchange(trace_volume, container)
                 raise ProvisionError(
                     f"submitted runtime {service!r} exited during startup:\n{logs}"
                 )
         time.sleep(0.25)
     else:
+        _discard_trace_exchange(trace_volume, container)
         raise ProvisionError(
             f"submitted runtime {service!r} did not become ready within 60s"
         )
@@ -3073,8 +3504,9 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
     Docker resolves bind sources on the daemon host, not inside the runner container. A path
     such as ``/var/lib/alk-sandbox`` can therefore name a Docker volume in the runner while
     accidentally naming an unrelated host directory for ``docker run --volume``. Resolve bind
-    mounts to their host source; for named-volume runners, use a one-call exchange volume that is
-    copied back on cleanup so a submitted runtime cannot inspect artifacts from another job.
+    mounts to their host source; for named-volume runners, name a one-call exchange volume (created
+    later by ``_create_trace_exchange``) that is copied back on cleanup so a submitted runtime
+    cannot inspect artifacts from another job.
     """
     configured = os.environ.get("ALK_RUNNER_CONTAINER", "").strip()
     if not configured:
@@ -3090,14 +3522,15 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
         )
         or "[]"
     )
-    for mount in mounts:
-        destination = Path(str(mount.get("Destination") or ""))
-        if not destination.is_absolute():
-            continue
-        try:
-            relative = trace.parent.relative_to(destination)
-        except ValueError:
-            continue
+    covering = [
+        (Path(str(mount.get("Destination") or "")), mount)
+        for mount in mounts
+        if isinstance(mount, dict)
+        and str(mount.get("Destination") or "").startswith("/")
+        and _covers(str(Path(str(mount["Destination"]))), str(trace.parent))
+    ]
+    for destination, mount in sorted(covering, key=lambda item: -len(str(item[0])))[:1]:
+        relative = trace.parent.relative_to(destination)
         kind = str(mount.get("Type") or "")
         if kind == "volume" and mount.get("Name"):
             # ``docker compose run`` does not accept ``--mount`` and ``--volume`` cannot select
@@ -3105,36 +3538,88 @@ def _runtime_trace_mount(trace: Path) -> tuple[list[str], str]:
             # runtime writes there, then stop_runtime copies the one file back into the runner's
             # job volume before deleting the exchange volume.
             exchange = f"alk-trace-{uuid.uuid4().hex[:12]}"
-            _docker("volume", "create", exchange, timeout=30)
-            _docker(
-                "run",
-                "--rm",
-                "--volume",
-                f"{exchange}:/trace",
-                "--entrypoint",
-                "touch",
-                "docker:27-cli",
-                f"/trace/{trace.name}",
-                timeout=30,
-            )
-            _docker(
-                "run",
-                "--rm",
-                "--volume",
-                f"{exchange}:/trace",
-                "--entrypoint",
-                "chmod",
-                "docker:27-cli",
-                "0666",
-                f"/trace/{trace.name}",
-                timeout=30,
-            )
             return ["--volume", f"{exchange}:/run/harness-trace"], exchange
         if kind == "bind" and mount.get("Source"):
             source = Path(str(mount["Source"])) / relative
             return ["--volume", f"{source}:/run/harness-trace"], ""
-    # Local Docker execution has no outer runner mount to translate.
-    return ["--volume", f"{trace.parent}:/run/harness-trace"], ""
+    logger.info("tool trace not mounted: the runner's mounts do not place its folder")
+    return [], ""
+
+
+def _create_trace_exchange(exchange: str, trace_name: str) -> None:
+    """Create the exchange volume with the one trace file in it, writable by the runtime."""
+    _docker("volume", "create", exchange, timeout=30)
+    for command in (("touch",), ("chmod", "0666")):
+        _docker(
+            "run",
+            "--rm",
+            "--volume",
+            f"{exchange}:/trace",
+            "--entrypoint",
+            command[0],
+            "docker:27-cli",
+            *command[1:],
+            f"/trace/{trace_name}",
+            timeout=30,
+        )
+
+
+def _discard_trace_exchange(exchange: str, container: str) -> None:
+    """Remove a start's exchange volume after the start failed; the runtime container goes first,
+    as a volume in use cannot be removed."""
+    if exchange:
+        _docker("rm", "--force", container, check=False)
+        _docker("volume", "rm", exchange, check=False, timeout=30)
+
+
+def _runtime_trace_settings(
+    trace_path: Path,
+) -> tuple[list[str], str, dict[str, str], str]:
+    """The tool trace's mount, exchange volume name, variables and kept path for one runtime start;
+    all empty when the trace cannot be mounted. The exchange volume is created by the start, after
+    the checks, with ``_create_trace_exchange``."""
+    trace = trace_path.expanduser().resolve()
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    # The submitted runtime commonly runs as a non-root UID that is unrelated to the
+    # sandbox runner's UID. Mounting a root-owned result directory and asking that worker to
+    # create the trace file makes otherwise-successful tools fail with PermissionError in
+    # agents that trace synchronously. Pre-create only the job-owned file and make that file
+    # writable across the container boundary; the surrounding artifact tree stays private.
+    trace.touch(exist_ok=True)
+    trace.chmod(0o666)
+    # Mount only this scenario's result folder. Agents that support the generic harness trace
+    # seam write semantic/model-facing tool events here; agents that do not simply ignore the
+    # variable and the backend proxy remains the fallback evidence source.
+    arguments, volume = _runtime_trace_mount(trace)
+    if not arguments:
+        return [], "", {}, ""
+    container_trace = f"/run/harness-trace/{trace.name}"
+    # HARNESS_AGENT_TOOL_TRACE is the runtime-level contract. Keep the shorter historical
+    # name as a compatibility alias for submitted agents that already adopted it; both point
+    # at the same mounted file, so evidence is still collected exactly once.
+    settings = {
+        "HARNESS_AGENT_TOOL_TRACE": container_trace,
+        "HARNESS_TOOL_TRACE": container_trace,
+    }
+    return arguments, volume, settings, str(trace)
+
+
+def _credential_volume(source: Path | str, target: str) -> list[str]:
+    """A read-only bind of one credential file the harness mounts at runtime start. Where the
+    harness runs in a container, Docker reads the source on its own host, so the file's folder
+    must be shown at the same path there."""
+    folder = os.path.dirname(os.path.abspath(os.fspath(source)))
+    shown = _folders_shown_on_docker_host((folder,))
+    if shown is None:
+        raise ProvisionError(
+            "a credential file the harness mounts could not be placed: the runner container "
+            "could not be inspected (check ALK_RUNNER_CONTAINER)"
+        )
+    if not shown:
+        raise ProvisionError(
+            "a credential file the harness mounts is not at the same path on the Docker host"
+        )
+    return ["--volume", f"{source}:{target}:ro"]
 
 
 def _attach_runner_network(

@@ -33,24 +33,16 @@ class AgentLearningConfig:
     ) -> "AgentLearningConfig":
         source = environ or os.environ
         api_key = next(
-            (
-                source[name]
-                for name in API_KEY_ENV_NAMES
-                if source.get(name)
-            ),
+            (source[name] for name in API_KEY_ENV_NAMES if source.get(name)),
             None,
         )
         secret_key = next(
-            (
-                source[name]
-                for name in SECRET_KEY_ENV_NAMES
-                if source.get(name)
-            ),
+            (source[name] for name in SECRET_KEY_ENV_NAMES if source.get(name)),
             None,
         )
         return cls(
             api_key=api_key,
-            secret_key=secret_key or api_key,
+            secret_key=secret_key,
             api_url=source.get("FI_BASE_URL")
             or source.get("FUTURE_AGI_API_URL")
             or source.get("AGENT_LEARNING_API_URL")
@@ -86,7 +78,6 @@ def configure(
     updates = {}
     if api_key is not None:
         updates["api_key"] = api_key
-        updates.setdefault("secret_key", api_key)
     if secret_key is not None:
         updates["secret_key"] = secret_key
     if api_url is not None:
@@ -125,7 +116,7 @@ def _sync_env(config: AgentLearningConfig) -> None:
         os.environ["AGENT_LEARNING_API_KEY"] = config.api_key
         os.environ["FUTURE_AGI_API_KEY"] = config.api_key
         os.environ["FI_API_KEY"] = config.api_key
-    secret_key = config.secret_key or config.api_key
+    secret_key = config.secret_key
     if secret_key:
         os.environ["AGENT_LEARNING_SECRET_KEY"] = secret_key
         os.environ["FUTURE_AGI_SECRET_KEY"] = secret_key

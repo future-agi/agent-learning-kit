@@ -242,6 +242,13 @@ class AttachedServers:
             else:
                 raise
 
+    def is_sql_query(self, name: str) -> bool:
+        """Whether ``name`` is the ``query`` tool of an attached built-in ``sql`` server."""
+        return any(
+            server.server == "sql" and name == f"{server.id}__query"
+            for server in self._servers
+        )
+
     def call(self, name: str, arguments: dict[str, Any]) -> Any:
         self.start()
         assert self._loop is not None
@@ -488,6 +495,20 @@ class WorldTools:
         self, connection: psycopg.Connection, tool: str, arguments: dict[str, Any]
     ) -> Any:
         if self.attached is not None and tool in self.attached.names:
+            if (
+                isinstance(connection, psycopg.Connection)
+                and self.attached.is_sql_query(tool)
+                and isinstance(arguments.get("sql"), str)
+            ):
+                from fi.alk.harness.mcp_servers import READER_ROLE
+                from fi.alk.harness.mcp_servers.sql import query_on_connection
+
+                try:
+                    return query_on_connection(
+                        connection, arguments["sql"], reader_role=READER_ROLE
+                    )
+                except Exception as exc:  # noqa: BLE001 - attached SQL failures are faults
+                    raise RuntimeError(str(exc) or f"{tool} failed") from exc
             return self.attached.call(tool, arguments)
         source, code = self.handlers[tool]
         if (mode := isolation_mode()) is not None:

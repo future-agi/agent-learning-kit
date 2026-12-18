@@ -44,6 +44,7 @@ MAX_WEBSITE_MAX_STATES = 50
 MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
 _E164_PHONE = re.compile(r"^\+[1-9]\d{6,14}$")
 _WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_BROWSER_CREDENTIAL_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
 _PLATFORM_BROWSER_PROVIDER_KEYS: dict[str, frozenset[str]] = {
     "browserbase": frozenset({"ALK_BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"}),
     "steel": frozenset({"ALK_STEEL_API_KEY", "STEEL_API_KEY"}),
@@ -1061,6 +1062,21 @@ class HarnessJob(BaseModel):
                 raise ValueError("hosted_parallelism_exceeds_cpu")
             if self.artifacts.level is ArtifactLevel.LOCAL_ONLY:
                 raise ValueError("local_only_not_hosted")
+            raw_rb = (
+                self.metadata.get("remote_browser")
+                if isinstance(self.metadata, dict)
+                else getattr(self.metadata, "remote_browser", None)
+            )
+            rb = (
+                raw_rb
+                if isinstance(raw_rb, RemoteBrowserMetadata)
+                else RemoteBrowserMetadata.model_validate(raw_rb)
+                if isinstance(raw_rb, dict)
+                else None
+            )
+            rb_provider = rb.provider.strip().lower() if rb is not None else ""
+            rb_alias = (rb.credential_alias or "").strip() if rb is not None else ""
+            rb_allowed_platform_keys = _PLATFORM_BROWSER_PROVIDER_KEYS.get(rb_provider)
             for alias, reference in self.agent.secret_refs.items():
                 if reference.purpose not in {
                     "target_provider",
@@ -1085,55 +1101,50 @@ class HarnessJob(BaseModel):
                     reference.purpose == "browser_provider"
                     and reference.manager == "platform-config"
                     and reference.key not in _ALL_PLATFORM_BROWSER_PROVIDER_KEYS
+                    and not (rb is not None and alias == rb_alias)
                 ):
                     raise ValueError(
                         f"hosted_browser_provider_platform_key_mismatch: {alias}"
                     )
-            raw_rb = (
-                self.metadata.get("remote_browser")
-                if isinstance(self.metadata, dict)
-                else getattr(self.metadata, "remote_browser", None)
-            )
-            if raw_rb is not None:
-                rb = (
-                    raw_rb
-                    if isinstance(raw_rb, RemoteBrowserMetadata)
-                    else RemoteBrowserMetadata.model_validate(raw_rb)
-                    if isinstance(raw_rb, dict)
-                    else None
-                )
-                if rb is not None:
-                    rb_provider = rb.provider.strip().lower()
-                    if rb.credential_alias:
-                        cred_ref = self.agent.secret_refs.get(rb.credential_alias)
-                        if (
-                            cred_ref is not None
-                            and cred_ref.manager == "platform-config"
-                        ):
-                            allowed_keys = _PLATFORM_BROWSER_PROVIDER_KEYS.get(
-                                rb_provider
-                            )
-                            if allowed_keys is None:
-                                raise ValueError(
-                                    f"hosted_browser_provider_platform_key_forbidden: {rb_provider}"
-                                )
-                            if rb.endpoint is not None:
-                                raise ValueError(
-                                    f"hosted_browser_provider_custom_endpoint_forbidden: {rb_provider}"
-                                )
-                            if cred_ref.key not in allowed_keys:
-                                raise ValueError(
-                                    f"hosted_browser_provider_platform_key_mismatch: {rb.credential_alias}"
-                                )
-                    if rb.proxy is not None and rb.proxy.url_alias:
-                        proxy_ref = self.agent.secret_refs.get(rb.proxy.url_alias)
-                        if (
-                            proxy_ref is not None
-                            and proxy_ref.manager == "platform-config"
-                        ):
+            if rb is not None:
+                if rb_alias:
+                    cred_ref = self.agent.secret_refs.get(rb_alias)
+                    if (
+                        cred_ref is not None
+                        and cred_ref.manager == "platform-config"
+                    ):
+                        if rb_allowed_platform_keys is None:
                             raise ValueError(
-                                f"hosted_browser_proxy_platform_key_forbidden: {rb.proxy.url_alias}"
+                                f"hosted_browser_provider_platform_key_forbidden: {rb_provider}"
                             )
+                        if rb.endpoint is not None:
+                            raise ValueError(
+                                f"hosted_browser_provider_custom_endpoint_forbidden: {rb_provider}"
+                            )
+                        is_canonical_match = (
+                            cred_ref.key in rb_allowed_platform_keys
+                        )
+                        is_declared_alias_match = (
+                            cred_ref.key == rb_alias
+                            and cred_ref.key
+                            not in _ALL_PLATFORM_BROWSER_PROVIDER_KEYS
+                            and bool(
+                                _BROWSER_CREDENTIAL_ENV_NAME.fullmatch(cred_ref.key)
+                            )
+                        )
+                        if not (is_canonical_match or is_declared_alias_match):
+                            raise ValueError(
+                                f"hosted_browser_provider_platform_key_mismatch: {rb.credential_alias}"
+                            )
+                if rb.proxy is not None and rb.proxy.url_alias:
+                    proxy_ref = self.agent.secret_refs.get(rb.proxy.url_alias)
+                    if (
+                        proxy_ref is not None
+                        and proxy_ref.manager == "platform-config"
+                    ):
+                        raise ValueError(
+                            f"hosted_browser_proxy_platform_key_forbidden: {rb.proxy.url_alias}"
+                        )
             if (
                 self.source.kind is SourceKind.WEBSITE
                 and self.source.website is not None
@@ -1194,6 +1205,60 @@ class FailureDomain(str, Enum):
     ARTIFACT = "artifact"
     PLATFORM_SYNC = "platform_sync"
     TRAINER = "trainer"
+
+
+FAILURE_CODE_DOMAIN: dict[str, FailureDomain] = {
+    "setup_crashed": FailureDomain.SIMULATOR,
+    "setup_timeout": FailureDomain.SIMULATOR,
+    "ready_timeout": FailureDomain.SIMULATOR,
+    "check_timeout": FailureDomain.SIMULATOR,
+    "ready_not_ready": FailureDomain.SIMULATOR,
+    "ready_broken": FailureDomain.SIMULATOR,
+    "check_broken": FailureDomain.SIMULATOR,
+    "judge_undecided": FailureDomain.SIMULATOR,
+    "caller_off_script": FailureDomain.SIMULATOR,
+    "duplicate_commit": FailureDomain.AGENT,
+    "evidence_unmeasured": FailureDomain.SIMULATOR,
+    "evidence_missing": FailureDomain.SIMULATOR,
+    "actor_missing": FailureDomain.SIMULATOR,
+    # The scenario relies on worker limits the environment's sealed world door cannot hold; rebuilding it fixes that.
+    "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
+    # The scenario fixes a date the run's date has passed: no agent can pass it, so it is held, never graded.
+    "scenario_dates_passed": FailureDomain.SIMULATOR,
+    "world_usage": FailureDomain.SIMULATOR,
+    "world_unavailable": FailureDomain.ENVIRONMENT,
+    "site_reset_failed": FailureDomain.ENVIRONMENT,
+    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text,
+    # so another attempt would end the same way (never retried: _NOT_RUN_AGAIN).
+    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
+    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
+    "vapi_target_id_unavailable": FailureDomain.ENVIRONMENT,
+    "state_too_large": FailureDomain.SIMULATOR,
+    "call_failed": FailureDomain.INFRASTRUCTURE,
+    # C3 §4.5 step 4: the engine's dispatch-ack ladder exhausting at +60s. Domain infrastructure,
+    # like `call_failed`, so it retries once on a fresh world (run-178's post-recovery deliveries
+    # give a retry genuine success probability); classified scenario-errored, never world
+    # retirement (C3 §7 decision 2).
+    "voice_dispatch_unacknowledged": FailureDomain.INFRASTRUCTURE,
+    "target_agent_failed": FailureDomain.AGENT,
+    "policy_bypassed": FailureDomain.AGENT,
+    "trainer_policy_unreachable": FailureDomain.TRAINER,
+    "target_agent_stalled": FailureDomain.AGENT,
+    "target_agent_tool_failed": FailureDomain.AGENT,
+    "egress_blocked": FailureDomain.AGENT,
+    "target_auth_failed": FailureDomain.AGENT,
+    "target_timeout": FailureDomain.AGENT,
+    "target_protocol_error": FailureDomain.AGENT,
+    "policy_protocol_error": FailureDomain.AGENT,
+    "simulator_stalled": FailureDomain.SIMULATOR,
+    "driver_crashed": FailureDomain.SIMULATOR,
+    # The person stopped the run: never retried, never scored, never infrastructure.
+    "user_canceled": FailureDomain.PLATFORM_SYNC,
+    "usage_exhausted": FailureDomain.PLATFORM_SYNC,
+    "usage_check_failed": FailureDomain.PLATFORM_SYNC,
+    "world_pool_exhausted": FailureDomain.INFRASTRUCTURE,
+}
 
 
 class FailureCause(str, Enum):

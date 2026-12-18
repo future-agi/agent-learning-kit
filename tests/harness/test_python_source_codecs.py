@@ -862,7 +862,7 @@ def test_a_tracing_import_in_a_file_the_parser_ends_early_is_found_by_its_lines(
             _UTF7 + b"import +AHQ-raceai_openai\n",
             detect_instrumentation,
             "traceai",
-            "none",
+            "unknown",
             id="instrumentation",
         ),
     ],

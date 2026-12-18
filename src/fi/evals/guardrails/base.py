@@ -205,6 +205,7 @@ class Guardrails:
             SecretsScanner,
             MaliciousURLScanner,
             InvisibleCharScanner,
+            EncodedPayloadScanner,
             LanguageScanner,
             TopicRestrictionScanner,
             RegexScanner,
@@ -237,6 +238,13 @@ class Guardrails:
 
         if scanner_config.invisible_chars:
             scanners.append(InvisibleCharScanner())
+
+        if scanner_config.encoded_payload:
+            scanners.append(
+                EncodedPayloadScanner(
+                    threshold=scanner_config.encoded_payload_threshold
+                )
+            )
 
         if scanner_config.language:
             scanners.append(LanguageScanner(

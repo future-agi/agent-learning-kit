@@ -29,7 +29,7 @@ export interface FactoryConfig {
  * ```typescript
  * // Create from string spec
  * const llm1 = LLMFactory.fromString('openai/gpt-4o');
- * const llm2 = LLMFactory.fromString('anthropic/claude-3-5-sonnet-20241022');
+ * const llm2 = LLMFactory.fromString('anthropic/claude-sonnet-5-5');
  * const llm3 = LLMFactory.fromString('ollama/llama3.2');
  *
  * // Create with explicit config

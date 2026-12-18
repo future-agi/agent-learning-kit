@@ -235,6 +235,9 @@ _REQUIRES_PYTHON_PATTERNS = (
     re.compile(
         r"""(?i:requires\s+a\s+different\s+Python:[^\n]*?not\s+in)\s*['"`]([^'"`\n]+)['"`]"""
     ),
+    re.compile(
+        r"""(?i:no\s+interpreter\s+found\s+for\s+Python)\s+['"`]?([<>=!~,\s0-9.*]+)['"`]?"""
+    ),
 )
 _BARE_PYTHON_VERSION_RE = re.compile(r"^(\d+\.\d+)(?:\.\d+)?$")
 

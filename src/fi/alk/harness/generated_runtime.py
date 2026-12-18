@@ -541,13 +541,20 @@ def _native_python_minor(
     project: SpecifierSet,
     supported: Callable[[str], bool],
 ) -> str:
-    """Substitute an unprovisioned minor with a preinstalled native Python when admitted."""
+    """Normalize exact native patch pins to their shipped minor and substitute
+    unprovisioned minors with a preinstalled native Python when admitted."""
     from packaging.version import Version
 
-    if (
-        not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared)
-        or ".".join(declared.split(".")[:2]) in _NATIVE_PYTHONS
-    ):
+    if not re.fullmatch(r"3\.\d+(?:\.\d+)?", declared):
+        return declared
+    minor = ".".join(declared.split(".")[:2])
+    if minor in _NATIVE_PYTHONS:
+        if (
+            declared.count(".") >= 2
+            and Version(declared) in project
+            and supported(minor)
+        ):
+            return minor
         return declared
     minor_allowed = (
         Version(declared) in project
@@ -624,7 +631,7 @@ def _python_language_version(
         else:
             specifier = SpecifierSet(declared)
             candidates = (
-                (*_NATIVE_PYTHONS, "3.10", "3.9")
+                _NATIVE_PYTHONS
                 if interpreter_selector
                 else ("3.12", "3.13", "3.11", "3.10", "3.14", "3.9")
             )
@@ -744,7 +751,7 @@ def _python_install(
             ],
             extras,
         )
-    if root.joinpath("pyproject.toml").is_file():
+    if _pyproject_is_installable(root / "pyproject.toml"):
         target = ".[" + ",".join(extras) + "]" if extras else "."
         return (
             "pyproject.toml",
@@ -752,12 +759,22 @@ def _python_install(
             ["RUN " + shlex.join(["pip", "install", "--no-cache-dir", target])],
             extras,
         )
-    if root.joinpath("setup.py").is_file():
+    if root.joinpath("setup.py").is_file() or root.joinpath("setup.cfg").is_file():
+        manifest = "setup.py" if root.joinpath("setup.py").is_file() else "setup.cfg"
         return (
-            "setup.py",
+            manifest,
             "pip-setup-project-unlocked",
             ["RUN pip install --no-cache-dir ."],
             [],
+        )
+    if root.joinpath("Pipfile").is_file() or root.joinpath("Pipfile.lock").is_file():
+        manifest = "Pipfile" if root.joinpath("Pipfile").is_file() else "Pipfile.lock"
+        raise GeneratedRuntimeError(
+            f"generated_runtime_python_dependencies_unsupported: {manifest} is not supported",
+            reason=FailureReason(
+                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                owner=RepairOwner.UNSUPPORTED,
+            ),
         )
     raise GeneratedRuntimeError("generated_runtime_python_dependencies_unsupported")
 
@@ -775,6 +792,35 @@ def _pyproject_document(path: Path) -> dict[str, Any]:
     else:
         value = _toml_document_py310(path)
     return value if isinstance(value, dict) else {}
+
+
+def _pyproject_supports_uv_sync(path: Path) -> bool:
+    doc = _pyproject_document(path)
+    if not doc:
+        return False
+    if isinstance(doc.get("project"), dict):
+        return True
+    tool = doc.get("tool")
+    if isinstance(tool, dict):
+        uv_cfg = tool.get("uv")
+        if isinstance(uv_cfg, dict) and "workspace" in uv_cfg:
+            return True
+    return False
+
+
+def _pyproject_is_poetry_only(path: Path) -> bool:
+    doc = _pyproject_document(path)
+    if not doc or isinstance(doc.get("project"), dict):
+        return False
+    tool = doc.get("tool")
+    return isinstance(tool, dict) and isinstance(tool.get("poetry"), dict)
+
+
+def _pyproject_is_installable(path: Path) -> bool:
+    if _pyproject_supports_uv_sync(path) or _pyproject_is_poetry_only(path):
+        return True
+    doc = _pyproject_document(path)
+    return isinstance(doc.get("build-system"), dict)
 
 
 def _toml_document_py310(path: Path) -> Any:
@@ -2068,7 +2114,12 @@ def _copy_sanitized_context(
         nonlocal count, total
         if _sensitive_file(relative, path):
             return
-        info = path.stat()
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative.as_posix()}"
+            ) from exc
         if not stat.S_ISREG(info.st_mode):
             raise GeneratedRuntimeError(
                 f"generated_runtime_file_type_unsupported: {relative.as_posix()}"
@@ -2086,9 +2137,18 @@ def _copy_sanitized_context(
         except ValueError:
             rejected_files.append(relative.as_posix())
             return
+        except OSError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative.as_posix()}"
+            ) from exc
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target, follow_symlinks=True)
+        try:
+            shutil.copy2(path, target, follow_symlinks=True)
+        except PermissionError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative.as_posix()}"
+            ) from exc
 
     def copy_directory(
         directory: Path, relative_directory: Path, ancestors: frozenset[Path]
@@ -2105,17 +2165,27 @@ def _copy_sanitized_context(
                 f"generated_runtime_symlink_cycle: {relative_directory.as_posix()}"
             )
         next_ancestors = ancestors | {resolved_directory}
-        for path in sorted(directory.iterdir(), key=lambda item: item.name):
+        try:
+            entries = sorted(directory.iterdir(), key=lambda item: item.name)
+        except OSError as exc:
+            raise GeneratedRuntimeError(
+                f"generated_runtime_file_unreadable: {relative_directory.as_posix() or '.'}"
+            ) from exc
+        for path in entries:
             relative = relative_directory / path.name
             if _context_path_excluded(relative, exclusions):
                 continue
-            if path.name in _IGNORED_DIRECTORIES and path.is_dir():
+            if (
+                path.name in _IGNORED_DIRECTORIES
+                and not path.is_symlink()
+                and path.is_dir()
+            ):
                 continue
             if path.is_symlink():
                 try:
                     resolved = path.resolve(strict=True)
                     resolved.relative_to(source)
-                except (OSError, ValueError) as exc:
+                except (OSError, RuntimeError, ValueError) as exc:
                     raise GeneratedRuntimeError(
                         f"generated_runtime_symlink_forbidden: {relative.as_posix()}"
                     ) from exc

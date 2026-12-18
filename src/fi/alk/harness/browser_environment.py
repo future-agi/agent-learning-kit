@@ -42,7 +42,7 @@ from .egress_proxy import (
     is_forbidden_ip,
     is_numeric_ipv4_host,
 )
-from .job import FailureDomain, HarnessFailure, HarnessStage
+from .job import CUA_ENDPOINT, FailureDomain, HarnessFailure, HarnessStage, SourceKind
 from .releases import ReleaseError, validate_site_host
 from .url_gym.determinism import (
     DEFAULT_LOCALE,
@@ -1164,6 +1164,24 @@ def desktop_config(metadata: Mapping[str, Any] | None) -> DesktopConfig:
         app=app_val,  # type: ignore[arg-type]
         design_width=raw_dw,
         design_height=raw_dh,
+    )
+
+
+def remote_cua_surface(job: Any) -> Literal["browser", "desktop"] | None:
+    """The surface a remote ``cua_endpoint`` agent drives, or ``None`` for every other agent."""
+    if job is None:
+        return None
+    source = getattr(job, "source", None)
+    agent = getattr(job, "agent", None)
+    if (
+        getattr(source, "kind", None) is not SourceKind.REMOTE
+        or str(getattr(agent, "connector", "") or "").strip().lower() != CUA_ENDPOINT
+    ):
+        return None
+    return (
+        "desktop"
+        if desktop_config(getattr(job, "metadata", None)).enabled
+        else "browser"
     )
 
 

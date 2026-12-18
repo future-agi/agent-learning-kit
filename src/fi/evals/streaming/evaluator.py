@@ -444,9 +444,9 @@ class StreamingEvaluator:
             ):
                 return False
 
-        if self.config.stop_on_first_failure and any(
-            not chunk.all_passed for chunk in self._chunk_results
-        ):
+        # Any failed chunk fails the overall stream verdict even if later
+        # chunks lift the average score past the threshold.
+        if any(not chunk.all_passed for chunk in self._chunk_results):
             return False
 
         # A pass needs evidence: at least one check, at least one evaluated
