@@ -751,7 +751,7 @@ def _python_install(
             ],
             extras,
         )
-    if root.joinpath("pyproject.toml").is_file():
+    if _pyproject_is_installable(root / "pyproject.toml"):
         target = ".[" + ",".join(extras) + "]" if extras else "."
         return (
             "pyproject.toml",
@@ -759,12 +759,22 @@ def _python_install(
             ["RUN " + shlex.join(["pip", "install", "--no-cache-dir", target])],
             extras,
         )
-    if root.joinpath("setup.py").is_file():
+    if root.joinpath("setup.py").is_file() or root.joinpath("setup.cfg").is_file():
+        manifest = "setup.py" if root.joinpath("setup.py").is_file() else "setup.cfg"
         return (
-            "setup.py",
+            manifest,
             "pip-setup-project-unlocked",
             ["RUN pip install --no-cache-dir ."],
             [],
+        )
+    if root.joinpath("Pipfile").is_file() or root.joinpath("Pipfile.lock").is_file():
+        manifest = "Pipfile" if root.joinpath("Pipfile").is_file() else "Pipfile.lock"
+        raise GeneratedRuntimeError(
+            f"generated_runtime_python_dependencies_unsupported: {manifest} is not supported",
+            reason=FailureReason(
+                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                owner=RepairOwner.UNSUPPORTED,
+            ),
         )
     raise GeneratedRuntimeError("generated_runtime_python_dependencies_unsupported")
 
@@ -782,6 +792,35 @@ def _pyproject_document(path: Path) -> dict[str, Any]:
     else:
         value = _toml_document_py310(path)
     return value if isinstance(value, dict) else {}
+
+
+def _pyproject_supports_uv_sync(path: Path) -> bool:
+    doc = _pyproject_document(path)
+    if not doc:
+        return False
+    if isinstance(doc.get("project"), dict):
+        return True
+    tool = doc.get("tool")
+    if isinstance(tool, dict):
+        uv_cfg = tool.get("uv")
+        if isinstance(uv_cfg, dict) and "workspace" in uv_cfg:
+            return True
+    return False
+
+
+def _pyproject_is_poetry_only(path: Path) -> bool:
+    doc = _pyproject_document(path)
+    if not doc or isinstance(doc.get("project"), dict):
+        return False
+    tool = doc.get("tool")
+    return isinstance(tool, dict) and isinstance(tool.get("poetry"), dict)
+
+
+def _pyproject_is_installable(path: Path) -> bool:
+    if _pyproject_supports_uv_sync(path) or _pyproject_is_poetry_only(path):
+        return True
+    doc = _pyproject_document(path)
+    return isinstance(doc.get("build-system"), dict)
 
 
 def _toml_document_py310(path: Path) -> Any:

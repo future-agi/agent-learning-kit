@@ -120,6 +120,8 @@ from .generated_runtime import (
     python_requirements_root,
     python_workspace_root,
     _pyproject_document,
+    _pyproject_is_installable,
+    _pyproject_supports_uv_sync,
     select_python_requirements,
     supplemental_requirements_command,
     validate_local_install_extras,
@@ -1702,6 +1704,34 @@ def _compose_command(value: Any) -> list[str] | None:
     raise BundleAuthorError("compose_command_invalid")
 
 
+def _poetry_root_is_installable(root: Path) -> bool:
+    doc = _pyproject_document(root / "pyproject.toml")
+    tool = doc.get("tool")
+    poetry_cfg = tool.get("poetry") if isinstance(tool, dict) else None
+    if not isinstance(poetry_cfg, dict):
+        return False
+    if poetry_cfg.get("package-mode") is False:
+        return False
+    packages = poetry_cfg.get("packages")
+    if isinstance(packages, list) and bool(packages):
+        return True
+    raw_name = poetry_cfg.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return False
+    normalized = re.sub(r"[-.\s]+", "_", raw_name.strip()).lower()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", normalized):
+        return False
+    return any(
+        candidate.exists()
+        for candidate in (
+            root / normalized,
+            root / f"{normalized}.py",
+            root / "src" / normalized,
+            root / "src" / f"{normalized}.py",
+        )
+    )
+
+
 def _plan_python(
     source: Path,
     *,
@@ -1754,7 +1784,7 @@ def _plan_python(
     context = root
     if (
         root == component
-        and not (root / "pyproject.toml").is_file()
+        and not _pyproject_is_installable(root / "pyproject.toml")
         and (root / "requirements.txt").is_file()
     ):
         try:
@@ -1817,7 +1847,68 @@ def _plan_python(
         requirements = tuple((member / path).as_posix() for path in requirements)
     except GeneratedRuntimeError as exc:
         raise BundleAuthorError(str(exc), reason=exc.reason) from exc
-    if (root / "pyproject.toml").is_file():
+    if (
+        (root / "poetry.lock").is_file()
+        and (root / "pyproject.toml").is_file()
+        and not (root / "uv.lock").is_file()
+    ):
+        commands = [
+            ["uv", "--no-config", "venv", "--allow-existing", "--python", python, ".venv"],
+            [
+                "uvx",
+                "--no-config",
+                "--from",
+                "poetry==2.1.3",
+                "--with",
+                "poetry-plugin-export==1.9.0",
+                "poetry",
+                "export",
+                "--only",
+                "main",
+                "--without-hashes",
+                *(["--extras", " ".join(effective_extras)] if effective_extras else []),
+                "-f",
+                "requirements.txt",
+                "-o",
+                ".alk-runtime/poetry-requirements.txt",
+            ],
+            [
+                "uv",
+                "--no-config",
+                "pip",
+                "install",
+                "--no-cache",
+                "--python",
+                ".venv/bin/python",
+                "-r",
+                ".alk-runtime/poetry-requirements.txt",
+            ],
+        ]
+        if _poetry_root_is_installable(root):
+            commands.append(
+                [
+                    "uv",
+                    "--no-config",
+                    "pip",
+                    "install",
+                    "--no-cache",
+                    "--no-deps",
+                    "--python",
+                    ".venv/bin/python",
+                    ".",
+                ]
+            )
+        if component != root:
+            commands.append(
+                [
+                    "ln",
+                    "-s",
+                    "../" * len(member.parts) + ".venv",
+                    (member / ".venv").as_posix(),
+                ]
+            )
+        run = [".venv/bin/python", *([entry] if entry is not None else [])]
+    elif _pyproject_supports_uv_sync(root / "pyproject.toml"):
         arguments = selection.uv_arguments
         if component != root and not selection.all_packages:
             package = (
@@ -1902,7 +1993,7 @@ def _plan_python(
                 "requirements.txt",
             ],
         ]
-        if (root / "setup.py").is_file():
+        if (root / "setup.py").is_file() or (root / "setup.cfg").is_file():
             commands.append(
                 [
                     *(["uv", "pip"] if version else [".venv/bin/python", "-m", "pip"]),
@@ -1913,7 +2004,11 @@ def _plan_python(
                 ]
             )
         run = [".venv/bin/python", *([entry] if entry is not None else [])]
-    elif (root / "setup.py").is_file():
+    elif (
+        (root / "setup.py").is_file()
+        or (root / "setup.cfg").is_file()
+        or _pyproject_is_installable(root / "pyproject.toml")
+    ):
         commands = [
             ["uv", "venv", "--python", python, ".venv"]
             if version
@@ -1927,12 +2022,25 @@ def _plan_python(
             ],
         ]
         run = [".venv/bin/python", *([entry] if entry is not None else [])]
+    elif not requirements and (
+        (root / "Pipfile").is_file() or (root / "Pipfile.lock").is_file()
+    ):
+        manifest = "Pipfile" if (root / "Pipfile").is_file() else "Pipfile.lock"
+        raise BundleAuthorError(
+            f"python_dependency_manifest_unsupported: {name} declares dependencies with {manifest}, "
+            "which is not supported; export a requirements.txt or PEP 621 pyproject.toml",
+            reason=FailureReason(
+                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                owner=RepairOwner.UNSUPPORTED,
+            ),
+        )
     else:
-        commands = [["uv", "venv", "--python", python, ".venv"]] if version else []
-        run = [
-            ".venv/bin/python" if version else python,
-            *([entry] if entry is not None else []),
+        commands = [
+            ["uv", "venv", "--python", python, ".venv"]
+            if version
+            else [python, "-m", "venv", ".venv"]
         ]
+        run = [".venv/bin/python", *([entry] if entry is not None else [])]
     if requirements:
         if not commands:
             commands.append([python, "-m", "venv", ".venv"])
