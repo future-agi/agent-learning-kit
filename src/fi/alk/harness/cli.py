@@ -1229,12 +1229,13 @@ async def _auto(args: argparse.Namespace) -> int:
     from .job import SourceKind
     from .runtime import RuntimeProviderError, resolve_runtime_provider
 
-    selected_runtime_provider = getattr(args, "runtime_provider", None)
-    try:
-        resolve_runtime_provider(selected_runtime_provider)
-    except RuntimeProviderError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+    if not getattr(args, "_runtime_provider_resolved", False):
+        selected_runtime_provider = getattr(args, "runtime_provider", None)
+        try:
+            resolve_runtime_provider(selected_runtime_provider)
+        except RuntimeProviderError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     existing_job = getattr(args, "job", None)
     is_website_job = (

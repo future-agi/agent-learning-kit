@@ -158,7 +158,9 @@ class HarnessExecutor:
             if runtime_provider is not None
             else self._runtime_provider
         )
-        _, resolved_provider = resolve_runtime_provider(chosen_provider)
+        resolved_provider_name, resolved_provider = resolve_runtime_provider(
+            chosen_provider
+        )
 
         output = output.expanduser().resolve()
         source = source.expanduser().resolve()
@@ -223,6 +225,8 @@ class HarnessExecutor:
             # fail merely because they do not expose a handwritten HTTP endpoint.
             authoring_only=job.metadata.get("generic_harness_v1") is True,
             runtime_readiness=check_local_runtime_readiness,
+            runtime_provider=resolved_provider or resolved_provider_name,
+            _runtime_provider_resolved=True,
         )
         from .authoring_runtime_validation import RuntimeValidationError
 
@@ -242,12 +246,16 @@ class HarnessExecutor:
                 run_local_certified,
             )
 
+            certified_kwargs: dict[str, object] = {
+                "source": source,
+                "authoring": output,
+            }
+            if resolved_provider is not None:
+                certified_kwargs["runtime_provider"] = resolved_provider
             try:
                 status, completed_scenarios = await run_local_certified(
                     job,
-                    source=source,
-                    authoring=output,
-                    runtime_provider=resolved_provider,
+                    **certified_kwargs,
                 )
             except RuntimeValidationError as exc:
                 generic_failure = _runtime_validation_failure(exc)
