@@ -843,9 +843,13 @@ class GeneratedWorld(EnvironmentAdapter):
                         for path in import_paths(str(source), self.source_subfolder)
                     ]
             with mountable_source(source) as root:
-                return run_handler(
-                    self.handlers[name], name, args, db, mode=mode, source_root=root, paths=paths
-                )
+                try:
+                    return run_handler(
+                        self.handlers[name], name, args, db, mode=mode, source_root=root, paths=paths
+                    )
+                finally:
+                    if root:
+                        self.state_object = db.state
         if self._source_child is not None:
             try:
                 return self._source_child.run(self.handlers[name], name, args, db)

@@ -509,22 +509,33 @@ def run_handler(
     try:
         call: dict[str, Any] = {"source": source, "name": name, "args": encode(arguments)}
         if source_root:
-            call["import_paths"] = paths
+            call["import_paths"] = paths or []
+            call["session"] = encode(db.session)
+            if db.state is not None:
+                call["state"] = encode(db.state)
         child.send({"call": call})
         while True:
             message = child.receive(deadline)
             if "db" in message:
                 child.send(_answer(db, message["db"]))
-            elif "result" in message:
+                continue
+            if "result" not in message and "raised" not in message:
+                raise HandlerHostError("the isolated handler sent a malformed message")
+            if source_root and "session" in message:
+                session = decode(message["session"])
+                if not isinstance(session, dict):
+                    raise HandlerHostError("the isolated handler sent a malformed session")
+                db.session.clear()
+                db.session.update(session)
+            if "state" in call and "state" in message:
+                db.state = decode(message["state"])
+            if "result" in message:
                 value = decode(message["result"])
                 trusted = True
                 return value
-            elif "raised" in message:
-                raised = _rebuild(message["raised"])
-                trusted = True
-                raise raised
-            else:
-                raise HandlerHostError("the isolated handler sent a malformed message")
+            raised = _rebuild(message["raised"])
+            trusted = True
+            raise raised
     finally:
         if trusted and not source_root:
             _put_back(child)

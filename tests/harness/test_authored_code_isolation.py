@@ -310,6 +310,73 @@ def test_offline_proofs_isolate_restored_worlds(monkeypatch, tmp_path, scenario_
     assert seen == [True]
 
 
+@pytest.fixture
+def proof_world(monkeypatch, tmp_path, scenario_launcher):
+    from fi.alk.harness.grounding import SOURCE_ROOT_ENV
+
+    monkeypatch.setenv(SOURCE_ROOT_ENV, str(tmp_path))
+    (tmp_path / "agent_tools.py").write_text(
+        "def increment(state):\n"
+        "    state['count'] += 1\n"
+        "    return state['count']\n"
+        "def adk(tool_context):\n"
+        "    return increment(tool_context.state)\n"
+        "def livekit(ctx):\n"
+        "    ctx.userdata.count = getattr(ctx.userdata, 'count', 0) + 1\n"
+        "    return ctx.userdata.count\n"
+        "livekit.__livekit_tool_info = True\n"
+    )
+    with handler_host.proving_bundle():
+        world = GeneratedWorld()
+        try:
+            world.reach(str(tmp_path))
+            world.handlers = {
+                name: (
+                    f"from agent_tools import {name}\n"
+                    "from fi.alk.harness.world.runtime import call_agent_tool\n"
+                    "def handle(args, db):\n"
+                    f"    return call_agent_tool({name}, args, db, state={name == 'increment'})\n"
+                )
+                for name in ("increment", "adk", "livekit")
+            }
+            yield world
+        finally:
+            world.close()
+
+
+def test_proof_passes_and_adopts_agent_state(proof_world):
+    proof_world.state_object = {"count": 4}
+    assert proof_world.call("increment", {}).result == 5
+    assert proof_world.state_object == {"count": 5}
+
+
+def test_proof_keeps_changes_before_a_source_tool_refuses(proof_world):
+    proof_world.state_object = {}
+    proof_world.handlers["refuse"] = (
+        "def handle(args, db):\n"
+        "    db.state['locked'] = True\n"
+        "    db.session['attempts'] = 1\n"
+        "    raise ToolError('locked')\n"
+    )
+    assert proof_world.call("refuse", {}).refused
+    assert proof_world.state_object == {"locked": True}
+    assert proof_world.session == {"attempts": 1}
+
+
+def test_proof_keeps_adk_tool_context_across_calls(proof_world):
+    proof_world.session["count"] = 0
+    assert proof_world.call("adk", {}).result == 1
+    assert proof_world.call("adk", {}).result == 2
+
+
+def test_proof_keeps_livekit_userdata_across_calls(proof_world):
+    from fi.alk.harness.world.handler_child import _AGENT_KEY
+
+    assert proof_world.call("livekit", {}).result == 1
+    assert isinstance(proof_world.session[_AGENT_KEY], bytes)
+    assert proof_world.call("livekit", {}).result == 2
+
+
 @pytest.mark.parametrize("setting", ["process", "in-process"])
 def test_hosted_code_cannot_opt_out_of_the_namespace(monkeypatch, setting) -> None:
     monkeypatch.setenv("ALK_HANDLER_ISOLATION", setting)
