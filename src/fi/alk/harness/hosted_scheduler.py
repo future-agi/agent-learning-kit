@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import observability
+from .check_evidence import check_calls
 from .agent_skills import skill_usage
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -1224,10 +1225,10 @@ async def _invoke(
     # executor was saturated; the world itself never touched anything).
     started_flag = threading.Event()
 
-    def _run() -> object:
+    def _run(phase_args: tuple[object, ...]) -> object:
         started_flag.set()
         try:
-            return fn(*args)
+            return fn(*phase_args)
         except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
             if sys.is_finalizing():
                 raise
@@ -1293,6 +1294,11 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("evidence_unavailable"):
+                    # Never include a worker exception's text: it can contain private evidence.
+                    raise EvidenceUnavailable(
+                        f"{phase} could not read complete evidence"
+                    )
                 if result.get("world_error") == EvidenceUnavailable.__name__:
                     raise EvidenceUnavailable(
                         "the world's action log could not be read"
@@ -1324,23 +1330,28 @@ async def _invoke(
         # the event loop afterward, where real suspension/cancellation actually works — this is
         # the kept "awaitable" branch.
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(executor, _run)
-        if inspect.isawaitable(result):
-            from .world.handler_child import (
-                should_propagate_authored_exception,
-                track_interrupt,
-            )
+        with contextlib.ExitStack() as stack:
+            phase_args = args
+            if phase == "check" and len(args) > 1 and isinstance(args[1], Sequence):
+                calls = stack.enter_context(check_calls(args[1]))
+                phase_args = (args[0], calls, *args[2:])
+            result = await loop.run_in_executor(executor, _run, phase_args)
+            if inspect.isawaitable(result):
+                from .world.handler_child import (
+                    should_propagate_authored_exception,
+                    track_interrupt,
+                )
 
-            with track_interrupt() as interrupted:
-                try:
-                    result = await result
-                except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
-                    if should_propagate_authored_exception(
-                        exc, interrupted=interrupted()
-                    ):
-                        raise
-                    raise _PhaseCrashed(phase, exc) from exc
-        return result
+                with track_interrupt() as interrupted:
+                    try:
+                        result = await result
+                    except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                        if should_propagate_authored_exception(
+                            exc, interrupted=interrupted()
+                        ):
+                            raise
+                        raise _PhaseCrashed(phase, exc) from exc
+            return result
 
     loop = asyncio.get_running_loop()
     started = loop.time()

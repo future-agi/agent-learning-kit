@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import inspect
 import json
 import os
@@ -28,6 +29,7 @@ async def main() -> None:
         WorldUnavailable,
         WorldUsageError,
     )
+    from .check_evidence import check_calls
     from .world.handle import HostedWorld
     from .world.runtime import Call
     from .world.stores.postgres import AttachedPostgresStore
@@ -84,14 +86,16 @@ async def main() -> None:
             "__builtins__": guarded_builtins(allowed=allowed_imports),
         }
         exec(compile(payload["source"], "<scenario-phase>", "exec"), namespace)  # noqa: S102 - isolated scenario execution
-        args = [handle]
-        if "calls" in payload:
-            args.append(tuple(Call(**call) for call in payload["calls"]))
-        if "reference" in payload:
-            args.append(payload["reference"])
-        value = namespace[payload["entry"]](*args)
-        if inspect.isawaitable(value):
-            value = await value
+        with ExitStack() as stack:
+            args: list[Any] = [handle]
+            if "calls" in payload:
+                calls = tuple(Call(**call) for call in payload["calls"])
+                args.append(stack.enter_context(check_calls(calls)))
+            if "reference" in payload:
+                args.append(payload["reference"])
+            value = namespace[payload["entry"]](*args)
+            if inspect.isawaitable(value):
+                value = await value
         valid_verdict = value is None or isinstance(value, (bool, str))
         result = {
             "value": value if valid_verdict else None,
@@ -101,6 +105,7 @@ async def main() -> None:
     except BaseException as exc:  # noqa: BLE001 - scenario exit must become a reported phase fault
         result = {
             "error": type(exc).__name__,
+            "evidence_unavailable": isinstance(exc, EvidenceUnavailable),
             "world_error": next(
                 (
                     kind.__name__
