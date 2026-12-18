@@ -192,6 +192,7 @@ COPY src ./src
 # Wheel force-include inputs (pyproject.toml [tool.hatch.build.targets.wheel.force-include]).
 COPY examples/eval_suite.json examples/run_manifest.json examples/optimization_manifest.json examples/redteam_manifest.json ./examples/
 COPY examples/bench_suites/coding_starter.json examples/bench_suites/coding_command_starter.json examples/bench_suites/voice_starter.json examples/bench_suites/pull_starter.json ./examples/bench_suites/
+COPY hosted-snapshot/catalog.json ./hosted-snapshot/catalog.json
 COPY hosted-snapshot/catalog.json /opt/alk/hosted-snapshot-catalog.json
 # Only the files this install creates are made read-only: a recursive chmod of the whole venv in
 # this layer would copy every file of the dependency layer into it.
