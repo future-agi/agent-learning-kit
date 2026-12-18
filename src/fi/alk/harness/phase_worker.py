@@ -28,9 +28,8 @@ async def main() -> None:
         WorldUnavailable,
         WorldUsageError,
     )
-    from .world.handle import HostedWorld
+    from .world.handler_child import _World, decode, encode, guarded_builtins
     from .world.runtime import Call
-    from .world.stores.postgres import AttachedPostgresStore
     from .world.workspace_channel import WorkspaceClient
     from .world_door import EvidenceUnavailable
 
@@ -48,32 +47,22 @@ async def main() -> None:
                 observation_state=state.get("observation_state"),
             )
             http_client = world
+            http_client._restore_private_http_state(payload.get("private_http", {}))
+            handle = world.read_only() if state["read_only"] else world
         else:
-            # The harness serves the workspace files: under per-user isolation this
-            # process cannot open them.
-            channel_fd = os.environ.get(CHANNEL_FD_ENV)
-            workspaces = WorkspaceClient(int(channel_fd)) if channel_fd else None
-            world = HostedWorld(
-                AttachedPostgresStore(
-                    state["dsn"],
-                    admin_dsn=state.get("admin_dsn"),
-                    restore_as_role=bool(state.get("restore_as_role")),
-                    reader_dsn=state.get("reader_dsn"),
-                    log_dsn=state.get("log_dsn"),
-                ),
-                state["world_index"],
-                rng,
-                state["baseline"],
-                # The parent already validated this handle before scenario execution.
-                _validate_baseline=False,
-                workspace_channel=workspaces,
-                endpoints=state.get("endpoints", {}),
-                observations=state.get("observations", {}),
-            )
-            http_client = world._http_client
-        http_client._restore_private_http_state(payload.get("private_http", {}))
-        handle = world.read_only() if state["read_only"] else world
-        from .world.handler_child import guarded_builtins
+            channel = WorkspaceClient(int(os.environ[CHANNEL_FD_ENV]))
+
+            class PhaseWorld(_World):
+                def _ask(self, method, *args, **kwargs):
+                    reply = channel.request(
+                        "world", method=method, args=encode(args), kwargs=encode(kwargs)
+                    )
+                    value = decode(reply["reply"])
+                    return Call(**value) if method == "call" else value
+
+            handle = PhaseWorld({"capabilities": state["capabilities"]})
+            handle.world_index = state["world_index"]
+            handle.rng = rng
 
         # The same names a check is given while authoring (`same_id`), so a proved check runs the same here.
         allowed_imports = (
@@ -133,7 +122,10 @@ async def main() -> None:
                 "private_http": {},
             }
         result["http_events"] = http_client._drain_http_events()
-    fd = os.open(Path(sys.argv[1]), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    target = sys.argv[1]
+    fd = int(target) if target.isdecimal() else os.open(
+        Path(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+    )
     with os.fdopen(fd, "w") as stream:
         json.dump(result, stream)
 

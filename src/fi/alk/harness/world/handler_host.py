@@ -16,12 +16,12 @@ round it), so the code runs in a child process instead. `ALK_HANDLER_ISOLATION` 
 - `in-process`: the code runs in the calling process, with nothing between it and the caller.
   Only for a host that runs nothing it did not write, such as a test suite; never the default.
 
-Any other value is refused. A world whose handlers are bound to an agent's own code, rather than
-the environment's, is not isolated and runs in process whatever the setting.
+Any other value is refused. Outside bundle proofs, a local world's own agent bindings may run in process.
 
 The setting covers what reaches this module: an isolated world's handler calls, a release's tool
-server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. A
-hosted run's scenario phases run in `phase_worker` instead and do not read it.
+server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. Hosted
+proofs always require the namespace. Scheduled phases run in `phase_worker` with a separate
+OS identity. Only native HTTP phases need the world's network.
 
 The child reaches a handler's database, or setup and checks' documented world methods, only through
 requests this process answers on the real world. Messages are JSON lines (see `handler_child`);
@@ -33,18 +33,23 @@ its nested `world.call()` uses a separate handler process and cannot deadlock.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import contextvars
 import json
 import os
 import pwd
 import selectors
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-from .handler_child import AuthoredOutcome, decode, encode
+from .handler_child import HOSTED_METHODS, AuthoredOutcome, decode, encode
 
 MODES = ("namespace", "process")
 # The explicit opt-out: the environment's code runs in the calling process.
@@ -53,7 +58,7 @@ IN_PROCESS = "in-process"
 # runs handlers. An id from it owns nothing, so the builder's 0700 directories are closed to it.
 _SUBUID = Path("/etc/subuid")
 _SUBGID = Path("/etc/subgid")
-_HIDDEN = ("/work", "/run", "/home", "/tmp")
+_HIDDEN = ("/run", "/work", "/home", "/tmp")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
 # The child's one kit module, handed in as source because the namespace hides the checkout.
 # shortcut: an argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN); send it over stdin past ~110 KiB.
@@ -68,9 +73,9 @@ _MOST_MESSAGE_BYTES = 32 * 1024 * 1024
 _STDERR_TAIL_BYTES = 4096
 # Idle handler children kept for the next call; one more concurrent call than this starts its own.
 _MOST_IDLE = 4
-# Said when the namespace cannot be made: the setting that runs the child without one.
 _NO_NAMESPACE_HINT = (
-    "on a host without user namespaces set ALK_HANDLER_ISOLATION=process"
+    "Bundle proofs require working user namespaces. "
+    "ALK_HANDLER_ISOLATION=process is only an option for trusted local runs."
 )
 
 
@@ -101,6 +106,25 @@ def isolation_mode() -> str | None:
             f"use one of {', '.join((*MODES, IN_PROCESS))}"
         )
     return mode
+
+
+proving = contextvars.ContextVar("proving_bundle", default=False)
+
+
+@contextlib.contextmanager
+def proving_bundle():
+    """Offline proofs restore ordinary worlds whose manifest cannot decide our trust boundary."""
+    token = proving.set(True)
+    try:
+        yield
+    finally:
+        proving.reset(token)
+
+
+def execution_mode(world: Any) -> str | None:
+    if getattr(world, "requires_namespace", False) is True:
+        return "namespace"
+    return isolation_mode() if getattr(world, "isolated", False) else None
 
 
 def parse_subordinate_ranges(text: str) -> dict[str, list[range]]:
@@ -179,21 +203,76 @@ def _subordinate_id(ranges: Path) -> int:
     )
 
 
-def _command(mode: str) -> list[str]:
+def _source_handler_identity() -> dict[str, Any]:
+    from ..privilege import IsolationMode, isolation_mode
+
+    if isolation_mode() is not IsolationMode.PER_USER:
+        return {}
+    from ..bundle_v2 import ProcessUser
+    from ..process_runtime import _as_declared_user
+
+    user = ProcessUser.SVC_AGENT.value
+    return _as_declared_user({"user": user, "group": user})
+
+
+def _source_readable(path: Path) -> bool:
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        return mode & 0o005 == 0o005 and all(_source_readable(child) for child in path.iterdir())
+    return stat.S_ISLNK(mode) or bool(mode & stat.S_IROTH)
+
+
+@contextlib.contextmanager
+def mountable_source(source: Path | None):
+    if source is None or _source_readable(source):
+        yield source
+        return
+
+    from ..user_files import copy_tree
+
+    # Only the child gets the inner tree as its cwd, behind a private temporary directory.
+    with tempfile.TemporaryDirectory() as private:
+        staged = Path(private) / "source"
+        copy_tree(source, staged, ignore=frozenset())
+        staged.chmod(0o755)
+        for path in staged.rglob("*"):
+            if not path.is_symlink():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+        yield staged
+
+
+def _command(mode: str, *, mapped_user: bool = False, source: bool = False) -> list[str]:
     python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
     if mode == "process":
         return python
-    hide = "; ".join(
-        f"mount -t tmpfs -o size=1m,mode=0755 none {path}" for path in _HIDDEN
-    )
-    return [
-        "unshare",
-        "--user",
+    return namespace_command(python, mapped_user=mapped_user, source=source)
+
+
+def namespace_command(
+    python: list[str], *, network: bool = False, mapped_user: bool = False, source: bool = False
+) -> list[str]:
+    mounts = []
+    for path in _HIDDEN:
+        mounts.append(f"mount -t tmpfs -o size=1m,mode=0755 none {path}")
+        if source and path == "/run":
+            # Keep only the agent tree visible when its parent is hidden.
+            mounts.extend([
+                "mkdir /run/source",
+                "mount --no-canonicalize -o bind,ro . /run/source",
+                "cd /run/source",
+            ])
+    hide = "; ".join(mounts)
+    mapping = ["--map-root-user"] if mapped_user else [
         f"--map-users=0:{_subordinate_id(_SUBUID)}:1",
         f"--map-groups=0:{_subordinate_id(_SUBGID)}:1",
         "--setuid=0",
         "--setgid=0",
-        "--net",
+    ]
+    return [
+        "unshare",
+        "--user",
+        *mapping,
+        *([] if network else ["--net"]),
         "--mount",
         "--",
         "/bin/sh",
@@ -202,21 +281,29 @@ def _command(mode: str) -> list[str]:
         "handler-child",
         "setpriv",
         "--no-new-privs",
+        "--bounding-set=-all",
         *python,
     ]
 
 
 class _Child:
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, source_root: Path | None = None) -> None:
         self.mode = mode
+        identity = _source_handler_identity() if source_root and mode == "namespace" else {}
         try:
+            command = (
+                _command(mode, mapped_user=bool(identity), source=True)
+                if source_root
+                else _command(mode)
+            )
             self.process = subprocess.Popen(
-                _command(mode),
+                command,
+                **identity,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                cwd="/",
+                cwd=source_root or "/",
                 close_fds=True,
             )
         except OSError as exc:
@@ -354,27 +441,17 @@ def _answer(db: Any, request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _call_record(value: Any) -> dict[str, Any]:
-    return {
-        "name": str(getattr(value, "name", "") or ""),
-        "arguments": dict(getattr(value, "arguments", {}) or {}),
-        "result": getattr(value, "result", None),
-        # None says the step was recorded without running, which is neither outcome.
-        "ok": None if (ok := getattr(value, "ok", True)) is None else bool(ok),
-        "error": str(getattr(value, "error", "") or ""),
-        "refused": bool(getattr(value, "refused", False)),
-        "at": float(getattr(value, "at", 0.0) or 0.0),
-        "refusal_code": str(getattr(value, "refusal_code", "") or ""),
-        "worker_id": str(getattr(value, "worker_id", "") or ""),
-        "worker_label": str(getattr(value, "worker_label", "") or ""),
-        "task_id": str(getattr(value, "task_id", "") or ""),
-        "task_label": str(getattr(value, "task_label", "") or ""),
-        "delegated_to": str(getattr(value, "delegated_to", "") or ""),
-    }
+    from .runtime import Call
+
+    return {item.name: getattr(value, item.name) for item in fields(Call) if hasattr(value, item.name)}
 
 
 def _answer_world(world: Any, request: dict[str, Any]) -> dict[str, Any]:
     method = request.get("method")
-    if method not in {"state", "query", "put", "change", "drop", "call", "events"}:
+    if not isinstance(method, str) or method not in {
+        "state", "query", "put", "change", "drop", "call", "events",
+        *HOSTED_METHODS,
+    }:
         return {
             "error": {"type": "AttributeError", "message": f"world has no {method!r}"}
         }
@@ -419,34 +496,48 @@ def run_handler(
     db: Any,
     *,
     mode: str,
+    source_root: Path | None = None,
+    paths: list[str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> Any:
     """Run one handler in an isolated child: its value, or the exception it raised (a refusal as
     the world's ToolError, anything else as a HandlerFault named like the original)."""
-    child = _take(mode)
+    child = _Child(mode, source_root=source_root) if source_root else _take(mode)
     deadline = time.monotonic() + timeout
     # A child that ran out its time or broke the protocol cannot be trusted with the next call.
     trusted = False
     try:
-        child.send(
-            {"call": {"source": source, "name": name, "args": encode(arguments)}}
-        )
+        call: dict[str, Any] = {"source": source, "name": name, "args": encode(arguments)}
+        if source_root:
+            call["import_paths"] = paths or []
+            call["session"] = encode(db.session)
+            if db.state is not None:
+                call["state"] = encode(db.state)
+        child.send({"call": call})
         while True:
             message = child.receive(deadline)
             if "db" in message:
                 child.send(_answer(db, message["db"]))
-            elif "result" in message:
+                continue
+            if "result" not in message and "raised" not in message:
+                raise HandlerHostError("the isolated handler sent a malformed message")
+            if source_root and "session" in message:
+                session = decode(message["session"])
+                if not isinstance(session, dict):
+                    raise HandlerHostError("the isolated handler sent a malformed session")
+                db.session.clear()
+                db.session.update(session)
+            if "state" in call and "state" in message:
+                db.state = decode(message["state"])
+            if "result" in message:
                 value = decode(message["result"])
                 trusted = True
                 return value
-            elif "raised" in message:
-                raised = _rebuild(message["raised"])
-                trusted = True
-                raise raised
-            else:
-                raise HandlerHostError("the isolated handler sent a malformed message")
+            raised = _rebuild(message["raised"])
+            trusted = True
+            raise raised
     finally:
-        if trusted:
+        if trusted and not source_root:
             _put_back(child)
         else:
             child.close()
@@ -477,6 +568,8 @@ def run_authored(
             "calls": [encode(_call_record(one)) for one in calls],
             "reference": encode(list(reference)),
         }
+        if hasattr(world, "capabilities"):
+            authored["capabilities"] = list(world.capabilities)
         if hasattr(world, "world_index"):
             authored.update(
                 has_world_index=True,

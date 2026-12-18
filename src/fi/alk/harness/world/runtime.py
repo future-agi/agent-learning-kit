@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import sqlite3
 import time
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
 # Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
 from .handler_child import agent_instance, call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
-from .handler_host import HandlerHostError
+from .handler_host import HandlerHostError, proving
 
 if TYPE_CHECKING:
     from ..handler_child import HandlerSession
@@ -560,6 +561,7 @@ class GeneratedWorld(EnvironmentAdapter):
         # than bound to an agent's code: those run in the isolated child, in a user namespace
         # unless ALK_HANDLER_ISOLATION says otherwise (see `handler_host`).
         self.isolated = False
+        self.requires_namespace = proving.get()
 
     @property
     def connection(self) -> Any:
@@ -627,6 +629,9 @@ class GeneratedWorld(EnvironmentAdapter):
         if self._source_child is not None:
             # Customer import roots belong only to the handler child, never the service process's sys.path.
             self._source_child.configure(self.source_root, self.source_subfolder)
+            return
+        # A proof must never put uploaded modules on the controller's import path.
+        if self.requires_namespace:
             return
         for path in reversed(import_paths(self.source_root, self.source_subfolder)):
             if path not in sys.path:
@@ -818,11 +823,33 @@ class GeneratedWorld(EnvironmentAdapter):
         the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
         means is `_call`'s."""
         from .handler_child import run_handler as run_in_process
-        from .handler_host import isolation_mode, run_handler
+        from .handler_host import execution_mode, mountable_source, run_handler
 
-        mode = isolation_mode() if self.isolated else None
+        mode = execution_mode(self)
         if mode is not None:
-            return run_handler(self.handlers[name], name, args, db, mode=mode)
+            source = None
+            paths = []
+            if self.requires_namespace and self.source_root:
+                from ..grounding import agent_source_root
+
+                # Only the entrypoint can authorize a mount, never a saved manifest.
+                source = agent_source_root()
+                if source:
+                    folder = (source / self.source_subfolder).resolve()
+                    if not folder.is_relative_to(source):
+                        raise ValueError("source subfolder is outside the agent source")
+                    paths = [
+                        os.path.relpath(path, source)
+                        for path in import_paths(str(source), self.source_subfolder)
+                    ]
+            with mountable_source(source) as root:
+                try:
+                    return run_handler(
+                        self.handlers[name], name, args, db, mode=mode, source_root=root, paths=paths
+                    )
+                finally:
+                    if root:
+                        self.state_object = db.state
         if self._source_child is not None:
             try:
                 return self._source_child.run(self.handlers[name], name, args, db)

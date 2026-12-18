@@ -250,51 +250,191 @@ def _hosted(**extra) -> HostedWorld:
     )
 
 
-def test_a_submitted_agents_hosted_check_runs_in_process_with_every_helper(
-    monkeypatch,
+def test_submitted_live_proof_keeps_workspace_helpers_and_all_call_fields(
+    monkeypatch, tmp_path, scenario_launcher
 ) -> None:
-    """The hosted image turns handler isolation on for every job. Only a release's code is
-    authored with its environment; a submitted agent's live proof reads the whole world handle
-    and every call field, as it did before."""
-    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
-    world = _hosted()
-    calls = [
-        Call(name="ask", arguments={}, ok=None, refused=None, error=None, worker_id="w1")
-    ]
-    source = (
-        "def check(world, calls, reference):\n"
-        "    if repeated_commits(world, reference) or committed_writes(world):\n"
-        "        return 'a write'\n"
-        "    if world.events() != []:\n"
-        "        return 'an event'\n"
-        "    if calls[0].ok is not None or calls[0].worker_id != 'w1':\n"
-        "        return f'{calls[0].ok!r} {calls[0].worker_id!r}'\n"
+    from dataclasses import asdict
+
+    from fi.alk.harness import live_proof
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+    world = _hosted(workspace_roots={"files": tmp_path})
+    call = Call(
+        name="ask", arguments={}, ok=None, refused=None, error=None, refusal_code=None,
+        worker_id="w1", runtime_ids={"event_id": "event"}, ended_at=2.5,
+        channel="support", seen_by=["world"], call_execution_id="step",
     )
-
-    outcome = run_check(source, world, calls)
-    applied = apply_setup(
-        Scenario(
-            name="s",
-            setup_code="def setup(world):\n    return str(callable(world.write_file))\n",
-        ),
-        world,
+    scenario = Scenario(
+        name="s",
+        sub_goals=["evidence"],
+        setup_code="def setup(world):\n    world.write_file('files', 'note', 'ready')\n",
+        ready_code="def ready(world):\n    return world.read_file('files', 'note') == 'ready'\n",
     )
-
-    assert outcome.held, outcome.said
-    assert applied.said == "True"
-
-
-def test_a_releases_hosted_code_is_isolated(monkeypatch) -> None:
-    monkeypatch.setenv("BUILDER_REVIEW_CANARY", "visible-secret")
-    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     source = (
         "import os\n"
-        "def check(world, calls):\n"
-        "    return os.environ.get('BUILDER_REVIEW_CANARY')\n"
+        "def check(world, calls, reference):\n"
+        f"    if os.getpid() == {os.getpid()}: return 'controller'\n"
+        "    if repeated_commits(world, reference) or committed_writes(world) or world.events():\n"
+        "        return 'a write'\n"
+        f"    if vars(calls[0]) != {asdict(call)!r}: return 'call changed'\n"
     )
+    catalogue = Catalogue(sub_goals=[SubGoal(name="evidence", what="Check evidence", check=source)])
 
-    assert run_check(source, _hosted(isolated=True), []).held
-    assert not run_check(source, _hosted(), []).held
+    live_proof.set_up(scenario, world)
+    (outcome,) = live_proof._outcomes(scenario, catalogue, world, [call])
+
+    assert (tmp_path / "note").read_text() == "ready"
+    assert outcome.held, outcome.said
+
+
+def test_offline_proofs_isolate_restored_worlds(monkeypatch, tmp_path, scenario_launcher):
+    from fi.alk.harness import prove_suite
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+    seen = []
+
+    def prove(*args, **kwargs):
+        world = _world()
+        world.isolated = False
+        try:
+            source = f"import os\ndef check(world, calls): return os.getpid() != {os.getpid()}"
+            seen.append(run_check(source, world, []).held)
+        finally:
+            world.close()
+        raise ValueError("end proof after check")
+
+    monkeypatch.setattr(prove_suite, "load_scenarios", lambda root: [Scenario(name="offline")])
+    monkeypatch.setattr(prove_suite, "prove", prove)
+    prove_suite.prove_suite(tmp_path, tmp_path / "proofs.json")
+    assert seen == [True]
+
+
+@pytest.fixture
+def proof_world(monkeypatch, tmp_path, scenario_launcher):
+    from fi.alk.harness.grounding import SOURCE_ROOT_ENV
+
+    monkeypatch.setenv(SOURCE_ROOT_ENV, str(tmp_path))
+    (tmp_path / "agent_tools.py").write_text(
+        "def increment(state):\n"
+        "    state['count'] += 1\n"
+        "    return state['count']\n"
+        "def adk(tool_context):\n"
+        "    return increment(tool_context.state)\n"
+        "def livekit(ctx):\n"
+        "    ctx.userdata.count = getattr(ctx.userdata, 'count', 0) + 1\n"
+        "    return ctx.userdata.count\n"
+        "livekit.__livekit_tool_info = True\n"
+    )
+    with handler_host.proving_bundle():
+        world = GeneratedWorld()
+        try:
+            world.reach(str(tmp_path))
+            world.handlers = {
+                name: (
+                    f"from agent_tools import {name}\n"
+                    "from fi.alk.harness.world.runtime import call_agent_tool\n"
+                    "def handle(args, db):\n"
+                    f"    return call_agent_tool({name}, args, db, state={name == 'increment'})\n"
+                )
+                for name in ("increment", "adk", "livekit")
+            }
+            yield world
+        finally:
+            world.close()
+
+
+def test_proof_passes_and_adopts_agent_state(proof_world):
+    proof_world.state_object = {"count": 4}
+    assert proof_world.call("increment", {}).result == 5
+    assert proof_world.state_object == {"count": 5}
+
+
+def test_proof_keeps_changes_before_a_source_tool_refuses(proof_world):
+    proof_world.state_object = {}
+    proof_world.handlers["refuse"] = (
+        "def handle(args, db):\n"
+        "    db.state['locked'] = True\n"
+        "    db.session['attempts'] = 1\n"
+        "    raise ToolError('locked')\n"
+    )
+    assert proof_world.call("refuse", {}).refused
+    assert proof_world.state_object == {"locked": True}
+    assert proof_world.session == {"attempts": 1}
+
+
+def test_proof_keeps_adk_tool_context_across_calls(proof_world):
+    proof_world.session["count"] = 0
+    assert proof_world.call("adk", {}).result == 1
+    assert proof_world.call("adk", {}).result == 2
+
+
+def test_proof_keeps_livekit_userdata_across_calls(proof_world):
+    from fi.alk.harness.world.handler_child import _AGENT_KEY
+
+    assert proof_world.call("livekit", {}).result == 1
+    assert isinstance(proof_world.session[_AGENT_KEY], bytes)
+    assert proof_world.call("livekit", {}).result == 2
+
+
+@pytest.mark.parametrize("setting", ["process", "in-process"])
+def test_hosted_code_cannot_opt_out_of_the_namespace(monkeypatch, setting) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", setting)
+
+    def unavailable(command, **kwargs):
+        assert "-I" in command
+        raise handler_host.HandlerHostError("namespace unavailable")
+
+    monkeypatch.setattr(handler_host, "namespace_command", unavailable)
+    for world in (_hosted(), _hosted(isolated=True), _hosted(isolated=False).read_only()):
+        with pytest.raises(handler_host.HandlerHostError, match="namespace unavailable"):
+            run_check("def check(world, calls): return True", world, [])
+
+
+@pytest.mark.skipif(
+    os.environ.get("ALK_HANDLER_ISOLATION") != "namespace",
+    reason="requires the hosted image's namespace support",
+)
+@pytest.mark.parametrize("entry", ["setup", "ready", "check", "phase", "native-phase"])
+def test_uploaded_code_cannot_read_controller_state(monkeypatch, tmp_path, entry):
+    import asyncio
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fi.alk.harness.hosted_scheduler import _invoke
+    from fi.alk.harness.scenario_source import _compile_entry
+    from fi.alk.harness.world.observation import ObservationWorld
+
+    monkeypatch.setattr(builtins, "_controller_marker", True, raising=False)
+    monkeypatch.setenv("ALK_TEST_MARKER", "present")
+    marker = tmp_path / "credential-marker"
+    marker.touch(mode=0o600)
+    name = "ready" if entry.endswith("phase") else entry
+    subuid = handler_host._subordinate_id(handler_host._SUBUID)
+    source = (
+        "import builtins, os\n"
+        f"def {name}(world, calls=None):\n"
+        "    with open('/proc/self/uid_map') as mapping:\n"
+        f"        if mapping.read().split() != ['0', '{subuid}', '1']: return 'wrong uid mapping'\n"
+        f"    if os.getpid() == {os.getpid()} or hasattr(builtins, '_controller_marker'): return 'controller'\n"
+        "    if 'ALK_TEST_MARKER' in os.environ: return 'environment'\n"
+        f"    for path in ({str(marker)!r}, '/proc/{os.getpid()}/environ', '/proc/{os.getpid()}/mem'):\n"
+        "        try:\n"
+        "            with open(path, 'rb'): return 'file access'\n"
+        "        except OSError: pass\n"
+    )
+    if entry.endswith("phase"):
+        fn = _compile_entry(source, label=name, entry=name, defer_execution=True)
+        world = (_hosted() if entry == "phase" else ObservationWorld(0, random.Random(0))).read_only()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert asyncio.run(_invoke(fn, world, timeout=15, phase=name, executor=executor)) is None
+    elif entry == "check":
+        outcome = run_check(source, _hosted(), [])
+        assert outcome.held, outcome.said
+    else:
+        scenario = Scenario(name="s", setup_code=source, ready_code=source)
+        outcome = (apply_setup if entry == "setup" else check_ready)(scenario, _hosted())
+        assert outcome.ok, outcome.said
 
 
 def test_an_isolated_check_reads_a_step_that_did_not_run_as_neither_ok_nor_failed(

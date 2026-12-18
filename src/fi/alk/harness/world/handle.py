@@ -109,17 +109,13 @@ class HostedWorld(HttpObservationHandle):
         workspace_channel: WorkspaceClient | None = None,
         endpoints: Mapping[str, str] | None = None,
         observations=None,
-        isolated: bool = False,
+        isolated: bool = True,
         browser: Any = None,
         desktop: Any = None,
     ) -> None:
         """Wrap `store` as the `World` surface for one scenario.
 
-        `isolated` is set for a world of a sealed environment release: its setup, ready and checks
-        are authored with that environment, so they run in the isolated child its handlers do.
-
-        In a phase worker, `workspace_channel` stands in for `workspace_roots`: the harness
-        process serves the workspace files (`workspace_channel.py`).
+        Hosted scenarios always require a namespace, even if a caller passes `isolated=False`.
 
         `baseline_row_counts` is keyed by the bare `pg_tables.tablename` value — no schema
         prefix, no quoting — for every table `public` held when the baseline was frozen. A
@@ -352,15 +348,9 @@ class HostedWorld(HttpObservationHandle):
         return {
             **self._http_client._execution_state(),
             "kind": "hosted",
-            "dsn": self._store.dsn(),
-            # How the world's store resets (`attached_world_store`): the phase worker's store does the same.
-            "admin_dsn": getattr(self._store, "_admin_dsn", None),
-            "restore_as_role": bool(getattr(self._store, "_restore_as_role", False)),
-            "reader_dsn": getattr(self._store, "_reader_dsn", None),
-            "log_dsn": getattr(self._store, "_log_dsn", None),
             "world_index": self.world_index,
             "rng": self.rng.getstate(),
-            "baseline": self._baseline_row_counts,
+            "capabilities": self.capabilities,
             "read_only": False,
         }
 
@@ -1052,6 +1042,7 @@ class ReadOnlyWorld(HttpObservationHandle):
         self.world_index = world.world_index
         self.rng = world.rng
         self.isolated = bool(getattr(world, "isolated", False))
+        self.requires_namespace = getattr(world, "requires_namespace", True)
 
     def read_file(self, workspace: str, path: str) -> str:
         return self.__world.read_file(workspace, path)
