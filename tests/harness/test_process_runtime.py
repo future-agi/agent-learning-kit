@@ -14979,7 +14979,8 @@ def test_build_process_tree_classifies_npm_lockfile_and_python_version_failures(
             run=fake_uv_fail,
             require_declared_user=False,
         )
-    assert py_exc.value.code == "build_failed"
+    assert py_exc.value.code == "runtime_unsupported"
+    assert py_exc.value.domain is pr.FailureDomain.ENVIRONMENT
     assert py_exc.value.reason == FailureReason(
         code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
         owner=RepairOwner.SOURCE,
