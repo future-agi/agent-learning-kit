@@ -1153,6 +1153,9 @@ class HostedChatRuntime:
             from .seed_contract import seed_beside
 
             contract = load_contract(self.workspace)
+            if contract is None and self._is_website_job():
+                await self._run_website_capture()
+                contract = load_contract(self.workspace)
             if contract is None and seed_beside(self.workspace).exists() and (
                 (self.workspace / FAILURE_FILE).exists() or self._build_is_over()
             ):
@@ -1245,6 +1248,105 @@ class HostedChatRuntime:
     def _adapting(self) -> bool:
         """An adaptation job: the harness binds the person's agent to a prebuilt environment."""
         return isinstance((self.job.get("metadata") or {}).get("adaptation"), dict)
+
+    def _is_website_job(self) -> bool:
+        """Whether this hosted build targets a source-less website (URL-to-Gym)."""
+        source = self.job.get("source")
+        if isinstance(source, Mapping):
+            if str(source.get("kind") or "").strip().lower() == "website":
+                return True
+        metadata = self.job.get("metadata")
+        if isinstance(metadata, Mapping):
+            if str(metadata.get("source_kind") or "").strip().lower() == "website":
+                return True
+            req = metadata.get("url_gym_request")
+            if isinstance(req, Mapping) and str(req.get("url") or "").strip():
+                return True
+        return False
+
+    def _website_job_spec(self) -> Any:
+        from .job import HarnessJob
+
+        job_doc = dict(self.job)
+        source = dict(job_doc.get("source") or {}) if isinstance(job_doc.get("source"), Mapping) else {}
+        metadata = job_doc.get("metadata") if isinstance(job_doc.get("metadata"), Mapping) else {}
+        req = metadata.get("url_gym_request") if isinstance(metadata, Mapping) else None
+        if not isinstance(source.get("website"), Mapping) and isinstance(req, Mapping) and str(req.get("url") or "").strip():
+            source["kind"] = "website"
+            source["website"] = dict(req)
+            job_doc["source"] = source
+        elif str(source.get("kind") or "").strip().lower() != "website" and isinstance(source.get("website"), Mapping):
+            source["kind"] = "website"
+            job_doc["source"] = source
+        return HarnessJob.model_validate(job_doc)
+
+    async def _run_website_capture(self) -> dict[str, Any]:
+        """Run the URL-to-Gym capture -> classify -> replay-compile pipeline before opening the builder."""
+        if (self.workspace / FAILURE_FILE).exists() or self._build_is_over():
+            raise RuntimeError("The build stopped before website capture could run.")
+
+        from .browser_environment import refuse_saved_contract
+        from .outbound import redact_outbound_text
+        from .url_gym.blueprint import CaptureFailureError
+        from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH, run_website_capture_pipeline
+
+        job_spec = self._website_job_spec()
+        raw_secrets_env = os.environ.get("ALK_HOSTED_SECRETS_PATH", "").strip()
+        if raw_secrets_env:
+            secrets_path: Path | None = Path(raw_secrets_env)
+        elif DEFAULT_HOSTED_SECRETS_PATH.is_file():
+            secrets_path = DEFAULT_HOSTED_SECRETS_PATH
+        else:
+            secrets_path = None
+
+        def emit(event_type: str, stage: str, **fields: Any) -> None:
+            logger.info(
+                "hosted_chat_website_capture_event type=%s stage=%s keys=%s",
+                event_type,
+                stage,
+                sorted(fields.keys()),
+            )
+
+        try:
+            outcome = await run_website_capture_pipeline(
+                job_spec,
+                self.workspace,
+                emit=emit,
+                secrets_path=secrets_path,
+            )
+        except (CaptureFailureError, ReleaseError, ValueError, RuntimeError) as exc:
+            safe_msg = redact_outbound_text(str(exc))
+            if not (self.workspace / FAILURE_FILE).exists():
+                self._write_build_failure(
+                    FailureDomain.ENVIRONMENT,
+                    "website_capture_failed",
+                    safe_msg,
+                )
+            with suppress(Exception):
+                await self.client.emit(
+                    "assistant_message",
+                    message_id=str(uuid.uuid4()),
+                    stage="capturing_site",
+                    payload={"text": f"Website capture stopped: {safe_msg}", "error": "website_capture_failed"},
+                )
+            self.stopping.set()
+            raise
+
+        updated_meta = getattr(job_spec, "metadata", None)
+        if isinstance(updated_meta, Mapping):
+            self.job["metadata"] = dict(updated_meta)
+
+        refusal = refuse_saved_contract(
+            self.workspace,
+            updated_meta if isinstance(updated_meta, Mapping) else {},
+        )
+        if refusal is not None:
+            self.stopping.set()
+            raise ReleaseError(refusal, f"Website capture contract refused: {refusal}")
+
+        with suppress(ConversationTransportError):
+            await self._checkpoint(force=True)
+        return outcome
 
     async def _open_for_adapting(self) -> Stage:
         from . import spend
