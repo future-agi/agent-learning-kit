@@ -1183,6 +1183,8 @@ class WalkResult:
     py_fw_findings: tuple[tuple[str, str, int, str], ...] = ()
     js_unread_files: int = 0
     js_imports_capped: bool = False
+    # A non-side JS/TS project with LLM/agent signals has no JS/TS candidate in `agents`.
+    unrepresented_js_agent_project: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -7190,6 +7192,55 @@ class _Walk:
         for agent in listed:
             self._in_time()
             rows.append(self.candidate(agent, listed, upload=upload))
+        represented_js_projects = {
+            self.js_projects.nearest(posixpath.dirname(candidate.entry))
+            for candidate in rows
+            if not candidate.side and candidate.entry.endswith(_SCRIPT_SUFFIXES)
+        }
+        represented_py_projects = {
+            self.projects.nearest(posixpath.dirname(candidate.entry))
+            for candidate in rows
+            if not candidate.side and not candidate.entry.endswith(_SCRIPT_SUFFIXES)
+        }
+        unrepresented_js_agent_project = False
+        for path, facts in self.facts.items():
+            if (
+                not path.endswith(_SCRIPT_SUFFIXES)
+                or _is_side_path(path)
+                or _is_never_agent_path(path)
+                or is_js_test_path(path)
+                or facts.is_barrel_only
+                or facts.is_browser_client_only
+                or facts.is_react_hook_only
+                or facts.is_mcp_server_file
+                or self._is_js_sdk_self_folder(posixpath.dirname(path))
+            ):
+                continue
+            if not (
+                facts.provider
+                or facts.clients
+                or facts.models
+                or facts.builds
+                or facts.invokes
+                or facts.has_llm_or_agent_import
+                or facts.ast.has_chat_call
+                or facts.ast.has_agent_loop
+            ):
+                continue
+            js_proj = self.js_projects.nearest(posixpath.dirname(path))
+            if js_proj in represented_js_projects:
+                continue
+            has_package_json = js_proj in self.js_entries or os.path.isfile(
+                os.path.join(self.top, js_proj, _PACKAGE_FILE)
+                if js_proj
+                else os.path.join(self.top, _PACKAGE_FILE)
+            )
+            if has_package_json or (
+                self.projects.nearest(posixpath.dirname(path))
+                not in represented_py_projects
+            ):
+                unrepresented_js_agent_project = True
+                break
         return WalkResult(
             agents=tuple(rows),
             more_than_fifty=not upload and len(agents) > _MAX_AGENTS,
@@ -7216,6 +7267,7 @@ class _Walk:
             py_fw_findings=tuple(py_fw_findings),
             js_unread_files=self.js_unread,
             js_imports_capped=self.js_imports_capped,
+            unrepresented_js_agent_project=unrepresented_js_agent_project,
         )
 
 
