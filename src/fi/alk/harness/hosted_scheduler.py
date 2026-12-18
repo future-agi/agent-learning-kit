@@ -1591,6 +1591,16 @@ class WorldPool:
         # shielded for the same reason as `_teardown_task`.
         self._provider_cleanup_task: asyncio.Task[list[str]] | None = None
 
+    def invariant_failures(self, scenario_key: str) -> list[str]:
+        """Invariant names recorded for this scenario on the sealed runtime."""
+        from .bundle_v2 import SCENARIO_INVARIANT_FAILURES
+
+        return (
+            getattr(self._bundle, "metadata", {})
+            .get(SCENARIO_INVARIANT_FAILURES, {})
+            .get(scenario_key, [])
+        )
+
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
@@ -3702,6 +3712,18 @@ class HostedScheduler:
             "world_index": world_index,
             "scenario_attempt": attempt,
         }
+        source_key = getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+        if broken := self._pool.invariant_failures(source_key):
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    "ready_not_ready",
+                    "Source data invariants failed: " + ", ".join(broken),
+                ),
+                sub_goals=_unjudged(scenario.sub_goals),
+            )
         reset_ms_reader = getattr(self._pool, "last_reset_ms", None)
         reset_ms = reset_ms_reader(world_index) if callable(reset_ms_reader) else None
         before_setup = getattr(self._call_runner, "before_setup", None)
