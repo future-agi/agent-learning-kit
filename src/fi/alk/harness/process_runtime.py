@@ -9100,7 +9100,8 @@ _NORMALISE_MEMBERSHIPS = (
     f"OR (m.rolname ~ '^{READER_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{READER_ROLE}') "
     f"OR (m.rolname IN ('{WORLD_ROLE_GROUP}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}', '{READER_ROLE}') "
     "AND g.rolname NOT LIKE 'pg\\_%' "
-    f"AND NOT (m.rolname = '{DOOR_ROLE_GROUP}' AND g.rolname = '{WORLD_ROLE_GROUP}')))) "
+    f"AND NOT (m.rolname = '{DOOR_ROLE_GROUP}' AND g.rolname = '{WORLD_ROLE_GROUP}') "
+    f"AND NOT (m.rolname = '{WORLD_ROLE_GROUP}' AND g.rolname = '{READER_ROLE}')))) "
     "LOOP EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE', r.grp, r.member, r.grantor); END LOOP; END $$"
 )
 
@@ -10217,6 +10218,9 @@ def _reset_template_database(
             ]
         statements += _reader_login_statements(reader, world_db)
         statements.append(f'ALTER DATABASE "{world_db}" ALLOW_CONNECTIONS true')
+        if role is not None and reader is not None:
+            statements.append(f'GRANT "{READER_ROLE}" TO "{WORLD_ROLE_GROUP}"')
+            statements.append(f'GRANT TEMP ON DATABASE "{world_db}" TO "{READER_ROLE}"')
         for statement in statements:
             _call_sql(
                 sql_runner,
