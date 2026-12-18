@@ -1591,6 +1591,8 @@ class Runtime(BaseModel):
         # A runtime with no tools server of its own writes the same bytes as before the field existed.
         if data.get("tool_service") is None:
             data.pop("tool_service", None)
+        if data.get("observation_state") is None:
+            data.pop("observation_state", None)
         return data
 
     @model_validator(mode="after")
