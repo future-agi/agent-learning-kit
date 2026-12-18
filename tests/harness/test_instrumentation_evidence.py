@@ -394,7 +394,7 @@ def test_a_link_to_a_file_without_end_is_read_only_to_a_limit(
     # Past the limit a file is skipped, as one that doesn't parse is.
     (source / "big.py").write_text(_padded("import traceai_openai\n", LARGEST_PARSED_MODULE + 1))
 
-    assert detect_instrumentation(source) == "none"
+    assert detect_instrumentation(source) == "unknown"
 
 
 def _padded(line: str, size: int) -> str:
@@ -402,7 +402,7 @@ def _padded(line: str, size: int) -> str:
 
 
 @pytest.mark.parametrize(
-    "size, found", [(LARGEST_PARSED_MODULE, "traceai"), (LARGEST_PARSED_MODULE + 1, "none")]
+    "size, found", [(LARGEST_PARSED_MODULE, "traceai"), (LARGEST_PARSED_MODULE + 1, "unknown")]
 )
 def test_a_file_is_parsed_up_to_the_limit_and_skipped_past_it(
     tmp_path: Path, size: int, found: str
@@ -440,7 +440,7 @@ def test_only_files_naming_what_the_scan_looks_for_are_parsed(
     ]
 
 
-@pytest.mark.parametrize("total, found", [(22, "traceai"), (21, "none")])
+@pytest.mark.parametrize("total, found", [(22, "traceai"), (21, "unknown")])
 def test_the_scan_parses_only_up_to_its_total(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: int, found: str
 ) -> None:
@@ -459,7 +459,7 @@ def test_a_file_that_runs_the_parser_out_of_memory_counts_for_nothing(tmp_path: 
     with pytest.raises(MemoryError):
         ast.parse((source / "agent.py").read_text())
 
-    assert detect_instrumentation(source) == "none"
+    assert detect_instrumentation(source) == "unknown"
 
 
 @pytest.mark.parametrize("listed", [list, lambda names: list(reversed(names))])
@@ -589,8 +589,8 @@ def _package(dependencies: dict[str, str], field: str = "dependencies") -> str:
             "none",
         ),
         ({"package.json": _package({"openai": "^4.0.0"})}, "none"),
-        ({"package.json": "{not json"}, "none"),
-        ({"package.json": "[]"}, "none"),
+        ({"package.json": "{not json"}, "unknown"),
+        ({"package.json": "[]"}, "unknown"),
         ({"package.json": json.dumps({"dependencies": ["@traceai/fi-core"]})}, "none"),
         # Only the folder's own manifest counts, never an installed package's.
         (
@@ -643,7 +643,7 @@ def test_a_package_json_that_is_a_link_or_too_large_is_not_read(tmp_path: Path) 
     linked = tmp_path / "linked"
     linked.mkdir()
     (linked / "package.json").symlink_to(elsewhere)
-    assert detect_instrumentation(linked) == "none"
+    assert detect_instrumentation(linked) == "unknown"
 
     large = tmp_path / "large"
     large.mkdir()
@@ -651,7 +651,7 @@ def test_a_package_json_that_is_a_link_or_too_large_is_not_read(tmp_path: Path) 
     (large / "package.json").write_text(
         _package({"@traceai/fi-core": "1.0.0"}) + padding, encoding="utf-8"
     )
-    assert detect_instrumentation(large) == "none"
+    assert detect_instrumentation(large) == "unknown"
 
 
 def _saved_instrumentation(
@@ -1194,7 +1194,7 @@ def test_an_unread_manifest_ends_the_walk(tmp_path: Path) -> None:
 
     assert (
         instrumentation_evidence.detect_node_instrumentation(_repository(tmp_path, files), "agent/src")
-        == "none"
+        == "unknown"
     )
 
 
@@ -1584,4 +1584,56 @@ def test_detect_script_instrumentation_enforces_work_budget(
     assert instrumentation_evidence.detect_script_instrumentation(repo) == "traceai"
 
     monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_WORK", 2_000)
-    assert instrumentation_evidence.detect_script_instrumentation(repo) == "none"
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
+
+
+def test_contract_saves_unknown_instrumentation_when_python_scan_leaves_code_unread(
+    tmp_path: Path,
+) -> None:
+    """When a Python file exceeds the parse size cap and no tracing is found in readable files,
+    the saved contract records instrumentation as ``unknown`` rather than a definite ``none``."""
+    files = {
+        "agent.py": _padded("import traceai_openai\n", LARGEST_PARSED_MODULE + 1),
+        "helper.py": "import os\n",
+    }
+    runtime = {"language": "python", "command": ["python", "agent.py"]}
+
+    assert _saved_instrumentation(tmp_path, files, runtime) == "unknown"
+
+
+def test_contract_saves_unknown_instrumentation_when_node_manifest_is_unread(
+    tmp_path: Path,
+) -> None:
+    """When a Node agent's package.json exceeds the manifest cap, the saved contract records
+    instrumentation as ``unknown`` rather than a definite ``none``."""
+    padding = " " * instrumentation_evidence._LARGEST_PACKAGE_JSON
+    files = {"package.json": _package({"@traceai/fi-core": "^1.4.1"}) + padding}
+
+    assert _saved_instrumentation(tmp_path, files, _NODE_RUNTIME) == "unknown"
+
+
+def test_contract_saves_none_when_all_python_code_is_read_and_untraced(
+    tmp_path: Path,
+) -> None:
+    """Positive control: when every file is read and no tracing is imported, instrumentation
+    is still saved as a definite ``none``."""
+    files = {"agent.py": "import json\n"}
+    runtime = {"language": "python", "command": ["python", "agent.py"]}
+
+    assert _saved_instrumentation(tmp_path, files, runtime) == "none"
+
+
+def test_detect_script_instrumentation_returns_unknown_when_file_cap_leaves_code_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the JS/TS file cap stops the scan before all files are read and no tracing was
+    found, detect_script_instrumentation reports ``unknown`` rather than ``none``."""
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_FILES", 1)
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_plain.ts": "export const x = 1;\n",
+            "b_trace.ts": "import '@traceai/langchain';\n",
+        },
+    )
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
