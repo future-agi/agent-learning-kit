@@ -1778,14 +1778,38 @@ NODE_TOOLCHAIN_PROBE = (
 )
 
 
+BUN_TOOLCHAIN_PROBE = (
+    "import shutil,subprocess,sys; "
+    "binary=shutil.which('bun'); "
+    "binary or sys.exit('runtime_bun_toolchain_missing: provision pinned Bun in the certified image'); "
+    "actual=subprocess.check_output([binary,'--version'],text=True).strip(); "
+    "print('Bun toolchain '+actual,flush=True); "
+    "actual==sys.argv[1] or sys.exit('runtime_bun_toolchain_version_mismatch: '+actual)"
+)
+
+_BUN_TOOLCHAIN_FAILURE_PREFIXES = (
+    "runtime_unsupported:",
+    "runtime_bun_toolchain_missing:",
+    "runtime_bun_toolchain_version_mismatch:",
+)
+
+
 def _toolchain_probe_unsupported(step: Sequence[str], stderr: str | None) -> str:
-    """The reason the harness's Node toolchain probe gave for the image lacking a toolchain, else
-    empty. Only that exact step can blame the image this way, not a step shaped like it."""
+    """The reason a harness toolchain probe gave for the image lacking a toolchain, else
+    empty. Only those exact probe steps can blame the image this way, not arbitrary steps."""
     lines = (stderr or "").strip().splitlines()
+    if not lines:
+        return ""
+    step_list = list(step)
     if (
-        list(step) == ["python3", "-I", "-c", NODE_TOOLCHAIN_PROBE]
-        and lines
+        step_list == ["python3", "-I", "-c", NODE_TOOLCHAIN_PROBE]
         and lines[-1].startswith("runtime_unsupported:")
+    ):
+        return lines[-1]
+    if (
+        len(step_list) == 5
+        and step_list[:4] == ["python3", "-I", "-c", BUN_TOOLCHAIN_PROBE]
+        and lines[-1].startswith(_BUN_TOOLCHAIN_FAILURE_PREFIXES)
     ):
         return lines[-1]
     return ""
