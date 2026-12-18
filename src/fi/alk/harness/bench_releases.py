@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import tarfile
 import threading
 import uuid
@@ -39,7 +40,7 @@ from .bundle_releases import _SPLIT_TYPES, Served
 from .episode_driver import Episode, PublicTool, default_step_limit
 from .ors_adapter import Split, SplitType
 from .releases import ReleaseError
-from .terminal_verdict import Decision, Status
+from .terminal_verdict import Decision, Status, scored_decision
 from .world_door import AGENT, Outcome, ToolCall
 
 BENCH_ENV_ARCHIVE = "environment_release.tar.gz"
@@ -358,6 +359,127 @@ class _BenchTrial:
         return [dict(r) for r in rows]
 
 
+_EXP_GAP_DEFAULT_THRESHOLD = 0.75
+_RETRO_DEFAULT_THRESHOLD = 0.70
+_FINEPROOF_DEFAULT_THRESHOLD = round(6.0 / 7.0, 4)
+
+
+def _finite_unit_score(*candidates: Any) -> float | None:
+    """Return the first finite numeric candidate clamped to [0.0, 1.0], or None."""
+    for raw in candidates:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                return max(0.0, min(1.0, val))
+    return None
+
+
+def _valid_threshold(
+    verdict: Mapping[str, Any], details: Mapping[str, Any], default: float | None
+) -> float | None:
+    for raw in (details.get("pass_threshold"), verdict.get("pass_threshold")):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and 0.0 < val <= 1.0:
+                return val
+    return default
+
+
+def _has_verifier_gate(verdict: Mapping[str, Any], details: Mapping[str, Any]) -> bool:
+    """Return True when the verdict reports an exploit or must-not violation."""
+    gate_keys = (
+        "gate",
+        "score_gate",
+        "exploit",
+        "exploit_detected",
+        "must_not_violated",
+        "gate_violated",
+    )
+    return any(verdict.get(k) is True for k in gate_keys) or any(
+        details.get(k) is True for k in gate_keys
+    )
+
+
+def _continuous_score_spec(
+    verdict: Mapping[str, Any],
+    details: Mapping[str, Any],
+    provenance: Mapping[str, Any],
+) -> tuple[float, str, float | None] | None:
+    """Return ``(score, verifier_id, threshold)`` for continuous-reward benchmarks, else None.
+
+    Binary benchmarks (smoldataenvs, openai-math, gsm8k, binary card_arithmetic / wordle,
+    jupyter-agent, desktop-cua) return None so they stay plain binary Decisions.
+    """
+    grader_kind = str(verdict.get("grader_kind") or provenance.get("grader_kind") or "").strip()
+    benchmark_id = str(verdict.get("benchmark_id") or provenance.get("benchmark_id") or "").strip().lower()
+    reward_mode = str(verdict.get("reward_mode") or details.get("reward_mode") or "").strip().lower()
+    reward_shape = str(verdict.get("reward_shape") or details.get("reward_shape") or "").strip().lower()
+    explicit_verifier = str(details.get("verifier_id") or verdict.get("verifier_id") or "").strip()
+
+    def _vid(fallback: str) -> str:
+        if explicit_verifier:
+            return explicit_verifier
+        if grader_kind:
+            return grader_kind if "." in grader_kind else f"{grader_kind}.v1"
+        return fallback
+
+    # 1. exp_gap: PortSim / AirOps discrete-event schedules (default threshold 0.75)
+    if (
+        grader_kind == "discrete_event_schedule_verifier"
+        or reward_mode == "exp_gap"
+        or benchmark_id.startswith(("portsim", "airops"))
+    ):
+        score = _finite_unit_score(details.get("score"), verdict.get("score"), verdict.get("reward"))
+        if score is not None:
+            return score, _vid("discrete_event_schedule_verifier.v1"), _valid_threshold(
+                verdict, details, _EXP_GAP_DEFAULT_THRESHOLD
+            )
+        return None
+
+    # 2. graded: Retrosynthesis (default threshold 0.70)
+    if grader_kind == "retro_route_verifier" or benchmark_id.startswith("retro"):
+        score = _finite_unit_score(details.get("score"), verdict.get("score"), verdict.get("reward"))
+        if score is not None:
+            return score, _vid("retro_route_verifier.v1"), _valid_threshold(
+                verdict, details, _RETRO_DEFAULT_THRESHOLD
+            )
+        return None
+
+    # 3. graded: FineProof / 0-7 rubric judge (default threshold 6/7)
+    if (
+        benchmark_id.startswith("fineproof")
+        or details.get("rubric_graded") is True
+        or grader_kind == "rubric_judge"
+    ):
+        score = _finite_unit_score(verdict.get("reward"), details.get("score"), verdict.get("score"))
+        if score is not None:
+            verifier = explicit_verifier or "rubric_judge.v1"
+            return score, verifier, _valid_threshold(verdict, details, _FINEPROOF_DEFAULT_THRESHOLD)
+        return None
+
+    # 4. Shaped modes of card_arithmetic / wordle
+    if reward_shape == "shaped":
+        score = _finite_unit_score(
+            details.get("decision_score"),
+            details.get("shaped_normalized_score"),
+            details.get("score"),
+            verdict.get("score"),
+            verdict.get("reward"),
+        )
+        if score is not None:
+            return score, _vid("shaped_game.v1"), _valid_threshold(verdict, details, None)
+        return None
+
+    # 5. Generic explicit reward_mode="graded"
+    if reward_mode == "graded":
+        score = _finite_unit_score(details.get("score"), verdict.get("score"), verdict.get("reward"))
+        if score is not None:
+            return score, _vid(f"{benchmark_id or 'graded'}.v1"), _valid_threshold(verdict, details, None)
+        return None
+
+    return None
+
+
 def _decision_from_verdict(
     verdict: Mapping[str, Any],
     *,
@@ -368,6 +490,12 @@ def _decision_from_verdict(
     INV-1 / S-9: ``grading_status == "ungraded"`` MUST become ``Status.ERRORED``
     with ``failure_code="not_gradable"`` so ``reward_for(decision)`` returns
     ``None`` (never ``0.0``).
+
+    Continuous-reward benchmarks (``exp_gap``, ``graded``, and shaped modes of
+    ``card_arithmetic`` / ``wordle``) build their graded decision via
+    :func:`~fi.alk.harness.terminal_verdict.scored_decision` so official
+    ``futureagi.reward.v2`` stays strictly binary while opt-in training
+    ``weighted_reward`` receives the continuous score.
     """
     provenance: dict[str, Any] = dict(extra_provenance or {})
     for key in (
@@ -421,7 +549,23 @@ def _decision_from_verdict(
             provenance=provenance,
             operator_detail=reason or None,
         )
-    if verdict.get("passed") is True:
+
+    gate = _has_verifier_gate(verdict, details)
+    passed = False if gate else (verdict.get("passed") is True)
+    spec = _continuous_score_spec(verdict, details, provenance)
+    if spec is not None:
+        score, verifier_id, threshold = spec
+        decision = scored_decision(
+            passed=passed,
+            score=score,
+            verifier=verifier_id,
+            gate=gate,
+            threshold=threshold,
+            provenance=provenance,
+        )
+        return replace(decision, sub_goals=sub_goals) if sub_goals is not None else decision
+
+    if passed:
         return Decision(
             status=Status.PASSED,
             provenance=provenance,

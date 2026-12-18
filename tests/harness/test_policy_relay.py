@@ -1000,6 +1000,10 @@ def test_b1a_spawn_world_processes_strips_and_redirects_all_agent_owned_processe
         require_declared_user=False,
         chown=None,
         prober=None,
+        runtime_validation=False,
+        build_inputs={},
+        site_tls={},
+        retain_process_log=None,
     )
     monkeypatch.setattr(pr, "build_endpoints", lambda *args, **kwargs: {})
     monkeypatch.setattr(pr, "configuration_addresses_from_endpoints", lambda _e: {})

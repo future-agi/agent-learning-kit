@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ...bench.world_observation import WorldObservation
-from ..terminal_verdict import Decision, Status
+from ..terminal_verdict import Decision, Status, scored_decision
 from .latex import canonical_latex, grade_latex, normalize_latex
 from .layout import score_layout
 from .vqa_judge import DescriptiveVqaJudge, JudgeUnavailable
@@ -350,9 +350,11 @@ def latex_ocr_verifier(record: PredictionRecord) -> Decision:
         )
     grade = grade_latex(str(record.answer or ""), record.reference)
     passed = grade.exact_match and grade.length_factor == 1.0
-    return Decision(
-        status=Status.PASSED if passed else Status.FAILED,
+    return scored_decision(
+        passed=passed,
         score=grade.reward,
+        verifier=verifier_id_of(latex_ocr_verifier),
+        gate=(grade.length_factor == 0.0 and not passed),
     )
 
 
@@ -381,14 +383,20 @@ def ocr_cer_verifier(record: PredictionRecord) -> Decision:
         )
     raw_pred = str(record.answer or "")
     if is_overlong(raw_pred, raw_ref):
-        return Decision(status=Status.FAILED, score=0.0)
+        return scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=verifier_id_of(ocr_cer_verifier),
+            gate=True,
+        )
     predicted = normalize_text(raw_pred)
     cer = _levenshtein(list(predicted), list(target)) / len(target)
     exact = predicted == target
     reward = ERROR_WEIGHT * max(0.0, 1.0 - cer) + EXACT_WEIGHT * float(exact)
-    return Decision(
-        status=Status.PASSED if exact else Status.FAILED,
+    return scored_decision(
+        passed=exact,
         score=reward,
+        verifier=verifier_id_of(ocr_cer_verifier),
     )
 
 
@@ -421,9 +429,11 @@ def asr_verifier(record: PredictionRecord) -> Decision:
                 failure_detail="the corpus verifier failed",
             )
         correct = (raw_pred.strip().casefold() == raw_ref.strip().casefold()) and not overlong
-        return Decision(
-            status=Status.PASSED if correct else Status.FAILED,
+        return scored_decision(
+            passed=correct,
             score=1.0 if correct else 0.0,
+            verifier=verifier_id_of(asr_verifier),
+            gate=overlong,
         )
 
     family = record.family if record.family in ("transcription", "verbatim_transcription") else "transcription"
@@ -451,7 +461,12 @@ def asr_verifier(record: PredictionRecord) -> Decision:
             failure_detail="the corpus verifier failed",
         )
     if overlong:
-        return Decision(status=Status.FAILED, score=0.0)
+        return scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=verifier_id_of(asr_verifier),
+            gate=True,
+        )
 
     pred_norm = normalize_asr_text(raw_pred, family)
     if unit == "cer":
@@ -465,9 +480,10 @@ def asr_verifier(record: PredictionRecord) -> Decision:
     err = _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens)
     exact = pred_norm == ref_norm
     reward = ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
-    return Decision(
-        status=Status.PASSED if exact else Status.FAILED,
+    return scored_decision(
+        passed=exact,
         score=reward,
+        verifier=verifier_id_of(asr_verifier),
     )
 
 
@@ -492,9 +508,11 @@ def mcq_vqa_verifier(record: PredictionRecord) -> Decision:
     raw_pred = str(record.answer or "")
     overlong = is_overlong(raw_pred, raw_ref)
     exact = (raw_pred.strip() == raw_ref) and not overlong
-    return Decision(
-        status=Status.PASSED if exact else Status.FAILED,
+    return scored_decision(
+        passed=exact,
         score=1.0 if exact else 0.0,
+        verifier=verifier_id_of(mcq_vqa_verifier),
+        gate=overlong,
     )
 
 
@@ -543,9 +561,10 @@ def layout_detection_verifier(record: PredictionRecord) -> Decision:
             failure_code="verifier_failed",
             failure_detail="the corpus verifier failed",
         )
-    return Decision(
-        status=Status.PASSED if metrics.get("exact_match") else Status.FAILED,
+    return scored_decision(
+        passed=bool(metrics.get("exact_match")),
         score=reward,
+        verifier=verifier_id_of(layout_detection_verifier),
     )
 
 
@@ -593,9 +612,10 @@ def descriptive_vqa_verifier(
             failure_detail="the corpus verifier failed",
         )
     passed = bool(metrics.get("judge_accepted"))
-    return Decision(
-        status=Status.PASSED if passed else Status.FAILED,
+    return scored_decision(
+        passed=passed,
         score=reward,
+        verifier=verifier_id_of(descriptive_vqa_verifier),
     )
 
 

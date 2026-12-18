@@ -628,12 +628,22 @@ def test_layout_detection_strict_parse_matching_and_mean_f1() -> None:
     dec_exact = layout_detection_verifier(rec_exact)
     assert dec_exact.status is Status.PASSED and reward_for(dec_exact) == pytest.approx(1.0)
 
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
     rec_partial = PredictionRecord(
         task="t", family="layout_detection", language="en", script=None,
         answer=pred_75, kind="boxes", reference=ref_json, image_size=(200, 200),
     )
     dec_partial = layout_detection_verifier(rec_partial)
-    assert dec_partial.status is Status.FAILED and reward_for(dec_partial) == pytest.approx(0.6)
+    assert dec_partial.status is Status.FAILED and reward_for(dec_partial) == 0.0
+    assert dec_partial.score == pytest.approx(0.6)
+    assert weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(dec_partial, provenance={**(dec_partial.provenance or {}), "split": "train"}),
+    ) == scored_reward(passed=False, score=0.6, verifier="layout_detection.v1")
 
     # Malformed / empty reference -> ERRORED, score=None (INV-1).
     rec_empty_ref = PredictionRecord(
@@ -823,14 +833,24 @@ def test_verbatim_transcription_nfkc_and_08_02_cer_asr_rewards() -> None:
     )
     assert ocr_exact.status is Status.PASSED and reward_for(ocr_exact) == pytest.approx(1.0)
 
-    # 1 char substitution in 10 chars -> CER = 0.1 -> reward = 0.8 * 0.9 + 0.0 = 0.72.
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
+    # 1 char substitution in 10 chars -> CER = 0.1 -> score = 0.8 * 0.9 + 0.0 = 0.72.
     ocr_partial = ocr_cer_verifier(
         PredictionRecord(
             task="t", family="section_ocr", language="en", script=None,
             answer="HelloWorlx", kind="text", reference="HelloWorld",
         )
     )
-    assert ocr_partial.status is Status.FAILED and reward_for(ocr_partial) == pytest.approx(0.72)
+    assert ocr_partial.status is Status.FAILED and reward_for(ocr_partial) == 0.0
+    assert ocr_partial.score == pytest.approx(0.72)
+    assert weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(ocr_partial, provenance={**(ocr_partial.provenance or {}), "split": "train"}),
+    ) == scored_reward(passed=False, score=ocr_partial.score, verifier="ocr_cer.v1")
 
     # Raw overlong guard catches whitespace padding even when normalized strings match!
     ocr_padded = ocr_cer_verifier(
@@ -840,6 +860,7 @@ def test_verbatim_transcription_nfkc_and_08_02_cer_asr_rewards() -> None:
         )
     )
     assert ocr_padded.status is Status.FAILED and reward_for(ocr_padded) == 0.0
+    assert ocr_padded.score_gate is True
 
     # ASR verifier: transcription ignores punctuation/case; verbatim_transcription penalizes it!
     asr_tx = asr_verifier(
@@ -864,8 +885,13 @@ def test_verbatim_transcription_nfkc_and_08_02_cer_asr_rewards() -> None:
             answer="Hello, world!", kind="text", reference="Hello, World!",
         )
     )
-    # 1 of 2 words matches ("Hello,") -> WER = 0.5 -> reward = 0.8 * 0.5 = 0.4.
-    assert asr_verb_partial.status is Status.FAILED and reward_for(asr_verb_partial) == pytest.approx(0.4)
+    # 1 of 2 words matches ("Hello,") -> WER = 0.5 -> score = 0.8 * 0.5 = 0.4.
+    assert asr_verb_partial.status is Status.FAILED and reward_for(asr_verb_partial) == 0.0
+    assert asr_verb_partial.score == pytest.approx(0.4)
+    assert weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(asr_verb_partial, provenance={**(asr_verb_partial.provenance or {}), "split": "train"}),
+    ) == scored_reward(passed=False, score=asr_verb_partial.score, verifier="asr_error_rate.v1")
 
     # ASR Kannada with reward_unit="cer" vs "script" (WER).
     ref_kn = "ಬೆಂಗಳೂರು ನಗರ"
@@ -882,10 +908,21 @@ def test_verbatim_transcription_nfkc_and_08_02_cer_asr_rewards() -> None:
             answer=pred_kn, kind="text", reference=ref_kn, reward_unit="cer",
         )
     )
-    assert reward_for(d_kn_wer) == pytest.approx(0.8 * 0.5)
+    assert reward_for(d_kn_wer) == 0.0 and reward_for(d_kn_cer) == 0.0
+    assert d_kn_wer.score == pytest.approx(0.8 * 0.5)
     expected_kn_cer = 1.0 / len(ref_kn)
-    assert reward_for(d_kn_cer) == pytest.approx(0.8 * (1.0 - expected_kn_cer))
-    assert reward_for(d_kn_cer) > reward_for(d_kn_wer)  # type: ignore[operator]
+    assert d_kn_cer.score == pytest.approx(0.8 * (1.0 - expected_kn_cer))
+    assert d_kn_cer.score is not None and d_kn_wer.score is not None
+    assert d_kn_cer.score > d_kn_wer.score
+    wb_wer = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(d_kn_wer, provenance={**(d_kn_wer.provenance or {}), "split": "train"}),
+    )
+    wb_cer = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(d_kn_cer, provenance={**(d_kn_cer.provenance or {}), "split": "train"}),
+    )
+    assert wb_cer is not None and wb_wer is not None and wb_cer["value"] > wb_wer["value"]
 
     # ASR raw overlong guard -> 0.0.
     d_asr_over = asr_verifier(

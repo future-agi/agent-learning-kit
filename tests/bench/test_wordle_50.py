@@ -198,12 +198,25 @@ def test_wordle_shaped_reward_arithmetic_and_loss_bound() -> None:
     assert reward_for(dec_bin) == 1.0
     assert info_bin["reward"] == 1.0
 
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
     dec_shp, info_shp = evaluate_wordle_decision(
         solved=True, done=True, guesses_used=1, reward_shape=REWARD_SHAPE_SHAPED
     )
     assert dec_shp.status is Status.PASSED
     assert dec_shp.score == pytest.approx(norm1, abs=1e-6)
-    assert reward_for(dec_shp) == pytest.approx(norm1, abs=1e-6)
+    assert dec_shp.score_verifier == "game_state_verifier.v1"
+    assert reward_for(dec_shp) == 1.0  # official futureagi.reward.v2 stays binary
+    wblock = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(dec_shp, provenance={**(dec_shp.provenance or {}), "split": "train"}),
+    )
+    assert wblock == scored_reward(
+        passed=True, score=norm1, verifier="game_state_verifier.v1"
+    )
     assert info_shp["shaped_raw_score"] == pytest.approx(raw1, abs=1e-6)
 
 

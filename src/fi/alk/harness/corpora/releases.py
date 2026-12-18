@@ -658,6 +658,8 @@ class CorpusReleases(Served):
         }
         if post_grade_attribution is not None:
             provenance["attribution"] = post_grade_attribution
+        if raw_decision.score is not None and not raw_decision.score_verifier:
+            return replace(raw_decision, provenance=provenance, score_verifier=vid)
         return replace(raw_decision, provenance=provenance)
 
 

@@ -272,13 +272,27 @@ def test_binary_vs_shaped_decision_score_grading() -> None:
     assert reward_for(dec_bin_near) == 0.0
     assert g_bin_near["valid"] is True
 
-    # Shaped mode uses Decision.score -> round(0.3 * closeness**2, 6)
+    # Shaped mode uses scored_decision -> official reward_for stays binary 0.0 while
+    # Decision.score carries round(0.3 * closeness**2, 6) and weighted_block delivers continuous reward
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
     dec_shp_near, g_shp_near = evaluate_card_decision(
         expr_2025, values, 2030, reward_shape=REWARD_SHAPE_SHAPED
     )
     assert dec_shp_near.status is Status.FAILED
     assert dec_shp_near.score == expected_shaped
-    assert reward_for(dec_shp_near) == expected_shaped
+    assert dec_shp_near.score_verifier == "card_expression_verifier.v1"
+    assert reward_for(dec_shp_near) == 0.0
+    wblock = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(dec_shp_near, provenance={**(dec_shp_near.provenance or {}), "split": "train"}),
+    )
+    assert wblock == scored_reward(
+        passed=False, score=expected_shaped, verifier="card_expression_verifier.v1"
+    )
     assert 0.0 < expected_shaped <= 0.3
     assert g_shp_near["valid"] is True
 

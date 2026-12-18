@@ -23,6 +23,56 @@ from typing import Any
 EVAL_CARD_SCHEMA_VERSION = "futureagi.eval-card.v1"
 MIN_COMPLETE_COVERAGE = 0.90
 _Z_95 = 1.959963984540054
+_WEIGHTED_REWARD_PREFIX = "futureagi.reward.weighted"
+
+
+def _is_weighted_reward_definition(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    return value.strip().startswith(_WEIGHTED_REWARD_PREFIX)
+
+
+def _extract_verifier_id(mapping: Mapping[str, Any]) -> str:
+    """Extract a canonical verifier_id string from an evaluation, episode, or provenance mapping."""
+    direct = mapping.get("verifier_id")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    prov = mapping.get("provenance")
+    if isinstance(prov, Mapping):
+        ver = prov.get("verifier")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+        if isinstance(ver, Mapping):
+            vid = ver.get("id")
+            if isinstance(vid, str) and vid.strip():
+                return vid.strip()
+    ver = mapping.get("verifier")
+    if isinstance(ver, str) and ver.strip():
+        return ver.strip()
+    if isinstance(ver, Mapping):
+        vid = ver.get("id")
+        if isinstance(vid, str) and vid.strip():
+            return vid.strip()
+    weighted = mapping.get("weighted_reward")
+    if isinstance(weighted, Mapping):
+        score_block = weighted.get("score")
+        if isinstance(score_block, Mapping):
+            vid = score_block.get("verifier_id")
+            if isinstance(vid, str) and vid.strip():
+                return vid.strip()
+    return ""
+
+
+def _extract_weighted_reward_definition(mapping: Mapping[str, Any]) -> str:
+    direct = mapping.get("weighted_reward_definition")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    weighted = mapping.get("weighted_reward")
+    if isinstance(weighted, Mapping):
+        defn = weighted.get("definition")
+        if isinstance(defn, str) and defn.strip():
+            return defn.strip()
+    return ""
 
 
 def wilson_ci95(mean: float, n: int) -> tuple[float, float]:
@@ -47,12 +97,18 @@ def _ungraded_code(record: Mapping[str, Any]) -> str:
 
 
 def _extract_graded_score(record: Mapping[str, Any]) -> float | None:
-    """Return numeric reward/score for a graded episode, or ``None`` if ungraded (INV-1)."""
+    """Return numeric official reward/score for a graded episode, or ``None`` if ungraded (INV-1).
+
+    Opt-in training ``weighted_reward`` values are strictly excluded and NEVER reported as the
+    official evaluation score.
+    """
     if (
         record.get("usable") is False
         or record.get("measured") is False
         or record.get("graded") is False
     ):
+        return None
+    if _is_weighted_reward_definition(record.get("reward_definition")):
         return None
     status = str(record.get("status") or "").strip().lower()
     grading_status = str(record.get("grading_status") or "").strip().lower()
@@ -167,6 +223,7 @@ def build_eval_card(
     environment_digest: str = "",
     suite_digest: str = "",
     reward_definition: str = "",
+    weighted_reward_definition: str = "",
     checkpoint_sha256: str = "",
     verifier_id: str = "",
     public_exposure: str = "held_out_private",
@@ -195,6 +252,36 @@ def build_eval_card(
             episodes, model_name=m_name, planned=planned
         )
         resolved_models.append(m_row)
+        if not verifier_id:
+            ep_vids = {
+                vid
+                for ep in episodes
+                if isinstance(ep, Mapping)
+                for vid in (_extract_verifier_id(ep),)
+                if vid
+            }
+            if len(ep_vids) == 1:
+                verifier_id = next(iter(ep_vids))
+        if not reward_definition:
+            ep_defs = {
+                str(ep.get("reward_definition") or "").strip()
+                for ep in episodes
+                if isinstance(ep, Mapping)
+                and str(ep.get("reward_definition") or "").strip()
+                and not _is_weighted_reward_definition(ep.get("reward_definition"))
+            }
+            if len(ep_defs) == 1:
+                reward_definition = next(iter(ep_defs))
+        if not weighted_reward_definition:
+            ep_wdefs = {
+                wdef
+                for ep in episodes
+                if isinstance(ep, Mapping)
+                for wdef in (_extract_weighted_reward_definition(ep),)
+                if wdef
+            }
+            if len(ep_wdefs) == 1:
+                weighted_reward_definition = next(iter(ep_wdefs))
     elif isinstance(evaluation, Mapping):
         eval_planned = int(
             planned
@@ -262,8 +349,25 @@ def build_eval_card(
             environment_digest = str(evaluation["environment_digest"])
         if not suite_digest and evaluation.get("suite_digest"):
             suite_digest = str(evaluation["suite_digest"])
-        if not verifier_id and evaluation.get("verifier_id"):
-            verifier_id = str(evaluation["verifier_id"])
+        if not verifier_id:
+            verifier_id = _extract_verifier_id(evaluation)
+        if not reward_definition:
+            eval_def = str(evaluation.get("reward_definition") or "").strip()
+            if eval_def and not _is_weighted_reward_definition(eval_def):
+                reward_definition = eval_def
+        if not weighted_reward_definition:
+            weighted_reward_definition = _extract_weighted_reward_definition(evaluation)
+
+    if isinstance(evaluation, Mapping):
+        if not verifier_id:
+            verifier_id = _extract_verifier_id(evaluation)
+        if not weighted_reward_definition:
+            weighted_reward_definition = _extract_weighted_reward_definition(evaluation)
+
+    if _is_weighted_reward_definition(reward_definition):
+        if not weighted_reward_definition:
+            weighted_reward_definition = str(reward_definition).strip()
+        reward_definition = ""
 
     provenance = {
         "alk_commit": str(alk_commit or ""),
@@ -272,6 +376,7 @@ def build_eval_card(
         "environment_digest": str(environment_digest or ""),
         "suite_digest": str(suite_digest or ""),
         "reward_definition": str(reward_definition or ""),
+        "weighted_reward_definition": str(weighted_reward_definition or ""),
         "checkpoint_sha256": str(checkpoint_sha256 or ""),
         "verifier_id": str(verifier_id or ""),
         "public_exposure": str(public_exposure or "held_out_private"),
@@ -362,11 +467,14 @@ def render_eval_card_markdown(card: Mapping[str, Any]) -> str:
         "environment_digest",
         "suite_digest",
         "reward_definition",
+        "weighted_reward_definition",
         "verifier_id",
         "checkpoint_sha256",
         "public_exposure",
         "seeds",
     ):
+        if key == "weighted_reward_definition" and not prov.get(key):
+            continue
         lines.append(f"| `{key}` | `{prov.get(key, '')}` |")
     lines.append("")
     return "\n".join(lines)

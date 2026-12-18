@@ -51,7 +51,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ...harness.terminal_verdict import Decision, Status, reward_for
+from ...harness.terminal_verdict import Decision, Status, reward_for, scored_decision
 from .._errors import BenchError
 from ..runner_protocol import (
     RUNNER_KIND_STATEFUL_GAME,
@@ -177,17 +177,23 @@ def evaluate_wordle_decision(
         max_guesses=max_guesses,
         max_greens=max_greens,
     )
-    decision = Decision(
-        status=Status.PASSED if solved else Status.FAILED,
-        score=shaped_normalized if effective_shape == REWARD_SHAPE_SHAPED else None,
-    )
-    final_reward = reward_for(decision)
+    if effective_shape == REWARD_SHAPE_SHAPED:
+        decision = scored_decision(
+            passed=bool(solved),
+            score=shaped_normalized,
+            verifier=f"{GRADER_KIND_GAME_STATE}.v1",
+        )
+        shaped_or_binary_reward = float(shaped_normalized)
+    else:
+        decision = Decision(status=Status.PASSED if solved else Status.FAILED)
+        official = reward_for(decision)
+        shaped_or_binary_reward = 0.0 if official is None else float(official)
     return decision, {
         "reward_shape": effective_shape,
         "shaped_raw_score": shaped_raw,
         "shaped_normalized_score": shaped_normalized,
         "decision_score": decision.score,
-        "reward": 0.0 if final_reward is None else float(final_reward),
+        "reward": shaped_or_binary_reward,
         "max_greens": int(max_greens),
     }
 

@@ -456,7 +456,12 @@ def test_reward_formulas_r8_binding_defaults_and_verifier() -> None:
     mix_14k = compute_reward(14000.0, cost=0.13, hierarchical=False)
     assert mix_8k > mix_14k > 0.0
 
-    # street_geolocation_verifier + reward_for integration (RW-1 Decision.score):
+    # street_geolocation_verifier + binary v2 reward_for + continuous weighted_block integration:
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
     assert street_geolocation_verifier.verifier_id == "street_geolocation_haversine.v1"
     rec_good = PredictionRecord(
         task="t1",
@@ -471,7 +476,14 @@ def test_reward_formulas_r8_binding_defaults_and_verifier() -> None:
     dec_good = street_geolocation_verifier(rec_good)
     assert dec_good.status is Status.PASSED
     assert dec_good.score == pytest.approx(1.0 * (1.0 - 0.04))
-    assert reward_for(dec_good) == pytest.approx(0.96)
+    assert dec_good.score_verifier == "street_geolocation_haversine.v1"
+    assert reward_for(dec_good) == 1.0
+    assert weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(dec_good, provenance={**(dec_good.provenance or {}), "split": "train"}),
+    ) == scored_reward(
+        passed=True, score=dec_good.score, verifier="street_geolocation_haversine.v1"
+    )
 
     rec_far = PredictionRecord(
         task="t2",
@@ -486,7 +498,13 @@ def test_reward_formulas_r8_binding_defaults_and_verifier() -> None:
     dec_far = street_geolocation_verifier(rec_far)
     assert dec_far.status is Status.FAILED
     assert dec_far.score is not None and 0.0 < dec_far.score < 0.2
-    assert reward_for(dec_far) == pytest.approx(dec_far.score)
+    assert reward_for(dec_far) == 0.0
+    assert weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(dec_far, provenance={**(dec_far.provenance or {}), "split": "train"}),
+    ) == scored_reward(
+        passed=False, score=dec_far.score, verifier="street_geolocation_haversine.v1"
+    )
 
     rec_bad_pred = PredictionRecord(
         task="t3",
@@ -884,8 +902,30 @@ def test_served_corpus_door_routes_all_11_tools_through_geo_session_and_grades(
         assert decision.provenance["verifier"] == "street_geolocation_haversine.v1"
         assert decision.score is not None
         # Exact location with multiply cost_mode -> 1.0 * (1.0 - expected_cost).
+        from dataclasses import replace
+
+        from fi.alk.harness.ors_adapter import weighted_block
+        from fi.alk.harness.reward_weighting import (
+            TRAIN_ONLY,
+            WEIGHTED_REWARD_DEFINITION,
+            scored_reward,
+        )
+
         assert decision.score == pytest.approx(1.0 * (1.0 - expected_cost))
-        assert reward_for(decision) == pytest.approx(1.0 - expected_cost)
+        assert decision.score_verifier == "street_geolocation_haversine.v1"
+        assert reward_for(decision) == 1.0
+        # Test split stays train_only; train split delivers continuous scored_reward.
+        assert weighted_block(WEIGHTED_REWARD_DEFINITION, decision) == {
+            "definition": WEIGHTED_REWARD_DEFINITION,
+            "value": None,
+            "reason": TRAIN_ONLY,
+        }
+        assert weighted_block(
+            WEIGHTED_REWARD_DEFINITION,
+            replace(decision, provenance={**(decision.provenance or {}), "split": "train"}),
+        ) == scored_reward(
+            passed=True, score=decision.score, verifier="street_geolocation_haversine.v1"
+        )
         assert "attribution" in decision.provenance
         ep.close()
     finally:

@@ -729,6 +729,15 @@ def test_grade_watercolour_submission_decision_and_aesthetic_verdict(
     assert mock_blocked.score is None
 
     # 1c. Explicit allow_mock_scoring=True offline plumbing path (never claims judged=True!)
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import (
+        TRAIN_ONLY,
+        WEIGHTED_REWARD_DEFINITION,
+        scored_reward,
+    )
+
     decision = grade_watercolour_submission(
         _read_fixture("good_painting"),
         task=task,
@@ -738,7 +747,22 @@ def test_grade_watercolour_submission_decision_and_aesthetic_verdict(
     )
     assert decision.status is Status.PASSED
     assert decision.score is not None and 0.0 < decision.score <= 0.70
-    assert reward_for(decision) == pytest.approx(decision.score)
+    assert decision.score_verifier == "watercolour_aesthetic.v1"
+    assert reward_for(decision) == 1.0  # official futureagi.reward.v2 stays binary
+    # Eval/test split stays train_only; train split delivers continuous scored_reward.
+    wblock_eval = weighted_block(WEIGHTED_REWARD_DEFINITION, decision)
+    assert wblock_eval == {
+        "definition": WEIGHTED_REWARD_DEFINITION,
+        "value": None,
+        "reason": TRAIN_ONLY,
+    }
+    wblock_train = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(decision, provenance={**(decision.provenance or {}), "split": "train"}),
+    )
+    assert wblock_train == scored_reward(
+        passed=True, score=decision.score, verifier="watercolour_aesthetic.v1"
+    )
 
     verdict = extract_aesthetic_verdict(decision)
     assert verdict is not None

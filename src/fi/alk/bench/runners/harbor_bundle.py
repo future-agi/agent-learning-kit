@@ -1390,6 +1390,8 @@ class HarborBundleTaskRunner(ContainerShellTaskRunner):
                 "sample_scores": list(rubric_res.scores),
                 "sanitized_edits": rubric_res.sanitized_edits,
                 "rubric_graded": True,
+                "verifier_id": rubric_res.decision.score_verifier or "rubric_judge.v1",
+                "pass_threshold": rubric_res.decision.score_threshold,
             }
             if rubric_res.decision.failure_code:
                 details["failure_code"] = rubric_res.decision.failure_code

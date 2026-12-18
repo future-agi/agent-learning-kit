@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from fi.alk.harness.terminal_verdict import Decision, Status
+from fi.alk.harness.terminal_verdict import Decision, Status, scored_decision
 
 from .gate import run_gate
 from .judges import AestheticJudge, JudgeScore, RubricMockJudge
@@ -21,6 +21,7 @@ from .render import SketchRendererLike
 from .scoring import compute_watercolour_score
 
 DEFAULT_STEP_BUDGET = 4
+WATERCOLOUR_VERIFIER_ID = "watercolour_aesthetic.v1"
 
 DEFAULT_COMPOSITION_GUIDANCE = (
     "Paint the subject centred with generous breathing room on pale cream or off-white "
@@ -326,9 +327,11 @@ def grade_watercolour_submission(
             "quality_scored": False,
             "breakdown": breakdown.to_dict(),
         }
-        return Decision(
-            status=Status.FAILED,
+        return scored_decision(
+            passed=False,
             score=0.0,
+            verifier=WATERCOLOUR_VERIFIER_ID,
+            gate=True,
             provenance={
                 "task_id": task.task_id if task is not None else None,
                 "split": task.split if task is not None else None,
@@ -418,12 +421,17 @@ def grade_watercolour_submission(
         "mock_scored": use_mock_scoring,
         "breakdown": breakdown.to_dict(),
     }
-    return Decision(
-        status=Status.PASSED,
+    assert breakdown.score is not None
+    return scored_decision(
+        passed=True,
         score=breakdown.score,
+        verifier=WATERCOLOUR_VERIFIER_ID,
         provenance={
             "task_id": task.task_id if task is not None else None,
             "split": task.split if task is not None else None,
             "aesthetic_verdict": verdict,
         },
     )
+
+
+grade_watercolour_submission.verifier_id = WATERCOLOUR_VERIFIER_ID  # type: ignore[attr-defined]

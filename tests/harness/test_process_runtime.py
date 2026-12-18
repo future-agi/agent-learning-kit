@@ -12664,7 +12664,12 @@ print(json.dumps({
 """
 
 
-def test_livekit_hook_and_mark_hook_share_one_file(tmp_path: Path) -> None:
+def test_livekit_hook_and_mark_hook_share_one_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc_tmp = tmp_path / "proc-tmp"
+    proc_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(proc_tmp))
     python = _interpreter_without_fi(tmp_path / "venv")
     site = _opentelemetry_only_site(tmp_path / "otel-site")
     # The repository's own `sitecustomize.py`, which our file shadows and so must hand on to.

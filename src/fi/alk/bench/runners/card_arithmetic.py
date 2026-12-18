@@ -37,7 +37,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
-from ...harness.terminal_verdict import Decision, Status, reward_for
+from ...harness.terminal_verdict import Decision, Status, reward_for, scored_decision
 from .._errors import BenchError
 from ..runner_protocol import (
     VERIFICATION_MODE_BUNDLED_SUITE,
@@ -203,9 +203,15 @@ def evaluate_card_decision(
     )
     graded["extracted_answer"] = extracted
 
-    status = Status.PASSED if graded["exact"] else Status.FAILED
-    score = float(graded["reward"]) if reward_shape == REWARD_SHAPE_SHAPED else None
-    decision = Decision(status=status, score=score)
+    passed = bool(graded["exact"])
+    if reward_shape == REWARD_SHAPE_SHAPED:
+        decision = scored_decision(
+            passed=passed,
+            score=float(graded["reward"]),
+            verifier=f"{GRADER_KIND_CARD_EXPRESSION}.v1",
+        )
+    else:
+        decision = Decision(status=Status.PASSED if passed else Status.FAILED)
     computed_reward = reward_for(decision)
     graded["decision_reward"] = computed_reward
     return decision, graded
@@ -905,7 +911,11 @@ class CardArithmeticRunner:
             reward_shape=effective_shape,
             require_answer_tags=require_tags,
         )
-        final_reward = reward_for(decision)
+        final_reward = (
+            float(decision.score)
+            if decision.score is not None
+            else reward_for(decision)
+        )
         passed = decision.status is Status.PASSED
 
         reason = (

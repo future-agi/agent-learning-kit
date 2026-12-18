@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ....harness.terminal_verdict import Decision, Status
+from ....harness.terminal_verdict import Decision, Status, scored_decision
 from ._client import (
     IncompleteReply,
     JudgeClientConfig,
@@ -49,6 +49,7 @@ MAX_PROOF_BYTES = 4 * MAX_PROOF_CHARS
 MAX_SCORE = 7
 DEFAULT_MAX_TOKENS = 32768
 DEFAULT_PASS_THRESHOLD = 6.0
+RUBRIC_VERIFIER_ID = "rubric_judge.v1"
 DEFAULT_RUBRIC_MODELS: tuple[str, ...] = (
     "openai/gpt-oss-20b:deepinfra",
     "openai/gpt-oss-20b:groq",
@@ -374,6 +375,11 @@ def grade_proof_submission(
     ``reward=None`` (INV-1).
     """
     task_id = str(task.get("id") or "")
+    norm_threshold: float | None = (
+        round(pass_threshold / MAX_SCORE, 4)
+        if 0.0 < pass_threshold <= MAX_SCORE
+        else None
+    )
 
     # Step 1: resolve submission text safely
     raw_proof = proof
@@ -383,7 +389,12 @@ def grade_proof_submission(
 
     if raw_proof is None:
         reason = read_reason or "no proof submitted"
-        decision = Decision(status=Status.FAILED, score=0.0)
+        decision = scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=RUBRIC_VERIFIER_ID,
+            threshold=norm_threshold,
+        )
         trace = _build_rubric_proof_trace(
             task_id=task_id,
             decision=decision,
@@ -409,7 +420,12 @@ def grade_proof_submission(
 
     if not raw_proof.strip():
         reason = "empty proof"
-        decision = Decision(status=Status.FAILED, score=0.0)
+        decision = scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=RUBRIC_VERIFIER_ID,
+            threshold=norm_threshold,
+        )
         trace = _build_rubric_proof_trace(
             task_id=task_id,
             decision=decision,
@@ -435,7 +451,13 @@ def grade_proof_submission(
 
     if len(raw_proof) > MAX_PROOF_CHARS:
         reason = f"proof longer than {MAX_PROOF_CHARS} characters"
-        decision = Decision(status=Status.FAILED, score=0.0)
+        decision = scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=RUBRIC_VERIFIER_ID,
+            gate=True,
+            threshold=norm_threshold,
+        )
         trace = _build_rubric_proof_trace(
             task_id=task_id,
             decision=decision,
@@ -586,9 +608,14 @@ def grade_proof_submission(
     scores = tuple(g["score"] if g["score"] is not None else 0 for g in grades)
     mean_score = sum(scores) / len(scores)
     reward = round(mean_score / MAX_SCORE, 4)
-    status = Status.PASSED if mean_score >= pass_threshold else Status.FAILED
+    passed = mean_score >= pass_threshold
     reason = f"rubric score {mean_score:.2f} / {MAX_SCORE}"
-    decision = Decision(status=status, score=reward)
+    decision = scored_decision(
+        passed=passed,
+        score=reward,
+        verifier=RUBRIC_VERIFIER_ID,
+        threshold=norm_threshold,
+    )
     trace = _build_rubric_proof_trace(
         task_id=task_id,
         decision=decision,

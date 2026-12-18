@@ -29,7 +29,7 @@ from typing import Any, Literal
 
 from ...media import Media
 from ..episode_driver import PublicTool
-from ..terminal_verdict import Decision, Status
+from ..terminal_verdict import Decision, Status, scored_decision
 from .geo_map import MAP_HEIGHT, MAP_WIDTH, render_map_png
 from .geo_places import (
     GEODATA_VERSION,
@@ -41,7 +41,9 @@ from .geo_places import (
 )
 from .manifest import RenderPolicy
 from .render import render_panorama_view
-from .verdict import PredictionRecord
+from .verdict import PredictionRecord, verifier_id_of
+
+STREET_GEOLOCATION_VERIFIER_ID = "street_geolocation_haversine.v1"
 
 # --- Scoring & action-cost constants (exact upstream values) ---------------------------------
 
@@ -530,9 +532,10 @@ def score_geoguessr(
             "png_base64": base64.b64encode(reveal_png).decode("ascii"),
         }
 
-    decision = Decision(
-        status=Status.PASSED if dist_km <= pass_distance_km else Status.FAILED,
+    decision = scored_decision(
+        passed=(dist_km <= pass_distance_km),
         score=reward,
+        verifier=STREET_GEOLOCATION_VERIFIER_ID,
     )
 
     geo_replay: dict[str, Any] = {
@@ -649,7 +652,11 @@ def street_geolocation_verifier(record: PredictionRecord) -> Decision:
         )
     pred_ll = _parse_latlon(record.answer)
     if pred_ll is None:
-        return Decision(status=Status.FAILED, score=0.0)
+        return scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=verifier_id_of(street_geolocation_verifier),
+        )
 
     scored = score_geoguessr_from_record(record, render_reveal_map=False)
     if scored is None:

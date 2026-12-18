@@ -242,12 +242,26 @@ def test_latex_ocr_verifier_with_rw1_graded_rewards() -> None:
     assert d_empty.score == pytest.approx(0.0)
     assert reward_for(d_empty) == pytest.approx(0.0)
 
-    # Partial -> FAILED with continuous score in (0, 0.6], reward_for returns that exact score!
+    # Partial -> FAILED with continuous score in (0, 0.6]; official reward_for stays binary 0.0
+    # while opt-in weighted_block delivers continuous scored_reward on train split.
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
     d_partial = latex_ocr_verifier(_rec(target + "z", target))
     assert d_partial.status is Status.FAILED
     assert d_partial.score is not None
     assert 0.0 < d_partial.score <= 0.6
-    assert reward_for(d_partial) == pytest.approx(d_partial.score)
+    assert d_partial.score_verifier == "latex_ocr_cer.v1"
+    assert reward_for(d_partial) == 0.0
+    wb_partial = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(d_partial, provenance={**(d_partial.provenance or {}), "split": "train"}),
+    )
+    assert wb_partial == scored_reward(
+        passed=False, score=d_partial.score, verifier="latex_ocr_cer.v1"
+    )
 
     # Degenerate padded -> FAILED, score=0.0, reward_for=0.0
     d_padded = latex_ocr_verifier(_rec(target + " " * 10000, target))
@@ -441,7 +455,27 @@ def test_latex_ocr_fixture_adapter_hosted_cc0_seal_load_and_grade_roundtrip(tmp_
                 elif label == "exact":
                     assert rew == 1.0 and dec.status is Status.PASSED
                 elif label == "partial":
-                    assert 0.0 < rew < 1.0 and dec.status is Status.FAILED
+                    from dataclasses import replace
+
+                    from fi.alk.harness.ors_adapter import weighted_block
+                    from fi.alk.harness.reward_weighting import (
+                        TRAIN_ONLY,
+                        WEIGHTED_REWARD_DEFINITION,
+                        scored_reward,
+                    )
+
+                    assert rew == 0.0 and dec.status is Status.FAILED
+                    assert dec.score is not None and 0.0 < dec.score < 1.0
+                    # Test split stays train_only; train split delivers continuous scored_reward.
+                    wb_test = weighted_block(WEIGHTED_REWARD_DEFINITION, dec)
+                    assert wb_test is not None and wb_test["value"] is None and wb_test["reason"] == TRAIN_ONLY
+                    wb_train = weighted_block(
+                        WEIGHTED_REWARD_DEFINITION,
+                        replace(dec, provenance={**(dec.provenance or {}), "split": "train"}),
+                    )
+                    assert wb_train == scored_reward(
+                        passed=False, score=dec.score, verifier="latex_ocr_cer.v1"
+                    )
                 elif label == "padded":
                     assert rew == 0.0 and dec.status is Status.FAILED
             finally:

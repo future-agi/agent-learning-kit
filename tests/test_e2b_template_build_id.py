@@ -640,6 +640,7 @@ def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script
             "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.154.0\n",
             "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
             "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
+            "find / -xdev -type f -name 'claude'": "",
         },
     )
     labels = script._verify_cli_harnesses(sb)
@@ -662,6 +663,7 @@ def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script
             "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.999.0\n",
             "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
             "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
+            "find / -xdev -type f -name 'claude'": "",
         },
     )
     with pytest.raises(RuntimeError, match="expected version '0.154.0'"):

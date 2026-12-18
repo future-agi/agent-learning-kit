@@ -456,7 +456,13 @@ def test_score_parser_first_match_clamped_and_variants_rejected() -> None:
     ):
         assert parse_rubric_score(fake) is None
 
-    # Reward calculation: round(score / 7.0, 4)
+    # Reward calculation: round(score / 7.0, 4); official reward_for stays binary 0.0,
+    # while opt-in weighted_block delivers continuous scored_reward on train split.
+    from dataclasses import replace
+
+    from fi.alk.harness.ors_adapter import weighted_block
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION, scored_reward
+
     res = grade_proof_submission(
         _SAMPLE_TASK,
         proof="Some valid progress.",
@@ -464,7 +470,19 @@ def test_score_parser_first_match_clamped_and_variants_rejected() -> None:
     )
     assert res.score == 5.0
     assert res.reward == round(5 / 7.0, 4)
-    assert reward_for(res.decision) == round(5 / 7.0, 4)
+    assert res.decision.score == round(5 / 7.0, 4)
+    assert res.decision.score_verifier == "rubric_judge.v1"
+    assert reward_for(res.decision) == 0.0
+    wblock = weighted_block(
+        WEIGHTED_REWARD_DEFINITION,
+        replace(res.decision, provenance={**(res.decision.provenance or {}), "split": "train"}),
+    )
+    assert wblock == scored_reward(
+        passed=False,
+        score=round(5 / 7.0, 4),
+        verifier="rubric_judge.v1",
+        threshold=round(6 / 7.0, 4),
+    )
     assert res.decision.status is Status.FAILED  # below default 6.0 threshold, graded score preserved
 
     # Complete reply with no score tag scores 0.0 (not ERRORED)
