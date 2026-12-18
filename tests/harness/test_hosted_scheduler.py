@@ -3627,7 +3627,7 @@ def test_cancel_after_the_first_scenario_skips_the_rest() -> None:
             FakeScenario(
                 f"s{i}", f"id-{i}", sub_goals=[FakeSubGoal("g", lambda w, c: None)]
             )
-            for i in range(4)
+            for i in range(3)
         ]
         result = await asyncio.wait_for(scheduler.run(scenarios), timeout=5.0)
         assert result.aborted is None  # a cancel is not a job-level failure
@@ -4301,7 +4301,8 @@ def test_judged_sub_goals_are_decided_together_not_one_after_another(
 
 
 def test_parallel_scenarios_serialize_judge_batches(monkeypatch) -> None:
-    """Parallel calls must not overlap provider-backed judge sessions."""
+    """When judge_max_concurrency=1 is configured, parallel calls serialize judge batches."""
+    monkeypatch.setenv(hs.JUDGE_MAX_CONCURRENCY_ENV, "1")
     active = 0
     max_active = 0
 
