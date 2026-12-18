@@ -2984,3 +2984,214 @@ def test_each_cut_off_call_is_answered_beside_its_own_call(tmp_path, gap):
         for content in _get_contents(None, [*events, following], "model")
     ]
     assert [ids for ids in sent if ids] == [["c1"], ["c1"], ["c2"], ["c2"]]
+
+
+def test_workspace_pack_excludes_transient_and_tooling_directories(tmp_path):
+    """_pack prunes .claude, .git, .venv, venv, node_modules, __pycache__,
+    .pytest_cache, .mypy_cache and symlinked directories at any depth."""
+    import io
+    import tarfile
+
+    from fi.alk.harness.hosted_conversation import _pack
+
+    (tmp_path / "contract.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "scenarios").mkdir()
+    (tmp_path / "scenarios" / "s1.json").write_text("{}", encoding="utf-8")
+    for excluded in (
+        ".claude",
+        ".claude-coordinator",
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "nested/.git",
+        "nested/node_modules",
+        "nested/.venv",
+        "nested/.pytest_cache",
+        "nested/.mypy_cache",
+    ):
+        folder = tmp_path / excluded
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "noise.txt").write_text("skip-me", encoding="utf-8")
+
+    external = tmp_path.parent / "external_target"
+    external.mkdir(exist_ok=True)
+    (external / "outside.txt").write_text("secret", encoding="utf-8")
+    (tmp_path / "linked_dir").symlink_to(external)
+
+    raw = _pack(tmp_path)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        names = set(archive.getnames())
+
+    assert "contract.json" in names
+    assert "scenarios/s1.json" in names
+    assert not any("noise.txt" in name for name in names)
+    assert not any("linked_dir" in name or "outside.txt" in name for name in names)
+
+
+def test_workspace_pack_enforces_archive_size_cap(tmp_path, monkeypatch):
+    """_pack_to_file raises WorkspaceArchiveTooLarge once compressed output exceeds the cap."""
+    from fi.alk.harness import hosted_conversation
+    from fi.alk.harness.hosted_conversation import WorkspaceArchiveTooLarge, _pack_to_file
+
+    (tmp_path / "blob.bin").write_bytes(os.urandom(8192))
+    monkeypatch.setattr(hosted_conversation, "_MAX_CHECKPOINT_ARCHIVE_BYTES", 512)
+    with pytest.raises(WorkspaceArchiveTooLarge):
+        _pack_to_file(tmp_path)
+
+
+def test_checkpoint_streams_from_spooled_file_on_requests_transport(tmp_path):
+    """RequestsTransport receives a chunk iterator and explicit Content-Length rather than
+    materializing an extra full-archive bytes copy."""
+    from collections.abc import Iterator
+
+    from fi.alk.harness.outbound import RequestsTransport
+
+    (tmp_path / "contract.json").write_text('{"ok": true}', encoding="utf-8")
+    seen: list[dict[str, object]] = []
+
+    class FakeSession:
+        def request(self, method, url, *, headers=None, json=None, data=None, timeout=None):
+            assert isinstance(data, Iterator) and not isinstance(data, (bytes, bytearray))
+            chunks = list(data)
+            body = b"".join(chunks)
+            seen.append({"method": method, "headers": dict(headers or {}), "body": body})
+
+            class Resp:
+                status_code = 200
+                content = b'{"stored": true}'
+                headers = {}
+
+                def json(self):
+                    return {"stored": True}
+
+            return Resp()
+
+    transport = RequestsTransport(session=FakeSession())  # type: ignore[arg-type]
+    client = ConversationClient(_capabilities(), transport=transport)
+    result = asyncio.run(client.checkpoint(tmp_path))
+
+    assert result == {"stored": True}
+    assert len(seen) == 1
+    assert seen[0]["method"] == "PUT"
+    headers = seen[0]["headers"]
+    assert headers["Content-Length"] == headers["X-Workspace-Size"]
+    assert int(headers["Content-Length"]) == len(seen[0]["body"])
+
+
+def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path):
+    """skip_if_unchanged=True omits redundant PUTs when the packed archive digest matches
+    the last committed checkpoint, and uploads again once workspace content changes."""
+    from fi.alk.harness.outbound import TransportResponse
+
+    (tmp_path / "contract.json").write_text('{"v": 1}', encoding="utf-8")
+    puts: list[str] = []
+
+    class RecordingTransport:
+        def request(self, method, url, *, headers, json_body=None, data=None, timeout=30.0):
+            puts.append(headers["X-Workspace-Digest"])
+            return TransportResponse(
+                status_code=200,
+                body={"digest": headers["X-Workspace-Digest"], "stored": True},
+                headers={},
+            )
+
+    client = ConversationClient(_capabilities(), transport=RecordingTransport())
+    first = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    second = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    assert len(puts) == 1
+    assert second == first
+
+    (tmp_path / "contract.json").write_text('{"v": 2}', encoding="utf-8")
+    third = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    assert len(puts) == 2
+    assert third["digest"] != first["digest"]
+
+
+def test_checkpoint_retries_transient_put_failures_and_fails_fast_on_definite_4xx(
+    tmp_path, monkeypatch
+):
+    """Transient 5xx/TransportError PUT failures retry with bounded backoff and succeed,
+    while definite 4xx (413) fails immediately without retrying."""
+    from fi.alk.harness import hosted_conversation
+    from fi.alk.harness.hosted_conversation import ConversationTransportError
+    from fi.alk.harness.outbound import TransportError, TransportResponse
+
+    (tmp_path / "contract.json").write_text('{"ok": true}', encoding="utf-8")
+    monkeypatch.setattr(hosted_conversation, "_INITIAL_BACKOFF_SECONDS", 0.001)
+    monkeypatch.setattr(hosted_conversation, "_MAX_BACKOFF_SECONDS", 0.002)
+
+    outcomes: list[object] = [
+        TransportError("connection reset"),
+        TransportResponse(status_code=503, body=None, headers={}),
+        TransportResponse(status_code=200, body={"stored": True}, headers={}),
+    ]
+    attempts = 0
+
+    class FlakyTransport:
+        def request(self, method, url, *, headers, json_body=None, data=None, timeout=30.0):
+            nonlocal attempts
+            attempts += 1
+            nxt = outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    client = ConversationClient(_capabilities(), transport=FlakyTransport(), rng=lambda: 0.0)
+    assert asyncio.run(client.checkpoint(tmp_path)) == {"stored": True}
+    assert attempts == 3
+
+    definite_attempts = 0
+
+    class TooLargeTransport:
+        def request(self, method, url, *, headers, json_body=None, data=None, timeout=30.0):
+            nonlocal definite_attempts
+            definite_attempts += 1
+            return TransportResponse(status_code=413, body=None, headers={})
+
+    client2 = ConversationClient(_capabilities(), transport=TooLargeTransport(), rng=lambda: 0.0)
+    with pytest.raises(ConversationTransportError, match="HTTP 413"):
+        asyncio.run(client2.checkpoint(tmp_path))
+    assert definite_attempts == 1
+
+
+def test_hosted_chat_runtime_debounces_per_tool_checkpoints_but_persists_turn_boundaries(
+    tmp_path,
+):
+    """Rapid consecutive per-tool checkpoints (force=False) are debounced within the
+    configured interval, while turn-boundary checkpoints (force=True) always persist."""
+    from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "contract.json").write_text('{"v": 1}', encoding="utf-8")
+
+    class CountingClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def checkpoint(self, ws):
+            self.calls += 1
+            return {"stored": True, "call": self.calls}
+
+    runtime = HostedChatRuntime.__new__(HostedChatRuntime)
+    runtime.workspace = workspace
+    runtime.client = CountingClient()
+    runtime._checkpoint_lock = asyncio.Lock()
+    runtime._last_checkpoint_at = None
+    runtime._tool_checkpoint_debounce_seconds = 60.0
+    runtime._record_provider_session = lambda: False
+    runtime._control_only = lambda: False
+    runtime._consolidate_ending_shards = lambda: None
+
+    first = asyncio.run(runtime._checkpoint(force=False))
+    second = asyncio.run(runtime._checkpoint(force=False))
+    turn_end = asyncio.run(runtime._checkpoint(force=True))
+
+    assert first == {"stored": True, "call": 1}
+    assert second is None
+    assert turn_end == {"stored": True, "call": 2}
+    assert runtime.client.calls == 2

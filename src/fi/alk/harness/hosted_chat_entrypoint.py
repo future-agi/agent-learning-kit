@@ -410,6 +410,17 @@ _WRITING_TOOLS = frozenset(
         "note_unresolved",
     }
 )
+_DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS = 5.0
+
+
+def _tool_checkpoint_debounce_seconds() -> float:
+    raw = os.environ.get("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
 
 # The platform stores every chat event as sent, so a URL's password, query and fragment are
 # dropped before each emit. Streamed text comes in pieces, and a URL can be split between two,
@@ -977,6 +988,8 @@ class HostedChatRuntime:
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
         self._unoffered_calls: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
+        self._last_checkpoint_at: float | None = None
+        self._tool_checkpoint_debounce_seconds = _tool_checkpoint_debounce_seconds()
         # The message whose turn is running, and the one whose every change the person approved.
         self._turn_message_id = ""
         self._approved_all_in: str | None = None
@@ -4071,13 +4084,14 @@ class HostedChatRuntime:
                         getattr(self, "_land_on_turn_complete", False)
                         and tool == "submit_scenario"
                     ):
-                        checkpoint = await self._checkpoint()
-                        await self.client.emit(
-                            "checkpoint_committed",
-                            stage=stage,
-                            invocation_id=invocation_id,
-                            payload=checkpoint,
-                        )
+                        checkpoint = await self._checkpoint(force=False)
+                        if checkpoint is not None:
+                            await self.client.emit(
+                                "checkpoint_committed",
+                                stage=stage,
+                                invocation_id=invocation_id,
+                                payload=checkpoint,
+                            )
                 elif event.kind == RESULT:
                     call_id = str(event.detail.get("call_id") or "")
                     if call_id in self._unoffered_calls:
@@ -4505,7 +4519,13 @@ class HostedChatRuntime:
         if isinstance(ledger, dict):
             self._write_dotfile(_LEDGER, ledger)
 
-    async def _checkpoint(self) -> dict[str, Any]:
+    async def _checkpoint(self, *, force: bool = True) -> dict[str, Any] | None:
+        if not force and self._last_checkpoint_at is not None:
+            if (
+                time.monotonic() - self._last_checkpoint_at
+                < self._tool_checkpoint_debounce_seconds
+            ):
+                return None
         if self._record_provider_session():
             try:
                 await self.client.append_session(
@@ -4549,10 +4569,32 @@ class HostedChatRuntime:
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
                 self._compact_turn_endings()
+                self._last_checkpoint_at = time.monotonic()
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
+            if not force and self._last_checkpoint_at is not None:
+                if (
+                    time.monotonic() - self._last_checkpoint_at
+                    < self._tool_checkpoint_debounce_seconds
+                ):
+                    return None
             self._consolidate_ending_shards()
-            return await self.client.checkpoint(self.workspace)
+            previous_digest = getattr(self.client, "_last_checkpoint_digest", None)
+            if not force and isinstance(self.client, ConversationClient):
+                result = await self.client.checkpoint(
+                    self.workspace, skip_if_unchanged=True
+                )
+            else:
+                result = await self.client.checkpoint(self.workspace)
+            self._last_checkpoint_at = time.monotonic()
+            current_digest = getattr(self.client, "_last_checkpoint_digest", None)
+            if (
+                not force
+                and previous_digest is not None
+                and current_digest == previous_digest
+            ):
+                return None
+            return result
 
     def _compact_turn_endings(self) -> None:
         # A concurrent ending may have been recorded while the append was in flight.

@@ -5,13 +5,14 @@ import hashlib
 import io
 import json
 import logging
+import os
 import sqlite3
 import tarfile
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -36,6 +37,10 @@ DEFAULT_CAPABILITIES_PATH = Path("/run/futureagi/conversation.json")
 _UNAVAILABLE_BUDGET_SECONDS = 60.0
 _INITIAL_BACKOFF_SECONDS = 0.25
 _MAX_BACKOFF_SECONDS = 5.0
+_CHECKPOINT_MAX_ATTEMPTS = 4
+_CHECKPOINT_SPOOL_BYTES = 16 * 1024 * 1024
+_CHECKPOINT_STREAM_CHUNK_BYTES = 256 * 1024
+_MAX_CHECKPOINT_ARCHIVE_BYTES = 256 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
@@ -75,6 +80,10 @@ class ConversationLeaseEnded(_RejectedRequest):
     """The platform no longer accepts this conversation's lease (HTTP 401): expired, inactive or
     invalid. The token cannot be renewed from inside the sandbox, so every later call would be
     refused too; the client sends none and the conversation ends."""
+
+
+class WorkspaceArchiveTooLarge(ConversationTransportError):
+    """The packed workspace archive exceeded the configured byte cap."""
 
 
 class ConversationEndpoints(BaseModel):
@@ -210,6 +219,8 @@ class ConversationClient:
         self._pending_event: dict[str, Any] | None = None
         # Why the platform refused the lease; once set, no request leaves this client.
         self._lease_ended: str | None = None
+        self._last_checkpoint_digest: str | None = None
+        self._last_checkpoint_response: dict[str, Any] | None = None
 
     def _refuse_if_lease_ended(self) -> None:
         if self._lease_ended is not None:
@@ -297,33 +308,111 @@ class ConversationClient:
         self.command_watermark = max(self.command_watermark, pending["acknowledged_through"])
         self._pending_event = None
 
-    async def checkpoint(self, workspace: Path) -> dict[str, Any]:
+    async def checkpoint(
+        self, workspace: Path, *, skip_if_unchanged: bool = False
+    ) -> dict[str, Any]:
         self._refuse_if_lease_ended()
-        body = await asyncio.to_thread(_workspace_archive, workspace)
-        # Packing can take a while; another call may have been refused meanwhile.
-        self._refuse_if_lease_ended()
-        digest = "sha256:" + hashlib.sha256(body).hexdigest()
-        headers = {
-            **self.capabilities.auth_headers(),
-            "Content-Type": "application/gzip",
-            "X-Workspace-Digest": digest,
-            "X-Workspace-Size": str(len(body)),
-        }
-        response = await asyncio.to_thread(
-            self.transport.request,
-            "PUT",
-            self.capabilities.endpoints.workspace,
-            headers=headers,
-            data=body,
-            timeout=120.0,
-        )
-        if response.status_code == 401:
-            raise self._end_lease("workspace checkpoint returned HTTP 401")
-        if response.status_code != 200 or response.body is None:
-            raise ConversationTransportError(
-                f"workspace checkpoint returned HTTP {response.status_code}"
+        spooled: tempfile.SpooledTemporaryFile[bytes] | None = None
+        body_bytes: bytes | None = None
+        try:
+            if _workspace_archive is _default_workspace_archive:
+                spooled, digest, size = await asyncio.to_thread(
+                    _workspace_archive_file, workspace
+                )
+            else:
+                body_bytes = await asyncio.to_thread(_workspace_archive, workspace)
+                digest = "sha256:" + hashlib.sha256(body_bytes).hexdigest()
+                size = len(body_bytes)
+            # Packing can take a while; another call may have been refused meanwhile.
+            self._refuse_if_lease_ended()
+            if (
+                skip_if_unchanged
+                and digest == self._last_checkpoint_digest
+                and self._last_checkpoint_response is not None
+            ):
+                return dict(self._last_checkpoint_response)
+            stream_upload = spooled is not None and isinstance(
+                self.transport, RequestsTransport
             )
-        return response.body
+            if spooled is not None and not stream_upload:
+                spooled.seek(0)
+                body_bytes = spooled.read()
+            headers = {
+                **self.capabilities.auth_headers(),
+                "Content-Type": "application/gzip",
+                "X-Workspace-Digest": digest,
+                "X-Workspace-Size": str(size),
+            }
+            if stream_upload:
+                headers["Content-Length"] = str(size)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _UNAVAILABLE_BUDGET_SECONDS
+            attempt = 0
+            last_error = "workspace checkpoint remained unavailable"
+            while True:
+                self._refuse_if_lease_ended()
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ConversationTransportError(last_error)
+                payload: bytes | Iterator[bytes]
+                if stream_upload:
+                    assert spooled is not None
+                    payload = _iter_spooled(spooled)
+                else:
+                    assert body_bytes is not None
+                    payload = body_bytes
+                try:
+                    response = await asyncio.to_thread(
+                        self.transport.request,
+                        "PUT",
+                        self.capabilities.endpoints.workspace,
+                        headers=headers,
+                        data=payload,
+                        timeout=min(120.0, remaining),
+                    )
+                except TransportError as exc:
+                    response = None
+                    last_error = f"workspace checkpoint transport error: {exc}"
+                if (
+                    response is not None
+                    and response.status_code == 200
+                    and response.body is not None
+                ):
+                    self._last_checkpoint_digest = digest
+                    self._last_checkpoint_response = response.body
+                    return response.body
+                if response is not None:
+                    if response.status_code == 401:
+                        raise self._end_lease("workspace checkpoint returned HTTP 401")
+                    last_error = (
+                        f"workspace checkpoint returned HTTP {response.status_code}"
+                    )
+                    if response.status_code in {400, 403, 404, 409, 413, 422}:
+                        raise ConversationTransportError(last_error)
+                attempt += 1
+                if attempt >= _CHECKPOINT_MAX_ATTEMPTS:
+                    raise ConversationTransportError(last_error)
+                retry_after = (
+                    _parse_retry_after(getattr(response, "headers", None))
+                    if response is not None and response.status_code in {429, 503}
+                    else None
+                )
+                if retry_after is not None:
+                    delay = min(retry_after, _MAX_BACKOFF_SECONDS)
+                else:
+                    delay = compute_backoff_seconds(
+                        attempt,
+                        initial_backoff_seconds=_INITIAL_BACKOFF_SECONDS,
+                        max_backoff_seconds=_MAX_BACKOFF_SECONDS,
+                        rng=self._rng,
+                    )
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ConversationTransportError(last_error)
+                await asyncio.sleep(min(delay, remaining))
+        finally:
+            if spooled is not None:
+                spooled.close()
 
     async def rerun(self, workspace: Path) -> dict[str, Any]:
         await self.checkpoint(workspace)
@@ -748,25 +837,103 @@ def _clean_content(content: Any) -> Any:
     ]
 
 
-def _workspace_archive(workspace: Path) -> bytes:
+class _CountingHashWriter:
+    """Wraps a binary file, hashing every written chunk and enforcing a compressed byte cap."""
+
+    def __init__(
+        self, fileobj: tempfile.SpooledTemporaryFile[bytes], *, max_bytes: int
+    ) -> None:
+        self._fileobj = fileobj
+        self._max_bytes = max_bytes
+        self._hash = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        chunk = bytes(data)
+        next_size = self.size + len(chunk)
+        if next_size > self._max_bytes:
+            logger.warning(
+                "workspace checkpoint archive exceeded %d bytes; aborting pack",
+                self._max_bytes,
+            )
+            raise WorkspaceArchiveTooLarge(
+                f"workspace checkpoint archive exceeded {self._max_bytes} bytes"
+            )
+        written = self._fileobj.write(chunk)
+        self._hash.update(chunk)
+        self.size += len(chunk)
+        return written
+
+    def flush(self) -> None:
+        self._fileobj.flush()
+
+    def digest(self) -> str:
+        return "sha256:" + self._hash.hexdigest()
+
+
+def _iter_spooled(
+    spooled: tempfile.SpooledTemporaryFile[bytes],
+    *,
+    chunk_size: int = _CHECKPOINT_STREAM_CHUNK_BYTES,
+) -> Iterator[bytes]:
+    """Rewind and stream a spooled archive file in bounded chunks."""
+    spooled.seek(0)
+    while True:
+        chunk = spooled.read(chunk_size)
+        if not chunk:
+            break
+        yield chunk
+
+
+def _workspace_archive_file(
+    workspace: Path, *, max_bytes: int | None = None
+) -> tuple[tempfile.SpooledTemporaryFile[bytes], str, int]:
+    """The workspace as a spooled gzipped tar, packed again once if a file changed while packed."""
+    limit = _MAX_CHECKPOINT_ARCHIVE_BYTES if max_bytes is None else max_bytes
+    try:
+        return _pack_to_file(workspace, max_bytes=limit)
+    except OSError as exc:
+        logger.warning(
+            "the workspace changed while it was packed, packing it again: %s", exc
+        )
+        return _pack_to_file(workspace, max_bytes=limit)
+
+
+def _default_workspace_archive(workspace: Path) -> bytes:
     """The workspace as a gzipped tar, packed again once if a file changed while it was packed.
 
     A file that shrinks after its size is read fails the pack after its header is written, so the
     file cannot be skipped: the archive would be corrupt. A second failure is left to the next
     checkpoint.
     """
+    spooled, _, _ = _workspace_archive_file(workspace)
     try:
-        return _pack(workspace)
-    except OSError as exc:
-        logger.warning(
-            "the workspace changed while it was packed, packing it again: %s", exc
-        )
-        return _pack(workspace)
+        spooled.seek(0)
+        return spooled.read()
+    finally:
+        spooled.close()
+
+
+_workspace_archive = _default_workspace_archive
 
 
 # The CLI's own state under the workspace. It holds the transcripts the CLI wrote, raw, and
 # the session store above already carries the cleaned ones.
 _CLI_STATE = frozenset({".claude", ".claude-coordinator"})
+# Transient and tooling directories excluded at any depth (pruned during walk).
+_EXCLUDED_DIRS = frozenset(
+    {
+        *_CLI_STATE,
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+    }
+)
+_TOP_LEVEL_EXCLUDED_DIRS = frozenset({"outbound-spool", "telemetry"})
 # What SQLite writes beside a database while a transaction is open: pages not yet cleaned.
 _DATABASE_SIDECARS = ("-journal", "-wal", "-shm")
 ADK_DATABASE = ".futureagi-adk.db"
@@ -988,61 +1155,103 @@ def _holds_a_credential(path: Path) -> bool:
     return credential_in_replayed_file(path.name, text)
 
 
-def _pack(workspace: Path) -> bytes:
+def _pack_to_file(
+    workspace: Path, *, max_bytes: int | None = None
+) -> tuple[tempfile.SpooledTemporaryFile[bytes], str, int]:
     root = workspace.resolve()
-    with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as file:
-        with tarfile.open(fileobj=file, mode="w:gz") as archive:
-            for path in sorted(root.rglob("*")):
-                relative = path.relative_to(root)
-                # Caches and private files anywhere; the run's own scratch folders only at the top, so an
-                # agent's source package of the same name (OpenHands' `agent_server/telemetry`) is still sealed.
-                if (
-                    not relative.parts
-                    or relative.parts[0] in {"outbound-spool", "telemetry"}
-                    or any(
-                        part in {"__pycache__", *PRIVATE_SOURCE_FILES}
-                        for part in relative.parts
-                    )
-                ):
-                    continue
-                if relative.parts[0] in _CLI_STATE or path.name.endswith(
-                    _DATABASE_SIDECARS
-                ):
-                    continue
-                # A cleaned file's writer stages it in a sibling .tmp, raw, before renaming it.
-                if relative.as_posix() in _RAW_STAGING:
-                    continue
-                if path.is_symlink():
-                    continue
-                # The model's CLI writes and removes its own files under the workspace while we pack.
-                try:
-                    if relative.as_posix() == PENDING_QUESTION and path.is_file():
-                        _add_bytes(
-                            archive,
-                            PENDING_QUESTION,
-                            _cleaned_pending_question_file(path),
-                            path,
-                        )
-                    elif (
-                        relative.as_posix() in _REPLAYED_FILES
-                        and path.is_file()
-                        and _holds_a_credential(path)
+    limit = _MAX_CHECKPOINT_ARCHIVE_BYTES if max_bytes is None else max_bytes
+    spooled: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(
+        max_size=_CHECKPOINT_SPOOL_BYTES
+    )
+    writer = _CountingHashWriter(spooled, max_bytes=limit)
+    try:
+        with tarfile.open(fileobj=writer, mode="w:gz") as archive:  # type: ignore[call-overload]
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                current = Path(dirpath)
+                is_root = current == root
+                # Prune transient/tooling/private/symlinked directories before descending.
+                kept_dirs: list[str] = []
+                for name in sorted(dirnames):
+                    if (
+                        name in _EXCLUDED_DIRS
+                        or name in PRIVATE_SOURCE_FILES
+                        or (is_root and name in _TOP_LEVEL_EXCLUDED_DIRS)
                     ):
-                        logger.warning(
-                            "%s was left out of the workspace checkpoint, because it holds a "
-                            "credential; rewrite it with a placeholder",
-                            relative.as_posix(),
+                        continue
+                    candidate = current / name
+                    if candidate.is_symlink():
+                        continue
+                    kept_dirs.append(name)
+                dirnames[:] = kept_dirs
+
+                entries = sorted(
+                    [(name, True) for name in kept_dirs]
+                    + [(name, False) for name in filenames],
+                    key=lambda item: item[0],
+                )
+                for name, is_dir in entries:
+                    path = current / name
+                    relative = path.relative_to(root)
+                    if (
+                        not relative.parts
+                        or (
+                            not is_dir
+                            and (
+                                name in PRIVATE_SOURCE_FILES
+                                or name in _EXCLUDED_DIRS
+                                or (
+                                    relative.parts[0] in _TOP_LEVEL_EXCLUDED_DIRS
+                                )
+                                or path.name.endswith(_DATABASE_SIDECARS)
+                                or relative.as_posix() in _RAW_STAGING
+                                or path.is_symlink()
+                            )
                         )
-                    elif relative.as_posix() == ADK_DATABASE and path.is_file():
-                        body = _cleaned_adk_database(path)
-                        if body is not None:
-                            _add_bytes(archive, ADK_DATABASE, body, path)
-                    else:
-                        archive.add(path, arcname=relative.as_posix(), recursive=False)
-                except FileNotFoundError:
-                    continue
-        file.seek(0)
-        return file.read()
+                    ):
+                        continue
+                    # The model's CLI writes and removes its own files under the workspace while we pack.
+                    try:
+                        if relative.as_posix() == PENDING_QUESTION and path.is_file():
+                            _add_bytes(
+                                archive,
+                                PENDING_QUESTION,
+                                _cleaned_pending_question_file(path),
+                                path,
+                            )
+                        elif (
+                            relative.as_posix() in _REPLAYED_FILES
+                            and path.is_file()
+                            and _holds_a_credential(path)
+                        ):
+                            logger.warning(
+                                "%s was left out of the workspace checkpoint, because it holds a "
+                                "credential; rewrite it with a placeholder",
+                                relative.as_posix(),
+                            )
+                        elif relative.as_posix() == ADK_DATABASE and path.is_file():
+                            body = _cleaned_adk_database(path)
+                            if body is not None:
+                                _add_bytes(archive, ADK_DATABASE, body, path)
+                        else:
+                            archive.add(
+                                path, arcname=relative.as_posix(), recursive=False
+                            )
+                    except FileNotFoundError:
+                        continue
+    except BaseException:
+        spooled.close()
+        raise
+    spooled.seek(0)
+    return spooled, writer.digest(), writer.size
+
+
+def _pack(workspace: Path) -> bytes:
+    spooled, _, _ = _pack_to_file(workspace)
+    try:
+        spooled.seek(0)
+        return spooled.read()
+    finally:
+        spooled.close()
 
 
 def _canonical_digest(value: object) -> str:
