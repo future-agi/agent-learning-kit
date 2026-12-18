@@ -1447,7 +1447,8 @@ async def _run_phase(
     except _PhaseWorldGone as exc:
         return _PhaseResult(None, _failure("world_unavailable", str(exc.cause)))
     except _PhaseMisuse as exc:
-        return _PhaseResult(None, _failure("world_usage", str(exc.cause)))
+        code = getattr(exc.cause, "code", None) or "world_usage"
+        return _PhaseResult(None, _failure(str(code), str(exc.cause)))
     except _PhaseStateTooLarge as exc:
         return _PhaseResult(None, _failure("state_too_large", str(exc.cause)))
     except _PhaseCrashed as exc:
