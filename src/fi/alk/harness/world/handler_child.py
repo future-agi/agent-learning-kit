@@ -1536,7 +1536,7 @@ def main() -> None:
                     "ok": outcome.ok,
                     "said": outcome.said,
                     "broken": outcome.broken,
-                "unmeasured": outcome.unmeasured,
+                    "unmeasured": outcome.unmeasured,
                 }
                 if hasattr(world, "rng"):
                     result["rng"] = encode(world.rng.getstate())

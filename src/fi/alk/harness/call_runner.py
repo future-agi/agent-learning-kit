@@ -1733,7 +1733,7 @@ async def _upload_tool_trace(
             "error": call.error,
             "refused": call.refused,
             "at": call.at,
-            **({"truncated": True} if call.truncated else {}),
+            **({"truncated": True} if bool(getattr(call, "truncated", False)) else {}),
         }
         if row_call_id:
             payload["call_execution_id"] = row_call_id
