@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import io
 import json
@@ -1165,7 +1166,10 @@ def _pack_to_file(
     )
     writer = _CountingHashWriter(spooled, max_bytes=limit)
     try:
-        with tarfile.open(fileobj=writer, mode="w:gz") as archive:  # type: ignore[call-overload]
+        with (
+            gzip.GzipFile(filename="", mode="wb", fileobj=writer, mtime=0) as gz,
+            tarfile.open(fileobj=gz, mode="w") as archive,
+        ):
             for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
                 current = Path(dirpath)
                 is_root = current == root

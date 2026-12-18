@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -418,9 +419,12 @@ def _tool_checkpoint_debounce_seconds() -> float:
     if not raw:
         return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
     try:
-        return max(0.0, float(raw))
+        value = float(raw)
     except ValueError:
         return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    if not math.isfinite(value):
+        return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    return max(0.0, value)
 
 # The platform stores every chat event as sent, so a URL's password, query and fragment are
 # dropped before each emit. Streamed text comes in pieces, and a URL can be split between two,

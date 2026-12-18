@@ -3082,9 +3082,12 @@ def test_checkpoint_streams_from_spooled_file_on_requests_transport(tmp_path):
     assert int(headers["Content-Length"]) == len(seen[0]["body"])
 
 
-def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path):
+def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path, monkeypatch):
     """skip_if_unchanged=True omits redundant PUTs when the packed archive digest matches
-    the last committed checkpoint, and uploads again once workspace content changes."""
+    the last committed checkpoint across wall-clock seconds, and uploads again once workspace
+    content changes."""
+    import gzip
+
     from fi.alk.harness.outbound import TransportResponse
 
     (tmp_path / "contract.json").write_text('{"v": 1}', encoding="utf-8")
@@ -3099,8 +3102,12 @@ def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path):
                 headers={},
             )
 
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(gzip.time, "time", lambda: now[0])
+
     client = ConversationClient(_capabilities(), transport=RecordingTransport())
     first = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    now[0] += 10.0
     second = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
     assert len(puts) == 1
     assert second == first
@@ -3159,11 +3166,15 @@ def test_checkpoint_retries_transient_put_failures_and_fails_fast_on_definite_4x
 
 
 def test_hosted_chat_runtime_debounces_per_tool_checkpoints_but_persists_turn_boundaries(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     """Rapid consecutive per-tool checkpoints (force=False) are debounced within the
     configured interval, while turn-boundary checkpoints (force=True) always persist."""
-    from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+    from fi.alk.harness.hosted_chat_entrypoint import (
+        _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS,
+        HostedChatRuntime,
+        _tool_checkpoint_debounce_seconds,
+    )
 
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -3195,3 +3206,8 @@ def test_hosted_chat_runtime_debounces_per_tool_checkpoints_but_persists_turn_bo
     assert second is None
     assert turn_end == {"stored": True, "call": 2}
     assert runtime.client.calls == 2
+
+    monkeypatch.setenv("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "inf")
+    assert _tool_checkpoint_debounce_seconds() == _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    monkeypatch.setenv("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "nan")
+    assert _tool_checkpoint_debounce_seconds() == _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
