@@ -1208,6 +1208,8 @@ def agent_source_kind(job: HarnessJob, profile: dict[str, object] | None) -> str
     """
     from .browser_environment import remote_cua_surface
 
+    if job.source.kind is SourceKind.WEBSITE:
+        return "website"
     if (
         job.source.kind is SourceKind.PROVIDER
         and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
@@ -1600,10 +1602,13 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         return EXIT_REFUSED
     from .seed_contract import SEED_ACCEPTED
 
+    # Website URL builds run the deterministic URL capture pipeline in `_auto` rather than
+    # waiting on the code-agent conversation harness, even when `--await-harness` is supplied.
+    await_harness = bool(args.await_harness) and job.source.kind is not SourceKind.WEBSITE
     # Cleared before the seed checks: a mark an earlier command left must not pass for this one's yes.
     (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
     if args.seed_contract is not None:
-        if args.await_harness:
+        if await_harness:
             from .seed_contract import validate_seed
 
             refused = validate_seed(args.seed_contract, args.output)
@@ -1620,14 +1625,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         job,
         args.output.resolve(),
         args.seed_contract
-        if args.seed_contract is not None and args.await_harness
+        if args.seed_contract is not None and await_harness
         else None,
     )
     if starting is not None:
         write_failure_file(starting, args.output.resolve())
         print(f"{starting.code}: {starting.message}", file=sys.stderr, flush=True)
         return EXIT_REFUSED
-    if args.seed_contract is not None and args.await_harness:
+    if args.seed_contract is not None and await_harness:
         from .seed_contract import mark_seed_accepted
 
         mark_seed_accepted(args.output)
@@ -1713,14 +1718,14 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         early = threading.Event()
         reviewer = None
         if (
-            args.await_harness
+            await_harness
             and resume_stage != "validation"
             and validate_runtime
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
             and not source_free_provider
             and source_kind != "cua_endpoint"
-            and job.source.kind is not SourceKind.PROVIDER
+            and job.source.kind not in (SourceKind.PROVIDER, SourceKind.WEBSITE)
         ):
             reviewer = threading.Thread(
                 target=_review_while_writing,
@@ -1732,7 +1737,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         from . import input_requests
         from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT, InputPolicy
 
-        if not args.await_harness:
+        if not await_harness:
             input_requests.clear_request()
 
         skipped_authoring = False
@@ -1742,7 +1747,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                     fallback_stage, written, wanted = _validation_resume_fallback(
                         output_dir,
                         job.scenario_count,
-                        await_harness=args.await_harness,
+                        await_harness=await_harness,
                     )
                     if fallback_stage is None:
                         skipped_authoring = True
@@ -1757,7 +1762,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                         namespace.resume_stage = fallback_stage
                         with input_requests.use_input_policy(InputPolicy.from_job(job)):
                             status = asyncio.run(_auto(namespace))
-                elif args.await_harness:
+                elif await_harness:
                     status = _await_harness(output_dir)
                 else:
                     with input_requests.use_input_policy(InputPolicy.from_job(job)):
@@ -1814,9 +1819,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
 
                 if (
                     reviewed is None
-                    and (args.await_harness or skipped_authoring)
+                    and (await_harness or skipped_authoring)
                     and runtime_job.metadata.get("generic_harness_v1") is True
-                    and runtime_job.source.kind is not SourceKind.PROVIDER
+                    and runtime_job.source.kind not in (SourceKind.PROVIDER, SourceKind.WEBSITE)
                     and remote_cua_surface(runtime_job) is None
                 ):
                     try:
