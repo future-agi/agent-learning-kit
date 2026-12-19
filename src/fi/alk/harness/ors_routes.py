@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from . import ors_adapter
 from .episode_driver import Episode, PublicTool
 from .ors_adapter import OrsError, SessionStore, Split
+from .reward_weighting import KNOWN_WEIGHTED_REWARDS
 from .terminal_verdict import Decision
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
@@ -114,6 +115,7 @@ class _CreateBody(BaseModel):
     task_spec: Any = None
     split: str | None = None
     index: int | None = None
+    weighted_reward: str | None = None
 
 
 class _ToolCall(BaseModel):
@@ -137,6 +139,7 @@ class _BatchCreateItem(BaseModel):
     task_spec: Any = None
     split: str | None = None
     index: int | None = None
+    weighted_reward: str | None = None
 
 
 class _BatchCreateBody(BaseModel):
@@ -190,6 +193,21 @@ def ors_router(
             raise HTTPException(status_code=404, detail=f"unknown environment {name!r}")
         return name
 
+    def _weighted(asked: str | None) -> str | None:
+        if asked is None:
+            return None
+        if asked not in KNOWN_WEIGHTED_REWARDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"weighted_reward_invalid: supported: {', '.join(sorted(KNOWN_WEIGHTED_REWARDS))}",
+            )
+        return asked
+
+    def _arm(episode: Episode) -> None:
+        arm = getattr(releases, "arm_weighted_reward", None)
+        if arm is not None:
+            arm(episode)  # releases without it: the block reads not_supported
+
     # --- vectorized batching (registered before /{environment}/* wildcard routes) ------
 
     @router.post("/batch/create")
@@ -206,6 +224,7 @@ def ors_router(
                     created_sid = True
                 session = sessions.require(sid)
                 env_name = _environment(item.env_name)
+                weighted = _weighted(item.weighted_reward)
                 has_task = item.task_spec is not None
                 has_index = item.split is not None and item.index is not None
                 if has_task == has_index or (item.split is None) != (item.index is None):
@@ -220,7 +239,10 @@ def ors_router(
                         index=item.index,
                         task=str(item.task_spec) if has_task else None,
                     )
+                    if weighted is not None:
+                        _arm(episode)
                     ors_adapter.create_episode(session, episode)
+                    session.weighted_reward = weighted
                 return {
                     "ok": True,
                     "sid": sid,
@@ -349,6 +371,7 @@ def ors_router(
         except OrsError as exc:
             raise _refuse(exc) from exc
         environment = _environment(body.env_name)
+        weighted = _weighted(body.weighted_reward)
         # The reference's rule: a task handle, or a split together with an index; never both,
         # never neither, never half of the second form.
         has_task = body.task_spec is not None
@@ -380,10 +403,14 @@ def ors_router(
                 # A handle or index that resolves to nothing is the caller's error, not a fault.
                 detail = f"unknown task: {exc}" if has_task else "Invalid index"
                 raise HTTPException(status_code=400, detail=detail) from exc
+            if weighted is not None:
+                _arm(episode)
             try:
-                return ors_adapter.create_episode(session, episode)  # closes the episode if it refuses
+                created = ors_adapter.create_episode(session, episode)  # closes the episode if it refuses
             except OrsError as exc:
                 raise _refuse(exc) from exc
+            session.weighted_reward = weighted
+            return created
 
     @router.get("/{environment}/prompt")
     async def prompt(

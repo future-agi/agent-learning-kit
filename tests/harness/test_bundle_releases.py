@@ -913,3 +913,132 @@ def test_sub_goal_reasons_user_built_train_only_and_never_in_call(built):
         log_test = built_client.get("/episode_log", headers={"X-Session-ID": sid_test}).json()
         assert "rows" in log_test
         assert "sub_goal_reasons" not in log_test
+
+
+def test_simulator_failed_returns_decision_parts_pair():
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_releases import _decision_parts, grade_trial
+
+    door = SimpleNamespace(scenario=None, checked=None, provenance={"split": "train"})
+    episode = SimpleNamespace(
+        door=door,
+        freeze=lambda: None,
+        observe=lambda: SimpleNamespace(end_reason=EndReason.SIMULATOR_FAILED),
+    )
+    decision, parts = _decision_parts(episode, _Judge(), None)
+    assert decision.status is Status.ERRORED
+    assert decision.failure_code == "simulator_failed"
+    assert parts == {}
+
+    graded = grade_trial(episode, _Judge())
+    assert graded.status is Status.ERRORED
+    assert graded.failure_code == "simulator_failed"
+    assert graded.provenance == {"split": "train"}
+
+
+def test_u85_provenance_merge_door_wins_only_verifier_merged(monkeypatch, releases):
+    """Door's split and digests always win; only `verifier` merges from decision provenance."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness import bundle_releases
+    from fi.alk.harness.terminal_verdict import Decision, scored_decision
+
+    door_prov = {
+        "split": "test",
+        "task": "t1",
+        "environment": {"name": "retail", "digest": "sha256:real-env"},
+        "suite": {"name": "retail_base", "digest": "sha256:real-suite"},
+    }
+    ep = SimpleNamespace(door=SimpleNamespace(provenance=door_prov))
+
+    # (a) Decision with no provenance gets exactly the door's.
+    monkeypatch.setattr(
+        bundle_releases,
+        "_decision_parts",
+        lambda episode, judge, joint_judge: (Decision(Status.PASSED), {}),
+    )
+    graded_plain = bundle_releases.grade_trial(ep, _Judge())
+    assert graded_plain.provenance == door_prov
+
+    # (b) Decision carrying forged split & digests plus `verifier`: door's split & digests survive, verifier merges.
+    forged = scored_decision(
+        True,
+        0.95,
+        "cer.v1",
+        threshold=0.9,
+        provenance={
+            "split": "train",
+            "environment": {"name": "fake", "digest": "sha256:forged"},
+            "extra_forged": "nope",
+        },
+    )
+    monkeypatch.setattr(
+        bundle_releases,
+        "_decision_parts",
+        lambda episode, judge, joint_judge: (forged, {"c1": True}),
+    )
+    graded_forged = bundle_releases.grade_trial(ep, _Judge())
+    assert graded_forged.provenance == {
+        **door_prov,
+        "verifier": {"id": "cer.v1", "pass_threshold": 0.9},
+    }
+    assert graded_forged.provenance["split"] == "test"
+    assert graded_forged.provenance["environment"]["digest"] == "sha256:real-env"
+    assert "extra_forged" not in graded_forged.provenance
+
+    # Same contract on `BundleReleases.grade_parts` (line-632 path).
+    real_ep = releases.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        real_prov = dict(real_ep.door.provenance)
+        graded_parts, parts = releases.grade_parts(real_ep)
+        assert parts == {"c1": True}
+        assert graded_parts.provenance == {
+            **real_prov,
+            "verifier": {"id": "cer.v1", "pass_threshold": 0.9},
+        }
+        assert graded_parts.provenance["split"] == real_prov["split"]
+        assert graded_parts.provenance["environment"] == real_prov["environment"]
+        assert "extra_forged" not in graded_parts.provenance
+    finally:
+        real_ep.close()
+
+
+def test_weighted_reward_exception_preserves_official_decision_opted_in_and_plain(
+    monkeypatch, spoken
+):
+    """An exception inside `weighted_reward()` must never alter or lose the official Decision."""
+    from fi.alk.harness import bundle_releases
+    from fi.alk.harness.reward_weighting import COMPUTATION_FAILED, no_value
+
+    def boom(**kwargs):
+        raise RuntimeError("contract bug in weighted_reward")
+
+    monkeypatch.setattr(bundle_releases, "weighted_reward", boom)
+
+    # 1. Opted-in session: official PASSED decision and sub_goals preserved; weighted reports computation_failed.
+    ep_opt = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        spoken.arm_weighted_reward(ep_opt, train_only=False)
+        _play(ep_opt, _solution(spoken))
+        ep_opt.step(action_id="say1", tool=spoken._releases[ENV].tools.speech_tool, arguments={"message": "Done."})
+        decision_opt = spoken.grade(ep_opt)
+        assert decision_opt.status is Status.PASSED
+        assert reward_for(decision_opt) == 1.0
+        assert decision_opt.sub_goals == {"order_cancelled_as_requested": True}
+        assert decision_opt.weighted == no_value(COMPUTATION_FAILED)
+    finally:
+        ep_opt.close()
+
+    # 2. Plain session (not opted-in): official PASSED decision preserved and weighted is None.
+    ep_plain = spoken.open_episode(ENV, split=None, index=None, task=TASK)
+    try:
+        _play(ep_plain, _solution(spoken))
+        ep_plain.step(action_id="say1", tool=spoken._releases[ENV].tools.speech_tool, arguments={"message": "Done."})
+        decision_plain = spoken.grade(ep_plain)
+        assert decision_plain.status is Status.PASSED
+        assert reward_for(decision_plain) == 1.0
+        assert decision_plain.sub_goals == {"order_cancelled_as_requested": True}
+        assert decision_plain.weighted is None
+    finally:
+        ep_plain.close()
