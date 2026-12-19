@@ -17202,3 +17202,149 @@ def test_python_required_command_tokens_handles_unclosed_quote_in_sh_c() -> None
     )
     required = _python_required_command_tokens(selected_runtime, process)
     assert "app.py" in required
+
+
+
+def test_compose_service_with_java_cmd_or_manifest_refuses_at_plan_time_despite_stray_scripts(
+    tmp_path,
+):
+    """An undeclared Java Compose service refuses with RUNTIME_LANGUAGE_UNSUPPORTED even with stray .py/.js files."""
+    from fi.alk.harness.failure_reasons import ReasonCode
+
+    source = _repo(
+        tmp_path,
+        {
+            "pom.xml": "<project><artifactId>agent</artifactId></project>\n",
+            "src/main/resources/static/app.js": "console.log('static');\n",
+            "scripts/seed.py": "print('seed')\n",
+            "Dockerfile": 'FROM eclipse-temurin:21-jre\nCMD ["java", "-jar", "app.jar"]\n',
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    ports: ['8080:8080']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "interface": {"kind": "http", "port": 8080, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as exc_info:
+        author_bundle_v2(
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
+        )
+    assert exc_info.value.reason is not None
+    assert exc_info.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+    assert exc_info.value.reason.candidates == ("Java",)
+
+
+def test_compose_service_with_go_dockerfile_and_stray_python_script_refuses_at_plan_time(
+    tmp_path,
+):
+    """An undeclared Go Compose service refuses with RUNTIME_LANGUAGE_UNSUPPORTED even when a helper .py file exists."""
+    from fi.alk.harness.failure_reasons import ReasonCode
+
+    source = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/agent\n\ngo 1.22\n",
+            "scripts/gen.py": "print('helper')\n",
+            "Dockerfile": (
+                "FROM golang:1.22 AS builder\n"
+                "FROM alpine:3.20\n"
+                'CMD ["./server"]\n'
+            ),
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    ports: ['8080:8080']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "interface": {"kind": "http", "port": 8080, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as exc_info:
+        author_bundle_v2(
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
+        )
+    assert exc_info.value.reason is not None
+    assert exc_info.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+    assert exc_info.value.reason.candidates == ("Go",)
+
+
+def test_python_compose_service_with_requirements_and_python_cmd_is_not_refused_by_auxiliary_manifest(
+    tmp_path,
+):
+    """A Python Compose service with requirements.txt and a python command still plans cleanly."""
+    source = _repo(
+        tmp_path,
+        {
+            "agent.py": "print('agent')\n",
+            "requirements.txt": "\n",
+            "go.mod": "module example.com/aux\n",
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    command: [python, agent.py]\n"
+                "    ports: ['9000:9000']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "interface": {"kind": "http", "port": 9000, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
+    )
+    assert any(process.name == "agent" for process in manifest.processes)
