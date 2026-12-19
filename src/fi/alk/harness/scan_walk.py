@@ -719,6 +719,8 @@ _HELPER_FOLDERS = frozenset(
         "instrumentation",
         "anthropic_clients",
         "openai_clients",
+        "embedders",
+        "embeddings",
     }
 )
 _HELPER_BASENAMES = frozenset(
@@ -731,6 +733,8 @@ _HELPER_BASENAMES = frozenset(
         "genericclient.py",
         "memory.ts",
         "processors.ts",
+        "embedder.py",
+        "embeddings.py",
     }
 )
 _MOCK_LLM_MARKERS = (
@@ -1763,6 +1767,19 @@ def _has_link(top: str, folder: str) -> bool:
     return not os.path.isdir(current)
 
 
+_EMBEDDER_FOLDERS = frozenset({"embedders", "embeddings"})
+_HELPER_SUFFIXES = (
+    "_provider",
+    "_llm_client",
+    "_ai_client",
+    "_adapter",
+    "_middleware",
+    "_embedder",
+    "_embedding",
+    "_embeddings",
+)
+
+
 def _is_helper_path(path: str) -> bool:
     parts = [p.lower() for p in path.split("/")]
     if any(p in _HELPER_FOLDERS for p in parts[:-1]):
@@ -1771,9 +1788,20 @@ def _is_helper_path(path: str) -> bool:
     if name in _HELPER_BASENAMES:
         return True
     stem = name.rsplit(".", 1)[0]
-    return stem.endswith(
-        ("_provider", "_llm_client", "_ai_client", "_adapter", "_middleware")
-    )
+    return stem.endswith(_HELPER_SUFFIXES)
+
+
+def _is_weak_helper_path(path: str) -> bool:
+    parts = [p.lower() for p in path.split("/")]
+    if any(p in _EMBEDDER_FOLDERS for p in parts[:-1]):
+        return True
+    if len(parts) >= 2 and parts[-2] in _HELPER_FOLDERS:
+        return True
+    name = parts[-1]
+    if name in _HELPER_BASENAMES:
+        return True
+    stem = name.rsplit(".", 1)[0]
+    return stem.endswith(_HELPER_SUFFIXES)
 
 
 def _fits_relaxed_path(path: str) -> bool:
@@ -6533,6 +6561,8 @@ class _Walk:
                 ):
                     continue
                 if work_signs[entry] in _WEAKEST and entry not in coordinators:
+                    if _is_weak_helper_path(entry):
+                        continue
                     project = lane(entry)
                     if side and project in outside_projects:
                         continue
@@ -7278,7 +7308,11 @@ class _Walk:
             stopped=self.stopped,
             unread_files=self.unread,
             source_outside_side=self.source_outside_side,
-            candidate_outside_side=any(not _is_side_path(path) for path in signs),
+            candidate_outside_side=any(
+                not _is_side_path(path)
+                and not (signs[path] in _WEAKEST and _is_weak_helper_path(path))
+                for path in signs
+            ),
             script_outside_side=self.script_outside_side,
             only_weak_outside_side=bool(outside) and outside <= _WEAKEST,
             paths_left_out=left_out,

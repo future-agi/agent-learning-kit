@@ -153,6 +153,41 @@ class _Scan:
     static_env_done: set[str] = field(default_factory=set)
 
 
+def _model_error_message(outcome: AiOutcome) -> str:
+    """User-facing message for a scan model failure, worded by classified error kind."""
+    if outcome.retryable:
+        if outcome.error_kind == "quota":
+            return (
+                "The model provider rate-limited or exhausted quota while looking for agents; "
+                "a retry may get through."
+            )
+        return "The model failed while looking for agents; a retry may get through."
+    if outcome.error_kind == "auth":
+        return (
+            "We couldn't reach or sign in to the model provider. "
+            "A retry won't help until an admin fixes this installation's model access."
+        )
+    if outcome.error_kind == "quota":
+        return (
+            "The model provider rejected the request because of a quota or billing limit. "
+            "A retry won't help until an admin resolves the provider quota."
+        )
+    if outcome.error_kind == "bad_request":
+        return (
+            "The model provider rejected the scan request as invalid; "
+            "a retry won't help until the request or model configuration is fixed."
+        )
+    if outcome.error_kind == "policy_refusal":
+        return (
+            "The model refused the request to look for agents; "
+            "a retry would be refused the same way."
+        )
+    return (
+        "The model provider rejected the request to look for agents; "
+        "a retry won't help until the model configuration is checked."
+    )
+
+
 def _fail(
     output: Path, domain: FailureDomain, code: str, message: str, *, retryable: bool
 ) -> int:
@@ -1206,10 +1241,7 @@ def _result(
                     output,
                     FailureDomain.INFRASTRUCTURE,
                     SCAN_MODEL_ERROR,
-                    "The model failed while looking for agents; a retry may get through."
-                    if outcome.retryable
-                    else "The model refused the request to look for agents; a retry would be "
-                    "refused the same way.",
+                    _model_error_message(outcome),
                     retryable=outcome.retryable,
                 )
             # The walk's rows are already checked and cost nothing. A retry would pay for the
