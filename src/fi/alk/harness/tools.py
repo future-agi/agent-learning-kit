@@ -942,7 +942,14 @@ def saved_instrumentation(
         return "none"
     reader, package = _instrumentation_reader(source_root, runtime, subfolder)
     if reader == "node":
-        return detect_node_instrumentation(source_root, package)
+        build_context = (
+            None
+            if runtime is not None and runtime.execution == "native"
+            else (package or None)
+        )
+        return detect_node_instrumentation(
+            source_root, package, build_context=build_context
+        )
     if not subfolder:
         if found is not None and reader == "other" and found != "none":
             # The session read package.json only where it found no Python file to read.

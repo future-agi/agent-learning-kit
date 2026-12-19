@@ -685,12 +685,20 @@ def test_a_node_agent_with_a_python_helper_is_read_from_its_package_json(tmp_pat
     assert _saved_instrumentation(tmp_path, files, _NODE_RUNTIME) == "traceai"
 
 
+_NATIVE_NODE_RUNTIME = {
+    **_NODE_RUNTIME,
+    "execution": "native",
+    "dockerfile": "",
+    "compose_file": "",
+}
+
+
 @pytest.mark.parametrize(
     "layout",
     ["member_declares", "hoisted_to_the_workspace_root"],
 )
 def test_a_node_agent_is_read_from_its_workdir_and_its_package_root(tmp_path: Path, layout: str) -> None:
-    """runtime.workdir's package.json, and the workspace root above it, where a tracing package may be hoisted."""
+    """runtime.workdir's package.json, and for native builds the workspace root above it."""
     traced = {"@traceai/fi-core": "^1.4.1"}
     member, root = (traced, {}) if layout == "member_declares" else ({}, traced)
     files = {
@@ -699,7 +707,8 @@ def test_a_node_agent_is_read_from_its_workdir_and_its_package_root(tmp_path: Pa
         "agent/index.js": "require('http');\n",
     }
 
-    assert _saved_instrumentation(tmp_path, files, {**_NODE_RUNTIME, "workdir": "agent"}) == "traceai"
+    runtime = _NATIVE_NODE_RUNTIME if layout == "hoisted_to_the_workspace_root" else _NODE_RUNTIME
+    assert _saved_instrumentation(tmp_path, files, {**runtime, "workdir": "agent"}) == "traceai"
 
 
 def test_a_node_agent_in_a_subfolder_counts_the_workspace_roots_packages(tmp_path: Path) -> None:
@@ -711,7 +720,7 @@ def test_a_node_agent_in_a_subfolder_counts_the_workspace_roots_packages(tmp_pat
         "agent/index.js": "require('http');\n",
     }
 
-    assert _saved_instrumentation(tmp_path, files, _NODE_RUNTIME, subfolder="agent") == "traceai"
+    assert _saved_instrumentation(tmp_path, files, _NATIVE_NODE_RUNTIME, subfolder="agent") == "traceai"
 
 
 def test_a_python_runtime_keeps_the_answer_its_imports_give(tmp_path: Path) -> None:
@@ -1637,3 +1646,141 @@ def test_detect_script_instrumentation_returns_unknown_when_file_cap_leaves_code
         },
     )
     assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
+
+
+def test_node_instrumentation_counts_workspace_root_only_when_in_build_context(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path, files)
+
+    # Native / full-repository build context includes workspace root -> hoisted package counts.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="."
+        )
+        == "traceai"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context=repo
+        )
+        == "traceai"
+    )
+
+    # Component-scoped generated build context excludes workspace root -> hoisted package does not count.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+
+    # Outside build_context (including ancestors that contain repo and symlinks escaping repo)
+    # skips workspace-root hoisting rather than hoisting from repo root.
+    escape_link = repo / "escape_ctx"
+    escape_link.symlink_to(repo.parent)
+    for outside_ctx in ("..", repo.parent, "../outside", "escape_ctx"):
+        assert (
+            instrumentation_evidence.detect_node_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "none"
+        )
+        assert (
+            instrumentation_evidence.detect_script_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "none"
+        )
+
+
+def test_outside_build_context_still_reads_packages_own_manifest(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+            }
+        ),
+        "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path / "repo", files)
+    generated_ctx = tmp_path / "generated-runtime-ctx"
+    generated_ctx.mkdir()
+
+    for outside_ctx in (generated_ctx, "..", repo.parent):
+        assert (
+            instrumentation_evidence.detect_node_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "traceai"
+        )
+        assert (
+            instrumentation_evidence.detect_script_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "traceai"
+        )
+
+
+def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.scan_folders import _answer
+
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    # Non-native build (execution="auto") copies only the planned component, excluding root hoist.
+    assert (
+        _saved_instrumentation(
+            tmp_path / "non_native",
+            files,
+            {**_NODE_RUNTIME, "workdir": "packages/agent"},
+        )
+        == "none"
+    )
+    # Native build runs against the full repository, so hoisted workspace dependency counts.
+    assert (
+        _saved_instrumentation(
+            tmp_path / "native",
+            files,
+            {**_NATIVE_NODE_RUNTIME, "workdir": "packages/agent"},
+        )
+        == "traceai"
+    )
+    # Subfolder scan passes subfolder as build_context, excluding hoisted workspace dependency.
+    repo = _repository(tmp_path / "scan", files)
+    scan_result = _answer(repo, "packages/agent")
+    assert scan_result.get("node_instrumentation", "none") == "none"
