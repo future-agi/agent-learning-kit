@@ -107,6 +107,8 @@ ALL_22_BENCHMARK_IDS: frozenset[str] = frozenset(
         "airops",
         "wordle",
         "scott-wu-math",
+        "sarvam_indic_ocr",
+        "street_geolocation",
     }
 )
 
@@ -223,7 +225,7 @@ def test_all_five_runner_families_and_six_world_runtimes_registered() -> None:
 
 def test_catalog_exposes_all_22_benchmarks_metadata_and_alias() -> None:
     specs = {s.id: s for s in list_public_benchmarks()}
-    assert len(specs) == 28
+    assert len(specs) == 30
     assert set(specs.keys()) == ALL_22_BENCHMARK_IDS
 
     # Alias resolves cleanly without duplicating catalog entries
@@ -241,6 +243,7 @@ def test_catalog_exposes_all_22_benchmarks_metadata_and_alias() -> None:
             "coding_swe",
             "terminal_cli",
             "operations",
+            "multimodal",
         }
         assert isinstance(payload["runner_kind"], str) and payload["runner_kind"]
         assert "world_runtime" in payload

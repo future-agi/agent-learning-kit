@@ -177,6 +177,7 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert portsim.default_splits == BenchmarkSplits(train=1050, test=50)
     assert portsim.category == "operations"
     assert portsim.license == "CC-BY-SA-4.0"
+    assert portsim.access_status == "available"
     assert "CC-BY-SA-4.0" in portsim.access_label
     assert "3 reference tasks" not in portsim.access_note
 
@@ -184,6 +185,9 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert airops.upstream == "huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv"
     assert airops.upstream_total_tasks == 70
     assert airops.default_splits == BenchmarkSplits(train=44, test=26)
+    assert airops.license == "CC0-1.0"
+    assert airops.access_status == "available"
+    assert "CC0-1.0" in airops.access_label
     assert "2 reference tasks" not in airops.access_note
 
     retro = get_public_benchmark("retro-env")
@@ -191,6 +195,7 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert retro.upstream_total_tasks == 78505
     assert retro.default_splits == BenchmarkSplits(train=75224, validation=1079, test=2202)
     assert retro.license == "CC-BY-4.0"
+    assert retro.access_status == "available"
     assert "CC-BY-4.0" in retro.access_label
     assert "3 reference tasks" not in retro.access_note
     assert "13,800" not in retro.access_note
@@ -199,6 +204,29 @@ def test_split_arithmetic_and_fineenvs_spec_values() -> None:
     assert smol.upstream == "huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train"
     assert smol.upstream_total_tasks == 5394
     assert smol.default_splits == BenchmarkSplits(train=5000, test=394)
+    assert smol.access_status == "available"
+
+    sarvam = get_public_benchmark("sarvam_indic_ocr")
+    assert sarvam.upstream == "huggingface.co/datasets/sarvamai/indic-ocr-bench"
+    assert sarvam.upstream_total_tasks == 8081
+    assert sarvam.default_splits == BenchmarkSplits(train=0, validation=1173, test=6908)
+    assert sarvam.default_splits.test_only is True
+    assert sarvam.license == "Apache-2.0"
+    assert sarvam.access_status == "available"
+
+    geo = get_public_benchmark("street_geolocation")
+    assert geo.upstream_total_tasks == 2000
+    assert geo.default_splits == BenchmarkSplits(train=1800, test=200)
+    assert geo.license == "CC-BY-SA-4.0"
+    assert geo.access_status == "coming_soon"
+    assert "0 hosted tasks" in (geo.access_note or "")
+
+    # Zero stale 2026-01-01 placeholder release dates anywhere in the public catalog.
+    for spec in list_public_benchmarks():
+        for rev in spec.available_revisions:
+            assert rev.released_at != "2026-01-01", (
+                f"{spec.id!r} revision {rev.revision!r} still has stale placeholder released_at='2026-01-01'"
+            )
 
 
 def test_planted_unbacked_available_spec_fails_loudly() -> None:
@@ -221,8 +249,8 @@ def test_planted_unbacked_available_spec_fails_loudly() -> None:
 
     # 2. Wordle now backs all 50 upstream words (40 train / 10 test) and passes
     #    backed-count integrity directly; flipping an unsealed coming_soon spec
-    #    (portsim: 3 bundled vs 1,100 upstream) to 'available' MUST still fail
-    #    unless backed by a sealed manifest count.
+    #    (street_geolocation: 0 hosted tasks vs 2,000 target) to 'available' MUST
+    #    still fail unless backed by a sealed manifest count.
     validate_catalog_entry_backed(base)
     assert base.access_status == "available"
     assert len(base.task_ids()) == 10
@@ -230,12 +258,14 @@ def test_planted_unbacked_available_spec_fails_loudly() -> None:
     assert base.task_ids() == tuple(f"wordle-{i:03d}" for i in range(41, 51))
     assert base.train_task_ids() == tuple(f"wordle-{i:03d}" for i in range(1, 41))
 
-    portsim_available = dataclasses.replace(
-        get_public_benchmark("portsim"), access_status="available"
+    geo_available = dataclasses.replace(
+        get_public_benchmark("street_geolocation"), access_status="available"
     )
     with pytest.raises(BenchError, match="catalog_unbacked_entry"):
-        validate_catalog_entry_backed(portsim_available)
-    validate_catalog_entry_backed(portsim_available, sealed_manifest_counts={"portsim": 1100})
+        validate_catalog_entry_backed(geo_available)
+    validate_catalog_entry_backed(
+        geo_available, sealed_manifest_counts={"street_geolocation": 2000}
+    )
 
     # 3. Split arithmetic mismatch on an 'available' spec fails loudly
     bad_splits = dataclasses.replace(

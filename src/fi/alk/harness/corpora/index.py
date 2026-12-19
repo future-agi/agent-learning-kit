@@ -101,6 +101,7 @@ class MediaGuardFile(io.RawIOBase):
         *,
         forbidden_ranges: Sequence[tuple[int, int, str]],
         close_source: bool = True,
+        strict: bool = True,
     ) -> None:
         super().__init__()
         if isinstance(path, (Path, str)):
@@ -110,6 +111,7 @@ class MediaGuardFile(io.RawIOBase):
             self._fp = path
             self._close_source = bool(close_source)
         self._forbidden = sorted(forbidden_ranges, key=lambda r: r[0])
+        self._strict = bool(strict)
         self.bytes_read = 0
         self.media_bytes_read = 0
 
@@ -124,6 +126,25 @@ class MediaGuardFile(io.RawIOBase):
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
         return int(self._fp.seek(offset, whence))
+
+    def _overlap_bytes(self, start: int, end: int) -> int:
+        if end <= start or not self._forbidden:
+            return 0
+        total = 0
+        cursor = start
+        for f_start, f_end, _col_name in self._forbidden:
+            if f_end <= cursor:
+                continue
+            if f_start >= end:
+                break
+            ov_start = max(cursor, f_start)
+            ov_end = min(end, f_end)
+            if ov_end > ov_start:
+                total += ov_end - ov_start
+                cursor = ov_end
+                if cursor >= end:
+                    break
+        return total
 
     def _check_overlap(self, start: int, end: int) -> None:
         if end <= start:
@@ -140,22 +161,32 @@ class MediaGuardFile(io.RawIOBase):
 
     def read(self, size: int | None = -1) -> bytes:
         start = self.tell()
-        if size is not None and size > 0:
+        if self._strict and size is not None and size > 0:
             self._check_overlap(start, start + size)
         data = self._fp.read(-1 if size is None else size)
-        self._check_overlap(start, start + len(data))
+        end = start + len(data)
         self.bytes_read += len(data)
+        overlap = self._overlap_bytes(start, end)
+        if overlap > 0:
+            self.media_bytes_read += overlap
+            if self._strict:
+                self._check_overlap(start, end)
         return data
 
     def readinto(self, b: Any) -> int:
         start = self.tell()
-        if len(b) > 0:
+        if self._strict and len(b) > 0:
             self._check_overlap(start, start + len(b))
         n = self._fp.readinto(b)
         if n is None:
             return 0
-        self._check_overlap(start, start + n)
+        end = start + n
         self.bytes_read += n
+        overlap = self._overlap_bytes(start, end)
+        if overlap > 0:
+            self.media_bytes_read += overlap
+            if self._strict:
+                self._check_overlap(start, end)
         return n
 
     def close(self) -> None:
@@ -385,8 +416,8 @@ def _write_sqlite_shard_gz(tasks: Sequence[tuple[int, DraftTask]]) -> bytes:
     return buf.getvalue()
 
 
-def check_document_isolation(tasks: Sequence[DraftTask]) -> None:
-    """Enforce ``SELECT document_id ... HAVING COUNT(DISTINCT split) > 1`` returns zero rows."""
+def find_document_overlap(tasks: Sequence[DraftTask]) -> list[str]:
+    """Return sorted ``document_id`` values appearing in more than one split."""
     conn = sqlite3.connect(":memory:")
     try:
         conn.execute("CREATE TABLE doc_splits(document_id TEXT NOT NULL, split TEXT NOT NULL)")
@@ -394,7 +425,7 @@ def check_document_isolation(tasks: Sequence[DraftTask]) -> None:
             "INSERT INTO doc_splits VALUES (?, ?)",
             [(t.document_id, t.split) for t in tasks],
         )
-        leaked = [
+        return [
             row[0]
             for row in conn.execute(
                 "SELECT document_id FROM doc_splits GROUP BY document_id HAVING COUNT(DISTINCT split) > 1 ORDER BY document_id"
@@ -402,12 +433,47 @@ def check_document_isolation(tasks: Sequence[DraftTask]) -> None:
         ]
     finally:
         conn.close()
+
+
+def check_document_isolation(tasks: Sequence[DraftTask]) -> int:
+    """Enforce ``SELECT document_id ... HAVING COUNT(DISTINCT split) > 1`` returns zero rows."""
+    leaked = find_document_overlap(tasks)
     if leaked:
         sample = leaked[:10]
         raise ReleaseError(
             "corpus_split_leak",
             f"{len(leaked)} document_id(s) appear in more than one split (e.g. {sample})",
         )
+    return len(leaked)
+
+
+def count_corpus_document_overlap(doc: CorpusDocument, index_dir: str | Path) -> int:
+    """Count ``document_id`` values appearing in >1 split across all indexed SQLite shards."""
+    root = Path(index_dir).resolve()
+    splits_by_doc: dict[str, set[str]] = {}
+    with tempfile.TemporaryDirectory(prefix="alk-overlap-check-") as td:
+        td_path = Path(td)
+        for idx, shard in enumerate(doc.shards):
+            shard_file = root / shard.path
+            if not shard_file.is_file():
+                raise ReleaseError(
+                    "corpus_shard_missing",
+                    f"indexed shard {shard.path!r} not found under {root}",
+                )
+            tmp_db = td_path / f"shard_{idx}.sqlite"
+            try:
+                tmp_db.write_bytes(gzip.decompress(shard_file.read_bytes()))
+                conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+                try:
+                    for doc_id, split in conn.execute(
+                        "SELECT DISTINCT document_id, split FROM tasks"
+                    ):
+                        splits_by_doc.setdefault(str(doc_id), set()).add(str(split))
+                finally:
+                    conn.close()
+            finally:
+                tmp_db.unlink(missing_ok=True)
+    return sum(1 for splits in splits_by_doc.values() if len(splits) > 1)
 
 
 def check_public_label_leakage(groups: Sequence[tuple[Group, list[DraftTask]]]) -> None:
@@ -460,6 +526,7 @@ class IndexReport:
     reused_shards: int
     written_shards: int
     media_bytes_read: int
+    document_overlap: int = 0
 
 
 @dataclass(frozen=True)
@@ -497,7 +564,7 @@ def _finalize_index(
         raise ReleaseError("corpus_empty", f"adapter {adapter.name!r} emitted zero tasks")
 
     # 1. Document isolation check across splits.
-    check_document_isolation(drafts)
+    document_overlap = check_document_isolation(drafts)
 
     # 2. Adapter-specific isolation checks (e.g. street_geolocation 1 km train/eval isolation).
     if hasattr(adapter, "check_isolation"):
@@ -591,6 +658,7 @@ def _finalize_index(
         reused_shards=reused,
         written_shards=written,
         media_bytes_read=media_bytes_read,
+        document_overlap=document_overlap,
     )
 
 
@@ -626,6 +694,7 @@ def index_corpus(
     drafts: list[DraftTask] = []
     skipped: dict[str, int] = {}
     meta_cols = tuple(adapter.META_COLUMNS)
+    total_media_bytes = 0
 
     for file_idx, pq_path in enumerate(parquet_files):
         rel_path = pq_path.relative_to(root_path).as_posix()
@@ -657,6 +726,7 @@ def index_corpus(
                     drafts.extend(row_tasks)
                     for reason, count in row_skips.items():
                         skipped[reason] = skipped.get(reason, 0) + int(count)
+            total_media_bytes += guard.media_bytes_read
 
     return _finalize_index(
         adapter,
@@ -667,7 +737,7 @@ def index_corpus(
         render_policy=render_policy,
         shard_size=shard_size,
         effective_seed=effective_seed,
-        media_bytes_read=0,
+        media_bytes_read=total_media_bytes,
     )
 
 
@@ -1107,7 +1177,9 @@ __all__ = [
     "ShardReader",
     "check_document_isolation",
     "check_public_label_leakage",
+    "count_corpus_document_overlap",
     "discover_hf_fleurs_parquet_sources",
+    "find_document_overlap",
     "fleurs_remote_row_transform",
     "index_corpus",
     "index_remote_corpus",

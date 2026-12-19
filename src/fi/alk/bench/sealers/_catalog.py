@@ -49,6 +49,7 @@ from ...harness.corpora.adapters import (
 )
 from ...harness.corpora.index import (
     DEFAULT_REMOTE_MAX_WORKERS,
+    count_corpus_document_overlap,
     discover_hf_fleurs_parquet_sources,
     fleurs_remote_row_transform,
     index_corpus,
@@ -67,7 +68,7 @@ from ...harness.corpora.manifest import (
     seal_corpus_suite,
     validate_license,
 )
-from ...harness.corpora.releases import select_blind_handles
+from ...harness.corpora.releases import select_blind_handles, verify_blind_handles_load
 from ...harness.corpora.render import encode_pcm16_wav
 from ...harness.corpora.verdict import (
     asr_verifier,
@@ -1144,11 +1145,32 @@ def _seal_indexed_corpus_bundle(
             name=spec.name,
             adapter_name=adapter.name,
         )
+        doc_overlap = count_corpus_document_overlap(report.document, index_dir)
+        blind_load_failures = verify_blind_handles_load(
+            report.document,
+            blind_handles,
+            index_dir=index_dir,
+            source_root=None if is_remote else source_root,
+            adapter=adapter,
+            verify_render=not is_remote,
+            fetcher=fetcher,
+            resolver=resolver,
+        )
+        if doc_overlap != 0:
+            raise ReleaseError(
+                "corpus_split_leak",
+                f"{spec.name}: indexed shards have {doc_overlap} overlapping document_id(s) across splits",
+            )
+        if blind_load_failures != 0:
+            raise ReleaseError(
+                "corpus_blind_load_failed",
+                f"{spec.name}: {blind_load_failures} selected blind handle(s) failed load verification",
+            )
         proofs: dict[str, Any] = {
             "engine": "corpus_remote_index" if is_remote else "corpus_index",
             "snapshot": report.document.snapshot,
-            "document_overlap": 0,
-            "blind_load_failures": 0,
+            "document_overlap": doc_overlap,
+            "blind_load_failures": blind_load_failures,
             "blind_replaced_candidates": replaced,
             "blind_count": len(blind_handles),
             "media_bytes_read": report.media_bytes_read,

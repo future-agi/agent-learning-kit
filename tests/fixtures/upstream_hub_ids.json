@@ -43,6 +43,12 @@
       "line": 9,
       "excerpt": "DATASET = \"XiaomiMiMo/MiMo-V2.6-RL-oss\"",
       "consumers": ["harbor_suite:mimo-v2-6-rl"]
+    },
+    "huggingface.co/datasets/sarvamai/indic-ocr-bench": {
+      "source_file": "06-multilingual/project.yaml",
+      "line": 17,
+      "excerpt": "- sarvamai/indic-ocr-bench",
+      "consumers": ["public_benchmarks:sarvam_indic_ocr"]
     }
   }
 }

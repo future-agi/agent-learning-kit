@@ -93,6 +93,8 @@ def test_catalog_contains_four_authentic_public_benchmarks_and_canonical_fields(
         "airops",
         "wordle",
         "scott-wu-math",
+        "sarvam_indic_ocr",
+        "street_geolocation",
     }
     assert "acme-private-support-bench" not in specs
 
@@ -1108,11 +1110,11 @@ def test_cli_public_benchmarks_end_to_end(
         "bfcl-v3-parallel",
         "terminal-bench-2",
     }.issubset(ids)
-    assert len(ids) == 28
+    assert len(ids) == 30
 
     assert cli_main(["bench", "public", "list", "--json"]) == 0
     alias_listed = json.loads(capsys.readouterr().out)
-    assert len(alias_listed["benchmarks"]) == 28
+    assert len(alias_listed["benchmarks"]) == 30
 
     rc = cli_main(
         [

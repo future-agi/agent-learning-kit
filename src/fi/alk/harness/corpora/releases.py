@@ -774,8 +774,100 @@ def select_blind_handles(
     return selected, replaced_failures
 
 
+def verify_blind_handles_load(
+    doc: CorpusDocument,
+    blind_handles: Sequence[str],
+    *,
+    index_dir: Path,
+    source_root: Path | None = None,
+    adapter: CorpusAdapter,
+    access: CorpusAccess | None = None,
+    verify_render: bool = True,
+    fetcher: FetcherFn | None = None,
+    resolver: ResolverFn | None = None,
+) -> int:
+    """Verify every selected blind handle resolves, loads from its shard, and (when local) renders.
+
+    Returns the real count of handles that failed verification (``0`` on a clean blind set).
+    """
+    if not blind_handles:
+        return 0
+    roster = CorpusRoster(doc.snapshot, doc.groups)
+    shards_by_group: dict[int, list[IndexShard]] = {}
+    for s in doc.shards:
+        shards_by_group.setdefault(s.group, []).append(s)
+
+    if verify_render:
+        import pyarrow.parquet as pq
+
+        effective_access = (
+            access
+            if access is not None
+            else (CorpusAccess(root=source_root) if source_root is not None else CorpusAccess())
+        )
+    else:
+        pq = None  # type: ignore[assignment]
+        effective_access = None
+
+    index_access = CorpusAccess(root=index_dir)
+    shard_cache = ShardDiskCache()
+    failures = 0
+    try:
+        for handle in blind_handles:
+            try:
+                parsed = roster.parse_handle(handle)
+                if parsed is None:
+                    failures += 1
+                    continue
+                g_idx, group, ordinal = parsed
+                if group.split != "test":
+                    failures += 1
+                    continue
+                shard = next(
+                    s
+                    for s in shards_by_group.get(g_idx, ())
+                    if s.first <= ordinal < s.first + s.count
+                )
+                shard_path = shard_cache.get_or_load(
+                    shard, lambda s=shard: fetch_shard_bytes(index_access, s)
+                )
+                reader = ShardReader(shard_path)
+                task = reader.read_task(ordinal)
+                reader.read_answer(ordinal)
+                if verify_render:
+                    assert effective_access is not None
+                    src = doc.sources[task.source_file]
+                    with open_source_file(
+                        effective_access, src, fetcher=fetcher, resolver=resolver
+                    ) as fp:
+                        pf = pq.ParquetFile(fp)
+                        available = set(pf.schema_arrow.names)
+                        cols = [
+                            c
+                            for c in dict.fromkeys((adapter.ROW_KEY_COLUMN, adapter.MEDIA_COLUMN))
+                            if c in available
+                        ]
+                        tbl = pf.read_row_group(task.row_group, columns=cols)
+                        if adapter.ROW_KEY_COLUMN in available:
+                            actual_key = str(
+                                tbl[adapter.ROW_KEY_COLUMN].to_pylist()[task.row_offset]
+                            )
+                            if actual_key != task.row_key:
+                                raise ValueError("blind task row_key mismatch")
+                        raw = _extract_raw_media_bytes(
+                            tbl[adapter.MEDIA_COLUMN].to_pylist()[task.row_offset]
+                        )
+                    adapter.render_observation(task, raw, doc.render)
+            except Exception:  # noqa: BLE001
+                failures += 1
+    finally:
+        shard_cache.close()
+    return failures
+
+
 __all__ = [
     "DEFAULT_CORPUS_TERMINAL",
     "CorpusReleases",
     "select_blind_handles",
+    "verify_blind_handles_load",
 ]

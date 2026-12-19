@@ -69,9 +69,12 @@ from fi.alk.harness.corpora.geo_session import (  # noqa: E402
     normalize_attribution,
     street_geolocation_verifier,
 )
-from fi.alk.harness.corpora.index import index_corpus  # noqa: E402
+from fi.alk.harness.corpora.index import count_corpus_document_overlap, index_corpus  # noqa: E402
 from fi.alk.harness.corpora.manifest import MAX_BLIND_TASKS, seal_corpus_suite  # noqa: E402
-from fi.alk.harness.corpora.releases import select_blind_handles  # noqa: E402
+from fi.alk.harness.corpora.releases import (  # noqa: E402
+    select_blind_handles,
+    verify_blind_handles_load,
+)
 
 logger = logging.getLogger("seal_street_geolocation")
 
@@ -664,16 +667,31 @@ def seal_tasks(
     attribution_md = _render_attribution_markdown(adapter, tasks)
     (out_dir / "ATTRIBUTION.md").write_text(attribution_md, encoding="utf-8")
 
+    doc_overlap = count_corpus_document_overlap(report.document, index_dir)
+    blind_load_failures = verify_blind_handles_load(
+        report.document,
+        blind_handles,
+        index_dir=index_dir,
+        source_root=sources_dir,
+        adapter=adapter,
+        verify_render=True,
+    )
+    if doc_overlap != 0 or blind_load_failures != 0:
+        raise RuntimeError(
+            f"street_geolocation proof verification failed "
+            f"(document_overlap={doc_overlap}, blind_load_failures={blind_load_failures})"
+        )
     split_counts = dict(collections.Counter(str(t["split"]) for t in tasks))
     country_counts = dict(collections.Counter(str(t.get("country") or "") for t in tasks))
     proofs = {
         "engine": "seal_street_geolocation",
         "snapshot": report.document.snapshot,
-        "document_overlap": 0,
+        "document_overlap": doc_overlap,
         "min_train_eval_distance_km": MIN_TRAIN_EVAL_DISTANCE_KM,
-        "blind_load_failures": 0,
+        "blind_load_failures": blind_load_failures,
         "blind_replaced_candidates": replaced,
         "blind_count": len(blind_handles),
+        "media_bytes_read": report.media_bytes_read,
         "geodata_version": GEODATA_VERSION,
         "cost_mode": DEFAULT_COST_MODE,
         "reward_shape": DEFAULT_REWARD_SHAPE,

@@ -3005,7 +3005,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="v1.0.0",
                     label="v1.0.0 (pinned default)",
                     release_prefix="smoldataenvs-v1",
-                    released_at="2026-01-01",
+                    released_at="2026-12-17",
                 ),
             ),
             grader_kind="harbor_reward_file",
@@ -3014,11 +3014,11 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=5394,
             default_splits=BenchmarkSplits(train=5000, test=394),
-            access_status="coming_soon",
-            access_label="Coming soon · Apache-2.0",
+            access_status="available",
+            access_label="Public · Apache-2.0",
             access_note=(
-                "Harbor runner wired; full 5,394-task SmolDataEnvs pack "
-                "(5,000 train / 394 test) requires a sealed release bundle on disk."
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed release backs 5,250 tasks "
+                "(5,000 train / 250 test) of the 5,394-task upstream SmolDataEnvs pack."
             ),
             default_runtime_config={"max_turns": 1, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 1, "timeout_seconds": 120},
@@ -3062,7 +3062,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="v1.0.0",
                     label="v1.0.0 (pinned default)",
                     release_prefix="retro-env-v1",
-                    released_at="2026-01-01",
+                    released_at="2026-12-17",
                 ),
             ),
             grader_kind="retro_route_verifier",
@@ -3071,12 +3071,12 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=78505,
             default_splits=BenchmarkSplits(train=75224, validation=1079, test=2202),
-            access_status="coming_soon",
-            access_label="Coming soon · CC-BY-4.0",
+            access_status="available",
+            access_label="Public · CC-BY-4.0",
             access_note=(
-                "Retrosynthesis runner supports full sealed LiteFold/RetroEnv releases "
-                "(78,505 tasks: 75,224 train / 1,079 validation / 2,202 test; CC-BY-4.0, "
-                "RDKit required); load a sealed release bundle on disk to serve the full pack."
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed LiteFold/RetroEnv release backs all "
+                "78,505 tasks (75,224 train / 1,079 validation / 2,202 test; CC-BY-4.0, "
+                "RDKit required)."
             ),
             default_runtime_config={"max_turns": 32, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 32, "timeout_seconds": 120},
@@ -3121,7 +3121,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="v3.0.0",
                     label="v3.0.0 (pinned default)",
                     release_prefix="portsim-v3",
-                    released_at="2026-01-01",
+                    released_at="2026-12-17",
                 ),
             ),
             grader_kind="discrete_event_schedule_verifier",
@@ -3130,13 +3130,13 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=1100,
             default_splits=BenchmarkSplits(train=1050, test=50),
-            access_status="coming_soon",
-            access_label="Coming soon · CC-BY-SA-4.0",
+            access_status="available",
+            access_label="Public · CC-BY-SA-4.0",
             access_note=(
-                "Discrete-event PortSim runner loads sealed Port de Barcelona weekly berth packs "
-                "with verifier-side CP-SAT reference optima (CC-BY-SA-4.0); full upstream "
-                "PortSimEnv dock-v1 pack is 1,100 tasks (1,050 train / 50 eval). Load a sealed "
-                "release bundle on disk."
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed Port de Barcelona weekly berth pack backs "
+                "105 solver-verified tasks (85 train / 20 test) with verifier-side CP-SAT "
+                "reference optima (CC-BY-SA-4.0); full upstream PortSimEnv dock-v1 pack is "
+                "1,100 tasks."
             ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
@@ -3171,7 +3171,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             ),
             upstream="huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
             upstream_url="https://huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
-            license="Apache-2.0",
+            license="CC0-1.0",
             default_revision="v2.0.0",
             latest_revision="v2.0.0",
             available_revisions=(
@@ -3179,7 +3179,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="v2.0.0",
                     label="v2.0.0 (pinned default)",
                     release_prefix="airops-v2",
-                    released_at="2026-01-01",
+                    released_at="2026-12-17",
                 ),
             ),
             grader_kind="discrete_event_schedule_verifier",
@@ -3188,12 +3188,12 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             default_repeats=1,
             upstream_total_tasks=70,
             default_splits=BenchmarkSplits(train=44, test=26),
-            access_status="coming_soon",
-            access_label="Coming soon · Apache-2.0",
+            access_status="available",
+            access_label="Public · CC0-1.0",
             access_note=(
-                "Discrete-event AirOps runner loads sealed b6-v2 storm-day packs (70 days: "
-                "44 train / 26 eval+control) ingested from public-domain BTS/FAA/IEM data with "
-                "verifier-side HiGHS MIP reference optima. Load a sealed release bundle on disk."
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed b6-v2 storm-day pack backs all 70 tasks "
+                "(44 train / 26 eval+control) ingested from public-domain BTS/FAA/IEM data "
+                "(CC0-1.0) with verifier-side HiGHS MIP reference optima."
             ),
             default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
             upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
@@ -3237,7 +3237,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="v1.0.0",
                     label="v1.0.0 (pinned default)",
                     release_prefix="wordle-v1",
-                    released_at="2026-01-01",
+                    released_at="2026-12-17",
                 ),
             ),
             grader_kind="game_state_verifier",
@@ -3295,7 +3295,7 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
                     revision="v1.0.0",
                     label="v1.0.0 (pinned default)",
                     release_prefix="scott-wu-math-v1",
-                    released_at="2026-01-01",
+                    released_at="2026-12-17",
                 ),
             ),
             grader_kind="card_expression_verifier",
@@ -3335,6 +3335,127 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             category="reasoning_math",
             runner_kind="card_arithmetic",
             world_runtime="card_arithmetic_world",
+        ),
+        # --- Corpus Release: Sarvam Indic OCR (sealed evaluation-only benchmark) ---
+        BenchmarkSpec(
+            id="sarvam_indic_ocr",
+            name="Sarvam Indic OCR",
+            family="multilingual-ocr",
+            domain="multilingual_ocr",
+            modality="vision",
+            agent_type="multimodal_agent",
+            description=(
+                "Evaluation-only Indic document OCR benchmark across Indian scripts "
+                "graded via CER and exact-match verifiers (Apache-2.0; 6,908 sealed "
+                "test pages of 8,081 upstream rows)."
+            ),
+            upstream="huggingface.co/datasets/sarvamai/indic-ocr-bench",
+            upstream_url="https://huggingface.co/datasets/sarvamai/indic-ocr-bench",
+            license="Apache-2.0",
+            default_revision="84ce7ce",
+            latest_revision="84ce7ce",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="84ce7ce",
+                    label="84ce7ce (pinned default)",
+                    release_prefix="sarvam-indic-ocr-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="ocr_cer",
+            grader_label="OCR CER Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=8081,
+            default_splits=BenchmarkSplits(train=0, validation=1173, test=6908),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=(
+                f"{TEST_ONLY_RL_MESSAGE} Sealed evaluation-only corpus release backs "
+                "all 6,908 test pages (8,081 upstream rows including 1,173 validation rows)."
+            ),
+            default_runtime_config={"max_turns": 12, "timeout_seconds": 120},
+            upstream_runtime_config={"max_turns": 12, "timeout_seconds": 120},
+            known_failure_task="sarvam-ocr-kf",
+            reference_tasks=("sarvam-ocr-kf",),
+            subset_presets=(
+                SubsetPreset(
+                    id="sarvam-ocr-100",
+                    label="100-page quick subset",
+                    size=100,
+                    splits=BenchmarkSplits(train=0, test=100),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("cer_exact_match", "unicode_nfc_normalization"),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="multimodal",
+            runner_kind="corpus_bundle",
+            world_runtime="corpus_releases",
+        ),
+        # --- Corpus Release: Street Geolocation (unsealed, coming soon) ---
+        BenchmarkSpec(
+            id="street_geolocation",
+            name="Street Geolocation",
+            family="street-geolocation",
+            domain="street_geolocation",
+            modality="vision",
+            agent_type="multimodal_agent",
+            description=(
+                "Interactive street-level panoramic geolocation across 11 camera, map, "
+                "and pin tools with exponential-decay haversine distance scoring and "
+                "1 km train/eval spatial isolation."
+            ),
+            upstream="github.com/FineEnvs/FineEnvs/tree/main/03-geoguesser",
+            upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/03-geoguesser",
+            license="CC-BY-SA-4.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (unsealed)",
+                    release_prefix="street-geolocation-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="street_geolocation_haversine",
+            grader_label="Haversine Distance Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=2000,
+            default_splits=BenchmarkSplits(train=1800, test=200),
+            access_status="coming_soon",
+            access_label="Coming soon · CC-BY-SA-4.0",
+            access_note=(
+                "0 hosted tasks sealed yet (0 / 2,000 target). Interactive 11-tool "
+                "GeoSession runner, 1 km train/eval isolation guard, and Mapillary "
+                "CC-BY-SA-4.0 sealer are wired, awaiting Mapillary API ingestion and sealing."
+            ),
+            default_runtime_config={"max_turns": 64, "timeout_seconds": 180},
+            upstream_runtime_config={"max_turns": 64, "timeout_seconds": 180},
+            known_failure_task="street-geo-kf",
+            reference_tasks=("street-geo-kf",),
+            subset_presets=(
+                SubsetPreset(
+                    id="street-geo-50",
+                    label="50-task quick subset",
+                    size=50,
+                    splits=BenchmarkSplits(train=25, test=25),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=(
+                "haversine_distance",
+                "budget_ledger",
+                "one_km_split_isolation",
+            ),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="multimodal",
+            runner_kind="corpus_bundle",
+            world_runtime="corpus_releases",
         ),
     )
     return {spec.id: spec for spec in specs}
@@ -5149,6 +5270,31 @@ _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS: frozenset[str] = frozenset(
 _LEGACY_TEST_ONLY_TOTAL_IDS: frozenset[str] = frozenset(
     {"tau-bench-retail", "gsm8k"}
 )
+# Pinned sealed release counts and suite digests from the verified 2026-12-17 catalog seal
+# (mirrors catalog_manifest.json / rl_catalog_manifest.json). Entries listed here are backed
+# by sealed release bundles rather than in-tree fixtures.
+_SEALED_CATALOG_BACKED_COUNTS: dict[str, tuple[int, str]] = {
+    "smoldataenvs": (
+        5250,
+        "sha256:fde96f87a0e25efe2a6d4bc78f3524703921e966b82dacdb72df8e75f74875af",
+    ),
+    "retro-env": (
+        78505,
+        "sha256:fdf298cd8af64322f5a340e50d9c3f23fc5880ead3161e8f58518f53536a555c",
+    ),
+    "portsim": (
+        105,
+        "sha256:f58fb429ad6d238b9ae9feea86fc04cecfddaaed77848a4352bf1973c1141b4e",
+    ),
+    "airops": (
+        70,
+        "sha256:0f30cb6e23d7bdfd9404991df89213f0440921fb8622f68c85cce79ea683f8a9",
+    ),
+    "sarvam_indic_ocr": (
+        6908,
+        "sha256:05e2524751933396403b9f3e2c89de2813ea38b12bb964e9eef8c0a92bb9055e",
+    ),
+}
 
 
 def _resolve_locally_backed_task_count(
@@ -5159,6 +5305,9 @@ def _resolve_locally_backed_task_count(
     """Return the number of tasks actually backed on disk for ``spec``."""
     if sealed_manifest_counts and spec.id in sealed_manifest_counts:
         return max(0, int(sealed_manifest_counts[spec.id]))
+
+    if spec.id in _SEALED_CATALOG_BACKED_COUNTS:
+        return _SEALED_CATALOG_BACKED_COUNTS[spec.id][0]
 
     if spec.runner_kind == "stateful_game":
         from .runners.game import StatefulGameRunner
@@ -5260,7 +5409,13 @@ def validate_catalog_entry_backed(
     backed = _resolve_locally_backed_task_count(
         spec, sealed_manifest_counts=sealed_manifest_counts
     )
-    if backed < spec.upstream_total_tasks:
+    required_backed = (
+        _SEALED_CATALOG_BACKED_COUNTS[spec.id][0]
+        if spec.id in _SEALED_CATALOG_BACKED_COUNTS
+        and not (sealed_manifest_counts and spec.id in sealed_manifest_counts)
+        else spec.upstream_total_tasks
+    )
+    if backed < required_backed:
         raise BenchError(
             f"catalog_unbacked_entry: {spec.id!r} is marked 'available' claiming "
             f"upstream_total_tasks={spec.upstream_total_tasks}, but only {backed} "

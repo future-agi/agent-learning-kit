@@ -6,14 +6,18 @@ identities authored and dedicated under CC0-1.0, spanning 10 domains (20 train +
 algebra, calculus, matrices, probability, physics, logic, set_theory, series, trigonometry, geometry.
 
 Renderers (zero new dependencies):
-* ``pillow`` (default): fast, deterministic offline Pillow RGB PNG rendering suitable for CI/unit
-  tests and local fixture generation.
+* ``auto`` (default): uses headless Chromium + local KaTeX (``chromium``) whenever both are
+  available, falling back to ``pillow`` plain-text rendering unless ``--require-typeset`` is set
+  (explicitly recording ``typeset_math`` and ``plain_text_fallback`` in output metadata).
 * ``chromium``: headless Chromium (``/usr/local/bin/alk-chromium`` or ``ALK_CHROMIUM_BIN``) with
   KaTeX for publication-grade typeset equation PNGs inside the E2B hosted image.
+* ``pillow``: fast, deterministic offline Pillow RGB PNG plain-text fallback suitable for CI/unit
+  tests and local fixture generation without Chromium/KaTeX.
 
 Usage:
+    python scripts/mint_latex_fixture.py --out dist/latex_ocr_fixture --seal
     python scripts/mint_latex_fixture.py --out dist/latex_ocr_fixture --renderer pillow --seal
-    python scripts/mint_latex_fixture.py --out dist/latex_ocr_fixture --renderer chromium --katex-dir /opt/katex --seal
+    python scripts/mint_latex_fixture.py --out dist/latex_ocr_fixture --renderer chromium --katex-dir /opt/katex --require-typeset --seal
 """
 
 from __future__ import annotations
@@ -753,9 +757,12 @@ def mint_fixture(
     if seal:
         from fi.alk.harness.corpora.__main__ import _write_minimal_corpus_environment
         from fi.alk.harness.corpora.adapters.latex_ocr import LatexOcrFixtureAdapter
-        from fi.alk.harness.corpora.index import index_corpus
+        from fi.alk.harness.corpora.index import count_corpus_document_overlap, index_corpus
         from fi.alk.harness.corpora.manifest import seal_corpus_suite
-        from fi.alk.harness.corpora.releases import select_blind_handles
+        from fi.alk.harness.corpora.releases import (
+            select_blind_handles,
+            verify_blind_handles_load,
+        )
         from fi.alk.harness.corpora.verdict import latex_ocr_verifier, verifier_id_of
 
         adapter = LatexOcrFixtureAdapter()
@@ -768,6 +775,20 @@ def mint_fixture(
             adapter=adapter,
             max_blind=max_blind,
         )
+        doc_overlap = count_corpus_document_overlap(report.document, index_dir)
+        blind_load_failures = verify_blind_handles_load(
+            report.document,
+            blind_handles,
+            index_dir=index_dir,
+            source_root=parquet_dir,
+            adapter=adapter,
+            verify_render=True,
+        )
+        if doc_overlap != 0 or blind_load_failures != 0:
+            raise RuntimeError(
+                f"latex_ocr_fixture proof verification failed "
+                f"(document_overlap={doc_overlap}, blind_load_failures={blind_load_failures})"
+            )
         bundle_dir = out_path / "bundle"
         env_digest = _write_minimal_corpus_environment(
             bundle_dir / "environment",
@@ -777,10 +798,11 @@ def mint_fixture(
         proofs = {
             "engine": "corpus_index",
             "snapshot": report.document.snapshot,
-            "document_overlap": 0,
-            "blind_load_failures": 0,
+            "document_overlap": doc_overlap,
+            "blind_load_failures": blind_load_failures,
             "blind_replaced_candidates": replaced,
             "blind_count": len(blind_handles),
+            "media_bytes_read": report.media_bytes_read,
         }
         sealed = seal_corpus_suite(
             bundle_dir / "suite",

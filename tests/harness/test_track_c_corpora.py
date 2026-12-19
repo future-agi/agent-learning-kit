@@ -1433,3 +1433,256 @@ def test_r2_p2_c1_parse_observation_skips_url_image_with_data_none() -> None:
 
     with pytest.raises(MediaError):
         Episode._parse_observation([{"type": "image", "data": None}])
+
+
+def test_media_guard_tracks_media_bytes_read_accurately(tmp_path: Path) -> None:
+    """MediaGuardFile tracks real media_bytes_read: 0 on metadata-only, >0 when media is read."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fi.alk.harness.corpora.index import (
+        MediaGuardFile,
+        MediaReadViolationError,
+        _parquet_media_ranges,
+    )
+
+    pq_path = tmp_path / "sample.parquet"
+    img_payload = _make_jpeg_with_gps_exif(200, 140)
+    rows = [
+        {
+            "row_key": f"r-{i}",
+            "page_id": f"doc-{i}_p001",
+            "document_id": f"doc-{i}",
+            "language": "en",
+            "text": f"hello world {i}",
+            "image": img_payload,
+        }
+        for i in range(6)
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), pq_path)
+
+    meta_cols = ("row_key", "page_id", "document_id", "language", "text")
+    md, forbidden_ranges, _ = _parquet_media_ranges(pq_path, meta_cols)
+    assert forbidden_ranges, "expected non-empty media column byte ranges"
+    expected_media_bytes = sum(end - start for start, end, _ in forbidden_ranges)
+    assert expected_media_bytes > 0
+
+    # 1. Metadata-only read keeps media_bytes_read == 0 while bytes_read > 0.
+    with MediaGuardFile(pq_path, forbidden_ranges=forbidden_ranges) as guard_meta:
+        pf = pq.ParquetFile(guard_meta, metadata=md, pre_buffer=False)
+        for rg in range(pf.num_row_groups):
+            pf.read_row_group(rg, columns=list(meta_cols))
+        assert guard_meta.bytes_read > 0
+        assert guard_meta.media_bytes_read == 0
+
+    # 2. Reading the media column in audit mode (strict=False) increments media_bytes_read > 0.
+    with MediaGuardFile(pq_path, forbidden_ranges=forbidden_ranges, strict=False) as guard_audit:
+        pf = pq.ParquetFile(guard_audit, metadata=md, pre_buffer=False)
+        for rg in range(pf.num_row_groups):
+            pf.read_row_group(rg, columns=["image"])
+        assert guard_audit.media_bytes_read == expected_media_bytes
+
+    # 3. Unbounded strict read() reads media bytes, records the real count, and raises.
+    with MediaGuardFile(pq_path, forbidden_ranges=forbidden_ranges, strict=True) as guard_strict:
+        with pytest.raises(MediaReadViolationError):
+            guard_strict.read()
+        assert guard_strict.media_bytes_read == expected_media_bytes
+
+
+def test_count_corpus_document_overlap_detects_cross_split_leak(tmp_path: Path) -> None:
+    """count_corpus_document_overlap returns 0 on clean shards and real count on leaked shards."""
+    import gzip
+    import shutil
+    import sqlite3
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fi.alk.harness.corpora.index import count_corpus_document_overlap
+
+    src_dir = tmp_path / "latex_src"
+    src_dir.mkdir()
+    img_bytes = _make_jpeg_with_gps_exif(200, 140)
+    rows = [
+        {
+            "row_key": f"tr-{i}",
+            "id": f"latex-train-{i:04d}",
+            "split": "train",
+            "text": f"x^{i} + 1 = 0",
+            "image": img_bytes,
+        }
+        for i in range(4)
+    ] + [
+        {
+            "row_key": f"te-{i}",
+            "id": f"latex-test-{i:04d}",
+            "split": "test",
+            "text": f"y^{i} + 2 = 0",
+            "image": img_bytes,
+        }
+        for i in range(4)
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), src_dir / "latex.parquet")
+
+    adapter = get_adapter("latex_ocr_fixture")
+    idx_dir = tmp_path / "idx_clean"
+    rep = index_corpus(adapter, src_dir, idx_dir)
+    assert rep.media_bytes_read == 0
+    assert rep.document_overlap == 0
+    assert count_corpus_document_overlap(rep.document, idx_dir) == 0
+
+    # Mutate a copy of the indexed shards so two test rows share document_ids with train.
+    mutated_dir = tmp_path / "idx_leaked"
+    shutil.copytree(idx_dir, mutated_dir)
+    test_shards = [
+        s for s in rep.document.shards if rep.document.groups[s.group].split == "test"
+    ]
+    assert test_shards
+    target_shard = mutated_dir / test_shards[0].path
+    raw_db = gzip.decompress(target_shard.read_bytes())
+    db_path = tmp_path / "edit.sqlite"
+    db_path.write_bytes(raw_db)
+    conn = sqlite3.connect(db_path)
+    try:
+        train_shards = [
+            s for s in rep.document.shards if rep.document.groups[s.group].split == "train"
+        ]
+        train_db = tmp_path / "train.sqlite"
+        train_db.write_bytes(gzip.decompress((mutated_dir / train_shards[0].path).read_bytes()))
+        tconn = sqlite3.connect(train_db)
+        try:
+            train_docs = [
+                row[0]
+                for row in tconn.execute("SELECT DISTINCT document_id FROM tasks ORDER BY document_id LIMIT 2")
+            ]
+        finally:
+            tconn.close()
+        assert len(train_docs) == 2
+        conn.execute("UPDATE tasks SET document_id = ? WHERE ordinal = 0", (train_docs[0],))
+        conn.execute("UPDATE tasks SET document_id = ? WHERE ordinal = 1", (train_docs[1],))
+        conn.commit()
+    finally:
+        conn.close()
+    target_shard.write_bytes(gzip.compress(db_path.read_bytes(), mtime=0))
+
+    assert count_corpus_document_overlap(rep.document, mutated_dir) == 2
+
+
+def test_verify_blind_handles_load_detects_real_failures(tmp_path: Path) -> None:
+    """verify_blind_handles_load returns 0 on clean blind handles and real counts on failures."""
+    import gzip
+    import hashlib
+    import shutil
+    import sqlite3
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fi.alk.harness.corpora.releases import verify_blind_handles_load
+
+    src_dir = tmp_path / "sv_src"
+    src_dir.mkdir()
+    img_bytes = _make_jpeg_with_gps_exif(200, 140)
+    rows = [
+        {
+            "row_key": f"sv-{i}",
+            "page_id": f"sv-doc-{i}_p001",
+            "document_id": f"sv-doc-{i}",
+            "language": "en",
+            "text": f"sample text {i}",
+            "box": [10.0, 10.0, 100.0, 80.0],
+            "region_id": "0",
+            "image": img_bytes,
+        }
+        for i in range(6)
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), src_dir / "sarvam.parquet")
+
+    adapter = get_adapter("sarvam_ocr")
+    idx_dir = tmp_path / "sv_idx"
+    rep = index_corpus(adapter, src_dir, idx_dir)
+    blind, replaced = select_blind_handles(
+        rep.document, index_dir=idx_dir, source_root=src_dir, adapter=adapter, max_blind=4
+    )
+    assert len(blind) == 4
+    assert replaced == 0
+
+    # Clean blind set: 0 load failures.
+    assert (
+        verify_blind_handles_load(
+            rep.document,
+            blind,
+            index_dir=idx_dir,
+            source_root=src_dir,
+            adapter=adapter,
+            verify_render=True,
+        )
+        == 0
+    )
+
+    # Bogus handle in blind list: real failure count == 1.
+    assert (
+        verify_blind_handles_load(
+            rep.document,
+            [*blind, "deadbeef0000.test.en.9999"],
+            index_dir=idx_dir,
+            source_root=src_dir,
+            adapter=adapter,
+            verify_render=True,
+        )
+        == 1
+    )
+
+    # Missing source media bytes (corrupted image) causes real render failures for all blind handles.
+    bad_src = tmp_path / "sv_bad_src"
+    bad_src.mkdir()
+    bad_rows = [{**r, "image": b"not-a-valid-image"} for r in rows]
+    pq.write_table(pa.Table.from_pylist(bad_rows), bad_src / "sarvam.parquet")
+    assert (
+        verify_blind_handles_load(
+            rep.document,
+            blind,
+            index_dir=idx_dir,
+            source_root=bad_src,
+            adapter=adapter,
+            verify_render=True,
+        )
+        == len(blind)
+    )
+
+    # Missing answer row in shard causes failure even when verify_render=False.
+    bad_idx = tmp_path / "sv_bad_idx"
+    shutil.copytree(idx_dir, bad_idx)
+    shard_file = bad_idx / rep.document.shards[0].path
+    db_path = tmp_path / "drop_ans.sqlite"
+    db_path.write_bytes(gzip.decompress(shard_file.read_bytes()))
+    conn = sqlite3.connect(db_path)
+    try:
+        first_ord = int(blind[0].rsplit(".", 1)[1])
+        conn.execute("DELETE FROM answers WHERE ordinal = ?", (first_ord,))
+        conn.commit()
+    finally:
+        conn.close()
+    shard_file.write_bytes(gzip.compress(db_path.read_bytes(), mtime=0))
+    # Update shard sha256 in a copy of CorpusDocument so ShardDiskCache accepts the mutated shard.
+    new_gz = shard_file.read_bytes()
+    new_sha = hashlib.sha256(new_gz).hexdigest()
+    mutated_doc = rep.document.model_copy(
+        update={
+            "shards": [
+                s.model_copy(update={"sha256": new_sha, "size": len(new_gz)}) if i == 0 else s
+                for i, s in enumerate(rep.document.shards)
+            ]
+        }
+    )
+    assert (
+        verify_blind_handles_load(
+            mutated_doc,
+            blind,
+            index_dir=bad_idx,
+            source_root=None,
+            adapter=adapter,
+            verify_render=False,
+        )
+        == 1
+    )

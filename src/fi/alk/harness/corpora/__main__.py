@@ -12,6 +12,7 @@ from pathlib import Path
 from .adapters import ADAPTERS, get_adapter
 from .index import (
     DEFAULT_REMOTE_MAX_WORKERS,
+    count_corpus_document_overlap,
     discover_hf_fleurs_parquet_sources,
     fleurs_remote_row_transform,
     index_corpus,
@@ -28,7 +29,7 @@ from .manifest import (
     load_corpus_suite,
     seal_corpus_suite,
 )
-from .releases import select_blind_handles
+from .releases import select_blind_handles, verify_blind_handles_load
 from .verdict import exact_match, verifier_id_of
 
 
@@ -170,18 +171,36 @@ def _cmd_seal(args: argparse.Namespace) -> int:
     env_digest = _write_minimal_corpus_environment(
         out_dir / "environment", name=args.name, adapter_name=doc.adapter
     )
+    source_root = Path(args.root).resolve()
     blind_handles, replaced = select_blind_handles(
         doc,
         index_dir=index_dir,
-        source_root=Path(args.root).resolve(),
+        source_root=source_root,
         adapter=adapter,
         max_blind=args.max_blind,
     )
+    doc_overlap = count_corpus_document_overlap(doc, index_dir)
+    blind_load_failures = verify_blind_handles_load(
+        doc,
+        blind_handles,
+        index_dir=index_dir,
+        source_root=source_root,
+        adapter=adapter,
+        verify_render=True,
+    )
+    if doc_overlap != 0:
+        raise ValueError(
+            f"corpus_split_leak: indexed shards have {doc_overlap} overlapping document_id(s) across splits"
+        )
+    if blind_load_failures != 0:
+        raise ValueError(
+            f"corpus_blind_load_failed: {blind_load_failures} selected blind handle(s) failed load verification"
+        )
     proofs = {
         "engine": "corpus_index",
         "snapshot": doc.snapshot,
-        "document_overlap": 0,
-        "blind_load_failures": 0,
+        "document_overlap": doc_overlap,
+        "blind_load_failures": blind_load_failures,
         "blind_replaced_candidates": replaced,
         "blind_count": len(blind_handles),
     }
