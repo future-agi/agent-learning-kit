@@ -381,3 +381,76 @@ def test_export_session_bundle_rejects_subfolder_traversal(tmp_path):
     for bad in ("../outside", str(outside), "does/not/exist"):
         with pytest.raises(BundleError, match="bundle_subfolder_invalid"):
             export_session_bundle(repo, session, name="bad", subfolder=bad)
+
+
+def test_export_session_bundle_subfolder_includes_parent_files_imports_and_compose_refs(
+    tmp_path,
+):
+    repo = tmp_path / "monorepo"
+    agent_dir = repo / "agents" / "social-post"
+    shared_pkg = repo / "shared_lib"
+    other_dir = repo / "other-project"
+    compose_ctx = repo / "docker_helper"
+    for d in (agent_dir, shared_pkg, other_dir, compose_ctx):
+        d.mkdir(parents=True)
+
+    # Direct parent files at repo root and agents/
+    (repo / "pyproject.toml").write_text('[project]\nname = "mono"\n', encoding="utf-8")
+    (repo / "agents" / "common.py").write_text("COMMON = 1\n", encoding="utf-8")
+    # Cross-folder imported module
+    (shared_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (shared_pkg / "util.py").write_text("HELPER = 42\n", encoding="utf-8")
+    (agent_dir / "app.py").write_text(
+        "from shared_lib.util import HELPER\nVALUE = HELPER\n", encoding="utf-8"
+    )
+    # Compose file referencing docker_helper build context
+    (compose_ctx / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (agent_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ../../docker_helper\n"
+        "      dockerfile: Dockerfile\n",
+        encoding="utf-8",
+    )
+    # Unrelated sibling project that must stay excluded
+    (other_dir / "secret_fixture.py").write_text(
+        'TOKEN = "ghp_' + "B" * 36 + '"\n', encoding="utf-8"
+    )
+
+    session = tmp_path / "session"
+    session.mkdir()
+    bundle_dir, bundle1 = export_session_bundle(
+        repo, session, name="social-post", subfolder="agents/social-post"
+    )
+    assert (bundle_dir / "services" / "source" / "pyproject.toml").is_file()
+    assert (bundle_dir / "services" / "source" / "agents" / "common.py").is_file()
+    assert (bundle_dir / "services" / "source" / "shared_lib" / "util.py").is_file()
+    assert (bundle_dir / "services" / "source" / "docker_helper" / "Dockerfile").is_file()
+    assert not (bundle_dir / "services" / "source" / "other-project").exists()
+
+    # Modifying an adopted parent file changes source_digest.
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mono-v2"\n', encoding="utf-8"
+    )
+    _, bundle2 = export_session_bundle(
+        repo, session, name="social-post", subfolder="agents/social-post"
+    )
+    assert bundle2.provenance.source_digest != bundle1.provenance.source_digest
+
+
+def test_export_session_bundle_rejects_compose_path_outside_source(tmp_path):
+    repo = tmp_path / "monorepo"
+    agent_dir = repo / "agents" / "social-post"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (agent_dir / "docker-compose.yml").write_text(
+        "services:\n  agent:\n    build: ../../../outside\n", encoding="utf-8"
+    )
+    session = tmp_path / "session"
+    session.mkdir()
+
+    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
+        export_session_bundle(
+            repo, session, name="social-post", subfolder="agents/social-post"
+        )

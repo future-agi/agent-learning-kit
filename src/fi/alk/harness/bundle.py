@@ -372,7 +372,9 @@ def _resolve_bundle_subfolder(
     source: Path,
     session: Path,
     subfolder: str | Path | None,
-) -> Path | None:
+) -> tuple[Path | None, str]:
+    from .source_folder import SubfolderNotFound, agent_folder
+
     raw: str | Path | None = subfolder
     if raw is None:
         job_path = session / "job.json"
@@ -384,51 +386,129 @@ def _resolve_bundle_subfolder(
             except (OSError, json.JSONDecodeError, AttributeError):
                 raw = None
     if raw is None:
-        return None
+        return None, ""
     text = str(raw).strip()
     if not text or text == ".":
-        return None
+        return None, ""
     resolved_source = source.resolve()
-    candidate = (resolved_source / text).resolve()
-    if not candidate.is_relative_to(resolved_source) or not candidate.is_dir():
-        raise BundleError(f"bundle_subfolder_invalid: {text}")
-    return None if candidate == resolved_source else candidate
+    try:
+        folder = agent_folder(resolved_source, text)
+    except SubfolderNotFound as exc:
+        raise BundleError(f"bundle_subfolder_invalid: {text}") from exc
+    return (None, "") if folder == resolved_source else (folder, text)
+
+
+def _compose_referenced_paths(
+    compose: Path,
+    *,
+    source: Path,
+    session: Path,
+) -> list[Path]:
+    import yaml
+
+    try:
+        document = yaml.safe_load(compose.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(document, dict):
+        return []
+    services = document.get("services")
+    if not isinstance(services, dict):
+        return []
+
+    base_dir = compose.parent.resolve()
+    refs: list[Path] = []
+
+    def _add_path(raw_value: str, *, anchor: Path) -> None:
+        val = raw_value.strip()
+        if not val or val.startswith("$"):
+            return
+        cand = Path(val)
+        resolved = cand.resolve() if cand.is_absolute() else (anchor / cand).resolve()
+        if resolved.is_relative_to(session):
+            return
+        if not resolved.is_relative_to(source):
+            raise BundleError(f"bundle_compose_path_outside_source: {val}")
+        if resolved.exists():
+            refs.append(resolved)
+
+    for service in services.values():
+        if not isinstance(service, dict):
+            continue
+        build = service.get("build")
+        if isinstance(build, str):
+            _add_path(build, anchor=base_dir)
+        elif isinstance(build, dict):
+            ctx_raw = build.get("context")
+            ctx_anchor = base_dir
+            if isinstance(ctx_raw, str) and ctx_raw.strip():
+                _add_path(ctx_raw, anchor=base_dir)
+                ctx_cand = Path(ctx_raw.strip())
+                ctx_anchor = (
+                    ctx_cand.resolve()
+                    if ctx_cand.is_absolute()
+                    else (base_dir / ctx_cand).resolve()
+                )
+            df_raw = build.get("dockerfile")
+            if isinstance(df_raw, str) and df_raw.strip():
+                _add_path(df_raw, anchor=ctx_anchor)
+        volumes = service.get("volumes")
+        if isinstance(volumes, list):
+            for vol in volumes:
+                if isinstance(vol, str):
+                    host_part = vol.split(":", 2)[0].strip()
+                    if host_part and (
+                        host_part.startswith((".", "/", "~")) or "/" in host_part
+                    ):
+                        _add_path(host_part, anchor=base_dir)
+                elif isinstance(vol, dict) and vol.get("type") == "bind":
+                    src = vol.get("source")
+                    if isinstance(src, str) and src.strip():
+                        _add_path(src, anchor=base_dir)
+    return refs
 
 
 def _bundle_source_roots(
     source: Path,
+    session: Path,
     subfolder_path: Path | None,
-    provisioned: Any,
+    subfolder_text: str,
     compose: Path | None,
 ) -> list[Path]:
     if subfolder_path is None:
         return [source]
+    from .credentials import imported_by_agent
+
     roots: list[Path] = [subfolder_path]
+    # Include files directly in each parent folder between source and subfolder_path.
+    for parent in subfolder_path.parents:
+        if not parent.is_relative_to(source):
+            break
+        try:
+            for entry in sorted(parent.iterdir()):
+                if entry.is_file() or entry.is_symlink():
+                    roots.append(entry)
+        except OSError:
+            pass
+        if parent == source:
+            break
+    # Include source files imported by the agent from elsewhere in the repository.
+    if subfolder_text:
+        for reached in imported_by_agent(source, subfolder_text):
+            resolved = reached.resolve()
+            if resolved.is_relative_to(source) and resolved.exists():
+                roots.append(resolved)
+    # Include the selected compose file and its referenced build contexts/Dockerfiles/bind mounts.
     if compose is not None:
         resolved_compose = compose.resolve()
         if resolved_compose.is_relative_to(source) and resolved_compose.exists():
             roots.append(resolved_compose)
-    plan = getattr(provisioned, "generated_runtime_plan", None) if provisioned else None
-    if isinstance(plan, dict):
-        for key in (
-            "working_directory",
-            "build_context",
-            "context",
-            "requirements_file",
-            "lockfile",
-        ):
-            val = plan.get(key)
-            if isinstance(val, str) and val.strip():
-                cand = (source / val.strip()).resolve()
-                if cand.is_relative_to(source) and cand.exists():
-                    roots.append(cand)
-        extras = plan.get("extra_paths")
-        if isinstance(extras, list):
-            for item in extras:
-                if isinstance(item, str) and item.strip():
-                    cand = (source / item.strip()).resolve()
-                    if cand.is_relative_to(source) and cand.exists():
-                        roots.append(cand)
+        if resolved_compose.is_file():
+            roots.extend(
+                _compose_referenced_paths(
+                    resolved_compose, source=source, session=session
+                )
+            )
     return roots
 
 
@@ -438,7 +518,7 @@ def _iter_source_paths(source: Path, roots: list[Path]) -> list[Path]:
     for root in roots:
         if root == source:
             candidates = list(source.rglob("*"))
-        elif root.is_file():
+        elif root.is_symlink() or root.is_file():
             candidates = [root]
         else:
             candidates = [root, *root.rglob("*")]
@@ -493,14 +573,20 @@ def export_session_bundle(
     adopted: list[str] = []
     generated: list[str] = []
     try:
-        subfolder_path = _resolve_bundle_subfolder(source, session, subfolder)
+        subfolder_path, subfolder_text = _resolve_bundle_subfolder(
+            source, session, subfolder
+        )
         provisioned = ProvisionedEnvironment.load(session)
-        compose = compose_file(subfolder_path or source)
+        compose: Path | None = None
+        if provisioned and provisioned.compose_file:
+            compose = Path(provisioned.compose_file)
+        if compose is None:
+            compose = compose_file(subfolder_path or source)
         if compose is None and subfolder_path is not None:
             compose = compose_file(source)
-        if compose is None and provisioned and provisioned.compose_file:
-            compose = Path(provisioned.compose_file)
-        source_roots = _bundle_source_roots(source, subfolder_path, provisioned, compose)
+        source_roots = _bundle_source_roots(
+            source, session, subfolder_path, subfolder_text, compose
+        )
         for path in _iter_source_paths(source, source_roots):
             if session.is_relative_to(source) and path.is_relative_to(session):
                 continue
@@ -622,8 +708,10 @@ def export_session_bundle(
                 "source_kind": "repository",
                 "repository": repository,
                 "commit": commit,
-                "source_digest": source_fingerprint(
-                    subfolder_path or source, exclude=session
+                "source_digest": (
+                    source_fingerprint(staged_source)
+                    if subfolder_path is not None and staged_source.is_dir()
+                    else source_fingerprint(source, exclude=session)
                 ),
                 "adopted_files": adopted,
                 "generated_files": generated,
