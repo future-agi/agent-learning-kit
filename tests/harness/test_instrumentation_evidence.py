@@ -685,20 +685,12 @@ def test_a_node_agent_with_a_python_helper_is_read_from_its_package_json(tmp_pat
     assert _saved_instrumentation(tmp_path, files, _NODE_RUNTIME) == "traceai"
 
 
-_NATIVE_NODE_RUNTIME = {
-    **_NODE_RUNTIME,
-    "execution": "native",
-    "dockerfile": "",
-    "compose_file": "",
-}
-
-
 @pytest.mark.parametrize(
     "layout",
     ["member_declares", "hoisted_to_the_workspace_root"],
 )
 def test_a_node_agent_is_read_from_its_workdir_and_its_package_root(tmp_path: Path, layout: str) -> None:
-    """runtime.workdir's package.json, and for native builds the workspace root above it."""
+    """runtime.workdir's package.json, and the workspace root above it, where a tracing package may be hoisted."""
     traced = {"@traceai/fi-core": "^1.4.1"}
     member, root = (traced, {}) if layout == "member_declares" else ({}, traced)
     files = {
@@ -707,8 +699,7 @@ def test_a_node_agent_is_read_from_its_workdir_and_its_package_root(tmp_path: Pa
         "agent/index.js": "require('http');\n",
     }
 
-    runtime = _NATIVE_NODE_RUNTIME if layout == "hoisted_to_the_workspace_root" else _NODE_RUNTIME
-    assert _saved_instrumentation(tmp_path, files, {**runtime, "workdir": "agent"}) == "traceai"
+    assert _saved_instrumentation(tmp_path, files, {**_NODE_RUNTIME, "workdir": "agent"}) == "traceai"
 
 
 def test_a_node_agent_in_a_subfolder_counts_the_workspace_roots_packages(tmp_path: Path) -> None:
@@ -720,7 +711,7 @@ def test_a_node_agent_in_a_subfolder_counts_the_workspace_roots_packages(tmp_pat
         "agent/index.js": "require('http');\n",
     }
 
-    assert _saved_instrumentation(tmp_path, files, _NATIVE_NODE_RUNTIME, subfolder="agent") == "traceai"
+    assert _saved_instrumentation(tmp_path, files, _NODE_RUNTIME, subfolder="agent") == "traceai"
 
 
 def test_a_python_runtime_keeps_the_answer_its_imports_give(tmp_path: Path) -> None:
@@ -1747,6 +1738,7 @@ def test_outside_build_context_still_reads_packages_own_manifest(
 
 def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fi.alk.harness.scan_folders import _answer
 
@@ -1762,24 +1754,45 @@ def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
         "packages/agent/package.json": _package({}),
         "packages/agent/index.js": "require('http');\n",
     }
-    # Non-native build (execution="auto") copies only the planned component, excluding root hoist.
-    assert (
-        _saved_instrumentation(
-            tmp_path / "non_native",
-            files,
-            {**_NODE_RUNTIME, "workdir": "packages/agent"},
-        )
-        == "none"
-    )
-    # Native build runs against the full repository, so hoisted workspace dependency counts.
-    assert (
-        _saved_instrumentation(
-            tmp_path / "native",
-            files,
-            {**_NATIVE_NODE_RUNTIME, "workdir": "packages/agent"},
-        )
-        == "traceai"
-    )
+    native_runtime = {
+        **_NODE_RUNTIME,
+        "execution": "native",
+        "dockerfile": "",
+        "compose_file": "",
+        "workdir": "packages/agent",
+    }
+    auto_runtime = {
+        **_NODE_RUNTIME,
+        "execution": "auto",
+        "dockerfile": "",
+        "compose_file": "",
+        "workdir": "packages/agent",
+    }
+
+    # Lane 1: auto / process lane (managed Compose absent) installs from workspace root -> hoisted dep counts.
+    monkeypatch.delenv("ALK_COMPOSE_BROKER_SOCKET", raising=False)
+    monkeypatch.delenv("ALK_TRUSTED_COMPOSE_SOCKET", raising=False)
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, tmp_path / "absent.json")
+    assert _saved_instrumentation(tmp_path / "auto_process", files, auto_runtime) == "traceai"
+
+    # Lane 2: component-scoped generated-runtime build (managed Compose active, no root Dockerfile)
+    # copies only packages/agent -> hoisted workspace-root dep is excluded.
+    profile = tmp_path / "hosted-compose.json"
+    profile.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, profile)
+    assert _saved_instrumentation(tmp_path / "component_build", files, auto_runtime) == "none"
+
+    # Component-scoped build still reads the package's own manifest when it declares traceai.
+    own_files = {
+        "package.json": json.dumps({"name": "repo", "private": True, "workspaces": ["packages/*"]}),
+        "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    assert _saved_instrumentation(tmp_path / "component_own", own_files, auto_runtime) == "traceai"
+
+    # Lane 3: native execution runs against the full repository even when managed Compose is present.
+    assert _saved_instrumentation(tmp_path / "native", files, native_runtime) == "traceai"
+
     # Subfolder scan passes subfolder as build_context, excluding hoisted workspace dependency.
     repo = _repository(tmp_path / "scan", files)
     scan_result = _answer(repo, "packages/agent")

@@ -942,11 +942,7 @@ def saved_instrumentation(
         return "none"
     reader, package = _instrumentation_reader(source_root, runtime, subfolder)
     if reader == "node":
-        build_context = (
-            None
-            if runtime is not None and runtime.execution == "native"
-            else (package or None)
-        )
+        build_context = _node_build_context(source_root, runtime, package)
         return detect_node_instrumentation(
             source_root, package, build_context=build_context
         )
@@ -1030,6 +1026,10 @@ def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
         except OSError:
             # A folder the disk won't answer for selects nothing here; bundling meets it.
             return False
+    return _managed_compose_available()
+
+
+def _managed_compose_available() -> bool:
     from .compose_integration import enabled
     from .hosted_compose_bootstrap import _PROFILE_PATH
 
@@ -1040,6 +1040,38 @@ def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
     except OSError:
         # A profile the disk won't answer for turns nothing on here; the build meets it.
         return False
+
+
+def _node_build_context(
+    source_root: Path, runtime: Runtime | None, package: str
+) -> str | None:
+    """The in-source build context that the selected lane copies/installs from.
+
+    Native execution and the process lane (when managed Compose is not active) install
+    from the workspace root in the repository checkout (``None`` -> full ``source_root``).
+    When managed Compose is active and no user Dockerfile exists at the repository root,
+    the generated-runtime lane copies only the planned component folder (``package``).
+    """
+    if runtime is None or runtime.execution == "native":
+        return None
+    if not _managed_compose_available():
+        return None
+    root = source_root.resolve()
+    dockerfile = (runtime.dockerfile or "").strip()
+    if dockerfile:
+        try:
+            candidate = (root / dockerfile).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
+                parent = candidate.parent.relative_to(root).as_posix()
+                return None if parent == "." else parent
+        except OSError:
+            return None
+    try:
+        if (root / "Dockerfile").is_file():
+            return None
+    except OSError:
+        return None
+    return package or None
 
 
 def _bun_member(root: Path, runtime: Runtime, command: list[str]) -> Runtime:
