@@ -7805,7 +7805,11 @@ def test_vapi_web_call_error_reads_body_and_surfaces_billing_refusal(monkeypatch
     assert "Wallet Balance is 0" in outcome_400.failure.message
     assert "HTTP 400" in outcome_400.failure.message
 
-    err_401 = asyncio.run(_run_status(401, '{"message": "Invalid API key"}'))
+    err_401 = asyncio.run(
+        _run_status(401, '{"message": "Invalid API key for Bearer sk-secret-123"}')
+    )
+    assert "sk-secret-123" not in (err_401.provider_message or "")
+    assert "[REDACTED]" in (err_401.provider_message or "")
     assert err_401.retryable is False
     outcome_401 = _web_bridge_start_failure(err_401)
     assert outcome_401.failure is not None

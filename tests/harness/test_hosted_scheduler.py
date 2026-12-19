@@ -8470,14 +8470,48 @@ def test_evidence_only_observation_world_releases_before_waiting_on_busy_judge(
 
 
 def test_scheduler_aborts_run_without_retry_on_target_billing_refused() -> None:
-    from fi.alk.harness.hosted_scheduler import (
-        _ABORT_RUN_FAILURE_CODES,
-        _NOT_RUN_AGAIN,
-        _domain_for,
-    )
     from fi.alk.harness.job import FailureDomain
 
-    assert "target_billing_refused" in _NOT_RUN_AGAIN
-    assert "target_auth_failed" in _NOT_RUN_AGAIN
-    assert "target_billing_refused" in _ABORT_RUN_FAILURE_CODES
-    assert _domain_for("target_billing_refused") is FailureDomain.AGENT
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        started: list[str] = []
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                started.append(scenario.scenario_key)
+                raise hs.CallAborted(
+                    "Provider refused the call (HTTP 400): Your Wallet Balance is 0.",
+                    partial=None,
+                    code="target_billing_refused",
+                )
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        scenarios = [
+            FakeScenario("s1", "id-1", sub_goals=[FakeSubGoal("g", lambda w, c: None)]),
+            FakeScenario("s2", "id-2", sub_goals=[FakeSubGoal("g", lambda w, c: None)]),
+        ]
+        result = await scheduler.run(scenarios)
+        assert started == ["s1"]
+        assert result.aborted is not None
+        assert result.aborted.code == "target_billing_refused"
+        assert result.aborted.domain == FailureDomain.AGENT.value
+        s1_receipt = next(r for r in result.receipts if r.scenario_key == "s1")
+        assert s1_receipt.status == "errored"
+        assert s1_receipt.scenario_attempt == 1
+        assert s1_receipt.failure is not None
+        assert s1_receipt.failure.code == "target_billing_refused"
+        assert s1_receipt.failure.domain == FailureDomain.AGENT.value
+        assert "Wallet Balance is 0" in s1_receipt.failure.message
+        await pool.close()
+
+    asyncio.run(scenario())

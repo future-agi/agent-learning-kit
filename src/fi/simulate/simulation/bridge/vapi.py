@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncIterator
 
 import aiohttp
@@ -14,6 +15,9 @@ from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderCon
 logger = logging.getLogger(__name__)
 VAPI_SAMPLE_RATE = 16000
 _MAX_PROVIDER_MESSAGE_CHARS = 240
+_CREDENTIAL_FRAGMENT_RE = re.compile(
+    r"(?i)(?:bearer\s+[a-z0-9._\-+/=]+|(?:api[_-]?key|token|secret)\s*[=:]\s*[^\s,;\"']+)"
+)
 
 
 class VapiWebCallError(RuntimeError):
@@ -66,6 +70,7 @@ def _extract_vapi_error_message(raw_body: str) -> str | None:
     if not extracted:
         return None
     compact = " ".join(extracted.split())
+    compact = _CREDENTIAL_FRAGMENT_RE.sub("[REDACTED]", compact)
     if len(compact) > _MAX_PROVIDER_MESSAGE_CHARS:
         return compact[: _MAX_PROVIDER_MESSAGE_CHARS - 3].rstrip() + "..."
     return compact
