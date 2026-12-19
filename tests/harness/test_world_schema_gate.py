@@ -553,3 +553,46 @@ def test_save_world_accepts_alter_table_if_exists_only_star_and_backticks(tmp_pa
     saved = call("save_world", {})
     assert not saved.get("is_error"), saved
     assert (tmp_path / "world.sqlite").exists()
+
+
+def test_save_world_set_not_null_respects_default_and_drop_default(tmp_path):
+    # Column with DEFAULT + ALTER COLUMN SET NOT NULL stays exempt from required seed columns.
+    call_ok = _json_world(
+        tmp_path / "with_default",
+        schema=(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new');\n"
+            "ALTER TABLE users ALTER COLUMN status SET NOT NULL;\n"
+        ),
+        create="CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, status TEXT DEFAULT 'new');",
+    )
+    assert not call_ok("seed", {"table": "users", "rows": [{"id": "u1"}]}).get("is_error")
+    saved = call_ok("save_world", {})
+    assert not saved.get("is_error"), saved
+
+    # Dropping the DEFAULT on a NOT NULL column makes it required again.
+    call_drop = _json_world(
+        tmp_path / "drop_default",
+        schema=(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT DEFAULT 'new');\n"
+            "ALTER TABLE users ALTER COLUMN status SET NOT NULL;\n"
+            "ALTER TABLE users ALTER COLUMN status DROP DEFAULT;\n"
+        ),
+        create="CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, status TEXT);",
+    )
+    assert not call_drop("seed", {"table": "users", "rows": [{"id": "u1"}]}).get("is_error")
+    refused = call_drop("save_world", {})
+    assert refused.get("is_error"), refused
+    assert "status" in refused["content"][0]["text"]
+
+    # Adding a DEFAULT to a NOT NULL column via ALTER COLUMN SET DEFAULT exempts it.
+    call_set = _json_world(
+        tmp_path / "set_default",
+        schema=(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT NOT NULL);\n"
+            "ALTER TABLE users ALTER COLUMN status SET DEFAULT 'new';\n"
+        ),
+        create="CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, status TEXT DEFAULT 'new');",
+    )
+    assert not call_set("seed", {"table": "users", "rows": [{"id": "u1"}]}).get("is_error")
+    saved_set = call_set("save_world", {})
+    assert not saved_set.get("is_error"), saved_set

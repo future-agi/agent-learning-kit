@@ -705,13 +705,18 @@ def _tables_the_source_lacks(
         rf"^\s*ALTER\s+(?:COLUMN\s+)?({ident_pat})\s+(DROP|SET)\s+NOT\s+NULL\s*$",
         re.IGNORECASE,
     )
+    alter_col_default_re = re.compile(
+        rf"^\s*ALTER\s+(?:COLUMN\s+)?({ident_pat})\s+(DROP|SET)\s+DEFAULT\b",
+        re.IGNORECASE,
+    )
     references_re = re.compile(
         rf"REFERENCES\s+(?:{ident_pat}\.){{0,2}}({ident_pat})\s*\(\s*({ident_pat})",
         re.IGNORECASE,
     )
 
     declared: dict[str, set[str]] = {}
-    required: dict[str, set[str]] = {}
+    not_null: dict[str, set[str]] = {}
+    has_default: dict[str, set[str]] = {}
     cites: dict[str, dict[str, tuple[str, str]]] = {}
     for artifact in artifacts:
         # Comments first: a trailing `-- matched against caller_ani` is prose, not a column.
@@ -730,7 +735,7 @@ def _tables_the_source_lacks(
                 while at < len(sql) and depth:
                     depth += (sql[at] == "(") - (sql[at] == ")")
                     at += 1
-                columns, must = set(), set()
+                columns, nn_cols, def_cols = set(), set(), set()
                 points_at: dict[str, tuple[str, str]] = {}
                 for part in re.split(r",(?![^()]*\))", sql[found.end() : at - 1]):
                     raw_word = part.strip().split(" ")[0].strip()
@@ -740,9 +745,10 @@ def _tables_the_source_lacks(
                     columns.add(word)
                     said = part.upper()
                     # PRIMARY KEY counts: it is NOT NULL without saying so.
-                    insists = "NOT NULL" in said or "PRIMARY KEY" in said
-                    if insists and "DEFAULT" not in said:
-                        must.add(word)
+                    if "NOT NULL" in said or "PRIMARY KEY" in said:
+                        nn_cols.add(word)
+                    if "DEFAULT" in said:
+                        def_cols.add(word)
                     cite = references_re.search(part)
                     if cite:
                         points_at[word] = (
@@ -751,7 +757,8 @@ def _tables_the_source_lacks(
                         )
                 table = _unquote_sql_ident(found.group(1))
                 declared.setdefault(table, set()).update(columns)
-                required.setdefault(table, set()).update(must)
+                not_null.setdefault(table, set()).update(nn_cols)
+                has_default.setdefault(table, set()).update(def_cols)
                 cites.setdefault(table, {}).update(points_at)
                 continue
 
@@ -769,10 +776,10 @@ def _tables_the_source_lacks(
                     rest = added.group(2)
                     declared[table].add(col)
                     said = rest.upper()
-                    if (
-                        "NOT NULL" in said or "PRIMARY KEY" in said
-                    ) and "DEFAULT" not in said:
-                        required.setdefault(table, set()).add(col)
+                    if "NOT NULL" in said or "PRIMARY KEY" in said:
+                        not_null.setdefault(table, set()).add(col)
+                    if "DEFAULT" in said:
+                        has_default.setdefault(table, set()).add(col)
                     cite = references_re.search(rest)
                     if cite:
                         cites.setdefault(table, {})[col] = (
@@ -786,7 +793,8 @@ def _tables_the_source_lacks(
                     if col.upper() in _NOT_A_COLUMN:
                         continue
                     declared[table].discard(col)
-                    required.get(table, set()).discard(col)
+                    not_null.get(table, set()).discard(col)
+                    has_default.get(table, set()).discard(col)
                     cites.get(table, {}).pop(col, None)
                     continue
                 renamed = rename_col_re.match(action)
@@ -796,9 +804,12 @@ def _tables_the_source_lacks(
                     if old_col in declared[table]:
                         declared[table].discard(old_col)
                         declared[table].add(new_col)
-                        if old_col in required.get(table, set()):
-                            required[table].discard(old_col)
-                            required[table].add(new_col)
+                        if old_col in not_null.get(table, set()):
+                            not_null[table].discard(old_col)
+                            not_null[table].add(new_col)
+                        if old_col in has_default.get(table, set()):
+                            has_default[table].discard(old_col)
+                            has_default[table].add(new_col)
                         if old_col in cites.get(table, {}):
                             cites[table][new_col] = cites[table].pop(old_col)
                     continue
@@ -806,9 +817,22 @@ def _tables_the_source_lacks(
                 if altered_null:
                     col = _unquote_sql_ident(altered_null.group(1))
                     if altered_null.group(2).upper() == "DROP":
-                        required.get(table, set()).discard(col)
+                        not_null.get(table, set()).discard(col)
                     elif col in declared[table]:
-                        required.setdefault(table, set()).add(col)
+                        not_null.setdefault(table, set()).add(col)
+                    continue
+                altered_default = alter_col_default_re.match(action)
+                if altered_default:
+                    col = _unquote_sql_ident(altered_default.group(1))
+                    if altered_default.group(2).upper() == "DROP":
+                        has_default.get(table, set()).discard(col)
+                    elif col in declared[table]:
+                        has_default.setdefault(table, set()).add(col)
+
+    required: dict[str, set[str]] = {
+        tbl: not_null.get(tbl, set()) - has_default.get(tbl, set())
+        for tbl in declared
+    }
 
     problems: list[str] = []
     for name, rows in state.items():
