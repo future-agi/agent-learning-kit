@@ -942,7 +942,10 @@ def saved_instrumentation(
         return "none"
     reader, package = _instrumentation_reader(source_root, runtime, subfolder)
     if reader == "node":
-        return detect_node_instrumentation(source_root, package)
+        build_context = _node_build_context(source_root, runtime, package)
+        return detect_node_instrumentation(
+            source_root, package, build_context=build_context
+        )
     if not subfolder:
         if found is not None and reader == "other" and found != "none":
             # The session read package.json only where it found no Python file to read.
@@ -1023,6 +1026,10 @@ def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
         except OSError:
             # A folder the disk won't answer for selects nothing here; bundling meets it.
             return False
+    return _managed_compose_available()
+
+
+def _managed_compose_available() -> bool:
     from .compose_integration import enabled
     from .hosted_compose_bootstrap import _PROFILE_PATH
 
@@ -1033,6 +1040,23 @@ def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
     except OSError:
         # A profile the disk won't answer for turns nothing on here; the build meets it.
         return False
+
+
+def _node_build_context(
+    source_root: Path, runtime: Runtime | None, package: str
+) -> str | None:
+    """The in-source build context that ``saved_instrumentation`` describes.
+
+    Simulation runs execute non-Compose Node/Bun agents on the workspace-root
+    bundle/process, native, or Dockerfile lanes, all of which install/build from
+    ``source_root`` regardless of how ``runtime.required_environment`` is written.
+    Returning ``None`` keeps ``saved_instrumentation`` consistent across identical
+    contracts and aligned with ``scan_folders``; callers with a component-scoped
+    container build context pass ``build_context=<package>`` explicitly to
+    ``detect_node_instrumentation`` / ``detect_script_instrumentation``.
+    """
+    del source_root, runtime, package
+    return None
 
 
 def _bun_member(root: Path, runtime: Runtime, command: list[str]) -> Runtime:
