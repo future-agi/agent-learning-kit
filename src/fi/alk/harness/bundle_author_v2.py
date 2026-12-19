@@ -1841,7 +1841,10 @@ def _plan_python(
             component, install, effective_extras, context_excludes=context_excludes
         )
         selection = select_python_extras(
-            root, effective_extras, context_excludes=workspace_excludes
+            root,
+            effective_extras,
+            target=component,
+            context_excludes=workspace_excludes,
         )
         requirements = select_python_requirements(
             component, requirements_files or [], context_excludes=context_excludes
@@ -8765,6 +8768,34 @@ def _binds_source_tools(processes: Sequence[Any]) -> bool:
     )
 
 
+def _python_required_command_tokens(
+    selected_runtime: Any | None, process: Any
+) -> list[str]:
+    """Command tokens whose script paths must not be excluded by context_excludes."""
+    if selected_runtime and selected_runtime.command:
+        required = list(selected_runtime.command)
+    elif "ALK_STREAMLIT_COMMAND" in process.environment:
+        required = list(json.loads(process.environment["ALK_STREAMLIT_COMMAND"]))
+    elif "ALK_SUBPROCESS_COMMAND" in process.environment:
+        required = list(json.loads(process.environment["ALK_SUBPROCESS_COMMAND"]))
+    elif "ALK_MCP_COMMAND" in process.environment:
+        required = list(json.loads(process.environment["ALK_MCP_COMMAND"]))
+    else:
+        required = list(process.run_command)
+    if required[:2] == ["sh", "-c"] and len(required) == 3:
+        try:
+            required = shlex.split(required[2])
+        except ValueError:
+            required = required[2].split()
+    if "ALK_STREAMLIT_COMMAND" in process.environment:
+        for token in json.loads(process.environment["ALK_STREAMLIT_COMMAND"]):
+            if token not in required:
+                required.append(token)
+    if selected_runtime is not None:
+        required.extend(selected_runtime.requirements_files)
+    return required
+
+
 def _package_process_sources(
     source: Path,
     staging: Path,
@@ -8873,26 +8904,7 @@ def _package_process_sources(
                 if prefixed not in root_required:
                     root_required.append(prefixed)
         else:
-            if selected_runtime:
-                required = list(selected_runtime.command)
-            elif "ALK_STREAMLIT_COMMAND" in process.environment:
-                required = list(
-                    json.loads(process.environment["ALK_STREAMLIT_COMMAND"])
-                )
-            elif "ALK_SUBPROCESS_COMMAND" in process.environment:
-                required = list(
-                    json.loads(process.environment["ALK_SUBPROCESS_COMMAND"])
-                )
-            elif "ALK_MCP_COMMAND" in process.environment:
-                required = list(json.loads(process.environment["ALK_MCP_COMMAND"]))
-            else:
-                required = list(process.run_command)
-            if "ALK_STREAMLIT_COMMAND" in process.environment:
-                for token in json.loads(process.environment["ALK_STREAMLIT_COMMAND"]):
-                    if token not in required:
-                        required.append(token)
-            if selected_runtime is not None:
-                required.extend(selected_runtime.requirements_files)
+            required = _python_required_command_tokens(selected_runtime, process)
         exclusion_runtime = selected_runtime or Runtime()
         runtime_excludes = tuple(exclusion_runtime.context_excludes)
 
