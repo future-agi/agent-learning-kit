@@ -8992,6 +8992,22 @@ def test_a_checker_that_keeps_losing_its_child_ends_the_stage_with_a_failure(
     assert not (destination / "contract.json").exists()
 
 
+def test_submit_contract_with_declared_chat_modality_saves_a_voice_guess_as_chat(
+    tmp_path, plain_repo
+):
+    output = tmp_path / "chat-endpoint-out"
+    tool = _submit_tool(
+        contract_tools(output, scan_root=plain_repo, declared_modality="chat")
+    )
+
+    answer = asyncio.run(tool.handler(_reading("voice")))
+
+    assert not answer.get("is_error"), _text(answer)
+    saved = load(output)
+    assert saved is not None
+    assert saved.modality == "chat"
+
+
 def test_submit_contract_with_declared_surface_browser_overrides_guess_and_checks_sites(
     tmp_path,
 ):
