@@ -6809,3 +6809,32 @@ def test_js_google_sdks_require_their_own_default_env_vars(tmp_path: Path) -> No
         "GEMINI_API_KEY": "required",
         "GOOGLE_API_KEY": "optional",
     }
+
+
+def test_weak_embedder_and_provider_helpers_are_not_offered_as_agents(tmp_path: Path) -> None:
+    """Client-only helper/embedder/provider files must not be surfaced as agents when no
+    recognised agent exists, while non-helper client agents are still kept."""
+    helper_only = tmp_path / "helper-only"
+    _write(
+        helper_only,
+        {
+            "src/embedders/openai_embedder.py": "from openai import OpenAI\nclient = OpenAI()\n",
+            "src/embedders/openrouter_embedder.py": "from openai import OpenAI\nclient = OpenAI()\n",
+            "src/providers/gemini_provider.py": "from google import genai\nclient = genai.Client()\n",
+            "src/app/custom_agent.py": "def run_agent(prompt):\n    return prompt\n",
+        },
+    )
+    walk = _walk(helper_only)
+    assert walk.agents == ()
+    assert walk.candidate_outside_side is False
+
+    with_real_client_agent = tmp_path / "with-agent"
+    _write(
+        with_real_client_agent,
+        {
+            "src/embedders/openai_embedder.py": "from openai import OpenAI\nclient = OpenAI()\n",
+            "src/agent.py": "from openai import OpenAI\nclient = OpenAI()\n",
+        },
+    )
+    walk_with_agent = _walk(with_real_client_agent)
+    assert [agent.entry for agent in walk_with_agent.agents] == ["src/agent.py"]
