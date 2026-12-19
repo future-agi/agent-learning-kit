@@ -1841,7 +1841,10 @@ def _plan_python(
             component, install, effective_extras, context_excludes=context_excludes
         )
         selection = select_python_extras(
-            root, effective_extras, context_excludes=workspace_excludes
+            root,
+            effective_extras,
+            target=component,
+            context_excludes=workspace_excludes,
         )
         requirements = select_python_requirements(
             component, requirements_files or [], context_excludes=context_excludes

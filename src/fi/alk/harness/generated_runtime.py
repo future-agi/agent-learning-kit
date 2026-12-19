@@ -1283,6 +1283,7 @@ def select_python_extras(
     root: Path,
     requested: list[str],
     *,
+    target: Path | None = None,
     required_owner: Path | None = None,
     context_excludes: tuple[str, ...] = (),
 ) -> PythonExtraSelection:
@@ -1342,10 +1343,11 @@ def select_python_extras(
         for projects in owners.values()
     ):
         raise GeneratedRuntimeError("generated_runtime_extra_owner_mismatch")
+    package_target = (target or root).resolve()
     return PythonExtraSelection(
         names,
         all_packages=any(
-            projects[0].resolve() != root.resolve() for projects in owners.values()
+            projects[0].resolve() != package_target for projects in owners.values()
         ),
     )
 
