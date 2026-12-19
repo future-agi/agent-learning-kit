@@ -12,6 +12,7 @@ Gate rule (fail-closed):
 - Exit codes:
   - ``0``: at least one task is ``ok`` and every task is ``ok`` or explicitly exempted.
   - ``1``: hackable / fatal verdict found (``vacuous_untouched``, ``vacuous_nop``,
+    ``vacuous_nop_weighted`` (only with ``--require-weighted-nop-zero``),
     ``reference_fails``, or ``flaky`` / ``check_broken`` on ``test`` when a roster is used).
   - ``2``: CLI, input, manifest, or exemption-file error, or no world loaded.
   - ``3``: unverified (zero ``ok`` tasks even if all are exempted, any unexempted
@@ -121,6 +122,7 @@ class TaskGate:
     detail: str = ""
     exempted: bool = False
     exemption_reason: str = ""
+    nop_weighted: float | None = None
 
 
 @dataclass(frozen=True)
@@ -150,7 +152,12 @@ class GateReport:
 
     def fatal(self) -> bool:
         for task in self.tasks:
-            if task.verdict in {"vacuous_untouched", "vacuous_nop", "reference_fails"}:
+            if task.verdict in {
+                "vacuous_untouched",
+                "vacuous_nop",
+                "vacuous_nop_weighted",
+                "reference_fails",
+            }:
                 return True
             if (
                 self.roster_used
@@ -291,6 +298,8 @@ def _task_verdict(
     ref_results: tuple[bool | None, ...],
     unavailable_detail: str = "",
     runs: int | None = None,
+    nop_weighted: float | None = None,
+    require_weighted_nop_zero: bool = False,
 ) -> tuple[str, str]:
     """One task's verdict. An anti-gaming check or reference run that measured nothing is never read as a pass.
 
@@ -305,6 +314,12 @@ def _task_verdict(
         return "vacuous_untouched", ""
     if nop == 1.0:
         return "vacuous_nop", ""
+    if require_weighted_nop_zero and nop is not None:
+        if nop_weighted is None:
+            # The do-nothing run was graded but its weighted value was not measured: never read as a pass.
+            return "unavailable", "weighted do-nothing reward not measured"
+        if nop_weighted > 0.0:
+            return "vacuous_nop_weighted", f"{nop_weighted}"
     if check_broken_detail is not None:
         return "check_broken", check_broken_detail
     if trainer_unsolvable_detail is not None:
@@ -348,6 +363,7 @@ def _evaluate_task(
     judged_goals: set[str],
     runs: int,
     exemption: Mapping[str, str] | None = None,
+    require_weighted_nop_zero: bool = False,
 ) -> tuple[TaskGate, int, bool]:
     # 1. Untouched
     untouched_val: float | None = None
@@ -369,11 +385,19 @@ def _evaluate_task(
     timeout_runs = 0
     task_timed_out = False
     nop_val: float | None = None
+    nop_weighted: float | None = None
     try:
         ep = releases.open_episode(world, split=None, index=None, task=task)
         try:
+            if require_weighted_nop_zero:
+                releases.arm_weighted_reward(ep, train_only=False)
             decision = releases.grade(ep)
             nop_val = reward_for(decision) if decision is not None else None
+            nop_weighted = (
+                (decision.weighted or {}).get("value")
+                if require_weighted_nop_zero and decision is not None
+                else None
+            )
         finally:
             ep.close()
     except TaskUnavailable:
@@ -459,6 +483,8 @@ def _evaluate_task(
         ref_results=tuple(ref_results),
         unavailable_detail=task_error,
         runs=runs,
+        nop_weighted=nop_weighted,
+        require_weighted_nop_zero=require_weighted_nop_zero,
     )
     exempted = False
     exemption_reason = ""
@@ -477,6 +503,7 @@ def _evaluate_task(
             detail=detail,
             exempted=exempted,
             exemption_reason=exemption_reason,
+            nop_weighted=nop_weighted,
         ),
         timeout_runs,
         task_timed_out,
@@ -498,6 +525,7 @@ def gate_world(
     unavailable_retries: int = 2,
     retry_backoff_seconds: float = 1.0,
     sleep: Callable[[float], Any] | None = None,
+    require_weighted_nop_zero: bool = False,
 ) -> GateReport:
     """Run untouched, nop, and N-run reference gates for every task in `world`."""
     if customer_factory is _UNSET:
@@ -592,6 +620,7 @@ def gate_world(
                 judged_goals=judged_goals,
                 runs=runs,
                 exemption=exemption,
+                require_weighted_nop_zero=require_weighted_nop_zero,
             )
             for attempt in range(unavailable_retries):
                 if task_gate.verdict != "unavailable":
@@ -609,6 +638,7 @@ def gate_world(
                     judged_goals=judged_goals,
                     runs=runs,
                     exemption=exemption,
+                    require_weighted_nop_zero=require_weighted_nop_zero,
                 )
             customer_timeout_runs += timeout_runs
             if task_timed_out:
@@ -628,9 +658,9 @@ def gate_world(
 
 
 def _run_world_job(
-    args: tuple[Path, str, Path, int, dict[str, str] | None, Mapping[str, Mapping[str, str]] | None],
+    args: tuple[Path, str, Path, int, dict[str, str] | None, Mapping[str, Mapping[str, str]] | None, bool],
 ) -> GateReport | tuple[str, str] | tuple[str, str, str]:
-    pinned, world, scratch, runs, roster, world_exemptions = args
+    pinned, world, scratch, runs, roster, world_exemptions, require_weighted_nop_zero = args
     try:
         env_root, suite_root, sha = load_published(pinned, world, scratch)
         return gate_world(
@@ -641,6 +671,7 @@ def _run_world_job(
             roster=roster,
             archive_sha256=sha,
             exemptions=world_exemptions,
+            require_weighted_nop_zero=require_weighted_nop_zero,
         )
     except GateExemptionError as exc:
         return "exemption_error", world, str(exc)
@@ -703,6 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=9)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--yes", action="store_true")
+    parser.add_argument("--require-weighted-nop-zero", action="store_true")
     args = parser.parse_args(argv)
 
     if args.runs < 1:
@@ -767,7 +799,15 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="alk-gates-", ignore_cleanup_errors=True) as scratch_dir:
         scratch = Path(scratch_dir)
         jobs = [
-            (args.pinned, w, scratch, args.runs, rosters[w], exemptions_by_world.get(w))
+            (
+                args.pinned,
+                w,
+                scratch,
+                args.runs,
+                rosters[w],
+                exemptions_by_world.get(w),
+                args.require_weighted_nop_zero,
+            )
             for w in worlds
         ]
 

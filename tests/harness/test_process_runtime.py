@@ -12719,7 +12719,12 @@ print(json.dumps({
 """
 
 
-def test_livekit_hook_and_mark_hook_share_one_file(tmp_path: Path) -> None:
+def test_livekit_hook_and_mark_hook_share_one_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc_tmp = tmp_path / "proc-tmp"
+    proc_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(proc_tmp))
     python = _interpreter_without_fi(tmp_path / "venv")
     site = _opentelemetry_only_site(tmp_path / "otel-site")
     # The repository's own `sitecustomize.py`, which our file shadows and so must hand on to.
@@ -14390,13 +14395,13 @@ def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_no
         for one in tools_only_context.policy_relays.values():
             one.close()
 
-    # Non-OpenAI SDK secret claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
+    # Unsupported SDK secret (Cohere) claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
     bad_context = pr.SpawnContext(
         work_directory=tmp_path,
         port_plan=plan,
         credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
-        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
-        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        secret_values={"COHERE_API_KEY": "sk-coh-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"COHERE_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
         policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
         runner=fake_runner,
         sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),

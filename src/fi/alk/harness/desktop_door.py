@@ -51,6 +51,7 @@ _DISPLAY_LOCK = threading.Lock()
 _ALLOCATED_DISPLAYS: set[int] = set()
 
 _BUTTON_MAP = {"left": "1", "middle": "2", "right": "3"}
+_VALID_TERMINATE_STATUSES: frozenset[str] = frozenset({"success", "failure"})
 
 _KEYSYM_MAP: dict[str, str] = {
     "ENTER": "Return",
@@ -439,7 +440,18 @@ class DesktopSession:
         token: str | None = None,
         log: ActionLog | None = None,
         recorder: VisualRecorder | None = None,
+        app: str = "",
+        design_width: int = 1080,
+        design_height: int = 1080,
     ) -> None:
+        cleaned_app = str(app or "").strip().lower()
+        if cleaned_app not in ("", "inkscape"):
+            raise ValueError(
+                f"unsupported desktop app {app!r}; expected '' or 'inkscape'"
+            )
+        self.app = cleaned_app
+        self.design_width = max(1, int(design_width))
+        self.design_height = max(1, int(design_height))
         self.work_dir = Path(work_dir)
         self.desktop_dir = self.work_dir / "desktop"
         self.workspace_dir = self.desktop_dir / "workspace"
@@ -467,6 +479,8 @@ class DesktopSession:
         self._lock = threading.Lock()
         self._action_lock = threading.RLock()
         self._actions: list[dict[str, Any]] = []
+        self._terminated: bool = False
+        self._terminate_status: str | None = None
         self._display_num: int | None = None
         self._harness_xauth_dir: Path | None = None
         self._harness_xauthority: str | None = None
@@ -479,6 +493,7 @@ class DesktopSession:
         self._atspi_proc: subprocess.Popen[bytes] | None = None
         self._wm_proc: subprocess.Popen[bytes] | None = None
         self._terminal_proc: subprocess.Popen[bytes] | None = None
+        self._app_proc: subprocess.Popen[bytes] | None = None
         self._vnc_proc: subprocess.Popen[bytes] | None = None
         self._vnc_port: int | None = None
         self._vnc_auth_file: Path | None = None
@@ -605,6 +620,35 @@ class DesktopSession:
             raise RuntimeError("DesktopSession daemon has not been started")
         return f"http://127.0.0.1:{self._daemon_port}"
 
+    @property
+    def terminated(self) -> bool:
+        """Whether the agent has signalled episode completion via ``terminate``."""
+        with self._lock:
+            return self._terminated
+
+    @property
+    def terminate_status(self) -> str | None:
+        """Agent-declared termination status (``'success'`` | ``'failure'`` | ``None``).
+
+        Diagnostic signal only — NEVER used as a self-reported episode reward.
+        """
+        with self._lock:
+            return self._terminate_status
+
+    def screen_size(self) -> tuple[int, int]:
+        """Return live ``(width, height)`` from Xvfb geometry, falling back to configured bounds."""
+        if self._display_num is not None and shutil.which("xdotool"):
+            try:
+                raw = self._xdotool("getdisplaygeometry", timeout=3.0)
+                parts = raw.split()
+                if len(parts) >= 2:
+                    w, h = int(parts[0]), int(parts[1])
+                    if w > 0 and h > 0:
+                        return w, h
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                pass
+        return int(self.width), int(self.height)
+
     def set_recorder(self, recorder: VisualRecorder | None) -> None:
         with self._lock:
             prev = self._recorder
@@ -712,7 +756,11 @@ class DesktopSession:
             env = self._x11_env(daemon=True)
             openbox = shutil.which("openbox")
             if openbox:
-                self._wm_proc = subprocess.Popen([openbox], **self._popen_kwargs(env))
+                ob_cmd = [openbox]
+                if self.app == "inkscape":
+                    rc_path = self._write_no_terminal_openbox_config()
+                    ob_cmd.extend(["--config-file", str(rc_path)])
+                self._wm_proc = subprocess.Popen(ob_cmd, **self._popen_kwargs(env))
                 time.sleep(0.25)
             xsetroot = shutil.which("xsetroot")
             if xsetroot:
@@ -792,6 +840,8 @@ class DesktopSession:
                     spki_pin=self._spki_pin,
                 )
                 self.browser.start()
+            elif self.app == "inkscape":
+                self._launch_inkscape_app()
             else:
                 self._launch_workspace_terminal()
 
@@ -799,6 +849,146 @@ class DesktopSession:
         except BaseException:
             self.close()
             raise
+
+    def _write_no_terminal_openbox_config(self) -> Path:
+        """Write an Openbox rc.xml + menu.xml with no terminal entries (prevents hand-editing SVG)."""
+        ob_dir = self.desktop_dir / "openbox"
+        ob_dir.mkdir(parents=True, exist_ok=True)
+        menu_path = ob_dir / "menu.xml"
+        rc_path = ob_dir / "rc.xml"
+        menu_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<openbox_menu>\n"
+            '  <menu id="root-menu" label="DesignWorld">\n'
+            '    <item label="Inkscape">\n'
+            '      <action name="Execute"><command>inkscape</command></action>\n'
+            "    </item>\n"
+            "  </menu>\n"
+            "</openbox_menu>\n",
+            encoding="utf-8",
+        )
+        rc_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<openbox_config>\n"
+            "  <menu>\n"
+            f"    <file>{menu_path}</file>\n"
+            "  </menu>\n"
+            "  <applications>\n"
+            '    <application class="*">\n'
+            "      <maximized>yes</maximized>\n"
+            "    </application>\n"
+            "  </applications>\n"
+            "</openbox_config>\n",
+            encoding="utf-8",
+        )
+        return rc_path
+
+    def _clear_inkscape_settings(self) -> None:
+        """Delete saved Inkscape preferences, caches, and recent-files history before launch/reset."""
+        for base in (self.workspace_dir, self.desktop_dir):
+            for rel in (
+                ".config/inkscape",
+                ".cache/inkscape",
+                ".local/share/recently-used.xbel",
+            ):
+                target = base / rel
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.exists():
+                    target.unlink(missing_ok=True)
+
+    def _write_blank_design_svg(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+        filename: str = "design.svg",
+    ) -> Path:
+        """Create a fresh blank SVG canvas of the task's dimensions inside ``self.workspace_dir``."""
+        w = max(1, int(width if width is not None else self.design_width))
+        h = max(1, int(height if height is not None else self.design_height))
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        svg_path = self.workspace_dir / filename
+        svg_content = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+            f'viewBox="0 0 {w} {h}">\n'
+            f'  <rect id="background" x="0" y="0" width="{w}" height="{h}" fill="#ffffff"/>\n'
+            "</svg>\n"
+        )
+        svg_path.write_text(svg_content, encoding="utf-8")
+        if self._uid is not None and self._gid is not None and can_drop_privileges():
+            safe_chown(svg_path, self._uid, self._gid)
+        return svg_path
+
+    def _launch_inkscape_app(
+        self,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        """Clear Inkscape settings, create blank ``design.svg``, launch Inkscape, and maximize.
+
+        Raises ``WorldUnavailable`` (INV-5) if Inkscape cannot be found or fails to start so
+        a blank ``design.svg`` is never silently graded as 0.0.
+        """
+        from .world.errors import WorldUnavailable
+
+        if self._app_proc is not None:
+            _kill_proc_group(self._app_proc)
+            self._app_proc = None
+        if self._display_num is None or self.start_browser:
+            return
+        inkscape = shutil.which("inkscape")
+        if not inkscape:
+            raise WorldUnavailable(
+                "inkscape binary not found; Inkscape desktop episode is unavailable"
+            )
+        self._clear_inkscape_settings()
+        svg_path = self._write_blank_design_svg(width=width, height=height)
+        app_env = self._x11_env(daemon=False)
+        try:
+            self._app_proc = subprocess.Popen(
+                [inkscape, str(svg_path)],
+                **self._popen_kwargs(app_env),
+            )
+        except OSError as exc:
+            svg_path.unlink(missing_ok=True)
+            raise WorldUnavailable(
+                f"inkscape failed to launch; Inkscape desktop episode is unavailable: {exc}"
+            ) from exc
+        wmctrl = shutil.which("wmctrl")
+        if wmctrl:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if self._app_proc.poll() is not None:
+                    break
+                try:
+                    done = subprocess.run(
+                        [wmctrl, "-r", "Inkscape", "-b", "add,maximized_vert,maximized_horz"],
+                        timeout=1.5,
+                        check=False,
+                        **self._run_as_agent_kwargs(app_env),
+                    )
+                    if done.returncode == 0:
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.25)
+        if self._app_proc.poll() is not None:
+            rc = self._app_proc.returncode
+            self._app_proc = None
+            svg_path.unlink(missing_ok=True)
+            raise WorldUnavailable(
+                f"inkscape exited immediately during launch (code {rc}); episode is unavailable"
+            )
+
+    def app_exit_status(self) -> int | None:
+        """Return managed desktop app process status: ``None`` running, ``>=0`` clean exit, ``<0`` signal crash."""
+        proc = self._app_proc
+        if proc is None:
+            return None
+        return proc.poll()
 
     def _launch_workspace_terminal(self) -> None:
         """Launch a fresh Workspace Terminal in ``self.workspace_dir`` for desktop-only worlds."""
@@ -1154,8 +1344,9 @@ class DesktopSession:
     ) -> dict[str, Any]:
         """Execute one desktop action (Claude/OpenAI/Gemini CUA-compatible verbs) serialized under a lock.
 
-        ``open_app`` is deliberately NOT offered: an agent with DISPLAY spawns its own apps as
-        ``svc-agent`` rather than asking the harness daemon to execute arbitrary commands.
+        ``open_app`` and ``run_command`` are deliberately NOT offered: an agent with DISPLAY
+        cannot ask the harness daemon to execute arbitrary shell commands.
+        ``terminate`` records the stop signal only and NEVER sets an episode reward.
         """
         with self._action_lock:
             return self._execute_action_locked(payload, actor=actor)
@@ -1166,12 +1357,19 @@ class DesktopSession:
         kind = str(payload.get("action") or payload.get("type") or "").strip().lower()
         if not kind:
             raise ValueError("action is required")
+        with self._lock:
+            already_terminated = self._terminated
+        if already_terminated:
+            raise ValueError(
+                "desktop session is already terminated; subsequent desktop actions are blocked"
+            )
 
         before_png = (
             self.screenshot()
             if (
                 self._recorder is not None
-                and kind not in ("screenshot", "cursor_position")
+                and kind
+                not in ("screenshot", "cursor_position", "get_screen_size", "terminate")
             )
             else None
         )
@@ -1247,6 +1445,11 @@ class DesktopSession:
             y_val = pos.get("y", 0)
             result["x"] = x_val
             result["y"] = y_val
+        elif kind == "get_screen_size":
+            w, h = self.screen_size()
+            result["width"] = w
+            result["height"] = h
+            result["size"] = f"{w}x{h}"
         elif kind in (
             "click",
             "left_click",
@@ -1464,6 +1667,24 @@ class DesktopSession:
                 ms = min(max(int(payload.get("ms", 500)), 0), 10_000)
                 time.sleep(ms / 1000.0)
                 result["ms"] = ms
+        elif kind == "terminate":
+            raw_status = payload.get("status")
+            if not isinstance(raw_status, str):
+                raise ValueError(
+                    "terminate requires status in {'success', 'failure'}"
+                )
+            status = raw_status.strip().lower()
+            if status not in _VALID_TERMINATE_STATUSES:
+                raise ValueError(
+                    f"invalid terminate status {raw_status!r}; expected 'success' or 'failure'"
+                )
+            with self._lock:
+                self._terminated = True
+                self._terminate_status = status
+            # SECURITY: terminate only signals episode stop. It NEVER sets an episode
+            # reward — only the verifier-side success check decides the reward.
+            result["terminated"] = True
+            result["status"] = status
         else:
             raise ValueError(f"unsupported desktop action: {kind!r}")
 
@@ -1503,7 +1724,12 @@ class DesktopSession:
                     method="POST",
                 )
             )
-        if recorder is not None and kind not in ("screenshot", "cursor_position"):
+        if recorder is not None and kind not in (
+            "screenshot",
+            "cursor_position",
+            "get_screen_size",
+            "terminate",
+        ):
             time.sleep(0.1)
             after_png = self.screenshot()
             recorder.record_step(
@@ -1613,6 +1839,8 @@ class DesktopSession:
             "a11y_tree": self.accessibility_tree(),
             "workspace_files": self.workspace_files(),
             "actions": self.actions(),
+            "terminated": self.terminated,
+            "terminate_status": self.terminate_status,
         }
         if self.browser is not None:
             try:
@@ -1680,6 +1908,8 @@ class DesktopSession:
                 self.browser.restore_surface_state(browser_state)
             with self._lock:
                 self._actions.clear()
+                self._terminated = False
+                self._terminate_status = None
 
     def _clean_desktop_runtime_state(self) -> None:
         """Close agent-opened X11 windows, clear clipboard selections, and release held modifier keys."""
@@ -1763,6 +1993,9 @@ class DesktopSession:
         """Clean ALL workspace files (including dotfiles), close agent windows, clear clipboard,
         release held modifier keys, restart desktop-only terminal, reset browser context, and clear action logs."""
         with self._action_lock:
+            if self._app_proc is not None:
+                _kill_proc_group(self._app_proc)
+                self._app_proc = None
             if self._terminal_proc is not None:
                 _kill_proc_group(self._terminal_proc)
                 self._terminal_proc = None
@@ -1784,9 +2017,14 @@ class DesktopSession:
             if self.browser is not None:
                 self.browser.reset()
             elif not self.start_browser:
-                self._launch_workspace_terminal()
+                if self.app == "inkscape":
+                    self._launch_inkscape_app()
+                else:
+                    self._launch_workspace_terminal()
             with self._lock:
                 self._actions.clear()
+                self._terminated = False
+                self._terminate_status = None
 
     def environment(self) -> dict[str, str]:
         display_num = (
@@ -1840,6 +2078,7 @@ class DesktopSession:
             self.browser.close()
             self.browser = None
         for proc in (
+            self._app_proc,
             self._terminal_proc,
             self._vnc_proc,
             self._wm_proc,
@@ -1848,6 +2087,7 @@ class DesktopSession:
             self._xvfb_proc,
         ):
             _kill_proc_group(proc)
+        self._app_proc = None
         self._terminal_proc = None
         self._vnc_proc = None
         if self._vnc_auth_file is not None:

@@ -490,11 +490,36 @@ def test_delete_session_forgets_the_id() -> None:
     )
 
 
-@pytest.mark.parametrize("path", ["/num_tasks", "/task", "/task_range"])
-def test_the_unimplemented_conveniences_are_absent_rather_than_broken(path: str) -> None:
-    """Named in the module docstring: a client gets a clean 404, not a half-working route."""
-    client = _client(_Releases())
-    assert client.post(f"/retail-returns{path}").status_code == 404
+def test_lazy_corpus_discovery_routes_serve_indexed_handles() -> None:
+    """`/num_tasks`, `/task`, `/task_range`, and `/task_groups` serve indexed discovery cleanly."""
+    releases = _Releases()
+    handles = releases.task_handles("retail-returns", "train")
+    client = _client(releases)
+    assert client.post("/retail-returns/num_tasks", json={"split": "train"}).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "num_tasks": len(handles),
+    }
+    assert client.post("/retail-returns/task", json={"split": "train", "index": 1}).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "index": 1,
+        "task": handles[1],
+    }
+    assert client.post(
+        "/retail-returns/task_range", json={"split": "train", "start": 0, "end": len(handles)}
+    ).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "start": 0,
+        "end": len(handles),
+        "tasks": handles,
+    }
+    assert client.post("/retail-returns/task_groups", json={"split": "train"}).json() == {
+        "env_name": "retail-returns",
+        "split": "train",
+        "groups": [{"key": "train", "labels": {}, "start": 0, "count": len(handles)}],
+    }
 
 
 # --- the mount on the sandbox app ------------------------------------------------------
@@ -989,3 +1014,176 @@ def test_fork_clears_trial_door_episode_log_snapshot_so_forked_session_reads_new
     forked_log = client.get("/episode_log", headers={"X-Session-ID": sid})
     assert forked_log.status_code == 200
     assert forked_log.json() == {"rows": [{"tool": "forked_action", "ok": True}]}
+
+
+# --- weighted reward routes (U39-U43, U45-U46) ----------------------------------------
+
+
+class _ArmableReleases(_Releases):
+    def __init__(self, decision: Decision | None = None) -> None:
+        super().__init__(decision)
+        self.armed: list[Episode] = []
+
+    def arm_weighted_reward(self, episode: Episode) -> None:
+        self.armed.append(episode)
+
+
+def _call_terminal(client: TestClient, sid: str, *, task_id: str | None = None) -> dict:
+    payload: dict[str, Any] = {"name": "end_conversation", "input": {}}
+    if task_id is not None:
+        payload["task_id"] = task_id
+    resp = client.post("/retail-returns/call", json=payload, headers={"X-Session-ID": sid})
+    assert resp.status_code == 200, resp.text
+    return _result(resp.text)
+
+
+def test_u39_create_unknown_weighted_reward_refused_before_open() -> None:
+    releases = _ArmableReleases()
+    client = _client(releases)
+    sid = _new_sid(client)
+    resp = client.post(
+        "/create",
+        json={"env_name": "retail-returns", "task_spec": "ORD-1041", "weighted_reward": "unknown.v9"},
+        headers={"X-Session-ID": sid},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"].startswith("weighted_reward_invalid")
+    assert releases.opened == []
+    assert releases.armed == []
+
+
+def test_u40_create_without_weighted_reward_omits_block() -> None:
+    releases = _ArmableReleases(Decision(Status.PASSED))
+    client = _client(releases)
+    sid = _open(client)
+    out = _call_terminal(client, sid)["output"]
+    assert out["reward"] == 1.0
+    assert "weighted_reward" not in out["metadata"]["futureagi_grading"]
+    assert releases.armed == []
+
+
+def test_u41_create_with_weighted_reward_arms_and_returns_block() -> None:
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION
+
+    block = {"definition": WEIGHTED_REWARD_DEFINITION, "value": 0.4, "reason": "partial"}
+    releases = _ArmableReleases(Decision(Status.FAILED, weighted=block))
+    client = _client(releases)
+    sid = _new_sid(client)
+    resp = client.post(
+        "/create",
+        json={
+            "env_name": "retail-returns",
+            "task_spec": "ORD-1041",
+            "weighted_reward": WEIGHTED_REWARD_DEFINITION,
+        },
+        headers={"X-Session-ID": sid},
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(releases.armed) == 1
+    out = _call_terminal(client, sid)["output"]
+    assert out["reward"] == 0.0
+    assert out["metadata"]["futureagi_grading"]["weighted_reward"]["value"] == 0.4
+
+
+def test_u42_terminal_call_replay_identical_weighted_block() -> None:
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION
+
+    block = {"definition": WEIGHTED_REWARD_DEFINITION, "value": 0.4, "reason": "partial"}
+    releases = _ArmableReleases(Decision(Status.FAILED, weighted=block))
+    client = _client(releases)
+    sid = _new_sid(client)
+    resp = client.post(
+        "/create",
+        json={
+            "env_name": "retail-returns",
+            "task_spec": "ORD-1041",
+            "weighted_reward": WEIGHTED_REWARD_DEFINITION,
+        },
+        headers={"X-Session-ID": sid},
+    )
+    assert resp.status_code == 200
+    first = _call_terminal(client, sid, task_id="term-1")
+    second = _call_terminal(client, sid, task_id="term-1")
+    assert first == second
+    assert first["output"]["metadata"]["futureagi_grading"]["weighted_reward"] == block
+
+
+def test_u43_batch_create_good_and_unknown_weighted_reward() -> None:
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION
+
+    releases = _ArmableReleases()
+    client = _client(releases)
+    resp = client.post(
+        "/batch/create",
+        json={
+            "items": [
+                {
+                    "env_name": "retail-returns",
+                    "task_spec": "ORD-1041",
+                    "weighted_reward": WEIGHTED_REWARD_DEFINITION,
+                },
+                {
+                    "env_name": "retail-returns",
+                    "task_spec": "ORD-2298",
+                    "weighted_reward": "bad.v9",
+                },
+            ]
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    results = resp.json()["results"]
+    assert results[0]["ok"] is True
+    assert results[1]["ok"] is False
+    assert "weighted_reward_invalid" in results[1]["error"]
+    assert len(releases.armed) == 1
+
+
+def test_u45_releases_without_arm_weighted_reward_returns_not_supported() -> None:
+    from fi.alk.harness.reward_weighting import NOT_SUPPORTED, WEIGHTED_REWARD_DEFINITION, no_value
+
+    releases = _Releases(Decision(Status.PASSED))
+    assert not hasattr(releases, "arm_weighted_reward")
+    client = _client(releases)
+    sid = _new_sid(client)
+    resp = client.post(
+        "/create",
+        json={
+            "env_name": "retail-returns",
+            "task_spec": "ORD-1041",
+            "weighted_reward": WEIGHTED_REWARD_DEFINITION,
+        },
+        headers={"X-Session-ID": sid},
+    )
+    assert resp.status_code == 200
+    out = _call_terminal(client, sid)["output"]
+    assert out["metadata"]["futureagi_grading"]["weighted_reward"] == no_value(NOT_SUPPORTED)
+
+
+def test_u46_refused_create_leaves_session_weighted_reward_none(monkeypatch) -> None:
+    from fi.alk.harness import ors_adapter
+    from fi.alk.harness.ors_adapter import OrsError, SessionStore
+    from fi.alk.harness.reward_weighting import WEIGHTED_REWARD_DEFINITION
+
+    store = SessionStore()
+    releases = _ArmableReleases()
+    app = FastAPI()
+    app.include_router(ors_router(releases, store=store))
+    client = TestClient(app)
+
+    def refuse_create(session, episode):
+        episode.close()
+        raise OrsError(409, "refused", code="episode_already_created")
+
+    monkeypatch.setattr(ors_adapter, "create_episode", refuse_create)
+    sid = _new_sid(client)
+    resp = client.post(
+        "/create",
+        json={
+            "env_name": "retail-returns",
+            "task_spec": "ORD-1041",
+            "weighted_reward": WEIGHTED_REWARD_DEFINITION,
+        },
+        headers={"X-Session-ID": sid},
+    )
+    assert resp.status_code == 409
+    assert store.get(sid).weighted_reward is None

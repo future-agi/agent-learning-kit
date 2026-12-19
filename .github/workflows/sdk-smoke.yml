@@ -8,6 +8,10 @@ on:
   push:
     branches: [dev, main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Nightly CPU verification of optional heavyweight trainer-trl multimodal gradients (R2-P1-2 / R-15).
+    - cron: "0 3 * * *"
 
 # Only first-attempt PR runs share a group; keep pushes and explicit reruns independent.
 concurrency:
@@ -563,7 +567,7 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,scan-static]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,scan-static,corpora,cua-render,bench-chem]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
@@ -572,7 +576,7 @@ jobs:
         # which the handler host imports.
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,cua-render,bench-chem]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -811,8 +815,32 @@ jobs:
               tests/harness/test_observe_adapters.py \
               tests/harness/test_runtime_repair_observed.py \
               tests/harness/test_input_requests_observed.py \
+              tests/harness/test_track_b_protocols_and_relay.py \
+              tests/harness/test_track_b_tito_and_capture.py \
+              tests/harness/test_track_c_sdk_media.py \
+              tests/harness/test_track_c_corpora.py \
+              tests/harness/test_track_c_adapters_and_trl.py \
+              tests/harness/test_track_d_cua_limits_and_tools.py \
+              tests/harness/test_track_d_artifacts_and_render.py \
+              tests/harness/test_track_d_designworld_and_eval_card.py \
+              tests/harness/test_corpora_verdict.py \
+              tests/harness/test_corpora_latex.py \
+              tests/harness/test_geoguesser_full.py \
+              tests/harness/test_multilingual_c9.py \
+              tests/harness/test_fleurs_remote_index.py \
+              tests/harness/test_desktop_cua_tasks.py \
+              tests/harness/test_license_texts.py \
+              tests/harness/test_document_verifier.py \
+              tests/environments/test_watercolour.py \
+              tests/environments/test_designworld_six_editors.py \
+              tests/bench/test_distinct_uid_shell.py \
+              tests/bench/test_portsim_v3_v5.py \
+              tests/bench/test_airops_crews_pax.py \
+              tests/bench/test_retro_c10.py \
               tests/test_pydantic_floor.py \
-              tests/test_hosted_runner.py
+              tests/test_hosted_runner.py \
+              tests/test_rw1_decision_score.py \
+              tests/test_e2b_template_phase2.py
             echo "::endgroup::"
           done
 
@@ -844,13 +872,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -907,13 +935,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -964,13 +992,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -1086,13 +1114,13 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         run: >-
           uv pip install --system --python "$(command -v python)"
-          '.[livekit,documents,harness-stores]' pytest pytest-asyncio 'hypothesis>=6.140'
+          '.[livekit,documents,harness-stores,corpora,bench-chem]' pytest pytest-asyncio 'hypothesis>=6.140'
           'livekit-agents==1.8.3'
           'livekit-plugins-anthropic==1.8.3'
           'anthropic>=0.41,<1'
@@ -1136,6 +1164,30 @@ jobs:
             tests/test_reasoning_and_code_benchmarks.py \
             tests/test_rewardhack_bench.py \
             tests/test_shell_and_swe_benchmarks.py \
+            tests/bench/test_wave0_contracts.py \
+            tests/bench/test_track_a_bench_releases.py \
+            tests/bench/test_track_a_harbor_and_warm.py \
+            tests/bench/test_track_a_domains_and_from_repo.py \
+            tests/bench/test_catalog_count_integrity.py \
+            tests/bench/test_from_repo_canary_order.py \
+            tests/bench/test_image_backed_harbor.py \
+            tests/bench/test_card_arithmetic.py \
+            tests/bench/test_rubric_judge_probes.py \
+            tests/bench/test_lean_harbor.py \
+            tests/bench/test_notebook_cells.py \
+            tests/bench/test_wordle_50.py \
+            tests/bench/test_sealers.py \
+            tests/bench/test_harbor_notice_coverage.py \
+            tests/bench/test_fineenvs_weighted_reward_integration.py \
+            tests/bench/test_airops_crews_pax.py \
+            --deselect tests/bench/test_airops_crews_pax.py::test_airops_solver_highspy_mip_solve_when_installed \
+            tests/bench/test_distinct_uid_shell.py \
+            tests/bench/test_portsim_v3_v5.py \
+            --deselect tests/bench/test_portsim_v3_v5.py::test_berth_solver_live_cpsat \
+            tests/bench/test_retro_c10.py \
+            tests/harness/test_fleurs_remote_index.py \
+            tests/test_harbor_contrast_matrix.py \
+            tests/harness/test_track_b_cli_harness.py \
             tests/test_task_dataset_shipped.py \
             | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
           if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_offline.out" \
@@ -1166,6 +1218,17 @@ jobs:
           python -m pytest -q --durations=10
           tests/harness/test_spend.py
           tests/harness/test_claude_cost.py
+          tests/harness/test_catalogue_weight_role.py
+          tests/harness/test_reward_weighting.py
+          tests/harness/test_bundle_releases.py
+          tests/harness/test_ors_adapter.py
+          tests/harness/test_ors_routes.py
+          tests/harness/test_terminal_verdict.py
+          tests/harness/test_trainer_adapters.py
+          tests/harness/test_trainer_async.py
+          tests/harness/test_trainer_sdk.py
+          tests/harness/test_gates.py
+          tests/test_harness_surface_conformance.py
           tests/test_benchmark_ci_coverage.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
@@ -1288,3 +1351,38 @@ jobs:
           python -I scripts/test_check_new_tests_in_ci.py
           python -I scripts/test_before_push.py
           python -m unittest -v tests/test_fi_namespace_coinstall.py
+
+  trainer-trl-multimodal:
+    # Opt-in / nightly CPU verification of real trl==1.19.0 GRPOTrainer multimodal log-prob
+    # & gradient propagation (R2-P1-2 / R-15). Kept off PR kit-tests so PR CI stays fast without torch.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            pyproject.toml
+          cache-suffix: trainer-trl-cpu
+      - name: Install CPU torch and trainer-trl extra
+        run: >-
+          uv pip install --system --python "$(command -v python)"
+          --extra-index-url https://download.pytorch.org/whl/cpu
+          'torch>=2.10.0,<3' '.[trainer-trl,corpora,cua-render]' pytest
+      - name: Run real TRL 1.19 multimodal & adapter tests, failing if skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -v -rs \
+            tests/harness/test_track_c_adapters_and_trl.py \
+            tests/trainer_adapters/test_trl.py | tee trl.out
+          ! grep -q "skipped" trl.out
+          grep -Eq '[1-9][0-9]* passed' trl.out
