@@ -710,6 +710,40 @@ def _tables_the_source_lacks(
             declared.setdefault(found.group(1).lower(), set()).update(columns)
             required.setdefault(found.group(1).lower(), set()).update(must)
             cites.setdefault(found.group(1).lower(), {}).update(points_at)
+        for altered in re.finditer(
+            r'ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?(?:"?\w+"?\.)?"?([A-Za-z_]\w*)"?\s+([^;]+)',
+            sql,
+            re.IGNORECASE,
+        ):
+            table = altered.group(1).lower()
+            actions = altered.group(2)
+            for action in re.split(r",(?![^()]*\))", actions):
+                added = re.match(
+                    r'^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"|`?)([A-Za-z_]\w*)(?:"|`?)(.*)$',
+                    action,
+                    re.IGNORECASE | re.DOTALL,
+                )
+                if not added:
+                    continue
+                col_name = added.group(1)
+                if col_name.upper() in _NOT_A_COLUMN:
+                    continue
+                col = col_name.lower()
+                rest = added.group(2)
+                declared.setdefault(table, set()).add(col)
+                said = rest.upper()
+                if ("NOT NULL" in said or "PRIMARY KEY" in said) and "DEFAULT" not in said:
+                    required.setdefault(table, set()).add(col)
+                cite = re.search(
+                    r'REFERENCES\s+"?([A-Za-z_]\w*)"?\s*\(\s*"?([A-Za-z_]\w*)"?',
+                    rest,
+                    re.IGNORECASE,
+                )
+                if cite:
+                    cites.setdefault(table, {})[col] = (
+                        cite.group(1).lower(),
+                        cite.group(2).lower(),
+                    )
 
     problems: list[str] = []
     for name, rows in state.items():

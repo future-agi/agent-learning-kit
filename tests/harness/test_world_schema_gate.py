@@ -436,3 +436,47 @@ def test_save_world_refuses_invalid_json_left_by_a_passing_check(tmp_path):
     assert result.get("is_error"), result
     assert "users.profile" in result["content"][0]["text"]
     assert not (tmp_path / "world.sqlite").exists()
+
+
+
+def test_save_world_accepts_columns_added_by_alter_table(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY);\n"
+            "ALTER TABLE public.users ADD COLUMN IF NOT EXISTS profile JSONB, "
+            "ADD COLUMN tier TEXT DEFAULT 'free';\n"
+        ),
+    )
+    seeded = call(
+        "seed",
+        {"table": "users", "rows": [{"rider_id": "r1", "profile": {"vip": True}}]},
+    )
+    assert not seeded.get("is_error"), seeded
+
+    saved = call("save_world", {})
+    assert not saved.get("is_error"), saved
+    assert (tmp_path / "world.sqlite").exists()
+
+
+def test_save_world_enforces_not_null_and_ignores_constraints_on_alter_table(tmp_path):
+    call = _json_world(
+        tmp_path,
+        schema=(
+            "CREATE TABLE users (rider_id TEXT PRIMARY KEY);\n"
+            "ALTER TABLE users ADD COLUMN profile JSONB;\n"
+            "ALTER TABLE users ADD COLUMN email TEXT NOT NULL;\n"
+            "ALTER TABLE users ADD CONSTRAINT users_email_uniq UNIQUE (email);\n"
+        ),
+    )
+    seeded = call(
+        "seed",
+        {"table": "users", "rows": [{"rider_id": "r1", "profile": {}}]},
+    )
+    assert not seeded.get("is_error"), seeded
+
+    refused = call("save_world", {})
+    assert refused.get("is_error"), refused
+    assert "email" in refused["content"][0]["text"]
+    assert "users_email_uniq" not in refused["content"][0]["text"]
+    assert not (tmp_path / "world.sqlite").exists()
