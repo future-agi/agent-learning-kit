@@ -406,24 +406,31 @@ def _compose_referenced_paths(
     source: Path,
     session: Path,
     project_dir: Path | None = None,
-    _visited: set[Path] | None = None,
+    service_filter: str | None = None,
+    _visited: set[tuple[Path, str | None]] | None = None,
 ) -> list[Path]:
     import yaml
 
     from .compose_security import _build_paths, _env_file_paths, _host_path
+    from .provision import _TagLoader
 
     compose_resolved = compose.resolve()
     visited = _visited if _visited is not None else set()
-    if compose_resolved in visited:
+    visit_key = (compose_resolved, service_filter)
+    if visit_key in visited:
         return []
-    visited.add(compose_resolved)
+    visited.add(visit_key)
 
     try:
-        document = yaml.safe_load(compose_resolved.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return []
-    if not isinstance(document, dict):
-        return []
+        documents = list(
+            yaml.load_all(
+                compose_resolved.read_text(encoding="utf-8"), Loader=_TagLoader
+            )
+        )
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise BundleError(
+            f"bundle_compose_unreadable: {compose_resolved.name}"
+        ) from exc
 
     file_dir = compose_resolved.parent
     base_dir = project_dir.resolve() if project_dir is not None else file_dir
@@ -446,102 +453,122 @@ def _compose_referenced_paths(
             return resolved
         return None
 
-    # Top-level include entries (Compose Specification), recursed with cycle guard.
-    includes = document.get("include")
-    if isinstance(includes, list):
-        for entry in includes:
-            if isinstance(entry, str):
-                target = _add_path(entry, anchor=file_dir)
-                if target is not None and target.is_file():
-                    refs.extend(
-                        _compose_referenced_paths(
-                            target,
-                            source=source,
-                            session=session,
-                            _visited=visited,
-                        )
-                    )
-            elif isinstance(entry, dict):
-                proj_dir = entry.get("project_directory")
-                resolved_proj: Path | None = None
-                if isinstance(proj_dir, str):
-                    resolved_proj = _add_path(proj_dir, anchor=file_dir)
-                inc_targets: list[Path] = []
-                inc_paths = entry.get("path")
-                if isinstance(inc_paths, str):
-                    target = _add_path(inc_paths, anchor=file_dir)
-                    if target is not None and target.is_file():
-                        inc_targets.append(target)
-                elif isinstance(inc_paths, list):
-                    for item in inc_paths:
-                        if isinstance(item, str):
-                            target = _add_path(item, anchor=file_dir)
+    for document in documents:
+        if document is None:
+            continue
+        if not isinstance(document, dict):
+            raise BundleError(f"bundle_compose_unreadable: {compose_resolved.name}")
+
+        if service_filter is None:
+            # Top-level include entries (Compose Specification), recursed with cycle guard.
+            includes = document.get("include")
+            if isinstance(includes, list):
+                for entry in includes:
+                    if isinstance(entry, str):
+                        target = _add_path(entry, anchor=file_dir)
+                        if target is not None and target.is_file():
+                            refs.extend(
+                                _compose_referenced_paths(
+                                    target,
+                                    source=source,
+                                    session=session,
+                                    _visited=visited,
+                                )
+                            )
+                    elif isinstance(entry, dict):
+                        proj_dir = entry.get("project_directory")
+                        resolved_proj: Path | None = None
+                        if isinstance(proj_dir, str):
+                            resolved_proj = _add_path(proj_dir, anchor=file_dir)
+                        inc_targets: list[Path] = []
+                        inc_paths = entry.get("path")
+                        if isinstance(inc_paths, str):
+                            target = _add_path(inc_paths, anchor=file_dir)
                             if target is not None and target.is_file():
                                 inc_targets.append(target)
-                env_anchor = resolved_proj or base_dir
-                for env_path in _env_file_paths(entry.get("env_file")):
-                    _add_path(env_path, anchor=env_anchor)
-                for target in inc_targets:
+                        elif isinstance(inc_paths, list):
+                            for item in inc_paths:
+                                if isinstance(item, str):
+                                    target = _add_path(item, anchor=file_dir)
+                                    if target is not None and target.is_file():
+                                        inc_targets.append(target)
+                        env_anchor = resolved_proj or base_dir
+                        for env_path in _env_file_paths(entry.get("env_file")):
+                            _add_path(env_path, anchor=env_anchor)
+                        for target in inc_targets:
+                            refs.extend(
+                                _compose_referenced_paths(
+                                    target,
+                                    source=source,
+                                    session=session,
+                                    project_dir=resolved_proj,
+                                    _visited=visited,
+                                )
+                            )
+
+            # Top-level secrets and configs file references.
+            for key in ("secrets", "configs"):
+                specs = document.get(key)
+                if isinstance(specs, dict):
+                    for spec in specs.values():
+                        if isinstance(spec, dict) and spec.get("file"):
+                            _add_path(str(spec["file"]), anchor=base_dir)
+
+        services = document.get("services")
+        if not isinstance(services, dict):
+            continue
+
+        selected_services = (
+            [services[service_filter]]
+            if service_filter is not None and service_filter in services
+            else ([] if service_filter is not None else list(services.values()))
+        )
+
+        for service in selected_services:
+            if not isinstance(service, dict):
+                continue
+            for build_path in _build_paths(service.get("build")):
+                _add_path(build_path, anchor=base_dir)
+            for env_path in _env_file_paths(service.get("env_file")):
+                _add_path(env_path, anchor=base_dir)
+            for label_path in _env_file_paths(service.get("label_file")):
+                _add_path(label_path, anchor=base_dir)
+            extends = service.get("extends")
+            if isinstance(extends, dict) and extends.get("file"):
+                ext_target = _add_path(str(extends["file"]), anchor=file_dir)
+                ext_service = str(extends.get("service") or "").strip() or None
+                if ext_target is not None and ext_target.is_file():
                     refs.extend(
                         _compose_referenced_paths(
-                            target,
+                            ext_target,
                             source=source,
                             session=session,
-                            project_dir=resolved_proj,
+                            service_filter=ext_service,
                             _visited=visited,
                         )
                     )
-
-    # Top-level secrets and configs file references.
-    for key in ("secrets", "configs"):
-        specs = document.get(key)
-        if isinstance(specs, dict):
-            for spec in specs.values():
-                if isinstance(spec, dict) and spec.get("file"):
-                    _add_path(str(spec["file"]), anchor=base_dir)
-
-    services = document.get("services")
-    if not isinstance(services, dict):
-        return refs
-
-    for service in services.values():
-        if not isinstance(service, dict):
-            continue
-        for build_path in _build_paths(service.get("build")):
-            _add_path(build_path, anchor=base_dir)
-        for env_path in _env_file_paths(service.get("env_file")):
-            _add_path(env_path, anchor=base_dir)
-        extends = service.get("extends")
-        if isinstance(extends, dict) and extends.get("file"):
-            ext_target = _add_path(str(extends["file"]), anchor=file_dir)
-            if ext_target is not None and ext_target.is_file():
-                refs.extend(
-                    _compose_referenced_paths(
-                        ext_target,
-                        source=source,
-                        session=session,
-                        _visited=visited,
-                    )
-                )
-        volumes = service.get("volumes")
-        if isinstance(volumes, list):
-            for vol in volumes:
-                if isinstance(vol, str):
-                    short_host, sep, _ = vol.partition(":")
-                    if sep and "$" in short_host:
-                        raise BundleError(
-                            f"bundle_compose_path_outside_source: {short_host.strip()}"
-                        )
-                elif isinstance(vol, dict):
-                    raw_src = str(vol.get("source") or "").strip()
-                    if "$" in raw_src:
-                        raise BundleError(
-                            f"bundle_compose_path_outside_source: {raw_src}"
-                        )
-                host_src = _host_path(vol)
-                if host_src is None or host_src == "/dev/null":
-                    continue
-                _add_path(host_src, anchor=base_dir)
+            volumes = service.get("volumes")
+            if isinstance(volumes, list):
+                for vol in volumes:
+                    if isinstance(vol, str):
+                        short_host, sep, _ = vol.partition(":")
+                        if sep and "$" in short_host:
+                            raise BundleError(
+                                f"bundle_compose_path_outside_source: {short_host.strip()}"
+                            )
+                    elif (
+                        isinstance(vol, dict)
+                        and str(vol.get("type") or "bind") == "bind"
+                    ):
+                        raw_src = str(vol.get("source") or "").strip()
+                        if "$" in raw_src:
+                            raise BundleError(
+                                f"bundle_compose_path_outside_source: {raw_src}"
+                            )
+                    host_src = _host_path(vol)
+                    if host_src is None or host_src == "/dev/null":
+                        continue
+                    _add_path(host_src, anchor=base_dir)
     return refs
 
 
@@ -621,6 +648,8 @@ def _bundle_source_roots(
                     resolved_compose, source=source, session=session
                 )
             )
+    if import_walk_fallback:
+        return [source], import_walk_fallback, unparsed_py
     return roots, import_walk_fallback, unparsed_py
 
 

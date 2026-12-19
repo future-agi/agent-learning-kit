@@ -710,3 +710,104 @@ def test_export_session_bundle_prefers_provisioned_compose_file_on_root_bundle(
     root, bundle = export_session_bundle(source, session, name="root-app")
     assert bundle.runtime.document == "services/source/custom-compose.yml"
     assert "custom:" in (root / bundle.runtime.document).read_text(encoding="utf-8")
+
+
+def test_export_session_bundle_widens_to_full_source_when_import_walk_cut(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import json
+
+    from fi.alk.harness import credentials
+    from fi.alk.harness.bundle import export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "shared_lib").mkdir()
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "shared_lib" / "helper.py").write_text("HELP = 2\n", encoding="utf-8")
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    def _cut_walk(_root, _sub, *, stopped=None, limit_cut=None, **_kw):
+        if stopped is not None:
+            stopped[0] = True
+        if limit_cut is not None:
+            limit_cut[0] = True
+        return frozenset()
+
+    monkeypatch.setattr(credentials, "imported_by_agent", _cut_walk)
+    root, bundle = export_session_bundle(source, session, name="alpha")
+    assert bundle.provenance.import_walk_fallback is True
+    assert (root / "services/source/shared_lib/helper.py").is_file()
+
+
+def test_export_session_bundle_compose_tags_label_file_extends_service_and_unreadable(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness.bundle import BundleError, export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "shared").mkdir()
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "shared" / "used.env").write_text("U=1\n", encoding="utf-8")
+    (source / "shared" / "unused.env").write_text("X=1\n", encoding="utf-8")
+    (source / "shared" / "labels.env").write_text("L=1\n", encoding="utf-8")
+    (source / "shared" / "base.yml").write_text(
+        "services:\n"
+        "  used_svc:\n"
+        "    image: python:3.12\n"
+        "    env_file: ./used.env\n"
+        "  unused_svc:\n"
+        "    image: python:3.12\n"
+        "    env_file: ./unused.env\n",
+        encoding="utf-8",
+    )
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    extends:\n"
+        "      file: ../../shared/base.yml\n"
+        "      service: used_svc\n"
+        "    label_file: ../../shared/labels.env\n"
+        "    ports: !override []\n"
+        "    volumes:\n"
+        "      - type: volume\n"
+        "        source: ${NAMED_VOL}\n"
+        "        target: /data\n",
+        encoding="utf-8",
+    )
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha", "compose_file": "agents/alpha/compose.yml"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    root, _bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/shared/used.env").is_file()
+    assert (root / "services/source/shared/labels.env").is_file()
+    assert not (root / "services/source/shared/unused.env").exists()
+
+    # Unparseable YAML compose file fails closed instead of silently dropping references.
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n  agent: [unclosed\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleError, match="bundle_compose_unreadable"):
+        export_session_bundle(source, session, name="alpha")
