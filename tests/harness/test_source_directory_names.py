@@ -548,18 +548,22 @@ def test_export_session_bundle_fails_closed_on_interpolated_compose_path(
         export_session_bundle(source, session, name="alpha")
 
 
-def test_export_session_bundle_fails_closed_when_import_walk_is_cut(
+def test_export_session_bundle_falls_back_when_import_walk_is_cut(
     tmp_path,
     monkeypatch,
 ) -> None:
     import json
 
     from fi.alk.harness import credentials
-    from fi.alk.harness.bundle import BundleError, export_session_bundle
+    from fi.alk.harness.bundle import export_session_bundle
 
     source = tmp_path / "repo"
     (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "pyproject.toml").write_text("[project]\nname = 'repo'\n", encoding="utf-8")
     (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "agents" / "alpha" / "broken_template.py").write_text(
+        "def broken(:\n    pass\n", encoding="utf-8"
+    )
     session = tmp_path / "session"
     session.mkdir()
     (session / "contract.json").write_text(
@@ -579,8 +583,103 @@ def test_export_session_bundle_fails_closed_when_import_walk_is_cut(
         return frozenset()
 
     monkeypatch.setattr(credentials, "imported_by_agent", _cut_walk)
-    with pytest.raises(BundleError, match="bundle_imports_incomplete"):
+    root, bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/agents/alpha/agent.py").is_file()
+    assert (root / "services/source/pyproject.toml").is_file()
+    assert bundle.provenance.import_walk_fallback is True
+    assert "agents/alpha/broken_template.py" in bundle.provenance.unparsed_python_files
+
+
+def test_export_session_bundle_fails_closed_on_short_form_interpolated_volume(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness.bundle import BundleError, export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    image: python:3.12\n"
+        "    volumes:\n"
+        "      - ${DATA_DIR:-./data}:/data\n",
+        encoding="utf-8",
+    )
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha", "compose_file": "agents/alpha/compose.yml"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
         export_session_bundle(source, session, name="alpha")
+
+
+def test_export_session_bundle_recurses_compose_include_and_extends_with_cycle_guard(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness.bundle import export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "shared" / "inc").mkdir(parents=True)
+    (source / "shared" / "proj").mkdir(parents=True)
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "shared" / "proj" / "proj.env").write_text("A=1\n", encoding="utf-8")
+    (source / "shared" / "inc" / "nested_ext.yml").write_text(
+        "services:\n"
+        "  ext:\n"
+        "    image: python:3.12\n"
+        "    env_file: ./ext.env\n",
+        encoding="utf-8",
+    )
+    (source / "shared" / "inc" / "ext.env").write_text("B=2\n", encoding="utf-8")
+    (source / "shared" / "inc" / "included.yml").write_text(
+        "include:\n"
+        "  - ../../agents/alpha/compose.yml\n"
+        "services:\n"
+        "  worker:\n"
+        "    extends:\n"
+        "      file: ../inc/nested_ext.yml\n"
+        "      service: ext\n"
+        "    env_file: ./proj.env\n",
+        encoding="utf-8",
+    )
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "include:\n"
+        "  - path: ../../shared/inc/included.yml\n"
+        "    project_directory: ../../shared/proj\n"
+        "services:\n"
+        "  agent:\n"
+        "    image: python:3.12\n",
+        encoding="utf-8",
+    )
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha", "compose_file": "agents/alpha/compose.yml"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    root, _bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/shared/inc/included.yml").is_file()
+    assert (root / "services/source/shared/proj/proj.env").is_file()
+    assert (root / "services/source/shared/inc/nested_ext.yml").is_file()
+    assert (root / "services/source/shared/inc/ext.env").is_file()
 
 
 def test_export_session_bundle_prefers_provisioned_compose_file_on_root_bundle(

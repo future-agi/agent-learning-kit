@@ -96,6 +96,8 @@ class BundleProvenance(BaseModel):
     generator_version: str = "1"
     adopted_files: list[str] = Field(default_factory=list)
     generated_files: list[str] = Field(default_factory=list)
+    import_walk_fallback: bool = False
+    unparsed_python_files: list[str] = Field(default_factory=list)
 
 
 class BundleFile(BaseModel):
@@ -403,55 +405,92 @@ def _compose_referenced_paths(
     *,
     source: Path,
     session: Path,
+    project_dir: Path | None = None,
+    _visited: set[Path] | None = None,
 ) -> list[Path]:
     import yaml
 
     from .compose_security import _build_paths, _env_file_paths, _host_path
 
+    compose_resolved = compose.resolve()
+    visited = _visited if _visited is not None else set()
+    if compose_resolved in visited:
+        return []
+    visited.add(compose_resolved)
+
     try:
-        document = yaml.safe_load(compose.read_text(encoding="utf-8"))
+        document = yaml.safe_load(compose_resolved.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         return []
     if not isinstance(document, dict):
         return []
 
-    base_dir = compose.parent.resolve()
+    file_dir = compose_resolved.parent
+    base_dir = project_dir.resolve() if project_dir is not None else file_dir
     refs: list[Path] = []
 
-    def _add_path(raw_value: str, *, anchor: Path) -> None:
+    def _add_path(raw_value: str, *, anchor: Path) -> Path | None:
         val = raw_value.strip()
         if not val:
-            return
+            return None
         if "$" in val or val.startswith("~"):
             raise BundleError(f"bundle_compose_path_outside_source: {val}")
         cand = Path(val)
         resolved = cand.resolve() if cand.is_absolute() else (anchor / cand).resolve()
         if resolved.is_relative_to(session):
-            return
+            return None
         if not resolved.is_relative_to(source):
             raise BundleError(f"bundle_compose_path_outside_source: {val}")
         if resolved.exists():
             refs.append(resolved)
+            return resolved
+        return None
 
-    # Top-level include entries (Compose Specification).
+    # Top-level include entries (Compose Specification), recursed with cycle guard.
     includes = document.get("include")
     if isinstance(includes, list):
         for entry in includes:
             if isinstance(entry, str):
-                _add_path(entry, anchor=base_dir)
+                target = _add_path(entry, anchor=file_dir)
+                if target is not None and target.is_file():
+                    refs.extend(
+                        _compose_referenced_paths(
+                            target,
+                            source=source,
+                            session=session,
+                            _visited=visited,
+                        )
+                    )
             elif isinstance(entry, dict):
+                proj_dir = entry.get("project_directory")
+                resolved_proj: Path | None = None
+                if isinstance(proj_dir, str):
+                    resolved_proj = _add_path(proj_dir, anchor=file_dir)
+                inc_targets: list[Path] = []
                 inc_paths = entry.get("path")
                 if isinstance(inc_paths, str):
-                    _add_path(inc_paths, anchor=base_dir)
+                    target = _add_path(inc_paths, anchor=file_dir)
+                    if target is not None and target.is_file():
+                        inc_targets.append(target)
                 elif isinstance(inc_paths, list):
                     for item in inc_paths:
                         if isinstance(item, str):
-                            _add_path(item, anchor=base_dir)
-                proj_dir = entry.get("project_directory")
-                if isinstance(proj_dir, str):
-                    _add_path(proj_dir, anchor=base_dir)
+                            target = _add_path(item, anchor=file_dir)
+                            if target is not None and target.is_file():
+                                inc_targets.append(target)
+                env_anchor = resolved_proj or base_dir
                 for env_path in _env_file_paths(entry.get("env_file")):
-                    _add_path(env_path, anchor=base_dir)
+                    _add_path(env_path, anchor=env_anchor)
+                for target in inc_targets:
+                    refs.extend(
+                        _compose_referenced_paths(
+                            target,
+                            source=source,
+                            session=session,
+                            project_dir=resolved_proj,
+                            _visited=visited,
+                        )
+                    )
 
     # Top-level secrets and configs file references.
     for key in ("secrets", "configs"):
@@ -474,15 +513,58 @@ def _compose_referenced_paths(
             _add_path(env_path, anchor=base_dir)
         extends = service.get("extends")
         if isinstance(extends, dict) and extends.get("file"):
-            _add_path(str(extends["file"]), anchor=base_dir)
+            ext_target = _add_path(str(extends["file"]), anchor=file_dir)
+            if ext_target is not None and ext_target.is_file():
+                refs.extend(
+                    _compose_referenced_paths(
+                        ext_target,
+                        source=source,
+                        session=session,
+                        _visited=visited,
+                    )
+                )
         volumes = service.get("volumes")
         if isinstance(volumes, list):
             for vol in volumes:
+                if isinstance(vol, str):
+                    short_host, sep, _ = vol.partition(":")
+                    if sep and "$" in short_host:
+                        raise BundleError(
+                            f"bundle_compose_path_outside_source: {short_host.strip()}"
+                        )
+                elif isinstance(vol, dict):
+                    raw_src = str(vol.get("source") or "").strip()
+                    if "$" in raw_src:
+                        raise BundleError(
+                            f"bundle_compose_path_outside_source: {raw_src}"
+                        )
                 host_src = _host_path(vol)
                 if host_src is None or host_src == "/dev/null":
                     continue
                 _add_path(host_src, anchor=base_dir)
     return refs
+
+
+def _unparsed_python_files(source: Path, folder: Path) -> list[str]:
+    import ast
+
+    unparsed: list[str] = []
+    if not folder.is_dir():
+        return unparsed
+    for path in sorted(folder.rglob("*.py")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            rel = path.relative_to(source)
+        except ValueError:
+            continue
+        if any(part in _COPY_IGNORED for part in rel.parts):
+            continue
+        try:
+            ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(rel))
+        except (SyntaxError, ValueError, OSError):
+            unparsed.append(rel.as_posix())
+    return unparsed
 
 
 def _bundle_source_roots(
@@ -491,9 +573,9 @@ def _bundle_source_roots(
     subfolder_path: Path | None,
     subfolder_text: str,
     compose: Path | None,
-) -> list[Path]:
+) -> tuple[list[Path], bool, list[str]]:
     if subfolder_path is None:
-        return [source]
+        return [source], False, []
     from .credentials import imported_by_agent
 
     roots: list[Path] = [subfolder_path]
@@ -510,6 +592,8 @@ def _bundle_source_roots(
         if parent == source:
             break
     # Include source files imported by the agent from elsewhere in the repository.
+    import_walk_fallback = False
+    unparsed_py: list[str] = []
     if subfolder_text:
         import_stopped = [False]
         import_limit_cut = [False]
@@ -522,8 +606,10 @@ def _bundle_source_roots(
             resolved = reached.resolve()
             if resolved.is_relative_to(source) and resolved.exists():
                 roots.append(resolved)
+        if import_limit_cut[0]:
+            import_walk_fallback = True
         if import_stopped[0] or import_limit_cut[0]:
-            raise BundleError(f"bundle_imports_incomplete: {subfolder_text}")
+            unparsed_py = _unparsed_python_files(source, subfolder_path)
     # Include the selected compose file and its referenced build contexts/Dockerfiles/bind mounts.
     if compose is not None:
         resolved_compose = compose.resolve()
@@ -535,7 +621,7 @@ def _bundle_source_roots(
                     resolved_compose, source=source, session=session
                 )
             )
-    return roots
+    return roots, import_walk_fallback, unparsed_py
 
 
 def _iter_source_paths(source: Path, roots: list[Path]) -> list[Path]:
@@ -610,7 +696,7 @@ def export_session_bundle(
             compose = compose_file(subfolder_path or source)
         if compose is None and subfolder_path is not None:
             compose = compose_file(source)
-        source_roots = _bundle_source_roots(
+        source_roots, import_walk_fallback, unparsed_py = _bundle_source_roots(
             source, session, subfolder_path, subfolder_text, compose
         )
         for path in _iter_source_paths(source, source_roots):
@@ -741,6 +827,8 @@ def export_session_bundle(
                 ),
                 "adopted_files": adopted,
                 "generated_files": generated,
+                "import_walk_fallback": import_walk_fallback,
+                "unparsed_python_files": unparsed_py,
             },
         }
         # Freeze the provisioning decision inside the sealed payload. This plan excludes
