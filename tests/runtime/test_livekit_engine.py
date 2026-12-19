@@ -7823,3 +7823,44 @@ def test_vapi_web_call_error_reads_body_and_surfaces_billing_refusal(monkeypatch
     assert outcome_429.failure.code == "web_bridge_start_failed"
     assert outcome_429.failure.retryable is True
     assert "Rate limit exceeded" in outcome_429.failure.message
+
+
+
+def test_vapi_non_billing_4xx_does_not_trigger_target_billing_refused() -> None:
+    from fi.simulate.simulation.bridge.vapi import (
+        VapiWebCallError,
+        _extract_vapi_error_message,
+    )
+    from fi.simulate.simulation.engines.livekit import _web_bridge_start_failure
+
+    for status, msg in (
+        (400, "insufficient context provided for assistant"),
+        (400, "quota field invalid in request payload"),
+        (422, "wallet balance field is not accepted here"),
+    ):
+        err = VapiWebCallError(
+            "vapi_websocket_call_create_failed",
+            status=status,
+            provider_message=msg,
+        )
+        outcome = _web_bridge_start_failure(err)
+        assert outcome.failure is not None
+        assert outcome.failure.code == "web_bridge_start_failed"
+        assert outcome.failure.retryable is False
+
+    err_402 = VapiWebCallError(
+        "vapi_websocket_call_create_failed",
+        status=402,
+        provider_message="Account requires payment",
+    )
+    outcome_402 = _web_bridge_start_failure(err_402)
+    assert outcome_402.failure is not None
+    assert outcome_402.failure.code == "target_billing_refused"
+
+    scrubbed_basic = _extract_vapi_error_message(
+        '{"message": "Auth failed for Basic dXNlcjpzZWNyZXQ= with api key: \"sk-quoted-secret-99\""}'
+    )
+    assert scrubbed_basic is not None
+    assert "dXNlcjpzZWNyZXQ=" not in scrubbed_basic
+    assert "sk-quoted-secret-99" not in scrubbed_basic
+    assert scrubbed_basic.count("[REDACTED]") == 2

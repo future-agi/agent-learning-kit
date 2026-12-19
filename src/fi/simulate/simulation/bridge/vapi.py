@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 VAPI_SAMPLE_RATE = 16000
 _MAX_PROVIDER_MESSAGE_CHARS = 240
 _CREDENTIAL_FRAGMENT_RE = re.compile(
-    r"(?i)(?:bearer\s+[a-z0-9._\-+/=]+|(?:api[_-]?key|token|secret)\s*[=:]\s*[^\s,;\"']+)"
+    r"(?i)(?:(?:bearer|basic)\s+[a-z0-9._\-+/=]+"
+    r"|(?:api[\s_-]?key|token|secret)\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+))"
 )
 
 

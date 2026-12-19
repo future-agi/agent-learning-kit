@@ -6132,15 +6132,14 @@ def _has_natural_terminal_exchange(
     return False
 
 
-_BILLING_REFUSAL_KEYWORDS = (
-    "wallet",
-    "credit",
-    "balance",
-    "billing",
-    "frozen",
-    "payment",
-    "insufficient",
-    "quota",
+_BILLING_REFUSAL_PHRASES = (
+    "wallet balance",
+    "purchase more credits",
+    "insufficient credits",
+    "insufficient balance",
+    "account frozen",
+    "payment required",
+    "billing limit",
 )
 
 
@@ -6162,8 +6161,12 @@ def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
         if status in (401, 403):
             code = "target_auth_failed"
         elif status == 402 or (
-            provider_message
-            and any(kw in provider_message.lower() for kw in _BILLING_REFUSAL_KEYWORDS)
+            status == 400
+            and provider_message
+            and any(
+                phrase in provider_message.lower()
+                for phrase in _BILLING_REFUSAL_PHRASES
+            )
         ):
             code = "target_billing_refused"
     if has_provider_reason and provider_message and isinstance(status, int):
