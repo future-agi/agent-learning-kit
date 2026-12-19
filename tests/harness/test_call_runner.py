@@ -8502,3 +8502,41 @@ def test_build_spec_vapi_missing_target_id_raises_typed_call_aborted(
     assert _call_aborted_code(exc_info.value) == "vapi_target_id_unavailable"
     assert _CODE_DOMAIN["vapi_target_id_unavailable"] is FailureDomain.ENVIRONMENT
     assert "vapi_target_id_unavailable" in _NOT_RUN_AGAIN
+
+
+def test_call_ending_facts_omits_teardown_noise_when_call_never_started() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.call_runner import _call_ending_facts
+
+    preparing_case = SimpleNamespace(
+        failure=SimpleNamespace(
+            code="target_billing_refused",
+            stage=SimpleNamespace(value="preparing"),
+        ),
+        result=SimpleNamespace(
+            messages=[],
+            metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        ),
+    )
+    assert _call_ending_facts(preparing_case) == []
+
+    running_case = SimpleNamespace(
+        failure=SimpleNamespace(
+            code="call_failed",
+            stage=SimpleNamespace(value="running"),
+        ),
+        result=SimpleNamespace(
+            messages=[{"role": "assistant", "content": "hi"}],
+            metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        ),
+    )
+    assert _call_ending_facts(running_case) == [
+        "call teardown failed at background_audio_close:TimeoutError"
+    ]

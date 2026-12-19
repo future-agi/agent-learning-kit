@@ -7730,3 +7730,92 @@ def test_a_turn_is_taken_back_only_when_no_text_was_heard() -> None:
         )
     )
     assert len(heard) == 1 and errors == ["target_transcription:ValueError"]
+
+
+def test_vapi_web_call_error_reads_body_and_surfaces_billing_refusal(monkeypatch) -> None:
+    import asyncio
+
+    from fi.simulate.simulation.bridge import vapi as vapi_mod
+    from fi.simulate.simulation.bridge.connector import ConnectorConfig
+    from fi.simulate.simulation.bridge.vapi import (
+        VapiWebCallError,
+        VapiWebSocketConnector,
+    )
+    from fi.simulate.simulation.engines.livekit import _web_bridge_start_failure
+
+    class _FakeResp:
+        def __init__(self, status: int, body: str) -> None:
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def text(self) -> str:
+            return self._body
+
+    class _FakeSession:
+        closed = False
+
+        def __init__(self, resp: _FakeResp) -> None:
+            self._resp = resp
+
+        def post(self, *args, **kwargs):
+            return self._resp
+
+        async def close(self) -> None:
+            return None
+
+    async def _run_status(status: int, body: str) -> VapiWebCallError:
+        monkeypatch.setattr(
+            vapi_mod.aiohttp,
+            "ClientSession",
+            lambda: _FakeSession(_FakeResp(status, body)),
+        )
+        conn = VapiWebSocketConnector(
+            ConnectorConfig(
+                api_key="test-key",
+                assistant_id="asst-1",
+                api_url="https://api.vapi.ai/call",
+            )
+        )
+        try:
+            await conn.connect()
+        except VapiWebCallError as exc:
+            return exc
+        raise AssertionError("Expected VapiWebCallError")
+
+    err_400 = asyncio.run(
+        _run_status(
+            400,
+            '{"message": "Your Wallet Balance is 0. Please Purchase More Credits."}',
+        )
+    )
+    assert err_400.status == 400
+    assert err_400.retryable is False
+    assert "Wallet Balance is 0" in (err_400.provider_message or "")
+
+    outcome_400 = _web_bridge_start_failure(err_400)
+    assert outcome_400.failure is not None
+    assert outcome_400.failure.code == "target_billing_refused"
+    assert outcome_400.failure.retryable is False
+    assert "Wallet Balance is 0" in outcome_400.failure.message
+    assert "HTTP 400" in outcome_400.failure.message
+
+    err_401 = asyncio.run(_run_status(401, '{"message": "Invalid API key"}'))
+    assert err_401.retryable is False
+    outcome_401 = _web_bridge_start_failure(err_401)
+    assert outcome_401.failure is not None
+    assert outcome_401.failure.code == "target_auth_failed"
+    assert "Invalid API key" in outcome_401.failure.message
+
+    err_429 = asyncio.run(_run_status(429, '{"message": "Rate limit exceeded"}'))
+    assert err_429.retryable is True
+    outcome_429 = _web_bridge_start_failure(err_429)
+    assert outcome_429.failure is not None
+    assert outcome_429.failure.code == "web_bridge_start_failed"
+    assert outcome_429.failure.retryable is True
+    assert "Rate limit exceeded" in outcome_429.failure.message

@@ -8467,3 +8467,17 @@ def test_evidence_only_observation_world_releases_before_waiting_on_busy_judge(
         assert third_call_started_during_first_judge is True
 
     asyncio.run(run_case())
+
+
+def test_scheduler_aborts_run_without_retry_on_target_billing_refused() -> None:
+    from fi.alk.harness.hosted_scheduler import (
+        _ABORT_RUN_FAILURE_CODES,
+        _NOT_RUN_AGAIN,
+        _domain_for,
+    )
+    from fi.alk.harness.job import FailureDomain
+
+    assert "target_billing_refused" in _NOT_RUN_AGAIN
+    assert "target_auth_failed" in _NOT_RUN_AGAIN
+    assert "target_billing_refused" in _ABORT_RUN_FAILURE_CODES
+    assert _domain_for("target_billing_refused") is FailureDomain.AGENT
