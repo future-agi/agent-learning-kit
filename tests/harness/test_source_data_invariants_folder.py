@@ -107,3 +107,95 @@ def test_a_link_named_like_code_to_a_credential_file_is_not_listed(tmp_path):
     listed = invariants.source_files(tmp_path)
 
     assert set(listed) == {"app.py"}
+
+
+def test_sqlite_dialect_rewrites_quoted_qualified_and_case_numeric_casts() -> None:
+    sql_quoted = (
+        'SELECT "t"."amount"::numeric FROM "t" WHERE "t"."rate"::double precision > 0'
+    )
+    rewritten_quoted = invariants.sqlite_dialect(sql_quoted)
+    assert 'CAST("t"."amount" AS REAL)' in rewritten_quoted
+    assert 'CAST("t"."rate" AS REAL)' in rewritten_quoted
+    assert "::numeric" not in rewritten_quoted
+    assert "::double precision" not in rewritten_quoted
+
+    sql_case = (
+        "SELECT CASE WHEN status = 'ok' THEN amount ELSE 0 END::numeric AS val "
+        "FROM orders WHERE (CASE WHEN flag THEN 1 ELSE 2 END)::real > 0"
+    )
+    rewritten_case = invariants.sqlite_dialect(sql_case)
+    assert (
+        "CAST(CASE WHEN status = 'ok' THEN amount ELSE 0 END AS REAL)"
+        in rewritten_case
+    )
+    assert "CAST((CASE WHEN flag THEN 1 ELSE 2 END) AS REAL)" in rewritten_case
+    assert "::numeric" not in rewritten_case
+    assert "::real" not in rewritten_case
+
+    # String literals and comments must remain untouched.
+    sql_literal = (
+        "SELECT '\"t\".\"col\"::numeric' AS txt -- CASE WHEN a THEN 1 END::numeric"
+    )
+    assert invariants.sqlite_dialect(sql_literal) == sql_literal
+
+
+def test_sqlite_dialect_executes_quoted_and_case_numeric_invariants_in_sqlite() -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute('CREATE TABLE "orders" ("id" TEXT, "amount" TEXT, "kind" TEXT)')
+        conn.execute(
+            'INSERT INTO "orders" VALUES (?, ?, ?)',
+            ("o1", "-5.25", "refund"),
+        )
+        conn.execute(
+            'INSERT INTO "orders" VALUES (?, ?, ?)',
+            ("o2", "10.00", "sale"),
+        )
+
+        q1 = invariants.sqlite_dialect(
+            'SELECT "orders"."id" FROM "orders" WHERE "orders"."amount"::numeric < 0'
+        )
+        assert conn.execute(q1).fetchall() == [("o1",)]
+
+        q2 = invariants.sqlite_dialect(
+            'SELECT "orders"."id" FROM "orders" '
+            "WHERE CASE WHEN kind = 'refund' THEN amount ELSE '1' END::numeric < 0"
+        )
+        assert conn.execute(q2).fetchall() == [("o1",)]
+    finally:
+        conn.close()
+
+
+def test_sqlite_dialect_rewrites_function_call_and_chained_numeric_casts() -> None:
+    import sqlite3
+
+    sql_fn = (
+        "SELECT COALESCE(amount, '0')::numeric, ABS(amount::numeric)::real "
+        'FROM "orders" WHERE SUM("orders"."amount"::numeric)::double precision < 0'
+    )
+    rewritten = invariants.sqlite_dialect(sql_fn)
+    assert "CAST(COALESCE(amount, '0') AS REAL)" in rewritten
+    assert "CAST(ABS(CAST(amount AS REAL)) AS REAL)" in rewritten
+    assert 'CAST(SUM(CAST("orders"."amount" AS REAL)) AS REAL)' in rewritten
+    assert "::numeric" not in rewritten
+    assert "::real" not in rewritten
+    assert "::double precision" not in rewritten
+
+    # Chained numeric casts rewrite cleanly.
+    chained = invariants.sqlite_dialect('SELECT "t"."amount"::numeric::real FROM "t"')
+    assert chained == 'SELECT CAST(CAST("t"."amount" AS REAL) AS REAL) FROM "t"'
+
+    # Execute function-call cast directly in SQLite.
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute('CREATE TABLE "orders" ("id" TEXT, "amount" TEXT)')
+        conn.execute('INSERT INTO "orders" VALUES (?, ?)', ("o1", None))
+        conn.execute('INSERT INTO "orders" VALUES (?, ?)', ("o2", "-4.5"))
+        q = invariants.sqlite_dialect(
+            'SELECT "id" FROM "orders" WHERE COALESCE("amount", \'0\')::numeric < 0'
+        )
+        assert conn.execute(q).fetchall() == [("o2",)]
+    finally:
+        conn.close()
