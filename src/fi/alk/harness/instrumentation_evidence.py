@@ -194,13 +194,13 @@ def detect_node_instrumentation(
     """How a Node or Bun agent is traced, whatever other files its folder holds: from its package,
     the nearest package.json at ``runtime.workdir`` or above it, and from the workspace root just
     above that package when the root's ``workspaces`` names it AND the workspace root is within
-    ``build_context`` (defaults to ``source_root``). A manifest above that names no such member
-    is another project's. Nothing above the repository is read.
+    ``build_context`` (an in-source component path, defaulting to ``source_root``). When
+    ``build_context`` resolves outside ``source_root``, workspace-root hoisting is skipped while
+    the package's own manifest is still read. A manifest above that names no such member is
+    another project's. Nothing above the repository is read.
     """
     root = source_root.resolve()
     context_root = _resolve_build_context(root, build_context)
-    if context_root is None:
-        return "none"
     folder = (root / (workdir.strip() or ".")).resolve()
     if not folder.is_relative_to(root):
         return "none"
@@ -219,7 +219,11 @@ def detect_node_instrumentation(
          if candidate.is_relative_to(root) and _manifest_exists(candidate)),
         None,
     )
-    if above is not None and above.is_relative_to(context_root):
+    if (
+        above is not None
+        and context_root is not None
+        and above.is_relative_to(context_root)
+    ):
         workspace, above_unread = _read_package_manifest(above / _PACKAGE_JSON)
         unread = unread or above_unread
         if names_workspace_member(workspace, package.relative_to(above).as_posix()):
@@ -355,9 +359,10 @@ def detect_script_instrumentation(
     *,
     build_context: Path | str | None = None,
 ) -> str:
-    """How a JS/TS agent is traced: from its package.json (with workspace hoisting when
-    ``build_context`` contains the workspace root) and non-side static/dynamic `import()` /
-    `require()` specifiers under ``subfolder``."""
+    """How a JS/TS agent is traced: from its package.json (with workspace hoisting only when the
+    in-source ``build_context`` contains the workspace root; an outside ``build_context`` skips
+    hoisting while still reading the package's own manifest) and non-side static/dynamic
+    `import()` / `require()` specifiers under ``subfolder``."""
     if source_root is None:
         return "none"
     root = source_root.resolve()
