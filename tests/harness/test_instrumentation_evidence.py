@@ -1739,6 +1739,7 @@ def test_authored_agent_document_skips_walk_cut_note_for_compose_services(
     assert doc["agent"]["instrumentation"] == "none"
     assert "instrumentation_walk_cut" not in (
         doc["agent"]["extension"].get("source") or {}
+    )
 
 
 def test_node_instrumentation_counts_workspace_root_only_when_in_build_context(
