@@ -4284,20 +4284,41 @@ class HostedChatRuntime:
         )
         delta_stage, delta_invocation_id = visible_stage, fallback_invocation_id
 
-        async def _emit_delta(item: tuple[str, str, str, str, bool]) -> None:
+        def _delta_spec(item: tuple[str, str, str, str, bool]) -> dict[str, Any]:
             msg_id, d_stage, d_inv, d_text, d_partial = item
-            await self.client.emit(
-                "assistant_delta",
-                message_id=msg_id,
-                stage=d_stage,
-                invocation_id=d_inv,
-                payload={"text": d_text, "partial": d_partial},
-            )
+            return {
+                "kind": "assistant_delta",
+                "message_id": msg_id,
+                "stage": d_stage,
+                "invocation_id": d_inv,
+                "payload": {"text": d_text, "partial": d_partial},
+            }
+
+        def _take_pending_delta_specs() -> list[dict[str, Any]]:
+            flushed = coalescer.flush()
+            return [_delta_spec(flushed)] if flushed is not None else []
+
+        async def _emit_events(batch: list[dict[str, Any]]) -> None:
+            if not batch:
+                return
+            emit_batch = getattr(self.client, "emit_batch", None)
+            if len(batch) > 1 and callable(emit_batch):
+                await emit_batch(batch)
+                return
+            for spec in batch:
+                await self.client.emit(
+                    str(spec["kind"]),
+                    payload=spec.get("payload"),
+                    message_id=spec.get("message_id"),
+                    stage=str(spec.get("stage") or ""),
+                    invocation_id=spec.get("invocation_id"),
+                    function_call_id=spec.get("function_call_id"),
+                )
 
         async def _flush_pending_deltas() -> None:
-            flushed = coalescer.flush()
-            if flushed is not None:
-                await _emit_delta(flushed)
+            pending = _take_pending_delta_specs()
+            if pending:
+                await _emit_events(pending)
 
         while True:
             timeout = coalescer.time_until_flush()
@@ -4317,27 +4338,27 @@ class HostedChatRuntime:
             try:
                 if event is None:
                     # The message ends here, before its assistant_message: what is held goes out.
+                    final_batch: list[dict[str, Any]] = []
                     rest = deltas.flush()
                     if rest:
-                        for item in coalescer.append(
-                            rest,
-                            message_id=assistant_message_id,
-                            stage=delta_stage,
-                            invocation_id=delta_invocation_id,
-                            partial=True,
-                        ):
-                            try:
-                                await _emit_delta(item)
-                            except ConversationLeaseEnded:
-                                pass  # The client has said so once; nothing more can reach the platform.
-                            except Exception:  # noqa: BLE001 - the pump still ends.
-                                traceback.print_exc()
-                    try:
-                        await _flush_pending_deltas()
-                    except ConversationLeaseEnded:
-                        pass  # The client has said so once; nothing more can reach the platform.
-                    except Exception:  # noqa: BLE001 - the pump still ends.
-                        traceback.print_exc()
+                        final_batch.extend(
+                            _delta_spec(item)
+                            for item in coalescer.append(
+                                rest,
+                                message_id=assistant_message_id,
+                                stage=delta_stage,
+                                invocation_id=delta_invocation_id,
+                                partial=True,
+                            )
+                        )
+                    final_batch.extend(_take_pending_delta_specs())
+                    if final_batch:
+                        try:
+                            await _emit_events(final_batch)
+                        except ConversationLeaseEnded:
+                            pass  # The client has said so once; nothing more can reach the platform.
+                        except Exception:  # noqa: BLE001 - the pump still ends.
+                            traceback.print_exc()
                     return
                 if event.kind == DONE:
                     await _flush_pending_deltas()
@@ -4357,27 +4378,34 @@ class HostedChatRuntime:
                 if event.detail.get("invocation_id"):
                     self.client.turn_context["active_invocation_id"] = invocation_id
                 if stage != visible_stage:
-                    await _flush_pending_deltas()
-                    await self.client.emit(
-                        "stage_changed",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        payload={"from": visible_stage, "to": stage},
+                    stage_batch = _take_pending_delta_specs()
+                    stage_batch.append(
+                        {
+                            "kind": "stage_changed",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "payload": {"from": visible_stage, "to": stage},
+                        }
                     )
+                    await _emit_events(stage_batch)
                     visible_stage = stage
                 if event.kind == TEXT and event.text:
                     emitted_text.append(event.text)
                     shown = deltas.feed(event.text)
                     delta_stage, delta_invocation_id = stage, invocation_id
                     if shown:
-                        for item in coalescer.append(
-                            shown,
-                            message_id=assistant_message_id,
-                            stage=stage,
-                            invocation_id=invocation_id,
-                            partial=bool(event.detail.get("partial")),
-                        ):
-                            await _emit_delta(item)
+                        ready_deltas = [
+                            _delta_spec(item)
+                            for item in coalescer.append(
+                                shown,
+                                message_id=assistant_message_id,
+                                stage=stage,
+                                invocation_id=invocation_id,
+                                partial=bool(event.detail.get("partial")),
+                            )
+                        ]
+                        if ready_deltas:
+                            await _emit_events(ready_deltas)
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
                     offered = self._offered_tools()
@@ -4386,7 +4414,7 @@ class HostedChatRuntime:
                         self._unoffered_calls.add(call_id)
                         print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
                         continue
-                    await _flush_pending_deltas()
+                    tool_batch = _take_pending_delta_specs()
                     tool = event.tool.rsplit("__", 1)[-1]
                     self._tool_names[call_id] = tool
                     if self._nudge is not None:
@@ -4396,13 +4424,16 @@ class HostedChatRuntime:
                             self._nudge_dirty = False
                         elif tool not in READ_ONLY_TOOLS:
                             self._nudge_dirty = True
-                    await self.client.emit(
-                        "tool_started",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        function_call_id=call_id or None,
-                        payload={"tool": tool, "label": event.detail.get("label")},
+                    tool_batch.append(
+                        {
+                            "kind": "tool_started",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "function_call_id": call_id or None,
+                            "payload": {"tool": tool, "label": event.detail.get("label")},
+                        }
                     )
+                    await _emit_events(tool_batch)
                     if (
                         tool in _WRITING_TOOLS
                         or not isinstance(self.conversation, BuilderConversation)
@@ -4424,31 +4455,37 @@ class HostedChatRuntime:
                         self._unoffered_calls.discard(call_id)
                         print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
                         continue
-                    await _flush_pending_deltas()
+                    result_batch = _take_pending_delta_specs()
                     tool = self._tool_names.get(call_id, "")
                     if tool == "check_health":
                         self._last_health = str(event.text or "")
                     failed = bool(event.detail.get("is_error"))
-                    await self.client.emit(
-                        "tool_result",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        function_call_id=call_id or None,
-                        payload={
-                            "tool": tool,
-                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
-                            "is_error": failed,
-                        },
+                    result_batch.append(
+                        {
+                            "kind": "tool_result",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "function_call_id": call_id or None,
+                            "payload": {
+                                "tool": tool,
+                                "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
+                                "is_error": failed,
+                            },
+                        }
                     )
+                    await _emit_events(result_batch)
                 elif event.kind == ARTIFACT:
-                    await _flush_pending_deltas()
-                    await self.client.emit(
-                        "tool_result",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        # Taken from the tool's own words, so it could be a URL.
-                        payload={"artifact": _redact(event.detail.get("path"))},
+                    artifact_batch = _take_pending_delta_specs()
+                    artifact_batch.append(
+                        {
+                            "kind": "tool_result",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            # Taken from the tool's own words, so it could be a URL.
+                            "payload": {"artifact": _redact(event.detail.get("path"))},
+                        }
                     )
+                    await _emit_events(artifact_batch)
             except ConversationLeaseEnded:
                 # Refused locally once the lease has ended; the client has already said so once,
                 # so each event still queued is dropped quietly rather than with a traceback.
