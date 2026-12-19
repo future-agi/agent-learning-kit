@@ -17204,7 +17204,6 @@ def test_python_required_command_tokens_handles_unclosed_quote_in_sh_c() -> None
     assert "app.py" in required
 
 
-
 def test_compose_service_with_java_cmd_or_manifest_refuses_at_plan_time_despite_stray_scripts(
     tmp_path,
 ):
@@ -17348,3 +17347,31 @@ def test_python_compose_service_with_requirements_and_python_cmd_is_not_refused_
         output=tmp_path / "bundle",
     )
     assert any(process.name == "agent" for process in manifest.processes)
+
+
+def test_unsupported_non_python_language_exempts_node_bun_launchers_and_docker_images(
+    tmp_path,
+):
+    """Supported Node/Bun/Deno launchers and Dockerfile FROM images are never misclassified as Go/Java."""
+    from fi.alk.harness.bundle_author_v2 import _unsupported_non_python_language
+
+    repo = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/aux\n",
+            "Dockerfile": "FROM golang:1.22 AS builder\nFROM node:20-slim\n",
+        },
+    )
+    assert (
+        _unsupported_non_python_language(
+            repo, ["node", "server.js"], excluded_names=set()
+        )
+        is None
+    )
+    assert (
+        _unsupported_non_python_language(
+            repo, ["bun", "run", "start"], excluded_names=set()
+        )
+        is None
+    )
+    assert _unsupported_non_python_language(repo, None, excluded_names=set()) is None

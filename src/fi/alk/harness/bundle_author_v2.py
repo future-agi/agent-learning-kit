@@ -1846,7 +1846,11 @@ def _unsupported_non_python_language(
     exe = _command_executable(run_override)
     if exe in _UNSUPPORTED_PROCESS_LAUNCHERS:
         return _UNSUPPORTED_PROCESS_LAUNCHERS[exe]
-    if exe in _PYTHON_LAUNCHERS or exe.startswith("python3."):
+    if (
+        exe in _PYTHON_LAUNCHERS
+        or exe in {"node", "npm", "pnpm", "yarn", "bun", "deno"}
+        or exe.startswith("python3.")
+    ):
         return None
 
     has_python_manifest = any(
@@ -1870,7 +1874,12 @@ def _unsupported_non_python_language(
             no_digest = raw_img.split("@", 1)[0]
             no_tag = no_digest.split(":", 1)[0].lower()
             repo_name = no_tag.rsplit("/", 1)[-1]
-            if repo_name.startswith("python") or repo_name == "uv":
+            if repo_name.startswith("python") or repo_name in {
+                "uv",
+                "node",
+                "bun",
+                "deno",
+            }:
                 return None
             normalized_repos.append((no_tag, repo_name))
         for full_path, repo_name in reversed(normalized_repos):
