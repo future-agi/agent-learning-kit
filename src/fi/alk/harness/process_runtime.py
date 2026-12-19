@@ -11054,6 +11054,51 @@ def run_conformance_gate(
 # --- §0.3/§4 rule 1 secrets lifetime (B3, p6-review-r1) ---------------------------------------
 
 
+def _read_job_document(
+    work_directory: Path,
+    *,
+    strict: bool = False,
+    stage: str = "secrets",
+) -> dict[str, Any] | None:
+    """Read ``work_directory/job.json`` in one place.
+
+    Returns ``None`` when ``job.json`` is absent so local and unit-test lanes keep working
+    without a platform job file. When ``job.json`` is unreadable, invalid JSON, or not a JSON
+    object, raises a typed ``ProcessRuntimeError`` if ``strict=True`` and otherwise logs at
+    debug level and returns ``None``.
+    """
+    job_json_path = work_directory / "job.json"
+    if not job_json_path.exists():
+        return None
+    try:
+        raw = json.loads(job_json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ProcessRuntimeError(
+                stage,
+                "spawn_failed",
+                f"{job_json_path}: unreadable or not valid JSON: {exc}",
+                domain=FailureDomain.INFRASTRUCTURE,
+            ) from exc
+        logger.debug("%s: unreadable or not valid JSON; ignoring", job_json_path)
+        return None
+    if not isinstance(raw, dict):
+        if strict:
+            raise ProcessRuntimeError(
+                stage,
+                "spawn_failed",
+                f"{job_json_path}: expected a JSON object, got {type(raw).__name__}",
+                domain=FailureDomain.INFRASTRUCTURE,
+            )
+        logger.debug(
+            "%s: expected a JSON object, got %s; ignoring",
+            job_json_path,
+            type(raw).__name__,
+        )
+        return None
+    return raw
+
+
 def _read_job_id(work_directory: Path) -> str:
     """Return the job identifier used by explicitly declared ``{{JOB_ID}}`` templates.
 
@@ -11062,12 +11107,8 @@ def _read_job_id(work_directory: Path) -> str:
     shared constant, because ``{{JOB_ID}}`` isolates external dispatch namespaces (a LiveKit
     agent name) that other sandboxes on the same project also register in.
     """
-    path = work_directory / "job.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raw = None
-    value = str(raw.get("job_id") or "").strip() if isinstance(raw, dict) else ""
+    raw = _read_job_document(work_directory)
+    value = str(raw.get("job_id") or "").strip() if raw is not None else ""
     return value or f"local-{secrets.token_hex(4)}"
 
 
@@ -11084,11 +11125,8 @@ def _dispatch_identity(job_id: str, attempt_id: str | None) -> str:
 
 def _read_job_metadata(work_directory: Path) -> dict[str, Any]:
     """Read raw ``metadata`` dict from ``work_directory/job.json``, or ``{}`` when absent."""
-    try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
+    raw = _read_job_document(work_directory)
+    if raw is None:
         return {}
     metadata = raw.get("metadata")
     return dict(metadata) if isinstance(metadata, dict) else {}
@@ -11105,14 +11143,8 @@ def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     shape is checked through `HarnessJobMetadata` (job.py); the names and the values are not
     re-checked, the platform already did.
     """
-    try:
-        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    metadata = raw.get("metadata")
-    if not isinstance(metadata, dict):
+    metadata = _read_job_metadata(work_directory)
+    if not metadata:
         return {}
     if "customer_code_environment" not in metadata:
         return {}
@@ -11416,7 +11448,8 @@ def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
     `infrastructure` (a corrupted upload, not a bundle-authoring fault the customer caused).
     """
     job_json_path = work_directory / "job.json"
-    if not job_json_path.exists():
+    raw = _read_job_document(work_directory, strict=True, stage="secrets")
+    if raw is None:
         # A real gap on the hosted path (§0.2 guarantees the file), not a local-lane default to
         # paper over silently — the caller still proceeds (a constructor-supplied `secret_purpose_
         # map`, or the local/test lane, never needs this file at all), but every alias in
@@ -11429,22 +11462,6 @@ def _read_job_secret_purposes(work_directory: Path) -> dict[str, str]:
             job_json_path,
         )
         return {}
-    try:
-        raw = json.loads(job_json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProcessRuntimeError(
-            "secrets",
-            "spawn_failed",
-            f"{job_json_path}: unreadable or not valid JSON: {exc}",
-            domain=FailureDomain.INFRASTRUCTURE,
-        ) from exc
-    if not isinstance(raw, dict):
-        raise ProcessRuntimeError(
-            "secrets",
-            "spawn_failed",
-            f"{job_json_path}: expected a JSON object, got {type(raw).__name__}",
-            domain=FailureDomain.INFRASTRUCTURE,
-        )
     agent = raw.get("agent")
     refs = agent.get("secret_refs") if isinstance(agent, dict) else None
     if not isinstance(refs, dict):

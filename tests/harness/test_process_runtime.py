@@ -15590,3 +15590,58 @@ def test_clone_or_reset_world_in_place_restores_remote_cua_surface(
     assert browser.stops == 1
     assert browser.starts == 2
     assert ctx.browsers[0] is browser
+
+
+def test_read_job_document_unifies_missing_valid_and_malformed_job_json(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fi.alk.harness.process_runtime import (
+        ProcessRuntimeError,
+        _read_customer_code_environment,
+        _read_job_document,
+        _read_job_id,
+        _read_job_metadata,
+        _read_job_secret_purposes,
+    )
+
+    # 1. Missing job.json: local/test lane returns None and keeps defaults working.
+    assert _read_job_document(tmp_path) is None
+    assert _read_job_document(tmp_path, strict=True) is None
+    assert _read_job_metadata(tmp_path) == {}
+    assert _read_customer_code_environment(tmp_path) == {}
+    assert _read_job_id(tmp_path).startswith("local-")
+
+    # 2. Malformed JSON: non-strict logs debug (no warning) & returns None; strict raises typed error.
+    (tmp_path / "job.json").write_text("{not valid json", encoding="utf-8")
+    with caplog.at_level("DEBUG"):
+        assert _read_job_document(tmp_path) is None
+    assert any("job.json" in rec.message and rec.levelname == "DEBUG" for rec in caplog.records)
+    assert not any(rec.levelname == "WARNING" for rec in caplog.records)
+    with pytest.raises(ProcessRuntimeError, match="unreadable or not valid JSON"):
+        _read_job_document(tmp_path, strict=True)
+    with pytest.raises(ProcessRuntimeError, match="unreadable or not valid JSON"):
+        _read_job_secret_purposes(tmp_path)
+
+    # 3. Non-object JSON: non-strict returns None; strict raises typed error.
+    (tmp_path / "job.json").write_text("[]", encoding="utf-8")
+    assert _read_job_document(tmp_path) is None
+    with pytest.raises(ProcessRuntimeError, match="expected a JSON object"):
+        _read_job_document(tmp_path, strict=True)
+
+    # 4. Valid job.json: all readers read consistently from the same document.
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "job_id": "job-42",
+                "metadata": {"customer_code_environment": {"FI_MARK": "1"}},
+                "agent": {"secret_refs": {"OPENAI_API_KEY": {"purpose": "agent_runtime"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc = _read_job_document(tmp_path, strict=True)
+    assert isinstance(doc, dict)
+    assert _read_job_id(tmp_path) == "job-42"
+    assert _read_job_metadata(tmp_path) == {"customer_code_environment": {"FI_MARK": "1"}}
+    assert _read_customer_code_environment(tmp_path) == {"FI_MARK": "1"}
+    assert _read_job_secret_purposes(tmp_path) == {"OPENAI_API_KEY": "agent_runtime"}
