@@ -4083,6 +4083,11 @@ class HostedChatRuntime:
             truth = ""
         if truth:
             final_text = f"{final_text}\n\n{truth}".strip()
+        ending = self._end_turn(message_id, "success")
+        self._failed_turns = self._partial_turns = 0
+        self._last_failure_error = ""
+        journal[message_id] = "completed"
+        self._write_journal(journal)
         if final_text:
             await self.client.emit(
                 "assistant_message",
@@ -4091,11 +4096,6 @@ class HostedChatRuntime:
                 invocation_id=invocation_id,
                 payload={"text": final_text},
             )
-        ending = self._end_turn(message_id, "success")
-        self._failed_turns = self._partial_turns = 0
-        self._last_failure_error = ""
-        journal[message_id] = "completed"
-        self._write_journal(journal)
         checkpoint = await self._checkpoint()
         await self.client.emit(
             "checkpoint_committed",
