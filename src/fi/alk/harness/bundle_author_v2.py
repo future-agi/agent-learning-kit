@@ -8783,7 +8783,10 @@ def _python_required_command_tokens(
     else:
         required = list(process.run_command)
     if required[:2] == ["sh", "-c"] and len(required) == 3:
-        required = shlex.split(required[2])
+        try:
+            required = shlex.split(required[2])
+        except ValueError:
+            required = required[2].split()
     if "ALK_STREAMLIT_COMMAND" in process.environment:
         for token in json.loads(process.environment["ALK_STREAMLIT_COMMAND"]):
             if token not in required:

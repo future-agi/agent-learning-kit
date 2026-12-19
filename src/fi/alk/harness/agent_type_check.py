@@ -1053,7 +1053,20 @@ def code_the_agent_reaches_wide(
         if not _not_the_agent_file(path.name)
     ]
     limit_cut: list[bool] = []
-    walked = sorted(imported_by_agent(root, subfolder, limit_cut=limit_cut))
+    walked = sorted(
+        imported_by_agent(
+            root,
+            subfolder,
+            parse_limit=LARGEST_PARSED_MODULE,
+            parse_budget=ParseBudget(_WALKED_PARSED * 4),
+            script_budget=ParseBudget(_WALKED_SCRIPTS * 4),
+            import_limit=_WALKED_IMPORTS * 4,
+            lookup_limit=_WALKED_LOOKUPS * 4,
+            limit_cut=limit_cut,
+            search_total=_WALKED_SEARCHED * 2,
+            search_file_limit=_LARGEST_UNREAD_SEARCHED,
+        )
+    )
     return [*above, *walked], bool(limit_cut and limit_cut[0])
 
 

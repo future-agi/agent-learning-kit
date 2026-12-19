@@ -917,6 +917,10 @@ def authored_agent_document(
             from .tools import _instrumentation_reader, saved_instrumentation
 
             reader, _ = _instrumentation_reader(source, validated.runtime, built_from)
+            is_compose = bool(
+                getattr(validated.runtime, "compose_file", None)
+                or getattr(validated.runtime, "compose_service", None)
+            )
             if reader != "node":
                 reached, walk_cut = code_the_agent_reaches_wide(source, built_from)
                 rederived = saved_instrumentation(
@@ -924,7 +928,7 @@ def authored_agent_document(
                 )
                 if rederived != "none":
                     contract["instrumentation"] = rederived
-                elif walk_cut:
+                elif walk_cut and not is_compose:
                     logger.warning(
                         "wider instrumentation walk for %s stopped at a limit with no instrumentation found",
                         built_from,
