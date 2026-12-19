@@ -534,15 +534,40 @@ def _compose_referenced_paths(
             for label_path in _env_file_paths(service.get("label_file")):
                 _add_path(label_path, anchor=base_dir)
             extends = service.get("extends")
-            if isinstance(extends, dict) and extends.get("file"):
-                ext_target = _add_path(str(extends["file"]), anchor=file_dir)
-                ext_service = str(extends.get("service") or "").strip() or None
-                if ext_target is not None and ext_target.is_file():
+            if isinstance(extends, str):
+                ext_service = extends.strip() or None
+                if ext_service is not None:
                     refs.extend(
                         _compose_referenced_paths(
-                            ext_target,
+                            compose_resolved,
                             source=source,
                             session=session,
+                            project_dir=project_dir,
+                            service_filter=ext_service,
+                            _visited=visited,
+                        )
+                    )
+            elif isinstance(extends, dict):
+                ext_service = str(extends.get("service") or "").strip() or None
+                if extends.get("file"):
+                    ext_target = _add_path(str(extends["file"]), anchor=file_dir)
+                    if ext_target is not None and ext_target.is_file():
+                        refs.extend(
+                            _compose_referenced_paths(
+                                ext_target,
+                                source=source,
+                                session=session,
+                                service_filter=ext_service,
+                                _visited=visited,
+                            )
+                        )
+                elif ext_service is not None:
+                    refs.extend(
+                        _compose_referenced_paths(
+                            compose_resolved,
+                            source=source,
+                            session=session,
+                            project_dir=project_dir,
                             service_filter=ext_service,
                             _visited=visited,
                         )

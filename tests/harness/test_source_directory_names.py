@@ -811,3 +811,75 @@ def test_export_session_bundle_compose_tags_label_file_extends_service_and_unrea
     )
     with pytest.raises(BundleError, match="bundle_compose_unreadable"):
         export_session_bundle(source, session, name="alpha")
+
+
+def test_bundle_compose_extends_follows_same_file_extends_in_extended_file(
+    tmp_path,
+) -> None:
+    """Same-file extends (string or dict without file) inside an extended compose file is followed."""
+    import json
+
+    from fi.alk.harness.bundle import export_session_bundle
+
+    source = tmp_path / "repo"
+    agent_dir = source / "agents" / "alpha"
+    shared_dir = source / "shared"
+    agent_dir.mkdir(parents=True)
+    shared_dir.mkdir(parents=True)
+
+    (agent_dir / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (shared_dir / "common.env").write_text("COMMON=1\n", encoding="utf-8")
+    (shared_dir / "dict_base.env").write_text("DICT_BASE=1\n", encoding="utf-8")
+    (shared_dir / "unused.env").write_text("UNUSED=1\n", encoding="utf-8")
+
+    (shared_dir / "base.yml").write_text(
+        "services:\n"
+        "  common:\n"
+        "    env_file: ./common.env\n"
+        "  dict_base:\n"
+        "    env_file: ./dict_base.env\n"
+        "  used_str:\n"
+        "    extends: common\n"
+        "  used_dict:\n"
+        "    extends:\n"
+        "      service: dict_base\n"
+        "  unused_svc:\n"
+        "    env_file: ./unused.env\n",
+        encoding="utf-8",
+    )
+    (agent_dir / "compose.yml").write_text(
+        "services:\n"
+        "  agent_a:\n"
+        "    extends:\n"
+        "      file: ../../shared/base.yml\n"
+        "      service: used_str\n"
+        "  agent_b:\n"
+        "    extends:\n"
+        "      file: ../../shared/base.yml\n"
+        "      service: used_dict\n",
+        encoding="utf-8",
+    )
+
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps(
+            {
+                "runtime": {
+                    "workdir": "agents/alpha",
+                    "compose_file": "agents/alpha/compose.yml",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    root, _bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/shared/base.yml").is_file()
+    assert (root / "services/source/shared/common.env").is_file()
+    assert (root / "services/source/shared/dict_base.env").is_file()
+    assert not (root / "services/source/shared/unused.env").exists()
