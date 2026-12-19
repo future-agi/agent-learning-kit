@@ -1637,3 +1637,57 @@ def test_detect_script_instrumentation_returns_unknown_when_file_cap_leaves_code
         },
     )
     assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
+
+
+def test_node_instrumentation_counts_workspace_root_only_when_in_build_context(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path, files)
+
+    # Native / full-repository build context includes workspace root -> hoisted package counts.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="."
+        )
+        == "traceai"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context=repo
+        )
+        == "traceai"
+    )
+
+    # Component-scoped generated build context excludes workspace root -> hoisted package does not count.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+
+    # Build context escaping the repository fails closed.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="../outside"
+        )
+        == "none"
+    )

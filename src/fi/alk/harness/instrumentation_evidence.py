@@ -165,14 +165,42 @@ def detect_instrumentation(
     return "opentelemetry"
 
 
-def detect_node_instrumentation(source_root: Path, workdir: str) -> str:
+def _resolve_build_context(root: Path, build_context: Path | str | None) -> Path | None:
+    if build_context is None:
+        return root
+    if isinstance(build_context, Path):
+        candidate = (
+            build_context.resolve()
+            if build_context.is_absolute()
+            else (root / build_context).resolve()
+        )
+    else:
+        text = build_context.strip()
+        if not text:
+            return root
+        raw = Path(text)
+        candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+    if not candidate.is_relative_to(root):
+        return None
+    return candidate
+
+
+def detect_node_instrumentation(
+    source_root: Path,
+    workdir: str,
+    *,
+    build_context: Path | str | None = None,
+) -> str:
     """How a Node or Bun agent is traced, whatever other files its folder holds: from its package,
     the nearest package.json at ``runtime.workdir`` or above it, and from the workspace root just
-    above that package when the root's ``workspaces`` names it, since a workspace hoists its
-    members' packages. A manifest above that names no such member is another project's. Nothing
-    above the repository is read.
+    above that package when the root's ``workspaces`` names it AND the workspace root is within
+    ``build_context`` (defaults to ``source_root``). A manifest above that names no such member
+    is another project's. Nothing above the repository is read.
     """
     root = source_root.resolve()
+    context_root = _resolve_build_context(root, build_context)
+    if context_root is None:
+        return "none"
     folder = (root / (workdir.strip() or ".")).resolve()
     if not folder.is_relative_to(root):
         return "none"
@@ -191,7 +219,7 @@ def detect_node_instrumentation(source_root: Path, workdir: str) -> str:
          if candidate.is_relative_to(root) and _manifest_exists(candidate)),
         None,
     )
-    if above is not None:
+    if above is not None and above.is_relative_to(context_root):
         workspace, above_unread = _read_package_manifest(above / _PACKAGE_JSON)
         unread = unread or above_unread
         if names_workspace_member(workspace, package.relative_to(above).as_posix()):
@@ -322,15 +350,21 @@ def _read_regular_bytes(path: str, limit: int) -> bytes | None:
 
 
 def detect_script_instrumentation(
-    source_root: Path | None, subfolder: str | None = ""
+    source_root: Path | None,
+    subfolder: str | None = "",
+    *,
+    build_context: Path | str | None = None,
 ) -> str:
-    """How a JS/TS agent is traced: from its package.json (with workspace hoisting) and
-    non-side static/dynamic `import()` / `require()` specifiers under ``subfolder``."""
+    """How a JS/TS agent is traced: from its package.json (with workspace hoisting when
+    ``build_context`` contains the workspace root) and non-side static/dynamic `import()` /
+    `require()` specifiers under ``subfolder``."""
     if source_root is None:
         return "none"
     root = source_root.resolve()
     workdir = (subfolder or "").strip()
-    manifest_answer = detect_node_instrumentation(root, workdir or ".")
+    manifest_answer = detect_node_instrumentation(
+        root, workdir or ".", build_context=build_context
+    )
     if manifest_answer == "traceai":
         return "traceai"
     folder = (root / (workdir or ".")).resolve()
