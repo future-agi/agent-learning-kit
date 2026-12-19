@@ -307,3 +307,64 @@ def test_a_nested_package_named_like_alk_output_is_uploaded_and_fingerprinted(tm
     before = source_fingerprint(tmp_path)
     module.write_text('VALUE = 2\n')
     assert source_fingerprint(tmp_path) != before
+
+
+def test_export_session_bundle_scopes_copy_to_job_subfolder(tmp_path):
+    import json
+
+    repo = tmp_path / "monorepo"
+    agent_dir = repo / "agents" / "social-post"
+    other_dir = repo / "other-project"
+    agent_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # Unrelated sibling project contains a secret-shaped token that would block sealing if copied.
+    (other_dir / "test_fixture.py").write_text(
+        'TOKEN = "ghp_' + "A" * 36 + '"\n',
+        encoding="utf-8",
+    )
+
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "job.json").write_text(
+        json.dumps(
+            {
+                "source": {
+                    "repository": "org/monorepo",
+                    "subfolder": "agents/social-post",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bundle_dir, bundle = export_session_bundle(repo, session, name="social-post")
+    assert (
+        bundle_dir / "services" / "source" / "agents" / "social-post" / "app.py"
+    ).is_file()
+    assert not (bundle_dir / "services" / "source" / "other-project").exists()
+    assert (
+        "services/source/agents/social-post/app.py" in bundle.provenance.adopted_files
+    )
+    assert all(
+        not p.startswith("services/source/other-project/")
+        for p in bundle.provenance.adopted_files
+    )
+
+
+def test_export_session_bundle_explicit_subfolder_argument(tmp_path):
+    repo = tmp_path / "monorepo"
+    (repo / "agents" / "alpha").mkdir(parents=True)
+    (repo / "agents" / "beta").mkdir(parents=True)
+    (repo / "agents" / "alpha" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "agents" / "beta" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    session = tmp_path / "session"
+    session.mkdir()
+
+    bundle_dir, _ = export_session_bundle(
+        repo, session, name="alpha", subfolder="agents/alpha"
+    )
+    assert (
+        bundle_dir / "services" / "source" / "agents" / "alpha" / "main.py"
+    ).is_file()
+    assert not (bundle_dir / "services" / "source" / "agents" / "beta").exists()

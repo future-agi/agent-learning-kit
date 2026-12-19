@@ -368,11 +368,93 @@ def _portable_managed_compose(
     return document
 
 
+def _resolve_bundle_subfolder(
+    source: Path,
+    session: Path,
+    subfolder: str | Path | None,
+) -> Path | None:
+    raw: str | Path | None = subfolder
+    if raw is None:
+        job_path = session / "job.json"
+        if job_path.is_file():
+            try:
+                saved_job = json.loads(job_path.read_text(encoding="utf-8"))
+                saved_source = saved_job.get("source") or {}
+                raw = saved_source.get("subfolder")
+            except (OSError, json.JSONDecodeError, AttributeError):
+                raw = None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text == ".":
+        return None
+    candidate = (source / text).resolve()
+    if not candidate.is_relative_to(source) or not candidate.is_dir():
+        raise BundleError(f"bundle_subfolder_invalid: {text}")
+    return None if candidate == source else candidate
+
+
+def _bundle_source_roots(
+    source: Path,
+    subfolder_path: Path | None,
+    provisioned: Any,
+    compose: Path | None,
+) -> list[Path]:
+    if subfolder_path is None:
+        return [source]
+    roots: list[Path] = [subfolder_path]
+    if compose is not None:
+        resolved_compose = compose.resolve()
+        if resolved_compose.is_relative_to(source) and resolved_compose.exists():
+            roots.append(resolved_compose)
+    plan = getattr(provisioned, "generated_runtime_plan", None) if provisioned else None
+    if isinstance(plan, dict):
+        for key in (
+            "working_directory",
+            "build_context",
+            "context",
+            "requirements_file",
+            "lockfile",
+        ):
+            val = plan.get(key)
+            if isinstance(val, str) and val.strip():
+                cand = (source / val.strip()).resolve()
+                if cand.is_relative_to(source) and cand.exists():
+                    roots.append(cand)
+        extras = plan.get("extra_paths")
+        if isinstance(extras, list):
+            for item in extras:
+                if isinstance(item, str) and item.strip():
+                    cand = (source / item.strip()).resolve()
+                    if cand.is_relative_to(source) and cand.exists():
+                        roots.append(cand)
+    return roots
+
+
+def _iter_source_paths(source: Path, roots: list[Path]) -> list[Path]:
+    seen: set[Path] = set()
+    collected: list[Path] = []
+    for root in roots:
+        if root == source:
+            candidates = list(source.rglob("*"))
+        elif root.is_file():
+            candidates = [root]
+        else:
+            candidates = [root, *root.rglob("*")]
+        for path in candidates:
+            if path not in seen:
+                seen.add(path)
+                collected.append(path)
+    collected.sort()
+    return collected
+
+
 def export_session_bundle(
     source: str | Path,
     session: str | Path,
     *,
     name: str,
+    subfolder: str | Path | None = None,
 ) -> tuple[Path, EnvironmentBundle]:
     """Export the environment discovered/generated for a harness session.
 
@@ -410,7 +492,15 @@ def export_session_bundle(
     adopted: list[str] = []
     generated: list[str] = []
     try:
-        for path in sorted(source.rglob("*")):
+        subfolder_path = _resolve_bundle_subfolder(source, session, subfolder)
+        provisioned = ProvisionedEnvironment.load(session)
+        compose = compose_file(subfolder_path or source)
+        if compose is None and subfolder_path is not None:
+            compose = compose_file(source)
+        if compose is None and provisioned and provisioned.compose_file:
+            compose = Path(provisioned.compose_file)
+        source_roots = _bundle_source_roots(source, subfolder_path, provisioned, compose)
+        for path in _iter_source_paths(source, source_roots):
             if session.is_relative_to(source) and path.is_relative_to(session):
                 continue
             relative = path.relative_to(source)
@@ -448,7 +538,6 @@ def export_session_bundle(
             shutil.copy2(origin, target)
             generated.append(artifact)
 
-        provisioned = ProvisionedEnvironment.load(session)
         generated_context = (
             _copy_generated_runtime_context(session, staging, generated)
             if provisioned and provisioned.generated_runtime_plan
@@ -482,9 +571,6 @@ def export_session_bundle(
                         "path": str(endpoint.get("readiness_path") or "") or None,
                     }
                 )
-        compose = compose_file(source)
-        if compose is None and provisioned and provisioned.compose_file:
-            compose = Path(provisioned.compose_file)
         if compose is None:
             runtime = BundleRuntime(kind=RuntimeKind.EXTERNAL)
         else:
@@ -535,7 +621,9 @@ def export_session_bundle(
                 "source_kind": "repository",
                 "repository": repository,
                 "commit": commit,
-                "source_digest": source_fingerprint(source, exclude=session),
+                "source_digest": source_fingerprint(
+                    subfolder_path or source, exclude=session
+                ),
                 "adopted_files": adopted,
                 "generated_files": generated,
             },
