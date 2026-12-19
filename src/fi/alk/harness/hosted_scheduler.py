@@ -938,8 +938,11 @@ _NOT_RUN_AGAIN = frozenset(
         "text_rehearsal_unsupported_transport",
         "text_rehearsal_call_actors_unsupported",
         "vapi_target_id_unavailable",
+        "target_billing_refused",
+        "target_auth_failed",
     }
 )
+_ABORT_RUN_FAILURE_CODES = frozenset({"target_billing_refused"})
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
 # fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
@@ -3692,6 +3695,12 @@ class HostedScheduler:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("visual artifact upload failed: %s", exc)
             await self._emit(self._outbound.receipt(outcome), what="receipt")
+            if (
+                outcome.failure is not None
+                and outcome.failure.code in _ABORT_RUN_FAILURE_CODES
+                and abort_holder[0] is None
+            ):
+                abort_holder[0] = outcome.failure
             return outcome
         finally:
             try:

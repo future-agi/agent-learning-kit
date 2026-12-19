@@ -6132,15 +6132,57 @@ def _has_natural_terminal_exchange(
     return False
 
 
+_BILLING_REFUSAL_PHRASES = (
+    "wallet balance",
+    "purchase more credits",
+    "insufficient credits",
+    "insufficient balance",
+    "account frozen",
+    "payment required",
+    "billing limit",
+)
+
+
 def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
     """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
     as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    has_provider_reason = hasattr(exc, "provider_message")
+    status = getattr(exc, "status", None)
+    provider_message = str(getattr(exc, "provider_message", "") or "").strip()
+    retryable = bool(getattr(exc, "retryable", False))
+    code = "web_bridge_start_failed"
+    if (
+        has_provider_reason
+        and isinstance(status, int)
+        and 400 <= status < 500
+        and status != 429
+        and not retryable
+    ):
+        if status in (401, 403):
+            code = "target_auth_failed"
+        elif status == 402 or (
+            status == 400
+            and provider_message
+            and any(
+                phrase in provider_message.lower()
+                for phrase in _BILLING_REFUSAL_PHRASES
+            )
+        ):
+            code = "target_billing_refused"
+    if has_provider_reason and provider_message and isinstance(status, int):
+        message = f"Provider refused the call (HTTP {status}): {provider_message}"
+    elif has_provider_reason and provider_message:
+        message = f"Provider refused the call: {provider_message}"
+    elif has_provider_reason and isinstance(status, int):
+        message = f"Failed to start the provider web bridge (HTTP {status})"
+    else:
+        message = "Failed to start the provider web bridge"
     return _failure_outcome(
         TestCaseStatus.FAILED,
         FailureStage.PREPARING,
-        "web_bridge_start_failed",
-        "Failed to start the provider web bridge",
-        retryable=bool(getattr(exc, "retryable", False)),
+        code,
+        message,
+        retryable=retryable,
         details=_safe_provider_error_details(exc, operation="web_bridge_start"),
     )
 

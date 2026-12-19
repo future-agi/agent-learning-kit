@@ -649,7 +649,12 @@ def _call_ending_facts(case: Any) -> list[str]:
         stalled = _stall_attribution(case.result.messages if case.result is not None else [])
         facts.append(f"the conversation had also stalled ({stalled[0]}: {stalled[1]})" if stalled else
                      "the conversation had also stalled")
-    if metadata.get("cleanup_status") == "failed":
+    failed_before_start = (
+        case.failure is not None
+        and getattr(getattr(case.failure, "stage", None), "value", None) == "preparing"
+        and not (case.result.messages if case.result is not None else ())
+    )
+    if metadata.get("cleanup_status") == "failed" and not failed_before_start:
         steps = [str(one) for one in metadata.get("cleanup_errors") or [] if one]
         facts.append("call teardown failed at " + (", ".join(steps[:5]) if steps else "an unrecorded step"))
     return facts
@@ -7788,6 +7793,16 @@ class CallRunnerImpl:
                     _with_egress_note(reason),
                     partial=base,
                     code=code,
+                    blocked_egress_notes=detection.note_hosts,
+                )
+            if (
+                case.failure is not None
+                and case.failure.code in {"target_billing_refused", "target_auth_failed"}
+            ):
+                raise CallAborted(
+                    _with_egress_note(reason),
+                    partial=None,
+                    code=case.failure.code,
                     blocked_egress_notes=detection.note_hosts,
                 )
             if (

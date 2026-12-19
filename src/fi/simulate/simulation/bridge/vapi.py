@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncIterator
 
 import aiohttp
@@ -13,6 +14,67 @@ from fi.simulate.simulation.bridge.connector import ConnectorConfig, ProviderCon
 
 logger = logging.getLogger(__name__)
 VAPI_SAMPLE_RATE = 16000
+_MAX_PROVIDER_MESSAGE_CHARS = 240
+_CREDENTIAL_FRAGMENT_RE = re.compile(
+    r"(?i)(?:(?:bearer|basic)\s+[a-z0-9._\-+/=]+"
+    r"|(?:api[\s_-]?key|token|secret)\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+))"
+)
+
+
+class VapiWebCallError(RuntimeError):
+    def __init__(
+        self,
+        code: str,
+        status: int | None = None,
+        *,
+        provider_message: str | None = None,
+        transient: bool = False,
+    ) -> None:
+        detail = code if status is None else f"{code}:{status}"
+        if provider_message:
+            detail = f"{detail} ({provider_message})"
+        super().__init__(detail)
+        self.code = code
+        self.status = status
+        self.provider_message = provider_message
+        self.transient = transient
+
+    @property
+    def retryable(self) -> bool:
+        if self.status is not None:
+            return self.status == 429 or self.status >= 500
+        return self.transient or self.code.endswith("_timeout")
+
+
+def _extract_vapi_error_message(raw_body: str) -> str | None:
+    text = raw_body.strip()
+    if not text:
+        return None
+    extracted: str | None = None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in ("message", "error", "detail"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                extracted = val.strip()
+                break
+            if isinstance(val, list):
+                joined = "; ".join(str(item).strip() for item in val if str(item).strip())
+                if joined:
+                    extracted = joined
+                    break
+    elif not text.lstrip().startswith("<"):
+        extracted = text
+    if not extracted:
+        return None
+    compact = " ".join(extracted.split())
+    compact = _CREDENTIAL_FRAGMENT_RE.sub("[REDACTED]", compact)
+    if len(compact) > _MAX_PROVIDER_MESSAGE_CHARS:
+        return compact[: _MAX_PROVIDER_MESSAGE_CHARS - 3].rstrip() + "..."
+    return compact
 
 
 class VapiWebSocketConnector(ProviderConnector):
@@ -95,8 +157,15 @@ class VapiWebSocketConnector(ProviderConnector):
                 json=payload,
             ) as response:
                 if response.status != 201:
-                    raise RuntimeError(
-                        f"vapi_websocket_call_create_failed:{response.status}"
+                    raw_body = ""
+                    try:
+                        raw_body = await response.text()
+                    except Exception:  # noqa: BLE001 - preserve status even if body read fails
+                        raw_body = ""
+                    raise VapiWebCallError(
+                        "vapi_websocket_call_create_failed",
+                        status=response.status,
+                        provider_message=_extract_vapi_error_message(raw_body),
                     )
                 payload = await response.json()
             call_id = payload.get("id") if isinstance(payload, dict) else None
