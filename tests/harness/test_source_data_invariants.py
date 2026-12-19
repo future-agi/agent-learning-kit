@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -273,6 +274,21 @@ def test_all_failing_relationships_are_reported_in_one_repair_set():
         asyncio.run(subject.check_invariants(world, [declaration(), second]))
     assert "aliases resolve to source records" in str(failed.value)
     assert "every alias has a corresponding label" in str(failed.value)
+
+
+def test_invariant_timeout_reports_the_check_name_and_sql(monkeypatch):
+    def slow_query(sql):
+        time.sleep(0.05)
+        return []
+
+    monkeypatch.setattr(subject, "_CHECK_TIMEOUT_SECONDS", 0.001)
+    check = {**declaration(), "name": "slow"}
+    with pytest.raises(ValueError) as failed:
+        asyncio.run(subject.check_invariants(SimpleNamespace(query=slow_query), [check]))
+
+    message = str(failed.value)
+    assert "'slow' timed out" in message
+    assert check["violations_sql"] in message
 
 
 def test_validation_queries_cannot_change_the_database():
@@ -642,6 +658,31 @@ def test_postgres_invariant_sql_runs_on_a_sqlite_world_with_json_arrays():
         )
 
 
+@pytest.mark.parametrize("pg_type", ["numeric", "decimal", "float", "real", "DOUBLE PRECISION"])
+def test_sqlite_numeric_cast_preserves_fractional_division(pg_type):
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            "CREATE TABLE orders (id INTEGER, paid_cents INTEGER, total_cents INTEGER);"
+            "INSERT INTO orders VALUES (1, 60, 100);"
+        )
+        sql = f"SELECT id FROM orders WHERE paid_cents::{pg_type} / total_cents < 0.5"
+        assert connection.execute(subject.sqlite_dialect(sql)).fetchall() == []
+    finally:
+        connection.close()
+
+
+def test_sqlite_leaves_unsupported_casts_for_the_database_to_refuse():
+    connection = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(subject.sqlite_dialect("SELECT 1::interval"))
+        sql = '''SELECT 'x::numeric' AS "value::numeric"'''
+        assert subject.sqlite_dialect(sql) == sql
+    finally:
+        connection.close()
+
+
 SEED = """INSERT INTO market_config (market, cash_supported, currency, surge_multiplier, available_products) VALUES
   ('US-SF',  FALSE, 'USD', 1.00, ARRAY['uberx','comfort','uberxl','black','wav']),
   ('US-NYC', FALSE, 'USD', 1.35, ARRAY['uberx','comfort','uberxl','black']),
@@ -831,3 +872,115 @@ def test_authoring_drops_a_recorded_universal_check_only_the_seed_violates(
     assert json.loads((out / subject.ARTIFACT).read_text())["checks"] == checks
     asyncio.run(subject.check_invariants(world, checks))
     asyncio.run(subject.check_invariants(world, checks, scenario_key="book-sf"))
+
+
+def test_remote_cua_surface_with_business_tables_records_not_applicable_without_llm(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "authoring"
+    out.mkdir()
+    contract = out / "contract.json"
+    contract.write_text(
+        json.dumps(
+            {
+                "agent": "cua_agent",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(
+        state=lambda: {
+            "orders": [{"id": "ord-1", "customer_name": "Maya Lin"}],
+            "tickets": [{"id": "tkt-1", "status": "open"}],
+        }
+    )
+
+    async def _forbid_review(*_a, **_k):
+        raise AssertionError("review_missing must not run for source-less remote CUA")
+
+    monkeypatch.setattr(subject, "review_missing", _forbid_review)
+
+    assert (
+        asyncio.run(
+            subject.author_invariants(source, out, world, remote_surface="browser")
+        )
+        == []
+    )
+    review = json.loads((out / subject.ARTIFACT).read_text(encoding="utf-8"))
+    assert review["status"] == "not_applicable"
+    assert "cua_endpoint" in review["reason"]
+    assert "(browser)" in review["reason"]
+    assert review["checks"] == []
+    assert review["source_sha256"] == {}
+    assert review["contract_sha256"]
+
+    # Certify-only reuse succeeds cleanly when unchanged.
+    assert (
+        asyncio.run(
+            subject.author_invariants(
+                source,
+                out,
+                world,
+                reuse_only=True,
+                remote_surface="browser",
+            )
+        )
+        == []
+    )
+
+    # Contract mutation is still caught on reuse.
+    contract.write_text(
+        json.dumps(
+            {
+                "agent": "cua_agent_v2",
+                "modality": "chat",
+                "environment_needs": ["browser"],
+                "tools": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="changed"):
+        asyncio.run(
+            subject.author_invariants(
+                source,
+                out,
+                world,
+                reuse_only=True,
+                remote_surface="browser",
+            )
+        )
+
+
+def test_local_empty_source_with_business_tables_does_not_skip_invariant_review(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "authoring"
+    out.mkdir()
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "local-cua", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    world = SimpleNamespace(
+        state=lambda: {"orders": [{"id": "ord-1"}]},
+    )
+
+    called = False
+
+    async def _fake_review(*_a, **_k):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(subject, "review_missing", _fake_review)
+    with pytest.raises(ValueError, match="declared no executable check"):
+        asyncio.run(subject.author_invariants(source, out, world))
+    assert called is True
+

@@ -13,6 +13,12 @@ packages were installed in the same Python environment.
 Starting with this deprecation release (`1.2.0`), `ai-evaluation` ships **zero `fi/` files**
 and delegates directly to namespace-isolated `agent-learning-kit (>=0.3.9)`.
 
+The `fi` command that `ai-evaluation <= 1.1.0` installed crashed on every call
+(`ModuleNotFoundError: No module named 'fi.cli.output'`). This release replaces it with a
+retirement notice: `fi`, `fi --help` and `fi --version` print the migration steps and exit 0, and
+any other `fi` command prints them and exits 1. After the migration below, the evaluation CLI runs
+as `python -m fi.cli.main`.
+
 ## Migrate to `agent-learning-kit`
 
 `ai-evaluation <= 1.1.0` lists the same `fi/` files as `agent-learning-kit` (`fi/evals/`, `fi/cli/`, ...)

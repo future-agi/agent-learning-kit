@@ -257,7 +257,9 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
     # The launch-time fallback authoring command runs before hosted_entrypoint consumes this
     # control-plane channel. Read only the allowlisted platform-owned authoring values and leave
     # the file for hosted_entrypoint to consume and delete. Never copy customer target credentials
-    # here.
+    # here. ALK_AUTHORING_GATEWAY_API_KEY is deliberately not read from this file: the platform
+    # keeps it out of simulator-secrets.json (the run phase reads that file) and exports it as
+    # environment to the authoring steps only. Environment is its one channel.
     try:
         raw_gateway_values = _load_values(_SIMULATOR_SECRETS_PATH)
     except (OSError, ValueError):

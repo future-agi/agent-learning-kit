@@ -1,0 +1,149 @@
+[
+  {
+    "name": "refusal_402_top_level_code_kept",
+    "kind": "refusal",
+    "status": 402,
+    "body": {"status": false, "result": "Credit balance is zero", "error_code": "INSUFFICIENT_CREDITS"},
+    "expected_error_code": "INSUFFICIENT_CREDITS"
+  },
+  {
+    "name": "refusal_422_top_level_code_kept",
+    "kind": "refusal",
+    "status": 422,
+    "body": {"status": false, "result": "Inputs are invalid", "error_code": "INVALID_INPUT"},
+    "expected_error_code": "INVALID_INPUT"
+  },
+  {
+    "name": "refusal_403_code_ignored",
+    "kind": "refusal",
+    "status": 403,
+    "body": {"status": false, "result": "Forbidden", "error_code": "FORBIDDEN"},
+    "expected_error_code": null
+  },
+  {
+    "name": "refusal_503_code_ignored",
+    "kind": "refusal",
+    "status": 503,
+    "body": {"status": false, "result": "Service unavailable", "error_code": "SERVICE_UNAVAILABLE"},
+    "expected_error_code": null
+  },
+  {
+    "name": "refusal_408_code_ignored",
+    "kind": "refusal",
+    "status": 408,
+    "body": {"status": false, "result": "Request timeout", "error_code": "REQUEST_TIMEOUT"},
+    "expected_error_code": null
+  },
+  {
+    "name": "refusal_400_top_level_code_kept",
+    "kind": "refusal",
+    "status": 400,
+    "body": {"status": false, "message": "refused", "error_code": "CODE_400"},
+    "expected_error_code": "CODE_400"
+  },
+  {
+    "name": "refusal_401_top_level_code_kept",
+    "kind": "refusal",
+    "status": 401,
+    "body": {"status": false, "message": "refused", "error_code": "CODE_401"},
+    "expected_error_code": "CODE_401"
+  },
+  {
+    "name": "refusal_404_top_level_code_kept",
+    "kind": "refusal",
+    "status": 404,
+    "body": {"status": false, "message": "refused", "error_code": "CODE_404"},
+    "expected_error_code": "CODE_404"
+  },
+  {
+    "name": "refusal_409_top_level_code_kept",
+    "kind": "refusal",
+    "status": 409,
+    "body": {"status": false, "message": "refused", "error_code": "CODE_409"},
+    "expected_error_code": "CODE_409"
+  },
+  {
+    "name": "refusal_429_top_level_code_kept",
+    "kind": "refusal",
+    "status": 429,
+    "body": {"status": false, "message": "refused", "error_code": "CODE_429"},
+    "expected_error_code": "CODE_429"
+  },
+  {
+    "name": "refusal_500_code_ignored",
+    "kind": "refusal",
+    "status": 500,
+    "body": {"status": false, "message": "boom", "error_code": "INTERNAL"},
+    "expected_error_code": null
+  },
+  {
+    "name": "refusal_402_code_under_result_ignored",
+    "kind": "refusal",
+    "status": 402,
+    "body": {"status": false, "result": {"error_code": "INSUFFICIENT_CREDITS"}},
+    "expected_error_code": null
+  },
+  {
+    "name": "refusal_402_code_nested_in_denial_ignored",
+    "kind": "refusal",
+    "status": 402,
+    "body": {"status": false, "result": "Quota exhausted", "denial": {"code": "FREE_TIER_LIMIT", "error_code": "INSUFFICIENT_CREDITS"}},
+    "expected_error_code": null
+  },
+  {
+    "name": "polled_failed_record_code_kept",
+    "kind": "polled_failed",
+    "status": 200,
+    "body": {"status": true, "result": {"eval_status": "failed", "result": {"name": "factual_accuracy", "output_type": "score", "value": null, "error_code": "JUDGE_ERROR"}}},
+    "expected_error_code": "JUDGE_ERROR"
+  },
+  {
+    "name": "polled_failed_empty_code_ignored",
+    "kind": "polled_failed",
+    "status": 200,
+    "body": {"status": true, "result": {"eval_status": "failed", "result": {"name": "factual_accuracy", "output_type": "score", "value": null, "error_code": ""}}},
+    "expected_error_code": null
+  },
+  {
+    "name": "blocking_failed_row_code_kept",
+    "kind": "blocking_row",
+    "status": 200,
+    "body": {"status": true, "result": [{"evaluations": [{"name": "factual_accuracy", "output_type": "score", "value": 0.2, "failure": true, "error_code": "JUDGE_ERROR"}]}]},
+    "expected_error_code": "JUDGE_ERROR"
+  },
+  {
+    "name": "batch_denial_429_top_level_code_kept",
+    "kind": "batch_denial",
+    "status": 429,
+    "body": {"status": false, "result": "Too many evaluations", "error_code": "RATE_LIMITED"},
+    "expected_error_code": "RATE_LIMITED"
+  },
+  {
+    "name": "ok_200_status_false_code_ignored",
+    "kind": "refusal_200",
+    "status": 200,
+    "body": {"status": false, "result": "Credit balance is zero", "error_code": "INSUFFICIENT_CREDITS"},
+    "expected_error_code": null
+  },
+  {
+    "name": "async_ack_refused_entry_code_kept",
+    "kind": "ack_refused",
+    "status": 200,
+    "body": {"status": true, "result": [{"evaluations": [{"name": "factual_accuracy", "failure": true, "error_code": "SUBMIT_REJECTED"}]}]},
+    "expected_error_code": "SUBMIT_REJECTED"
+  },
+  {
+    "name": "async_ack_unmarked_idless_entry_code_kept",
+    "kind": "ack_refused",
+    "status": 200,
+    "body": {"status": true, "result": [{"evaluations": [{"name": "factual_accuracy", "error_code": "SUBMIT_REJECTED"}]}]},
+    "expected_error_code": "SUBMIT_REJECTED"
+  },
+  {
+    "name": "async_ack_blank_eval_id_code_kept",
+    "kind": "ack_refused",
+    "status": 200,
+    "body": {"status": true, "result": [{"evaluations": [{"name": "factual_accuracy", "eval_id": "   ", "error_code": "SUBMIT_REJECTED"}]}]},
+    "expected_error_code": "SUBMIT_REJECTED"
+  }
+]

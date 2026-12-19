@@ -828,6 +828,7 @@ class AuthoredOutcome:
     ok: bool
     said: str = ""
     broken: bool = False
+    unmeasured: str = ""
 
 
 _ID_NOISE = re.compile(r"[\s\-_.:/#]")
@@ -870,11 +871,11 @@ def _digit_splits(value: str) -> set[int]:
     return splits
 
 
-# A number as text: an optional sign, a currency (a symbol, a code or a word, before or after), thousands commas, a
-# fraction. A leading zero (`007`) is an identifier's, never a number's.
+# A leading zero (`007`) is an identifier's, never a bare number's.
 _NUMBER_TEXT = re.compile(
-    r"^(?P<sign>[-+]?)(?P<before>US\$|[$€£₹]|[A-Za-z]{3}(?=\s?\d))?\s?"
-    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?)\s?(?P<after>[A-Za-z]+\.?)?$"
+    r"(?P<sign>[-+]?)(?:(?P<before>US\$|[$€£₹]|[A-Za-z]{3})(?P<currency_sign>[-+]?))?\s*"
+    r"(?P<digits>(?:0|[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)(?:\.\d+)?|\.\d+)"
+    r"\s*(?P<after>%|[A-Za-z]+\.?)?"
 )
 # A currency symbol and the ISO 4217 code it stands for; any other currency is written as its code.
 _CURRENCIES = {"$": "USD", "us$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
@@ -889,27 +890,31 @@ _CURRENCY_CODES = frozenset(
 )
 
 
-def _number(value: Any) -> tuple[str, decimal.Decimal] | None:
-    """A number and the currency it is written in ("" for none), by symbol or ISO code: `$89` and `89 USD` are one
-    currency. A word after the number (`89 dollars`, `89 items`) makes it something other than an amount."""
+@dataclass(frozen=True)
+class _Amount:
+    value: decimal.Decimal
+    currency: str = ""
+    unit: str = ""
+
+
+def _number(value: Any) -> _Amount | None:
+    """Read a quantity with a normalized unit and an ISO currency code."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float, decimal.Decimal)):
-        return "", decimal.Decimal(str(value))
-    found = _NUMBER_TEXT.match(value.strip()) if isinstance(value, str) else None
-    if not found or (found["before"] and found["after"]):
+        return _Amount(decimal.Decimal(str(value)))
+    found = _NUMBER_TEXT.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not found or (found["sign"] and found["currency_sign"]):
         return None
-    marker = found["before"] or found["after"] or ""
+    sign = found["sign"] or found["currency_sign"] or ""
+    marker, unit = found["before"] or "", found["after"] or ""
+    if not marker and unit.upper() in _CURRENCY_CODES:
+        marker, unit = unit, ""
+    unit = unit.rstrip(".").casefold()
     currency = _CURRENCIES.get(marker.casefold(), marker.upper())
     if currency and currency not in _CURRENCY_CODES:
         return None
-    return currency, decimal.Decimal(found["sign"] + found["digits"].replace(",", ""))
-
-
-def _same_amount(mine: tuple[str, decimal.Decimal], theirs: tuple[str, decimal.Decimal]) -> bool:
-    """One amount: the same number, and never two different currencies. A bare number matches an amount in one
-    currency, since the world often holds the number and the person says the currency."""
-    return mine[1] == theirs[1] and (not mine[0] or not theirs[0] or mine[0] == theirs[0])
+    return _Amount(decimal.Decimal(sign + found["digits"].replace(",", "")), currency, unit)
 
 
 def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None:
@@ -926,10 +931,10 @@ def _iso(value: Any) -> datetime.date | datetime.time | datetime.datetime | None
 
 def same_value(first: Any, second: Any) -> bool:
     """Whether two values are the same value however they were written: a number by its value (`89`, `89.0`,
-    `"$89.00"`, `"89 USD"`; two different currencies never match), an ISO 8601 date or time by its value
-    (`14:00` and `14:00:00`), and any other text as `same_id` reads it (case and separators ignored). A date said in
-    words is compared as text: write the reference in the form the world holds. Lists and objects compare item by
-    item.
+    `"$89.00"`, `"89 USD"`; two different currencies never match), a quantity by its number and unit (`2.50%` and
+    `2.5%`), an ISO 8601 date or time by its value (`14:00` and `14:00:00`), and any other text as `same_id`
+    reads it (case and separators ignored). A date said in words is compared as text: write the reference in the
+    form the world holds. Lists and objects compare item by item.
 
     It never makes two different values the same: another number, moment or id is still different."""
     if first is None or second is None:
@@ -950,16 +955,23 @@ def same_value(first: Any, second: Any) -> bool:
             and len(first) == len(second)
             and all(same_value(one, two) for one, two in zip(first, second))
         )
-    amounts = _number(first), _number(second)
-    if amounts[0] is not None and amounts[1] is not None:
-        return _same_amount(*amounts)
+    mine, theirs = _number(first), _number(second)
+    if mine is not None and theirs is not None and not (mine.unit or theirs.unit):
+        # A bare number may match a currency amount.
+        return mine.value == theirs.value and (
+            not mine.currency or not theirs.currency or mine.currency == theirs.currency
+        )
     moments = _iso(first), _iso(second)
     if moments[0] is not None and moments[1] is not None:
         return moments[0] == moments[1]
+    if mine is not None and theirs is not None:
+        return mine == theirs
     return same_id(first, second)
 
 
 def _with(call: Any, arguments: Mapping[str, Any]) -> bool:
+    if not arguments:
+        return True
     given = getattr(call, "arguments", None) or {}
     return all(same_value(given.get(field), value) for field, value in arguments.items())
 
@@ -1101,6 +1113,70 @@ def committed_writes(world: Any) -> list[dict[str, Any]]:
 
 
 # What a check is given wherever it runs: these read only the values and calls they are handed.
+# The two ways livekit_tool_trace_bootstrap marks a value in a bounded record.
+_CUT_NOTE = re.compile(r" \[cut from [0-9]+ characters\]")
+_UNENCODABLE = "the tracer could not encode this value"
+TRUNCATED_EVIDENCE = (
+    "the tool trace did not capture the complete field read by this check"
+)
+
+
+class TruncatedEvidence(Exception):
+    """A check read a value for which the tracer recorded only a placeholder."""
+
+
+def _contains_cut(value: Any) -> bool:
+    if isinstance(value, str):
+        # A failed output can be the string representation of a mapping of cut values.
+        return value == _UNENCODABLE or _CUT_NOTE.search(value) is not None
+    if isinstance(value, dict):
+        return any(_contains_cut(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_cut(item) for item in value)
+    return False
+
+
+@dataclass
+class _MissingField:
+    reads: set[str]
+
+
+class _CheckFields:
+    def __getattribute__(self, name: str) -> Any:
+        value = super().__getattribute__(name)
+        if isinstance(value, _MissingField):
+            value.reads.add(name)
+            raise TruncatedEvidence(TRUNCATED_EVIDENCE)
+        return value
+
+
+def guarded_calls(calls: Sequence[Any], reads: set[str]) -> list[Any]:
+    """Give checks their usual Call fields, except a field containing cut evidence.
+
+    Guard the whole arguments/result/error field: a check can compare a container or
+    test the type of a value without ever asking a placeholder inside for its value.
+    No cut prefix is copied into the guarded field. Never modify the receipt's calls.
+    """
+    checked = []
+    types: dict[type, type] = {}
+    for call in calls:
+        if getattr(call, "truncated", False):
+            fields = vars(call).copy()
+            for key in ("arguments", "result", "error"):
+                if _contains_cut(fields.get(key)):
+                    fields[key] = _MissingField(reads)
+            # Hosted Call and the standalone child's _Call are different dataclasses.
+            # Keep their normal methods (including dataclass repr) reading guarded fields.
+            kind = type(call)
+            if kind not in types:
+                types[kind] = type("_CheckCall", (_CheckFields, kind), {})
+            guarded: Any = object.__new__(types[kind])
+            vars(guarded).update(fields)
+            call = guarded
+        checked.append(call)
+    return checked
+
+
 PURE_HELPERS = {
     "answered": answered,
     "succeeded": succeeded,
@@ -1189,11 +1265,22 @@ def evaluate_authored(
     with track_interrupt() as interrupted:
         try:
             if kind == "check":
-                value = (
-                    function(world, list(calls), list(reference))
-                    if takes_reference(function)
-                    else function(world, list(calls))
-                )
+                reads: set[str] = set()
+                observed = guarded_calls(calls, reads)
+                try:
+                    value = (
+                        function(world, observed, list(reference))
+                        if takes_reference(function)
+                        else function(world, observed)
+                    )
+                except Exception:
+                    if not reads:
+                        raise
+                # An authored check may catch the missing-field exception itself.
+                if reads:
+                    return AuthoredOutcome(
+                        False, TRUNCATED_EVIDENCE, unmeasured="truncated_tool_trace"
+                    )
             elif kind == "world-check":
                 try:
                     wants = len(inspect.signature(function).parameters)
@@ -1304,6 +1391,7 @@ class _Call:
     task_id: str = ""
     task_label: str = ""
     delegated_to: str = ""
+    truncated: bool = False
 
 
 def _call(value: dict[str, Any]) -> _Call:
@@ -1321,6 +1409,7 @@ def _call(value: dict[str, Any]) -> _Call:
         task_id=str(value.get("task_id") or ""),
         task_label=str(value.get("task_label") or ""),
         delegated_to=str(value.get("delegated_to") or ""),
+        truncated=bool(value.get("truncated")),
     )
 
 
@@ -1447,6 +1536,7 @@ def main() -> None:
                     "ok": outcome.ok,
                     "said": outcome.said,
                     "broken": outcome.broken,
+                    "unmeasured": outcome.unmeasured,
                 }
                 if hasattr(world, "rng"):
                     result["rng"] = encode(world.rng.getstate())

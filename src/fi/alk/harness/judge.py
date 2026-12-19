@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
 import time
+import wave
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -46,6 +48,9 @@ _DEEPEST = 60
 _STEPS = 20
 _TRANSCRIPT_LIMIT = 200_000
 _UNPLAYABLE = "The recording could not be played. Judge from the transcript and the actions."
+_AUDIO_HEARD = "(the call recording was played here)"
+_DEFAULT_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+_WAV_HEADER_BYTES = 44
 _TURN_TIMEOUT_SECONDS = 300
 
 VERDICTS = ("pass", "fail", "not_applicable", "inconclusive")
@@ -79,7 +84,8 @@ JUDGE_GIVEN = """
   pass or fail the agent for something the customer did or did not do, and never comment on the
   customer.
 - The evidence: what was said, the actions the agent took, and the records of its system
-  afterwards.
+  afterwards. In the transcript, each turn starts with its speaker (after any timestamp).
+  Lines starting with `| ` continue that speaker's words; they are not new turns.
 """.strip()
 JUDGE_METHOD = """
 How to decide:
@@ -382,6 +388,8 @@ class CallEvidence:
             self._fetched("listen")
             if self.audio == "unplayable":
                 return _say(_UNPLAYABLE)
+            if self.audio == "heard":
+                return _say("The recording was already played earlier in this conversation.")
             if self.audio == "waiting":
                 self.audio = "asked"
             return _say("The recording follows.")
@@ -462,6 +470,9 @@ async def run_judge_conversation(
             if failed_turns > 1:
                 break
             continue
+        if evidence.audio == "sent":
+            evidence.audio = "heard"
+            conversation = _strip_inline_audio(conversation)
         conversation.append(reply)
         for call in reply.get("tool_calls") or []:
             conversation.append(
@@ -502,11 +513,13 @@ async def request_final_verdicts(
         f"What was found while looking:\n{found or '(nothing)'}\n\n{ask}"
     )
     messages = [{"role": "system", "content": instructions}, {"role": "user", "content": final}]
-    if evidence.recording and evidence.audio != "unplayable":
+    if evidence.recording and evidence.audio not in ("unplayable", "heard"):
         try:
             messages.append(_recording(evidence.recording))
+            evidence.audio = "heard"
         except Exception as exc:  # noqa: BLE001 - an unreadable recording leaves the transcript
             logger.warning("judge could not read the recording for %s: %s", evidence.label, exc)
+            evidence.audio = "unplayable"
             messages.append({"role": "user", "content": _UNPLAYABLE})
     evidence.fetched.clear()
     evidence.looked.update({"listen", "transcript"})
@@ -720,13 +733,24 @@ def _format_turn_content(content: Any) -> str:
 
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
-    body = "\n".join(
-        (f"[at {float(m['at']):.1f}] " if m.get("at") else "")
-        + f"{_speaker(m)}: {_format_turn_content(m.get('content'))}"
-        for m in messages
-        if isinstance(m, dict)
-    )
-    return body if len(body) <= _TRANSCRIPT_LIMIT else "...\n" + body[-_TRANSCRIPT_LIMIT:]
+    turns: list[str] = []
+    remaining = _TRANSCRIPT_LIMIT
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        stamp = f"[at {float(message['at']):.1f}] " if message.get("at") else ""
+        speaker = " ".join(_speaker(message).splitlines())
+        prefix = f"{stamp}{speaker}: "
+        content = "\n| ".join(str(message.get("content") or "").strip().splitlines())
+        if len(prefix) + len(content) > remaining:
+            tail = remaining - len(prefix) - len("... ")
+            if tail > 0:
+                turns.append(f"{prefix}... {content[-tail:]}")
+            turns.append("...")
+            break
+        turns.append(prefix + content)
+        remaining -= len(turns[-1]) + 1
+    return "\n".join(reversed(turns))
 
 
 def chat_completion(
@@ -796,17 +820,82 @@ async def _run(tools: Sequence[Any], call: dict[str, Any]) -> str:
     return "\n".join(part.get("text", "") for part in result.get("content", []))
 
 
-def _recording(path: str) -> dict[str, Any]:
-    """The whole call recording as a message the judge's model hears."""
+def _max_audio_bytes() -> int:
+    """Maximum raw byte size for an inline judge audio attachment."""
+    raw = os.environ.get("ALK_JUDGE_MAX_AUDIO_BYTES", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_AUDIO_BYTES
+
+
+def _has_inline_audio(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "input_audio" for part in content
+    )
+
+
+def _strip_inline_audio(conversation: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace already-delivered inline audio blobs with a concise marker."""
+    return [
+        {"role": "user", "content": _AUDIO_HEARD} if _has_inline_audio(one) else one
+        for one in conversation
+    ]
+
+
+def _bounded_audio_bytes(audio: Path, max_bytes: int) -> tuple[bytes, bool]:
+    """Read audio within `max_bytes`, slicing valid WAV frames when oversized."""
+    size = audio.stat().st_size
+    if size <= max_bytes:
+        return audio.read_bytes(), False
+    fmt = audio.suffix.lstrip(".").lower() or "wav"
+    if fmt == "wav" and max_bytes > _WAV_HEADER_BYTES:
+        try:
+            with wave.open(str(audio), "rb") as reader:
+                nchannels = reader.getnchannels()
+                sampwidth = reader.getsampwidth()
+                framerate = reader.getframerate()
+                frame_size = nchannels * sampwidth
+                max_frames = (max_bytes - _WAV_HEADER_BYTES) // frame_size if frame_size > 0 else 0
+                if max_frames >= 1:
+                    frames = reader.readframes(max_frames)
+                    buf = io.BytesIO()
+                    with wave.open(buf, "wb") as writer:
+                        writer.setnchannels(nchannels)
+                        writer.setsampwidth(sampwidth)
+                        writer.setframerate(framerate)
+                        writer.writeframes(frames)
+                    data = buf.getvalue()
+                    if len(data) <= max_bytes:
+                        return data, True
+        except (wave.Error, EOFError, OSError):
+            pass
+    raise ValueError(f"recording size {size} bytes exceeds inline limit of {max_bytes} bytes")
+
+
+def _recording(path: str, *, max_bytes: int | None = None) -> dict[str, Any]:
+    """The call recording as an inline message bounded to provider size limits."""
     audio = Path(path)
+    limit = _max_audio_bytes() if max_bytes is None else max_bytes
+    raw, truncated = _bounded_audio_bytes(audio, limit)
+    label = (
+        "The call recording (truncated to fit size limit):"
+        if truncated
+        else "The call recording:"
+    )
     return {
         "role": "user",
         "content": [
-            {"type": "text", "text": "The call recording:"},
+            {"type": "text", "text": label},
             {
                 "type": "input_audio",
                 "input_audio": {
-                    "data": base64.b64encode(audio.read_bytes()).decode("ascii"),
+                    "data": base64.b64encode(raw).decode("ascii"),
                     "format": audio.suffix.lstrip(".").lower() or "wav",
                 },
             },
@@ -830,6 +919,7 @@ def _call(call: Any) -> dict[str, Any]:
         "refused": bool(getattr(call, "refused", False)),
         "error": str(getattr(call, "error", "") or ""),
         **({"at": round(float(at), 1)} if at else {}),
+        **({"truncated": True} if getattr(call, "truncated", False) else {}),
     }
 
 

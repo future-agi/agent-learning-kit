@@ -2162,6 +2162,9 @@ def _validate_with_stubs(
     modality="voice",
     endpoints=None,
     scenarios=None,
+    evidence=None,
+    provider_metadata=None,
+    job_fields=None,
 ):
     """validate_once over a generic contract with every collaborator stubbed; the clones made."""
     from fi.alk.harness import (
@@ -2252,6 +2255,7 @@ def _validate_with_stubs(
         (kwargs["output"] / "contract.json").write_text("{}")
         return SimpleNamespace(
             digest="sha256:test",
+            metadata={},
             runtime=BundleRuntimeV2(
                 kind=RuntimeKindV2.PROCESS,
                 evidence_seam=EvidenceSeam.HTTP_TOOL,
@@ -2286,7 +2290,7 @@ def _validate_with_stubs(
         (
             authoring_runtime_validation,
             "_write_runtime_evidence",
-            lambda **kwargs: None,
+            lambda **kwargs: evidence.append(kwargs) if evidence is not None else None,
         ),
         (authoring_runtime_validation, "_freeze_certified_bundle", lambda *args: None),
         (process_runtime, "ProcessRuntimeProvider", Provider),
@@ -2319,18 +2323,99 @@ def _validate_with_stubs(
     ):
         monkeypatch.setattr(module, name, value)
     job = SimpleNamespace(
-        agent=SimpleNamespace(secret_refs={}),
-        scenario_count=len(scenario_list),
-        seed=0,
-        runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
-        metadata={"generic_harness_v1": True},
+        **{
+            "agent": SimpleNamespace(secret_refs={}),
+            "scenario_count": len(scenario_list),
+            "seed": 0,
+            "runtime": SimpleNamespace(cpu_units=4, memory_mb=8192),
+            "metadata": {"generic_harness_v1": True},
+            **(job_fields or {}),
+        }
     )
 
-    assert (
-        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=original))
-        == len(scenario_list)
-    )
+    assert asyncio.run(
+        validate_once(
+            job,
+            tmp_path,
+            authoring,
+            secrets_path=original,
+            provider_metadata=provider_metadata,
+        )
+    ) == len(scenario_list)
     return clones
+
+
+@pytest.mark.parametrize(
+    "prior, provider_runs_tools",
+    [
+        ({"provider_lifecycle": {"type": "vapi"}}, True),
+        ({"provider_import": {"type": "retell"}}, True),
+        ({"provider_connect_only": {"connector": "vapi"}}, True),
+        # An HTTP agent connected as it is keeps its own tools, as its build read it.
+        ({"provider_connect_only": {"connector": "http"}}, False),
+    ],
+)
+def test_a_certify_seals_the_prior_provider_records_before_its_evidence_and_keeps_who_runs_the_tools(
+    tmp_path, monkeypatch, prior, provider_runs_tools
+):
+    from fi.alk.harness import authoring_runtime_validation
+
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_reseal_bundle_manifest",
+        lambda bundle, *, metadata_updates: SimpleNamespace(
+            digest="sha256:resealed", metadata=dict(metadata_updates)
+        ),
+    )
+    certified: list = []
+    evidence: list = []
+
+    _validate_with_stubs(
+        tmp_path,
+        monkeypatch,
+        certified=certified,
+        evidence=evidence,
+        provider_metadata=prior,
+    )
+
+    assert [call["external_provider"] for call in certified] == [provider_runs_tools]
+    # The evidence, which the certificate is issued from, is written for the bundle that holds the records.
+    assert [call["manifest"].metadata for call in evidence] == [prior]
+
+
+def test_a_connect_only_provider_certify_seals_its_prior_record_before_its_evidence(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import authoring_runtime_validation
+    from fi.alk.harness.job import ProviderExecutionMode, SourceKind
+
+    monkeypatch.setattr(
+        authoring_runtime_validation,
+        "_reseal_bundle_manifest",
+        lambda bundle, *, metadata_updates: SimpleNamespace(
+            digest="sha256:resealed", metadata=dict(metadata_updates)
+        ),
+    )
+    prior = {"provider_connect_only": {"connector": "retell"}}
+    evidence: list = []
+
+    _validate_with_stubs(
+        tmp_path,
+        monkeypatch,
+        evidence=evidence,
+        provider_metadata=prior,
+        job_fields={
+            "source": SimpleNamespace(kind=SourceKind.PROVIDER),
+            "agent": SimpleNamespace(
+                secret_refs={},
+                connector="retell",
+                mode=ProviderExecutionMode.CONNECT_ONLY,
+            ),
+        },
+    )
+
+    assert [call["external_provider"] for call in evidence] == [True]
+    assert [call["manifest"].metadata for call in evidence] == [prior]
 
 
 def test_a_build_whose_live_proof_crashes_leaves_its_cases_unplayed(tmp_path, monkeypatch):
@@ -2470,7 +2555,11 @@ def _validate_chat_with_stubs(
         (chat_call_runner, "_scenario_document", lambda bundle, key: {"scenario_key": key}),
         (chat_call_runner, "_with_scenario_edits", lambda doc, metadata, key: doc),
         (chat_call_runner, "_tools", lambda contract: ()),
-        (authoring_runtime_validation, "_representative_chat_candidates", lambda items, bundle: list(items)),
+        (
+            authoring_runtime_validation,
+            "_representative_chat_candidates",
+            lambda items, bundle, **_kwargs: list(items),
+        ),
         (authoring_runtime_validation, "_readiness_probe_timeout_and_headers", lambda *args: (1.0, None)),
         (authoring_runtime_validation, "_generic_candidate_hash", lambda *args: "sha256:cand"),
         (call_runner, "collect_file_tool_calls", lambda runtime: ()),
@@ -5818,3 +5907,315 @@ def test_short_non_secret_build_inputs_are_not_redacted_while_long_inputs_and_sh
         # 1-char real secret "Q" IS STILL redacted.
         assert "marker=<redacted>" in evidence
         assert "marker=Q" not in evidence
+
+
+def _validate_invariants_with_stubs(
+    tmp_path,
+    monkeypatch,
+    *,
+    run_evidence: dict,
+    strict: bool = False,
+    held_keys: tuple[str, ...] = ("0",),
+    chat_events: list | None = None,
+):
+    from fi.alk.harness import (
+        action_certification,
+        authoring_runtime_validation,
+        bundle_author_v2,
+        certification,
+        contract,
+        hosted_entrypoint,
+        outbound,
+        process_preflight,
+        process_runtime,
+        scenario_source,
+        source_data_invariants,
+        tool_certification,
+    )
+    from fi.alk.harness.bundle_v2 import BundleProvenanceV2, EnvironmentBundleV2
+
+    original = tmp_path / "execution-secrets.json"
+    original.write_text("{}")
+    authoring = tmp_path / "authoring"
+    (authoring / "generic-harness").mkdir(parents=True)
+    (authoring / "contract.json").write_text("{}")
+
+    class World:
+        def __init__(self) -> None:
+            self.state = "baseline"
+
+        def read_only(self):
+            return self
+
+    world = World()
+
+    def setup(target):
+        if chat_events is not None:
+            target.state = "dirty-setup"
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, *args, work_directory, **kwargs):
+            (work_directory / "artifacts").mkdir()
+            (work_directory / "artifacts" / "build.json").write_text("{}")
+            endpoints = (
+                {"target_http": SimpleNamespace(address="http://unused.invalid")}
+                if chat_events is not None
+                else {}
+            )
+            return [SimpleNamespace(endpoints=endpoints, world_index=0)]
+
+        async def clone_world_database(self, runtime, name):
+            return runtime if chat_events is None else None
+
+        async def reset(self, *args, **kwargs):
+            if chat_events is not None:
+                chat_events.append(("reset", world.state))
+            world.state = "baseline"
+
+        async def close(self, **kwargs):
+            pass
+
+    class Factory:
+        def __init__(self, work, bundle=None):
+            pass
+
+        async def create(self, *args, **kwargs):
+            return world
+
+    class Store:
+        RUNTIME_EVIDENCE = CERTIFICATION = "unused"
+
+        def __init__(self, root):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(actions=[])
+
+        def write_action_certification(self, report):
+            pass
+
+    runtime_obj = None
+    if chat_events is not None:
+        from fi.alk.harness import chat_call_runner, chat_readiness
+
+        runtime_obj = SimpleNamespace(
+            source_subfolder="",
+            interface=SimpleNamespace(kind="http", include_tools=False),
+        )
+
+        async def chat(_request):
+            chat_events.append(("chat", world.state))
+            world.state = "dirty-chat"
+            return SimpleNamespace(
+                metadata={"external_agent": {"success": True}},
+                content="hello",
+                tool_calls=[],
+            )
+
+        monkeypatch.setattr(
+            chat_readiness,
+            "create_chat_wrapper",
+            lambda *a, **kw: SimpleNamespace(call=chat),
+        )
+        monkeypatch.setattr(
+            chat_call_runner,
+            "_scenario_document",
+            lambda bundle, key: {"scenario_key": key},
+        )
+
+    async def no_invariants(*args, **kwargs):
+        return []
+
+    original_check = source_data_invariants.check_invariants
+
+    async def case_checks(_world, _checks, *, scenario_key=None):
+        if scenario_key in held_keys:
+            await original_check(
+                SimpleNamespace(query=lambda _sql: [{"record": "private detail"}]),
+                [
+                    {
+                        "name": "no_overlap",
+                        "violations_sql": "SELECT record",
+                        "evidence": [],
+                    }
+                ],
+            )
+
+    def author_bundle(**kwargs):
+        kwargs["output"].mkdir()
+        (kwargs["output"] / "contract.json").write_text("{}")
+        return EnvironmentBundleV2.model_construct(
+            schema_version="futureagi.environment-bundle.v2",
+            digest="sha256:" + "0" * 64,
+            name="test",
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            ),
+            processes=[],
+            seed=None,
+            capabilities={},
+            readiness=[],
+            files=[],
+            provenance=BundleProvenanceV2.model_construct(
+                source_digest="sha256:" + "0" * 64,
+                source_kind="local_repository",
+            ),
+            metadata={},
+        )
+
+    class _StubAgentContract:
+        @classmethod
+        def model_validate_json(cls, text):
+            return SimpleNamespace(
+                modality="voice" if chat_events is None else "text",
+                runtime=runtime_obj,
+                tool_names=list,
+                tools=[],
+                tool_entrypoints=[],
+                dependencies=[],
+                environment_needs=(),
+            )
+
+    scenarios = [
+        SimpleNamespace(
+            scenario_key=str(i),
+            scenario_id=str(i),
+            setup=setup,
+            ready=lambda w: True,
+        )
+        for i in range(10)
+    ]
+
+    for module, name, value in (
+        (authoring_runtime_validation, "_database_lanes", lambda: 3),
+        (authoring_runtime_validation, "_world_isolation_status", lambda output: None),
+        (
+            authoring_runtime_validation,
+            "world_state_digest",
+            lambda w, *, source_only=False: w.state,
+        ),
+        (authoring_runtime_validation, "_GeneratedWorldActionAdapter", lambda w: None),
+        (
+            authoring_runtime_validation,
+            "_setup_check_keys",
+            lambda *args: [str(i) for i in range(len(scenarios))],
+        ),
+        (
+            authoring_runtime_validation,
+            "_write_runtime_evidence",
+            lambda **kwargs: run_evidence.update(kwargs),
+        ),
+        (authoring_runtime_validation, "_freeze_certified_bundle", lambda *args: None),
+        (process_runtime, "ProcessRuntimeProvider", Provider),
+        (hosted_entrypoint, "ProcessWorldFactory", Factory),
+        (certification, "GenericHarnessArtifactStore", Store),
+        (contract, "AgentContract", _StubAgentContract),
+        (
+            tool_certification,
+            "certify_tool_inventory",
+            lambda *args, **kwargs: SimpleNamespace(
+                tools=[], external_driver_blockers=[]
+            ),
+        ),
+        (
+            action_certification,
+            "certify_actions",
+            lambda *args, **kwargs: SimpleNamespace(actions=[]),
+        ),
+        (bundle_author_v2, "author_bundle_v2", author_bundle),
+        (process_preflight, "preflight_bundle", lambda *args, **kwargs: None),
+        (
+            outbound,
+            "load_capabilities",
+            lambda *, unlink: SimpleNamespace(attempt_id="test", expires_at=None),
+        ),
+        (source_data_invariants, "author_invariants", no_invariants),
+        (source_data_invariants, "check_invariants", case_checks),
+        (scenario_source, "load_scenarios", lambda bundle, *, defer_execution=False: scenarios),
+    ):
+        monkeypatch.setattr(module, name, value)
+
+    job = SimpleNamespace(
+        job_id="job-invariants",
+        agent=SimpleNamespace(secret_refs={}),
+        run_id="run-invariants",
+        scenario_count=10,
+        seed=0,
+        runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
+        metadata={"generic_harness_v1": True, "certify_only": strict},
+    )
+    assert (
+        asyncio.run(
+            validate_once(
+                job,
+                tmp_path,
+                authoring,
+                secrets_path=original,
+                reuse_invariants_only=True,
+            )
+        )
+        == 10
+    )
+
+
+def test_run_seal_holds_only_the_case_that_breaks_a_source_invariant(
+    tmp_path, monkeypatch
+):
+    evidence: dict = {}
+    _validate_invariants_with_stubs(tmp_path, monkeypatch, run_evidence=evidence)
+    assert evidence["count"] == 9
+    assert evidence["manifest"].metadata["scenario_invariant_failures"] == {
+        "0": ["no_overlap"]
+    }
+    passed = tmp_path / "authoring" / "generic-harness" / "setup-checks-passed.json"
+    assert json.loads(passed.read_text()) == list("123456789")
+
+
+def test_all_held_run_seal_resets_dirty_setup_before_chat(tmp_path, monkeypatch):
+    events: list = []
+    evidence: dict = {}
+    _validate_invariants_with_stubs(
+        tmp_path,
+        monkeypatch,
+        run_evidence=evidence,
+        held_keys=tuple(map(str, range(10))),
+        chat_events=events,
+    )
+    assert evidence["count"] == 0
+    index = events.index(("chat", "baseline"))
+    assert events[index - 1 : index + 2] == [
+        ("reset", "dirty-setup"),
+        ("chat", "baseline"),
+        ("reset", "dirty-chat"),
+    ]
+    receipt = json.loads(
+        (tmp_path / "authoring/generic-harness/runtime-readiness.json").read_text()
+    )
+    assert (receipt["status"], receipt["reset"]) == ("passed", "equivalent")
+
+
+def test_mixed_run_seal_chat_receipt_names_final_manifest(tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_v2 import seal_bundle_v2
+
+    evidence: dict = {}
+    _validate_invariants_with_stubs(
+        tmp_path, monkeypatch, run_evidence=evidence, chat_events=[]
+    )
+    manifest = evidence["manifest"]
+    assert manifest.metadata["scenario_invariant_failures"] == {"0": ["no_overlap"]}
+    (path,) = (tmp_path / "authoring/generic-harness/chat-readiness").glob("*.json")
+    receipt = json.loads(path.read_text())
+    assert receipt["status"] == "passed"
+    assert receipt["scenario_key"] in set("123456789")
+    assert receipt["bundle_digest"] == manifest.digest == seal_bundle_v2(manifest)
+
+
+def test_strict_pair_validation_still_rejects_the_same_case(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeValidationError, match="no_overlap"):
+        _validate_invariants_with_stubs(
+            tmp_path, monkeypatch, run_evidence={}, strict=True
+        )

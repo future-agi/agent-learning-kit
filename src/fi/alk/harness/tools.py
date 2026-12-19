@@ -18,7 +18,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fi.simulate.agent.wrappers.http_events import (
     CompletedToolEvents,
@@ -66,6 +66,7 @@ from .contract import (
     RuntimeToolService,
     RuntimeConfigFile,
     HttpObservation,
+    HttpStateSnapshotContract,
     RuntimeHttpFailureRule,
     RuntimeHttpSetupRequest,
     LocalHttpAuth,
@@ -931,10 +932,14 @@ def saved_instrumentation(
 
     A Node or Bun agent is read from the package.json of the component the planner builds,
     whatever Python helpers its folder holds; any other known runtime from its Python imports
-    only; an unknown one from its imports, else its folder's package.json.
+    only; an unknown one from its imports, else its folder's package.json. An agent run as a
+    service of its Compose file is ``none``, whatever it imports: no simulation mark hook
+    reaches a Compose service, so its spans never carry the run's mark.
     """
     if source_root is None:
         return found or "none"
+    if runtime is not None and _runs_as_a_compose_service(source_root, runtime):
+        return "none"
     reader, package = _instrumentation_reader(source_root, runtime, subfolder)
     if reader == "node":
         return detect_node_instrumentation(source_root, package)
@@ -963,16 +968,17 @@ def _instrumentation_reader(
     source_root: Path, runtime: Runtime | None, subfolder: str | None
 ) -> tuple[str, str]:
     """``("node", <workdir>)`` for a Node or Bun runtime, with the component folder the planner
-    builds; ``("other", "")`` for another runtime; ``("unknown", "")`` when the runtime names no
-    language or command and the planner cannot choose one."""
+    builds, from the folder ``bun --cwd`` names when it names one; ``("other", "")`` for another
+    runtime; ``("unknown", "")`` when the runtime names no language or command and the planner
+    cannot choose one."""
     if runtime is None:
         return "unknown", ""
-    javascript = runs_javascript(
-        runtime.language, _launch_command(source_root, runtime, subfolder)
-    )
+    command = _launch_command(source_root, runtime, subfolder)
+    javascript = runs_javascript(runtime.language, command)
     if javascript is False:
         return "other", ""
     root = source_root.resolve()
+    runtime = _bun_member(root, runtime, command)
     try:
         language, component = planned_component(root, runtime)
     except (GeneratedRuntimeError, OSError):
@@ -994,6 +1000,61 @@ def _instrumentation_reader(
         # The planner refuses this component; its workdir is read as written.
         return "node", runtime.workdir
     return "node", component.relative_to(root).as_posix()
+
+
+def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
+    """Whether bundling runs the agent as a service of its Compose file. The runtime selects
+    Compose as ``select_runtime`` reads it: a Compose file it names, or, unless it is native,
+    one of the usual names in the agent folder (the repository root when there is no folder).
+    Only managed Compose runs it as a service; without it the process lane runs the file's
+    services, each with the mark hook.
+
+    Managed Compose is on where this process was given a Compose socket, or where the hosted
+    Compose profile is present: a build is given the socket only after it reads that profile,
+    so a save made without the socket, by the conversation's harness or by a reading with no
+    build, reads the profile instead."""
+    if runtime.execution == "native":
+        return False
+    if not (runtime.execution == "compose" or runtime.compose_file):
+        folder = source_root / runtime.source_subfolder
+        try:
+            if not any((folder / name).is_file() for name in COMPOSE_FILE_NAMES):
+                return False
+        except OSError:
+            # A folder the disk won't answer for selects nothing here; bundling meets it.
+            return False
+    from .compose_integration import enabled
+    from .hosted_compose_bootstrap import _PROFILE_PATH
+
+    if enabled():
+        return True
+    try:
+        return _PROFILE_PATH.exists()
+    except OSError:
+        # A profile the disk won't answer for turns nothing on here; the build meets it.
+        return False
+
+
+def _bun_member(root: Path, runtime: Runtime, command: list[str]) -> Runtime:
+    """The runtime with its workdir moved to the folder ``bun --cwd <folder>`` starts in, read
+    under the workdir as runtime repair reads it: that folder holds the package Bun runs. A
+    command that names no such folder, more than one, or one outside the repository keeps the
+    workdir as written."""
+    if not command or Path(command[0]).name.casefold() != "bun":
+        return runtime
+    from .runtime_repair import _bun_cwd
+
+    folders, _ = _bun_cwd(command[1:])
+    if len(folders) != 1 or not folders[0]:
+        return runtime
+    try:
+        start = (root / runtime.workdir).resolve() if runtime.workdir else root
+        member = (start / folders[0]).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return runtime
+    if not member.is_relative_to(root):
+        return runtime
+    return runtime.model_copy(update={"workdir": member.relative_to(root).as_posix()})
 
 
 def _modules_as_the_process_imports_them(
@@ -1635,6 +1696,7 @@ def contract_tools(
     save_stand_in: str | None = None,
     provider_owned_state: bool = False,
     provider_profile: dict[str, Any] | None = None,
+    declared_surface: Literal["browser", "desktop"] | None = None,
 ) -> Any:
     """A server exposing ``submit_contract``, writing to ``destination`` on acceptance.
 
@@ -1683,6 +1745,12 @@ def contract_tools(
     observation_schema["properties"]["parameters"]["additionalProperties"] = (
         observation_schema.pop("$defs")["ObservationParameter"]
     )
+    observation_state_schema = HttpStateSnapshotContract.model_json_schema()
+    _obs_state_op = observation_state_schema.pop("$defs")[
+        "HttpStateSnapshotOperation"
+    ]
+    observation_state_schema["properties"]["snapshot"] = _obs_state_op
+    observation_state_schema["properties"]["restore"] = _obs_state_op
 
     # Name to modality, empty or "any" for all. Refused here too, where it is still free to fix.
     offered_modality = {
@@ -2357,6 +2425,12 @@ def contract_tools(
                             "maxProperties": 32,
                             "additionalProperties": observation_schema,
                         },
+                        "observation_state": {
+                            **observation_state_schema,
+                            "description": Runtime.model_fields[
+                                "observation_state"
+                            ].description,
+                        },
                         "workspaces": {
                             "type": "object",
                             "additionalProperties": {"type": "string"},
@@ -2804,72 +2878,100 @@ def contract_tools(
             # A call running alongside this one may have refused while this one waited.
             if refused or (destination / FAILURE_FILE).is_file():
                 return _ok(_stop_message(destination))
-        claimed = modality_text(payload.get("modality"))
-        if claimed and not is_browser(claimed) and claimed not in known_modalities():
-            return _problems(
-                [
-                    f"{claimed!r} is not a modality. Use voice or chat; browser if its main job "
-                    "is work done by driving a web browser; computer_use if it acts through a "
-                    "screen; crawler if it fetches pages by rule."
-                ]
-            )
-        verdict = second_look.verdict(
-            claimed, receipt, found, given_before=looked_before, cut=cut
-        )
-        if verdict == "refuse":
-            # Set first: if the write fails, the model must not get a resubmission through.
-            refused = True
-            # First: an earlier reading in this folder would otherwise build the agent just
-            # refused, even if the write below fails.
-            try:
-                (destination / "contract.json").unlink(missing_ok=True)
-            finally:
-                write_failure_file(
-                    agent_type_failure(found, reading_kind(claimed)), destination
+        if declared_surface is not None:
+            # For remote CUA endpoints the job's surface metadata is authoritative: discard any
+            # model-guessed modality or environment_needs, skip the source-oriented second-look
+            # gate, and forbid customer-defined tools (actions come from the harness surface tools).
+            payload.pop("environment_needs", None)
+            if payload.get("tools"):
+                return _problems(
+                    [
+                        f"a remote CUA endpoint has no tools of its own; its actions are the "
+                        f"harness's {declared_surface} tools. Submit with an empty `tools` list."
+                    ]
                 )
-            return _ok(_stop_message(destination))
-        if verdict == "second_look":
-            return _problems(
-                [second_look.issue(claimed, found, _new_receipt(), cut=cut)]
-            )
-        # What the agent needs from its environment is set here, after the look, and nowhere
-        # else. A browser or computer-use agent is reached as a chat agent is, so every chat check below runs.
-        raw_requested_needs = payload.pop("environment_needs", None)
-        work_kind = reading_kind(claimed)
-        if work_kind in ENVIRONMENT_NEED_FOR_KIND:
             payload["modality"] = "chat"
-            needs_set: set[str] = {ENVIRONMENT_NEED_FOR_KIND[work_kind]}
-            valid_surface_needs = {BROWSER, DESKTOP}
-            requested_valid: set[str] = set()
-            if isinstance(raw_requested_needs, (list, tuple)):
-                requested_valid = {
-                    str(n).strip().lower()
-                    for n in raw_requested_needs
-                    if isinstance(n, str)
-                    and str(n).strip().lower() in valid_surface_needs
-                }
-            # Allow hybrid ["browser", "desktop"] when explicitly declared on a CUA reading or
-            # when the source scan detects both browser and computer-use tools.
-            if requested_valid == valid_surface_needs:
-                needs_set.update(valid_surface_needs)
-            elif tools_of(BROWSER, found) and tools_of(COMPUTER_USE, found):
-                raw_surface = payload.get("surface")
-                desktop_explicit_empty_sites = (
-                    work_kind == COMPUTER_USE
-                    and isinstance(raw_surface, dict)
-                    and "sites" in raw_surface
-                    and not raw_surface.get("sites")
-                )
-                if not desktop_explicit_empty_sites:
-                    needs_set.update(valid_surface_needs)
-            payload["environment_needs"] = [
-                need for need in (BROWSER, DESKTOP) if need in needs_set
-            ]
+            payload["environment_needs"] = [declared_surface]
             _merge_job_surface_defaults(
                 payload,
                 destination=destination,
                 env_needs=payload["environment_needs"],
             )
+            if declared_surface == BROWSER and not isinstance(
+                payload.get("surface"), dict
+            ):
+                payload["surface"] = {
+                    "sites": [],
+                    "desktop_apps": [],
+                    "collateral_kinds": [],
+                }
+        else:
+            claimed = modality_text(payload.get("modality"))
+            if claimed and not is_browser(claimed) and claimed not in known_modalities():
+                return _problems(
+                    [
+                        f"{claimed!r} is not a modality. Use voice or chat; browser if its main job "
+                        "is work done by driving a web browser; computer_use if it acts through a "
+                        "screen; crawler if it fetches pages by rule."
+                    ]
+                )
+            verdict = second_look.verdict(
+                claimed, receipt, found, given_before=looked_before, cut=cut
+            )
+            if verdict == "refuse":
+                # Set first: if the write fails, the model must not get a resubmission through.
+                refused = True
+                # First: an earlier reading in this folder would otherwise build the agent just
+                # refused, even if the write below fails.
+                try:
+                    (destination / "contract.json").unlink(missing_ok=True)
+                finally:
+                    write_failure_file(
+                        agent_type_failure(found, reading_kind(claimed)), destination
+                    )
+                return _ok(_stop_message(destination))
+            if verdict == "second_look":
+                return _problems(
+                    [second_look.issue(claimed, found, _new_receipt(), cut=cut)]
+                )
+            # What the agent needs from its environment is set here, after the look, and nowhere
+            # else. A browser or computer-use agent is reached as a chat agent is, so every chat check below runs.
+            raw_requested_needs = payload.pop("environment_needs", None)
+            work_kind = reading_kind(claimed)
+            if work_kind in ENVIRONMENT_NEED_FOR_KIND:
+                payload["modality"] = "chat"
+                needs_set: set[str] = {ENVIRONMENT_NEED_FOR_KIND[work_kind]}
+                valid_surface_needs = {BROWSER, DESKTOP}
+                requested_valid: set[str] = set()
+                if isinstance(raw_requested_needs, (list, tuple)):
+                    requested_valid = {
+                        str(n).strip().lower()
+                        for n in raw_requested_needs
+                        if isinstance(n, str)
+                        and str(n).strip().lower() in valid_surface_needs
+                    }
+                # Allow hybrid ["browser", "desktop"] when explicitly declared on a CUA reading or
+                # when the source scan detects both browser and computer-use tools.
+                if requested_valid == valid_surface_needs:
+                    needs_set.update(valid_surface_needs)
+                elif tools_of(BROWSER, found) and tools_of(COMPUTER_USE, found):
+                    raw_surface = payload.get("surface")
+                    desktop_explicit_empty_sites = (
+                        work_kind == COMPUTER_USE
+                        and isinstance(raw_surface, dict)
+                        and "sites" in raw_surface
+                        and not raw_surface.get("sites")
+                    )
+                    if not desktop_explicit_empty_sites:
+                        needs_set.update(valid_surface_needs)
+                payload["environment_needs"] = [
+                    need for need in (BROWSER, DESKTOP) if need in needs_set
+                ]
+                _merge_job_surface_defaults(
+                    payload,
+                    destination=destination,
+                    env_needs=payload["environment_needs"],
+                )
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
@@ -3056,7 +3158,9 @@ def contract_tools(
                 # Lines named are the prompt, found: copied whole, with no quote needed.
                 and not payload.get("system_prompt_from")
                 # A provider's whole prompt is copied at the save, so it is not missing.
-                and provider_prompt is None,
+                and provider_prompt is None
+                # A remote CUA endpoint has no source or prompt to inspect.
+                and declared_surface is None,
                 (
                     PROMPT_ASK_FROM_DEFINITION
                     if provider_profile

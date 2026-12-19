@@ -107,7 +107,14 @@ class WorkspaceService:
             saved = self._snapshots.get(_text(request, "digest"))
             if saved is None:
                 raise WorldUsageError("revert names no snapshot this phase took")
-            self._world._workspace_restore(saved)
+            expected = None
+            if self._read_only or "expected" in request:
+                # Only the latest observation is a valid precondition for rollback.
+                latest = next(reversed(self._snapshots))
+                if "expected" in request and _text(request, "expected") != latest:
+                    raise WorldReadOnly("a newer workspace checkpoint was issued")
+                expected = self._snapshots[latest]
+            self._world._workspace_restore(saved, expected=expected)
             return {}
         # --- Browser & desktop surface RPCs over the same isolated channel ---
         if operation == "browser_state":

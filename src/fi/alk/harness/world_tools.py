@@ -242,6 +242,13 @@ class AttachedServers:
             else:
                 raise
 
+    def is_sql_query(self, name: str) -> bool:
+        """Whether ``name`` is the ``query`` tool of an attached built-in ``sql`` server."""
+        return any(
+            server.server == "sql" and name == f"{server.id}__query"
+            for server in self._servers
+        )
+
     def call(self, name: str, arguments: dict[str, Any]) -> Any:
         self.start()
         assert self._loop is not None
@@ -357,14 +364,16 @@ class WorldTools:
         tool_call_id: str | None = None,
         call_execution_id: str | None = None,
         remember: bool = False,
+        result_limit: int | None = None,
     ) -> BoundResult:
         """Run one agent call and record its trace rows; never raises for the world's sake.
 
         The call's writes and its trace rows commit in one transaction, so a write the world keeps
         always has its record. A call whose writes are undone still leaves its rows: its effect
-        runs in a savepoint rolled back on its own. With ``remember`` (a provider's operation id
-        in ``tool_call_id``) the outcome is stored in that transaction too, and a repeat delivery
-        of the operation gets the stored outcome without running or tracing it again."""
+        runs in a savepoint rolled back on its own. With ``result_limit``, a rendered success
+        too long for the provider rolls back as an environment fault. With ``remember`` (a
+        provider's operation id in ``tool_call_id``) the outcome is stored in that transaction
+        too, and a repeat delivery gets the stored outcome without running or tracing it again."""
         try:
             with (
                 psycopg.connect(
@@ -398,6 +407,19 @@ class WorldTools:
                         ),
                         environment_tools=self._tools_for(agent_tool),
                     )
+                    if (
+                        result_limit is not None
+                        and outcome.status == "ok"
+                        and len(outcome.content) > result_limit
+                    ):
+                        error = f"the result exceeded the {result_limit:,} character limit"
+                        for operation in outcome.operations:
+                            operation.result = None
+                            operation.status, operation.error = "fault", error
+                        outcome = BoundResult(
+                            "fault", error, error=error, operations=outcome.operations
+                        )
+                        raise psycopg.Rollback(effect)
                     if outcome.status != "ok" and not any(
                         operation.keep_writes for operation in outcome.operations
                     ):
@@ -473,6 +495,20 @@ class WorldTools:
         self, connection: psycopg.Connection, tool: str, arguments: dict[str, Any]
     ) -> Any:
         if self.attached is not None and tool in self.attached.names:
+            if (
+                isinstance(connection, psycopg.Connection)
+                and self.attached.is_sql_query(tool)
+                and isinstance(arguments.get("sql"), str)
+            ):
+                from fi.alk.harness.mcp_servers import READER_ROLE
+                from fi.alk.harness.mcp_servers.sql import query_on_connection
+
+                try:
+                    return query_on_connection(
+                        connection, arguments["sql"], reader_role=READER_ROLE
+                    )
+                except Exception as exc:  # noqa: BLE001 - attached SQL failures are faults
+                    raise RuntimeError(str(exc) or f"{tool} failed") from exc
             return self.attached.call(tool, arguments)
         source, code = self.handlers[tool]
         if (mode := isolation_mode()) is not None:

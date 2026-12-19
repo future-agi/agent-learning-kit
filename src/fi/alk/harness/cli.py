@@ -75,11 +75,9 @@ def _source_root(destination: Path, explicit: str = "") -> str:
     metadata = destination / "session.json"
     if metadata.exists():
         try:
-            import json
-
-            return str(
-                json.loads(metadata.read_text(encoding="utf-8")).get("source") or ""
-            )
+            session = json.loads(metadata.read_text(encoding="utf-8"))
+            if isinstance(session, dict) and isinstance(session.get("source"), str):
+                return session["source"]
         except (OSError, ValueError):
             pass
     return ""
@@ -353,6 +351,17 @@ async def _understand(args: argparse.Namespace) -> int:
             profile=getattr(args, "provider_profile", None) or {},
             scratch=args.path,
         )
+    elif args.kind == "cua_endpoint":
+        try:
+            source = resolve(
+                args.kind,
+                name=args.name,
+                job=job,
+                scratch=args.path,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     else:
         source = resolve(args.kind, name=args.name, root=args.path, subfolder=subfolder)
     stage, destination = open_stage(
@@ -594,7 +603,6 @@ async def _environment(args: argparse.Namespace) -> int:
         elif args.action == "reset":
             environment = reset(destination)
         else:
-            source_path = args.path
             bundle_value = str(getattr(args, "bundle", "") or "")
             if bundle_value:
                 from .bundle import BundleError, load_bundle
@@ -622,6 +630,14 @@ async def _environment(args: argparse.Namespace) -> int:
                     )
                     return 1
                 source_path = str(bundled_source)
+            else:
+                source_path = _source_root(destination, args.path or "")
+                if not source_path.strip():
+                    print(
+                        "No source recorded. Supply --path or --bundle for environment up.",
+                        file=sys.stderr,
+                    )
+                    return 1
             # Resuming a saved environment must use the same repository/runtime decision as the
             # autonomous and hosted paths.  In particular, a submitted Compose runtime may name
             # a repository-local env file that is intentionally replaced by job-scoped values.
@@ -634,7 +650,11 @@ async def _environment(args: argparse.Namespace) -> int:
 
     print(f"environment: {environment.project}")
     print(f"services:    {', '.join(environment.services)}")
-    print(f"ready in:    {environment.provision_seconds:.3f}s")
+    if args.action == "status":
+        print(f"state: {'running' if environment.running else 'stopped'}")
+        print(f"last provisioned in: {environment.provision_seconds:.3f}s")
+    else:
+        print(f"ready in:    {environment.provision_seconds:.3f}s")
     for name, value in sorted(environment.overrides.items()):
         print(f"set:         {name}={value}")
     return 0
@@ -809,6 +829,7 @@ async def _run(args: argparse.Namespace) -> int:
 async def _simulate(args: argparse.Namespace) -> int:
     """Run the suite through the modality/runtime inferred from the saved contract."""
     from . import platform
+    from .run.grade import pass_summary
     from .run.simulation import simulate
     from .world.snapshot import require_source_implementation
 
@@ -890,10 +911,10 @@ async def _simulate(args: argparse.Namespace) -> int:
         on_case_start=show_started,
         on_case_done=show,
     )
-    print(
-        f"\n{summary['passed']}/{summary['scenarios']} scenarios passed "
-        f"in {summary['seconds']}s"
+    grades = pass_summary(
+        summary["passed"], summary["scenarios"], summary.get("unrunnable", 0)
     )
+    print(f"\n{grades} in {summary['seconds']}s")
     print(f"run: {destination / 'runs' / summary['run_id']}")
     if reported is not None:
         for problem in reported.problems:
@@ -1207,6 +1228,15 @@ async def _auto(args: argparse.Namespace) -> int:
     order, nudging a model, or repairing an artifact between stages.
     """
     from .job import SourceKind
+    from .runtime import RuntimeProviderError, resolve_runtime_provider
+
+    if not getattr(args, "_runtime_provider_resolved", False):
+        selected_runtime_provider = getattr(args, "runtime_provider", None)
+        try:
+            resolve_runtime_provider(selected_runtime_provider)
+        except RuntimeProviderError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     existing_job = getattr(args, "job", None)
     is_website_job = (
@@ -1320,7 +1350,9 @@ async def _auto(args: argparse.Namespace) -> int:
             security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
             metadata=metadata,
         )
-        result = await HarnessExecutor().run(
+        result = await HarnessExecutor(
+            runtime_provider=selected_runtime_provider
+        ).run(
             certified_job,
             source=source,
             output=destination,
@@ -1560,15 +1592,17 @@ async def _auto_stages(
     scenario_count = getattr(args, "count", job.scenario_count)
 
     async def check_runtime_readiness(stage_args):
+        from .browser_environment import remote_cua_surface
         from .contract import AgentContract
         from .job import SourceKind
 
         contract = AgentContract.model_validate_json(
             (destination / "contract.json").read_text(encoding="utf-8")
         )
-        if contract.modality == "voice" or job.source.kind in (
-            SourceKind.PROVIDER,
-            SourceKind.WEBSITE,
+        if (
+            contract.modality == "voice"
+            or job.source.kind in (SourceKind.PROVIDER, SourceKind.WEBSITE)
+            or remote_cua_surface(job) is not None
         ):
             print("internal chat readiness: not applicable to this target", flush=True)
             return 0
@@ -2336,7 +2370,10 @@ def build_parser() -> argparse.ArgumentParser:
     understand.add_argument("--name", required=True, help="what to call this agent")
     understand.add_argument("--path", required=True, help="where the agent is")
     understand.add_argument(
-        "--kind", default="repo", choices=supported(), help="how the agent is supplied"
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help="how the agent is supplied",
     )
     understand.add_argument("--out", default=None, help="artifact directory")
     understand.add_argument(
@@ -2369,7 +2406,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     environment.add_argument("action", choices=("up", "status", "reset", "down"))
     environment.add_argument(
-        "--path", default="", help="agent repository (required for up)"
+        "--path", default="", help="agent repository for up (defaults to the session's recorded source)"
     )
     environment.add_argument(
         "--bundle",
@@ -2504,7 +2541,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="agent name (defaults to the repository folder name)",
     )
     auto.add_argument(
-        "--kind", default="repo", choices=supported(), help="how the agent is supplied"
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help="how the agent is supplied",
     )
     auto.add_argument(
         "--out",
@@ -2516,6 +2556,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--certified",
         action="store_true",
         help="run the certified Bundle V2 local runtime and record all visual/CUA artifacts",
+    )
+    auto.add_argument(
+        "--runtime-provider",
+        default=None,
+        help="runtime provider name for environment execution (default: ALK_RUNTIME_PROVIDER or 'local')",
     )
     auto.add_argument(
         "--parallelism",
@@ -2574,7 +2619,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="agent name (defaults to the repository folder name)",
     )
     author.add_argument(
-        "--kind", default="repo", choices=supported(), help="how the agent is supplied"
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help="how the agent is supplied",
     )
     author.add_argument(
         "--out", required=True, help="fresh authoring artifact directory"
@@ -2592,7 +2640,10 @@ def build_parser() -> argparse.ArgumentParser:
     chat.add_argument("--name", default=None, help=argparse.SUPPRESS)
     chat.add_argument("--path", default=None, help=argparse.SUPPRESS)
     chat.add_argument(
-        "--kind", default="repo", choices=supported(), help=argparse.SUPPRESS
+        "--kind",
+        default="repo",
+        choices=tuple(k for k in supported() if k != "cua_endpoint"),
+        help=argparse.SUPPRESS,
     )
     chat.add_argument("--out", default=None, help=argparse.SUPPRESS)
     chat.set_defaults(run=_chat)

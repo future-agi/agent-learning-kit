@@ -2099,13 +2099,17 @@ def test_build_result_receipt_matches_the_contract_shaped_example() -> None:
     )  # round-trips through the model unchanged
 
 
-def test_a_receipt_carries_its_duplicate_commits_and_one_without_any_is_unchanged() -> None:
+def test_a_receipt_carries_its_duplicate_commits_and_one_without_any_is_unchanged() -> (
+    None
+):
     plain = _passed_receipt()
     assert "duplicate_commits" not in plain["call"]
     call = {**plain["call"], "duplicate_commits": 2}
     receipt = _passed_receipt(status=ScenarioStatus.FAILED, call=call)
     assert receipt["call"]["duplicate_commits"] == 2
-    assert receipt["digest"] == whole_object_digest({k: v for k, v in receipt.items() if k != "digest"})
+    assert receipt["digest"] == whole_object_digest(
+        {k: v for k, v in receipt.items() if k != "digest"}
+    )
     ResultReceiptDraft.model_validate(receipt)
 
 
@@ -2776,7 +2780,7 @@ def test_events_client_retry_after_86400_is_clamped_to_max_backoff(
     tmp_path: Path,
 ) -> None:
     # N5, ranked missing test 6: an absurd Retry-After must not be honored verbatim -- clamp to
-    # retry_policy.max_backoff_seconds (15.0 by default).
+    # retry_policy.max_retry_after_seconds (120.0 by default).
     spool = OutboundSpool(tmp_path, "events", sequenced=True)
     _spooled_log_event(spool, "event_x")
     platform = _platform()
@@ -2794,7 +2798,7 @@ def test_events_client_retry_after_86400_is_clamped_to_max_backoff(
 
     result = client.flush()
     assert result.error is None
-    assert sleeps == [15.0]
+    assert sleeps == [120.0]
 
 
 def test_events_client_retry_after_negative_is_treated_as_absent(
@@ -4168,14 +4172,25 @@ def test_artifacts_client_push_manifest_rejects_an_unknown_artifact_reference() 
     assert result.error is not None and result.error.code == "artifact_unknown"
 
 
-def test_a_worker_s_sub_goal_names_its_subject_and_a_task_sub_goal_is_unchanged() -> None:
-    worker = {"name": "w", "held": True, "reason": None, "judged": False, "subject": "worker:refund"}
+def test_a_worker_s_sub_goal_names_its_subject_and_a_task_sub_goal_is_unchanged() -> (
+    None
+):
+    worker = {
+        "name": "w",
+        "held": True,
+        "reason": None,
+        "judged": False,
+        "subject": "worker:refund",
+    }
     task = {"name": "n", "held": True, "reason": None, "judged": False}
     receipt = _passed_receipt(sub_goals=[worker, task])
     plain = _passed_receipt()
 
     assert receipt["sub_goals"][0]["subject"] == "worker:refund"
-    assert "subject" not in receipt["sub_goals"][1] and "subject" not in plain["sub_goals"][0]
+    assert (
+        "subject" not in receipt["sub_goals"][1]
+        and "subject" not in plain["sub_goals"][0]
+    )
     ResultReceiptDraft.model_validate(receipt)
 
 

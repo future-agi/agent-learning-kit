@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ import time
 import traceback
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -410,6 +411,81 @@ _WRITING_TOOLS = frozenset(
         "note_unresolved",
     }
 )
+_DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS = 5.0
+_COMMAND_POLL_INITIAL_SECONDS = 0.5
+_COMMAND_POLL_MAX_SECONDS = 5.0
+_COMMAND_POLL_BACKOFF_FACTOR = 2.0
+
+
+def _positive_env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0.0:
+        return default
+    return value
+
+
+class _CommandPollBackoff:
+    """Adaptive command-polling interval: starts at 0.5s, backs off on empty polls
+    up to a cap, resets immediately on activity, and never overshoots a deadline."""
+
+    def __init__(
+        self,
+        *,
+        initial_seconds: float | None = None,
+        max_seconds: float | None = None,
+        factor: float = _COMMAND_POLL_BACKOFF_FACTOR,
+    ) -> None:
+        self.initial_seconds = (
+            initial_seconds
+            if initial_seconds is not None
+            else _positive_env_seconds(
+                "ALK_COMMAND_POLL_INITIAL_SECONDS", _COMMAND_POLL_INITIAL_SECONDS
+            )
+        )
+        resolved_max = (
+            max_seconds
+            if max_seconds is not None
+            else _positive_env_seconds(
+                "ALK_COMMAND_POLL_MAX_SECONDS", _COMMAND_POLL_MAX_SECONDS
+            )
+        )
+        self.max_seconds = max(self.initial_seconds, resolved_max)
+        self.factor = max(1.0, factor)
+        self._current = self.initial_seconds
+
+    @property
+    def current(self) -> float:
+        return self._current
+
+    def reset(self) -> None:
+        self._current = self.initial_seconds
+
+    def next_delay(self, *, remaining: float | None = None) -> float:
+        """Return the current wait duration (bounded by remaining if given) and step up."""
+        delay = self._current
+        self._current = min(self.max_seconds, self._current * self.factor)
+        if remaining is not None:
+            return max(0.0, min(delay, remaining))
+        return delay
+
+
+def _tool_checkpoint_debounce_seconds() -> float:
+    raw = os.environ.get("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    if not math.isfinite(value):
+        return _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    return max(0.0, value)
 
 # The platform stores every chat event as sent, so a URL's password, query and fragment are
 # dropped before each emit. Streamed text comes in pieces, and a URL can be split between two,
@@ -733,6 +809,111 @@ class _DeltaCleaner:
         return out
 
 
+_DELTA_FLUSH_WINDOW_SECONDS = 0.25
+_DELTA_FLUSH_MAX_BYTES = 2048
+
+
+class _DeltaCoalescer:
+    """Coalesce consecutive redacted ``assistant_delta`` chunks before POSTing.
+
+    Buffers redacted text for the same ``(message_id, stage, invocation_id)``
+    and flushes when any trigger fires:
+    - elapsed time since the first buffered chunk reaches ``max_wait_seconds`` (~250ms)
+    - buffered UTF-8 byte length reaches ``max_bytes`` (~2 KB)
+    - ``message_id``, ``stage``, or ``invocation_id`` changes
+    - a non-delta event is about to be emitted or the turn ends
+    """
+
+    def __init__(
+        self,
+        *,
+        max_wait_seconds: float = _DELTA_FLUSH_WINDOW_SECONDS,
+        max_bytes: int = _DELTA_FLUSH_MAX_BYTES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_wait_seconds = max(0.0, float(max_wait_seconds))
+        self.max_bytes = max(1, int(max_bytes))
+        self._clock = clock
+        self._chunks: list[str] = []
+        self._buffered_bytes = 0
+        self._first_at: float | None = None
+        self._message_id: str | None = None
+        self._stage = ""
+        self._invocation_id = ""
+        self._partial = True
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._chunks)
+
+    def time_until_flush(self) -> float | None:
+        if self._first_at is None:
+            return None
+        remaining = self.max_wait_seconds - (self._clock() - self._first_at)
+        return max(0.0, remaining)
+
+    def append(
+        self,
+        text: str,
+        *,
+        message_id: str,
+        stage: str,
+        invocation_id: str,
+        partial: bool,
+    ) -> list[tuple[str, str, str, str, bool]]:
+        """Buffer ``text`` and return any ready ``(message_id, stage, invocation_id, text, partial)`` flushes."""
+        if not text:
+            return []
+        ready: list[tuple[str, str, str, str, bool]] = []
+        if self._chunks and (
+            self._message_id != message_id
+            or self._stage != stage
+            or self._invocation_id != invocation_id
+        ):
+            flushed = self.flush()
+            if flushed is not None:
+                ready.append(flushed)
+        now = self._clock()
+        if self._first_at is None:
+            self._first_at = now
+            self._message_id = message_id
+            self._stage = stage
+            self._invocation_id = invocation_id
+            self._partial = partial
+        else:
+            self._partial = self._partial or partial
+        self._chunks.append(text)
+        self._buffered_bytes += len(text.encode("utf-8"))
+        if (
+            self._buffered_bytes >= self.max_bytes
+            or (now - self._first_at) >= self.max_wait_seconds
+        ):
+            flushed = self.flush()
+            if flushed is not None:
+                ready.append(flushed)
+        return ready
+
+    def flush(self) -> tuple[str, str, str, str, bool] | None:
+        if not self._chunks:
+            return None
+        combined = "".join(self._chunks)
+        result = (
+            self._message_id or "",
+            self._stage,
+            self._invocation_id,
+            combined,
+            self._partial,
+        )
+        self._chunks.clear()
+        self._buffered_bytes = 0
+        self._first_at = None
+        self._message_id = None
+        self._stage = ""
+        self._invocation_id = ""
+        self._partial = True
+        return result
+
+
 # Both the foreground coordinator and resumed stage conversations need this boundary:
 # authoring tools can edit harness artifacts, but cannot update the target configuration
 # used by the platform or deploy changes to an externally hosted agent.
@@ -977,6 +1158,8 @@ class HostedChatRuntime:
         # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
         self._unoffered_calls: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
+        self._last_tool_checkpoint_at: float | None = None
+        self._tool_checkpoint_debounce_seconds = _tool_checkpoint_debounce_seconds()
         # The message whose turn is running, and the one whose every change the person approved.
         self._turn_message_id = ""
         self._approved_all_in: str | None = None
@@ -991,6 +1174,8 @@ class HostedChatRuntime:
         # adds only new or changed endings, not the whole history of them.
         self._endings: dict[str, dict[str, Any]] | None = None
         self._pending_endings: dict[str, dict[str, Any]] = {}
+        self._checkpointed_journal: dict[str, str] = {}
+        self._loose_ending_paths: set[Path] = set()
         self._skipped_endings: set[str] = set()
         # The rebuild command this sandbox runs.
         self._nudge: dict[str, Any] | None = None
@@ -1073,6 +1258,9 @@ class HostedChatRuntime:
             from .seed_contract import seed_beside
 
             contract = load_contract(self.workspace)
+            if contract is None and self._is_website_job():
+                await self._run_website_capture()
+                contract = load_contract(self.workspace)
             if contract is None and seed_beside(self.workspace).exists() and (
                 (self.workspace / FAILURE_FILE).exists() or self._build_is_over()
             ):
@@ -1165,6 +1353,105 @@ class HostedChatRuntime:
     def _adapting(self) -> bool:
         """An adaptation job: the harness binds the person's agent to a prebuilt environment."""
         return isinstance((self.job.get("metadata") or {}).get("adaptation"), dict)
+
+    def _is_website_job(self) -> bool:
+        """Whether this hosted build targets a source-less website (URL-to-Gym)."""
+        source = self.job.get("source")
+        if isinstance(source, Mapping):
+            if str(source.get("kind") or "").strip().lower() == "website":
+                return True
+        metadata = self.job.get("metadata")
+        if isinstance(metadata, Mapping):
+            if str(metadata.get("source_kind") or "").strip().lower() == "website":
+                return True
+            req = metadata.get("url_gym_request")
+            if isinstance(req, Mapping) and str(req.get("url") or "").strip():
+                return True
+        return False
+
+    def _website_job_spec(self) -> Any:
+        from .job import HarnessJob
+
+        job_doc = dict(self.job)
+        source = dict(job_doc.get("source") or {}) if isinstance(job_doc.get("source"), Mapping) else {}
+        metadata = job_doc.get("metadata") if isinstance(job_doc.get("metadata"), Mapping) else {}
+        req = metadata.get("url_gym_request") if isinstance(metadata, Mapping) else None
+        if not isinstance(source.get("website"), Mapping) and isinstance(req, Mapping) and str(req.get("url") or "").strip():
+            source["kind"] = "website"
+            source["website"] = dict(req)
+            job_doc["source"] = source
+        elif str(source.get("kind") or "").strip().lower() != "website" and isinstance(source.get("website"), Mapping):
+            source["kind"] = "website"
+            job_doc["source"] = source
+        return HarnessJob.model_validate(job_doc)
+
+    async def _run_website_capture(self) -> dict[str, Any]:
+        """Run the URL-to-Gym capture -> classify -> replay-compile pipeline before opening the builder."""
+        if (self.workspace / FAILURE_FILE).exists() or self._build_is_over():
+            raise RuntimeError("The build stopped before website capture could run.")
+
+        from .browser_environment import refuse_saved_contract
+        from .outbound import redact_outbound_text
+        from .url_gym.blueprint import CaptureFailureError
+        from .url_gym.pipeline import DEFAULT_HOSTED_SECRETS_PATH, run_website_capture_pipeline
+
+        job_spec = self._website_job_spec()
+        raw_secrets_env = os.environ.get("ALK_HOSTED_SECRETS_PATH", "").strip()
+        if raw_secrets_env:
+            secrets_path: Path | None = Path(raw_secrets_env)
+        elif DEFAULT_HOSTED_SECRETS_PATH.is_file():
+            secrets_path = DEFAULT_HOSTED_SECRETS_PATH
+        else:
+            secrets_path = None
+
+        def emit(event_type: str, stage: str, **fields: Any) -> None:
+            logger.info(
+                "hosted_chat_website_capture_event type=%s stage=%s keys=%s",
+                event_type,
+                stage,
+                sorted(fields.keys()),
+            )
+
+        try:
+            outcome = await run_website_capture_pipeline(
+                job_spec,
+                self.workspace,
+                emit=emit,
+                secrets_path=secrets_path,
+            )
+        except (CaptureFailureError, ReleaseError, ValueError, RuntimeError) as exc:
+            safe_msg = redact_outbound_text(str(exc))
+            if not (self.workspace / FAILURE_FILE).exists():
+                self._write_build_failure(
+                    FailureDomain.ENVIRONMENT,
+                    "website_capture_failed",
+                    safe_msg,
+                )
+            with suppress(Exception):
+                await self.client.emit(
+                    "assistant_message",
+                    message_id=str(uuid.uuid4()),
+                    stage="capturing_site",
+                    payload={"text": f"Website capture stopped: {safe_msg}", "error": "website_capture_failed"},
+                )
+            self.stopping.set()
+            raise
+
+        updated_meta = getattr(job_spec, "metadata", None)
+        if isinstance(updated_meta, Mapping):
+            self.job["metadata"] = dict(updated_meta)
+
+        refusal = refuse_saved_contract(
+            self.workspace,
+            updated_meta if isinstance(updated_meta, Mapping) else {},
+        )
+        if refusal is not None:
+            self.stopping.set()
+            raise ReleaseError(refusal, f"Website capture contract refused: {refusal}")
+
+        with suppress(ConversationTransportError):
+            await self._checkpoint(force=True)
+        return outcome
 
     async def _open_for_adapting(self) -> Stage:
         from . import spend
@@ -1530,8 +1817,11 @@ class HostedChatRuntime:
         except Exception:  # noqa: BLE001 - the evals offered are optional context
             job = None
         profile = self._provider_profile(job) if job is not None else None
-        if job is not None and agent_source_kind(job, profile) == "provider":
+        resolved_kind = agent_source_kind(job, profile) if job is not None else None
+        if resolved_kind == "provider":
             source = resolve("provider", name=name, profile=profile or {}, scratch=str(self.source))
+        elif resolved_kind == "cua_endpoint":
+            source = resolve("cua_endpoint", name=name, job=job, scratch=str(self.source))
         else:
             source = resolve(
                 kind if kind in {"repo", "spec"} else "repo",
@@ -2471,6 +2761,7 @@ class HostedChatRuntime:
         for _attempt in range(3):
             try:
                 async with self._checkpoint_lock:
+                    self._consolidate_ending_shards()
                     stored = await self.client.checkpoint(self.workspace)
                     digest = str(stored.get("digest") or "")
                     result = (
@@ -2739,6 +3030,7 @@ class HostedChatRuntime:
         if self._control_only():
             await self._restore_coordinator_state()
         activity_task = asyncio.create_task(self._pump_authoring_activity())
+        poll_backoff = _CommandPollBackoff()
         try:
             while not self.stopping.is_set():
                 commands = await self.client.commands()
@@ -2749,12 +3041,16 @@ class HostedChatRuntime:
                 ]
                 if not pending:
                     if await self._carry_on():
+                        poll_backoff.reset()
                         continue
                     try:
-                        await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
+                        await asyncio.wait_for(
+                            self.stopping.wait(), timeout=poll_backoff.next_delay()
+                        )
                     except (TimeoutError, asyncio.TimeoutError):
                         continue
                     break
+                poll_backoff.reset()
                 await self._handle(pending[0])
         except ConversationLeaseEnded as ended:
             self._leave_build_with_lost_lease(ended)
@@ -3259,10 +3555,31 @@ class HostedChatRuntime:
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
             digest = hashlib.sha256(message_id.encode()).hexdigest()
-            self._write_dotfile(f"{_ENDING_PREFIX}{digest}.json", {message_id: ending})
+            name = f"{_ENDING_PREFIX}{digest}.json"
+            predecessors = []
+            previous = endings.get(message_id)
+            if previous is not None:
+                path = self.workspace / name
+                if path in self._loose_ending_paths:
+                    loose, lineage = self._read_ending_shard(path)
+                    if loose.get(message_id) == previous and lineage:
+                        predecessors.extend(lineage)
+                version = self._ending_version(previous)
+                if version not in predecessors:
+                    predecessors.append(version)
+            self._write_dotfile(
+                name,
+                {
+                    "version": 1,
+                    "predecessors": predecessors,
+                    "endings": {message_id: ending},
+                },
+            )
+            self._loose_ending_paths.add(self.workspace / name)
             self._pending_endings[message_id] = ending
         else:
-            # A workspace checkpoint packs every file. Keep a single archive member.
+            # A stale shard must not shadow this update on the next restart.
+            self._consolidate_ending_shards()
             self._write_dotfile(_TURN_ENDINGS, {**endings, message_id: ending})
         endings[message_id] = ending
         return ending
@@ -3277,19 +3594,77 @@ class HostedChatRuntime:
 
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
         if self._endings is None:
-            endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
+            endings, _ = self._load_turn_endings({})
             if self._control_only():
-                for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
-                    endings.update(self._read_ending_file(path))
                 self._pending_endings.update(endings)
             self._endings = endings
         return self._endings
 
-    def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _ending_version(ending: dict[str, Any]) -> str:
+        encoded = json.dumps(ending, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _read_ending_shard(
+        self, path: Path
+    ) -> tuple[dict[str, dict[str, Any]], list[str] | None]:
+        body = self._read_ending_file(path)
+        if isinstance(body, dict) and body.get("version") == 1:
+            lineage = body.get("predecessors")
+            return self._valid_endings(body.get("endings")), lineage if isinstance(
+                lineage, list
+            ) else []
+        return self._valid_endings(body), None
+
+    def _load_turn_endings(
+        self,
+        remote: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Any]], list[Path]]:
+        endings = self._valid_endings(
+            self._read_ending_file(self.workspace / _TURN_ENDINGS)
+        )
+        endings.update(remote)
+        superseded = []
+        for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+            loose, lineage = self._read_ending_shard(path)
+            if loose:
+                self._loose_ending_paths.add(path)
+            legacy_conflict = False
+            for key, value in loose.items():
+                previous = endings.get(key)
+                if previous is None or value == previous:
+                    endings[key] = value
+                elif lineage is None:
+                    if key in remote:
+                        legacy_conflict = True
+                    else:
+                        endings[key] = value  # legacy workspace: aggregate, then shards
+                elif self._ending_version(previous) in lineage:
+                    endings[key] = value
+            if legacy_conflict:
+                # Old shards have no compare condition. Resolve the conflict on disk
+                # before installing the aggregate: cleanup can be interrupted.
+                self._write_dotfile(path.name, {key: endings[key] for key in loose})
+            if all(key in remote and endings[key] == remote[key] for key in loose):
+                superseded.append(path)
+        return endings, superseded
+
+    def _consolidate_ending_shards(self) -> None:
+        shards = list(self.workspace.glob(f"{_ENDING_PREFIX}*.json"))
+        if shards:
+            # Install the complete history atomically before removing any shard.
+            self._write_dotfile(_TURN_ENDINGS, self._read_turn_endings())
+            for path in shards:
+                path.unlink(missing_ok=True)
+            self._loose_ending_paths.clear()
+
+    def _read_ending_file(self, path: Path) -> Any:
         try:
-            body = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
             return {}
+
+    def _valid_endings(self, body: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(body, dict):
             return {}
         endings: dict[str, dict[str, Any]] = {}
@@ -3425,27 +3800,38 @@ class HostedChatRuntime:
     ) -> None:
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
-        if state == "completed":
-            if self._nudge is not None:
+        repair_marker = False
+        if state not in {"completed", "ended"}:
+            # Older writers could stop after persisting the ending but before its
+            # journal write. Redelivery tells us whether a failed turn was a rebuild.
+            ending = self._read_turn_endings().get(message_id)
+            if ending is not None:
+                if ending["outcome"] == "success":
+                    journal[message_id] = "completed"
+                    self._write_journal(journal)
+                else:
+                    self._journal_unsuccessful(journal, message_id)
+                state = journal[message_id]
+                repair_marker = True
+        if state in {"completed", "ended"}:
+            if state == "completed":
+                replay = {**self._turn_ending(message_id), "replayed": True}
+            else:
+                replay = self._turn_ending(message_id, outcome="failed")
+            if state == "completed" and self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
                     "checkpoint_committed",
                     stage=self.conversation.stage_name,
                     payload=await self._checkpoint(),
                 )
+            elif repair_marker or message_id in self._pending_endings:
+                # Store the recovered pair before acknowledging, without promoting a rebuild.
+                await self._checkpoint()
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={**self._turn_ending(message_id), "replayed": True},
-                acknowledge_through=sequence,
-            )
-            return
-        if state == "ended":
-            # A rebuild turn that did not succeed fails again; nothing of it lands.
-            await self.client.emit(
-                "turn_completed",
-                stage=self.conversation.stage_name,
-                payload=self._turn_ending(message_id, outcome="failed"),
+                payload=replay,
                 acknowledge_through=sequence,
             )
             return
@@ -3819,8 +4205,11 @@ class HostedChatRuntime:
         command_sequence: int,
     ) -> dict[str, Any] | None:
         turn = asyncio.create_task(turn)
+        poll_backoff = _CommandPollBackoff()
         while True:
-            done, _pending = await asyncio.wait({turn}, timeout=0.5)
+            done, _pending = await asyncio.wait(
+                {turn}, timeout=poll_backoff.next_delay()
+            )
             if done:
                 await turn
                 return None
@@ -3841,6 +4230,7 @@ class HostedChatRuntime:
                 continue
             if not pending:
                 continue
+            poll_backoff.reset()
             said = str(pending[0]["kind"]) not in _NOT_MESSAGES
             # While building, the person speaking stops the turn so they are answered now;
             # the build carries on after. Afterwards a new message waits for the turn to end.
@@ -3886,36 +4276,101 @@ class HostedChatRuntime:
     ) -> None:
         visible_stage = self.conversation.stage_name
         deltas = _DeltaCleaner()
+        coalescer = _DeltaCoalescer(
+            max_wait_seconds=getattr(
+                self, "_delta_flush_window_seconds", _DELTA_FLUSH_WINDOW_SECONDS
+            ),
+            max_bytes=getattr(self, "_delta_flush_max_bytes", _DELTA_FLUSH_MAX_BYTES),
+        )
         delta_stage, delta_invocation_id = visible_stage, fallback_invocation_id
+
+        def _delta_spec(item: tuple[str, str, str, str, bool]) -> dict[str, Any]:
+            msg_id, d_stage, d_inv, d_text, d_partial = item
+            return {
+                "kind": "assistant_delta",
+                "message_id": msg_id,
+                "stage": d_stage,
+                "invocation_id": d_inv,
+                "payload": {"text": d_text, "partial": d_partial},
+            }
+
+        def _take_pending_delta_specs() -> list[dict[str, Any]]:
+            flushed = coalescer.flush()
+            return [_delta_spec(flushed)] if flushed is not None else []
+
+        async def _emit_events(batch: list[dict[str, Any]]) -> None:
+            if not batch:
+                return
+            emit_batch = getattr(self.client, "emit_batch", None)
+            if len(batch) > 1 and callable(emit_batch):
+                await emit_batch(batch)
+                return
+            for spec in batch:
+                await self.client.emit(
+                    str(spec["kind"]),
+                    payload=spec.get("payload"),
+                    message_id=spec.get("message_id"),
+                    stage=str(spec.get("stage") or ""),
+                    invocation_id=spec.get("invocation_id"),
+                    function_call_id=spec.get("function_call_id"),
+                )
+
+        async def _flush_pending_deltas() -> None:
+            pending = _take_pending_delta_specs()
+            if pending:
+                await _emit_events(pending)
+
         while True:
-            event = await queue.get()
+            timeout = coalescer.time_until_flush()
+            if timeout is not None:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=timeout)
+                except (TimeoutError, asyncio.TimeoutError):
+                    try:
+                        await _flush_pending_deltas()
+                    except ConversationLeaseEnded:
+                        pass
+                    except Exception:  # noqa: BLE001 - a lost delta flush must not end the turn.
+                        traceback.print_exc()
+                    continue
+            else:
+                event = await queue.get()
             try:
                 if event is None:
                     # The message ends here, before its assistant_message: what is held goes out.
+                    final_batch: list[dict[str, Any]] = []
                     rest = deltas.flush()
                     if rest:
-                        try:
-                            await self.client.emit(
-                                "assistant_delta",
+                        final_batch.extend(
+                            _delta_spec(item)
+                            for item in coalescer.append(
+                                rest,
                                 message_id=assistant_message_id,
                                 stage=delta_stage,
                                 invocation_id=delta_invocation_id,
-                                payload={"text": rest, "partial": True},
+                                partial=True,
                             )
+                        )
+                    final_batch.extend(_take_pending_delta_specs())
+                    if final_batch:
+                        try:
+                            await _emit_events(final_batch)
                         except ConversationLeaseEnded:
                             pass  # The client has said so once; nothing more can reach the platform.
                         except Exception:  # noqa: BLE001 - the pump still ends.
                             traceback.print_exc()
                     return
-                if event.kind == DONE and event.detail.get("outcome") == "failed":
-                    reason = event.detail.get("stop_reason")
-                    if reason in {"read_loop", "validation_loop"}:
-                        self._terminal_turn_failure = "build_stalled"
-                    elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
-                        self._terminal_turn_failure = "build_turn_limit"
-                    turn_failures.append(
-                        str(event.detail.get("error") or "stage failed")
-                    )
+                if event.kind == DONE:
+                    await _flush_pending_deltas()
+                    if event.detail.get("outcome") == "failed":
+                        reason = event.detail.get("stop_reason")
+                        if reason in {"read_loop", "validation_loop"}:
+                            self._terminal_turn_failure = "build_stalled"
+                        elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
+                            self._terminal_turn_failure = "build_turn_limit"
+                        turn_failures.append(
+                            str(event.detail.get("error") or "stage failed")
+                        )
                 stage = str(event.detail.get("stage") or self.conversation.stage_name)
                 invocation_id = str(
                     event.detail.get("invocation_id") or fallback_invocation_id
@@ -3923,28 +4378,34 @@ class HostedChatRuntime:
                 if event.detail.get("invocation_id"):
                     self.client.turn_context["active_invocation_id"] = invocation_id
                 if stage != visible_stage:
-                    await self.client.emit(
-                        "stage_changed",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        payload={"from": visible_stage, "to": stage},
+                    stage_batch = _take_pending_delta_specs()
+                    stage_batch.append(
+                        {
+                            "kind": "stage_changed",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "payload": {"from": visible_stage, "to": stage},
+                        }
                     )
+                    await _emit_events(stage_batch)
                     visible_stage = stage
                 if event.kind == TEXT and event.text:
                     emitted_text.append(event.text)
                     shown = deltas.feed(event.text)
                     delta_stage, delta_invocation_id = stage, invocation_id
                     if shown:
-                        await self.client.emit(
-                            "assistant_delta",
-                            message_id=assistant_message_id,
-                            stage=stage,
-                            invocation_id=invocation_id,
-                            payload={
-                                "text": shown,
-                                "partial": bool(event.detail.get("partial")),
-                            },
-                        )
+                        ready_deltas = [
+                            _delta_spec(item)
+                            for item in coalescer.append(
+                                shown,
+                                message_id=assistant_message_id,
+                                stage=stage,
+                                invocation_id=invocation_id,
+                                partial=bool(event.detail.get("partial")),
+                            )
+                        ]
+                        if ready_deltas:
+                            await _emit_events(ready_deltas)
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
                     offered = self._offered_tools()
@@ -3953,6 +4414,7 @@ class HostedChatRuntime:
                         self._unoffered_calls.add(call_id)
                         print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
                         continue
+                    tool_batch = _take_pending_delta_specs()
                     tool = event.tool.rsplit("__", 1)[-1]
                     self._tool_names[call_id] = tool
                     if self._nudge is not None:
@@ -3962,13 +4424,16 @@ class HostedChatRuntime:
                             self._nudge_dirty = False
                         elif tool not in READ_ONLY_TOOLS:
                             self._nudge_dirty = True
-                    await self.client.emit(
-                        "tool_started",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        function_call_id=call_id or None,
-                        payload={"tool": tool, "label": event.detail.get("label")},
+                    tool_batch.append(
+                        {
+                            "kind": "tool_started",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "function_call_id": call_id or None,
+                            "payload": {"tool": tool, "label": event.detail.get("label")},
+                        }
                     )
+                    await _emit_events(tool_batch)
                     if (
                         tool in _WRITING_TOOLS
                         or not isinstance(self.conversation, BuilderConversation)
@@ -3976,42 +4441,51 @@ class HostedChatRuntime:
                         getattr(self, "_land_on_turn_complete", False)
                         and tool == "submit_scenario"
                     ):
-                        checkpoint = await self._checkpoint()
-                        await self.client.emit(
-                            "checkpoint_committed",
-                            stage=stage,
-                            invocation_id=invocation_id,
-                            payload=checkpoint,
-                        )
+                        checkpoint = await self._checkpoint(force=False)
+                        if checkpoint is not None:
+                            await self.client.emit(
+                                "checkpoint_committed",
+                                stage=stage,
+                                invocation_id=invocation_id,
+                                payload=checkpoint,
+                            )
                 elif event.kind == RESULT:
                     call_id = str(event.detail.get("call_id") or "")
                     if call_id in self._unoffered_calls:
                         self._unoffered_calls.discard(call_id)
                         print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
                         continue
+                    result_batch = _take_pending_delta_specs()
                     tool = self._tool_names.get(call_id, "")
                     if tool == "check_health":
                         self._last_health = str(event.text or "")
                     failed = bool(event.detail.get("is_error"))
-                    await self.client.emit(
-                        "tool_result",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        function_call_id=call_id or None,
-                        payload={
-                            "tool": tool,
-                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
-                            "is_error": failed,
-                        },
+                    result_batch.append(
+                        {
+                            "kind": "tool_result",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "function_call_id": call_id or None,
+                            "payload": {
+                                "tool": tool,
+                                "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
+                                "is_error": failed,
+                            },
+                        }
                     )
+                    await _emit_events(result_batch)
                 elif event.kind == ARTIFACT:
-                    await self.client.emit(
-                        "tool_result",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        # Taken from the tool's own words, so it could be a URL.
-                        payload={"artifact": _redact(event.detail.get("path"))},
+                    artifact_batch = _take_pending_delta_specs()
+                    artifact_batch.append(
+                        {
+                            "kind": "tool_result",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            # Taken from the tool's own words, so it could be a URL.
+                            "payload": {"artifact": _redact(event.detail.get("path"))},
+                        }
                     )
+                    await _emit_events(artifact_batch)
             except ConversationLeaseEnded:
                 # Refused locally once the lease has ended; the client has already said so once,
                 # so each event still queued is dropped quietly rather than with a traceback.
@@ -4023,7 +4497,9 @@ class HostedChatRuntime:
                 queue.task_done()
 
     async def _run_platform_simulation(self, _args: dict[str, Any]) -> dict[str, Any]:
-        status = await self.client.rerun(self.workspace)
+        async with self._checkpoint_lock:
+            self._consolidate_ending_shards()
+            status = await self.client.rerun(self.workspace)
         return {
             "content": [
                 {
@@ -4217,9 +4693,10 @@ class HostedChatRuntime:
             )
         else:
             deadline = None
+        poll_backoff = _CommandPollBackoff()
         with asking_a_person():
             while not self.stopping.is_set():
-                if deadline is not None and time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     if self._designing():
                         return await self._park_design(asked)
                     return await self._park_build(question, options, asked)
@@ -4283,7 +4760,14 @@ class HostedChatRuntime:
                     if isinstance(command_payload.get("design_edits"), dict):
                         reply["design_edits"] = command_payload["design_edits"]
                     return reply
-                await asyncio.sleep(0.5)
+                remaining = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                delay = poll_backoff.next_delay(remaining=remaining)
+                if delay > 0:
+                    await asyncio.sleep(delay)
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
         )
@@ -4408,7 +4892,13 @@ class HostedChatRuntime:
         if isinstance(ledger, dict):
             self._write_dotfile(_LEDGER, ledger)
 
-    async def _checkpoint(self) -> dict[str, Any]:
+    async def _checkpoint(self, *, force: bool = True) -> dict[str, Any] | None:
+        if not force and self._last_tool_checkpoint_at is not None:
+            if (
+                time.monotonic() - self._last_tool_checkpoint_at
+                < self._tool_checkpoint_debounce_seconds
+            ):
+                return None
         if self._record_provider_session():
             try:
                 await self.client.append_session(
@@ -4425,15 +4915,24 @@ class HostedChatRuntime:
                 pass
         if self._control_only():
             async with self._checkpoint_lock:
-                files = {}
-                for name in (_JOURNAL, _PENDING_QUESTION):
-                    path = self.workspace / name
-                    if path.is_file():
-                        files[name] = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(files.get(_PENDING_QUESTION), dict):
-                    files[_PENDING_QUESTION] = cleaned_pending_question(
-                        files[_PENDING_QUESTION]
-                    )
+                files: dict[str, Any] = {}
+                current_journal = self._read_journal()
+                journal_delta: dict[str, str | None] = {
+                    key: value
+                    for key, value in current_journal.items()
+                    if self._checkpointed_journal.get(key) != value
+                }
+                for key in self._checkpointed_journal:
+                    if key not in current_journal:
+                        journal_delta[key] = None
+                if journal_delta:
+                    files[_JOURNAL] = journal_delta
+                pending_path = self.workspace / _PENDING_QUESTION
+                if pending_path.is_file():
+                    pending_data = json.loads(pending_path.read_text(encoding="utf-8"))
+                    if isinstance(pending_data, dict):
+                        pending_data = cleaned_pending_question(pending_data)
+                    files[_PENDING_QUESTION] = pending_data
                 self._read_turn_endings()  # initialize once for a pre-existing workspace
                 new_endings = self._pending_endings.copy()
                 if new_endings:
@@ -4448,12 +4947,53 @@ class HostedChatRuntime:
                         }
                     ],
                 )
+                self._checkpointed_journal = dict(current_journal)
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
+                self._compact_turn_endings()
+                self._last_tool_checkpoint_at = None if force else time.monotonic()
                 return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
-            return await self.client.checkpoint(self.workspace)
+            if not force and self._last_tool_checkpoint_at is not None:
+                if (
+                    time.monotonic() - self._last_tool_checkpoint_at
+                    < self._tool_checkpoint_debounce_seconds
+                ):
+                    return None
+            self._consolidate_ending_shards()
+            previous_digest = getattr(self.client, "_last_checkpoint_digest", None)
+            if not force and isinstance(self.client, ConversationClient):
+                result = await self.client.checkpoint(
+                    self.workspace, skip_if_unchanged=True
+                )
+            else:
+                result = await self.client.checkpoint(self.workspace)
+            # Only per-tool checkpoints advance the tool debounce timer; turn-boundary
+            # checkpoints (force=True) reset it so the next turn's first write persists.
+            self._last_tool_checkpoint_at = None if force else time.monotonic()
+            current_digest = getattr(self.client, "_last_checkpoint_digest", None)
+            if (
+                not force
+                and previous_digest is not None
+                and current_digest == previous_digest
+            ):
+                return None
+            return result
+
+    def _compact_turn_endings(self) -> None:
+        # A concurrent ending may have been recorded while the append was in flight.
+        # Keep its loose file until the coordinator acknowledges it.
+        if self._pending_endings:
+            return
+        endings = self._read_turn_endings()
+        # Pay for rewriting the snapshot only after a proportional batch of new files.
+        if len(self._loose_ending_paths) < max(32, len(endings) // 8):
+            return
+        self._write_dotfile(_TURN_ENDINGS, endings)
+        for path in self._loose_ending_paths:
+            path.unlink(missing_ok=True)
+        self._loose_ending_paths.clear()
 
     def _coordinator_state_key(self) -> dict[str, str]:
         return {
@@ -4467,7 +5007,41 @@ class HostedChatRuntime:
         entries = body.get("entries") or []
         if not entries:
             return
-        files = entries[-1]["files"]
+        # Each entry holds only the endings added since the one before it.
+        endings: dict[str, Any] = {}
+        journal_state: dict[str, str] = {}
+        has_journal = False
+        for entry in entries:
+            entry_files = entry.get("files") or {}
+            added = entry_files.get(_TURN_ENDINGS)
+            if isinstance(added, dict):
+                endings.update(added)
+            for journal_patch in (entry_files.get(_JOURNAL), entry.get("journal_delta")):
+                if isinstance(journal_patch, dict):
+                    for key, value in journal_patch.items():
+                        if value is None:
+                            journal_state.pop(str(key), None)
+                        else:
+                            journal_state[str(key)] = str(value)
+                    has_journal = True
+        files = dict(entries[-1]["files"])
+        if has_journal:
+            files[_JOURNAL] = dict(journal_state)
+        # A missing ending or a proven local replacement can bring its marker along.
+        remote = self._valid_endings(endings)
+        reconciled, superseded = self._load_turn_endings(remote)
+        local_only = {
+            key: value for key, value in reconciled.items() if value != remote.get(key)
+        }
+        if local_only:
+            journal = self._read_journal()
+            terminal = {
+                key: journal[key]
+                for key in local_only
+                if journal.get(key) in {"completed", "ended"}
+            }
+            if terminal:
+                files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
         for name in (_JOURNAL, _PENDING_QUESTION):
             path = self.workspace / name
             if name in files:
@@ -4476,25 +5050,18 @@ class HostedChatRuntime:
                 temporary.replace(path)
             else:
                 path.unlink(missing_ok=True)
-        # Each entry holds only the endings added since the one before it.
-        endings: dict[str, Any] = {}
-        for entry in entries:
-            added = (entry.get("files") or {}).get(_TURN_ENDINGS)
-            if isinstance(added, dict):
-                endings.update(added)
         path = self.workspace / _TURN_ENDINGS
-        if endings:
-            temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(endings), encoding="utf-8")
-            temporary.replace(path)
+        # Install the reconciled snapshot before discarding superseded local shards.
+        self._checkpointed_journal = dict(journal_state)
+        self._endings = reconciled
+        self._pending_endings = local_only
+        if self._endings:
+            self._write_dotfile(_TURN_ENDINGS, self._endings)
         else:
             path.unlink(missing_ok=True)
-        # Local records can include an ending whose coordinator append failed.
-        self._endings = None
-        self._pending_endings.clear()
-        for key, value in self._read_turn_endings().items():
-            if endings.get(key) == value:
-                self._pending_endings.pop(key, None)
+        for shard in superseded:
+            shard.unlink(missing_ok=True)
+            self._loose_ending_paths.discard(shard)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:

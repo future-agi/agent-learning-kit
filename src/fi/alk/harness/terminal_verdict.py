@@ -41,6 +41,7 @@ from enum import Enum
 from typing import Any, Mapping, Protocol, Sequence, TypeVar
 
 from .judge import INCONCLUSIVE, UNMEASURED
+from .reward_weighting import validate_score_inputs
 
 # The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
 # every reward names the rules that scored it and two rewards are comparable only when it matches
@@ -87,6 +88,20 @@ class Decision:
     # Each task sub-goal's outcome by name: True, False, or None when undecided. An observation for a trainer that
     # wants to shape its own signal; never part of the reward, which stays the one number above.
     sub_goals: Mapping[str, bool | None] | None = None
+    # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
+    operator_detail: str | None = None
+    # The optional weighted reward block, set only by a grader whose episode asked for it. Beside the reward above and
+    # never in place of it: `reward_for` does not read it.
+    weighted: Mapping[str, Any] | None = None
+    # A verifier's own continuous result, for a domain whose truth is a number rather than a list of sub-goals: 0.0 to
+    # 1.0, higher is better. `status` is explicit (passed by the verifier via `scored_decision`), never read by
+    # `reward_for`.
+    score: float | None = None
+    score_threshold: float | None = None
+    # A must-not was broken or a known exploit was used: the trial is FAILED and its weighted reward is 0.0.
+    score_gate: bool = False
+    # The verifier's id and version, e.g. "cer.v1": two scores are comparable only when it matches.
+    score_verifier: str | None = None
 
     @property
     def graded(self) -> bool:
@@ -166,6 +181,18 @@ def off_script_view(
     return view
 
 
+def _unmeasured_details(undecided: Sequence[SubGoalLike]) -> str:
+    """Operator-only diagnostic details for sub-goals whose reason carries the UNMEASURED prefix."""
+    parts: list[str] = []
+    for result in undecided:
+        reason = result.reason or ""
+        if not reason.startswith(UNMEASURED):
+            continue
+        why = reason.removeprefix(UNMEASURED).strip()
+        parts.append(f"{result.name}: {why}" if why else result.name)
+    return "; ".join(parts)
+
+
 def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) -> Decision:
     """Which fault an unsettled task sub-goal is: unreadable evidence, or an undecided judge.
 
@@ -178,16 +205,21 @@ def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) 
         for result in undecided
     )
     names = ", ".join(result.name for result in undecided)
+    details = _unmeasured_details(undecided)
     if unmeasured:
         return Decision(
             status=Status.ERRORED,
             failure_code="evidence_unmeasured",
             failure_detail=f"a sub-goal's evidence could not be read: {names}",
+            operator_detail=f"a sub-goal's evidence could not be read: {details}",
         )
     return Decision(
         status=Status.ERRORED,
         failure_code="judge_undecided",
         failure_detail="a judged sub-goal was not decided",
+        operator_detail=(
+            f"a judged sub-goal was not decided (unmeasured: {details})" if details else None
+        ),
     )
 
 
@@ -289,3 +321,37 @@ def reward_for(decision: Decision) -> float | None:
     if decision.status is Status.FAILED:
         return REWARD_FAIL
     return None
+
+
+def scored_decision(
+    passed: bool,
+    score: float,
+    verifier: str,
+    gate: bool = False,
+    threshold: float | None = None,
+    *,
+    provenance: Mapping[str, Any] | None = None,
+) -> Decision:
+    """A graded decision from a verifier's own continuous score with explicit pass/fail.
+
+    ``status`` is taken directly from ``passed``, never derived from ``score >= threshold``. Raises ValueError for
+    invalid inputs or ``gate=True`` with ``passed=True``. Stamps ``provenance["verifier"]`` with the verifier id and
+    optional pass threshold. A verifier with nothing to read does not call this: it returns
+    ``Decision(Status.ERRORED, "evidence_unmeasured", ...)``, as every grader does.
+    """
+
+    score_f, threshold_f, verifier_id = validate_score_inputs(
+        passed, score, verifier, gate=gate, threshold=threshold
+    )
+    return Decision(
+        status=Status.PASSED if passed else Status.FAILED,
+        # Where every caller of the official reward reads which verifier scored it, and at what pass mark.
+        provenance={
+            **(provenance or {}),
+            "verifier": {"id": verifier_id, "pass_threshold": threshold_f},
+        },
+        score=score_f,
+        score_threshold=threshold_f,
+        score_gate=gate,
+        score_verifier=verifier_id,
+    )

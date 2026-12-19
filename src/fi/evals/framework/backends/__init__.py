@@ -30,6 +30,17 @@ from .base import (
     TaskStatus,
 )
 from .thread_pool import ThreadPoolBackend, ThreadPoolConfig
+from .provider_batch import (
+    SUPPORTED_BATCH_PROVIDERS,
+    ProviderBatchBackend,
+    ProviderBatchConfig,
+    ProviderBatchError,
+    ProviderBatchJob,
+    ProviderBatchResult,
+    ProviderBatchRowRequest,
+    ProviderBatchRowResult,
+    UnsupportedBatchProviderError,
+)
 from ._container import (
     DEFAULT_IMAGE,
     EVAL_PAYLOAD_ENV,
@@ -55,6 +66,16 @@ __all__ = [
     # Thread Pool
     "ThreadPoolBackend",
     "ThreadPoolConfig",
+    # Provider Batch API
+    "SUPPORTED_BATCH_PROVIDERS",
+    "ProviderBatchBackend",
+    "ProviderBatchConfig",
+    "ProviderBatchError",
+    "ProviderBatchJob",
+    "ProviderBatchResult",
+    "ProviderBatchRowRequest",
+    "ProviderBatchRowResult",
+    "UnsupportedBatchProviderError",
     # Temporal (optional)
     "TemporalBackend",
     "TemporalConfig",

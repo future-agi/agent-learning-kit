@@ -82,6 +82,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return int(rl_main(args[1:]))
     if command in {"bench", "benchmark"}:
         return _bench(args[1:])
+    if command in {"inspect-model", "model-inspect", "scan-model"}:
+        return _inspect_model(args[1:])
     if command == "public-benchmarks":
         return _public_benchmarks(args[1:])
     if command == "eval":
@@ -746,7 +748,9 @@ def _eval_cli(args: Sequence[str]) -> int:
 
     try:
         command = get_command(app)
-        command.main(
+        # With standalone_mode=False, Click returns the code of a raised Exit
+        # (typer.Exit) instead of raising it, so the return value is the exit code.
+        rv = command.main(
             args=list(args),
             prog_name="agent-learn eval-cli",
             standalone_mode=False,
@@ -755,12 +759,16 @@ def _eval_cli(args: Sequence[str]) -> int:
         code = exc.code
         return int(code) if isinstance(code, int) else 1
     except Exception as exc:
+        # A usage error (a missing or bad option): Click shows it and gives its exit code.
+        if callable(getattr(exc, "show", None)) and isinstance(getattr(exc, "exit_code", None), int):
+            exc.show()
+            return int(exc.exit_code)
         if exc.__class__.__name__ == "Exit":
             exit_code = getattr(exc, "exit_code", 0)
             return int(exit_code) if isinstance(exit_code, int) else 1
         print(f"agent-learn eval-cli: {exc}", file=sys.stderr)
         return 1
-    return 0
+    return int(rv) if isinstance(rv, int) and not isinstance(rv, bool) else 0
 
 
 def _run(args: Sequence[str]) -> int:
@@ -837,19 +845,174 @@ def _run(args: Sequence[str]) -> int:
     return int(payload.get("exit_code", 0))
 
 
+def _inspect_model(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn inspect-model",
+        description=(
+            "Inspect a model weight/checkpoint artifact (GGUF, safetensors, ONNX, "
+            "or PyTorch/pickle) statically for metadata, architecture, quantization, "
+            "tensor inventory, and supply-chain safety findings without executing code. "
+            "Distinct from 'agent-learn harness', which scans agent application code."
+        ),
+    )
+    parser.add_argument("path", help="Path to a model file or checkpoint directory.")
+    parser.add_argument(
+        "--format",
+        default="auto",
+        choices=["auto", "safetensors", "gguf", "onnx", "pytorch"],
+        help="Model container format (default: auto-detect).",
+    )
+    parser.add_argument(
+        "--max-tensors",
+        type=int,
+        default=200,
+        help="Maximum tensor entries to include in the inventory (default: 200).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 if any high or critical safety finding is detected.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument("-o", "--output", default=None, help="Write JSON report to PATH.")
+    parser.add_argument("--quiet", action="store_true")
+    parsed = parser.parse_args(list(args))
+
+    try:
+        from fi.alk import model_inspect
+    except Exception as exc:
+        return _vendored_import_failed("agent-learn inspect-model", exc)
+
+    try:
+        report = model_inspect.inspect_model_path(
+            parsed.path,
+            format=parsed.format,
+            max_tensors=parsed.max_tensors,
+        )
+    except Exception as exc:
+        print(f"agent-learn inspect-model: {exc}", file=sys.stderr)
+        return 1
+
+    if parsed.output is not None:
+        out = Path(parsed.output).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if not parsed.quiet and not parsed.as_json:
+            print(f"wrote {out}")
+
+    if not parsed.quiet:
+        if parsed.as_json or parsed.output is None:
+            if parsed.as_json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                safety = report.get("safety") or {}
+                if report.get("is_directory"):
+                    print(
+                        f"model directory: {report['path']} "
+                        f"(files={report['file_count']}, arch={report.get('architecture')}, "
+                        f"safe={safety.get('safe')}, risk={safety.get('risk_level')})"
+                    )
+                else:
+                    ts = report.get("tensor_summary") or {}
+                    print(
+                        f"{report['filename']} [{report['format']}]: "
+                        f"arch={report.get('architecture')}, quant={report.get('quantization')}, "
+                        f"tensors={ts.get('total_tensors')}, params={ts.get('total_parameters')}, "
+                        f"safe={safety.get('safe')}, risk={safety.get('risk_level')}"
+                    )
+                for finding in safety.get("findings") or []:
+                    print(
+                        f"  [{finding['severity']}] {finding['code']}: {finding['message']}"
+                    )
+
+    if parsed.strict and not (report.get("safety") or {}).get("safe", True):
+        return 1
+    return 0
+
+
+def _bench_list(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn bench list",
+        description="List bundled benchmark suites packaged with Agent Learning Kit.",
+    )
+    parser.add_argument(
+        "--modality",
+        default=None,
+        help="Filter suites by modality (e.g. coding, voice, tool).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output.",
+    )
+    parsed = parser.parse_args(list(args))
+    try:
+        bench = _bench_module()
+    except Exception as exc:
+        return _vendored_import_failed("agent-learn bench list", exc)
+
+    suites = bench.list_bundled_bench_suites(modality=parsed.modality)
+    if parsed.as_json:
+        print(
+            json.dumps(
+                {"status": "listed", "exit_code": 0, "suites": suites},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if not suites:
+        print("No bundled suites matched.")
+        return 0
+    for item in suites:
+        print(
+            f"{item['id']} (v{item['version']}, modality={item['modality']}, "
+            f"mode={item['control_mode']}, grading={item['grading']}, "
+            f"tasks={item['task_count']}): {item['description']}"
+        )
+        print(f"  example: {item['example_command']}")
+    return 0
+
+
 def _bench(args: Sequence[str]) -> int:
+    if args and args[0] == "list":
+        return _bench_list(args[1:])
     if args and args[0] == "public":
         return _public_benchmarks(args[1:])
     if args and args[0] == "import-public":
         return _bench_import_public(args[1:])
     parser = argparse.ArgumentParser(
         prog="agent-learn bench",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Run a benchmark suite against an agent through the unified harness "
-            "(push / artifact_in / pull control modes; any modality)."
+            "(push / artifact_in / pull control modes; any modality).\n\n"
+            "Subcommands:\n"
+            "  list               Discover bundled suites (coding, codeexec, voice, pull)\n"
+            "  public             Inspect/seal public benchmark releases\n"
+            "  import-public      Import a public benchmark from a pinned checkout"
+        ),
+        epilog=(
+            "Bundled suites & examples:\n"
+            "  agent-learn bench list\n"
+            "  agent-learn bench coding --mode artifact_in --reference\n"
+            "  agent-learn bench codeexec --mode artifact_in --reference\n"
+            "  agent-learn bench ./my_suite.json --mode artifact_in --submission-file sub.json"
         ),
     )
-    parser.add_argument("suite", help="Path to a bench suite / task dataset JSON.")
+    parser.add_argument(
+        "suite",
+        help=(
+            "Bundled suite name (e.g. 'coding', 'codeexec') or path to a "
+            "bench suite / task dataset JSON."
+        ),
+    )
     agent_group = parser.add_mutually_exclusive_group()
     agent_group.add_argument(
         "--agent",
@@ -860,9 +1023,9 @@ def _bench(args: Sequence[str]) -> int:
     )
     parser.add_argument(
         "--mode",
-        default="push",
+        default=None,
         choices=["push", "artifact_in", "pull"],
-        help="Control mode (default: push).",
+        help="Control mode (defaults to artifact_in with --reference/--submission-file, else push).",
     )
     parser.add_argument(
         "--submission-file",
@@ -900,13 +1063,17 @@ def _bench(args: Sequence[str]) -> int:
     parser.add_argument("-o", "--output", default=None)
     parser.add_argument("--quiet", action="store_true")
     parsed = parser.parse_args(list(args))
+    if parsed.mode is None:
+        parsed.mode = (
+            "artifact_in" if (parsed.reference or parsed.submission_file) else "push"
+        )
 
     try:
         bench = _bench_module()
     except Exception as exc:
         return _vendored_import_failed("agent-learn bench", exc)
 
-    suite_path = Path(parsed.suite).expanduser()
+    suite_path = bench.resolve_bench_suite_path(parsed.suite)
 
     agent: dict[str, Any] | None = None
     if parsed.agent_file:
@@ -1960,7 +2127,14 @@ def _run_live_lane_manifest(
             },
         }
         if verdict == "void":
-            row["failure_layer"] = "lane_infra"
+            layers = {
+                repeat["failure_layer"] for repeat in block.get("per_repeat") or []
+                if isinstance(repeat, Mapping) and repeat.get("failure_layer")
+            } or {"lane_infra"}
+            if len(layers) == 1:
+                row["failure_layer"] = next(iter(layers))
+            else:
+                row["failure_layers"] = sorted(layers)
         scenario_rows.append(row)
         for finding in lane_payload.get("findings") or []:
             if isinstance(finding, Mapping):
@@ -5612,6 +5786,7 @@ _CONTRACT_FINDING_TOKENS = (
     "simulation_contract_invalid", "cast_role_unknown", "counterpart_misclassified",
     "objective_guards_missing", "world_kind_unsupported", "tool_mock_level_undeclared",
     "tool_mock_replay_missing", "tool_mock_live_unkeyed", "world_kind_refusal",
+    "no_evaluator_wired",
 )
 
 
@@ -5627,7 +5802,11 @@ def _contract_finding_from_error(message: str) -> dict:
         "type": token,
         "level": "error",
         "reason": message.splitlines()[0] if message else token,
-        "remediation": "see the simulation contract docs (agent-learn simulation validate)",
+        "remediation": (
+            "pass a cell_scorer to fi.alk.practice.run_practice_loop"
+            if token == "no_evaluator_wired"
+            else "see the simulation contract docs (agent-learn simulation validate)"
+        ),
     }
 
 
@@ -6512,7 +6691,7 @@ def _scenario(args: Sequence[str]) -> int:
         return _vendored_import_failed("agent-learn scenario", exc)
     parser = argparse.ArgumentParser(
         prog="agent-learn scenario",
-        description="Scenario studio: generate, synth, expand, coverage, and list.",
+        description="Scenario studio: generate, from-policy, synth, expand, coverage, and list.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -6521,13 +6700,41 @@ def _scenario(args: Sequence[str]) -> int:
     agent_source = generate.add_mutually_exclusive_group(required=True)
     agent_source.add_argument("--agent-definition", default=None)
     agent_source.add_argument("--platform-agent-definition-id", default=None)
+    agent_source.add_argument(
+        "--policy",
+        default=None,
+        help="Path to a policy document (.pdf, .md, .txt, .json, .yaml) for offline rule-mapped scenario generation.",
+    )
     generate.add_argument("--platform-agent-version-id", default=None)
     generate.add_argument("--description", default=None)
     generate.add_argument("--custom-instruction", default=None)
     generate.add_argument("--rows", type=int, default=10)
     generate.add_argument("--poll-interval", type=float, default=2.0)
     generate.add_argument("--timeout", type=float, default=900.0)
+    generate.add_argument(
+        "--kind",
+        default="task",
+        choices=["task", "adversarial", "regression", "perturbation", "composed"],
+    )
+    generate.add_argument("--library", default=None)
     generate.add_argument("--output", required=True)
+
+    from_policy = sub.add_parser(
+        "from-policy",
+        help="Extract testable rules from a policy document, generate rule-mapped scenarios, and report rule coverage.",
+    )
+    from_policy.add_argument("--policy", required=True, help="Path to .pdf, .md, .txt, .json, or .yaml policy file.")
+    from_policy.add_argument(
+        "--kind",
+        default="task",
+        choices=["task", "adversarial", "regression", "perturbation", "composed"],
+    )
+    from_policy.add_argument("--include-rule", nargs="+", default=None)
+    from_policy.add_argument("--exclude-rule", nargs="+", default=None)
+    from_policy.add_argument("--max-scenarios", type=int, default=None)
+    from_policy.add_argument("--components-dir", default=None, help="Directory to write per-rule component JSON files.")
+    from_policy.add_argument("--library", default=None, help="Optional studio library directory to admit scenarios into.")
+    from_policy.add_argument("--output", default=None, help="Optional path to write the full rule+scenario bundle JSON.")
 
     synth = sub.add_parser("synth")
     synth.add_argument("--components", nargs="+", required=True)
@@ -6545,6 +6752,7 @@ def _scenario(args: Sequence[str]) -> int:
 
     coverage = sub.add_parser("coverage")
     coverage.add_argument("--library", required=True)
+    coverage.add_argument("--policy", default=None, help="Optional policy document to verify rule-ID coverage and uncover gaps.")
     coverage.add_argument("--budget", type=int, default=64)
     coverage.add_argument("--output", default=None)
 
@@ -6554,7 +6762,128 @@ def _scenario(args: Sequence[str]) -> int:
     parsed = parser.parse_args(list(args))
     from fi.simulate.simulation.models import Scenario as _Scenario
 
+    if parsed.subcommand == "from-policy":
+        try:
+            policy_path = Path(parsed.policy).expanduser().resolve()
+            bundle = studio.scenarios_from_policy(
+                policy_path,
+                kind=parsed.kind,
+                include_rule_ids=parsed.include_rule,
+                exclude_rule_ids=parsed.exclude_rule,
+                max_scenarios=parsed.max_scenarios,
+            )
+            component_paths: list[str] = []
+            if parsed.components_dir:
+                from fi.alk.studio._policy_scenarios import _safe_ident
+
+                cdir = Path(parsed.components_dir).expanduser().resolve()
+                cdir.mkdir(parents=True, exist_ok=True)
+                used_stems: set[str] = set()
+                for comp in bundle.components:
+                    base_stem = _safe_ident(str(comp.get("rule_id") or ""))
+                    stem = base_stem
+                    suffix = 2
+                    while stem in used_stems:
+                        stem = f"{base_stem}_{suffix}"
+                        suffix += 1
+                    used_stems.add(stem)
+                    cpath = (cdir / f"{stem}.json").resolve()
+                    if cpath.parent != cdir:
+                        raise ValueError(
+                            f"Refusing to write component outside components directory: {cpath}"
+                        )
+                    _write_structured_file(cpath, comp)
+                    component_paths.append(str(cpath))
+            refs: list[str] = []
+            if parsed.library:
+                for sc in bundle.scenarios:
+                    saved = studio.save_scenario(sc, library=parsed.library)
+                    refs.append(saved["ref"])
+            bundle_payload = bundle.to_dict()
+            if parsed.output:
+                out_path = Path(parsed.output).expanduser().resolve()
+                _write_structured_file(out_path, bundle_payload)
+                bundle_payload["output"] = str(out_path)
+            return _emit_studio_payload(
+                {
+                    "status": "generated",
+                    "exit_code": 0,
+                    "source": bundle.rule_set.source_name,
+                    "format": bundle.rule_set.format,
+                    "rules_extracted": len(bundle.rule_set.rules),
+                    "scenarios_generated": len(bundle.scenarios),
+                    "rule_ids": list(bundle.rule_set.rule_ids),
+                    "rule_map": bundle.rule_map,
+                    "rule_coverage": bundle.coverage,
+                    "components_written": component_paths,
+                    "refs": refs,
+                    "output": bundle_payload.get("output"),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 — structured CLI refusal
+            return _emit_studio_payload(
+                {
+                    "status": "refused",
+                    "exit_code": 1,
+                    "findings": [
+                        {
+                            "type": "policy_scenario_generation_failed",
+                            "level": "error",
+                            "reason": str(exc),
+                        }
+                    ],
+                }
+            )
+
     if parsed.subcommand == "generate":
+        if parsed.policy:
+            try:
+                policy_path = Path(parsed.policy).expanduser().resolve()
+                bundle = studio.scenarios_from_policy(
+                    policy_path,
+                    kind=parsed.kind,
+                    max_scenarios=int(parsed.rows) if parsed.rows else None,
+                )
+                output = Path(parsed.output).expanduser().resolve()
+                payload_out = bundle.to_dict()
+                payload_out["name"] = str(parsed.name)
+                _write_structured_file(output, payload_out)
+                refs = []
+                if parsed.library:
+                    for sc in bundle.scenarios:
+                        saved = studio.save_scenario(sc, library=parsed.library)
+                        refs.append(saved["ref"])
+                return _emit_studio_payload(
+                    {
+                        "status": "generated",
+                        "exit_code": 0,
+                        "mode": "policy_document",
+                        "scenario": {
+                            "name": str(parsed.name),
+                            "rows": len(bundle.scenarios),
+                            "output": str(output),
+                        },
+                        "rules_extracted": len(bundle.rule_set.rules),
+                        "rule_ids": list(bundle.rule_set.rule_ids),
+                        "rule_map": bundle.rule_map,
+                        "rule_coverage": bundle.coverage,
+                        "refs": refs,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 — structured CLI refusal
+                return _emit_studio_payload(
+                    {
+                        "status": "refused",
+                        "exit_code": 1,
+                        "findings": [
+                            {
+                                "type": "scenario_generation_failed",
+                                "level": "error",
+                                "reason": str(exc),
+                            }
+                        ],
+                    }
+                )
         try:
             agent_definition = None
             if parsed.agent_definition:
@@ -6626,17 +6955,8 @@ def _scenario(args: Sequence[str]) -> int:
             component = _load_structured_file(Path(component_path))
             name = str(component.get("name") or Path(component_path).stem)
             try:
-                scenario = _Scenario(
-                    name=name,
-                    description=component.get("description"),
-                    dataset=[{
-                        "persona": dict(component.get("persona") or {"name": "Task Owner", "role": "task-owner"}),
-                        "situation": str(component.get("situation") or name),
-                        "outcome": str(component.get("outcome") or "The task completes successfully."),
-                    }],
-                    kind=parsed.kind,
-                    goal={"states": [name], "success_state": name},
-                    verification={"checks": list(component.get("checks") or [])},
+                scenario = studio.scenario_from_component(
+                    component, kind=parsed.kind, default_name=name
                 )
             except Exception as exc:  # noqa: BLE001 — structured refusal
                 return _emit_studio_payload({
@@ -6654,6 +6974,8 @@ def _scenario(args: Sequence[str]) -> int:
                 "version": scenario.version,
                 "composed_from": [f"component:{name}"],
             }
+            if scenario.coverage and scenario.coverage.rule_obligations:
+                entry["rule_obligations"] = list(scenario.coverage.rule_obligations)
             if parsed.library:
                 saved = studio.save_scenario(scenario, library=parsed.library)
                 entry["ref"] = saved["ref"]
@@ -6698,7 +7020,25 @@ def _scenario(args: Sequence[str]) -> int:
                 scenarios.append(studio.load_scenario(entry["ref"], library=root))
             except ValueError:
                 continue
-        report = studio.coverage_report(scenarios)
+        policy_path = (
+            Path(parsed.policy).expanduser().resolve() if parsed.policy else None
+        )
+        try:
+            report = studio.coverage_report(scenarios, policy=policy_path)
+        except Exception as exc:  # noqa: BLE001 — structured refusal
+            return _emit_studio_payload(
+                {
+                    "status": "refused",
+                    "exit_code": 1,
+                    "findings": [
+                        {
+                            "type": "policy_coverage_failed",
+                            "level": "error",
+                            "reason": str(exc),
+                        }
+                    ],
+                }
+            )
         axes_grid: Dict[str, List[str]] = {}
         for scenario in scenarios:
             if scenario.coverage is None:
@@ -6710,16 +7050,31 @@ def _scenario(args: Sequence[str]) -> int:
                     axes_grid[axis] = sorted({*axes_grid[axis], *map(str, values)})
         residual = (
             studio.residual_uncovered_estimate(scenarios, axes_grid, budget=parsed.budget)
-            if len(axes_grid) >= 2 else report["residual_uncovered"]
+            if len(axes_grid) >= 2 else dict(report["residual_uncovered"])
         )
-        payload = {
+        obligations = dict(report["obligation_coverage"])
+        if obligations.get("declared", 0) == 0:
+            # Never report 1.0 full measured coverage when 0 obligations are declared.
+            obligations["rate"] = None
+            obligations["status"] = "undefined"
+            obligations["measured"] = False
+            obligations["note"] = (
+                "No obligations or policy rules declared; coverage is undefined rather than complete."
+            )
+            if residual.get("method") == "declared_obligations":
+                residual["rate"] = None
+                residual["status"] = "undefined"
+                residual["measured"] = False
+        payload: Dict[str, Any] = {
             "kind": AGENT_LEARNING_PERSONA_LIBRARY_KIND,  # coverage = index block
             "status": "reported",
             "exit_code": 0,
-            "obligations": report["obligation_coverage"],
+            "obligations": obligations,
             "residual_uncovered_estimate": residual,
             "metadata": report["metadata"],
         }
+        if "rule_coverage" in report:
+            payload["policy_coverage"] = report["rule_coverage"]
         raw_path = root / "coverage" / f"{int(time.time())}.json"
         _write_structured_file(raw_path, payload)
         payload["raw_data"] = str(raw_path)
@@ -7306,7 +7661,7 @@ def _help(error: Optional[str] = None) -> int:
             "replay, report, compare, baseline, promote-to-regression, shrink, "
             "optimize-eval, optimize-suite, suite, capabilities, actions, "
             "action-run, action-optimize, trust, redteam-corpus, release-proof, "
-            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, harness, rl, release"
+            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, inspect-model, harness, rl, release"
         ),
     )
     parser.print_help(sys.stderr if error else sys.stdout)

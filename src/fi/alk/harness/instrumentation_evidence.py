@@ -133,12 +133,17 @@ def detect_instrumentation(
     files in ``reached``, the code it imports from elsewhere in the repository, under one budget.
     With no Python file to read, and ``manifests``, from the packages the folder's package.json
     depends on: only while the runtime is unknown, since a Python runtime never runs them.
+    Returns ``"unknown"`` instead of ``"none"`` when the scan left code or a manifest unread.
     """
     if source_root is None:
         return "none"
-    imported, python_read = _python_imports(source_root.resolve(), reached)
+    imported, python_read, incomplete = _scan_python_imports(source_root.resolve(), reached)
     if not python_read:
-        return _node_instrumentation(source_root.resolve()) if manifests else "none"
+        if manifests:
+            manifest_answer = _node_instrumentation(source_root.resolve())
+            if manifest_answer != "none":
+                return manifest_answer
+        return "unknown" if incomplete else "none"
     if any(
         name.split(".")[0] == "fi_instrumentation"
         or name.split(".")[0].startswith("traceai_")
@@ -146,7 +151,7 @@ def detect_instrumentation(
     ):
         return "traceai"
     if not any(_within(name, _OTEL_SDK_TRACE) for name in imported):
-        return "none"
+        return "unknown" if incomplete else "none"
     # Only OTLP exporters decide the protocol; a console, Zipkin or Prometheus
     # exporter next to the gRPC one still leaves the gRPC exporter as the only OTLP one.
     exporters = {name for name in imported if _within(name, _OTEL_OTLP_EXPORTER)}
@@ -156,7 +161,7 @@ def detect_instrumentation(
         if not any(other.startswith(name + ".") for other in exporters)
     }
     if leaves and all(_within(name, _OTEL_GRPC_EXPORTER) for name in leaves):
-        return "none"
+        return "unknown" if incomplete else "none"
     return "opentelemetry"
 
 
@@ -179,17 +184,20 @@ def detect_node_instrumentation(source_root: Path, workdir: str) -> str:
     if package is None:
         return "none"
     # An unread manifest (a link, or past the size limit) still marks the package.
-    dependencies = _dependencies(_package_manifest(package / _PACKAGE_JSON))
+    pkg_manifest, unread = _read_package_manifest(package / _PACKAGE_JSON)
+    dependencies = _dependencies(pkg_manifest)
     above = next(
         (candidate for candidate in package.parents
          if candidate.is_relative_to(root) and _manifest_exists(candidate)),
         None,
     )
     if above is not None:
-        workspace = _package_manifest(above / _PACKAGE_JSON)
+        workspace, above_unread = _read_package_manifest(above / _PACKAGE_JSON)
+        unread = unread or above_unread
         if names_workspace_member(workspace, package.relative_to(above).as_posix()):
             dependencies |= _dependencies(workspace)
-    return _node_answer(dependencies)
+    answer = _node_answer(dependencies)
+    return "unknown" if answer == "none" and unread else answer
 
 
 def runs_javascript(language: str, command: Sequence[str]) -> bool | None:
@@ -273,7 +281,9 @@ def _maps_member(patterns: list[Any], member: str, budget: workspace_glob.Budget
 
 def _node_instrumentation(root: Path) -> str:
     """How a Node agent is traced, from the packages its package.json depends on."""
-    return _node_answer(_dependencies(_package_manifest(root / _PACKAGE_JSON)))
+    manifest, unread = _read_package_manifest(root / _PACKAGE_JSON)
+    answer = _node_answer(_dependencies(manifest))
+    return "unknown" if answer == "none" and unread else answer
 
 
 def _script_has_long_line(data: bytes) -> bool:
@@ -331,8 +341,14 @@ def detect_script_instrumentation(
     bytes_read = 0
     otel_packages: set[str] = set()
     stopped = False
+    unread = False
     work = _ScriptWork(_SCRIPT_INST_MAX_WORK)
-    for directory, subdirectories, files in os.walk(top, followlinks=False):
+
+    def _walk_error(_exc: OSError) -> None:
+        nonlocal unread
+        unread = True
+
+    for directory, subdirectories, files in os.walk(top, followlinks=False, onerror=_walk_error):
         subdirectories[:] = sorted(
             name
             for name in subdirectories
@@ -350,6 +366,7 @@ def detect_script_instrumentation(
                 continue
             if files_read >= _SCRIPT_INST_MAX_FILES:
                 stopped = True
+                unread = True
                 break
             files_read += 1
             remaining = min(
@@ -358,20 +375,25 @@ def detect_script_instrumentation(
             )
             if remaining <= 0:
                 stopped = True
+                unread = True
                 break
             data = _read_regular_bytes(os.path.join(directory, file_name), remaining)
             if data is None or len(data) > _SCRIPT_INST_MAX_FILE_BYTES:
+                unread = True
                 continue
             bytes_read += len(data)
             if bytes_read > _SCRIPT_INST_MAX_TOTAL_BYTES:
                 stopped = True
+                unread = True
                 break
             if _script_has_long_line(data):
+                unread = True
                 continue
             try:
                 specs = scan_js_instrumentation_imports(data, work=work)
             except _ScriptOverBudget:
                 stopped = True
+                unread = True
                 break
             for spec in specs:
                 if spec.startswith(_TRACEAI_SCOPE) or spec in _TRACEAI_PACKAGES:
@@ -384,7 +406,9 @@ def detect_script_instrumentation(
             break
     if otel_packages & _NODE_OTEL_SDKS and _NODE_JSON_EXPORTER in otel_packages:
         return "opentelemetry"
-    return manifest_answer
+    if manifest_answer != "none":
+        return manifest_answer
+    return "unknown" if unread else "none"
 
 
 def _node_answer(dependencies: set[str]) -> str:
@@ -397,19 +421,33 @@ def _node_answer(dependencies: set[str]) -> str:
     return "none"
 
 
-def _package_manifest(path: Path) -> dict[str, Any]:
-    """A package.json's fields; none for a link, a non-file, or one too large to read."""
+def _read_package_manifest(path: Path) -> tuple[dict[str, Any], bool]:
+    """A package.json's fields and whether an existing manifest could not be read."""
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return {}
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return {}, False
+    except OSError:
+        return {}, True
+    try:
+        if not stat.S_ISREG(mode):
+            return {}, True
         with path.open("rb") as handle:
             raw = handle.read(_LARGEST_PACKAGE_JSON + 1)
         if len(raw) > _LARGEST_PACKAGE_JSON:
-            return {}
+            return {}, True
         manifest = json.loads(raw)
     except (OSError, ValueError, RecursionError):
-        return {}
-    return manifest if isinstance(manifest, dict) else {}
+        return {}, True
+    if not isinstance(manifest, dict):
+        return {}, True
+    return manifest, False
+
+
+def _package_manifest(path: Path) -> dict[str, Any]:
+    """A package.json's fields; none for a link, a non-file, or one too large to read."""
+    manifest, _ = _read_package_manifest(path)
+    return manifest
 
 
 def _dependencies(manifest: dict[str, Any]) -> set[str]:
@@ -512,12 +550,26 @@ def _python_imports(
     needles: tuple[bytes, ...] = _NAMES,
 ) -> tuple[set[str], bool]:
     """The modules the Python files import, and whether there was any Python file to read."""
+    imported, python_read, _ = _scan_python_imports(root, reached, needles=needles)
+    return imported, python_read
+
+
+def _scan_python_imports(
+    root: Path,
+    reached: Iterable[Path] = (),
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
+) -> tuple[set[str], bool, bool]:
+    """The modules the Python files import, whether any Python file existed, and whether any
+    directory or file was left unread."""
     python_read = False
     imported: set[str] = set()
     local: set[str] = set()
+    unread: list[Path] = []
+    walk_errors: list[OSError] = []
     budget = ParseBudget()
     escapes = EscapeBudget(reader="instrumentation scan")
-    for directory, files in _python_folders(root, every=True):
+    for directory, files in _python_folders(root, every=True, onerror=walk_errors.append):
         if directory.parent == root and "__init__.py" in files:
             # Only a package at the top of the repository sits ahead of the
             # installed one; app/opentelemetry is imported as app.opentelemetry.
@@ -530,20 +582,40 @@ def _python_imports(
                 # Only a module at the top of the repository sits ahead of the
                 # installed package on the import path.
                 local.add(file_name[: -len(".py")])
-            _read_imports(directory / file_name, budget, escapes, imported, needles=needles)
+            _read_imports(
+                directory / file_name,
+                budget,
+                escapes,
+                imported,
+                needles=needles,
+                unread=unread,
+            )
     for path in sorted(reached):
         # The folder's own files were read above.
         if path.suffix == ".py" and not is_within(path, root):
             python_read = True
-            _read_imports(path, budget, escapes, imported, needles=needles)
-    return {name for name in imported if name.split(".")[0] not in local}, python_read
+            _read_imports(path, budget, escapes, imported, needles=needles, unread=unread)
+    return (
+        {name for name in imported if name.split(".")[0] not in local},
+        python_read,
+        bool(unread) or bool(walk_errors),
+    )
 
 
-def _python_folders(root: Path, *, every: bool = False) -> Iterable[tuple[Path, list[str]]]:
+def _python_folders(
+    root: Path,
+    *,
+    every: bool = False,
+    onerror: Any = None,
+) -> Iterable[tuple[Path, list[str]]]:
     """The folders the scan reads, each with its files: those holding a ``.py`` file, or with
     ``every`` all of them. An installed package (a ``.dist-info`` beside it) and the skipped
     names are not entered."""
-    for directory, subdirectories, files in os.walk(root):
+    try:
+        walk_iter = os.walk(root, onerror=onerror) if onerror is not None else os.walk(root)
+    except TypeError:
+        walk_iter = os.walk(root)
+    for directory, subdirectories, files in walk_iter:
         if Path(directory) != root and any(
             name.endswith(".dist-info") for name in subdirectories
         ):
@@ -564,13 +636,18 @@ def _read_imports(
     imported: set[str],
     *,
     needles: tuple[bytes, ...] = _NAMES,
+    unread: list[Path] | None = None,
 ) -> None:
-    text = read_module(path, needles=needles, escapes=escapes, also=(also := []))
+    text = read_module(
+        path, needles=needles, escapes=escapes, also=(also := []), unread=unread
+    )
     if text is None:
         return
     # An import and `python file.py` can read a crafted file two ways: each reading on its own.
     for reading in (text, *also):
         if not budget.spend(reading):
+            if unread is not None:
+                unread.append(path)
             continue
         tree = parsed_or_syntax_error(reading)
         if isinstance(tree, ast.Module):
@@ -579,6 +656,8 @@ def _read_imports(
             # A file the kit's own Python can't parse still imports what it imports: the line
             # search reads its absolute imports, so tracing there is not missed.
             imported.update(name for level, name in import_lines(reading) if not level)
+        elif unread is not None:
+            unread.append(path)
 
 
 def _imports(tree: ast.AST) -> set[str]:

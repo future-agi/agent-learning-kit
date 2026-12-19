@@ -19,6 +19,8 @@ The rules every adapter keeps, from ``_core``:
   sessions across all its processes, shared with test evaluations, which use up to 8 by default. That leaves 12 for
   training while evaluations use their default 8, so with several processes set it to 12 divided by their number.
   veRL splits the 12 across its agent-loop workers by default (at least 1 each); TRL refuses a generation batch larger than the cap rather than wait.
+* ``rewards.weighted_reward`` trains on the environment's optional weighted reward; ``rewards.subgoal_mean`` is the
+  older client-side mean and gives credit for sub-goals that hold when the agent does nothing.
 """
 
 from ._core import (
@@ -35,7 +37,7 @@ from .policy_capture import (
     build_grpo_batch,
     make_path_b_rollout_func,
 )
-from .rewards import subgoal_mean
+from .rewards import subgoal_mean, weighted_reward
 from .tito import TokenTrace
 
 __all__ = [
@@ -52,4 +54,5 @@ __all__ = [
     "difficulty_report",
     "make_path_b_rollout_func",
     "subgoal_mean",
+    "weighted_reward",
 ]

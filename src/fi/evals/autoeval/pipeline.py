@@ -6,11 +6,13 @@ evaluation pipelines from natural language descriptions or templates.
 
 import inspect
 import logging
+import math
 import time
-from types import SimpleNamespace
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Dict, Any, List, Optional, Type, Union
 
-from .types import AutoEvalResult, AppAnalysis
+from .types import AutoEvalResult, AppAnalysis, _framework_pass_rate
 from .config import AutoEvalConfig, EvalConfig, ScannerConfig
 from .analyzer import AppAnalyzer
 from .recommender import EvalRecommender
@@ -161,8 +163,9 @@ class AutoEvalPipeline:
         self.config = config
         self.analysis = analysis
         self._evaluator = None
+        self._built_class_specs: Optional[list[tuple[str, dict[str, Any]]]] = None
         self._scanner_pipeline = None
-        self._eval_instances: List[Any] = []
+        self._eval_configs: List[EvalConfig] = []
         self._scanner_instances: List[Any] = []
 
     @classmethod
@@ -299,6 +302,14 @@ class AutoEvalPipeline:
             if e.enabled and not self._is_core_metric(e.name)
         ]
 
+    @staticmethod
+    def _is_valid_score(score: Any) -> bool:
+        return (
+            isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and math.isfinite(float(score))
+        )
+
     def _run_core_metrics(
         self,
         inputs: Dict[str, Any],
@@ -306,6 +317,7 @@ class AutoEvalPipeline:
     ) -> List[Any]:
         """Run core metrics via evaluate() API and return EvalResults."""
         from fi.evals import evaluate as core_evaluate
+        from fi.evals.core.result import EvalResult
 
         metric_configs = self._get_metric_configs()
         if not metric_configs:
@@ -321,43 +333,63 @@ class AutoEvalPipeline:
                     feedback_store=feedback_store,
                     **inputs,
                 )
-                results.append(result)
             except Exception as e:
+                # Record the metric as failed rather than dropping it: evaluate() then
+                # fails the run and reports the error, so a partial set never passes.
                 logger.warning(f"Core metric '{eval_config.name}' failed: {e}")
                 results.append(
-                    SimpleNamespace(
+                    EvalResult(
                         eval_name=eval_config.name,
                         score=None,
-                        error=str(e),
+                        passed=False,
+                        status="failed",
+                        error=f"{type(e).__name__}: {e}",
                     )
                 )
+                continue
+            if result.score is not None and not math.isfinite(result.score):
+                # Drop the score and any verdict derived from it: explicit passed=False.
+                result = replace(
+                    result, score=None, passed=False, status="failed",
+                    error="Core metric returned a non-finite score",
+                )
+            results.append(result)
         return results
 
     def _build_evaluator(self) -> None:
         """Build the evaluator with framework-class evaluations only."""
+        # The public config can change without going through this pipeline's add/remove
+        # (another pipeline may share it), so compare it with what was built last time.
+        class_configs = self._get_class_configs()
+        class_specs = [(c.name, c.params) for c in class_configs]
         if self._evaluator is not None:
-            return
+            try:
+                if class_specs == self._built_class_specs:
+                    return
+            except Exception:
+                pass  # A value that cannot be compared counts as changed.
 
         from fi.evals.framework import Evaluator, ExecutionMode
 
-        # Only build for non-metric (framework class) evals
+        self._evaluator = None
         self._eval_instances = []
-        for eval_config in self._get_class_configs():
+        self._eval_configs = []
+        for eval_config in class_configs:
             eval_class = _get_eval_class(eval_config.name)
             if eval_class is None:
-                valid_names = sorted(_EVAL_CLASS_REGISTRY)
-                raise ValueError(
-                    f"unknown evaluation {eval_config.name!r}; "
-                    f"valid: {', '.join(valid_names)}"
-                )
+                raise ValueError(f"unknown evaluation {eval_config.name!r}")
 
             try:
                 instance = eval_class(**eval_config.params)
-                self._eval_instances.append(instance)
+                if not callable(getattr(instance, "evaluate", None)):
+                    raise TypeError("expected an evaluation with an evaluate method")
             except Exception as e:
                 raise ValueError(
-                    f"Evaluation {eval_config.name} could not be built: {type(e).__name__}"
+                    f"Evaluation {eval_config.name!r} could not be built: {type(e).__name__}"
                 ) from e
+            # Appended together, after the checks, so the two lists stay index-aligned.
+            self._eval_instances.append(instance)
+            self._eval_configs.append(eval_config)
 
         if self._eval_instances:
             mode = (
@@ -371,6 +403,12 @@ class AutoEvalPipeline:
                 max_workers=self.config.parallel_workers,
                 fail_fast=self.config.fail_fast,
             )
+            # Copy only the outer params dicts: values are compared by identity first,
+            # so an uncopyable or heavy constructor argument does not force a rebuild.
+            self._built_class_specs = [
+                (name, dict(params) if isinstance(params, dict) else params)
+                for name, params in class_specs
+            ]
 
     def _build_scanner_pipeline(self) -> None:
         """Build the scanner pipeline with configured scanners."""
@@ -458,22 +496,36 @@ class AutoEvalPipeline:
                 print(f"Failed: {result.explain()}")
         """
         start_time = time.perf_counter()
+        required_rate = self.config.global_pass_rate
+        if not 0 <= required_rate <= 1:
+            raise ValueError("global_pass_rate must be between 0 and 1 inclusive")
+
+        if not isinstance(inputs, dict):
+            raise TypeError("evaluate() expects one input dictionary; evaluate each case separately")
 
         # Build components lazily
         self._build_evaluator()
+        # The evaluator was just checked against (or rebuilt from) these configs, in
+        # this order, so their thresholds line up with its results. A replaced config
+        # with the same name and params reuses the evaluator but brings its own threshold.
+        framework_configs = self._get_class_configs()
         self._build_scanner_pipeline()
 
         scan_result = None
         eval_result = None
-        metric_results = []
+        metric_results: List[Any] = []
         blocked_by_scanner = False
+        errors: List[str] = []
 
         # Run scanners first (fast)
         if self._scanner_pipeline:
-            content = scan_content or inputs.get("response", "")
+            content = inputs.get("response") if scan_content is None else scan_content
             context = inputs.get("context")
             scan_result = self._scanner_pipeline.scan(content, context)
             blocked_by_scanner = not scan_result.passed
+
+        enabled_metric_configs = self._get_metric_configs()
+        enabled_class_configs = self._get_class_configs()
 
         # Run evaluations if not blocked
         if not blocked_by_scanner:
@@ -489,38 +541,158 @@ class AutoEvalPipeline:
         if scan_result and not scan_result.passed:
             passed = False
 
-        # Check core metric results against thresholds
-        if metric_results:
-            metric_configs = {e.name: e for e in self._get_metric_configs()}
-            failed_count = 0
-            total_count = len(metric_results)
-            for r in metric_results:
-                config = metric_configs.get(getattr(r, "eval_name", ""))
-                threshold = config.threshold if config else 0.5
-                score = getattr(r, "score", None)
-                if score is None or score < threshold:
-                    failed_count += 1
-            if total_count > 0:
-                success_rate = (total_count - failed_count) / total_count
-                if success_rate < self.config.global_pass_rate:
-                    passed = False
-
-        if eval_result:
-            # Check if framework evaluations meet threshold
-            batch = eval_result.wait() if eval_result.is_future else eval_result.batch
-            if batch and batch.success_rate < self.config.global_pass_rate:
+        if not blocked_by_scanner and enabled_metric_configs:
+            if not self._score_core_metric_results(
+                metric_results, enabled_metric_configs, errors
+            ):
                 passed = False
 
-        total_latency = (time.perf_counter() - start_time) * 1000
-
-        return AutoEvalResult(
+        result = AutoEvalResult(
             passed=passed,
             scan_result=scan_result,
             eval_result=eval_result,
             metric_results=metric_results,
             blocked_by_scanner=blocked_by_scanner,
-            total_latency_ms=total_latency,
+            errors=errors,
+            # Read thresholds now, as core metrics do, so a changed threshold applies.
+            _framework_thresholds=tuple(c.threshold for c in framework_configs),
         )
+        if not blocked_by_scanner and enabled_class_configs:
+            if not self._score_framework_results(result, enabled_class_configs, errors):
+                result.passed = False
+
+        result.total_latency_ms = (time.perf_counter() - start_time) * 1000
+        return result
+
+    def _score_core_metric_results(
+        self,
+        metric_results: List[Any],
+        enabled_metric_configs: List[EvalConfig],
+        errors: List[str],
+    ) -> bool:
+        """Score core metrics: status, then explicit verdict, then threshold.
+
+        A metric that failed to run, returned an error, or gave neither a valid
+        score nor a verdict fails the run whatever global_pass_rate is, and is
+        reported in ``errors``. A metric that ran and missed its threshold only
+        counts against the pass rate.
+        """
+        metric_configs = {e.name: e for e in enabled_metric_configs}
+        execution_failure = False
+        passed_count = 0
+
+        for idx, r in enumerate(metric_results):
+            name = getattr(r, "eval_name", None) or (
+                enabled_metric_configs[idx].name
+                if idx < len(enabled_metric_configs)
+                else "unknown"
+            )
+            status = getattr(r, "status", "completed")
+            error = getattr(r, "error", None)
+            score = getattr(r, "score", None)
+            verdict = getattr(r, "explicit_passed", None)
+            if status != "completed" or error:
+                execution_failure = True
+                errors.append(f"Metric '{name}' failed: {error or f'status={status}'}")
+                continue
+            if score is not None and not self._is_valid_score(score):
+                execution_failure = True
+                errors.append(f"Metric '{name}' failed: non-finite score")
+                continue
+            if not isinstance(verdict, bool):
+                if score is None:
+                    execution_failure = True
+                    errors.append(f"Metric '{name}' failed: no score or verdict")
+                    continue
+                config = metric_configs.get(name)
+                threshold = config.threshold if config else 0.5
+                verdict = score >= threshold
+            passed_count += int(verdict)
+
+        if len(metric_results) < len(enabled_metric_configs):
+            execution_failure = True
+            errors.append(
+                f"Expected {len(enabled_metric_configs)} core metric results, "
+                f"got {len(metric_results)}"
+            )
+
+        if execution_failure:
+            return False
+        return passed_count / len(metric_results) >= self.config.global_pass_rate
+
+    def _score_framework_results(
+        self,
+        result: AutoEvalResult,
+        enabled_class_configs: List[EvalConfig],
+        errors: List[str],
+    ) -> bool:
+        """Score framework evaluations.
+
+        An evaluation that raised, returned a failed status or an error, or gave a
+        non-finite score fails the run whatever global_pass_rate is, and is reported
+        in ``errors``. Otherwise the run needs the configured pass rate.
+        """
+        eval_result = result.eval_result
+        if eval_result is None:
+            errors.append("Configured framework evaluations did not run")
+            return False
+
+        batch = eval_result.wait() if eval_result.is_future else eval_result.batch
+        if batch is None:
+            errors.append("Framework evaluation returned no batch result")
+            return False
+
+        execution_failure = False
+        if len(batch.results) < len(enabled_class_configs):
+            execution_failure = True
+            errors.append(
+                f"Expected {len(enabled_class_configs)} framework evaluation "
+                f"results, got {len(batch.results)}"
+            )
+
+        for idx, fw_res in enumerate(batch.results):
+            # Results come back in submission order: report the configured name.
+            name = (
+                enabled_class_configs[idx].name
+                if idx < len(enabled_class_configs)
+                else fw_res.eval_name
+            )
+            if not fw_res.succeeded:
+                execution_failure = True
+                fw_err = fw_res.error or getattr(fw_res.status, "value", "failed")
+                errors.append(f"Evaluation '{name}' failed: {fw_err}")
+                continue
+            val = fw_res.value
+            if isinstance(val, Mapping):
+                val_status, val_err, val_score = (
+                    val.get("status", "completed"), val.get("error"), val.get("score")
+                )
+            elif isinstance(val, (bool, int, float)):
+                val_status, val_err, val_score = "completed", None, val
+            else:
+                val_status = getattr(val, "status", "completed")
+                val_err = getattr(val, "error", None)
+                val_score = getattr(val, "score", None)
+            if val_status != "completed" or val_err:
+                execution_failure = True
+                errors.append(
+                    f"Evaluation '{name}' failed: {val_err or f'status={val_status}'}"
+                )
+                continue
+            if (
+                val_score is not None
+                and not isinstance(val_score, bool)
+                and not self._is_valid_score(val_score)
+            ):
+                execution_failure = True
+                errors.append(
+                    f"Evaluation '{name}' returned a non-finite score"
+                )
+
+        if execution_failure:
+            return False
+        rate = _framework_pass_rate(result._framework_outcomes())
+        return rate is not None and rate >= self.config.global_pass_rate
 
     def add(self, item: Union[EvalConfig, ScannerConfig]) -> "AutoEvalPipeline":
         """

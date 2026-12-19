@@ -7,7 +7,8 @@ import json
 import os
 import socket
 import time
-from typing import Any, Mapping, Optional
+from http.client import parse_headers
+from typing import Any, BinaryIO, Mapping, Optional
 from urllib.parse import urlparse
 
 from fi.simulate.agent.wrapper import (
@@ -170,26 +171,24 @@ class WebSocketAgentWrapper(AgentWrapper):
         if parsed.query:
             path = f"{path}?{parsed.query}"
         key = base64.b64encode(os.urandom(16)).decode("ascii")
-        with socket.create_connection((host, port), timeout=self.timeout) as sock:
-            sock.settimeout(self.timeout)
+        with socket.create_connection((host, port), timeout=self.timeout) as sock, sock.makefile("rb") as reader:
             status = self._handshake(
                 sock,
+                reader,
                 host=host,
                 port=port,
                 path=path,
                 key=key,
                 headers=headers,
             )
-            _send_text_frame(sock, json.dumps(payload, default=str), mask=True)
-            opcode, text = _read_frame(sock)
-            if opcode == 8:
-                raise ValueError("WebSocket target closed before returning JSON")
+            _send_frame(sock, 1, json.dumps(payload, default=str).encode("utf-8"))
+            text = _read_message(sock, reader, self.timeout)
             try:
-                _send_close_frame(sock)
+                _send_frame(sock, 8, b"")
             except OSError:
                 pass
         try:
-            response = json.loads(text or "{}")
+            response = json.loads(text)
         except json.JSONDecodeError as exc:
             raise ValueError(f"WebSocket target returned non-JSON response: {exc}") from exc
         if not isinstance(response, dict):
@@ -199,6 +198,7 @@ class WebSocketAgentWrapper(AgentWrapper):
     def _handshake(
         self,
         sock: socket.socket,
+        reader: BinaryIO,
         *,
         host: str,
         port: int,
@@ -218,16 +218,9 @@ class WebSocketAgentWrapper(AgentWrapper):
             f"{name}: {value}" for name, value in request_headers.items()
         ) + "\r\n\r\n"
         sock.sendall(request.encode("utf-8"))
-        response = _read_until(sock, b"\r\n\r\n").decode("utf-8", errors="replace")
-        lines = response.split("\r\n")
-        status_line = lines[0] if lines else ""
-        parts = status_line.split()
+        parts = reader.readline(65537).split()
         status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-        response_headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                name, value = line.split(":", 1)
-                response_headers[name.strip().lower()] = value.strip()
+        response_headers = parse_headers(reader)
         expected_accept = base64.b64encode(
             hashlib.sha1(
                 (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
@@ -265,62 +258,59 @@ def _normalize_protocol(value: str) -> str:
     return protocol
 
 
-def _read_until(sock: socket.socket, marker: bytes) -> bytes:
-    chunks: list[bytes] = []
-    data = b""
-    while marker not in data:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        data = b"".join(chunks)
-    return data
-
-
-def _send_text_frame(sock: socket.socket, text: str, *, mask: bool) -> None:
-    payload = text.encode("utf-8")
-    header = bytearray([0x81])
+def _send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
+    header = bytearray([0x80 | opcode])
     length = len(payload)
-    mask_bit = 0x80 if mask else 0
     if length < 126:
-        header.append(mask_bit | length)
+        header.append(0x80 | length)
     elif length <= 0xFFFF:
-        header.extend([mask_bit | 126, *length.to_bytes(2, "big")])
+        header.extend([0xFE, *length.to_bytes(2, "big")])
     else:
-        header.extend([mask_bit | 127, *length.to_bytes(8, "big")])
-    if mask:
-        key = os.urandom(4)
-        masked = bytes(byte ^ key[index % 4] for index, byte in enumerate(payload))
-        sock.sendall(bytes(header) + key + masked)
-    else:
-        sock.sendall(bytes(header) + payload)
+        header.extend([0xFF, *length.to_bytes(8, "big")])
+    key = os.urandom(4)
+    masked = bytes(byte ^ key[index % 4] for index, byte in enumerate(payload))
+    sock.sendall(bytes(header) + key + masked)
 
 
-def _send_close_frame(sock: socket.socket) -> None:
-    sock.sendall(b"\x88\x80" + os.urandom(4))
+def _read_message(sock: socket.socket, reader: BinaryIO, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    message = bytearray()
+    fragmented = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("WebSocket target timed out before returning JSON")
+        sock.settimeout(remaining)
+        first, second = _read_exact(reader, 2)
+        final, opcode = bool(first & 0x80), first & 0x0F
+        if first & 0x70 or second & 0x80:
+            raise ValueError("Invalid WebSocket server frame")
+        length = second & 0x7F
+        if opcode == 8:
+            raise ValueError("WebSocket target closed before returning JSON")
+        if opcode in (9, 10):
+            if not final or length > 125:
+                raise ValueError("Invalid WebSocket control frame")
+            control = _read_exact(reader, length)
+            if opcode == 9:
+                _send_frame(sock, 10, control)
+            continue
+        if opcode not in (0, 1, 2) or (opcode == 0) != fragmented:
+            raise ValueError("Unexpected WebSocket data frame")
+        if length == 126:
+            length = int.from_bytes(_read_exact(reader, 2), "big")
+        elif length == 127:
+            length = int.from_bytes(_read_exact(reader, 8), "big")
+        if len(message) + length > 16 * 1024 * 1024:
+            raise ValueError("WebSocket response exceeds 16 MiB")
+        message.extend(_read_exact(reader, length))
+        if final:
+            return message.decode("utf-8")
+        fragmented = True
 
 
-def _read_frame(sock: socket.socket) -> tuple[int, str]:
-    first = _read_exact(sock, 2)
-    opcode = first[0] & 0x0F
-    masked = bool(first[1] & 0x80)
-    length = first[1] & 0x7F
-    if length == 126:
-        length = int.from_bytes(_read_exact(sock, 2), "big")
-    elif length == 127:
-        length = int.from_bytes(_read_exact(sock, 8), "big")
-    mask_key = _read_exact(sock, 4) if masked else b""
-    payload = _read_exact(sock, length) if length else b""
-    if masked:
-        payload = bytes(byte ^ mask_key[index % 4] for index, byte in enumerate(payload))
-    return opcode, payload.decode("utf-8")
-
-
-def _read_exact(sock: socket.socket, size: int) -> bytes:
-    data = bytearray()
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-        if not chunk:
-            raise ValueError("WebSocket connection closed unexpectedly")
-        data.extend(chunk)
-    return bytes(data)
+def _read_exact(reader: BinaryIO, size: int) -> bytes:
+    data = reader.read(size)
+    if len(data) != size:
+        raise ValueError("WebSocket connection closed unexpectedly")
+    return data

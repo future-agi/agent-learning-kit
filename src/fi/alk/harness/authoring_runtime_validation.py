@@ -51,6 +51,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     strip_egress_blocked_note,
 )
+from .browser_environment import remote_cua_surface
 from .contract import AgentContract
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .failure_reasons import (
@@ -68,6 +69,12 @@ from .catalogue import load_catalogue
 from .certification import CheckStatus
 from .generated_runtime import installed_frameworks
 from .privilege import isolation_mode
+
+if TYPE_CHECKING:
+    from .hosted_entrypoint import ProcessWorldFactory
+    from .hosted_scheduler import Scenario
+    from .job import HarnessJob
+    from .process_runtime import EnvironmentRuntime, ProcessRuntimeProvider
 from .repair_controller import RepairAction, RepairOutcome
 from .voice_transport import detect_unsupported_voice_transport
 
@@ -215,7 +222,24 @@ def _require_scenario_request_variables(scenarios, bundle: Path, job, interface)
         )
 
 
-def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
+def _scenario_requires_tool_evidence(
+    scenario: Any, *, sends_starts_with: bool = True
+) -> bool:
+    """Whether ``scenario`` requires tool evidence under this job's opening-line setting."""
+    if getattr(scenario, "starts_with", None) and not sends_starts_with:
+        return bool(
+            getattr(
+                scenario,
+                "needs_tool_action",
+                getattr(scenario, "requires_tool_evidence", False),
+            )
+        )
+    return bool(getattr(scenario, "requires_tool_evidence", False))
+
+
+def _representative_chat_candidates(
+    scenarios, bundle: Path, *, sends_starts_with: bool = True
+) -> list[Any]:
     """Rank representative scenarios for seal chat verification.
 
     Prefers scenarios that exercise a broad real tool surface while deprioritizing
@@ -228,7 +252,9 @@ def _representative_chat_candidates(scenarios, bundle: Path) -> list[Any]:
     candidates = [
         scenario
         for scenario in scenarios
-        if getattr(scenario, "requires_tool_evidence", False)
+        if _scenario_requires_tool_evidence(
+            scenario, sends_starts_with=sends_starts_with
+        )
     ]
     if not candidates:
         return list(scenarios[:3])
@@ -315,6 +341,11 @@ def _write_runtime_evidence(
         "runtime-only agent tool effects are verified during calls, not setup certification",
         "chat readiness proves one representative ingress turn, not task success or every conversation path",
     ]
+    if held := getattr(manifest, "metadata", {}).get(bundle_v2.SCENARIO_INVARIANT_FAILURES):
+        limitations.append(
+            f"{len(held)} scenarios failed source invariants and cannot execute; "
+            "setup readiness counts only runnable scenarios"
+        )
     if chat_ingress is CheckStatus.NOT_APPLICABLE:
         limitations.append(
             "chat ingress is not applicable to voice or external connect-only runtimes"
@@ -349,16 +380,20 @@ def _write_runtime_evidence(
         from .source_data_invariants import ARTIFACT
 
         invariant_review = authoring / ARTIFACT
-        if (
-            invariant_review.is_file()
-            and json.loads(invariant_review.read_text()).get("status")
-            == "not_applicable"
-        ):
+        invariant_doc = (
+            json.loads(invariant_review.read_text())
+            if invariant_review.is_file()
+            else None
+        )
+        if isinstance(invariant_doc, dict) and invariant_doc.get("status") == "not_applicable":
             source_invariants = CheckStatus.NOT_APPLICABLE
-            limitations.append(
-                "No runtime SQL business tables were available for source invariants; "
-                "private application state is not certified by this check"
-            )
+            if remote_cua_surface(job) is not None and invariant_doc.get("reason"):
+                limitations.append(str(invariant_doc["reason"]))
+            else:
+                limitations.append(
+                    "No runtime SQL business tables were available for source invariants; "
+                    "private application state is not certified by this check"
+                )
         elif source_invariants_warnings:
             source_invariants = CheckStatus.NOT_APPLICABLE
             limitations.append(
@@ -1202,6 +1237,28 @@ def _reseal_bundle_manifest(
         encoding="utf-8",
     )
     return sealed
+
+
+# What a build records in a bundle's metadata about a provider agent; a certify-only reseal carries each over.
+PROVIDER_METADATA_KEYS = ("provider_import", "provider_lifecycle", "provider_connect_only")
+
+
+def seal_provider_metadata(
+    bundle: Path, manifest: Any, provider_metadata: Mapping[str, Any] | None
+) -> Any:
+    """Seal into ``bundle`` each provider record of ``provider_metadata`` its manifest lacks.
+
+    Done before the runtime evidence is written, so the certificate is issued for the digest that holds them.
+    """
+    missing = {
+        key: dict(value)
+        for key in PROVIDER_METADATA_KEYS
+        if isinstance(value := (provider_metadata or {}).get(key), dict)
+        and not isinstance(manifest.metadata.get(key), dict)
+    }
+    if not missing:
+        return manifest
+    return _reseal_bundle_manifest(bundle, metadata_updates=missing)
 
 
 def stamp_certified_bundle_rl_eligibility(
@@ -2569,6 +2626,183 @@ class ValidationOutcome(int):
         return instance
 
 
+_REMOTE_CUA_ERROR_MAP: Mapping[str, str] = {
+    "target_auth_failed": "cua_endpoint_auth_failed",
+    "target_timeout": "cua_endpoint_timeout",
+    "target_protocol_error": "cua_endpoint_protocol_error",
+    "policy_protocol_error": "cua_endpoint_protocol_error",
+    "target_agent_failed": "cua_endpoint_unreachable",
+}
+_REMOTE_CUA_RETRYABLE_CODES = frozenset(
+    {"cua_endpoint_unreachable", "cua_endpoint_timeout"}
+)
+
+
+def _remote_cua_probe_error(
+    code: str,
+    raw_message: str,
+    *,
+    secrets: tuple[str, ...],
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import FailureDomain, HarnessFailure, HarnessStage
+
+    redacted = outbound.redact_outbound_text(
+        raw_message, extra_secret_values=secrets
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="cua_endpoint",
+        code=code,
+        message=raw_message,
+        secret_values=secrets,
+    )
+    failure = HarnessFailure(
+        domain=FailureDomain.AGENT,
+        stage=HarnessStage.CONNECTING_AGENT,
+        code=code,
+        message=redacted,
+        retryable=code in _REMOTE_CUA_RETRYABLE_CODES,
+    )
+    return RuntimeValidationError(
+        "runtime",
+        f"{code}: {redacted}",
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+
+
+def _remote_cua_platform_error(
+    raw_message: str,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> RuntimeValidationError:
+    from .diagnostics import HarnessDiagnostic
+    from .job import HarnessFailure, HarnessStage
+
+    redacted = outbound.redact_outbound_text(
+        raw_message, extra_secret_values=secrets
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="cua_endpoint",
+        code="cua_surface_unavailable",
+        message=raw_message,
+        secret_values=secrets,
+    )
+    failure = HarnessFailure(
+        domain=diagnostic.domain,
+        stage=diagnostic.stage,
+        code=diagnostic.code,
+        message=redacted,
+        retryable=diagnostic.retryable,
+    )
+    return RuntimeValidationError(
+        "runtime",
+        f"{diagnostic.code}: {redacted}",
+        diagnostics=(diagnostic,),
+        failure=failure,
+    )
+
+
+async def _probe_remote_cua_endpoint(
+    *,
+    job: HarnessJob,
+    bundle: Path,
+    provider: ProcessRuntimeProvider,
+    runtime: EnvironmentRuntime,
+    factory: ProcessWorldFactory,
+    work: Path,
+    scenarios: Sequence[Scenario],
+    target_secret_values: Mapping[str, str] | None,
+    redaction_values: Mapping[str, str] | None = None,
+    deadline_s: float = 90.0,
+) -> CheckStatus:
+    """Prove a remote ``cua_endpoint`` over one real ``alk.cua-turn.v1`` round trip."""
+    from .hosted_scheduler import CallAborted
+    from .surface_agent import (
+        CUA_ENDPOINT_TOKEN_SECRET,
+        probe_endpoint,
+        surface_task_for,
+    )
+
+    await provider.reset(runtime, work_directory=work)
+    world = await factory.create(runtime, rng=random.Random(job.seed or 0))
+    browser = getattr(world, "browser_session", None)
+    desktop = getattr(world, "desktop_session", None)
+    if browser is None and desktop is None:
+        raise _remote_cua_platform_error(
+            "surface_unavailable: remote CUA validation world has no browser or desktop attached"
+        )
+
+    has_desktop = desktop is not None
+    job_metadata = getattr(job, "metadata", None)
+    representative = None
+    for candidate in sorted(
+        scenarios or (),
+        key=lambda item: str(getattr(item, "scenario_key", "") or ""),
+    ):
+        task = surface_task_for(
+            bundle,
+            candidate,
+            job_metadata,
+            has_desktop=has_desktop,
+        )
+        if str(task.get("instruction") or "").strip():
+            representative = candidate
+            break
+    if representative is None:
+        raise RuntimeValidationError(
+            "scenarios",
+            "Remote CUA validation requires a representative scenario with a surface instruction",
+        )
+
+    token = (target_secret_values or {}).get(CUA_ENDPOINT_TOKEN_SECRET)
+    secrets = tuple(
+        dict.fromkeys(
+            str(value)
+            for value in (
+                token,
+                *(
+                    redaction_values.values()
+                    if isinstance(redaction_values, Mapping)
+                    else ()
+                ),
+            )
+            if value
+        )
+    )
+    try:
+        episode = await probe_endpoint(
+            job,
+            bundle,
+            representative,
+            world,
+            token=token,
+            deadline_s=deadline_s,
+        )
+    except CallAborted as exc:
+        mapped = _REMOTE_CUA_ERROR_MAP.get(exc.code)
+        if mapped is not None:
+            raise _remote_cua_probe_error(
+                mapped, str(exc), secrets=secrets
+            ) from exc
+        raise _remote_cua_platform_error(str(exc), secrets=secrets) from exc
+
+    if episode.turns >= 1:
+        return CheckStatus.PASSED
+    if episode.status == "deadline_exceeded":
+        raise _remote_cua_probe_error(
+            "cua_endpoint_timeout",
+            f"cua_endpoint completed 0 turns ({episode.status})",
+            secrets=secrets,
+        )
+    raise _remote_cua_platform_error(
+        f"surface_observe_timeout: remote CUA surface failed before first turn ({episode.status})",
+        secrets=secrets,
+    )
+
+
 async def validate_once(
     job,
     source: Path,
@@ -2583,6 +2817,7 @@ async def validate_once(
     review=None,
     readiness_only: bool = False,
     preserve_authored: bool = False,
+    provider_metadata: Mapping[str, Any] | None = None,
 ) -> ValidationOutcome:
     """Certify the live runtime; preserve_authored keeps approved pre-run conversations unchanged."""
     from .bundle_author_v2 import author_bundle_v2
@@ -2591,11 +2826,16 @@ async def validate_once(
     from .contract import AgentContract
     from .hosted_entrypoint import ProcessWorldFactory, job_secret_purposes
     from .hosted_scheduler import _classify_ready, _run_phase
-    from .job import ProviderExecutionMode, SourceKind, provider_owns_tool_execution
+    from .job import (
+        ProviderExecutionMode,
+        SourceKind,
+        provider_owns_tool_execution,
+        provider_records_run_tools,
+    )
     from .process_preflight import preflight_bundle
     from .process_runtime import ProcessRuntimeError
     from .scenario_source import does_nothing, load_scenarios
-    from .source_data_invariants import author_invariants, check_invariants
+    from .source_data_invariants import SourceInvariantViolation, author_invariants, check_invariants
     from .tool_certification import ToolAvailability, certification_source, certify_tool_inventory
 
     broker_socket = None
@@ -2621,7 +2861,10 @@ async def validate_once(
         and getattr(getattr(job, "agent", None), "mode", None)
         is ProviderExecutionMode.CONNECT_ONLY
     )
-    provider_owned_tools = provider_owns_tool_execution(job)
+    # A certify-only job may not say how its agent runs; the bundle it reseals does.
+    provider_owned_tools = provider_records_run_tools(
+        provider_metadata
+    ) or provider_owns_tool_execution(job)
     generic = bool(
         isinstance(getattr(job, "metadata", None), dict)
         and job.metadata.get("generic_harness_v1") is True
@@ -2634,8 +2877,10 @@ async def validate_once(
         (authoring / "generic-harness" / "runtime-readiness.json").unlink(
             missing_ok=True
         )
+        if remote_cua_surface(job) is not None:
+            return ValidationOutcome(0)
     if generic:
-        from .certification import CheckStatus, GenericHarnessArtifactStore
+        from .certification import GenericHarnessArtifactStore
 
         artifact_root = authoring / "generic-harness"
         # A prior certified bundle is an output of validation, never an input to a fresh
@@ -2972,6 +3217,15 @@ async def validate_once(
                     collected_invariant_warnings.append(redacted)
                 return redacted
 
+            held_invariants: dict[str, list[str]] = {}
+            # --certify-only serves both a run cache miss and a strict, run-less validation.
+            run_seal = (
+                generic
+                and reuse_invariants_only
+                and not warn_on_source_invariants
+                and job.metadata.get("certify_only") is not True
+            )
+
             # A failure under an in-place reset is re-checked once against a full restart.
             in_place = os.environ.get("ALK_VALIDATION_RESET_IN_PLACE", "1") != "0"
 
@@ -2984,6 +3238,13 @@ async def validate_once(
                     for scenario in own:
                         try:
                             await check_setup(scenario, invariants, against)
+                        except SourceInvariantViolation as exc:
+                            held_invariants[scenario.scenario_key] = [
+                                outbound.redact_outbound_text(
+                                    name, extra_secret_values=secret_values
+                                )
+                                for name in exc.names
+                            ]
                         except RuntimeValidationError as exc:
                             failures.append(str(exc))
                             diagnostics.extend(exc.diagnostics)
@@ -3093,8 +3354,40 @@ async def validate_once(
                         },
                     )
                     if result.failure:
+                        from .diagnostics import HarnessDiagnostic
+                        from .job import FailureDomain, HarnessFailure, HarnessStage
+
+                        detail = f"{scenario.scenario_key}: {name}: {result.failure}"
+                        try:
+                            domain = FailureDomain(result.failure.domain)
+                        except ValueError:
+                            domain = FailureDomain.HARNESS
+                        try:
+                            diagnostics = (
+                                HarnessDiagnostic.create(
+                                    stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                    component="runtime_validation",
+                                    code=result.failure.code,
+                                    message=detail,
+                                ),
+                            )
+                        except ValueError:
+                            diagnostics = ()
                         raise RuntimeValidationError(
-                            phase, f"{scenario.scenario_key}: {name}: {result.failure}"
+                            phase,
+                            detail,
+                            diagnostics=diagnostics,
+                            failure=HarnessFailure(
+                                domain=domain,
+                                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                                code=result.failure.code,
+                                message=detail,
+                                retryable=False,
+                                details={
+                                    "scenario_key": scenario.scenario_key,
+                                    "phase": name,
+                                },
+                            ),
                         )
                     if name == "setup":
                         source_key = (
@@ -3120,6 +3413,8 @@ async def validate_once(
                                 scenario_key=scenario.scenario_key,
                             )
                         except Exception as exc:
+                            if run_seal and isinstance(exc, SourceInvariantViolation):
+                                raise
                             detail = f"{scenario.scenario_key}: source data: {exc}"
                             if warn_on_source_invariants and isinstance(exc, ValueError):
                                 warned_scenario_ids.add(id(scenario))
@@ -3179,6 +3474,9 @@ async def validate_once(
                 )
                 await check_setups(invariants, active)
                 if generic:
+                    manifest = seal_provider_metadata(
+                        bundle, manifest, provider_metadata
+                    )
                     _write_runtime_evidence(
                         job=job,
                         authoring=authoring,
@@ -3194,7 +3492,8 @@ async def validate_once(
                     )
                     _freeze_certified_bundle(bundle, authoring)
                 return ValidationOutcome(len(scenarios))
-            if generic:
+
+            async def check_chat(suite):
                 from .chat_call_runner import (
                     _scenario_document,
                     _with_scenario_edits,
@@ -3204,7 +3503,19 @@ async def validate_once(
 
                 chat_ingress = CheckStatus.NOT_APPLICABLE
                 interface = contract.runtime.interface if contract.runtime else None
-                if contract.modality != "voice":
+                if remote_cua_surface(job) is not None:
+                    chat_ingress = await _probe_remote_cua_endpoint(
+                        job=job,
+                        bundle=bundle,
+                        provider=provider,
+                        runtime=runtime,
+                        factory=factory,
+                        work=work,
+                        scenarios=scenarios,
+                        target_secret_values=target_secret_values,
+                        redaction_values=redaction_values,
+                    )
+                elif contract.modality != "voice":
                     if interface is None or interface.kind not in {
                         "http",
                         "callable",
@@ -3215,15 +3526,38 @@ async def validate_once(
                             "runtime",
                             "generated_runtime_plan_invalid: unsupported chat ingress",
                         )
-                    if not scenarios:
-                        raise RuntimeValidationError(
-                            "environment",
-                            "Chat readiness requires a representative scenario",
+                    if not suite:
+                        if not held_invariants:
+                            raise RuntimeValidationError(
+                                "environment",
+                                "Chat readiness requires a representative scenario",
+                            )
+                        # Setup checks may have changed the world before every scenario was held.
+                        # Start the readiness probe from a fresh runtime baseline.
+                        await provider.reset(runtime, work_directory=work)
+                        await _probe_runtime_readiness(
+                            job=job,
+                            source=source,
+                            authoring=authoring,
+                            manifest=manifest,
+                            contract=contract,
+                            provider=provider,
+                            runtime=runtime,
+                            factory=factory,
+                            work=work,
+                            values=target_secret_values,
+                            redactions=redaction_values,
                         )
+                        return CheckStatus.PASSED
                     _require_scenario_request_variables(
-                        scenarios, bundle, job, interface
+                        suite, bundle, job, interface
                     )
-                    candidates = _representative_chat_candidates(scenarios, bundle)
+                    from .job import actors_on, job_actors_switch
+
+                    sends_starts_with = actors_on(job_actors_switch(job))
+                    candidates = _representative_chat_candidates(
+                        suite, bundle, sends_starts_with=sends_starts_with
+                    )
                     representative = candidates[0]
                     endpoint = runtime.endpoints.get("target_http")
                     if endpoint is None:
@@ -3232,7 +3566,9 @@ async def validate_once(
                             "generated_runtime_plan_invalid: target_http is absent",
                         )
                     egress_sensitive = True
-                    if getattr(representative, "requires_tool_evidence", False):
+                    if _scenario_requires_tool_evidence(
+                        representative, sends_starts_with=sends_starts_with
+                    ):
                         probe_order = list(candidates[:2])
                         if len(candidates) > 2 and candidates[-1] not in probe_order:
                             probe_order.append(candidates[-1])
@@ -3362,6 +3698,11 @@ async def validate_once(
                         work_directory=work,
                     )
                     chat_ingress = CheckStatus.PASSED
+                return chat_ingress
+
+            chat_ingress = CheckStatus.NOT_APPLICABLE
+            if generic and not run_seal:
+                chat_ingress = await check_chat(scenarios)
             phase = "environment"
             await provider.reset(runtime, work_directory=work)
             baseline = await factory.create(runtime, rng=random.Random(job.seed or 0))
@@ -3381,6 +3722,7 @@ async def validate_once(
                     endpoints=runtime.endpoints,
                     reuse_only=reuse_invariants_only,
                     allow_empty_on_reuse=warn_on_source_invariants,
+                    remote_surface=remote_cua_surface(job),
                 )
                 # Review probes may have effects; none belongs in the test baseline.
                 await provider.reset(runtime, work_directory=work)
@@ -3479,6 +3821,25 @@ async def validate_once(
                 f"invariants, complete in {time.monotonic() - started:.0f}s",
                 flush=True,
             )
+            runnable = [
+                one for one in scenarios if one.scenario_key not in held_invariants
+            ]
+            if generic and held_invariants:
+                # Publish held-case metadata on the manifest before chat readiness so the
+                # receipt carries the digest of the bundle that will be frozen.
+                manifest = manifest.model_copy(
+                    update={
+                        "metadata": {
+                            **manifest.metadata,
+                            bundle_v2.SCENARIO_INVARIANT_FAILURES: held_invariants,
+                        }
+                    }
+                )
+                manifest = manifest.model_copy(
+                    update={"digest": bundle_v2.seal_bundle_v2(manifest)}
+                )
+            if run_seal:
+                chat_ingress = await check_chat(runnable)
             if not readiness_only:
                 # While the stack is up, play each case's reference and controls through the
                 # service-backed and MCP Toolbox tools for real; never fails validation.
@@ -3494,6 +3855,11 @@ async def validate_once(
                         factory=factory,
                         work=work,
                         seed=job.seed or 0,
+                        **(
+                            {"allowed_keys": {one.scenario_key for one in runnable}}
+                            if held_invariants
+                            else {}
+                        ),
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
                     why = outbound.redact_outbound_text(
@@ -3557,17 +3923,22 @@ async def validate_once(
                     meta_updates["rl_eligible"] = False
                     if rl_blocked_reason:
                         meta_updates["rl_blocked_reason"] = rl_blocked_reason
+                if held_invariants:
+                    (bundle / bundle_v2.BUNDLE_V2_MANIFEST).write_text(
+                        manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
+                    )
                 if input_files_updated or cert_artifact.is_file() or meta_updates:
                     manifest = _reseal_bundle_manifest(
                         bundle, metadata_updates=meta_updates
                     )
+                manifest = seal_provider_metadata(bundle, manifest, provider_metadata)
                 _write_runtime_evidence(
                     job=job,
                     authoring=authoring,
                     manifest=manifest,
                     source=source,
                     stubbed_stdio_mcp=getattr(provider, "stubbed_stdio_mcp", False),
-                    count=len(scenarios),
+                    count=len(scenarios) - len(held_invariants),
                     external_provider=False,
                     tool_report=tool_report,
                     action_report=action_report,
@@ -3934,6 +4305,16 @@ async def prove_on_sealed_runtime(
             from .scenario_tools import load_scenarios
             from .proofs import proof_key
 
+            held_metadata = manifest.metadata.get(bundle_v2.SCENARIO_INVARIANT_FAILURES)
+            if held_metadata:
+                if not isinstance(held_metadata, dict):
+                    raise ValueError("malformed scenario invariant failure metadata")
+                runnable = {proof_key(one) for one in load_scenarios(authoring)} - set(
+                    held_metadata
+                )
+                keys = runnable if keys is None else keys & runnable
+                if not keys:
+                    return {}
             cases = sum(
                 1
                 for one in load_scenarios(authoring)
@@ -4362,13 +4743,19 @@ async def play_this_attempt(
     factory,
     work: Path,
     seed: int,
+    allowed_keys: set[str] | None = None,
 ) -> dict[str, live_proof.LiveResult]:
     """Play this validation attempt's cases on its live runtime. Only this attempt's plays count: an earlier attempt's
     results are dropped first, since a repair between attempts may have changed the cases they were played on. After a
     held-case round that changed only some cases and nothing they share (`mark_replay`), only those are played again
     and the rest keep their results."""
     keys, removed = _replay_keys(authoring)
+    if keys is not None and allowed_keys is not None:
+        # A current hold supersedes a prior success even for an unchanged case.
+        removed.update(live_proof.load_live(authoring).keys() - allowed_keys)
     live_proof.forget_live(authoring, None if keys is None else keys | removed)
+    if allowed_keys is not None:
+        keys = allowed_keys if keys is None else keys & allowed_keys
     if keys is not None:
         print(
             f"runtime validation: proving again only the {len(keys)} cases the round changed",

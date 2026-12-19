@@ -726,6 +726,15 @@ def environment_factory(
 
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
+
+    Weighted reward::
+
+        from fi.alk.trainer import WEIGHTED_REWARD_V1
+        from fi.alk.trainer_adapters import weighted_reward
+
+        env_cls = environment_factory(
+            "retail@retail_base", reward_fn=weighted_reward, weighted_reward=WEIGHTED_REWARD_V1
+        )
     """
     openai_by_name: dict[str, Mapping[str, Any]] = {}
     if training_run is not None:
@@ -813,7 +822,10 @@ def environment_factory(
 
 
 def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any) -> Any:
-    """One row per task in the split, as a ``datasets.Dataset``; ``reset`` opens the row's task."""
+    """One row per task in the split, as a ``datasets.Dataset``; ``reset`` opens the row's task.
+
+    Do not pass ``weighted_reward`` here: it is an option of an episode, not of listing tasks.
+    """
     from datasets import Dataset  # lazy: an extra of ``trainer-trl``
 
     handles = sdk.tasks(environment, split=split, **sdk_options)

@@ -23,6 +23,11 @@ from fi.alk.harness.hosted_conversation import (
 from fi.alk.harness.session import Event as RuntimeEvent
 
 
+from fi.alk.harness.hosted_conversation import EVENT_SCHEMA_VERSION
+from fi.alk.harness.hosted_conversation import ConversationTransportError
+from fi.alk.harness.outbound import TransportError
+from fi.alk.harness.outbound import TransportResponse
+
 def _capabilities() -> ConversationCapabilities:
     conversation_id = "4f1ddaa9-569e-4ddd-bef0-74926bb42b16"
     prefix = (
@@ -842,7 +847,7 @@ def test_answer_does_not_acknowledge_queued_followup(tmp_path, monkeypatch):
     assert client.events[-1]["acknowledge_through"] == 4
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 413, 422])
 def test_definite_conversation_errors_do_not_retry(status, monkeypatch):
     from types import SimpleNamespace
     from fi.alk.harness.hosted_conversation import ConversationTransportError
@@ -2984,3 +2989,679 @@ def test_each_cut_off_call_is_answered_beside_its_own_call(tmp_path, gap):
         for content in _get_contents(None, [*events, following], "model")
     ]
     assert [ids for ids in sent if ids] == [["c1"], ["c1"], ["c2"], ["c2"]]
+
+
+def test_workspace_pack_excludes_transient_and_tooling_directories(tmp_path):
+    """_pack prunes .claude, .git, .venv, venv, node_modules, __pycache__,
+    .pytest_cache, .mypy_cache and symlinked directories at any depth."""
+    import io
+    import tarfile
+
+    from fi.alk.harness.hosted_conversation import _pack
+
+    (tmp_path / "contract.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "scenarios").mkdir()
+    (tmp_path / "scenarios" / "s1.json").write_text("{}", encoding="utf-8")
+    for excluded in (
+        ".claude",
+        ".claude-coordinator",
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "nested/.git",
+        "nested/node_modules",
+        "nested/.venv",
+        "nested/.pytest_cache",
+        "nested/.mypy_cache",
+    ):
+        folder = tmp_path / excluded
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "noise.txt").write_text("skip-me", encoding="utf-8")
+
+    external = tmp_path.parent / "external_target"
+    external.mkdir(exist_ok=True)
+    (external / "outside.txt").write_text("secret", encoding="utf-8")
+    (tmp_path / "linked_dir").symlink_to(external)
+
+    raw = _pack(tmp_path)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        names = set(archive.getnames())
+
+    assert "contract.json" in names
+    assert "scenarios/s1.json" in names
+    assert not any("noise.txt" in name for name in names)
+    assert not any("linked_dir" in name or "outside.txt" in name for name in names)
+
+
+def test_workspace_pack_enforces_archive_size_cap(tmp_path, monkeypatch):
+    """_pack_to_file raises WorkspaceArchiveTooLarge once compressed output exceeds the cap."""
+    from fi.alk.harness import hosted_conversation
+    from fi.alk.harness.hosted_conversation import WorkspaceArchiveTooLarge, _pack_to_file
+
+    (tmp_path / "blob.bin").write_bytes(os.urandom(8192))
+    monkeypatch.setattr(hosted_conversation, "_MAX_CHECKPOINT_ARCHIVE_BYTES", 512)
+    with pytest.raises(WorkspaceArchiveTooLarge):
+        _pack_to_file(tmp_path)
+
+
+def test_checkpoint_streams_from_spooled_file_on_requests_transport(tmp_path):
+    """RequestsTransport receives a chunk iterator and explicit Content-Length rather than
+    materializing an extra full-archive bytes copy."""
+    from collections.abc import Iterator
+
+    from fi.alk.harness.outbound import RequestsTransport
+
+    (tmp_path / "contract.json").write_text('{"ok": true}', encoding="utf-8")
+    seen: list[dict[str, object]] = []
+
+    class FakeSession:
+        def request(self, method, url, *, headers=None, json=None, data=None, timeout=None):
+            assert isinstance(data, Iterator) and not isinstance(data, (bytes, bytearray))
+            chunks = list(data)
+            body = b"".join(chunks)
+            seen.append({"method": method, "headers": dict(headers or {}), "body": body})
+
+            class Resp:
+                status_code = 200
+                content = b'{"stored": true}'
+                headers = {}
+
+                def json(self):
+                    return {"stored": True}
+
+            return Resp()
+
+    transport = RequestsTransport(session=FakeSession())  # type: ignore[arg-type]
+    client = ConversationClient(_capabilities(), transport=transport)
+    result = asyncio.run(client.checkpoint(tmp_path))
+
+    assert result == {"stored": True}
+    assert len(seen) == 1
+    assert seen[0]["method"] == "PUT"
+    headers = seen[0]["headers"]
+    assert headers["Content-Length"] == headers["X-Workspace-Size"]
+    assert int(headers["Content-Length"]) == len(seen[0]["body"])
+
+
+def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path, monkeypatch):
+    """skip_if_unchanged=True omits redundant PUTs when the packed archive digest matches
+    the last committed checkpoint across wall-clock seconds, and uploads again once workspace
+    content changes."""
+    import gzip
+
+    from fi.alk.harness.outbound import TransportResponse
+
+    (tmp_path / "contract.json").write_text('{"v": 1}', encoding="utf-8")
+    puts: list[str] = []
+
+    class RecordingTransport:
+        def request(self, method, url, *, headers, json_body=None, data=None, timeout=30.0):
+            puts.append(headers["X-Workspace-Digest"])
+            return TransportResponse(
+                status_code=200,
+                body={"digest": headers["X-Workspace-Digest"], "stored": True},
+                headers={},
+            )
+
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(gzip.time, "time", lambda: now[0])
+
+    client = ConversationClient(_capabilities(), transport=RecordingTransport())
+    first = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    now[0] += 10.0
+    second = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    assert len(puts) == 1
+    assert second == first
+
+    (tmp_path / "contract.json").write_text('{"v": 2}', encoding="utf-8")
+    third = asyncio.run(client.checkpoint(tmp_path, skip_if_unchanged=True))
+    assert len(puts) == 2
+    assert third["digest"] != first["digest"]
+
+
+def test_checkpoint_retries_transient_put_failures_and_fails_fast_on_definite_4xx(
+    tmp_path, monkeypatch
+):
+    """Transient 5xx/TransportError PUT failures retry with bounded backoff and succeed,
+    while definite 4xx (413) fails immediately without retrying."""
+    from fi.alk.harness import hosted_conversation
+    from fi.alk.harness.hosted_conversation import ConversationTransportError
+    from fi.alk.harness.outbound import TransportError, TransportResponse
+
+    (tmp_path / "contract.json").write_text('{"ok": true}', encoding="utf-8")
+    monkeypatch.setattr(hosted_conversation, "_INITIAL_BACKOFF_SECONDS", 0.001)
+    monkeypatch.setattr(hosted_conversation, "_MAX_BACKOFF_SECONDS", 0.002)
+
+    outcomes: list[object] = [
+        TransportError("connection reset"),
+        TransportResponse(status_code=503, body=None, headers={}),
+        TransportResponse(status_code=200, body={"stored": True}, headers={}),
+    ]
+    attempts = 0
+
+    class FlakyTransport:
+        def request(self, method, url, *, headers, json_body=None, data=None, timeout=30.0):
+            nonlocal attempts
+            attempts += 1
+            nxt = outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    client = ConversationClient(_capabilities(), transport=FlakyTransport(), rng=lambda: 0.0)
+    assert asyncio.run(client.checkpoint(tmp_path)) == {"stored": True}
+    assert attempts == 3
+
+    definite_attempts = 0
+
+    class TooLargeTransport:
+        def request(self, method, url, *, headers, json_body=None, data=None, timeout=30.0):
+            nonlocal definite_attempts
+            definite_attempts += 1
+            return TransportResponse(status_code=413, body=None, headers={})
+
+    client2 = ConversationClient(_capabilities(), transport=TooLargeTransport(), rng=lambda: 0.0)
+    with pytest.raises(ConversationTransportError, match="HTTP 413"):
+        asyncio.run(client2.checkpoint(tmp_path))
+    assert definite_attempts == 1
+
+
+def test_hosted_chat_runtime_debounces_per_tool_checkpoints_but_persists_turn_boundaries(
+    tmp_path, monkeypatch
+):
+    """Rapid consecutive per-tool checkpoints (force=False) are debounced within the
+    configured interval, while turn-boundary checkpoints (force=True) always persist."""
+    from fi.alk.harness.hosted_chat_entrypoint import (
+        _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS,
+        HostedChatRuntime,
+        _tool_checkpoint_debounce_seconds,
+    )
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "contract.json").write_text('{"v": 1}', encoding="utf-8")
+
+    class CountingClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def checkpoint(self, ws):
+            self.calls += 1
+            return {"stored": True, "call": self.calls}
+
+    runtime = HostedChatRuntime.__new__(HostedChatRuntime)
+    runtime.workspace = workspace
+    runtime.client = CountingClient()
+    runtime._checkpoint_lock = asyncio.Lock()
+    runtime._last_tool_checkpoint_at = None
+    runtime._tool_checkpoint_debounce_seconds = 60.0
+    runtime._record_provider_session = lambda: False
+    runtime._control_only = lambda: False
+    runtime._consolidate_ending_shards = lambda: None
+
+    turn_start = asyncio.run(runtime._checkpoint(force=True))
+    first = asyncio.run(runtime._checkpoint(force=False))
+    second = asyncio.run(runtime._checkpoint(force=False))
+    turn_end = asyncio.run(runtime._checkpoint(force=True))
+
+    assert turn_start == {"stored": True, "call": 1}
+    assert first == {"stored": True, "call": 2}
+    assert second is None
+    assert turn_end == {"stored": True, "call": 3}
+    assert runtime.client.calls == 3
+
+    monkeypatch.setenv("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "inf")
+    assert _tool_checkpoint_debounce_seconds() == _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+    monkeypatch.setenv("ALK_TOOL_CHECKPOINT_DEBOUNCE_SECONDS", "nan")
+    assert _tool_checkpoint_debounce_seconds() == _DEFAULT_TOOL_CHECKPOINT_DEBOUNCE_SECONDS
+
+
+class _BatchFakeTransport:
+    def __init__(
+        self, responses: list[TransportResponse | Exception] | None = None
+    ) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._responses = list(responses or [])
+        self._acked = 0
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+    ) -> TransportResponse:
+        self.calls.append({"method": method, "url": url, "json": json_body})
+        if self._responses:
+            nxt = self._responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        events = (json_body or {}).get("events") or []
+        if events:
+            self._acked = max(self._acked, max(int(e["sequence"]) for e in events))
+        return TransportResponse(
+            status_code=200,
+            body={"acked_through_sequence": self._acked},
+            headers={},
+        )
+
+
+def _make_batch_client(
+    responses: list[TransportResponse | Exception] | None = None,
+) -> tuple[ConversationClient, _BatchFakeTransport]:
+    caps = SimpleNamespace(
+        conversation_id="conv-batch-1",
+        token="tok-secret",
+        turn_context={},
+        auth_headers=lambda: {"Authorization": "Bearer tok-secret"},
+        endpoints=SimpleNamespace(
+            events="https://platform.test/conversations/conv-batch-1/events",
+        ),
+    )
+    transport = _BatchFakeTransport(responses)
+    client = ConversationClient(caps, transport=transport, rng=lambda: 1.0)  # type: ignore[arg-type]
+    return client, transport
+
+
+def test_emit_batch_sends_multiple_events_in_single_post() -> None:
+    client, transport = _make_batch_client()
+
+    sent = asyncio.run(
+        client.emit_batch(
+            [
+                {
+                    "kind": "assistant_delta",
+                    "message_id": "msg-1",
+                    "stage": "build",
+                    "invocation_id": "inv-1",
+                    "payload": {"text": "Hello world", "partial": True},
+                },
+                {
+                    "kind": "tool_started",
+                    "stage": "build",
+                    "invocation_id": "inv-1",
+                    "function_call_id": "call-1",
+                    "payload": {"tool": "read_file", "label": "Read"},
+                },
+            ]
+        )
+    )
+
+    assert len(transport.calls) == 1
+    body = transport.calls[0]["json"]
+    assert body["schema_version"] == EVENT_SCHEMA_VERSION
+    assert [e["kind"] for e in body["events"]] == ["assistant_delta", "tool_started"]
+    assert [e["sequence"] for e in body["events"]] == [1, 2]
+    assert [e["sequence"] for e in sent] == [1, 2]
+    assert client.event_watermark == 2
+
+
+def test_emit_batch_chunks_above_max_batch_size() -> None:
+    from fi.alk.harness.hosted_conversation import _MAX_EVENT_BATCH_SIZE
+
+    client, transport = _make_batch_client()
+    total = _MAX_EVENT_BATCH_SIZE + 15
+    specs = [
+        {"kind": "assistant_delta", "stage": "build", "payload": {"text": f"c{i}"}}
+        for i in range(total)
+    ]
+
+    sent = asyncio.run(client.emit_batch(specs))
+
+    assert len(transport.calls) == 2
+    assert len(transport.calls[0]["json"]["events"]) == _MAX_EVENT_BATCH_SIZE
+    assert len(transport.calls[1]["json"]["events"]) == 15
+    assert [e["sequence"] for e in sent] == list(range(1, total + 1))
+    assert client.event_watermark == total
+
+
+def test_emit_batch_retries_identical_pending_batch_after_lost_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness import hosted_conversation
+
+    monkeypatch.setattr(hosted_conversation, "_UNAVAILABLE_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(hosted_conversation, "_INITIAL_BACKOFF_SECONDS", 0.1)
+    client, transport = _make_batch_client(
+        responses=[
+            TransportError("network reset"),
+            TransportResponse(
+                status_code=200, body={"acked_through_sequence": 2}, headers={}
+            ),
+            TransportResponse(
+                status_code=200, body={"acked_through_sequence": 3}, headers={}
+            ),
+        ]
+    )
+    batch = [
+        {"kind": "assistant_delta", "stage": "build", "payload": {"text": "a"}},
+        {"kind": "tool_started", "stage": "build", "payload": {"tool": "t"}},
+    ]
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(client.emit_batch(batch))
+
+    third = asyncio.run(
+        client.emit("tool_result", stage="build", payload={"tool": "t"})
+    )
+
+    assert len(transport.calls) == 3
+    first_events = transport.calls[0]["json"]["events"]
+    retried_events = transport.calls[1]["json"]["events"]
+    assert len(retried_events) == 2
+    assert [e["sequence"] for e in retried_events] == [1, 2]
+    assert [e["event_id"] for e in first_events] == [
+        e["event_id"] for e in retried_events
+    ]
+    assert [e["digest"] for e in first_events] == [e["digest"] for e in retried_events]
+    assert third["sequence"] == 3
+    assert client.event_watermark == 3
+
+
+def test_emit_batch_hashes_long_function_call_id() -> None:
+    client, transport = _make_batch_client()
+    long_id = "x" * 300
+
+    sent = asyncio.run(
+        client.emit_batch(
+            [
+                {
+                    "kind": "tool_started",
+                    "stage": "build",
+                    "function_call_id": long_id,
+                    "payload": {"tool": "t"},
+                }
+            ]
+        )
+    )
+
+    assert len(sent[0]["function_call_id"]) <= 255
+    assert sent[0]["function_call_id"].startswith("call-")
+    assert len(transport.calls) == 1
+
+
+def test_emit_batch_preserves_valid_events_when_mixed_batch_is_rejected() -> None:
+    from fi.alk.harness.hosted_conversation import _RejectedRequest
+
+    client, transport = _make_batch_client(
+        responses=[
+            TransportResponse(
+                status_code=413,
+                body={"detail": "payload too large"},
+                headers={},
+            ),
+            TransportResponse(
+                status_code=200,
+                body={"acked_through_sequence": 1},
+                headers={},
+            ),
+            TransportResponse(
+                status_code=413,
+                body={"detail": "tool_result too large"},
+                headers={},
+            ),
+        ]
+    )
+
+    with pytest.raises(_RejectedRequest):
+        asyncio.run(
+            client.emit_batch(
+                [
+                    {
+                        "kind": "assistant_delta",
+                        "message_id": "msg-1",
+                        "stage": "build",
+                        "payload": {"text": "kept text", "partial": True},
+                    },
+                    {
+                        "kind": "tool_result",
+                        "stage": "build",
+                        "payload": {"tool": "read_file", "text": "oversized"},
+                    },
+                ]
+            )
+        )
+
+    assert len(transport.calls) == 3
+    assert [e["kind"] for e in transport.calls[0]["json"]["events"]] == [
+        "assistant_delta",
+        "tool_result",
+    ]
+    assert [e["kind"] for e in transport.calls[1]["json"]["events"]] == [
+        "assistant_delta"
+    ]
+    assert transport.calls[1]["json"]["events"][0]["payload"]["text"] == "kept text"
+    assert [e["kind"] for e in transport.calls[2]["json"]["events"]] == ["tool_result"]
+    assert client.event_watermark == 1
+
+
+def _make_batched_pump_runtime(
+    tmp_path: Path,
+    *,
+    responses: list[TransportResponse | Exception] | None = None,
+    flush_window: float = 1.0,
+    max_bytes: int = 2048,
+) -> tuple[Any, _BatchFakeTransport]:
+    from unittest.mock import MagicMock
+
+    from fi.alk.harness.hosted_chat_entrypoint import HostedChatRuntime
+
+    client, transport = _make_batch_client(responses)
+    runtime = HostedChatRuntime.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path / "ws"
+    runtime.workspace.mkdir(parents=True, exist_ok=True)
+    runtime.client = client
+    runtime.conversation = SimpleNamespace(stage_name="build")  # type: ignore[assignment]
+    runtime._offered_tools = MagicMock(return_value=None)  # type: ignore[method-assign]
+    runtime._unoffered_calls = set()
+    runtime._tool_names = {}
+    runtime._nudge = None
+    runtime._nudge_dirty = False
+    runtime._last_health = ""
+    runtime._terminal_turn_failure = None
+    runtime._checkpoint_lock = asyncio.Lock()
+    runtime._checkpoint = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda **_kw: asyncio.sleep(0, result=None)
+    )
+    runtime._delta_flush_window_seconds = flush_window
+    runtime._delta_flush_max_bytes = max_bytes
+    return runtime, transport
+
+
+def test_pump_events_batches_coalesced_delta_with_tool_started_in_one_post(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.session import RESULT, TEXT, TOOL, Event
+
+    runtime, transport = _make_batched_pump_runtime(tmp_path)
+    chunks = [f"part{i} " for i in range(15)]
+
+    async def _run() -> None:
+        queue: asyncio.Queue[Event | None] = asyncio.Queue()
+        for piece in chunks:
+            queue.put_nowait(
+                Event(kind=TEXT, text=piece, detail={"stage": "build", "partial": True})
+            )
+        queue.put_nowait(
+            Event(
+                kind=TOOL,
+                tool="read_file",
+                detail={"stage": "build", "call_id": "call-1", "label": "Read"},
+            )
+        )
+        queue.put_nowait(
+            Event(
+                kind=RESULT,
+                text="ok",
+                detail={"stage": "build", "call_id": "call-1"},
+            )
+        )
+        queue.put_nowait(None)
+        await runtime._pump_events(
+            queue,
+            assistant_message_id="msg-batch",
+            fallback_invocation_id="inv-1",
+            emitted_text=[],
+            turn_failures=[],
+        )
+
+    asyncio.run(_run())
+
+    assert len(transport.calls) == 2
+    first_batch = transport.calls[0]["json"]["events"]
+    assert [e["kind"] for e in first_batch] == ["assistant_delta", "tool_started"]
+    assert first_batch[0]["payload"]["text"] == "".join(chunks)
+    second_batch = transport.calls[1]["json"]["events"]
+    assert [e["kind"] for e in second_batch] == ["tool_result"]
+
+
+def test_pump_events_batches_coalesced_delta_with_stage_change_in_one_post(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.session import TEXT, Event
+
+    runtime, transport = _make_batched_pump_runtime(tmp_path)
+
+    async def _run() -> None:
+        queue: asyncio.Queue[Event | None] = asyncio.Queue()
+        queue.put_nowait(
+            Event(kind=TEXT, text="planning ", detail={"stage": "build", "partial": True})
+        )
+        queue.put_nowait(
+            Event(kind=TEXT, text="done.", detail={"stage": "verify", "partial": True})
+        )
+        queue.put_nowait(None)
+        await runtime._pump_events(
+            queue,
+            assistant_message_id="msg-stage",
+            fallback_invocation_id="inv-1",
+            emitted_text=[],
+            turn_failures=[],
+        )
+
+    asyncio.run(_run())
+
+    assert len(transport.calls) == 2
+    assert [e["kind"] for e in transport.calls[0]["json"]["events"]] == [
+        "assistant_delta",
+        "stage_changed",
+    ]
+    assert transport.calls[0]["json"]["events"][0]["payload"]["text"] == "planning "
+    assert [e["kind"] for e in transport.calls[1]["json"]["events"]] == [
+        "assistant_delta"
+    ]
+    assert transport.calls[1]["json"]["events"][0]["payload"]["text"] == "done."
+
+
+def test_pump_events_flushes_promptly_on_done_error_before_eof(tmp_path: Path) -> None:
+    import time
+
+    from fi.alk.harness.session import DONE, TEXT, Event
+
+    runtime, transport = _make_batched_pump_runtime(tmp_path, flush_window=5.0)
+    turn_failures: list[str] = []
+
+    async def _run() -> float:
+        queue: asyncio.Queue[Event | None] = asyncio.Queue()
+        pump_task = asyncio.create_task(
+            runtime._pump_events(
+                queue,
+                assistant_message_id="msg-err",
+                fallback_invocation_id="inv-1",
+                emitted_text=[],
+                turn_failures=turn_failures,
+            )
+        )
+        start = time.monotonic()
+        queue.put_nowait(
+            Event(
+                kind=TEXT,
+                text="partial output ",
+                detail={"stage": "build", "partial": True},
+            )
+        )
+        queue.put_nowait(
+            Event(
+                kind=DONE,
+                detail={"stage": "build", "outcome": "failed", "error": "boom"},
+            )
+        )
+        await queue.join()
+        elapsed = time.monotonic() - start
+        # Buffered delta must have been flushed immediately by DONE before EOF (None).
+        assert len(transport.calls) == 1
+        assert transport.calls[0]["json"]["events"][0]["kind"] == "assistant_delta"
+        assert (
+            transport.calls[0]["json"]["events"][0]["payload"]["text"]
+            == "partial output "
+        )
+        queue.put_nowait(None)
+        await pump_task
+        return elapsed
+
+    elapsed = asyncio.run(_run())
+    assert elapsed < 1.0
+    assert turn_failures == ["boom"]
+
+
+def test_pump_events_preserves_delta_when_mixed_tool_result_batch_is_rejected(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.session import RESULT, TEXT, Event
+
+    runtime, transport = _make_batched_pump_runtime(
+        tmp_path,
+        responses=[
+            TransportResponse(
+                status_code=413, body={"detail": "batch too large"}, headers={}
+            ),
+            TransportResponse(
+                status_code=200, body={"acked_through_sequence": 1}, headers={}
+            ),
+            TransportResponse(
+                status_code=413, body={"detail": "result too large"}, headers={}
+            ),
+        ],
+    )
+
+    async def _run() -> None:
+        queue: asyncio.Queue[Event | None] = asyncio.Queue()
+        queue.put_nowait(
+            Event(kind=TEXT, text="saved delta ", detail={"stage": "build", "partial": True})
+        )
+        queue.put_nowait(
+            Event(
+                kind=RESULT,
+                text="oversized payload",
+                detail={"stage": "build", "call_id": "call-big"},
+            )
+        )
+        queue.put_nowait(None)
+        await runtime._pump_events(
+            queue,
+            assistant_message_id="msg-reject",
+            fallback_invocation_id="inv-1",
+            emitted_text=[],
+            turn_failures=[],
+        )
+
+    asyncio.run(_run())
+
+    # Batch rejected -> fallback delivered assistant_delta (seq 1), tool_result rejected without losing delta.
+    assert len(transport.calls) == 3
+    assert [e["kind"] for e in transport.calls[0]["json"]["events"]] == [
+        "assistant_delta",
+        "tool_result",
+    ]
+    assert [e["kind"] for e in transport.calls[1]["json"]["events"]] == [
+        "assistant_delta"
+    ]
+    assert transport.calls[1]["json"]["events"][0]["payload"]["text"] == "saved delta "
+    assert runtime.client.event_watermark == 1

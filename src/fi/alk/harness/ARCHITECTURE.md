@@ -166,7 +166,7 @@ production controls are:
 ## Extension points
 
 - `SourceAcquirer`: GitHub, archive, image or other source materialization.
-- `RuntimeProvider`: local Compose today; isolated hosted provider next.
+- `RuntimeProvider`: selectable via `--runtime-provider`, `ALK_RUNTIME_PROVIDER`, or `HarnessExecutor(runtime_provider=...)`; defaults to the built-in `local` provider.
 - ALK endpoint adapters: callable/local, HTTP, WebSocket, LiveKit, Vapi and Retell today; MCP and
   process/container connectors are the next adapters and must use the same registry.
 - Store registry: Postgres, SQLite and in-process today; generated native adapters for new
@@ -237,3 +237,64 @@ recordings, rejects secret material and unsafe links, enforces the byte budget, 
 retained file's SHA-256, media type and size. Platform result payloads and recording uploads carry
 digests. Ingestion locks the call row, accepts identical retries idempotently, rejects conflicting
 evidence, and stores combined, stereo, customer and assistant recordings as distinct artifacts.
+
+### Selecting and authoring a `RuntimeProvider`
+
+Select a runtime provider by passing `--runtime-provider <name>` to `auto`, setting
+`ALK_RUNTIME_PROVIDER=<name>`, or passing `runtime_provider=` to `HarnessExecutor`.
+When unset, execution defaults to the built-in `local` provider. Unknown or incompatible
+providers fail fast with `RuntimeProviderError` before provisioning begins.
+
+Register a custom provider implementing the `RuntimeProvider` protocol (`name`,
+`provision`, `reset`, `healthy`, `close`) via `register_runtime_provider`:
+
+```python
+from pathlib import Path
+from fi.alk.harness.bundle import EnvironmentBundle
+from fi.alk.harness.runtime import (
+    EnvironmentRuntime,
+    RuntimeState,
+    register_runtime_provider,
+)
+
+
+class CustomRuntimeProvider:
+    name = "custom-sandbox"
+
+    async def provision(
+        self,
+        bundle: EnvironmentBundle,
+        *,
+        source: Path,
+        work_directory: Path,
+        contract=None,
+    ) -> EnvironmentRuntime:
+        return EnvironmentRuntime(
+            runtime_id="rt-1",
+            provider=self.name,
+            bundle_digest=bundle.digest,
+            state=RuntimeState.READY,
+        )
+
+    async def reset(
+        self,
+        runtime: EnvironmentRuntime,
+        *,
+        work_directory: Path,
+        keep_processes: bool = False,
+    ) -> None:
+        ...
+
+    async def healthy(
+        self, runtime: EnvironmentRuntime, *, work_directory: Path
+    ) -> bool:
+        return True
+
+    async def close(
+        self, runtime: EnvironmentRuntime, *, work_directory: Path
+    ) -> None:
+        ...
+
+
+register_runtime_provider("custom-sandbox", CustomRuntimeProvider)
+```

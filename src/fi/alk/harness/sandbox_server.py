@@ -3267,6 +3267,9 @@ class _ServedReleases:
     def grade(self, episode):
         return self._served().grade(episode)
 
+    def arm_weighted_reward(self, episode, **kwargs):
+        return self._served().arm_weighted_reward(episode, **kwargs)
+
 
 def isolation_state() -> str:
     """per_user, fixed_user, or unavailable: isolation was required and not established."""

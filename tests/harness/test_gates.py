@@ -1555,3 +1555,455 @@ def test_exemption_naming_an_unknown_world_exits_2(tmp_path, monkeypatch):
         task="ok-task", split="train", untouched=0.0, nop=0.0, reference=(True,), judged_on_reference=(0, 0), verdict="ok"
     )
     assert _run_main_with_report(tmp_path, monkeypatch, (ok_task,), exemptions_path=exemptions) == 2
+
+
+# --- weighted reward episode tests (U29-U38) and gate tests (U59-U62) -------------------
+
+
+def _build_w2(sealed_retail_single: Path, dest: Path) -> tuple[Path, Path]:
+    env, suite = _copy_world(sealed_retail_single, dest)
+    tool = json.loads((suite / "scenarios" / BASE_FOLDER / "scenario.json").read_text(encoding="utf-8"))[
+        "solution"
+    ][0]["tool"]
+    _add_goal(
+        suite,
+        {
+            "name": "first_step_done",
+            "what": "the first reference step ran",
+            "check": (
+                "def check(world, calls):\n"
+                f"    return None if any(c.name == {tool!r} and c.ok for c in calls) else 'not done'\n"
+            ),
+        },
+    )
+    _set_scenario_goals(suite, ["order_cancelled_as_requested", "first_step_done"])
+    return env, suite
+
+
+def _play_steps(ep: Episode, steps) -> None:
+    for i, step in enumerate(steps):
+        ep.step(action_id=f"s{i}", tool=step.tool, arguments=dict(step.arguments))
+
+
+def test_u29_unarmed_episode_grading_keys_unchanged(sealed_retail_single, tmp_path):
+    from fi.alk.harness import ors_adapter
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    env, suite = _build_w2(sealed_retail_single, tmp_path / "w29")
+    releases = BundleReleases(
+        [(env, suite)], judge=_pass_judge, joint_judge=_pass_joint_judge, customer=_customer_factory
+    )
+    try:
+        task = releases.task_handles(ENV, "train")[0]
+        steps = releases._releases[ENV].scenarios[task].solution
+        ep = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            _play_steps(ep, steps)
+            decision = releases.grade(ep)
+            assert decision.weighted is None
+            out = ors_adapter.terminal_output(decision, ended="completed")
+            grading = out["output"]["metadata"]["futureagi_grading"]
+            assert set(grading.keys()) == {
+                "graded",
+                "status",
+                "code",
+                "detail",
+                "reward_definition",
+                "provenance",
+                "observations",
+                "ended",
+            }
+        finally:
+            ep.close()
+    finally:
+        releases.close()
+
+
+def test_u30_u31_u32_u37_armed_full_partial_nop_and_official_parity(sealed_retail_single, tmp_path):
+    from fi.alk.harness.bundle_releases import BundleReleases
+    from fi.alk.harness.terminal_verdict import reward_for
+
+    env, suite = _build_w2(sealed_retail_single, tmp_path / "w30")
+    releases = BundleReleases(
+        [(env, suite)], judge=_pass_judge, joint_judge=_pass_joint_judge, customer=_customer_factory
+    )
+    try:
+        task = releases.task_handles(ENV, "train")[0]
+        steps = releases._releases[ENV].scenarios[task].solution
+
+        # U30: all reference steps -> weighted 1.0 passed, official 1.0
+        ep_full = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            releases.arm_weighted_reward(ep_full)
+            _play_steps(ep_full, steps)
+            d_full = releases.grade(ep_full)
+            assert d_full.weighted is not None
+            assert d_full.weighted["value"] == 1.0
+            assert d_full.weighted["reason"] == "passed"
+            assert reward_for(d_full) == 1.0
+        finally:
+            ep_full.close()
+
+        # U31 & U32: first step only, armed vs unarmed -> 0.25 partial, identical official decision
+        ep_part_armed = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            releases.arm_weighted_reward(ep_part_armed)
+            _play_steps(ep_part_armed, steps[:1])
+            d_armed = releases.grade(ep_part_armed)
+            assert d_armed.weighted is not None
+            assert d_armed.weighted["value"] == 0.25
+            assert d_armed.weighted["reason"] == "partial"
+            assert reward_for(d_armed) == 0.0
+        finally:
+            ep_part_armed.close()
+
+        ep_part_plain = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            _play_steps(ep_part_plain, steps[:1])
+            d_plain = releases.grade(ep_part_plain)
+            assert d_plain.weighted is None
+            assert d_armed.status == d_plain.status
+            assert d_armed.sub_goals == d_plain.sub_goals
+            assert d_armed.failure_code == d_plain.failure_code
+        finally:
+            ep_part_plain.close()
+
+        # U37: do nothing -> 0.0 anchor_unmet
+        ep_nop = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            releases.arm_weighted_reward(ep_nop)
+            d_nop = releases.grade(ep_nop)
+            assert d_nop.weighted is not None
+            assert d_nop.weighted["value"] == 0.0
+            assert d_nop.weighted["reason"] == "anchor_unmet"
+        finally:
+            ep_nop.close()
+    finally:
+        releases.close()
+
+
+def test_u33_armed_ungraded_has_no_weighted(sealed_retail_single, tmp_path):
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    env, suite = _build_w2(sealed_retail_single, tmp_path / "w33")
+    _set_goal(suite, "order_cancelled_as_requested", judged="Pass when the order is cancelled.")
+    releases = BundleReleases(
+        [(env, suite)],
+        judge=_undecided_judge,
+        joint_judge=_undecided_joint_judge,
+        customer=_customer_factory,
+    )
+    try:
+        task = releases.task_handles(ENV, "train")[0]
+        steps = releases._releases[ENV].scenarios[task].solution
+        ep = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            releases.arm_weighted_reward(ep)
+            _play_steps(ep, steps)
+            d = releases.grade(ep)
+            assert not d.graded
+            assert d.weighted is None
+        finally:
+            ep.close()
+    finally:
+        releases.close()
+
+
+def test_u34_armed_duplicate_write_zeroes_weighted(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness import bundle_releases
+    from fi.alk.harness.bundle_releases import BundleReleases
+    from fi.alk.harness.terminal_verdict import Status
+
+    env, suite = _build_w2(sealed_retail_single, tmp_path / "w34")
+    monkeypatch.setattr(bundle_releases, "duplicate_commits", lambda log, sol: [{"action": "x"}])
+    releases = BundleReleases(
+        [(env, suite)], judge=_pass_judge, joint_judge=_pass_joint_judge, customer=_customer_factory
+    )
+    try:
+        task = releases.task_handles(ENV, "train")[0]
+        steps = releases._releases[ENV].scenarios[task].solution
+        ep = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            releases.arm_weighted_reward(ep)
+            _play_steps(ep, steps)
+            d = releases.grade(ep)
+            assert d.status is Status.FAILED
+            assert d.weighted is not None
+            assert d.weighted["value"] == 0.0
+            assert d.weighted["reason"] == "duplicate_write"
+        finally:
+            ep.close()
+    finally:
+        releases.close()
+
+
+def test_u35_test_split_train_only_and_ungraded_none(sealed_retail_single, tmp_path):
+    from fi.alk.harness.bundle_releases import BundleReleases
+    from fi.alk.harness.reward_weighting import TRAIN_ONLY, no_value
+
+    env, suite = _build_w2(sealed_retail_single, tmp_path / "w35")
+    probe = BundleReleases(
+        [(env, suite)], judge=_pass_judge, joint_judge=_pass_joint_judge, customer=_customer_factory
+    )
+    task = probe.task_handles(ENV, "train")[0]
+    probe.close()
+
+    # Graded on test split -> no_value("train_only")
+    test_rel = BundleReleases(
+        [(env, suite)],
+        rosters={ENV: {task: "test"}},
+        judge=_pass_judge,
+        joint_judge=_pass_joint_judge,
+        customer=_customer_factory,
+    )
+    try:
+        steps = test_rel._releases[ENV].scenarios[task].solution
+        ep = test_rel.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            test_rel.arm_weighted_reward(ep)
+            _play_steps(ep, steps)
+            d = test_rel.grade(ep)
+            assert d.graded
+            assert d.weighted == no_value(TRAIN_ONLY)
+        finally:
+            ep.close()
+    finally:
+        test_rel.close()
+
+    # Ungraded on test split -> decision.weighted is None
+    _set_goal(suite, "order_cancelled_as_requested", judged="Pass when the order is cancelled.")
+    test_ungraded = BundleReleases(
+        [(env, suite)],
+        rosters={ENV: {task: "test"}},
+        judge=_undecided_judge,
+        joint_judge=_undecided_joint_judge,
+        customer=_customer_factory,
+    )
+    try:
+        steps = test_ungraded._releases[ENV].scenarios[task].solution
+        ep = test_ungraded.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            test_ungraded.arm_weighted_reward(ep)
+            _play_steps(ep, steps)
+            d = test_ungraded.grade(ep)
+            assert not d.graded
+            assert d.weighted is None
+        finally:
+            ep.close()
+    finally:
+        test_ungraded.close()
+
+
+def test_u36_baseline_unreadable_preserves_pass(sealed_retail_single, tmp_path, monkeypatch):
+    from fi.alk.harness import bundle_releases
+    from fi.alk.harness.bundle_releases import BundleReleases
+    from fi.alk.harness.reward_weighting import BASELINE_UNREADABLE, no_value
+    from fi.alk.harness.terminal_verdict import Status
+
+    env, suite = _build_w2(sealed_retail_single, tmp_path / "w36")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("world unreadable")
+
+    monkeypatch.setattr(bundle_releases, "terms_at_open", boom)
+    releases = BundleReleases(
+        [(env, suite)], judge=_pass_judge, joint_judge=_pass_joint_judge, customer=_customer_factory
+    )
+    try:
+        task = releases.task_handles(ENV, "train")[0]
+        steps = releases._releases[ENV].scenarios[task].solution
+        ep = releases.open_episode(ENV, split=None, index=None, task=task)
+        try:
+            releases.arm_weighted_reward(ep)
+            assert ep.door.reward_unavailable == BASELINE_UNREADABLE
+            _play_steps(ep, steps)
+            d = releases.grade(ep)
+            assert d.status is Status.PASSED
+            assert d.weighted == no_value(BASELINE_UNREADABLE)
+        finally:
+            ep.close()
+    finally:
+        releases.close()
+
+
+def test_u38_sandbox_server_releases_forwards_arm_weighted_reward():
+    from fi.alk.harness.sandbox_server import _ServedReleases
+
+    recorded: list[tuple[object, dict]] = []
+
+    class _StubServed:
+        def arm_weighted_reward(self, episode, **kwargs):
+            recorded.append((episode, kwargs))
+
+    wrapper = _ServedReleases()
+    wrapper._loaded = _StubServed()
+    sentinel = object()
+    wrapper.arm_weighted_reward(sentinel, train_only=False)
+    assert recorded == [(sentinel, {"train_only": False})]
+
+
+def _build_w3(sealed_retail_single: Path, dest: Path) -> tuple[Path, Path]:
+    env, suite = _copy_world(sealed_retail_single, dest)
+    _add_goal(suite, {"name": "polite", "what": "polite", "judged": "Pass when the agent is polite."})
+    _add_goal(suite, {"name": "thorough", "what": "thorough", "judged": "Pass when the agent is thorough."})
+    _set_scenario_goals(suite, ["polite", "thorough"])
+    return env, suite
+
+
+async def _w3_judge(goal, world, calls, *, messages=(), scenario=None):
+    return (True, "ok") if goal.name == "polite" else (False, "no")
+
+
+async def _w3_joint_judge(goals, world, calls, *, messages=(), scenario=None):
+    return {g.name: ((True, "ok") if g.name == "polite" else (False, "no")) for g in goals}
+
+
+def test_u59_u60_gate_world_w3_flag_off_and_on(sealed_retail_single, tmp_path, monkeypatch):
+    env, suite = _build_w3(sealed_retail_single, tmp_path / "w59")
+    from fi.alk.harness.bundle_releases import BundleReleases
+
+    arm_calls: list[dict[str, object]] = []
+    real_arm = BundleReleases.arm_weighted_reward
+
+    def _spy_arm(self, episode, **kwargs):
+        arm_calls.append(dict(kwargs))
+        return real_arm(self, episode, **kwargs)
+
+    monkeypatch.setattr(BundleReleases, "arm_weighted_reward", _spy_arm)
+
+    # U59: flag off -> arm_weighted_reward is NOT called, nop_weighted is None, verdict unchanged
+    rep_off = gates.gate_world(
+        env,
+        suite,
+        ENV,
+        runs=1,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_w3_judge,
+        joint_judge=_w3_joint_judge,
+        sleep=lambda seconds: None,
+    )
+    assert len(rep_off.tasks) == 1
+    assert rep_off.tasks[0].verdict == "not_settleable"
+    assert rep_off.tasks[0].nop_weighted is None
+    assert rep_off.fatal() is False
+    assert arm_calls == []
+
+    # U60: flag on -> arm_weighted_reward IS called (train_only=False), vacuous_nop_weighted, fatal() is True
+    rep_on = gates.gate_world(
+        env,
+        suite,
+        ENV,
+        runs=1,
+        roster=None,
+        customer_factory=_customer_factory,
+        judge=_w3_judge,
+        joint_judge=_w3_joint_judge,
+        sleep=lambda seconds: None,
+        require_weighted_nop_zero=True,
+    )
+    assert arm_calls == [{"train_only": False}]
+    assert rep_on.tasks[0].verdict == "vacuous_nop_weighted"
+    assert rep_on.tasks[0].nop_weighted == 0.25
+    assert rep_on.fatal() is True
+
+    # Flag on with nop_weighted == 0.0 -> passes gate as "ok"
+    ok_verdict, ok_detail = gates._task_verdict(
+        untouched=0.0,
+        nop=0.0,
+        has_solution=True,
+        has_deterministic=True,
+        check_broken_detail=None,
+        trainer_unsolvable_detail=None,
+        ref_results=(True,),
+        nop_weighted=0.0,
+        require_weighted_nop_zero=True,
+    )
+    assert (ok_verdict, ok_detail) == ("ok", "")
+
+    verdict, detail = gates._task_verdict(
+        untouched=0.0,
+        nop=0.0,
+        has_solution=True,
+        has_deterministic=True,
+        check_broken_detail=None,
+        trainer_unsolvable_detail=None,
+        ref_results=(True,),
+        nop_weighted=0.25,
+        require_weighted_nop_zero=True,
+    )
+    assert verdict == "vacuous_nop_weighted"
+    assert detail == "0.25"
+
+
+def test_u61_verdict_nop_weighted_none_behavior():
+    v1, d1 = gates._task_verdict(
+        untouched=0.0,
+        nop=0.0,
+        has_solution=True,
+        has_deterministic=True,
+        check_broken_detail=None,
+        trainer_unsolvable_detail=None,
+        ref_results=(True,),
+        nop_weighted=None,
+        require_weighted_nop_zero=True,
+    )
+    assert (v1, d1) == ("unavailable", "weighted do-nothing reward not measured")
+
+    v2, d2 = gates._task_verdict(
+        untouched=0.0,
+        nop=None,
+        has_solution=True,
+        has_deterministic=True,
+        check_broken_detail=None,
+        trainer_unsolvable_detail=None,
+        ref_results=(True,),
+        nop_weighted=None,
+        require_weighted_nop_zero=True,
+    )
+    assert v2 == "unavailable"
+    assert "nop not measured" in d2
+
+
+def test_u62_main_passes_require_weighted_nop_zero_flag(sealed_retail_single, tmp_path, monkeypatch):
+    _copy_world(sealed_retail_single, tmp_path / "w62")
+    pinned = _pinned_single_world(tmp_path, monkeypatch, ready.pack(tmp_path / "w62"))
+    seen: list[bool] = []
+
+    def fake_gate_world(*args, **kwargs):
+        seen.append(bool(kwargs.get("require_weighted_nop_zero")))
+        return gates.GateReport(
+            world=ENV,
+            archive_sha256="a" * 64,
+            tasks=(
+                gates.TaskGate(
+                    task=BASE_TASK,
+                    split="train",
+                    untouched=0.0,
+                    nop=0.0,
+                    reference=(True,),
+                    judged_on_reference=(0, 0),
+                    verdict="ok",
+                    nop_weighted=0.0,
+                ),
+            ),
+            kinds={},
+        )
+
+    monkeypatch.setattr(gates, "gate_world", fake_gate_world)
+    rc = gates.main(
+        [
+            "--pinned",
+            str(pinned),
+            "--jobs",
+            "1",
+            "--runs",
+            "1",
+            "--out",
+            str(tmp_path / "out62"),
+            "--yes",
+            "--require-weighted-nop-zero",
+        ]
+    )
+    assert rc == 0
+    assert seen == [True]
