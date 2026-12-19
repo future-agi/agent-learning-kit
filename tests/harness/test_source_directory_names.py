@@ -590,16 +590,18 @@ def test_export_session_bundle_falls_back_when_import_walk_is_cut(
     assert "agents/alpha/broken_template.py" in bundle.provenance.unparsed_python_files
 
 
-def test_export_session_bundle_fails_closed_on_short_form_interpolated_volume(
+def test_export_session_bundle_widens_source_on_short_form_interpolated_volume(
     tmp_path,
 ) -> None:
     import json
 
-    from fi.alk.harness.bundle import BundleError, export_session_bundle
+    from fi.alk.harness.bundle import export_session_bundle
 
     source = tmp_path / "repo"
     (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "shared_data").mkdir()
     (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "shared_data" / "seed.txt").write_text("SEED=1\n", encoding="utf-8")
     (source / "agents" / "alpha" / "compose.yml").write_text(
         "services:\n"
         "  agent:\n"
@@ -619,8 +621,9 @@ def test_export_session_bundle_fails_closed_on_short_form_interpolated_volume(
         encoding="utf-8",
     )
 
-    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
-        export_session_bundle(source, session, name="alpha")
+    root, _bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/agents/alpha/agent.py").is_file()
+    assert (root / "services/source/shared_data/seed.txt").is_file()
 
 
 def test_export_session_bundle_recurses_compose_include_and_extends_with_cycle_guard(
@@ -883,3 +886,75 @@ def test_bundle_compose_extends_follows_same_file_extends_in_extended_file(
     assert (root / "services/source/shared/common.env").is_file()
     assert (root / "services/source/shared/dict_base.env").is_file()
     assert not (root / "services/source/shared/unused.env").exists()
+
+
+def test_export_session_bundle_compose_variable_widens_but_static_escape_and_env_file_refuse(
+    tmp_path,
+) -> None:
+    """Variable host paths widen to full source, while env_file $ and static escapes still fail closed."""
+    import json
+
+    from fi.alk.harness.bundle import BundleError, export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "other_pkg").mkdir()
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "other_pkg" / "data.txt").write_text("DATA=1\n", encoding="utf-8")
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps(
+            {
+                "runtime": {
+                    "workdir": "agents/alpha",
+                    "compose_file": "agents/alpha/compose.yml",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    # 1. Variable in long-syntax bind mount + build context widens to whole source cleanly.
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build: ${BUILD_CTX:-.}\n"
+        "    volumes:\n"
+        "      - type: bind\n"
+        "        source: ${VOL}\n"
+        "        target: /data\n",
+        encoding="utf-8",
+    )
+    root, _bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/other_pkg/data.txt").is_file()
+
+    # 2. Variable in env_file still fails closed even when another volume has a variable.
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    image: python:3.12\n"
+        "    env_file: ${EXTERNAL_ENV_FILE}\n"
+        "    volumes:\n"
+        "      - ${DATA_DIR:-./data}:/data\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
+        export_session_bundle(source, session, name="alpha")
+
+    # 3. Static bind mount escaping source still fails closed even alongside a variable volume.
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    image: python:3.12\n"
+        "    volumes:\n"
+        "      - ${DATA_DIR:-./data}:/data\n"
+        "      - ../../../outside:/outside\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
+        export_session_bundle(source, session, name="alpha")
