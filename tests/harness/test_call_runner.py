@@ -8502,3 +8502,89 @@ def test_build_spec_vapi_missing_target_id_raises_typed_call_aborted(
     assert _call_aborted_code(exc_info.value) == "vapi_target_id_unavailable"
     assert _CODE_DOMAIN["vapi_target_id_unavailable"] is FailureDomain.ENVIRONMENT
     assert "vapi_target_id_unavailable" in _NOT_RUN_AGAIN
+
+
+def test_call_ending_facts_omits_teardown_noise_when_call_never_started() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.call_runner import _call_ending_facts
+
+    preparing_case = SimpleNamespace(
+        failure=SimpleNamespace(
+            code="target_billing_refused",
+            stage=SimpleNamespace(value="preparing"),
+        ),
+        result=SimpleNamespace(
+            messages=[],
+            metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        ),
+    )
+    assert _call_ending_facts(preparing_case) == []
+
+    running_case = SimpleNamespace(
+        failure=SimpleNamespace(
+            code="call_failed",
+            stage=SimpleNamespace(value="running"),
+        ),
+        result=SimpleNamespace(
+            messages=[{"role": "assistant", "content": "hi"}],
+            metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        ),
+    )
+    assert _call_ending_facts(running_case) == [
+        "call teardown failed at background_audio_close:TimeoutError"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (
+            "target_billing_refused",
+            "Provider refused the call (HTTP 400): Wallet frozen",
+        ),
+        (
+            "target_auth_failed",
+            "Provider refused the call (HTTP 401): Invalid API key",
+        ),
+    ],
+)
+def test_voice_call_runner_propagates_billing_and_auth_refusals_without_usage(
+    tmp_path: Path, code: str, message: str
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.PREPARING,
+                code=code,
+                message=message,
+                retryable=False,
+            ),
+            result_metadata={
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == code
+    assert exc.partial is None
+    assert message in str(exc)
+    assert "call teardown failed" not in str(exc)
+    assert not any(ev.get("kind") == "usage_report" for ev in getattr(adapter, "events", ()))
