@@ -22,7 +22,7 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Callable, Sequence, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -393,9 +393,10 @@ _POLICY_REFUSAL_MARKERS = (
     "content filter",
     "prohibited_content",
     "harm_category",
+    "safety_policy",
+    "content_policy",
+    "usage_policy",
     "safety",
-    "policy",
-    "refused",
     "moderation",
 )
 _AUTH_ERROR_MARKERS = (
@@ -424,21 +425,21 @@ _QUOTA_ERROR_MARKERS = (
 def _classify_model_error(status: Any, errors: Sequence[Any]) -> ModelErrorKind:
     code = status if isinstance(status, int) and not isinstance(status, bool) else None
     text = " ".join(str(err) for err in errors if err is not None).lower()
-    if code == 401:
+    if code in (401, 403):
         return "auth"
     if code in (402, 429):
         return "quota"
     if code == 451:
         return "policy_refusal"
     if text:
-        if any(marker in text for marker in _POLICY_REFUSAL_MARKERS):
-            return "policy_refusal"
         if any(marker in text for marker in _AUTH_ERROR_MARKERS):
             return "auth"
         if any(marker in text for marker in _QUOTA_ERROR_MARKERS):
             return "quota"
-    if code == 403:
-        return "auth"
+        if code in (None, 400, 422) and any(
+            marker in text for marker in _POLICY_REFUSAL_MARKERS
+        ):
+            return "policy_refusal"
     if code in (400, 404, 413, 415, 422):
         return "bad_request"
     return "unknown"

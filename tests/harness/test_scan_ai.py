@@ -1097,6 +1097,8 @@ def test_a_tool_fault_logs_the_workers_own_error(tmp_path, monkeypatch, caplog):
     [
         (401, ["provider_UNAUTHENTICATED: missing credential"], False, "auth"),
         (403, ["PERMISSION_DENIED"], False, "auth"),
+        (403, ["Request is prohibited by organization policy"], False, "auth"),
+        (500, ["upstream safety gateway timeout"], True, "unknown"),
         (402, ["billing limit exceeded"], False, "quota"),
         (429, ["RESOURCE_EXHAUSTED"], True, "quota"),
         (400, ["invalid model argument"], False, "bad_request"),

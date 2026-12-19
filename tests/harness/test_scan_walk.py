@@ -6838,3 +6838,19 @@ def test_weak_embedder_and_provider_helpers_are_not_offered_as_agents(tmp_path: 
     )
     walk_with_agent = _walk(with_real_client_agent)
     assert [agent.entry for agent in walk_with_agent.agents] == ["src/agent.py"]
+
+
+def test_agent_nested_under_integrations_subfolder_is_not_dropped_as_weak_helper(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "integrations-agent"
+    _write(
+        repo,
+        {
+            "integrations/slack_bot/bot.py": "from openai import OpenAI\nclient = OpenAI()\n",
+            "src/embedders/openai_embedder.py": "from openai import OpenAI\nclient = OpenAI()\n",
+        },
+    )
+    walk = _walk(repo)
+    assert [agent.entry for agent in walk.agents] == ["integrations/slack_bot/bot.py"]
+    assert walk.candidate_outside_side is True
