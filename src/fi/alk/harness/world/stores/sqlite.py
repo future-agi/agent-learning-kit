@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,11 +62,30 @@ def _connection(database: str) -> sqlite3.Connection:
     return connection
 
 
-def _sqlite_value(value: Any) -> Any:
+def _sqlite_value(value: Any, *, json_column: bool = False) -> Any:
     """Encode structured seed values deterministically for SQLite TEXT columns."""
     if isinstance(value, (dict, list)):
         return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    if json_column and isinstance(value, bool):
+        return "true" if value else "false"
     return value
+
+
+def _normalize_json_columns(
+    columns: Mapping[str, Iterable[str]] | Iterable[tuple[str, str]] | None,
+) -> dict[str, set[str]]:
+    normalized: dict[str, set[str]] = {}
+    if not columns:
+        return normalized
+    if isinstance(columns, Mapping):
+        for table, cols in columns.items():
+            target = normalized.setdefault(str(table).lower(), set())
+            for col in cols:
+                target.add(str(col).lower())
+        return normalized
+    for table, col in columns:
+        normalized.setdefault(str(table).lower(), set()).add(str(col).lower())
+    return normalized
 
 
 class SqliteStore(Records):
@@ -74,9 +93,34 @@ class SqliteStore(Records):
     key = "sqlite"
     FILE = "world.sqlite"
 
-    def __init__(self, database: str | Path = ":memory:", **_ignored: Any) -> None:
+    def __init__(
+        self,
+        database: str | Path = ":memory:",
+        *,
+        json_columns: Mapping[str, Iterable[str]] | Iterable[tuple[str, str]] | None = None,
+        **_ignored: Any,
+    ) -> None:
         self.database = str(database)
         self.connection = _connection(self.database)
+        self._declared_json_columns = _normalize_json_columns(json_columns)
+
+    def set_json_columns(
+        self,
+        columns: Mapping[str, Iterable[str]] | Iterable[tuple[str, str]] | None,
+    ) -> None:
+        self._declared_json_columns = _normalize_json_columns(columns)
+
+    def _json_columns_for(self, collection: str) -> set[str]:
+        cols = set(self._declared_json_columns.get(collection.lower(), ()))
+        quoted = collection.replace('"', '""')
+        try:
+            for row in self.query(f'PRAGMA table_info("{quoted}")'):
+                declared_type = str(row.get("type") or "").lower()
+                if "json" in declared_type:
+                    cols.add(str(row["name"]).lower())
+        except StoreError:
+            pass
+        return cols
 
     # -- lifecycle -------------------------------------------------------------------
 
@@ -153,11 +197,16 @@ class SqliteStore(Records):
         return self.query(f'SELECT * FROM "{collection}"')
 
     def add(self, collection: str, record: Mapping[str, Any]) -> int:
+        json_cols = self._json_columns_for(collection)
         columns = ", ".join(f'"{name}"' for name in record)
         marks = ", ".join("?" for _ in record)
+        values = [
+            _sqlite_value(value, json_column=(str(name).lower() in json_cols))
+            for name, value in record.items()
+        ]
         return self.execute(
             f'INSERT INTO "{collection}" ({columns}) VALUES ({marks})',
-            list(record.values()),
+            values,
         )
 
     def amend(
@@ -167,10 +216,15 @@ class SqliteStore(Records):
             raise KeyError(
                 f"{collection} is a table, so changing a record needs the column it is keyed on"
             )
+        json_cols = self._json_columns_for(collection)
         sets = ", ".join(f'"{name}" = ?' for name in changes)
+        values = [
+            _sqlite_value(value, json_column=(str(name).lower() in json_cols))
+            for name, value in changes.items()
+        ]
         return self.execute(
             f'UPDATE "{collection}" SET {sets} WHERE "{by}" = ?',
-            [*changes.values(), key],
+            [*values, key],
         )
 
     def remove(self, collection: str, key: str = "", *, by: str = "") -> int:
@@ -214,6 +268,7 @@ class SqliteStore(Records):
             for name in self.collections():
                 self.connection.execute(f'DELETE FROM "{name}"')
             for name, rows in snapshot.rows.items():
+                json_cols = self._json_columns_for(name)
                 for row in rows:
                     if not row:
                         continue
@@ -221,7 +276,12 @@ class SqliteStore(Records):
                     marks = ", ".join("?" for _ in row)
                     self.connection.execute(
                         f'INSERT INTO "{name}" ({columns}) VALUES ({marks})',
-                        [_sqlite_value(value) for value in row.values()],
+                        [
+                            _sqlite_value(
+                                value, json_column=(str(col).lower() in json_cols)
+                            )
+                            for col, value in row.items()
+                        ],
                     )
             self._reinstate(snapshot.counters)
             for trigger in triggers:
