@@ -3825,6 +3825,15 @@ class HostedChatRuntime:
                         stage=self.conversation.stage_name,
                         payload={"text": replay_text},
                     )
+                    cleaned_ending = {
+                        k: v
+                        for k, v in stored_ending.items()
+                        if k not in {"final_text", "assistant_message_id"}
+                    }
+                    endings = self._read_turn_endings()
+                    endings[message_id] = cleaned_ending
+                    self._write_dotfile(_TURN_ENDINGS, endings)
+                    stored_ending = cleaned_ending
                 replay = {
                     **{
                         k: v
@@ -4121,6 +4130,7 @@ class HostedChatRuntime:
                 invocation_id=invocation_id,
                 payload={"text": final_text},
             )
+            ending = self._end_turn(message_id, "success")
         checkpoint = await self._checkpoint()
         await self.client.emit(
             "checkpoint_committed",
