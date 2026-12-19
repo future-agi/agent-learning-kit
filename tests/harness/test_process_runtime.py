@@ -15611,11 +15611,12 @@ def test_read_job_document_unifies_missing_valid_and_malformed_job_json(
     assert _read_customer_code_environment(tmp_path) == {}
     assert _read_job_id(tmp_path).startswith("local-")
 
-    # 2. Malformed JSON: non-strict logs warning & returns None; strict raises typed error.
+    # 2. Malformed JSON: non-strict logs debug (no warning) & returns None; strict raises typed error.
     (tmp_path / "job.json").write_text("{not valid json", encoding="utf-8")
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("DEBUG"):
         assert _read_job_document(tmp_path) is None
-    assert any("job.json" in rec.message for rec in caplog.records)
+    assert any("job.json" in rec.message and rec.levelname == "DEBUG" for rec in caplog.records)
+    assert not any(rec.levelname == "WARNING" for rec in caplog.records)
     with pytest.raises(ProcessRuntimeError, match="unreadable or not valid JSON"):
         _read_job_document(tmp_path, strict=True)
     with pytest.raises(ProcessRuntimeError, match="unreadable or not valid JSON"):

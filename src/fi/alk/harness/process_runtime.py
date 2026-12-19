@@ -11064,8 +11064,8 @@ def _read_job_document(
 
     Returns ``None`` when ``job.json`` is absent so local and unit-test lanes keep working
     without a platform job file. When ``job.json`` is unreadable, invalid JSON, or not a JSON
-    object, raises a typed ``ProcessRuntimeError`` if ``strict=True`` and otherwise logs a
-    warning and returns ``None``.
+    object, raises a typed ``ProcessRuntimeError`` if ``strict=True`` and otherwise logs at
+    debug level and returns ``None``.
     """
     job_json_path = work_directory / "job.json"
     if not job_json_path.exists():
@@ -11080,7 +11080,7 @@ def _read_job_document(
                 f"{job_json_path}: unreadable or not valid JSON: {exc}",
                 domain=FailureDomain.INFRASTRUCTURE,
             ) from exc
-        logger.warning("%s: unreadable or not valid JSON; ignoring", job_json_path)
+        logger.debug("%s: unreadable or not valid JSON; ignoring", job_json_path)
         return None
     if not isinstance(raw, dict):
         if strict:
@@ -11090,7 +11090,7 @@ def _read_job_document(
                 f"{job_json_path}: expected a JSON object, got {type(raw).__name__}",
                 domain=FailureDomain.INFRASTRUCTURE,
             )
-        logger.warning(
+        logger.debug(
             "%s: expected a JSON object, got %s; ignoring",
             job_json_path,
             type(raw).__name__,
