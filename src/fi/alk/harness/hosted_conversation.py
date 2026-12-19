@@ -320,7 +320,40 @@ class ConversationClient:
                     "acknowledged_through": acknowledged,
                     "events": built,
                 }
-                await self._send_pending_event()
+                try:
+                    await self._send_pending_event()
+                except _RejectedRequest:
+                    if len(chunk) == 1:
+                        raise
+                    # A multi-event batch may be rejected because of one oversized or invalid
+                    # event (e.g. a large tool_result bundled with a coalesced assistant_delta).
+                    # Resend each event individually so valid events are not dropped.
+                    first_rejection: _RejectedRequest | None = None
+                    for spec in chunk:
+                        single = self._build_event(
+                            sequence=self.event_watermark + 1,
+                            kind=str(spec["kind"]),
+                            payload=spec.get("payload"),
+                            message_id=spec.get("message_id"),
+                            stage=str(spec.get("stage") or ""),
+                            invocation_id=spec.get("invocation_id"),
+                            function_call_id=spec.get("function_call_id"),
+                        )
+                        self._pending_event = {
+                            "schema_version": EVENT_SCHEMA_VERSION,
+                            "acknowledged_through": acknowledged,
+                            "events": [single],
+                        }
+                        try:
+                            await self._send_pending_event()
+                        except _RejectedRequest as exc:
+                            if first_rejection is None:
+                                first_rejection = exc
+                        else:
+                            sent.append(single)
+                    if first_rejection is not None:
+                        raise first_rejection
+                    continue
                 sent.extend(built)
         return sent
 
