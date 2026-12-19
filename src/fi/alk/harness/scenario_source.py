@@ -912,6 +912,24 @@ def authored_agent_document(
                 if isinstance(part, dict) and isinstance(part.get("path"), str)
             ],
         )
+        if built_from and (contract.get("instrumentation") or "none") == "none":
+            from .agent_type_check import code_the_agent_reaches_wide
+            from .tools import _instrumentation_reader, saved_instrumentation
+
+            reader, _ = _instrumentation_reader(source, validated.runtime, built_from)
+            if reader != "node":
+                reached, walk_cut = code_the_agent_reaches_wide(source, built_from)
+                rederived = saved_instrumentation(
+                    source, validated.runtime, built_from, reached=reached
+                )
+                if rederived != "none":
+                    contract["instrumentation"] = rederived
+                elif walk_cut:
+                    logger.warning(
+                        "wider instrumentation walk for %s stopped at a limit with no instrumentation found",
+                        built_from,
+                    )
+                    note = {**note, "instrumentation_walk_cut": True}
         bindings = tool_bindings(validated, source)
         if bindings:
             binding_part = document_part(bindings)
