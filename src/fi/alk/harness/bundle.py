@@ -395,7 +395,7 @@ def _resolve_bundle_subfolder(
         folder = agent_folder(resolved_source, text)
     except SubfolderNotFound as exc:
         raise BundleError(f"bundle_subfolder_invalid: {text}") from exc
-    return (None, "") if folder == resolved_source else (folder, text)
+    return folder, text
 
 
 def _compose_referenced_paths(
@@ -406,14 +406,13 @@ def _compose_referenced_paths(
 ) -> list[Path]:
     import yaml
 
+    from .compose_security import _build_paths, _env_file_paths, _host_path
+
     try:
         document = yaml.safe_load(compose.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         return []
     if not isinstance(document, dict):
-        return []
-    services = document.get("services")
-    if not isinstance(services, dict):
         return []
 
     base_dir = compose.parent.resolve()
@@ -421,8 +420,10 @@ def _compose_referenced_paths(
 
     def _add_path(raw_value: str, *, anchor: Path) -> None:
         val = raw_value.strip()
-        if not val or val.startswith("$"):
+        if not val:
             return
+        if "$" in val or val.startswith("~"):
+            raise BundleError(f"bundle_compose_path_outside_source: {val}")
         cand = Path(val)
         resolved = cand.resolve() if cand.is_absolute() else (anchor / cand).resolve()
         if resolved.is_relative_to(session):
@@ -432,39 +433,55 @@ def _compose_referenced_paths(
         if resolved.exists():
             refs.append(resolved)
 
+    # Top-level include entries (Compose Specification).
+    includes = document.get("include")
+    if isinstance(includes, list):
+        for entry in includes:
+            if isinstance(entry, str):
+                _add_path(entry, anchor=base_dir)
+            elif isinstance(entry, dict):
+                inc_paths = entry.get("path")
+                if isinstance(inc_paths, str):
+                    _add_path(inc_paths, anchor=base_dir)
+                elif isinstance(inc_paths, list):
+                    for item in inc_paths:
+                        if isinstance(item, str):
+                            _add_path(item, anchor=base_dir)
+                proj_dir = entry.get("project_directory")
+                if isinstance(proj_dir, str):
+                    _add_path(proj_dir, anchor=base_dir)
+                for env_path in _env_file_paths(entry.get("env_file")):
+                    _add_path(env_path, anchor=base_dir)
+
+    # Top-level secrets and configs file references.
+    for key in ("secrets", "configs"):
+        specs = document.get(key)
+        if isinstance(specs, dict):
+            for spec in specs.values():
+                if isinstance(spec, dict) and spec.get("file"):
+                    _add_path(str(spec["file"]), anchor=base_dir)
+
+    services = document.get("services")
+    if not isinstance(services, dict):
+        return refs
+
     for service in services.values():
         if not isinstance(service, dict):
             continue
-        build = service.get("build")
-        if isinstance(build, str):
-            _add_path(build, anchor=base_dir)
-        elif isinstance(build, dict):
-            ctx_raw = build.get("context")
-            ctx_anchor = base_dir
-            if isinstance(ctx_raw, str) and ctx_raw.strip():
-                _add_path(ctx_raw, anchor=base_dir)
-                ctx_cand = Path(ctx_raw.strip())
-                ctx_anchor = (
-                    ctx_cand.resolve()
-                    if ctx_cand.is_absolute()
-                    else (base_dir / ctx_cand).resolve()
-                )
-            df_raw = build.get("dockerfile")
-            if isinstance(df_raw, str) and df_raw.strip():
-                _add_path(df_raw, anchor=ctx_anchor)
+        for build_path in _build_paths(service.get("build")):
+            _add_path(build_path, anchor=base_dir)
+        for env_path in _env_file_paths(service.get("env_file")):
+            _add_path(env_path, anchor=base_dir)
+        extends = service.get("extends")
+        if isinstance(extends, dict) and extends.get("file"):
+            _add_path(str(extends["file"]), anchor=base_dir)
         volumes = service.get("volumes")
         if isinstance(volumes, list):
             for vol in volumes:
-                if isinstance(vol, str):
-                    host_part = vol.split(":", 2)[0].strip()
-                    if host_part and (
-                        host_part.startswith((".", "/", "~")) or "/" in host_part
-                    ):
-                        _add_path(host_part, anchor=base_dir)
-                elif isinstance(vol, dict) and vol.get("type") == "bind":
-                    src = vol.get("source")
-                    if isinstance(src, str) and src.strip():
-                        _add_path(src, anchor=base_dir)
+                host_src = _host_path(vol)
+                if host_src is None or host_src == "/dev/null":
+                    continue
+                _add_path(host_src, anchor=base_dir)
     return refs
 
 
@@ -494,10 +511,19 @@ def _bundle_source_roots(
             break
     # Include source files imported by the agent from elsewhere in the repository.
     if subfolder_text:
-        for reached in imported_by_agent(source, subfolder_text):
+        import_stopped = [False]
+        import_limit_cut = [False]
+        for reached in imported_by_agent(
+            source,
+            subfolder_text,
+            stopped=import_stopped,
+            limit_cut=import_limit_cut,
+        ):
             resolved = reached.resolve()
             if resolved.is_relative_to(source) and resolved.exists():
                 roots.append(resolved)
+        if import_stopped[0] or import_limit_cut[0]:
+            raise BundleError(f"bundle_imports_incomplete: {subfolder_text}")
     # Include the selected compose file and its referenced build contexts/Dockerfiles/bind mounts.
     if compose is not None:
         resolved_compose = compose.resolve()
