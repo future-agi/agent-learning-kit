@@ -1045,35 +1045,18 @@ def _managed_compose_available() -> bool:
 def _node_build_context(
     source_root: Path, runtime: Runtime | None, package: str
 ) -> str | None:
-    """The in-source build context that the selected lane copies/installs from.
+    """The in-source build context that ``saved_instrumentation`` describes.
 
-    Returns ``package`` only when provisioning routes through the component-scoped
-    generated-runtime lane (``execution == "auto"``, no service, no
-    ``required_environment``, no explicit Dockerfile or Compose file, no packaging
-    candidates, and no root ``Dockerfile``). Returns ``None`` (full workspace root)
-    for native/process lanes and for all Dockerfile lanes (explicit
-    ``runtime.dockerfile`` and root ``Dockerfile`` build with ``source_root``).
+    Simulation runs execute non-Compose Node/Bun agents on the workspace-root
+    bundle/process, native, or Dockerfile lanes, all of which install/build from
+    ``source_root`` regardless of how ``runtime.required_environment`` is written.
+    Returning ``None`` keeps ``saved_instrumentation`` consistent across identical
+    contracts and aligned with ``scan_folders``; callers with a component-scoped
+    container build context pass ``build_context=<package>`` explicitly to
+    ``detect_node_instrumentation`` / ``detect_script_instrumentation``.
     """
-    if runtime is None or runtime.execution != "auto":
-        return None
-    if (runtime.service or "").strip() or runtime.required_environment:
-        return None
-    if (runtime.dockerfile or "").strip() or (runtime.compose_file or "").strip():
-        return None
-    root = source_root.resolve()
-    try:
-        if (root / "Dockerfile").is_file():
-            return None
-    except OSError:
-        return None
-    from .packaging import inspect_packaging
-
-    try:
-        if inspect_packaging(root).candidates:
-            return None
-    except (OSError, ValueError):
-        return None
-    return package or None
+    del source_root, runtime, package
+    return None
 
 
 def _bun_member(root: Path, runtime: Runtime, command: list[str]) -> Runtime:
