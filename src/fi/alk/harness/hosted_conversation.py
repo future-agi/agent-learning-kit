@@ -7,13 +7,13 @@ import io
 import json
 import logging
 import os
+import random
 import sqlite3
 import tarfile
 import tempfile
 import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-import random
-from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -42,6 +42,7 @@ _CHECKPOINT_MAX_ATTEMPTS = 4
 _CHECKPOINT_SPOOL_BYTES = 16 * 1024 * 1024
 _CHECKPOINT_STREAM_CHUNK_BYTES = 256 * 1024
 _MAX_CHECKPOINT_ARCHIVE_BYTES = 256 * 1024 * 1024
+_MAX_EVENT_BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
 
 
@@ -247,6 +248,82 @@ class ConversationClient:
             self.turn_context = body["turn_context"]
         return list(body.get("commands") or [])
 
+    def _build_event(
+        self,
+        *,
+        sequence: int,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        message_id: str | None = None,
+        stage: str = "",
+        invocation_id: str | None = None,
+        function_call_id: str | None = None,
+    ) -> dict[str, Any]:
+        # Provider IDs may include long signed metadata. Only the correlation key
+        # crosses this channel; the SDK retains the original ID for tool replies.
+        if function_call_id and len(function_call_id) > 255:
+            function_call_id = "call-" + hashlib.sha256(
+                function_call_id.encode("utf-8")
+            ).hexdigest()
+        event: dict[str, Any] = {
+            "schema_version": EVENT_SCHEMA_VERSION,
+            "event_id": f"ce-{uuid.uuid4().hex}",
+            "conversation_id": self.capabilities.conversation_id,
+            "sequence": sequence,
+            "kind": kind,
+            "message_id": message_id,
+            "stage": stage,
+            "invocation_id": invocation_id,
+            "function_call_id": function_call_id,
+            "emitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "payload": _display_payload(payload or {}),
+        }
+        event["digest"] = _canonical_digest(event)
+        return event
+
+    async def emit_batch(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        *,
+        acknowledge_through: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not events:
+            return []
+        sent: list[dict[str, Any]] = []
+        async with self._emit_lock:
+            if self._pending_event is not None:
+                # A lost acknowledgement can follow a committed write. Retry the
+                # identical ID and digest before assigning another sequence.
+                await self._send_pending_event()
+            for start in range(0, len(events), _MAX_EVENT_BATCH_SIZE):
+                chunk = events[start : start + _MAX_EVENT_BATCH_SIZE]
+                base_seq = self.event_watermark + 1
+                built = [
+                    self._build_event(
+                        sequence=base_seq + idx,
+                        kind=str(spec["kind"]),
+                        payload=spec.get("payload"),
+                        message_id=spec.get("message_id"),
+                        stage=str(spec.get("stage") or ""),
+                        invocation_id=spec.get("invocation_id"),
+                        function_call_id=spec.get("function_call_id"),
+                    )
+                    for idx, spec in enumerate(chunk)
+                ]
+                acknowledged = (
+                    self.command_watermark
+                    if acknowledge_through is None
+                    else acknowledge_through
+                )
+                self._pending_event = {
+                    "schema_version": EVENT_SCHEMA_VERSION,
+                    "acknowledged_through": acknowledged,
+                    "events": built,
+                }
+                await self._send_pending_event()
+                sent.extend(built)
+        return sent
+
     async def emit(
         self,
         kind: str,
@@ -258,44 +335,20 @@ class ConversationClient:
         function_call_id: str | None = None,
         acknowledge_through: int | None = None,
     ) -> dict[str, Any]:
-        # Provider IDs may include long signed metadata. Only the correlation key
-        # crosses this channel; the SDK retains the original ID for tool replies.
-        if function_call_id and len(function_call_id) > 255:
-            function_call_id = "call-" + hashlib.sha256(
-                function_call_id.encode("utf-8")
-            ).hexdigest()
-        async with self._emit_lock:
-            if self._pending_event is not None:
-                # A lost acknowledgement can follow a committed write. Retry the
-                # identical ID and digest before assigning another sequence.
-                await self._send_pending_event()
-            sequence = self.event_watermark + 1
-            event: dict[str, Any] = {
-                "schema_version": EVENT_SCHEMA_VERSION,
-                "event_id": f"ce-{uuid.uuid4().hex}",
-                "conversation_id": self.capabilities.conversation_id,
-                "sequence": sequence,
-                "kind": kind,
-                "message_id": message_id,
-                "stage": stage,
-                "invocation_id": invocation_id,
-                "function_call_id": function_call_id,
-                "emitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "payload": _display_payload(payload or {}),
-            }
-            event["digest"] = _canonical_digest(event)
-            acknowledged = (
-                self.command_watermark
-                if acknowledge_through is None
-                else acknowledge_through
-            )
-            self._pending_event = {
-                "schema_version": EVENT_SCHEMA_VERSION,
-                "acknowledged_through": acknowledged,
-                "events": [event],
-            }
-            await self._send_pending_event()
-            return event
+        sent = await self.emit_batch(
+            [
+                {
+                    "kind": kind,
+                    "payload": payload,
+                    "message_id": message_id,
+                    "stage": stage,
+                    "invocation_id": invocation_id,
+                    "function_call_id": function_call_id,
+                }
+            ],
+            acknowledge_through=acknowledge_through,
+        )
+        return sent[0]
 
     async def _send_pending_event(self) -> None:
         pending = self._pending_event
