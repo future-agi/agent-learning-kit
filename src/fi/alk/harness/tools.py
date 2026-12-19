@@ -1047,29 +1047,31 @@ def _node_build_context(
 ) -> str | None:
     """The in-source build context that the selected lane copies/installs from.
 
-    Native execution and the process lane (when managed Compose is not active) install
-    from the workspace root in the repository checkout (``None`` -> full ``source_root``).
-    When managed Compose is active and no user Dockerfile exists at the repository root,
-    the generated-runtime lane copies only the planned component folder (``package``).
+    Returns ``package`` only when provisioning routes through the component-scoped
+    generated-runtime lane (``execution == "auto"``, no service, no
+    ``required_environment``, no explicit Dockerfile or Compose file, no packaging
+    candidates, and no root ``Dockerfile``). Returns ``None`` (full workspace root)
+    for native/process lanes and for all Dockerfile lanes (explicit
+    ``runtime.dockerfile`` and root ``Dockerfile`` build with ``source_root``).
     """
-    if runtime is None or runtime.execution == "native":
+    if runtime is None or runtime.execution != "auto":
         return None
-    if not _managed_compose_available():
+    if (runtime.service or "").strip() or runtime.required_environment:
+        return None
+    if (runtime.dockerfile or "").strip() or (runtime.compose_file or "").strip():
         return None
     root = source_root.resolve()
-    dockerfile = (runtime.dockerfile or "").strip()
-    if dockerfile:
-        try:
-            candidate = (root / dockerfile).resolve()
-            if candidate.is_relative_to(root) and candidate.is_file():
-                parent = candidate.parent.relative_to(root).as_posix()
-                return None if parent == "." else parent
-        except OSError:
-            return None
     try:
         if (root / "Dockerfile").is_file():
             return None
     except OSError:
+        return None
+    from .packaging import inspect_packaging
+
+    try:
+        if inspect_packaging(root).candidates:
+            return None
+    except (OSError, ValueError):
         return None
     return package or None
 

@@ -98,7 +98,6 @@ def _answer(source: Path, subfolder: str) -> dict[str, Any]:
         detect_script_instrumentation,
         source,
         subfolder,
-        build_context=subfolder or None,
     )
     if node_instrumentation in _INSTRUMENTATIONS:
         result["node_instrumentation"] = node_instrumentation

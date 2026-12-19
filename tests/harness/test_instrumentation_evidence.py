@@ -1769,18 +1769,19 @@ def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
         "workdir": "packages/agent",
     }
 
-    # Lane 1: auto / process lane (managed Compose absent) installs from workspace root -> hoisted dep counts.
-    monkeypatch.delenv("ALK_COMPOSE_BROKER_SOCKET", raising=False)
-    monkeypatch.delenv("ALK_TRUSTED_COMPOSE_SOCKET", raising=False)
-    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, tmp_path / "absent.json")
-    assert _saved_instrumentation(tmp_path / "auto_process", files, auto_runtime) == "traceai"
-
-    # Lane 2: component-scoped generated-runtime build (managed Compose active, no root Dockerfile)
-    # copies only packages/agent -> hoisted workspace-root dep is excluded.
     profile = tmp_path / "hosted-compose.json"
     profile.write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, profile)
-    assert _saved_instrumentation(tmp_path / "component_build", files, auto_runtime) == "none"
+
+    # Lane 1: component-scoped generated-runtime build (execution="auto", no service, no
+    # required_environment, no Dockerfile/Compose/packaging candidates) copies only
+    # packages/agent -> hoisted workspace-root dep is excluded.
+    generated_runtime_cfg = {
+        **auto_runtime,
+        "service": "",
+        "required_environment": {},
+    }
+    assert _saved_instrumentation(tmp_path / "component_build", files, generated_runtime_cfg) == "none"
 
     # Component-scoped build still reads the package's own manifest when it declares traceai.
     own_files = {
@@ -1788,12 +1789,44 @@ def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
         "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
         "packages/agent/index.js": "require('http');\n",
     }
-    assert _saved_instrumentation(tmp_path / "component_own", own_files, auto_runtime) == "traceai"
+    assert _saved_instrumentation(tmp_path / "component_own", own_files, generated_runtime_cfg) == "traceai"
 
-    # Lane 3: native execution runs against the full repository even when managed Compose is present.
+    # Lane 2: process lane (required_environment declared) installs from workspace root ->
+    # hoisted workspace-root dep counts even when managed Compose is active.
+    process_runtime_cfg = {
+        **auto_runtime,
+        "required_environment": {"agent": ["OPENAI_API_KEY"]},
+    }
+    assert _saved_instrumentation(tmp_path / "process_lane", files, process_runtime_cfg) == "traceai"
+
+    # Lane 3: native execution runs against the full repository even when managed Compose is active.
     assert _saved_instrumentation(tmp_path / "native", files, native_runtime) == "traceai"
 
-    # Subfolder scan passes subfolder as build_context, excluding hoisted workspace dependency.
+    # Lane 4: explicit runtime.dockerfile builds with build_context=source_root -> hoisted dep counts.
+    explicit_df_files = {
+        **files,
+        "packages/agent/Dockerfile": "FROM node:20-alpine\nCMD [\"node\", \"index.js\"]\n",
+    }
+    explicit_df_runtime = {
+        **generated_runtime_cfg,
+        "dockerfile": "packages/agent/Dockerfile",
+    }
+    assert _saved_instrumentation(tmp_path / "explicit_df", explicit_df_files, explicit_df_runtime) == "traceai"
+
+    # Lane 5: root Dockerfile builds with build_context=source_root -> hoisted dep counts.
+    root_df_files = {
+        **files,
+        "Dockerfile": "FROM node:20-alpine\nCMD [\"node\", \"packages/agent/index.js\"]\n",
+    }
+    assert _saved_instrumentation(tmp_path / "root_df", root_df_files, generated_runtime_cfg) == "traceai"
+
+    # Subfolder scan follows the default root lane so scan agrees with saved_instrumentation.
     repo = _repository(tmp_path / "scan", files)
     scan_result = _answer(repo, "packages/agent")
-    assert scan_result.get("node_instrumentation", "none") == "none"
+    assert scan_result.get("node_instrumentation", "none") == "traceai"
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
