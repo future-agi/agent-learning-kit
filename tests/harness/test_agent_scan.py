@@ -2948,3 +2948,44 @@ def test_unified_mixed_repo_isolates_python_vercel_mastra_and_supervisor_agents(
     assert sup_row["framework"] == {"name": "langgraph", "version": None, "label": None}
     assert sup_row["env_names"] == ["SUPERVISOR_KEY"]
     assert sup_row["instrumentation"] == "traceai"
+
+
+@pytest.mark.parametrize(
+    ("retryable", "error_kind", "expected_substring", "forbidden_substring"),
+    [
+        (
+            False,
+            "auth",
+            "We couldn't reach or sign in to the model provider.",
+            "refused",
+        ),
+        (False, "quota", "quota or billing limit", "refused"),
+        (False, "bad_request", "invalid", "refused"),
+        (False, "policy_refusal", "The model refused the request", "sign in"),
+        (False, "unknown", "model configuration is checked", "refused"),
+        (True, "quota", "rate-limited or exhausted quota", "refused"),
+        (True, "unknown", "a retry may get through", "refused"),
+    ],
+)
+def test_model_error_failure_message_matches_error_kind(
+    tmp_path, ai, retryable, error_kind, expected_substring, forbidden_substring
+) -> None:
+    source = _write(tmp_path / "source", {"app/main.py": PLAIN})
+    ai.outcome = AiOutcome(
+        "model_error",
+        (),
+        0,
+        True,
+        retryable,
+        "fixed words",
+        error_kind=error_kind,
+    )
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == (1 if retryable else 78)
+
+    failure = _read(output, "failure.json")
+    assert failure["code"] == "scan_model_error"
+    assert failure["retryable"] is retryable
+    assert expected_substring in failure["message"]
+    assert forbidden_substring not in failure["message"].lower()
