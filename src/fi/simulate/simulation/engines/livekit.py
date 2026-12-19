@@ -6147,11 +6147,18 @@ _BILLING_REFUSAL_KEYWORDS = (
 def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
     """The case outcome when a provider's web bridge doesn't start. A cause the bridge marks
     as passing (a rate limit, media servers at capacity, a timeout) can be retried."""
+    has_provider_reason = hasattr(exc, "provider_message")
     status = getattr(exc, "status", None)
     provider_message = str(getattr(exc, "provider_message", "") or "").strip()
     retryable = bool(getattr(exc, "retryable", False))
     code = "web_bridge_start_failed"
-    if isinstance(status, int) and 400 <= status < 500 and status != 429 and not retryable:
+    if (
+        has_provider_reason
+        and isinstance(status, int)
+        and 400 <= status < 500
+        and status != 429
+        and not retryable
+    ):
         if status in (401, 403):
             code = "target_auth_failed"
         elif status == 402 or (
@@ -6159,11 +6166,11 @@ def _web_bridge_start_failure(exc: BaseException) -> _CaseOutcome:
             and any(kw in provider_message.lower() for kw in _BILLING_REFUSAL_KEYWORDS)
         ):
             code = "target_billing_refused"
-    if provider_message and isinstance(status, int):
+    if has_provider_reason and provider_message and isinstance(status, int):
         message = f"Provider refused the call (HTTP {status}): {provider_message}"
-    elif provider_message:
+    elif has_provider_reason and provider_message:
         message = f"Provider refused the call: {provider_message}"
-    elif isinstance(status, int):
+    elif has_provider_reason and isinstance(status, int):
         message = f"Failed to start the provider web bridge (HTTP {status})"
     else:
         message = "Failed to start the provider web bridge"
