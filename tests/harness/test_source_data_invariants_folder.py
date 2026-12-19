@@ -166,3 +166,36 @@ def test_sqlite_dialect_executes_quoted_and_case_numeric_invariants_in_sqlite() 
         assert conn.execute(q2).fetchall() == [("o1",)]
     finally:
         conn.close()
+
+
+def test_sqlite_dialect_rewrites_function_call_and_chained_numeric_casts() -> None:
+    import sqlite3
+
+    sql_fn = (
+        "SELECT COALESCE(amount, '0')::numeric, ABS(amount::numeric)::real "
+        'FROM "orders" WHERE SUM("orders"."amount"::numeric)::double precision < 0'
+    )
+    rewritten = invariants.sqlite_dialect(sql_fn)
+    assert "CAST(COALESCE(amount, '0') AS REAL)" in rewritten
+    assert "CAST(ABS(CAST(amount AS REAL)) AS REAL)" in rewritten
+    assert 'CAST(SUM(CAST("orders"."amount" AS REAL)) AS REAL)' in rewritten
+    assert "::numeric" not in rewritten
+    assert "::real" not in rewritten
+    assert "::double precision" not in rewritten
+
+    # Chained numeric casts rewrite cleanly.
+    chained = invariants.sqlite_dialect('SELECT "t"."amount"::numeric::real FROM "t"')
+    assert chained == 'SELECT CAST(CAST("t"."amount" AS REAL) AS REAL) FROM "t"'
+
+    # Execute function-call cast directly in SQLite.
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute('CREATE TABLE "orders" ("id" TEXT, "amount" TEXT)')
+        conn.execute('INSERT INTO "orders" VALUES (?, ?)', ("o1", None))
+        conn.execute('INSERT INTO "orders" VALUES (?, ?)', ("o2", "-4.5"))
+        q = invariants.sqlite_dialect(
+            'SELECT "id" FROM "orders" WHERE COALESCE("amount", \'0\')::numeric < 0'
+        )
+        assert conn.execute(q).fetchall() == [("o2",)]
+    finally:
+        conn.close()

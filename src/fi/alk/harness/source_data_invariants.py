@@ -166,6 +166,67 @@ _SQL_TOKEN = re.compile(
 )
 
 
+_SQL_KEYWORDS_BEFORE_PAREN = frozenset(
+    {
+        "all",
+        "and",
+        "any",
+        "as",
+        "between",
+        "by",
+        "case",
+        "distinct",
+        "else",
+        "except",
+        "exists",
+        "filter",
+        "from",
+        "having",
+        "ilike",
+        "in",
+        "intersect",
+        "is",
+        "join",
+        "like",
+        "not",
+        "on",
+        "or",
+        "over",
+        "returning",
+        "select",
+        "set",
+        "some",
+        "then",
+        "union",
+        "values",
+        "when",
+        "where",
+        "within",
+    }
+)
+
+
+def _walk_qualified_identifier_start(tokens: list[tuple[str, str]], idx: int) -> int:
+    start = idx
+    while True:
+        prev = start - 1
+        while prev >= 0 and tokens[prev][0] in ("ws", "lcomment", "bcomment"):
+            prev -= 1
+        if prev >= 0 and tokens[prev] == ("punct", "."):
+            before_dot = prev - 1
+            while before_dot >= 0 and tokens[before_dot][0] in (
+                "ws",
+                "lcomment",
+                "bcomment",
+            ):
+                before_dot -= 1
+            if before_dot >= 0 and tokens[before_dot][0] in ("word", "dquote"):
+                start = before_dot
+                continue
+        break
+    return start
+
+
 def _find_cast_operand_start(tokens: list[tuple[str, str]], cast_idx: int) -> int | None:
     """Return the token index where the numeric-cast operand starts, or None."""
     idx = cast_idx - 1
@@ -174,7 +235,7 @@ def _find_cast_operand_start(tokens: list[tuple[str, str]], cast_idx: int) -> in
     if idx < 0:
         return None
     kind, text = tokens[idx]
-    if kind == "num":
+    if kind in ("num", "expr"):
         return idx
     if kind == "punct" and text == ")":
         depth = 1
@@ -186,6 +247,22 @@ def _find_cast_operand_start(tokens: list[tuple[str, str]], cast_idx: int) -> in
                 elif tokens[j][1] == "(":
                     depth -= 1
                     if depth == 0:
+                        prev = j - 1
+                        while prev >= 0 and tokens[prev][0] in (
+                            "ws",
+                            "lcomment",
+                            "bcomment",
+                        ):
+                            prev -= 1
+                        if prev >= 0 and (
+                            tokens[prev][0] == "dquote"
+                            or (
+                                tokens[prev][0] == "word"
+                                and tokens[prev][1].lower()
+                                not in _SQL_KEYWORDS_BEFORE_PAREN
+                            )
+                        ):
+                            return _walk_qualified_identifier_start(tokens, prev)
                         return j
             j -= 1
         return None
@@ -204,24 +281,7 @@ def _find_cast_operand_start(tokens: list[tuple[str, str]], cast_idx: int) -> in
             j -= 1
         return None
     if kind in ("word", "dquote"):
-        start = idx
-        while True:
-            prev = start - 1
-            while prev >= 0 and tokens[prev][0] in ("ws", "lcomment", "bcomment"):
-                prev -= 1
-            if prev >= 0 and tokens[prev] == ("punct", "."):
-                before_dot = prev - 1
-                while before_dot >= 0 and tokens[before_dot][0] in (
-                    "ws",
-                    "lcomment",
-                    "bcomment",
-                ):
-                    before_dot -= 1
-                if before_dot >= 0 and tokens[before_dot][0] in ("word", "dquote"):
-                    start = before_dot
-                    continue
-            break
-        return start
+        return _walk_qualified_identifier_start(tokens, idx)
     return None
 
 

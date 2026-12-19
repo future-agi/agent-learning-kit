@@ -368,3 +368,16 @@ def test_export_session_bundle_explicit_subfolder_argument(tmp_path):
         bundle_dir / "services" / "source" / "agents" / "alpha" / "main.py"
     ).is_file()
     assert not (bundle_dir / "services" / "source" / "agents" / "beta").exists()
+
+
+def test_export_session_bundle_rejects_subfolder_traversal(tmp_path):
+    repo = tmp_path / "monorepo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    session = tmp_path / "session"
+    session.mkdir()
+
+    for bad in ("../outside", str(outside), "does/not/exist"):
+        with pytest.raises(BundleError, match="bundle_subfolder_invalid"):
+            export_session_bundle(repo, session, name="bad", subfolder=bad)

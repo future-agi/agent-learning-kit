@@ -388,10 +388,11 @@ def _resolve_bundle_subfolder(
     text = str(raw).strip()
     if not text or text == ".":
         return None
-    candidate = (source / text).resolve()
-    if not candidate.is_relative_to(source) or not candidate.is_dir():
+    resolved_source = source.resolve()
+    candidate = (resolved_source / text).resolve()
+    if not candidate.is_relative_to(resolved_source) or not candidate.is_dir():
         raise BundleError(f"bundle_subfolder_invalid: {text}")
-    return None if candidate == source else candidate
+    return None if candidate == resolved_source else candidate
 
 
 def _bundle_source_roots(
