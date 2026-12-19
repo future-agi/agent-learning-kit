@@ -3815,9 +3815,39 @@ class HostedChatRuntime:
                 repair_marker = True
         if state in {"completed", "ended"}:
             if state == "completed":
-                replay = {**self._turn_ending(message_id), "replayed": True}
+                stored_ending = self._turn_ending(message_id)
+                replay_text = stored_ending.get("final_text")
+                replay_msg_id = stored_ending.get("assistant_message_id")
+                if isinstance(replay_text, str) and replay_text:
+                    await self.client.emit(
+                        "assistant_message",
+                        message_id=str(replay_msg_id) if replay_msg_id else None,
+                        stage=self.conversation.stage_name,
+                        payload={"text": replay_text},
+                    )
+                    cleaned_ending = {
+                        k: v
+                        for k, v in stored_ending.items()
+                        if k not in {"final_text", "assistant_message_id"}
+                    }
+                    endings = self._read_turn_endings()
+                    endings[message_id] = cleaned_ending
+                    self._write_dotfile(_TURN_ENDINGS, endings)
+                    stored_ending = cleaned_ending
+                replay = {
+                    **{
+                        k: v
+                        for k, v in stored_ending.items()
+                        if k not in {"final_text", "assistant_message_id"}
+                    },
+                    "replayed": True,
+                }
             else:
-                replay = self._turn_ending(message_id, outcome="failed")
+                replay = {
+                    k: v
+                    for k, v in self._turn_ending(message_id, outcome="failed").items()
+                    if k not in {"final_text", "assistant_message_id"}
+                }
             if state == "completed" and self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
@@ -4083,6 +4113,15 @@ class HostedChatRuntime:
             truth = ""
         if truth:
             final_text = f"{final_text}\n\n{truth}".strip()
+        ending_detail: dict[str, Any] = {}
+        if final_text:
+            ending_detail["assistant_message_id"] = assistant_message_id
+            ending_detail["final_text"] = final_text
+        ending = self._end_turn(message_id, "success", **ending_detail)
+        self._failed_turns = self._partial_turns = 0
+        self._last_failure_error = ""
+        journal[message_id] = "completed"
+        self._write_journal(journal)
         if final_text:
             await self.client.emit(
                 "assistant_message",
@@ -4091,11 +4130,7 @@ class HostedChatRuntime:
                 invocation_id=invocation_id,
                 payload={"text": final_text},
             )
-        ending = self._end_turn(message_id, "success")
-        self._failed_turns = self._partial_turns = 0
-        self._last_failure_error = ""
-        journal[message_id] = "completed"
-        self._write_journal(journal)
+            ending = self._end_turn(message_id, "success")
         checkpoint = await self._checkpoint()
         await self.client.emit(
             "checkpoint_committed",
@@ -4103,11 +4138,16 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload=checkpoint,
         )
+        turn_payload = {
+            k: v
+            for k, v in ending.items()
+            if k not in {"final_text", "assistant_message_id"}
+        }
         await self.client.emit(
             "turn_completed",
             stage=self.conversation.stage_name,
             invocation_id=invocation_id,
-            payload=ending,
+            payload=turn_payload,
             acknowledge_through=self._turn_acknowledged_through,
         )
 

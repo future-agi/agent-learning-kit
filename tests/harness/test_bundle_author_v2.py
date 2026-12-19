@@ -17160,3 +17160,45 @@ def test_author_bundle_v2_releases_default_model_provider_key_when_dspy_model_ov
             authoring=authoring,
             output=tmp_path / "bundle-repo-default",
         )
+
+
+def test_context_excludes_protects_inferred_python_start_script(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import _python_required_command_tokens
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        _context_excludes,
+    )
+
+    (tmp_path / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("httpx\n", encoding="utf-8")
+    selected_runtime = SimpleNamespace(
+        command=[],
+        requirements_files=[],
+        context_excludes=["app.py"],
+    )
+    process = SimpleNamespace(
+        environment={},
+        run_command=["sh", "-c", "python app.py --port 8080"],
+    )
+    required = _python_required_command_tokens(selected_runtime, process)
+    assert "app.py" in required
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_context_exclude_required"
+    ):
+        _context_excludes(tmp_path, selected_runtime, "requirements.txt", required)
+
+
+def test_python_required_command_tokens_handles_unclosed_quote_in_sh_c() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import _python_required_command_tokens
+
+    selected_runtime = SimpleNamespace(command=[], requirements_files=[])
+    process = SimpleNamespace(
+        environment={},
+        run_command=["sh", "-c", "python app.py --label 'unterminated"],
+    )
+    required = _python_required_command_tokens(selected_runtime, process)
+    assert "app.py" in required
