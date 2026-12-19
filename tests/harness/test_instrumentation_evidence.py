@@ -1639,6 +1639,108 @@ def test_detect_script_instrumentation_returns_unknown_when_file_cap_leaves_code
     assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
 
 
+def _sample_authored_contract(
+    subfolder: str,
+    instrumentation: str = "none",
+    *,
+    compose_file: str | None = None,
+) -> str:
+    runtime: dict[str, object] = {"source_subfolder": subfolder}
+    if compose_file is not None:
+        runtime["compose_file"] = compose_file
+        runtime["compose_service"] = "agent"
+    return json.dumps(
+        {
+            "agent": "demo-agent",
+            "modality": "chat",
+            "purpose": "Answer questions.",
+            "instrumentation": instrumentation,
+            "runtime": runtime,
+            "tools": [],
+        }
+    )
+
+
+def test_authored_agent_document_rederives_subfolder_instrumentation_from_none(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "__init__.py").write_text("", encoding="utf-8")
+    (shared / "telemetry.py").write_text("import traceai_openai\n", encoding="utf-8")
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("import shared.telemetry\n", encoding="utf-8")
+
+    doc = authored_agent_document(
+        _sample_authored_contract("agents/a", instrumentation="none"),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "traceai"
+    assert "instrumentation_walk_cut" not in (
+        doc["agent"]["extension"].get("source") or {}
+    )
+
+
+def test_authored_agent_document_marks_instrumentation_walk_cut_when_wider_walk_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fi.alk.harness.agent_type_check as atc
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        atc, "code_the_agent_reaches_wide", lambda _root, _sub: ([], True)
+    )
+
+    doc = authored_agent_document(
+        _sample_authored_contract("agents/a", instrumentation="none"),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "none"
+    assert doc["agent"]["extension"]["source"]["instrumentation_walk_cut"] is True
+
+
+def test_authored_agent_document_skips_walk_cut_note_for_compose_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fi.alk.harness.agent_type_check as atc
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  agent:\n    build: .\n", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        atc, "code_the_agent_reaches_wide", lambda _root, _sub: ([], True)
+    )
+
+    doc = authored_agent_document(
+        _sample_authored_contract(
+            "agents/a", instrumentation="none", compose_file="docker-compose.yml"
+        ),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "none"
+    assert "instrumentation_walk_cut" not in (
+        doc["agent"]["extension"].get("source") or {}
+
+
 def test_node_instrumentation_counts_workspace_root_only_when_in_build_context(
     tmp_path: Path,
 ) -> None:

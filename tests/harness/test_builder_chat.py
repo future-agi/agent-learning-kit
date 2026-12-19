@@ -8984,3 +8984,128 @@ def test_an_unreadable_cli_reply_is_reported_in_words(tmp_path, monkeypatch, cap
     ending = next(e["payload"] for e in client.events if e["kind"] == "turn_completed")
     assert "Failed to decode JSON" not in ending["message"]
     assert "Failed to decode JSON" in capsys.readouterr().err
+
+
+def test_turn_ending_persisted_and_replays_assistant_message_after_emit_failure(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness.hosted_chat_entrypoint import _TURN_ENDINGS, HostedChatRuntime
+
+    emitted: list[tuple[str, dict]] = []
+    fail_once = {"assistant": True}
+
+    class FlakyAssistantClient:
+        def __init__(self) -> None:
+            self.turn_context: dict = {}
+
+        async def emit(self, event_type: str, **kwargs):
+            emitted.append((event_type, kwargs))
+            if event_type == "assistant_message" and fail_once["assistant"]:
+                fail_once["assistant"] = False
+                raise RuntimeError("transient transport failure")
+
+    def _make_session() -> HostedChatRuntime:
+        session = object.__new__(HostedChatRuntime)
+        session.workspace = tmp_path
+        session.job = {}
+        session.client = FlakyAssistantClient()
+        session.conversation = SimpleNamespace(
+            stage_name="build",
+            stage=None,
+            say=AsyncMock(return_value=None),
+        )
+        session._turn_acknowledged_through = 0
+        session._tool_names = []
+        session._turn_message_id = ""
+        session._terminal_turn_failure = ""
+        session._last_health = ""
+        session._failed_turns = 1
+        session._partial_turns = 1
+        session._last_failure_error = "prev"
+        session._endings = None
+        session._loose_ending_paths = set()
+        session._pending_endings = {}
+        session._nudge = None
+        session._from_platform = False
+        session._control_only = lambda: False
+        session._build_finished_stamp = lambda: None
+        session._progress_mark = lambda: None
+        session._publish_if_changed = AsyncMock(return_value=("", False))
+        session._review_line = lambda: ""
+        session._report_again_if_written = AsyncMock(return_value=None)
+        session._overview = AsyncMock(return_value={})
+        session._close_with_proof_counts = lambda text, _before: text
+        session._closing_status = lambda _overview: "All checks green."
+        session._checkpoint = AsyncMock(return_value={})
+        session._turn_usage = lambda: {"input_tokens": 120, "output_tokens": 30}
+        session._read_journal = lambda: (
+            json.loads((tmp_path / ".chat-journal.json").read_text(encoding="utf-8"))
+            if (tmp_path / ".chat-journal.json").is_file()
+            else {}
+        )
+        session._write_journal = lambda j: (tmp_path / ".chat-journal.json").write_text(
+            json.dumps(j), encoding="utf-8"
+        )
+        session._load_turn_endings = lambda _default: (
+            (
+                json.loads((tmp_path / _TURN_ENDINGS).read_text(encoding="utf-8"))
+                if (tmp_path / _TURN_ENDINGS).is_file()
+                else {}
+            ),
+            set(),
+        )
+        session._consolidate_ending_shards = lambda: None
+        session._write_dotfile = lambda name, payload: (tmp_path / name).write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        session._read_dotfile = lambda name, default: (
+            json.loads((tmp_path / name).read_text(encoding="utf-8"))
+            if (tmp_path / name).is_file()
+            else default
+        )
+        session._pump_events = AsyncMock(return_value=None)
+        session._turn_until_interrupted = AsyncMock(return_value=None)
+        return session
+
+    session = _make_session()
+    with pytest.raises(RuntimeError, match="transient transport failure"):
+        asyncio.run(
+            session._run_command(
+                sequence=7,
+                message_id="msg-durable-1",
+                payload={"text": "check status"},
+            )
+        )
+
+    saved_endings = json.loads((tmp_path / _TURN_ENDINGS).read_text(encoding="utf-8"))
+    assert "msg-durable-1" in saved_endings
+    assert saved_endings["msg-durable-1"]["outcome"] == "success"
+    assert saved_endings["msg-durable-1"]["final_text"] == "All checks green."
+    first_assistant_id = saved_endings["msg-durable-1"]["assistant_message_id"]
+    assert first_assistant_id
+    assert (
+        json.loads((tmp_path / ".chat-journal.json").read_text(encoding="utf-8"))[
+            "msg-durable-1"
+        ]
+        == "completed"
+    )
+
+    emitted.clear()
+    restarted = _make_session()
+    asyncio.run(
+        restarted._run_command(
+            sequence=7,
+            message_id="msg-durable-1",
+            payload={"text": "check status"},
+        )
+    )
+    event_types = [etype for etype, _ in emitted]
+    assert event_types == ["assistant_message", "turn_completed"]
+    assert emitted[0][1]["message_id"] == first_assistant_id
+    assert emitted[0][1]["payload"]["text"] == "All checks green."
+    assert emitted[1][1]["payload"]["replayed"] is True
+    assert "final_text" not in emitted[1][1]["payload"]

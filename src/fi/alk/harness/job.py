@@ -1195,6 +1195,7 @@ FAILURE_CODE_DOMAIN: dict[str, FailureDomain] = {
     "target_agent_tool_failed": FailureDomain.AGENT,
     "egress_blocked": FailureDomain.AGENT,
     "target_auth_failed": FailureDomain.AGENT,
+    "target_billing_refused": FailureDomain.AGENT,
     "target_timeout": FailureDomain.AGENT,
     "target_protocol_error": FailureDomain.AGENT,
     "policy_protocol_error": FailureDomain.AGENT,
