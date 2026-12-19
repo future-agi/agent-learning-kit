@@ -307,3 +307,307 @@ def test_a_nested_package_named_like_alk_output_is_uploaded_and_fingerprinted(tm
     before = source_fingerprint(tmp_path)
     module.write_text('VALUE = 2\n')
     assert source_fingerprint(tmp_path) != before
+
+
+def test_export_session_bundle_scopes_copy_to_job_subfolder(tmp_path):
+    import json
+
+    repo = tmp_path / "monorepo"
+    agent_dir = repo / "agents" / "social-post"
+    other_dir = repo / "other-project"
+    agent_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    # Unrelated sibling project contains a secret-shaped token that would block sealing if copied.
+    (other_dir / "test_fixture.py").write_text(
+        'TOKEN = "ghp_' + "A" * 36 + '"\n',
+        encoding="utf-8",
+    )
+
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "job.json").write_text(
+        json.dumps(
+            {
+                "source": {
+                    "repository": "org/monorepo",
+                    "subfolder": "agents/social-post",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bundle_dir, bundle = export_session_bundle(repo, session, name="social-post")
+    assert (
+        bundle_dir / "services" / "source" / "agents" / "social-post" / "app.py"
+    ).is_file()
+    assert not (bundle_dir / "services" / "source" / "other-project").exists()
+    assert (
+        "services/source/agents/social-post/app.py" in bundle.provenance.adopted_files
+    )
+    assert all(
+        not p.startswith("services/source/other-project/")
+        for p in bundle.provenance.adopted_files
+    )
+
+
+def test_export_session_bundle_explicit_subfolder_argument(tmp_path):
+    repo = tmp_path / "monorepo"
+    (repo / "agents" / "alpha").mkdir(parents=True)
+    (repo / "agents" / "beta").mkdir(parents=True)
+    (repo / "agents" / "alpha" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "agents" / "beta" / "main.py").write_text("x = 2\n", encoding="utf-8")
+    session = tmp_path / "session"
+    session.mkdir()
+
+    bundle_dir, _ = export_session_bundle(
+        repo, session, name="alpha", subfolder="agents/alpha"
+    )
+    assert (
+        bundle_dir / "services" / "source" / "agents" / "alpha" / "main.py"
+    ).is_file()
+    assert not (bundle_dir / "services" / "source" / "agents" / "beta").exists()
+
+
+def test_export_session_bundle_rejects_subfolder_traversal(tmp_path):
+    repo = tmp_path / "monorepo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    session = tmp_path / "session"
+    session.mkdir()
+
+    for bad in ("../outside", str(outside), "does/not/exist"):
+        with pytest.raises(BundleError, match="bundle_subfolder_invalid"):
+            export_session_bundle(repo, session, name="bad", subfolder=bad)
+
+
+def test_export_session_bundle_subfolder_includes_parent_files_imports_and_compose_refs(
+    tmp_path,
+):
+    repo = tmp_path / "monorepo"
+    agent_dir = repo / "agents" / "social-post"
+    shared_pkg = repo / "shared_lib"
+    other_dir = repo / "other-project"
+    compose_ctx = repo / "docker_helper"
+    for d in (agent_dir, shared_pkg, other_dir, compose_ctx):
+        d.mkdir(parents=True)
+
+    # Direct parent files at repo root and agents/
+    (repo / "pyproject.toml").write_text('[project]\nname = "mono"\n', encoding="utf-8")
+    (repo / "agents" / "common.py").write_text("COMMON = 1\n", encoding="utf-8")
+    # Cross-folder imported module
+    (shared_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (shared_pkg / "util.py").write_text("HELPER = 42\n", encoding="utf-8")
+    (agent_dir / "app.py").write_text(
+        "from shared_lib.util import HELPER\nVALUE = HELPER\n", encoding="utf-8"
+    )
+    # Compose file referencing docker_helper build context
+    (compose_ctx / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (agent_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ../../docker_helper\n"
+        "      dockerfile: Dockerfile\n",
+        encoding="utf-8",
+    )
+    # Unrelated sibling project that must stay excluded
+    (other_dir / "secret_fixture.py").write_text(
+        'TOKEN = "ghp_' + "B" * 36 + '"\n', encoding="utf-8"
+    )
+
+    session = tmp_path / "session"
+    session.mkdir()
+    bundle_dir, bundle1 = export_session_bundle(
+        repo, session, name="social-post", subfolder="agents/social-post"
+    )
+    assert (bundle_dir / "services" / "source" / "pyproject.toml").is_file()
+    assert (bundle_dir / "services" / "source" / "agents" / "common.py").is_file()
+    assert (bundle_dir / "services" / "source" / "shared_lib" / "util.py").is_file()
+    assert (bundle_dir / "services" / "source" / "docker_helper" / "Dockerfile").is_file()
+    assert not (bundle_dir / "services" / "source" / "other-project").exists()
+
+    # Modifying an adopted parent file changes source_digest.
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mono-v2"\n', encoding="utf-8"
+    )
+    _, bundle2 = export_session_bundle(
+        repo, session, name="social-post", subfolder="agents/social-post"
+    )
+    assert bundle2.provenance.source_digest != bundle1.provenance.source_digest
+
+
+def test_export_session_bundle_rejects_compose_path_outside_source(tmp_path):
+    repo = tmp_path / "monorepo"
+    agent_dir = repo / "agents" / "social-post"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (agent_dir / "docker-compose.yml").write_text(
+        "services:\n  agent:\n    build: ../../../outside\n", encoding="utf-8"
+    )
+    session = tmp_path / "session"
+    session.mkdir()
+
+    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
+        export_session_bundle(
+            repo, session, name="social-post", subfolder="agents/social-post"
+        )
+
+
+def test_export_session_bundle_accepts_anonymous_named_dev_null_and_long_binds(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness.bundle import export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "shared_cfg").mkdir()
+    (source / "shared_cfg" / "settings.env").write_text("A=1\n", encoding="utf-8")
+    (source / "shared_cfg" / "secret.txt").write_text("s\n", encoding="utf-8")
+    (source / "shared_cfg" / "extra_ctx").mkdir()
+    (source / "shared_cfg" / "extra_ctx" / "tool.txt").write_text("t\n", encoding="utf-8")
+    (source / "shared_cfg" / "base.yml").write_text("services: {}\n", encoding="utf-8")
+    (source / "agents" / "alpha" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "include:\n"
+        "  - ../../shared_cfg/base.yml\n"
+        "secrets:\n"
+        "  api_key:\n"
+        "    file: ../../shared_cfg/secret.txt\n"
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      dockerfile: Dockerfile\n"
+        "      additional_contexts:\n"
+        "        tools: ../../shared_cfg/extra_ctx\n"
+        "    env_file: ../../shared_cfg/settings.env\n"
+        "    volumes:\n"
+        "      - /app/node_modules\n"
+        "      - pgdata:/var/lib/postgresql/data\n"
+        "      - /dev/null:/app/.env:ro\n"
+        "      - type: bind\n"
+        "        source: ../../shared_cfg/secret.txt\n"
+        "        target: /run/secret.txt\n",
+        encoding="utf-8",
+    )
+
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha", "compose_file": "agents/alpha/compose.yml"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    root, _bundle = export_session_bundle(source, session, name="alpha")
+    assert (root / "services/source/agents/alpha/agent.py").is_file()
+    assert (root / "services/source/agents/alpha/Dockerfile").is_file()
+    assert (root / "services/source/shared_cfg/settings.env").is_file()
+    assert (root / "services/source/shared_cfg/secret.txt").is_file()
+    assert (root / "services/source/shared_cfg/extra_ctx/tool.txt").is_file()
+    assert (root / "services/source/shared_cfg/base.yml").is_file()
+
+
+def test_export_session_bundle_fails_closed_on_interpolated_compose_path(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness.bundle import BundleError, export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "agents" / "alpha" / "compose.yml").write_text(
+        "services:\n"
+        "  agent:\n"
+        "    image: python:3.12\n"
+        "    env_file: ${EXTERNAL_ENV_FILE}\n",
+        encoding="utf-8",
+    )
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha", "compose_file": "agents/alpha/compose.yml"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BundleError, match="bundle_compose_path_outside_source"):
+        export_session_bundle(source, session, name="alpha")
+
+
+def test_export_session_bundle_fails_closed_when_import_walk_is_cut(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import json
+
+    from fi.alk.harness import credentials
+    from fi.alk.harness.bundle import BundleError, export_session_bundle
+
+    source = tmp_path / "repo"
+    (source / "agents" / "alpha").mkdir(parents=True)
+    (source / "agents" / "alpha" / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+    (session / "job.json").write_text(
+        json.dumps({"source": {"subfolder": "agents/alpha"}}),
+        encoding="utf-8",
+    )
+
+    def _cut_walk(_root, _sub, *, stopped=None, limit_cut=None, **_kw):
+        if stopped is not None:
+            stopped[0] = True
+        if limit_cut is not None:
+            limit_cut[0] = True
+        return frozenset()
+
+    monkeypatch.setattr(credentials, "imported_by_agent", _cut_walk)
+    with pytest.raises(BundleError, match="bundle_imports_incomplete"):
+        export_session_bundle(source, session, name="alpha")
+
+
+def test_export_session_bundle_prefers_provisioned_compose_file_on_root_bundle(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness.bundle import export_session_bundle
+    from fi.alk.harness.provision import ProvisionedEnvironment
+
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "compose.yml").write_text("services:\n  root: {image: alpine}\n", encoding="utf-8")
+    (source / "custom-compose.yml").write_text("services:\n  custom: {image: alpine}\n", encoding="utf-8")
+    session = tmp_path / "session"
+    session.mkdir()
+    (session / "contract.json").write_text(
+        json.dumps({"runtime": {"workdir": "."}}),
+        encoding="utf-8",
+    )
+    ProvisionedEnvironment(
+        source=str(source),
+        project="root-app",
+        compose_file=str(source / "custom-compose.yml"),
+    ).save(session)
+
+    root, bundle = export_session_bundle(source, session, name="root-app")
+    assert bundle.runtime.document == "services/source/custom-compose.yml"
+    assert "custom:" in (root / bundle.runtime.document).read_text(encoding="utf-8")

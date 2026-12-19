@@ -152,27 +152,172 @@ _ANY = re.compile(r"=\s*ANY\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", re.IGNORECASE)
 _QUOTED_OR_COMMENT = re.compile(
     r"""('(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/)""", re.DOTALL
 )
-_NUMERIC_CAST = re.compile(
-    r"(?<![\w.$:])(?P<operand>(?!end\b)[a-z_]\w*(?:\s*\.\s*[a-z_]\w*)*"
-    r"|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)"
-    r"\s*::\s*(?:numeric|decimal|float|real|double\s+precision)\b(?!\s*[(\[])",
-    re.IGNORECASE,
+_SQL_TOKEN = re.compile(
+    r"""(?P<squote>'(?:''|[^'])*')"""
+    r"""|(?P<dquote>"(?:""|[^"])*")"""
+    r"""|(?P<lcomment>--[^\n]*)"""
+    r"""|(?P<bcomment>/\*.*?\*/)"""
+    r"""|(?P<cast>::\s*(?:numeric|decimal|float|real|double\s+precision)\b(?!\s*[(\[]))"""
+    r"""|(?P<num>(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)"""
+    r"""|(?P<word>[a-z_]\w*)"""
+    r"""|(?P<ws>\s+)"""
+    r"""|(?P<punct>.)""",
+    re.IGNORECASE | re.DOTALL,
 )
+
+
+_SQL_KEYWORDS_BEFORE_PAREN = frozenset(
+    {
+        "all",
+        "and",
+        "any",
+        "as",
+        "between",
+        "by",
+        "case",
+        "distinct",
+        "else",
+        "except",
+        "exists",
+        "filter",
+        "from",
+        "having",
+        "ilike",
+        "in",
+        "intersect",
+        "is",
+        "join",
+        "like",
+        "not",
+        "on",
+        "or",
+        "over",
+        "returning",
+        "select",
+        "set",
+        "some",
+        "then",
+        "union",
+        "values",
+        "when",
+        "where",
+        "within",
+    }
+)
+
+
+def _walk_qualified_identifier_start(tokens: list[tuple[str, str]], idx: int) -> int:
+    start = idx
+    while True:
+        prev = start - 1
+        while prev >= 0 and tokens[prev][0] in ("ws", "lcomment", "bcomment"):
+            prev -= 1
+        if prev >= 0 and tokens[prev] == ("punct", "."):
+            before_dot = prev - 1
+            while before_dot >= 0 and tokens[before_dot][0] in (
+                "ws",
+                "lcomment",
+                "bcomment",
+            ):
+                before_dot -= 1
+            if before_dot >= 0 and tokens[before_dot][0] in ("word", "dquote"):
+                start = before_dot
+                continue
+        break
+    return start
+
+
+def _find_cast_operand_start(tokens: list[tuple[str, str]], cast_idx: int) -> int | None:
+    """Return the token index where the numeric-cast operand starts, or None."""
+    idx = cast_idx - 1
+    while idx >= 0 and tokens[idx][0] in ("ws", "lcomment", "bcomment"):
+        idx -= 1
+    if idx < 0:
+        return None
+    kind, text = tokens[idx]
+    if kind in ("num", "expr"):
+        return idx
+    if kind == "punct" and text == ")":
+        depth = 1
+        j = idx - 1
+        while j >= 0:
+            if tokens[j][0] == "punct":
+                if tokens[j][1] == ")":
+                    depth += 1
+                elif tokens[j][1] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        prev = j - 1
+                        while prev >= 0 and tokens[prev][0] in (
+                            "ws",
+                            "lcomment",
+                            "bcomment",
+                        ):
+                            prev -= 1
+                        if prev >= 0 and (
+                            tokens[prev][0] == "dquote"
+                            or (
+                                tokens[prev][0] == "word"
+                                and tokens[prev][1].lower()
+                                not in _SQL_KEYWORDS_BEFORE_PAREN
+                            )
+                        ):
+                            return _walk_qualified_identifier_start(tokens, prev)
+                        return j
+            j -= 1
+        return None
+    if kind == "word" and text.lower() == "end":
+        depth = 1
+        j = idx - 1
+        while j >= 0:
+            if tokens[j][0] == "word":
+                low = tokens[j][1].lower()
+                if low == "end":
+                    depth += 1
+                elif low == "case":
+                    depth -= 1
+                    if depth == 0:
+                        return j
+            j -= 1
+        return None
+    if kind in ("word", "dquote"):
+        return _walk_qualified_identifier_start(tokens, idx)
+    return None
+
+
+def _rewrite_numeric_casts(sql: str) -> str:
+    tokens: list[tuple[str, str]] = [
+        (m.lastgroup or "punct", m.group(0)) for m in _SQL_TOKEN.finditer(sql)
+    ]
+    out: list[tuple[str, str]] = []
+    for kind, text in tokens:
+        if kind == "cast":
+            start = _find_cast_operand_start(out, len(out))
+            if start is not None:
+                end = len(out)
+                while end > start and out[end - 1][0] in ("ws", "lcomment", "bcomment"):
+                    end -= 1
+                operand_sql = "".join(t for _, t in out[start:end])
+                out[start : len(out)] = [("expr", f"CAST({operand_sql} AS REAL)")]
+                continue
+        out.append((kind, text))
+    return "".join(t for _, t in out)
 
 
 def sqlite_dialect(sql: str) -> str:
     """Postgres invariant SQL as SQLite can run it on a saved world, where arrays are JSON.
 
-    Rewrites ILIKE, ``= ANY(array)``, simple numeric casts, ``~`` and ``!~`` (REGEXP,
+    Rewrites ILIKE, ``= ANY(array)``, simple numeric casts (including quoted qualified
+    identifiers and ``CASE ... END`` expressions), ``~`` and ``!~`` (REGEXP,
     see ``sqlite_regexp``), ``btrim`` and the empty array literal. Other casts are left
     for SQLite to refuse rather than changing the meaning of the check.
     """
     sql = sql.replace("'{}'", "'[]'")
     sql = _ANY.sub(r"IN (SELECT value FROM json_each(\1))", sql)
+    sql = _rewrite_numeric_casts(sql)
     parts = _QUOTED_OR_COMMENT.split(sql)
     for index in range(0, len(parts), 2):
         part = re.sub(r"\bILIKE\b", "LIKE", parts[index], flags=re.IGNORECASE)
-        part = _NUMERIC_CAST.sub(r"CAST(\g<operand> AS REAL)", part)
         part = part.replace("!~", " NOT REGEXP ")
         part = re.sub(r"(?<![<>])~", " REGEXP ", part)
         parts[index] = re.sub(r"\bbtrim\s*\(", "trim(", part, flags=re.IGNORECASE)
