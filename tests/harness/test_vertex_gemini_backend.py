@@ -1167,11 +1167,13 @@ def test_forget_old_reads_fresh_request_copies_and_idless_calls(tmp_path) -> Non
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("id_prefix", [None, "m-"])
 def test_forget_old_reads_pagination_invalidates_dropped_page_on_fresh_copies(
     tmp_path,
+    id_prefix: str | None,
 ) -> None:
     """Dropping page 1 of a paginated file invalidates only page 1 while keeping pages 2-3
-    blocked."""
+    blocked for both id-less and id-bearing function calls."""
     from types import SimpleNamespace
 
     from google.genai import types
@@ -1207,10 +1209,12 @@ def test_forget_old_reads_pagination_invalidates_dropped_page_on_fresh_copies(
                 parts=[
                     types.Part(
                         function_call=types.FunctionCall(
-                            id=None, name="Read", args=dict(call_args)
+                            id=f"{id_prefix}{idx}" if id_prefix is not None else None,
+                            name="Read",
+                            args=dict(call_args),
                         )
                     )
-                    for call_args in call_args_list
+                    for idx, call_args in enumerate(call_args_list, start=1)
                 ],
             ),
             types.Content(
@@ -1218,10 +1222,12 @@ def test_forget_old_reads_pagination_invalidates_dropped_page_on_fresh_copies(
                 parts=[
                     types.Part(
                         function_response=types.FunctionResponse(
-                            id=None, name="Read", response={"content": [{"text": big}]}
+                            id=f"{id_prefix}{idx}" if id_prefix is not None else None,
+                            name="Read",
+                            response={"content": [{"text": big}]},
                         )
                     )
-                    for _ in call_args_list
+                    for idx, _ in enumerate(call_args_list, start=1)
                 ],
             ),
         ]
@@ -1419,6 +1425,7 @@ def test_worker_after_agent_callback_clears_per_run_seen_state(tmp_path) -> None
     )
     worker_agent = session._workers()[0]
     read_tool = next(t for t in worker_agent.tools if t.name == "Read")
+    main_read = next(t for t in session._tools() if t.name == "Read")
     run1_ctx = SimpleNamespace(isolation_scope="run-1")
     run2_ctx = SimpleNamespace(isolation_scope="run-2")
     canonical = session._canonical_read_path({"file_path": str(target)})
@@ -1454,5 +1461,41 @@ def test_worker_after_agent_callback_clears_per_run_seen_state(tmp_path) -> None
         assert "agent_reader:run-1" not in session._rereads.streak
         assert "agent_reader:run-1" not in session._rereads.last_denied_call
         assert ("agent_reader:run-2", canonical) in session._rereads.seen
+
+        # Normal user turn clears every agent's seen reads (main and workers).
+        session._calls = 4
+        assert not (
+            await main_read.run_async(
+                args={"file_path": str(target)}, tool_context=None
+            )
+        ).get("is_error")
+        assert ("", canonical) in session._rereads.seen
+        assert ("agent_reader:run-2", canonical) in session._rereads.seen
+        session._rereads.on_user_turn()
+        assert session._rereads.seen == {}
+        assert session._rereads.streak == {}
+        assert session._rereads.last_denied_call == {}
+
+        # Stopping the session clears seen, streak, and last_denied_call state.
+        session._calls = 5
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run2_ctx
+            )
+        ).get("is_error")
+        session._calls = 6
+        assert (
+            await read_tool.run_async(
+                args={"file_path": str(target)}, tool_context=run2_ctx
+            )
+        ).get("is_error") is True
+        assert ("agent_reader:run-2", canonical) in session._rereads.seen
+        assert "agent_reader:run-2" in session._rereads.streak
+        assert "agent_reader:run-2" in session._rereads.last_denied_call
+
+        await session.stop()
+        assert session._rereads.seen == {}
+        assert session._rereads.streak == {}
+        assert session._rereads.last_denied_call == {}
 
     asyncio.run(exercise())

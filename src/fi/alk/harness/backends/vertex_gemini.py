@@ -515,28 +515,25 @@ class _GeminiRereads:
     def on_history_pruned(
         self,
         agent: str,
-        paths: dict[str, list[tuple[int, int]] | None] | set[str] | None = None,
+        paths: dict[str, list[tuple[int, int]] | None] | None = None,
     ) -> None:
         if paths is None:
             for key in [k for k in self.seen if k[0] == agent]:
                 self.seen.pop(key, None)
-        elif isinstance(paths, dict):
-            for path, spans in paths.items():
-                key = (agent, path)
-                if spans is None:
-                    self.seen.pop(key, None)
-                    continue
-                entry = self.seen.get(key)
-                if entry is None:
-                    continue
-                remaining = _subtract_spans(entry.spans, spans)
-                if remaining:
-                    entry.spans = remaining
-                else:
-                    self.seen.pop(key, None)
-        else:
-            for path in paths:
-                self.seen.pop((agent, path), None)
+            return
+        for path, spans in paths.items():
+            key = (agent, path)
+            if spans is None:
+                self.seen.pop(key, None)
+                continue
+            entry = self.seen.get(key)
+            if entry is None:
+                continue
+            remaining = _subtract_spans(entry.spans, spans)
+            if remaining:
+                entry.spans = remaining
+            else:
+                self.seen.pop(key, None)
 
     def on_non_read_tool(self, agent: str) -> None:
         self.streak[agent] = 0
