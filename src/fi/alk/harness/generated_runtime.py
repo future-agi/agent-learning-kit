@@ -971,6 +971,8 @@ def _requirements_logical_lines(text: str) -> list[str]:
 
 def _uv_requirements_logical_lines(text: str) -> list[tuple[str, bool]]:
     """Parse physical lines as uv does, returning ``(line, had_continuation)`` pairs."""
+    if re.search(r"\r(?!\n)", text):
+        raise GeneratedRuntimeError("generated_runtime_requirements_entry_unsupported")
     joined: list[tuple[str, bool]] = []
     pending = ""
     pending_continued = False

@@ -3634,12 +3634,11 @@ def test_select_python_requirements_rejects_divergent_include_paths_and_separate
         "requests<3.0\n", encoding="utf-8"
     )
     req = tmp_path / "requirements-extra.txt"
-    req.write_text(
-        "-r sub/x.txt\n"
-        "-c sub/constraints.txt # inline comment\n"
-        "--requirement=sub/x.txt\n"
-        "--constraint sub/constraints.txt\n",
-        encoding="utf-8",
+    req.write_bytes(
+        b"-r sub/x.txt\r\n"
+        b"-c sub/constraints.txt # inline comment\r\n"
+        b"--requirement=sub/x.txt\n"
+        b"--constraint sub/constraints.txt\n"
     )
     assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
         "requirements-extra.txt",
@@ -3677,6 +3676,10 @@ def test_select_python_requirements_rejects_divergent_include_paths_and_separate
         "-r a.txt\r# comment\n",
         "-r a.txt\x0b\n",
         "-r a.txt\u00a0\n",
+        # bare carriage-return line breaks after inline comments
+        "# note\r--index-url https://other.example/simple\n",
+        "requests # note\rpkg @ https://other.example/p.whl\n",
+        "-r sub/x.txt # note\r-r other.txt\n",
         # quotes, spaces, double-slash, and constraint variants
         '-r "a.txt"\n',
         "-c sub\\x.txt\n",
