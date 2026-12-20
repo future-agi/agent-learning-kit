@@ -3597,7 +3597,7 @@ class HostedChatRuntime:
         }
 
     def _record_turn_spend(self) -> None:
-        msg_id = self._turn_message_id
+        msg_id = getattr(self, "_turn_message_id", None)
         if not msg_id:
             return
         if self._read_journal().get(msg_id) not in {"started", "retried"}:
