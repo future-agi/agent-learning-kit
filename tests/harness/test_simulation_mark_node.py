@@ -1078,6 +1078,9 @@ def test_node_measure_preserves_api_promise_and_wraps_getter_reexports(
     (openai_dir / "package.json").write_text('{"name":"openai","main":"index.js"}')
     (openai_dir / "index.js").write_text(
         "class FakeAPIPromise extends Promise {\n"
+        "  static get [Symbol.species]() {\n"
+        "    return Promise;\n"
+        "  }\n"
         "  withResponse() {\n"
         "    return this.then((data) => ({ data, response: { status: 200 } }));\n"
         "  }\n"
@@ -1180,6 +1183,9 @@ def test_node_measure_preserves_api_promise_and_wraps_getter_reexports(
     (anth_dir / "package.json").write_text('{"name":"@anthropic-ai/sdk","main":"index.js"}')
     (anth_dir / "index.js").write_text(
         "class AnthAPIPromise extends Promise {\n"
+        "  static get [Symbol.species]() {\n"
+        "    return Promise;\n"
+        "  }\n"
         "  withResponse() {\n"
         "    return this.then((data) => ({ data, response: { status: 200 } }));\n"
         "  }\n"
@@ -1275,16 +1281,19 @@ def test_node_measure_preserves_api_promise_and_wraps_getter_reexports(
             "  const parsed = await oa.chat.completions.parse({ model: 'gpt-4o-mini' });\n"
             "  assert.strictEqual(parsed.parsed, true);\n"
             "  assert.strictEqual(parsed.model, 'gpt-4o-mini');\n"
-            "  const withRes = await oa.chat.completions.create({ model: 'gpt-4o-mini' })\n"
-            "    .withResponse();\n"
+            "  const createPromise = oa.chat.completions.create({ model: 'gpt-4o-mini' });\n"
+            "  assert.strictEqual(typeof createPromise.then(() => {}).withResponse, 'undefined');\n"
+            "  assert.strictEqual(typeof createPromise.then(() => {})._thenUnwrap, 'undefined');\n"
+            "  const withRes = await createPromise.withResponse();\n"
             "  assert.strictEqual(withRes.response.status, 200);\n"
             "  assert.strictEqual(withRes.data.model, 'gpt-4o-mini');\n"
             "  const rawRes = await oa.chat.completions.create({ model: 'gpt-4o-mini' })\n"
             "    .asResponse();\n"
             "  assert.strictEqual(rawRes.status, 200);\n"
             f"  const anth = new Anthropic({{ baseURL: 'http://127.0.0.1:{model_port}' }});\n"
-            "  const anthRes = await anth.messages.create({ model: 'claude-3-5-sonnet' })\n"
-            "    .withResponse();\n"
+            "  const anthPromise = anth.messages.create({ model: 'claude-3-5-sonnet' });\n"
+            "  assert.strictEqual(typeof anthPromise.then(() => {}).withResponse, 'undefined');\n"
+            "  const anthRes = await anthPromise.withResponse();\n"
             "  assert.strictEqual(anthRes.response.status, 200);\n"
             "  await new Promise((r) => setImmediate(r));\n"
             "  process.exit(0);\n"
@@ -1620,6 +1629,162 @@ def test_node_measure_self_traced_construct_then_require_yields_without_stealing
         m_attrs = _attr_map(measure_spans[0]["attributes"])
         assert m_attrs["fi.simulation.instrumentation"] == "partial"
         assert m_attrs["fi.simulator.call_execution_id"] == "call-construct-first-1"
+        assert "llm.model_name" not in m_attrs
+    finally:
+        measure_server.shutdown()
+        measure_server.server_close()
+        customer_server.shutdown()
+        customer_server.server_close()
+
+
+def test_node_measure_esm_self_traced_yields_without_stealing_spans(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    node_modules = tmp_path / "node_modules"
+    openai_dir = node_modules / "openai"
+    openai_dir.mkdir(parents=True)
+    (openai_dir / "package.json").write_text(
+        '{"name":"openai","type":"module","main":"index.mjs"}'
+    )
+    (openai_dir / "index.mjs").write_text(
+        "export class OpenAI {\n"
+        "  async complete() { return { model: 'gpt-4o-mini' }; }\n"
+        "}\n"
+        "export default OpenAI;\n",
+        encoding="utf-8",
+    )
+
+    # Dual type:module @traceai/openai package with separate ESM import and CJS require
+    # paths sharing a process-wide patch registry (mirrors first-owner-wins traceAI).
+    inst_dir = node_modules / "@traceai" / "openai"
+    inst_dir.mkdir(parents=True)
+    (inst_dir / "package.json").write_text(
+        '{"name":"@traceai/openai","type":"module",'
+        '"exports":{".":{"import":"./index.mjs","require":"./index.cjs"}}}'
+    )
+    inst_body = (
+        "const REG_KEY = Symbol.for('alk.test.traceai.openai.esmPatchRegistry');\n"
+        "const patchRegistry = globalThis[REG_KEY] || (globalThis[REG_KEY] = new Map());\n"
+        "class OpenAIInstrumentation {\n"
+        "  constructor() { this.enabled = false; this.provider = null; }\n"
+        "  setTracerProvider(provider) { this.provider = provider; }\n"
+        "  enable() { this.enabled = true; }\n"
+        "  disable() {\n"
+        "    this.enabled = false;\n"
+        "    if (patchRegistry.get('openai') === this && this._orig) {\n"
+        "      this._cls.prototype.complete = this._orig;\n"
+        "      patchRegistry.delete('openai');\n"
+        "    }\n"
+        "  }\n"
+        "  isEnabled() { return this.enabled; }\n"
+        "  manuallyInstrument(mod) {\n"
+        "    if (patchRegistry.has('openai')) return;\n"
+        "    patchRegistry.set('openai', this);\n"
+        "    this._cls = mod.OpenAI || mod.default;\n"
+        "    this._orig = this._cls.prototype.complete;\n"
+        "    const self = this;\n"
+        "    this._cls.prototype.complete = async function (...args) {\n"
+        "      const span = self.provider\n"
+        "        .getTracer('@traceai/fi-instrumentation-openai')\n"
+        "        .startSpan('openai.chat', { kind: 2 });\n"
+        "      span.setAttribute('llm.model_name', 'gpt-4o-mini');\n"
+        "      try { return await self._orig.apply(this, args); } finally { span.end(); }\n"
+        "    };\n"
+        "  }\n"
+        "}\n"
+    )
+    (inst_dir / "instrumentation.mjs").write_text(
+        inst_body + "export { OpenAIInstrumentation };\n",
+        encoding="utf-8",
+    )
+    (inst_dir / "index.mjs").write_text(
+        "export { OpenAIInstrumentation } from './instrumentation.mjs';\n",
+        encoding="utf-8",
+    )
+    (inst_dir / "index.cjs").write_text(
+        inst_body + "module.exports = { OpenAIInstrumentation };\n",
+        encoding="utf-8",
+    )
+
+    call_file = tmp_path / "call_esm_construct_first"
+    call_file.write_text("call-esm-construct-first-1\n", encoding="utf-8")
+    measure_server, measure_received = _start_json_collector()
+    customer_server, customer_received = _start_json_collector()
+    try:
+        m_port = measure_server.server_address[1]
+        c_port = customer_server.server_address[1]
+        agent_mjs = tmp_path / "agent_self_traced.mjs"
+        # In pure ESM, static imports evaluate before the module body, so the hook claims
+        # the patch registry on openai import and must yield when the agent constructs and
+        # configures its own ESM OpenAIInstrumentation.
+        agent_mjs.write_text(
+            "import { OpenAIInstrumentation } from '@traceai/openai';\n"
+            "import * as openaiMod from 'openai';\n"
+            "const customerSpans = [];\n"
+            "const customerProvider = {\n"
+            "  getTracer() {\n"
+            "    return {\n"
+            "      startSpan(name) {\n"
+            "        const rec = { name, attrs: {} };\n"
+            "        return {\n"
+            "          setAttribute(k, v) { rec.attrs[k] = v; },\n"
+            "          end() { customerSpans.push(rec); },\n"
+            "        };\n"
+            "      },\n"
+            "    };\n"
+            "  },\n"
+            "};\n"
+            "const own = new OpenAIInstrumentation();\n"
+            "own.setTracerProvider(customerProvider);\n"
+            "own.enable();\n"
+            "own.manuallyInstrument(openaiMod);\n"
+            "await new openaiMod.OpenAI().complete();\n"
+            f"await fetch('http://127.0.0.1:{c_port}/v1/traces', {{\n"
+            "  method: 'POST',\n"
+            "  headers: { 'content-type': 'application/json' },\n"
+            "  body: JSON.stringify({ spans: customerSpans }),\n"
+            "});\n"
+            "process.exit(0);\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [_NODE, str(agent_mjs)],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                "FI_SIMULATION_INSTRUMENT": "traceai",
+                "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{m_port}/v1/traces",
+                "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                "OTEL_RESOURCE_ATTRIBUTES": (
+                    "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                ),
+                "FI_SIMULATION_CALL_FILE": str(call_file),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "unmeasured openai, the agent instruments it itself" in result.stderr
+        assert len(customer_received) == 1
+        assert customer_received[0][1] == {
+            "spans": [{"name": "openai.chat", "attrs": {"llm.model_name": "gpt-4o-mini"}}]
+        }
+        measure_spans = [
+            span
+            for _hdrs, payload in measure_received
+            for rs in payload["resourceSpans"]
+            for ss in rs["scopeSpans"]
+            for span in ss["spans"]
+        ]
+        assert len(measure_spans) == 1
+        m_attrs = _attr_map(measure_spans[0]["attributes"])
+        assert m_attrs["fi.simulation.instrumentation"] == "partial"
+        assert m_attrs["fi.simulator.call_execution_id"] == "call-esm-construct-first-1"
         assert "llm.model_name" not in m_attrs
     finally:
         measure_server.shutdown()
