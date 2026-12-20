@@ -190,7 +190,7 @@ def is_clean_https_index_url(
         not raw
         or len(raw) > 512
         or not raw.isascii()
-        or any(ch in "$[]\\" or ch.isspace() for ch in raw)
+        or any(ch in "$[]\\?#" or ch.isspace() for ch in raw)
     ):
         return False
     try:
@@ -209,7 +209,7 @@ def is_clean_https_index_url(
     netloc = parsed.netloc.lower()
     if netloc.endswith(":443"):
         netloc = netloc[:-4]
-    host = netloc.rstrip(".")
+    host = netloc.removesuffix(".")
     path = parsed.path
     if kind in ("any", "npm") and host in _PUBLIC_NPM_REGISTRY_HOSTS:
         return path in ("", "/")
@@ -230,7 +230,7 @@ def is_public_npm_config(path: Path) -> bool:
         text = data.decode("utf-8")
     except UnicodeError:
         return False
-    if not text.isascii():
+    if any(ch in "\u0085\u2028\u2029" for ch in text):
         return False
     if any(ord(char) < 32 and char not in "\t\r\n" for char in text):
         return False
@@ -246,6 +246,8 @@ def is_public_npm_config(path: Path) -> bool:
             if "=" in comment_body or _NPM_AUTH_SETTING_RE.search(comment_body):
                 return False
             continue
+        if not line.isascii():
+            return False
         if _NPM_AUTH_SETTING_RE.search(line):
             return False
         key, separator, value = line.partition("=")
@@ -262,7 +264,7 @@ def is_public_npm_config(path: Path) -> bool:
             ):
                 return False
         elif key in ("legacy-peer-deps", "engine-strict"):
-            if value.lower() not in ("true", "false"):
+            if value not in ("true", "false"):
                 return False
         elif key == "registry" or _NPM_SCOPED_REGISTRY_RE.fullmatch(key):
             if not is_clean_https_index_url(value, kind="npm"):

@@ -936,27 +936,31 @@ def _strip_matching_quotes(token: str) -> str:
 
 
 def _requirements_logical_lines(text: str) -> list[str]:
-    """Join backslash line continuations and strip comments as pip/uv do."""
+    """Strip comments per physical line and join backslash continuations."""
     joined: list[str] = []
     pending = ""
     for raw in text.splitlines():
-        if raw.lstrip().startswith("#"):
+        uncommented = _INLINE_REQ_COMMENT.sub("", raw)
+        if not uncommented.strip():
             if pending:
-                cleaned = _INLINE_REQ_COMMENT.sub("", pending + " " + raw).strip()
+                cleaned = pending.strip()
                 pending = ""
                 if cleaned:
                     joined.append(cleaned)
             continue
-        if raw.endswith("\\"):
-            pending += raw[:-1]
+        if uncommented.endswith("\\"):
+            prefix = uncommented[:-1]
+            if prefix and not prefix[-1].isspace():
+                prefix += " "
+            pending += prefix
             continue
-        line = pending + raw
+        line = pending + uncommented
         pending = ""
-        cleaned = _INLINE_REQ_COMMENT.sub("", line).strip()
+        cleaned = line.strip()
         if cleaned:
             joined.append(cleaned)
     if pending:
-        cleaned = _INLINE_REQ_COMMENT.sub("", pending).strip()
+        cleaned = pending.strip()
         if cleaned:
             joined.append(cleaned)
     return joined
@@ -1108,8 +1112,8 @@ def python_requirements_root(source: Path, component: Path) -> Path:
 
     Supplemental ``runtime.requirements_files`` are validated by
     ``select_python_requirements`` to stay strictly inside ``component`` (admitting
-    only clean HTTPS ``--index-url`` / ``--extra-index-url`` / ``-i`` directives,
-    never direct URL requirements or editable installs), so only
+    only allowlisted public HTTPS ``--index-url`` / ``--extra-index-url`` / ``-i``
+    directives, never direct URL requirements or editable installs), so only
     ``component/requirements.txt`` and its include graph can require widening.
 
     Rejects absolute local paths, non-relative ``file://`` host authorities, missing nested

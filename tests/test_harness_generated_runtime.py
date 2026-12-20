@@ -3493,7 +3493,7 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
 
     safe = tmp_path / ".npmrc"
     safe.write_text(
-        "# public registry and install policy\n"
+        "# public registry and install policy — UTF-8 comment allowed\n"
         "; semicolon comment without settings\n"
         "legacy-peer-deps=true\n"
         "engine-strict=false\n"
@@ -3536,10 +3536,26 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
         "@acme:registry=https://npm.home.arpa/\n",
         "@acme:registry=https://registry.npmjs.org:8443/\n",
         "@acme:registry=https://registry.npmjs.org:99999/\n",
-        "@acme:registry=https://evil.example\\[registry.npmjs.org]/\n",
+        "@acme:registry=https://other.example\\[registry.npmjs.org]/\n",
+        "@acme:registry=https://registry.npmjs.org/?\n",
+        "@acme:registry=https://registry.npmjs.org/#\n",
+        "@acme:registry=https://registry.npmjs.org../\n",
         "# comment\u0085//registry.npmjs.org/:_authToken=secret\n",
         "# comment\u2028//registry.npmjs.org/:_authToken=secret\n",
         "# comment\u2029//registry.npmjs.org/:_authToken=secret\n",
+        (
+            "registry=https://registry.npmjs.org"
+            "\u0085min-release-age-exclude[]=@a.example/x\n"
+        ),
+        (
+            "registry=https://registry.npmjs.org"
+            "\u2028min-release-age-exclude[]=@a.example/x\n"
+        ),
+        (
+            "registry=https://registry.npmjs.org"
+            "\u2029min-release-age-exclude[]=@a.example/x\n"
+        ),
+        "legacy-peer-deps=TRUE\n",
         "legacy-peer-deps=yes\n",
         "unknown-setting=true\n",
     ):
@@ -3590,7 +3606,11 @@ def test_select_python_requirements_allows_clean_https_index_url_and_refuses_uns
         "--extra-index-url https://pypi.home.arpa/simple\n",
         "--extra-index-url https://pypi.org:99999/simple\n",
         "--extra-index-url https://files.pythonhosted.org/simple/\n",
-        "--extra-index-url https://evil.example\\[pypi.org]/simple\n",
+        "--extra-index-url https://other.example\\[pypi.org]/simple\n",
+        "--extra-index-url https://pypi.org/simple?\n",
+        "--extra-index-url https://pypi.org/simple#\n",
+        "--index-url https://py\\\npi.org/simple\n",
+        "requests #\\\n--index-url https://other.example/simple\n",
         "pkg @ https://example.com/pkg-1.0.tar.gz\n",
     ):
         req.write_text(bad_line, encoding="utf-8")
