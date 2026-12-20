@@ -3536,6 +3536,10 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
         "@acme:registry=https://npm.home.arpa/\n",
         "@acme:registry=https://registry.npmjs.org:8443/\n",
         "@acme:registry=https://registry.npmjs.org:99999/\n",
+        "@acme:registry=https://evil.example\\[registry.npmjs.org]/\n",
+        "# comment\u0085//registry.npmjs.org/:_authToken=secret\n",
+        "# comment\u2028//registry.npmjs.org/:_authToken=secret\n",
+        "# comment\u2029//registry.npmjs.org/:_authToken=secret\n",
         "legacy-peer-deps=yes\n",
         "unknown-setting=true\n",
     ):
@@ -3555,7 +3559,7 @@ def test_select_python_requirements_allows_clean_https_index_url_and_refuses_uns
     req.write_text(
         "--extra-index-url HTTPS://DOWNLOAD.PYTORCH.ORG/whl/cpu\n"
         "--index-url=https://pypi.org/simple\n"
-        "-i https://files.pythonhosted.org/simple/\n"
+        "-i https://pypi.org/simple/\n"
         "torch==2.5.1+cpu\n",
         encoding="utf-8",
     )
@@ -3585,6 +3589,8 @@ def test_select_python_requirements_allows_clean_https_index_url_and_refuses_uns
         "--extra-index-url https://pypi.corp/simple\n",
         "--extra-index-url https://pypi.home.arpa/simple\n",
         "--extra-index-url https://pypi.org:99999/simple\n",
+        "--extra-index-url https://files.pythonhosted.org/simple/\n",
+        "--extra-index-url https://evil.example\\[pypi.org]/simple\n",
         "pkg @ https://example.com/pkg-1.0.tar.gz\n",
     ):
         req.write_text(bad_line, encoding="utf-8")

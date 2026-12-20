@@ -170,7 +170,6 @@ _PUBLIC_NPM_REGISTRY_HOSTS = frozenset(
 )
 _PUBLIC_PYTHON_INDEX_PATHS: dict[str, re.Pattern[str]] = {
     "pypi.org": re.compile(r"^/simple/?$"),
-    "files.pythonhosted.org": re.compile(r"^/simple/?$"),
     "download.pytorch.org": re.compile(
         r"^/whl/(?:cpu|cu[0-9]{2,4}|rocm[0-9.]{1,8})/?$"
     ),
@@ -180,9 +179,19 @@ _PUBLIC_PYTHON_INDEX_PATHS: dict[str, re.Pattern[str]] = {
 def is_clean_https_index_url(
     value: str, *, kind: Literal["any", "npm", "python"] = "any"
 ) -> bool:
-    """Return True only for allowlisted public HTTPS registry/index URLs."""
+    """Return True only for the fixed public HTTPS registry/index allowlist.
+
+    Allowed npm registries: registry.npmjs.org, registry.yarnpkg.com,
+    npm.pkg.github.com (root path only).
+    Allowed Python indexes: pypi.org/simple and download.pytorch.org/whl/....
+    """
     raw = value.strip()
-    if not raw or len(raw) > 512 or "$" in raw or any(ch.isspace() for ch in raw):
+    if (
+        not raw
+        or len(raw) > 512
+        or not raw.isascii()
+        or any(ch in "$[]\\" or ch.isspace() for ch in raw)
+    ):
         return False
     try:
         parsed = urlparse(raw)
@@ -197,7 +206,10 @@ def is_clean_https_index_url(
         return False
     if parsed.params or parsed.query or parsed.fragment or ";" in parsed.path:
         return False
-    host = parsed.hostname.rstrip(".").lower()
+    netloc = parsed.netloc.lower()
+    if netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    host = netloc.rstrip(".")
     path = parsed.path
     if kind in ("any", "npm") and host in _PUBLIC_NPM_REGISTRY_HOSTS:
         return path in ("", "/")
@@ -218,10 +230,12 @@ def is_public_npm_config(path: Path) -> bool:
         text = data.decode("utf-8")
     except UnicodeError:
         return False
+    if not text.isascii():
+        return False
     if any(ord(char) < 32 and char not in "\t\r\n" for char in text):
         return False
     seen_age = False
-    for line in text.splitlines():
+    for line in re.split(r"[\r\n]+", text):
         line = line.strip()
         if not line:
             continue
