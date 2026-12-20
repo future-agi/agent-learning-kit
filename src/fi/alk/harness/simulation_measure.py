@@ -307,9 +307,28 @@ def _provider():
         class _TrackedBatchSpanProcessor(BatchSpanProcessor):
             """Marks the measurement partial if the queue is full and drops a span."""
 
-            def on_end(self, span):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                inner = getattr(self, "_batch_processor", None)
+                self._tracked_max_queue_size = kwargs.get(
+                    "max_queue_size",
+                    getattr(
+                        self,
+                        "max_queue_size",
+                        getattr(inner, "_max_queue_size", 2048),
+                    ),
+                )
+
+            def _span_queue(self):
                 queue = getattr(self, "queue", None)
-                max_size = getattr(self, "max_queue_size", None)
+                if queue is not None:
+                    return queue
+                inner = getattr(self, "_batch_processor", None)
+                return getattr(inner, "_queue", None) if inner is not None else None
+
+            def on_end(self, span):
+                queue = self._span_queue()
+                max_size = self._tracked_max_queue_size
                 if (
                     queue is not None
                     and max_size is not None

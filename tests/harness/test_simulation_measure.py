@@ -1394,16 +1394,22 @@ def test_failed_export_and_full_span_queue_mark_partial_once(
 
     provider = module._provider()
     processors = provider._active_span_processor._span_processors
-    batch_proc = next(p for p in processors if hasattr(p, "span_exporter"))
+    batch_proc = next(
+        p for p in processors if hasattr(p, "_tracked_max_queue_size")
+    )
+    wrapped_exporter = getattr(batch_proc, "span_exporter", None) or getattr(
+        getattr(batch_proc, "_batch_processor", None), "_exporter", None
+    )
+    assert wrapped_exporter is not None
 
     # 1. Non-SUCCESS export result marks partial once (no recursion on repeated failures).
     monkeypatch.setattr(
-        batch_proc.span_exporter._exporter,
+        wrapped_exporter._exporter,
         "export",
         lambda _spans: SpanExportResult.FAILURE,
     )
-    assert batch_proc.span_exporter.export([]) is SpanExportResult.FAILURE
-    assert batch_proc.span_exporter.export([]) is SpanExportResult.FAILURE
+    assert wrapped_exporter.export([]) is SpanExportResult.FAILURE
+    assert wrapped_exporter.export([]) is SpanExportResult.FAILURE
     assert marked == ["partial"]
     assert any("export failed" in line for line in lines)
 
@@ -1411,7 +1417,7 @@ def test_failed_export_and_full_span_queue_mark_partial_once(
     marked.clear()
     lines.clear()
     module._state["partial"] = False
-    monkeypatch.setattr(batch_proc, "max_queue_size", 0)
+    monkeypatch.setattr(batch_proc, "_tracked_max_queue_size", 0)
     span = provider.get_tracer("test").start_span("overflow")
     span.end()
     assert marked == ["partial"]
