@@ -703,7 +703,6 @@ def test_an_auto_mode_emit_is_recorded_and_forget_names_the_account_copy(
 
 def test_vapi_websocket_connect_enables_heartbeat(monkeypatch) -> None:
     import asyncio
-    from types import SimpleNamespace
 
     from fi.simulate.simulation.bridge import vapi
     from fi.simulate.simulation.bridge.connector import ConnectorConfig

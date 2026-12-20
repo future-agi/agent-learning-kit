@@ -27,6 +27,8 @@ def _close_cause(close_code: int | None) -> str:
     if close_code in _CLEAN_CLOSE_CAUSES:
         return _CLEAN_CLOSE_CAUSES[close_code]
     return "media_closed"
+
+
 _CREDENTIAL_FRAGMENT_RE = re.compile(
     r"(?i)(?:(?:bearer|basic)\s+[a-z0-9._\-+/=]+"
     r"|(?:api[\s_-]?key|token|secret)\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+))"
