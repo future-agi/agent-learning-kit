@@ -12,7 +12,11 @@ from typing import Any
 
 import pytest
 from fi.alk.harness import scan_document as sd
-from fi.alk.harness.agent_scan import _detect_code_project
+from fi.alk.harness.agent_scan import (
+    _deeper_subfolders,
+    _detect_code_project,
+    _enrich_rows_static,
+)
 from fi.alk.harness.scan_document import (
     ENV_NAMES_KEPT,
     Row,
@@ -1259,3 +1263,79 @@ def test_wire_row_and_schema_validate_code_project() -> None:
         "error": None,
     }
     assert wire_problems(doc) == []
+
+    nul_doc = json.loads(json.dumps(doc))
+    nul_doc["agents"][0]["code_project"] = "bad\x00proj"
+    assert "agents[0].code_project.null_byte" in wire_problems(nul_doc)
+
+    long_doc = json.loads(json.dumps(doc))
+    long_doc["agents"][0]["code_project"] = "x" * 201
+    assert "agents[0].code_project.too_long" in wire_problems(long_doc)
+
+
+def test_nested_non_root_subfolder_excludes_deeper_agent_project(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agents" / "billing").mkdir(parents=True)
+    (tmp_path / "agents" / "billing" / "main.py").write_text(
+        'register(project_name="billing-nested")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "main.py").write_text(
+        "def run():\n    return 1\n",
+        encoding="utf-8",
+    )
+    all_subs = frozenset({"agents", "agents/billing"})
+    deeper = _deeper_subfolders("agents", "agents/main.py", all_subs)
+    assert deeper == ("billing",)
+    assert _detect_code_project(tmp_path, "agents", deeper) is None
+
+
+def test_js_code_project_rejects_template_concat_and_comments(tmp_path: Path) -> None:
+    (tmp_path / "ignored.ts").write_text(
+        '// register({ projectName: "commented-out" });\n'
+        "register({ projectName: `billing-${env}` });\n"
+        'register({ projectName: "billing-" + env });\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") is None
+
+    (tmp_path / "fallback.js").write_text(
+        'const p = process.env.FI_PROJECT_NAME ?? "js-env-fallback";\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "js-env-fallback"
+
+
+def test_code_project_skips_symlinks_and_handles_null_byte_python(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.py"
+    outside.write_text('register(project_name="escaped")\n', encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "link.py").symlink_to(outside)
+    (repo / "corrupt.py").write_bytes(b"x = 1\x00\n")
+    assert _detect_code_project(repo, "") is None
+
+
+def test_end_to_end_scan_emits_code_project_in_agents_json(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        'from fi_instrumentation import register\nregister(project_name="e2e-proj")\n',
+        encoding="utf-8",
+    )
+    scan = SimpleNamespace(source=tmp_path)
+    row = _make_code_project_row(None)
+    enriched = _enrich_rows_static(
+        scan,
+        [row],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+    )
+    document, _, dropped = _finish(enriched)
+    assert dropped is False
+    out_file = tmp_path / "agents.json"
+    write_agents_json(out_file, document)
+    written = json.loads(out_file.read_text(encoding="utf-8"))
+    assert written["agents"][0]["code_project"] == "e2e-proj"
+    assert wire_problems(written) == []

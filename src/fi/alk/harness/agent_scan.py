@@ -935,14 +935,18 @@ _CODE_PROJECT_ENV_FILES = (
     ".env.template",
 )
 _CODE_PROJECT_MAX_FILES = 200
+_CODE_PROJECT_MAX_ENTRIES = 2000
 _CODE_PROJECT_MAX_BYTES = 256 * 1024
-_ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?FI_PROJECT_NAME\s*=\s*(.+?)\s*$")
+_CODE_PROJECT_DEADLINE_SECONDS = 5.0
+_ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?FI_PROJECT_NAME\s*=(.*)$")
 _JS_REGISTER_PROJECT_RE = re.compile(
-    r"\bregister\s*\([^)]{0,400}?\bprojectName\s*:\s*['\"`]([^'\"`\r\n]+)['\"`]",
+    r"\bregister\s*\([^)]{0,400}?\bprojectName\s*:\s*"
+    r"(['\"`])([^'\"`\r\n]+)\1(?=\s*(?:[,}\);]|$))",
     re.DOTALL,
 )
 _JS_ENV_DEFAULT_RE = re.compile(
-    r"process\.env\.FI_PROJECT_NAME\s*(?:\?\?|\|\|)\s*['\"`]([^'\"`\r\n]+)['\"`]"
+    r"process\.env\.FI_PROJECT_NAME\s*(?:\?\?|\|\|)\s*"
+    r"(['\"`])([^'\"`\r\n]+)\1(?=\s*(?:[,}\);]|$))"
 )
 _PLACEHOLDER_PREFIXES = (
     "your-",
@@ -975,7 +979,7 @@ def _sanitize_code_project(raw: str | None) -> str | None:
         val = val[1:-1].strip()
     if not val or len(val) > 200 or any(ch in val for ch in ("\n", "\r", "\x00")):
         return None
-    if val.startswith(("<", "${", "$")) or val.endswith((">", "}")):
+    if "${" in val or val.startswith(("<", "$")) or val.endswith((">", "}")):
         return None
     lowered = val.lower()
     if lowered in _PLACEHOLDER_VALUES or lowered.startswith(_PLACEHOLDER_PREFIXES):
@@ -1015,7 +1019,7 @@ def _scan_python_code_project(text: str) -> tuple[str | None, str | None]:
     """Return ``(register_project, env_default_project)`` from Python source."""
     try:
         tree = ast.parse(text)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return None, None
     reg_project: str | None = None
     env_default: str | None = None
@@ -1051,27 +1055,49 @@ def _scan_python_code_project(text: str) -> tuple[str | None, str | None]:
     return reg_project, env_default
 
 
-def _scan_env_file_code_project(directory: Path) -> str | None:
+def _read_bounded_regular_file(path: Path, root_resolved: Path) -> str | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _CODE_PROJECT_MAX_BYTES:
+        return None
+    try:
+        resolved = path.resolve()
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(_CODE_PROJECT_MAX_BYTES)
+    except OSError:
+        return None
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _strip_js_comment_lines(text: str) -> str:
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("//")
+    )
+
+
+def _scan_env_file_code_project(
+    directory: Path, root_resolved: Path
+) -> str | None:
     for fname in _CODE_PROJECT_ENV_FILES:
         env_path = directory / fname
-        try:
-            if (
-                not env_path.is_file()
-                or env_path.stat().st_size > _CODE_PROJECT_MAX_BYTES
-            ):
-                continue
-            text = env_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        text = _read_bounded_regular_file(env_path, root_resolved)
+        if text is None:
             continue
         for line in text.splitlines():
             m = _ENV_LINE_RE.match(line)
             if not m:
                 continue
-            raw_val = m.group(1)
+            raw_val = m.group(1).strip()
             if " #" in raw_val and not (
                 raw_val.startswith(('"', "'")) and raw_val.endswith(('"', "'"))
             ):
-                raw_val = raw_val.split(" #", 1)[0]
+                raw_val = raw_val.split(" #", 1)[0].strip()
             cleaned = _sanitize_code_project(raw_val)
             if cleaned:
                 return cleaned
@@ -1079,37 +1105,74 @@ def _scan_env_file_code_project(directory: Path) -> str | None:
 
 
 def _detect_code_project(
-    source: Path, subfolder: str, deeper: Sequence[str] = ()
+    source: Path,
+    subfolder: str,
+    deeper: Sequence[str] = (),
+    *,
+    clock: Callable[[], float] = time.monotonic,
 ) -> str | None:
     """Detect an existing ``FI_PROJECT_NAME`` or ``register(project_name=...)`` value."""
-    root = (source / subfolder) if subfolder else source
-    if not root.is_dir():
+    try:
+        source_resolved = source.resolve()
+    except OSError:
         return None
-    deeper_prefixes = tuple(f"{d.rstrip('/')}/" for d in deeper if d)
+    root = (source / subfolder) if subfolder else source
+    try:
+        root_st = os.lstat(root)
+        if not stat.S_ISDIR(root_st.st_mode):
+            return None
+        root_resolved = root.resolve()
+    except OSError:
+        return None
+    if root_resolved != source_resolved and source_resolved not in root_resolved.parents:
+        return None
+
+    deeper_prefixes = tuple(f"{d.strip('/')}/" for d in deeper if d and d.strip("/"))
+    deadline = clock() + _CODE_PROJECT_DEADLINE_SECONDS
     register_hit: str | None = None
     env_default_hit: str | None = None
     scanned = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in _CODE_PROJECT_SKIP_DIRS and not d.startswith(".")
-        )
-        for fname in sorted(filenames):
-            if scanned >= _CODE_PROJECT_MAX_FILES:
+    entries_seen = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if clock() > deadline or entries_seen >= _CODE_PROJECT_MAX_ENTRIES:
+            break
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root).as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            entries_seen += 1
+            if entries_seen > _CODE_PROJECT_MAX_ENTRIES:
                 break
-            fpath = Path(dirpath) / fname
-            rel = fpath.relative_to(source).as_posix()
+            if d in _CODE_PROJECT_SKIP_DIRS or d.startswith("."):
+                continue
+            cand_rel = f"{d}/" if rel_dir == "." else f"{rel_dir}/{d}/"
+            if deeper_prefixes and any(cand_rel.startswith(p) for p in deeper_prefixes):
+                continue
+            try:
+                if not stat.S_ISDIR(os.lstat(cur_dir / d).st_mode):
+                    continue
+            except OSError:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            entries_seen += 1
+            if (
+                scanned >= _CODE_PROJECT_MAX_FILES
+                or entries_seen > _CODE_PROJECT_MAX_ENTRIES
+                or clock() > deadline
+            ):
+                break
+            fpath = cur_dir / fname
+            rel = fpath.relative_to(root).as_posix()
             if deeper_prefixes and any(rel.startswith(p) for p in deeper_prefixes):
                 continue
             suffix = fpath.suffix.lower()
             if suffix not in (".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"):
                 continue
-            try:
-                if fpath.stat().st_size > _CODE_PROJECT_MAX_BYTES:
-                    continue
-                text = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            text = _read_bounded_regular_file(fpath, root_resolved)
+            if text is None:
                 continue
             scanned += 1
             if suffix == ".py":
@@ -1119,24 +1182,29 @@ def _detect_code_project(
                 if env_p and env_default_hit is None:
                     env_default_hit = env_p
             else:
+                js_text = _strip_js_comment_lines(text)
                 if register_hit is None:
-                    m = _JS_REGISTER_PROJECT_RE.search(text)
+                    m = _JS_REGISTER_PROJECT_RE.search(js_text)
                     if m:
-                        register_hit = _sanitize_code_project(m.group(1))
+                        register_hit = _sanitize_code_project(m.group(2))
                 if env_default_hit is None:
-                    m = _JS_ENV_DEFAULT_RE.search(text)
+                    m = _JS_ENV_DEFAULT_RE.search(js_text)
                     if m:
-                        env_default_hit = _sanitize_code_project(m.group(1))
+                        env_default_hit = _sanitize_code_project(m.group(2))
             if register_hit is not None:
                 return register_hit
-        if scanned >= _CODE_PROJECT_MAX_FILES:
+        if (
+            scanned >= _CODE_PROJECT_MAX_FILES
+            or entries_seen >= _CODE_PROJECT_MAX_ENTRIES
+            or clock() > deadline
+        ):
             break
 
-    env_hit = _scan_env_file_code_project(root)
+    env_hit = _scan_env_file_code_project(root, root_resolved)
     if env_hit:
         return env_hit
     if subfolder:
-        root_env_hit = _scan_env_file_code_project(source)
+        root_env_hit = _scan_env_file_code_project(source, source_resolved)
         if root_env_hit:
             return root_env_hit
     return env_default_hit
@@ -1413,11 +1481,22 @@ def _enrich_rows_static(
             tools=new_tools_count,
             prompt_files=new_prompt_files,
         )
-        row_code_project = row.code_project or _detect_code_project(
-            scan.source,
-            candidate.subfolder,
-            _deeper_subfolders(candidate.subfolder, candidate.entry, all_subfolders),
-        )
+        row_code_project = row.code_project
+        if not row_code_project:
+            try:
+                row_code_project = _detect_code_project(
+                    scan.source,
+                    candidate.subfolder,
+                    _deeper_subfolders(
+                        candidate.subfolder, candidate.entry, all_subfolders
+                    ),
+                    clock=clock,
+                )
+            except Exception:
+                logger.warning(
+                    "agent scan: code_project detection failed", exc_info=True
+                )
+                row_code_project = None
         enriched.append(
             replace(
                 row,
