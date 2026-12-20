@@ -26,20 +26,27 @@
  * started outside every window is never given a call: it keeps one the exporter named itself
  * only when that is a call the hook saw.
  *
- * Every other request is untouched. Nothing runs without the ingest key and the collector
- * endpoint, or while the sandbox measures the agent itself (`FI_SIMULATION_INSTRUMENT`): that
- * endpoint is then the customer's own. As in the Python hook, the ingest key stays under its own
- * names: the process's FI_* variables are never read, set or changed, so an SDK that reads
- * FI_API_KEY finds only the customer's own key, or none. A failure of this hook never fails the
- * request: the body goes out as the caller wrote it, except that a request to our collector never
- * carries the customer's key, and one fixed line goes to stderr.
+ * Every other request is untouched. When `FI_SIMULATION_INSTRUMENT=traceai` and
+ * `FI_SIMULATION_TRACES_ENDPOINT` are set, the hook runs in measurement mode instead: it
+ * enables supported traceAI SDK instrumentors on a private provider (leaving the customer's
+ * own tracing and global OpenTelemetry provider untouched) and marks calls partial on
+ * uncovered SDKs or uninstrumented model-host requests. Without `FI_SIMULATION_INSTRUMENT`,
+ * nothing runs without the ingest key and collector endpoint. As in the Python hook, the ingest
+ * key stays under its own names: the process's FI_* variables are never read, set or changed,
+ * so an SDK that reads FI_API_KEY finds only the customer's own key, or none. A failure of this
+ * hook never fails the request: the body goes out as the caller wrote it, except that a request
+ * to our collector never carries the customer's key, and one fixed line goes to stderr.
  */
 
+const { AsyncLocalStorage } = require("node:async_hooks");
+const childProcess = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
 const nodeModule = require("node:module");
 const nodeUrl = require("node:url");
+const path = require("node:path");
 const zlib = require("node:zlib");
 
 const CALL_FILE = "FI_SIMULATION_CALL_FILE";
@@ -48,6 +55,11 @@ const INGEST_API_KEY = "FI_SIMULATION_INGEST_API_KEY";
 const INGEST_SECRET_KEY = "FI_SIMULATION_INGEST_SECRET_KEY";
 const TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 const MEASURE = "FI_SIMULATION_INSTRUMENT";
+const MEASURED_ENDPOINT = "FI_SIMULATION_TRACES_ENDPOINT";
+const MODEL_HOSTS_ENV = "FI_SIMULATION_MODEL_HOSTS";
+const STATE_KEY = "fi.simulation.instrumentation";
+const PARTIAL = "partial";
+const MEASURE_SCOPE = "alk_simulation_measure";
 const AUTH_HEADERS = ["x-api-key", "x-secret-key"];
 // An ingest key is printable ASCII.
 const HEADER_VALUE = /^[\x20-\x7e]+$/;
@@ -56,11 +68,89 @@ const MARK_PREFIX = "fi.simulation.";
 const ORIGIN_KEY = "fi.simulation.origin";
 const PROJECT_KEY = "project_name";
 const PATCHED = Symbol.for("alk.simulation_mark");
+const MEASURE_PATCHED = Symbol.for("alk.simulation_measure");
+const ESM_BRIDGE_KEY = Symbol.for("alk.simulation_measure.esm");
 // The call file is looked at this often, and on every export, so a window's edges are known to
 // within this many milliseconds.
 const POLL_MS = 100;
 // A process runs one call at a time; this many recent windows outlast any export queue.
 const WINDOWS_KEPT = 64;
+const BATCH_DELAY_MS = 200;
+const FLUSH_MS = 2000;
+const WATCH_MS = 250;
+const MAX_UNACKED_BATCHES = 32;
+
+const SDK_INSTRUMENTORS = {
+  openai: ["@traceai/openai", ["OpenAIInstrumentation", "OpenAIInstrumentor"]],
+  "@anthropic-ai/sdk": [
+    "@traceai/anthropic",
+    ["AnthropicInstrumentation", "AnthropicInstrumentor"],
+  ],
+};
+const INSTRUMENTOR_TO_SDK = Object.fromEntries(
+  Object.entries(SDK_INSTRUMENTORS).map(([sdkName, [instPkg]]) => [instPkg, sdkName]),
+);
+const UNSEEN_SDKS = new Set([
+  "@google/generative-ai",
+  "@google/genai",
+  "@google-cloud/vertexai",
+  "@aws-sdk/client-bedrock-runtime",
+]);
+const MODEL_HOSTS = new Set([
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+  "api.mistral.ai",
+  "api.cohere.ai",
+  "api.cohere.com",
+  "api.groq.com",
+  "api.together.xyz",
+  "api.fireworks.ai",
+  "openrouter.ai",
+  "api.deepseek.com",
+  "api.x.ai",
+  "api.perplexity.ai",
+  "api.cerebras.ai",
+  "api.replicate.com",
+]);
+const MODEL_HOST_SUFFIXES = [".openai.azure.com", "aiplatform.googleapis.com"];
+const MEASURE_KEPT_KEYS = new Set([
+  "llm.model_name",
+  "llm.request.model",
+  "gen_ai.request.model",
+  "gen_ai.response.model",
+  "gen_ai.provider.name",
+  "gen_ai.system",
+  "llm.system",
+  "llm.vendor",
+  "llm.provider",
+  "fi.span.kind",
+  "gen_ai.span.kind",
+  "llm.request.type",
+  "openinference.span.kind",
+  "gen_ai.operation.name",
+  "fi.normalization.profile",
+  CALL_KEY,
+  STATE_KEY,
+]);
+const MEASURE_KEPT_PREFIXES = [
+  "gen_ai.usage.",
+  "llm.token_count.",
+  "llm.usage.",
+  "gen_ai.cost.",
+  "llm.cost.",
+];
+const HIDDEN_CONTENT = Object.freeze({
+  hideInputs: true,
+  hideOutputs: true,
+  hideInputMessages: true,
+  hideOutputMessages: true,
+  hideInputImages: true,
+  hideInputText: true,
+  hideOutputText: true,
+  hideEmbeddingVectors: true,
+  hideErrorDetails: true,
+});
 
 let failedWritten = false;
 
@@ -288,9 +378,1318 @@ function markedBody(body, contentType, contentEncoding, pairs, calls) {
   return encoding === "gzip" ? zlib.gzipSync(out) : out;
 }
 
+function normalHost(host) {
+  return String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function isModelHost(host, extraHosts) {
+  const name = normalHost(host);
+  if (!name) return false;
+  if (MODEL_HOSTS.has(name) || extraHosts.has(name)) return true;
+  if (MODEL_HOST_SUFFIXES.some((suffix) => name.endsWith(suffix))) return true;
+  return name.startsWith("bedrock-runtime.") && name.endsWith(".amazonaws.com");
+}
+
+function packageNameOf(request) {
+  if (typeof request !== "string" || !request || request.startsWith(".") || request.startsWith("/")) {
+    return null;
+  }
+  if (request.startsWith("node:")) return null;
+  const parts = request.split("/");
+  if (request.startsWith("@")) {
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+  }
+  return parts[0] || null;
+}
+
+function resolvedPackageInfo(filePath) {
+  if (typeof filePath !== "string" || !filePath) return null;
+  const normalized = filePath.replace(/\\/g, "/");
+  const marker = "/node_modules/";
+  const idx = normalized.lastIndexOf(marker);
+  if (idx < 0) return null;
+  const rest = normalized.slice(idx + marker.length);
+  const parts = rest.split("/").filter(Boolean);
+  if (!parts.length) return null;
+  let pkgName;
+  let subPath;
+  if (parts[0].startsWith("@")) {
+    if (parts.length < 2) return null;
+    pkgName = `${parts[0]}/${parts[1]}`;
+    subPath = parts.slice(2).join("/");
+  } else {
+    pkgName = parts[0];
+    subPath = parts.slice(1).join("/");
+  }
+  const parentDir = filePath.slice(0, idx) || path.sep;
+  return { pkgName, subPath, parentDir };
+}
+
+function isPackageMainFile(filePath, info) {
+  try {
+    const req = nodeModule.createRequire(path.join(info.parentDir, "__alk_measure_resolve__.cjs"));
+    const resolved = req.resolve(info.pkgName);
+    if (path.resolve(filePath) === path.resolve(resolved)) return true;
+    try {
+      return fs.realpathSync(filePath) === fs.realpathSync(resolved);
+    } catch (_) {
+      return false;
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+function readCurrentCall(path) {
+  if (!path) return null;
+  try {
+    return (fs.readFileSync(path, "utf8").split(/\r?\n/, 1)[0] || "").trim() || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function otlpAnyValue(value) {
+  if (typeof value === "string") return { stringValue: value };
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value };
+  }
+  return null;
+}
+
+function isKeptMeasureKey(key) {
+  if (MEASURE_KEPT_KEYS.has(key)) return true;
+  return MEASURE_KEPT_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function sanitizeMeasureAttributes(attrs) {
+  const out = [];
+  if (!attrs || typeof attrs !== "object") return out;
+  for (const [key, value] of Object.entries(attrs)) {
+    if (!isKeptMeasureKey(key)) continue;
+    const encoded = otlpAnyValue(value);
+    if (encoded !== null) out.push({ key, value: encoded });
+  }
+  return out;
+}
+
+function nowUnixNanoString() {
+  return String(BigInt(Date.now()) * 1000000n);
+}
+
+/**
+ * Measure an untraced Node/TypeScript agent's model calls on a private TracerProvider:
+ * turns on traceAI's JS instrumentors for supported SDKs, exports only model/tokens/timing/call_id
+ * to FI_SIMULATION_TRACES_ENDPOINT, marks calls partial on unseen SDKs or raw model-host requests,
+ * and leaves the process's own tracing untouched.
+ */
+function installMeasure(env) {
+  const apiKey = env[INGEST_API_KEY];
+  const secretKey = env[INGEST_SECRET_KEY];
+  const pairs = readPairs(env.OTEL_RESOURCE_ATTRIBUTES);
+  let endpointUrl;
+  try {
+    endpointUrl = new URL(env[MEASURED_ENDPOINT]);
+  } catch (_) {
+    write("failed");
+    return;
+  }
+  if (
+    !apiKey ||
+    !secretKey ||
+    !pairs ||
+    !HEADER_VALUE.test(apiKey) ||
+    !HEADER_VALUE.test(secretKey) ||
+    !(endpointUrl.protocol in DEFAULT_PORTS) ||
+    !endpointUrl.hostname
+  ) {
+    write("failed");
+    return;
+  }
+
+  const callFile = env[CALL_FILE] || "";
+  const extraModelHosts = new Set(
+    String(env[MODEL_HOSTS_ENV] || "")
+      .split(",")
+      .map(normalHost)
+      .filter(Boolean),
+  );
+  const exportHost = normalHost(endpointUrl.hostname);
+  const exportPath = routeOf(endpointUrl.pathname);
+  const resourceAttributes = [...pairs].map(([key, value]) => stringAttribute(key, value));
+
+  // Capture raw http/https request functions before our wire check wraps them.
+  const rawHttpRequest = http.request;
+  const rawHttpsRequest = https.request;
+
+  const state = {
+    partial: false,
+    watching: false,
+  };
+  const flaggedCalls = new Set();
+  const attemptedSdks = new Set();
+  const flaggedUnseenSdks = new Set();
+  const sdkSpanDepth = new AsyncLocalStorage();
+  const undiciOrigins = new WeakMap();
+  const pendingByScope = new Map();
+  const inFlight = new Set();
+  const unackedBatches = new Set();
+  let flushTimer = null;
+
+  function isInSdkSpan() {
+    const frame = sdkSpanDepth.getStore();
+    return Boolean(frame && frame.active);
+  }
+
+  function enqueueSpan(scopeName, spanRecord) {
+    let bucket = pendingByScope.get(scopeName);
+    if (!bucket) {
+      bucket = [];
+      pendingByScope.set(scopeName, bucket);
+    }
+    bucket.push(spanRecord);
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flush();
+      }, BATCH_DELAY_MS);
+      flushTimer.unref();
+    }
+  }
+
+  function trackUnackedBatch(batch) {
+    unackedBatches.add(batch);
+    while (unackedBatches.size > MAX_UNACKED_BATCHES) {
+      const oldest = unackedBatches.values().next().value;
+      unackedBatches.delete(oldest);
+    }
+  }
+
+  function flush() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingByScope.size === 0) return Promise.resolve();
+    const scopeSpans = [];
+    for (const [scopeName, spans] of pendingByScope.entries()) {
+      if (spans.length) {
+        scopeSpans.push({ scope: { name: scopeName }, spans });
+      }
+    }
+    pendingByScope.clear();
+    if (!scopeSpans.length) return Promise.resolve();
+
+    const body = Buffer.from(
+      JSON.stringify({
+        resourceSpans: [
+          {
+            resource: { attributes: resourceAttributes },
+            scopeSpans,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const batch = { scopeSpans };
+    trackUnackedBatch(batch);
+    const transport = endpointUrl.protocol === "https:" ? rawHttpsRequest : rawHttpRequest;
+    const reqOpts = {
+      protocol: endpointUrl.protocol,
+      hostname: endpointUrl.hostname,
+      port: endpointUrl.port || DEFAULT_PORTS[endpointUrl.protocol],
+      path: `${endpointUrl.pathname}${endpointUrl.search}`,
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": body.length,
+        [AUTH_HEADERS[0]]: apiKey,
+        [AUTH_HEADERS[1]]: secretKey,
+      },
+      timeout: FLUSH_MS,
+    };
+
+    const p = new Promise((resolve) => {
+      try {
+        const req = transport(reqOpts, (res) => {
+          const code = res.statusCode || 0;
+          // Drop immediately once response headers arrive for 2xx (already acknowledged) and
+          // non-retryable 3xx/4xx responses (resending on exit will not succeed). Keep only
+          // retryable statuses (408/429/5xx) and unanswered requests for exit resend.
+          const retryable = code === 408 || code === 429 || code >= 500;
+          if (!retryable) unackedBatches.delete(batch);
+          res.resume();
+          res.on("end", resolve);
+          res.on("error", resolve);
+        });
+        req.on("error", resolve);
+        req.on("timeout", () => {
+          req.destroy();
+          resolve();
+        });
+        req.end(body);
+      } catch (_) {
+        resolve();
+      }
+    });
+    inFlight.add(p);
+    p.finally(() => inFlight.delete(p));
+    return p;
+  }
+
+  function flushAll(timeoutMs = FLUSH_MS) {
+    const p = Promise.all([flush(), ...inFlight]);
+    return Promise.race([
+      p,
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, timeoutMs);
+        t.unref();
+      }),
+    ]);
+  }
+
+  const SYNC_FLUSH_SCRIPT = [
+    "const fs=require('node:fs'),http=require('node:http'),https=require('node:https');",
+    "const cfg=JSON.parse(fs.readFileSync(0,'utf8'));",
+    "const u=new URL(cfg.url);",
+    "const b=Buffer.from(cfg.body,'utf8');",
+    "const t=u.protocol==='https:'?https:http;",
+    "const r=t.request(u,{method:'POST',headers:cfg.headers,timeout:cfg.timeout},(res)=>{res.resume();});",
+    "r.on('error',()=>{});r.on('timeout',()=>{r.destroy();});r.end(b);",
+  ].join("");
+
+  function flushSync() {
+    if (pendingByScope.size === 0 && unackedBatches.size === 0) return;
+    const scopeSpans = [];
+    for (const batch of unackedBatches) {
+      for (const entry of batch.scopeSpans) {
+        scopeSpans.push(entry);
+      }
+    }
+    unackedBatches.clear();
+    for (const [scopeName, spans] of pendingByScope.entries()) {
+      if (spans.length) {
+        scopeSpans.push({ scope: { name: scopeName }, spans });
+      }
+    }
+    pendingByScope.clear();
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!scopeSpans.length) return;
+    const payload = JSON.stringify({
+      resourceSpans: [
+        {
+          resource: { attributes: resourceAttributes },
+          scopeSpans,
+        },
+      ],
+    });
+    const headers = {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(payload, "utf8")),
+      [AUTH_HEADERS[0]]: apiKey,
+      [AUTH_HEADERS[1]]: secretKey,
+    };
+    try {
+      childProcess.spawnSync(process.execPath, ["-e", SYNC_FLUSH_SCRIPT], {
+        input: JSON.stringify({
+          url: endpointUrl.toString(),
+          body: payload,
+          headers,
+          timeout: FLUSH_MS,
+        }),
+        timeout: FLUSH_MS + 1000,
+        env: { ...process.env, NODE_OPTIONS: "" },
+      });
+    } catch (_) {
+      // Best-effort exit flush.
+    }
+  }
+
+  // Private TracerProvider for measurement mode. Wire suppression for instrumented SDK calls is
+  // driven by wrapInstrumentedMethods (AsyncLocalStorage around patched SDK methods) because
+  // traceAI's FITracer invokes startSpan directly rather than startActiveSpan; startActiveSpan
+  // also enters sdkSpanDepth in case an instrumentor uses it.
+  function createProvider() {
+    return {
+      getTracer(scopeName) {
+        const name = String(scopeName || MEASURE_SCOPE);
+        const tracer = {
+          startSpan(spanName, options) {
+            const traceId = crypto.randomBytes(16).toString("hex");
+            const spanId = crypto.randomBytes(8).toString("hex");
+            const startTimeUnixNano = nowUnixNanoString();
+            const attrs = Object.assign({}, options && options.attributes);
+            const callId = readCurrentCall(callFile);
+            if (callId) attrs[CALL_KEY] = callId;
+            if (state.partial) attrs[STATE_KEY] = PARTIAL;
+            let statusCode = 0;
+            let ended = false;
+            let resolvedName = String(spanName || "span");
+            let activeFrame = null;
+            const span = {
+              spanContext() {
+                return { traceId, spanId, traceFlags: 1 };
+              },
+              setAttribute(key, value) {
+                if (!ended) attrs[key] = value;
+                return span;
+              },
+              setAttributes(values) {
+                if (!ended && values && typeof values === "object") {
+                  Object.assign(attrs, values);
+                }
+                return span;
+              },
+              addEvent() {
+                // Events may contain prompts, replies or stack traces; never exported.
+                return span;
+              },
+              recordException() {
+                // Exception messages and stack traces stay inside the process.
+                return span;
+              },
+              setStatus(status) {
+                if (!ended && status && typeof status.code === "number") {
+                  statusCode = status.code;
+                }
+                return span;
+              },
+              updateName(nextName) {
+                if (!ended && nextName) resolvedName = String(nextName);
+                return span;
+              },
+              isRecording() {
+                return !ended;
+              },
+              _bindFrame(frame) {
+                activeFrame = frame;
+              },
+              end() {
+                if (ended) return;
+                ended = true;
+                if (activeFrame) activeFrame.active = false;
+                if (state.partial) attrs[STATE_KEY] = PARTIAL;
+                enqueueSpan(name, {
+                  traceId,
+                  spanId,
+                  name: resolvedName,
+                  kind:
+                    options && typeof options.kind === "number"
+                      ? options.kind + 1
+                      : 1,
+                  startTimeUnixNano,
+                  endTimeUnixNano: nowUnixNanoString(),
+                  attributes: sanitizeMeasureAttributes(attrs),
+                  events: [],
+                  status: { code: statusCode },
+                });
+              },
+            };
+            return span;
+          },
+          startActiveSpan(spanName, optionsOrFn, ctxOrFn, maybeFn) {
+            let options = {};
+            let fn = optionsOrFn;
+            if (typeof optionsOrFn !== "function") {
+              options = optionsOrFn || {};
+              fn = typeof ctxOrFn === "function" ? ctxOrFn : maybeFn;
+            }
+            const span = tracer.startSpan(spanName, options);
+            if (typeof fn !== "function") return span;
+            const prev = sdkSpanDepth.getStore();
+            const frame = { active: true, depth: (prev ? prev.depth : 0) + 1 };
+            span._bindFrame(frame);
+            return sdkSpanDepth.run(frame, () => fn(span));
+          },
+        };
+        return tracer;
+      },
+      forceFlush() {
+        return flushAll();
+      },
+      shutdown() {
+        return flushAll();
+      },
+    };
+  }
+
+  const privateProvider = createProvider();
+
+  function safeGet(obj, key) {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
+    try {
+      return obj[key];
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  function extraSdkRoots(sdkName, exported) {
+    const roots = [{ obj: exported, isProto: false }];
+    if (!exported || (typeof exported !== "object" && typeof exported !== "function")) {
+      return roots;
+    }
+    if (sdkName === "@anthropic-ai/sdk") {
+      const Ctor =
+        safeGet(exported, "Anthropic") ||
+        safeGet(exported, "default") ||
+        (typeof exported === "function" ? exported : null);
+      const hasStaticMessages = Boolean(
+        (Ctor && safeGet(Ctor, "Messages")) || safeGet(exported, "Messages"),
+      );
+      if (typeof Ctor === "function" && !hasStaticMessages) {
+        try {
+          const probe = new Ctor({ apiKey: "alk-measure-probe" });
+          for (const res of [
+            probe && probe.messages,
+            probe && probe.beta && probe.beta.messages,
+          ]) {
+            if (res && typeof res === "object") {
+              const proto = Object.getPrototypeOf(res);
+              if (proto && proto !== Object.prototype) roots.push({ obj: proto, isProto: true });
+            }
+          }
+        } catch (_) {
+          // Ignore if constructor cannot be probed.
+        }
+      }
+    } else if (sdkName === "openai") {
+      const Ctor =
+        safeGet(exported, "OpenAI") ||
+        safeGet(exported, "default") ||
+        (typeof exported === "function" ? exported : null);
+      const hasStaticChat = Boolean(
+        (Ctor && safeGet(Ctor, "Chat")) || safeGet(exported, "Chat"),
+      );
+      if (typeof Ctor === "function" && !hasStaticChat) {
+        try {
+          const probe = new Ctor({ apiKey: "alk-measure-probe" });
+          for (const res of [
+            probe && probe.chat && probe.chat.completions,
+            probe && probe.embeddings,
+            probe && probe.responses,
+            probe && probe.beta && probe.beta.chat && probe.beta.chat.completions,
+          ]) {
+            if (res && typeof res === "object") {
+              const proto = Object.getPrototypeOf(res);
+              if (proto && proto !== Object.prototype) roots.push({ obj: proto, isProto: true });
+            }
+          }
+        } catch (_) {
+          // Ignore if constructor cannot be probed.
+        }
+      }
+    }
+    return roots;
+  }
+
+  function visitSdkObjects(roots, callback) {
+    const seen = new Set();
+    const queue = Array.isArray(roots)
+      ? roots.map((entry) => ({ obj: entry.obj, depth: 0, isProto: Boolean(entry.isProto) }))
+      : [{ obj: roots, depth: 0, isProto: false }];
+    while (queue.length > 0) {
+      const { obj, depth, isProto } = queue.shift();
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) continue;
+      if (seen.has(obj)) continue;
+      seen.add(obj);
+      callback(obj);
+      if (depth >= 7) continue;
+      if (typeof obj === "function" && obj.prototype && typeof obj.prototype === "object") {
+        queue.push({ obj: obj.prototype, depth: depth + 1, isProto: true });
+      }
+      for (const key of Object.getOwnPropertyNames(obj)) {
+        if (
+          key === "constructor" ||
+          key === "prototype" ||
+          key === "__proto__" ||
+          key === "arguments" ||
+          key === "caller"
+        ) {
+          continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc) continue;
+        let val;
+        if ("value" in desc) {
+          val = desc.value;
+        } else if (!isProto && typeof desc.get === "function") {
+          // Safely read CJS/TS getter re-exports (e.g., module.OpenAI, module.Anthropic, default);
+          // skip getters on class prototypes where `this` is not an instance.
+          try {
+            val = desc.get.call(obj);
+          } catch (_) {
+            continue;
+          }
+        } else {
+          continue;
+        }
+        if (val && (typeof val === "object" || typeof val === "function")) {
+          queue.push({ obj: val, depth: depth + 1, isProto: false });
+        }
+      }
+    }
+  }
+
+  function snapshotCallables(roots) {
+    const snap = new Map();
+    visitSdkObjects(roots, (obj) => {
+      const methods = new Map();
+      for (const key of Object.getOwnPropertyNames(obj)) {
+        if (
+          key === "constructor" ||
+          key === "prototype" ||
+          key === "__proto__" ||
+          key === "arguments" ||
+          key === "caller"
+        ) {
+          continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (desc && "value" in desc && typeof desc.value === "function") {
+          methods.set(key, desc.value);
+        }
+      }
+      if (methods.size > 0) snap.set(obj, methods);
+    });
+    return snap;
+  }
+
+  function wrapInstrumentedMethods(roots, beforeSnap) {
+    const alsWrappers = [];
+    visitSdkObjects(roots, (obj) => {
+      const prevMethods = beforeSnap.get(obj);
+      if (!prevMethods) return;
+      for (const [key, origFn] of prevMethods.entries()) {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || !("value" in desc)) continue;
+        const patchedFn = desc.value;
+        if (
+          typeof patchedFn !== "function" ||
+          patchedFn === origFn ||
+          patchedFn[MEASURE_PATCHED] ||
+          (!desc.writable && !desc.configurable)
+        ) {
+          continue;
+        }
+        // Return patchedFn's result unchanged so SDK Promise subclasses (e.g., APIPromise with
+        // .withResponse(), .asResponse(), ._thenUnwrap()) remain intact. AsyncLocalStorage
+        // already scopes suppression to async continuations started inside the call.
+        const wrapped = function alkSdkContext(...args) {
+          const prev = sdkSpanDepth.getStore();
+          const frame = { active: true, depth: (prev ? prev.depth : 0) + 1 };
+          return sdkSpanDepth.run(frame, () => patchedFn.apply(this, args));
+        };
+        wrapped[MEASURE_PATCHED] = true;
+        try {
+          Object.defineProperty(wrapped, "name", {
+            value: patchedFn.name || key,
+            configurable: true,
+          });
+        } catch (_) {
+          // ignore name assignment failure
+        }
+        try {
+          obj[key] = wrapped;
+          alsWrappers.push({ obj, key, patchedFn, wrapped });
+        } catch (_) {
+          // ignore read-only assignment failure
+        }
+      }
+    });
+    return alsWrappers;
+  }
+
+  function markCurrentCall() {
+    const call = readCurrentCall(callFile);
+    if (!call || flaggedCalls.has(call)) return;
+    flaggedCalls.add(call);
+    const span = privateProvider
+      .getTracer(MEASURE_SCOPE)
+      .startSpan("unmeasured model call", { attributes: { [STATE_KEY]: PARTIAL } });
+    span.end();
+  }
+
+  function markPartial() {
+    state.partial = true;
+    markCurrentCall();
+    if (!state.watching && callFile) {
+      state.watching = true;
+      setInterval(() => {
+        try {
+          markCurrentCall();
+        } catch (_) {
+          // Best-effort call file watcher.
+        }
+      }, WATCH_MS).unref();
+    }
+  }
+
+  const customerInstrumentedSdks = new Set();
+  const activeHookInstances = new Map();
+  let creatingOwnInstrumentor = false;
+
+  function isOwnInstrumentorCall(sdkName, self) {
+    if (creatingOwnInstrumentor) return true;
+    const entry = activeHookInstances.get(sdkName);
+    return Boolean(entry && entry.inst === self);
+  }
+
+  function onCustomerInstrumentor(sdkName) {
+    customerInstrumentedSdks.add(sdkName);
+    const entry = activeHookInstances.get(sdkName);
+    if (entry && !entry.yielded) {
+      entry.yielded = true;
+      for (const w of entry.alsWrappers || []) {
+        try {
+          if (w.obj[w.key] === w.wrapped) {
+            w.obj[w.key] = w.patchedFn;
+          }
+        } catch (_) {
+          // ignore restore failure
+        }
+      }
+      creatingOwnInstrumentor = true;
+      try {
+        if (typeof entry.inst.uninstrument === "function") entry.inst.uninstrument();
+        else if (typeof entry.inst.disable === "function") entry.inst.disable();
+      } catch (_) {
+        // Ignore cleanup failure when yielding to process instrumentation.
+      } finally {
+        creatingOwnInstrumentor = false;
+      }
+      write(`unmeasured ${sdkName}, the agent instruments it itself`);
+      markPartial();
+    }
+  }
+
+  function watchInstrumentorClass(sdkName, InstClass) {
+    if (typeof InstClass !== "function" || !InstClass.prototype) return;
+    for (const methodName of ["enable", "instrument", "manuallyInstrument", "setTracerProvider"]) {
+      const ownDesc = Object.getOwnPropertyDescriptor(InstClass.prototype, methodName);
+      if (ownDesc && ownDesc.value && ownDesc.value[MEASURE_PATCHED]) continue;
+      const original = InstClass.prototype[methodName];
+      if (typeof original !== "function") continue;
+      const wrapped = function (...args) {
+        if (!isOwnInstrumentorCall(sdkName, this)) {
+          onCustomerInstrumentor(sdkName);
+        }
+        return original.apply(this, args);
+      };
+      wrapped[MEASURE_PATCHED] = true;
+      try {
+        InstClass.prototype[methodName] = wrapped;
+      } catch (_) {
+        // ignore non-writable prototype method
+      }
+    }
+  }
+
+  function watchInstrumentorModule(sdkName, instMod) {
+    if (!instMod || (typeof instMod !== "object" && typeof instMod !== "function")) return;
+    const entry = SDK_INSTRUMENTORS[sdkName];
+    if (!entry) return;
+    const [, classNames] = entry;
+    for (const className of classNames) {
+      const OrigCtor = safeGet(instMod, className);
+      if (typeof OrigCtor !== "function") continue;
+      watchInstrumentorClass(sdkName, OrigCtor);
+      if (OrigCtor[MEASURE_PATCHED]) continue;
+      const desc = Object.getOwnPropertyDescriptor(instMod, className);
+      if (desc && "value" in desc && (desc.writable || desc.configurable)) {
+        const ProxiedCtor = new Proxy(OrigCtor, {
+          construct(target, argList, newTarget) {
+            if (!creatingOwnInstrumentor) {
+              onCustomerInstrumentor(sdkName);
+            }
+            return Reflect.construct(target, argList, newTarget);
+          },
+        });
+        ProxiedCtor[MEASURE_PATCHED] = true;
+        try {
+          instMod[className] = ProxiedCtor;
+        } catch (_) {
+          // Prototype method hooks above still catch enable/instrument/manuallyInstrument/setTracerProvider.
+        }
+      }
+    }
+  }
+
+  function loadInstrumentorModule(instPkg, parent) {
+    if (parent) {
+      try {
+        return originalLoad.call(nodeModule, instPkg, parent, false);
+      } catch (_) {
+        // fall through to root resolvers
+      }
+    }
+    const dirs = [process.cwd()];
+    const mainScript = process.argv && process.argv[1] ? String(process.argv[1]).trim() : "";
+    if (mainScript && !mainScript.startsWith("-")) {
+      try {
+        const mainDir = path.dirname(path.resolve(mainScript));
+        if (mainDir && !dirs.includes(mainDir)) dirs.push(mainDir);
+      } catch (_) {
+        // ignore unresolvable argv[1]
+      }
+    }
+    for (const dir of dirs) {
+      try {
+        const req = nodeModule.createRequire(path.join(dir, "__alk_measure_root__.cjs"));
+        return req(instPkg);
+      } catch (_) {
+        continue;
+      }
+    }
+    return originalLoad.call(nodeModule, instPkg, parent || null, false);
+  }
+
+  function instrumentSdk(sdkName, exported, parent) {
+    if (attemptedSdks.has(sdkName)) return;
+    attemptedSdks.add(sdkName);
+    if (customerInstrumentedSdks.has(sdkName)) {
+      write(`unmeasured ${sdkName}, the agent instruments it itself`);
+      markPartial();
+      return;
+    }
+    const [instPkg, classNames] = SDK_INSTRUMENTORS[sdkName];
+    let instMod;
+    try {
+      instMod = loadInstrumentorModule(instPkg, parent);
+    } catch (_) {
+      write(`unmeasured ${sdkName}, its instrumentor is not installed`);
+      markPartial();
+      return;
+    }
+    watchInstrumentorModule(sdkName, instMod);
+    if (customerInstrumentedSdks.has(sdkName)) {
+      write(`unmeasured ${sdkName}, the agent instruments it itself`);
+      markPartial();
+      return;
+    }
+    const InstClass =
+      instMod &&
+      classNames.map((n) => safeGet(instMod, n)).find((ctor) => typeof ctor === "function");
+    if (typeof InstClass !== "function") {
+      write(`unmeasured ${sdkName}, its instrumentor is not installed`);
+      markPartial();
+      return;
+    }
+    let inst = null;
+    creatingOwnInstrumentor = true;
+    try {
+      inst = new InstClass({ traceConfig: HIDDEN_CONTENT });
+    } catch (_) {
+      try {
+        inst = new InstClass();
+      } catch (__) {
+        inst = null;
+      }
+    } finally {
+      creatingOwnInstrumentor = false;
+    }
+    if (!inst) {
+      write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+      markPartial();
+      return;
+    }
+    const roots = extraSdkRoots(sdkName, exported);
+    const beforeSnap = snapshotCallables(roots);
+    let activated = false;
+    creatingOwnInstrumentor = true;
+    try {
+      if (typeof inst.setTracerProvider === "function") {
+        inst.setTracerProvider(privateProvider);
+      }
+      if (typeof inst.manuallyInstrument === "function") {
+        if (typeof inst.enable === "function") inst.enable();
+        inst.manuallyInstrument(exported);
+        activated = typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true;
+      } else if (typeof inst.instrument === "function") {
+        const res = inst.instrument({
+          tracerProvider: privateProvider,
+          traceConfig: HIDDEN_CONTENT,
+          module: exported,
+        });
+        activated =
+          res !== false &&
+          (typeof inst.isInstrumented === "boolean" ? inst.isInstrumented : true) &&
+          (typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true);
+      } else if (typeof inst.enable === "function") {
+        inst.enable();
+        activated = typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true;
+      }
+    } catch (_) {
+      activated = false;
+    } finally {
+      creatingOwnInstrumentor = false;
+    }
+    if (!activated) {
+      write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+      markPartial();
+      return;
+    }
+    const alsWrappers = wrapInstrumentedMethods(roots, beforeSnap);
+    if (alsWrappers.length === 0) {
+      creatingOwnInstrumentor = true;
+      try {
+        if (typeof inst.uninstrument === "function") inst.uninstrument();
+        else if (typeof inst.disable === "function") inst.disable();
+      } catch (_) {
+        // Ignore cleanup failure when nothing was wrapped.
+      } finally {
+        creatingOwnInstrumentor = false;
+      }
+      write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+      markPartial();
+      return;
+    }
+    activeHookInstances.set(sdkName, { inst, alsWrappers, yielded: false });
+  }
+
+  function originOfDispatcher(instance) {
+    if (!instance || typeof instance !== "object") return "";
+    const captured = undiciOrigins.get(instance);
+    if (captured) return captured;
+    if (instance.origin) return String(instance.origin);
+    const symOrigin = instance[Symbol.for("undici.client.origin")];
+    if (symOrigin) return String(symOrigin);
+    try {
+      for (const sym of Object.getOwnPropertySymbols(instance)) {
+        if (sym.description === "url" || sym.description === "origin") {
+          const val = instance[sym];
+          if (val instanceof URL) return val.origin;
+          if (typeof val === "string" && /^https?:\/\//i.test(val)) return val;
+        }
+      }
+    } catch (_) {
+      // ignore symbol inspection errors
+    }
+    return "";
+  }
+
+  function extractUndiciTarget(input, opts, fallbackOrigin) {
+    if (typeof input === "string" || input instanceof URL) {
+      try {
+        const u = new URL(String(input));
+        return { host: u.hostname, path: u.pathname };
+      } catch (_) {
+        // relative path with origin in opts or fallbackOrigin
+      }
+    }
+    if (input && typeof input === "object" && input.url) {
+      try {
+        const u = new URL(String(input.url));
+        return { host: u.hostname, path: u.pathname };
+      } catch (_) {
+        // fall through
+      }
+    }
+    const candidateOpts =
+      input && typeof input === "object" && !(input instanceof URL) ? input : opts || {};
+    const origin =
+      (candidateOpts && candidateOpts.origin) ||
+      (opts && opts.origin) ||
+      fallbackOrigin ||
+      "";
+    const reqPath =
+      (candidateOpts && candidateOpts.path) ||
+      (opts && opts.path) ||
+      (typeof input === "string" ? input : "/");
+    if (origin) {
+      try {
+        const u = new URL(String(origin));
+        return { host: u.hostname, path: String(reqPath || u.pathname || "/") };
+      } catch (_) {
+        // ignore malformed origin
+      }
+    }
+    return null;
+  }
+
+  function patchDispatcherProto(proto) {
+    if (!proto || typeof proto !== "object") return;
+    for (const methodName of ["request", "stream", "pipeline", "dispatch"]) {
+      const orig = proto[methodName];
+      if (typeof orig !== "function" || orig[MEASURE_PATCHED]) continue;
+      const wrapped = function undiciDispatcherCall(opts, ...rest) {
+        try {
+          const target = extractUndiciTarget(opts, rest[0], originOfDispatcher(this));
+          if (target) checkWireTarget(target.host, target.path);
+        } catch (_) {
+          // Leave caller's request untouched.
+        }
+        return orig.call(this, opts, ...rest);
+      };
+      wrapped[MEASURE_PATCHED] = true;
+      try {
+        proto[methodName] = wrapped;
+      } catch (_) {
+        // ignore non-writable prototype method
+      }
+    }
+  }
+
+  function patchUndici(exported) {
+    if (!exported || typeof exported !== "object") return;
+    for (const fnName of ["request", "fetch", "stream", "pipeline"]) {
+      const orig = exported[fnName];
+      if (typeof orig !== "function" || orig[MEASURE_PATCHED]) continue;
+      const wrapped = function undiciTopLevel(input, ...rest) {
+        try {
+          const target = extractUndiciTarget(input, rest[0], "");
+          if (target) checkWireTarget(target.host, target.path);
+        } catch (_) {
+          // Malformed or relative URL is handled by undici itself.
+        }
+        return orig.call(this, input, ...rest);
+      };
+      wrapped[MEASURE_PATCHED] = true;
+      try {
+        exported[fnName] = wrapped;
+      } catch (_) {
+        // ignore frozen ESM namespace
+      }
+    }
+    if (exported.Dispatcher && exported.Dispatcher.prototype) {
+      patchDispatcherProto(exported.Dispatcher.prototype);
+    }
+    for (const clsName of ["Client", "Pool", "Agent", "BalancedPool"]) {
+      const OrigCtor = exported[clsName];
+      if (typeof OrigCtor !== "function") continue;
+      if (OrigCtor.prototype) {
+        patchDispatcherProto(OrigCtor.prototype);
+      }
+      if ((clsName === "Client" || clsName === "Pool") && !OrigCtor[MEASURE_PATCHED]) {
+        const wrappedCtor = new Proxy(OrigCtor, {
+          construct(target, argList, newTarget) {
+            const instance = Reflect.construct(target, argList, newTarget);
+            if (argList && argList.length > 0 && argList[0] != null) {
+              undiciOrigins.set(instance, String(argList[0]));
+            }
+            return instance;
+          },
+        });
+        wrappedCtor[MEASURE_PATCHED] = true;
+        try {
+          exported[clsName] = wrappedCtor;
+        } catch (_) {
+          // ignore frozen ESM namespace
+        }
+      }
+    }
+  }
+
+  // --- ESM loader bridge & Module._load hook for SDK instrumentors and unseen SDKs --------
+
+  globalThis[ESM_BRIDGE_KEY] = {
+    onSdk(sdkName, nsObj) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, sdkName)) {
+          instrumentSdk(sdkName, nsObj, null);
+        }
+      } catch (_) {
+        write("failed");
+      }
+    },
+    onInstrumentor(instPkg, nsObj) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, instPkg)) {
+          watchInstrumentorModule(INSTRUMENTOR_TO_SDK[instPkg], nsObj);
+        }
+      } catch (_) {
+        write("failed");
+      }
+    },
+    onUndici(nsObj) {
+      try {
+        patchUndici(nsObj);
+      } catch (_) {
+        write("failed");
+      }
+    },
+    onUnseen(pkgName) {
+      try {
+        if (pkgName && UNSEEN_SDKS.has(pkgName) && !flaggedUnseenSdks.has(pkgName)) {
+          flaggedUnseenSdks.add(pkgName);
+          write(`unmeasured ${pkgName}, no instrumentor covers it`);
+          markPartial();
+        }
+      } catch (_) {
+        write("failed");
+      }
+    },
+  };
+
+  if (typeof nodeModule.register === "function") {
+    const sdkNamesJson = JSON.stringify(Object.keys(SDK_INSTRUMENTORS));
+    const instNamesJson = JSON.stringify(Object.keys(INSTRUMENTOR_TO_SDK));
+    const unseenNamesJson = JSON.stringify([...UNSEEN_SDKS]);
+    const esmLoaderSource = [
+      `const SDK_NAMES = new Set(${sdkNamesJson});`,
+      `const INST_NAMES = new Set(${instNamesJson});`,
+      `const UNSEEN_NAMES = new Set(${unseenNamesJson});`,
+      "function pkgOf(spec) {",
+      "  if (typeof spec !== 'string' || !spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || spec.startsWith('file:')) return null;",
+      "  const parts = spec.split('/');",
+      "  return spec.startsWith('@') ? (parts.length >= 2 ? parts[0] + '/' + parts[1] : null) : parts[0];",
+      "}",
+      "export async function resolve(specifier, context, nextResolve) {",
+      "  if (typeof specifier === 'string' && specifier.includes('__alk_esm_raw__=1')) {",
+      "    return nextResolve(specifier, context);",
+      "  }",
+      "  const resolved = await nextResolve(specifier, context);",
+      "  if (!resolved || !resolved.url || !resolved.url.startsWith('file:')) return resolved;",
+      "  if (resolved.format === 'commonjs') return resolved;",
+      "  if (SDK_NAMES.has(specifier)) {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_sdk__=' + encodeURIComponent(specifier), shortCircuit: true };",
+      "  }",
+      "  const pkg = pkgOf(specifier);",
+      "  if (pkg && INST_NAMES.has(pkg)) {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_inst__=' + encodeURIComponent(pkg), shortCircuit: true };",
+      "  }",
+      "  if (pkg === 'undici' && specifier === 'undici') {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_undici__=1', shortCircuit: true };",
+      "  }",
+      "  if (pkg && UNSEEN_NAMES.has(pkg)) {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_unseen__=' + encodeURIComponent(pkg), shortCircuit: true };",
+      "  }",
+      "  return resolved;",
+      "}",
+      "export async function load(url, context, nextLoad) {",
+      "  if (typeof url !== 'string' || !url.includes('__alk_esm_')) {",
+      "    return nextLoad(url, context);",
+      "  }",
+      "  const parsed = new URL(url);",
+      "  if (parsed.searchParams.has('__alk_esm_raw__')) {",
+      "    parsed.searchParams.delete('__alk_esm_raw__');",
+      "    return nextLoad(parsed.href, context);",
+      "  }",
+      "  const sdkName = parsed.searchParams.get('__alk_esm_sdk__');",
+      "  const instPkg = parsed.searchParams.get('__alk_esm_inst__');",
+      "  const unseenPkg = parsed.searchParams.get('__alk_esm_unseen__');",
+      "  const isUndici = parsed.searchParams.has('__alk_esm_undici__');",
+      "  if (!sdkName && !instPkg && !unseenPkg && !isUndici) {",
+      "    return nextLoad(url, context);",
+      "  }",
+      "  parsed.searchParams.delete('__alk_esm_sdk__');",
+      "  parsed.searchParams.delete('__alk_esm_inst__');",
+      "  parsed.searchParams.delete('__alk_esm_unseen__');",
+      "  parsed.searchParams.delete('__alk_esm_undici__');",
+      "  const cleanUrl = parsed.href;",
+      "  const loaded = await nextLoad(cleanUrl, context);",
+      "  if (!loaded || loaded.format !== 'module') {",
+      "    return loaded;",
+      "  }",
+      "  const rawText = typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source || '').toString('utf8');",
+      "  if (unseenPkg) {",
+      "    const prefix = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onUnseen(' + JSON.stringify(unseenPkg) + ');\\n';",
+      "    return { format: 'module', source: prefix + rawText, shortCircuit: true };",
+      "  }",
+      "  const rawUrl = cleanUrl + (cleanUrl.includes('?') ? '&' : '?') + '__alk_esm_raw__=1';",
+      "  const hasDefault = /\\bexport\\s+default\\b|\\bexport\\s*\\{[^}]*\\b(?:as\\s+)?default\\b/.test(rawText);",
+      "  let hookCall;",
+      "  if (sdkName) {",
+      "    hookCall = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onSdk(' + JSON.stringify(sdkName) + ', Object.assign({}, __alk_ns));';",
+      "  } else if (instPkg) {",
+      "    hookCall = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onInstrumentor(' + JSON.stringify(instPkg) + ', __alk_ns);';",
+      "  } else {",
+      "    hookCall = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onUndici(__alk_ns);';",
+      "  }",
+      "  const lines = [",
+      "    'import * as __alk_ns from ' + JSON.stringify(rawUrl) + ';',",
+      "    hookCall,",
+      "    'export * from ' + JSON.stringify(rawUrl) + ';',",
+      "  ];",
+      "  if (hasDefault) lines.push('export default __alk_ns.default;');",
+      "  return { format: 'module', source: lines.join('\\n') + '\\n', shortCircuit: true };",
+      "}",
+    ].join("\n");
+    try {
+      nodeModule.register(
+        `data:text/javascript;base64,${Buffer.from(esmLoaderSource, "utf8").toString("base64")}`,
+        nodeUrl.pathToFileURL(__filename),
+      );
+    } catch (_) {
+      // Older Node versions without ESM register() stay on CommonJS hooking.
+    }
+  }
+
+  const originalLoad = nodeModule._load;
+  if (typeof originalLoad === "function" && !originalLoad[MEASURE_PATCHED]) {
+    const wrappedLoad = function _load(request, parent, isMain) {
+      const exported = originalLoad.call(this, request, parent, isMain);
+      try {
+        if (typeof request === "string") {
+          if (Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, request)) {
+            instrumentSdk(request, exported, parent);
+          } else if (Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, request)) {
+            watchInstrumentorModule(INSTRUMENTOR_TO_SDK[request], exported);
+          } else {
+            const pkg = packageNameOf(request);
+            if (pkg === "undici") {
+              patchUndici(exported);
+            } else if (pkg && Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, pkg)) {
+              watchInstrumentorModule(INSTRUMENTOR_TO_SDK[pkg], exported);
+            } else if (pkg && UNSEEN_SDKS.has(pkg) && !flaggedUnseenSdks.has(pkg)) {
+              flaggedUnseenSdks.add(pkg);
+              write(`unmeasured ${pkg}, no instrumentor covers it`);
+              markPartial();
+            } else if (path.isAbsolute(request)) {
+              // Node's ESM commonjs translator invokes Module._load with the resolved absolute
+              // filename (e.g., for CJS-only `undici`, CJS SDKs, or CJS instrumentors).
+              const info = resolvedPackageInfo(request);
+              if (info) {
+                if (info.pkgName === "undici") {
+                  patchUndici(exported);
+                } else if (
+                  Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, info.pkgName)
+                ) {
+                  watchInstrumentorModule(INSTRUMENTOR_TO_SDK[info.pkgName], exported);
+                } else if (
+                  UNSEEN_SDKS.has(info.pkgName) &&
+                  !flaggedUnseenSdks.has(info.pkgName)
+                ) {
+                  flaggedUnseenSdks.add(info.pkgName);
+                  write(`unmeasured ${info.pkgName}, no instrumentor covers it`);
+                  markPartial();
+                } else if (
+                  Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, info.pkgName) &&
+                  isPackageMainFile(request, info)
+                ) {
+                  instrumentSdk(info.pkgName, exported, parent);
+                }
+              }
+            } else if (parent && typeof parent.filename === "string") {
+              const parentInfo = resolvedPackageInfo(parent.filename);
+              if (
+                parentInfo &&
+                Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, parentInfo.pkgName)
+              ) {
+                watchInstrumentorModule(INSTRUMENTOR_TO_SDK[parentInfo.pkgName], exported);
+              }
+            }
+          }
+        }
+      } catch (_) {
+        write("failed");
+      }
+      return exported;
+    };
+    wrappedLoad[MEASURE_PATCHED] = true;
+    nodeModule._load = wrappedLoad;
+  }
+
+  // --- Wire check: fetch, http.request, https.request, undici ------------------------------
+
+  function checkWireTarget(host, path) {
+    try {
+      const h = normalHost(host);
+      const p = routeOf(path);
+      if (
+        isModelHost(h, extraModelHosts) &&
+        !(h === exportHost && p === exportPath) &&
+        !isInSdkSpan()
+      ) {
+        markPartial();
+      }
+    } catch (_) {
+      write("failed");
+    }
+  }
+
+  const originalFetch = globalThis.fetch;
+  if (typeof originalFetch === "function" && !originalFetch[MEASURE_PATCHED]) {
+    const wrappedFetch = function fetch(input, init) {
+      try {
+        const url = new URL(
+          typeof input === "string" || input instanceof URL ? String(input) : input.url,
+        );
+        checkWireTarget(url.hostname, url.pathname);
+      } catch (_) {
+        // Malformed or relative URL is handled by fetch itself.
+      }
+      return originalFetch.call(this, input, init);
+    };
+    wrappedFetch[MEASURE_PATCHED] = true;
+    globalThis.fetch = wrappedFetch;
+  }
+
+  function patchMeasureRequest(mod) {
+    const original = mod.request;
+    if (typeof original !== "function" || original[MEASURE_PATCHED]) return;
+    const wrapped = function request(...args) {
+      try {
+        let url = null;
+        let index = 0;
+        if (typeof args[0] === "string" || args[0] instanceof URL) {
+          url = new URL(String(args[0]));
+          index = 1;
+        }
+        const opts = args[index] && typeof args[index] === "object" ? args[index] : {};
+        const target = url ? { ...nodeUrl.urlToHttpOptions(url), ...opts } : opts;
+        const host = target.hostname || target.host || "";
+        const path = target.path || "/";
+        checkWireTarget(host, path);
+      } catch (_) {
+        // Leave caller's request untouched.
+      }
+      return original.apply(this, args);
+    };
+    wrapped[MEASURE_PATCHED] = true;
+    mod.request = wrapped;
+  }
+
+  patchMeasureRequest(http);
+  patchMeasureRequest(https);
+  nodeModule.syncBuiltinESMExports();
+
+  // --- Flush before exit and SIGTERM -------------------------------------------------------
+
+  process.on("beforeExit", () => {
+    if (pendingByScope.size > 0) {
+      flush();
+    }
+  });
+
+  process.on("exit", () => {
+    if (pendingByScope.size > 0 || unackedBatches.size > 0) {
+      flushSync();
+    }
+  });
+
+  const onSigterm = () => {
+    const others = process.listeners("SIGTERM").filter((fn) => fn !== onSigterm);
+    flushAll(FLUSH_MS).finally(() => {
+      if (others.length === 0) {
+        process.removeListener("SIGTERM", onSigterm);
+        try {
+          process.kill(process.pid, "SIGTERM");
+        } catch (_) {
+          process.exit(143);
+        }
+      }
+    });
+  };
+  process.on("SIGTERM", onSigterm);
+}
+
 function install() {
   const env = process.env;
-  if (env[MEASURE]) return;
+  if (env[MEASURE]) {
+    if (env[MEASURE] === "traceai" && env[MEASURED_ENDPOINT]) {
+      installMeasure(env);
+    }
+    return;
+  }
   const apiKey = env[INGEST_API_KEY];
   const secretKey = env[INGEST_SECRET_KEY];
   const collector = destinations(env[TRACES_ENDPOINT]);
