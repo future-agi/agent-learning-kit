@@ -16012,37 +16012,35 @@ def test_reset_sync_plumbs_kept_handle_offsets_to_poll_runtime_health(
         endpoints={},
     )
 
-    mgr = pr.ProcessRuntimeManager.__new__(pr.ProcessRuntimeManager)
+    mgr = pr.ProcessRuntimeProvider.__new__(pr.ProcessRuntimeProvider)
     mgr._manifest = manifest
     mgr._context = SimpleNamespace(
         egress_proxies={},
-        seed_states={},
-        store_paths={},
+        site_keys={},
+        prober=None,
+        browsers={},
+        desktops={},
     )
     mgr._build_output = SimpleNamespace(bundle_digest="abc1234")
+    mgr._job_shared_handles = {}
     mgr._world_handles = {
         0: {"tools-api": spawned_tools, "agent": spawned_agent},
     }
-    mgr._world_runtimes = {0: runtime}
-    mgr._world_lock = __import__("threading").Lock()
-    mgr._runtime_locks = {}
+    mgr._runtimes = {0: runtime}
+    mgr._provider_receipts = {}
 
     captured: dict[str, Any] = {}
 
     def _fake_reset_world(
         _manifest,
+        _world_index: int,
         *,
-        world_index: int,
-        context: Any,
         existing_handles: Any,
-        in_place: bool = False,
+        keep_processes: bool = False,
         **_kwargs: Any,
     ):
-        captured["in_place"] = in_place
-        return pr.WorldSpawnResult(
-            handles=dict(existing_handles),
-            endpoints=runtime.endpoints,
-        )
+        captured["keep_processes"] = keep_processes
+        return dict(existing_handles), True
 
     def _fake_poll_health(
         _manifest,
@@ -16055,11 +16053,18 @@ def test_reset_sync_plumbs_kept_handle_offsets_to_poll_runtime_health(
         return True
 
     monkeypatch.setattr(pr, "reset_world", _fake_reset_world)
+    monkeypatch.setattr(pr, "reset_world_surface", lambda *_a, **_k: None)
     monkeypatch.setattr(pr, "_poll_runtime_health", _fake_poll_health)
-    monkeypatch.setattr(mgr, "_surface_for_world", lambda _w: (None, None))
-    monkeypatch.setattr(mgr, "_agent_control_handle", lambda _h: live_agent)
+    monkeypatch.setattr(
+        mgr, "_ensure_job_shared_handles_alive", lambda **_k: None
+    )
+    monkeypatch.setattr(mgr, "_agent_log_path_for", lambda _w, _h: None)
+    monkeypatch.setattr(mgr, "_control_handle_for", lambda _w: live_agent)
+    monkeypatch.setattr(mgr, "_provider_spec", lambda: None)
+    monkeypatch.setattr(mgr, "_provider_import_spec", lambda: None)
 
     mgr._reset_sync(runtime, keep_processes=True)
-    assert captured["in_place"] is True
+    assert captured["keep_processes"] is True
     assert captured["output_offsets"]["tools-api"] == (kept_tools, len(stale_line))
     assert captured["output_offsets"]["agent"] == (live_agent, 0)
+    assert runtime.state is pr.RuntimeState.READY
