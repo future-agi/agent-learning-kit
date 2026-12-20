@@ -236,6 +236,69 @@ def _write_fake_openai_and_traceai(node_modules: Path) -> None:
     )
 
 
+def _write_fake_anthropic_and_traceai(
+    node_modules: Path, *, scope_name: str = "@traceai/instrumentation-anthropic"
+) -> None:
+    anth_dir = node_modules / "@anthropic-ai" / "sdk"
+    anth_dir.mkdir(parents=True, exist_ok=True)
+    (anth_dir / "package.json").write_text('{"name":"@anthropic-ai/sdk","main":"index.js"}')
+    (anth_dir / "index.js").write_text(
+        "class Anthropic {\n"
+        "  constructor(opts) { this.baseURL = opts && opts.baseURL; }\n"
+        "  async complete() {\n"
+        "    if (this.baseURL) {\n"
+        "      await fetch(this.baseURL + '/v1/messages', {\n"
+        "        method: 'POST', body: '{}'\n"
+        "      });\n"
+        "    }\n"
+        "    return { model: 'claude-3-5-sonnet', usage: { in: 15, out: 9 } };\n"
+        "  }\n"
+        "}\n"
+        "module.exports = { Anthropic };\n",
+        encoding="utf-8",
+    )
+    inst_dir = node_modules / "@traceai" / "anthropic"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    (inst_dir / "package.json").write_text(
+        '{"name":"@traceai/anthropic","main":"index.js"}'
+    )
+    (inst_dir / "index.js").write_text(
+        "class AnthropicInstrumentation {\n"
+        "  constructor(opts) { this.opts = opts; this.enabled = false; this.provider = null; }\n"
+        "  setTracerProvider(provider) { this.provider = provider; }\n"
+        "  enable() { this.enabled = true; }\n"
+        "  disable() {\n"
+        "    this.enabled = false;\n"
+        "    if (this._orig) this._cls.prototype.complete = this._orig;\n"
+        "  }\n"
+        "  isEnabled() { return this.enabled; }\n"
+        "  manuallyInstrument(mod) {\n"
+        "    this._cls = mod.Anthropic;\n"
+        "    this._orig = mod.Anthropic.prototype.complete;\n"
+        "    const self = this;\n"
+        "    mod.Anthropic.prototype.complete = async function (...args) {\n"
+        f"      const tracer = self.provider.getTracer({scope_name!r});\n"
+        "      const span = tracer.startSpan('anthropic.messages', { kind: 2 });\n"
+        "      span.setAttributes({\n"
+        "        'llm.model_name': 'claude-3-5-sonnet',\n"
+        "        'gen_ai.usage.input_tokens': 15,\n"
+        "        'gen_ai.usage.output_tokens': 9,\n"
+        "        'fi.span.kind': 'LLM',\n"
+        "        'input.value': 'secret anthropic prompt',\n"
+        "      });\n"
+        "      try {\n"
+        "        return await self._orig.apply(this, args);\n"
+        "      } finally {\n"
+        "        span.end();\n"
+        "      }\n"
+        "    };\n"
+        "  }\n"
+        "}\n"
+        "module.exports = { AnthropicInstrumentation };\n",
+        encoding="utf-8",
+    )
+
+
 def test_node_measure_untraced_agent_exports_only_model_tokens_timing_and_call_id(
     tmp_path: Path,
 ) -> None:
@@ -464,3 +527,537 @@ def test_node_measure_uncovered_sdk_and_raw_model_host_mark_call_partial(
             measure_server.server_close()
             model_server.shutdown()
             model_server.server_close()
+
+
+def test_node_measure_anthropic_real_scope_and_arbitrary_sdk_scope_not_marked_partial(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    for label, scope_name in [
+        ("real_anthropic", "@traceai/instrumentation-anthropic"),
+        ("arbitrary_sdk_scope", "@traceai/custom-unlisted-scope"),
+    ]:
+        case_dir = tmp_path / label
+        node_modules = case_dir / "node_modules"
+        _write_fake_openai_and_traceai(node_modules)
+        _write_fake_anthropic_and_traceai(node_modules, scope_name=scope_name)
+        call_file = case_dir / "simulation_call_execution_id"
+        call_file.write_text(f"call-{label}\n", encoding="utf-8")
+        server, received = _start_json_collector()
+        model_server, _model_received = _start_json_collector()
+        try:
+            port = server.server_address[1]
+            model_port = model_server.server_address[1]
+            script = (
+                "const { Anthropic } = require('@anthropic-ai/sdk');\n"
+                "const { OpenAI } = require('openai');\n"
+                "(async () => {\n"
+                f"  await new Anthropic({{ baseURL: 'http://127.0.0.1:{model_port}' }}).complete();\n"
+                f"  await new OpenAI({{ baseURL: 'http://127.0.0.1:{model_port}' }}).complete();\n"
+                "  process.exit(0);\n"
+                "})();\n"
+            )
+            result = subprocess.run(
+                [_NODE, "-e", script],
+                cwd=case_dir,
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "NODE_PATH": str(node_modules),
+                    "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                    "FI_SIMULATION_INSTRUMENT": "traceai",
+                    "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port}/v1/traces",
+                    "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                    "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                    "FI_SIMULATION_MODEL_HOSTS": "127.0.0.1",
+                    "OTEL_RESOURCE_ATTRIBUTES": (
+                        "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                    ),
+                    "FI_SIMULATION_CALL_FILE": str(call_file),
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            all_spans = [
+                span
+                for _hdrs, payload in received
+                for rs in payload["resourceSpans"]
+                for ss in rs["scopeSpans"]
+                for span in ss["spans"]
+            ]
+            assert len(all_spans) == 2
+            models = set()
+            for span in all_spans:
+                attrs = _attr_map(span["attributes"])
+                models.add(attrs["llm.model_name"])
+                assert attrs["fi.simulator.call_execution_id"] == f"call-{label}"
+                assert "fi.simulation.instrumentation" not in attrs
+                assert "input.value" not in attrs
+            assert models == {"claude-3-5-sonnet", "gpt-4o-mini"}
+        finally:
+            server.shutdown()
+            server.server_close()
+            model_server.shutdown()
+            model_server.server_close()
+
+
+def test_node_measure_concurrent_raw_fetch_and_unended_stream_still_mark_partial(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    node_modules = tmp_path / "node_modules"
+    _write_fake_openai_and_traceai(node_modules)
+    # Add slow complete + abandoned stream helper onto fake openai & instrumentor.
+    (node_modules / "openai" / "index.js").write_text(
+        "class OpenAI {\n"
+        "  constructor(opts) { this.baseURL = opts && opts.baseURL; }\n"
+        "  async complete() {\n"
+        "    await new Promise((r) => setTimeout(r, 80));\n"
+        "    if (this.baseURL) {\n"
+        "      await fetch(this.baseURL + '/v1/chat/completions', {\n"
+        "        method: 'POST', body: '{}'\n"
+        "      });\n"
+        "    }\n"
+        "    return { model: 'gpt-4o-mini' };\n"
+        "  }\n"
+        "  async openAbandonedStream() {\n"
+        "    if (this.baseURL) {\n"
+        "      await fetch(this.baseURL + '/v1/chat/completions', {\n"
+        "        method: 'POST', body: '{}'\n"
+        "      });\n"
+        "    }\n"
+        "    return { stream: true };\n"
+        "  }\n"
+        "}\n"
+        "module.exports = { OpenAI };\n",
+        encoding="utf-8",
+    )
+    (node_modules / "@traceai" / "openai" / "index.js").write_text(
+        "class OpenAIInstrumentation {\n"
+        "  constructor() { this.enabled = false; this.provider = null; }\n"
+        "  setTracerProvider(provider) { this.provider = provider; }\n"
+        "  enable() { this.enabled = true; }\n"
+        "  isEnabled() { return this.enabled; }\n"
+        "  manuallyInstrument(mod) {\n"
+        "    const origComplete = mod.OpenAI.prototype.complete;\n"
+        "    const origStream = mod.OpenAI.prototype.openAbandonedStream;\n"
+        "    const self = this;\n"
+        "    mod.OpenAI.prototype.complete = async function (...args) {\n"
+        "      const span = self.provider.getTracer('@traceai/fi-instrumentation-openai')\n"
+        "        .startSpan('openai.chat', { kind: 2 });\n"
+        "      span.setAttribute('llm.model_name', 'gpt-4o-mini');\n"
+        "      try { return await origComplete.apply(this, args); } finally { span.end(); }\n"
+        "    };\n"
+        "    mod.OpenAI.prototype.openAbandonedStream = async function (...args) {\n"
+        "      // Intentionally never ends span (simulates uniterated stream).\n"
+        "      self.provider.getTracer('@traceai/fi-instrumentation-openai')\n"
+        "        .startSpan('openai.stream', { kind: 2 });\n"
+        "      return await origStream.apply(this, args);\n"
+        "    };\n"
+        "  }\n"
+        "}\n"
+        "module.exports = { OpenAIInstrumentation };\n",
+        encoding="utf-8",
+    )
+
+    for label, call_id, body_js in [
+        (
+            "concurrent_raw_fetch",
+            "call-concurrent-1",
+            "  const client = new OpenAI({ baseURL: MODEL_URL });\n"
+            "  await Promise.all([\n"
+            "    client.complete(),\n"
+            "    (async () => {\n"
+            "      await new Promise((r) => setTimeout(r, 20));\n"
+            "      await fetch(MODEL_URL + '/v1/raw', { method: 'POST', body: '{}' });\n"
+            "    })(),\n"
+            "  ]);\n",
+        ),
+        (
+            "abandoned_stream",
+            "call-abandoned-1",
+            "  const client = new OpenAI({ baseURL: MODEL_URL });\n"
+            "  await client.openAbandonedStream();\n"
+            "  await fetch(MODEL_URL + '/v1/raw-after-stream', { method: 'POST', body: '{}' });\n",
+        ),
+    ]:
+        call_file = tmp_path / f"call_{label}"
+        call_file.write_text(f"{call_id}\n", encoding="utf-8")
+        server, received = _start_json_collector()
+        model_server, _model_received = _start_json_collector()
+        try:
+            port = server.server_address[1]
+            model_port = model_server.server_address[1]
+            script = (
+                "const { OpenAI } = require('openai');\n"
+                f"const MODEL_URL = 'http://127.0.0.1:{model_port}';\n"
+                "(async () => {\n"
+                f"{body_js}"
+                "  process.exit(0);\n"
+                "})();\n"
+            )
+            result = subprocess.run(
+                [_NODE, "-e", script],
+                cwd=tmp_path,
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "NODE_PATH": str(node_modules),
+                    "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                    "FI_SIMULATION_INSTRUMENT": "traceai",
+                    "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port}/v1/traces",
+                    "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                    "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                    "FI_SIMULATION_MODEL_HOSTS": "127.0.0.1",
+                    "OTEL_RESOURCE_ATTRIBUTES": (
+                        "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                    ),
+                    "FI_SIMULATION_CALL_FILE": str(call_file),
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            all_spans = [
+                span
+                for _hdrs, payload in received
+                for rs in payload["resourceSpans"]
+                for ss in rs["scopeSpans"]
+                for span in ss["spans"]
+            ]
+            assert any(
+                _attr_map(s["attributes"]).get("fi.simulation.instrumentation") == "partial"
+                and _attr_map(s["attributes"]).get("fi.simulator.call_execution_id") == call_id
+                for s in all_spans
+            ), f"{label} expected partial marker, got {all_spans}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            model_server.shutdown()
+            model_server.server_close()
+
+
+def test_node_measure_undici_client_pool_agent_stream_pipeline_mark_partial(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    node_modules = tmp_path / "node_modules"
+    undici_dir = node_modules / "undici"
+    undici_dir.mkdir(parents=True)
+    (undici_dir / "package.json").write_text('{"name":"undici","main":"index.js"}')
+    # Mirrors undici v6: private Symbol('url') on Client/Pool with NO .origin getter.
+    (undici_dir / "index.js").write_text(
+        "const kUrl = Symbol('url');\n"
+        "class Dispatcher {\n"
+        "  async request(_opts) { return { statusCode: 200 }; }\n"
+        "  async stream(_opts, _factory) { return { opaque: null }; }\n"
+        "  pipeline(_opts, _handler) { return {}; }\n"
+        "}\n"
+        "class Client extends Dispatcher {\n"
+        "  constructor(origin) { super(); this[kUrl] = new URL(origin); }\n"
+        "}\n"
+        "class Pool extends Dispatcher {\n"
+        "  constructor(origin) { super(); this[kUrl] = new URL(origin); }\n"
+        "}\n"
+        "class Agent extends Dispatcher {}\n"
+        "module.exports = {\n"
+        "  Dispatcher, Client, Pool, Agent,\n"
+        "  request: async () => ({ statusCode: 200 }),\n"
+        "  stream: async () => ({}),\n"
+        "  pipeline: () => ({}),\n"
+        "};\n",
+        encoding="utf-8",
+    )
+
+    cases = [
+        (
+            "client_request",
+            "const { Client } = require('undici');\n"
+            "new Client('http://127.0.0.1:9999').request({ path: '/v1/chat/completions', method: 'POST' });\n",
+        ),
+        (
+            "pool_stream",
+            "const { Pool } = require('undici');\n"
+            "new Pool('http://127.0.0.1:9999').stream({ path: '/v1/messages', method: 'POST' }, () => {});\n",
+        ),
+        (
+            "agent_request",
+            "const { Agent } = require('undici');\n"
+            "new Agent().request({ origin: 'http://127.0.0.1:9999', path: '/v1/chat/completions' });\n",
+        ),
+        (
+            "top_pipeline",
+            "const { pipeline } = require('undici');\n"
+            "pipeline('http://127.0.0.1:9999/v1/chat/completions', { method: 'POST' }, () => {});\n",
+        ),
+    ]
+    for label, script in cases:
+        call_file = tmp_path / f"call_undici_{label}"
+        call_file.write_text(f"call-{label}\n", encoding="utf-8")
+        server, received = _start_json_collector()
+        try:
+            port = server.server_address[1]
+            result = subprocess.run(
+                [_NODE, "-e", script],
+                cwd=tmp_path,
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "NODE_PATH": str(node_modules),
+                    "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                    "FI_SIMULATION_INSTRUMENT": "traceai",
+                    "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port}/v1/traces",
+                    "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                    "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                    "FI_SIMULATION_MODEL_HOSTS": "127.0.0.1",
+                    "OTEL_RESOURCE_ATTRIBUTES": (
+                        "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                    ),
+                    "FI_SIMULATION_CALL_FILE": str(call_file),
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            assert len(received) == 1, f"{label} received {received}"
+            spans = received[0][1]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            attrs = _attr_map(spans[0]["attributes"])
+            assert attrs["fi.simulation.instrumentation"] == "partial"
+            assert attrs["fi.simulator.call_execution_id"] == f"call-{label}"
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_node_measure_esm_agent_instruments_esm_sdk_and_flags_esm_unseen_sdk(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    node_modules = tmp_path / "node_modules"
+    # Pure ESM openai package + CJS @traceai/openai instrumentor.
+    openai_dir = node_modules / "openai"
+    openai_dir.mkdir(parents=True)
+    (openai_dir / "package.json").write_text(
+        '{"name":"openai","type":"module","main":"index.mjs"}'
+    )
+    (openai_dir / "index.mjs").write_text(
+        "export class OpenAI {\n"
+        "  constructor(opts) { this.baseURL = opts && opts.baseURL; }\n"
+        "  async complete() {\n"
+        "    if (this.baseURL) {\n"
+        "      await fetch(this.baseURL + '/v1/chat/completions', {\n"
+        "        method: 'POST', body: '{}'\n"
+        "      });\n"
+        "    }\n"
+        "    return { model: 'gpt-4o-mini' };\n"
+        "  }\n"
+        "}\n"
+        "export default OpenAI;\n",
+        encoding="utf-8",
+    )
+    inst_dir = node_modules / "@traceai" / "openai"
+    inst_dir.mkdir(parents=True)
+    (inst_dir / "package.json").write_text('{"name":"@traceai/openai","main":"index.js"}')
+    (inst_dir / "index.js").write_text(
+        "class OpenAIInstrumentation {\n"
+        "  constructor() { this.enabled = false; this.provider = null; }\n"
+        "  setTracerProvider(provider) { this.provider = provider; }\n"
+        "  enable() { this.enabled = true; }\n"
+        "  isEnabled() { return this.enabled; }\n"
+        "  manuallyInstrument(mod) {\n"
+        "    const cls = mod.OpenAI || mod.default;\n"
+        "    const orig = cls.prototype.complete;\n"
+        "    const self = this;\n"
+        "    cls.prototype.complete = async function (...args) {\n"
+        "      const span = self.provider.getTracer('@traceai/fi-instrumentation-openai')\n"
+        "        .startSpan('openai.chat', { kind: 2 });\n"
+        "      span.setAttributes({ 'llm.model_name': 'gpt-4o-mini', 'gen_ai.usage.input_tokens': 7 });\n"
+        "      try { return await orig.apply(this, args); } finally { span.end(); }\n"
+        "    };\n"
+        "  }\n"
+        "}\n"
+        "module.exports = { OpenAIInstrumentation };\n",
+        encoding="utf-8",
+    )
+    genai_dir = node_modules / "@google" / "genai"
+    genai_dir.mkdir(parents=True)
+    (genai_dir / "package.json").write_text(
+        '{"name":"@google/genai","type":"module","main":"index.mjs"}'
+    )
+    (genai_dir / "index.mjs").write_text("export class GoogleGenAI {}\n", encoding="utf-8")
+
+    # 1. ESM OpenAI agent -> measured cleanly without partial.
+    call_ok = tmp_path / "call_esm_ok"
+    call_ok.write_text("call-esm-openai-1\n", encoding="utf-8")
+    server, received = _start_json_collector()
+    model_server, _ = _start_json_collector()
+    try:
+        port = server.server_address[1]
+        model_port = model_server.server_address[1]
+        agent_mjs = tmp_path / "agent.mjs"
+        agent_mjs.write_text(
+            "import OpenAI from 'openai';\n"
+            f"await new OpenAI({{ baseURL: 'http://127.0.0.1:{model_port}' }}).complete();\n"
+            "process.exit(0);\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [_NODE, str(agent_mjs)],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                "FI_SIMULATION_INSTRUMENT": "traceai",
+                "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port}/v1/traces",
+                "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                "FI_SIMULATION_MODEL_HOSTS": "127.0.0.1",
+                "OTEL_RESOURCE_ATTRIBUTES": (
+                    "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                ),
+                "FI_SIMULATION_CALL_FILE": str(call_ok),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert len(received) == 1
+        spans = received[0][1]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        assert len(spans) == 1
+        attrs = _attr_map(spans[0]["attributes"])
+        assert attrs["llm.model_name"] == "gpt-4o-mini"
+        assert attrs["gen_ai.usage.input_tokens"] == 7
+        assert attrs["fi.simulator.call_execution_id"] == "call-esm-openai-1"
+        assert "fi.simulation.instrumentation" not in attrs
+    finally:
+        server.shutdown()
+        server.server_close()
+        model_server.shutdown()
+        model_server.server_close()
+
+    # 2. ESM unseen SDK -> marks partial.
+    call_unseen = tmp_path / "call_esm_unseen"
+    call_unseen.write_text("call-esm-genai-1\n", encoding="utf-8")
+    server2, received2 = _start_json_collector()
+    try:
+        port2 = server2.server_address[1]
+        unseen_mjs = tmp_path / "unseen.mjs"
+        unseen_mjs.write_text(
+            "import { GoogleGenAI } from '@google/genai';\n"
+            "void GoogleGenAI;\n"
+            "process.exit(0);\n",
+            encoding="utf-8",
+        )
+        result2 = subprocess.run(
+            [_NODE, str(unseen_mjs)],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                "FI_SIMULATION_INSTRUMENT": "traceai",
+                "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port2}/v1/traces",
+                "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                "OTEL_RESOURCE_ATTRIBUTES": (
+                    "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                ),
+                "FI_SIMULATION_CALL_FILE": str(call_unseen),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result2.returncode == 0, result2.stderr
+        assert len(received2) == 1
+        spans2 = received2[0][1]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        attrs2 = _attr_map(spans2[0]["attributes"])
+        assert attrs2["fi.simulation.instrumentation"] == "partial"
+        assert attrs2["fi.simulator.call_execution_id"] == "call-esm-genai-1"
+    finally:
+        server2.shutdown()
+        server2.server_close()
+
+
+def test_node_measure_exit_resends_unacknowledged_inflight_flush(tmp_path: Path) -> None:
+    import http.server
+    import json
+    import os
+    import threading
+    import time
+
+    acked_payloads: list[dict] = []
+    req_count = {"n": 0}
+    first_seen = threading.Event()
+
+    class SlowFirstCollector(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(length)
+            req_count["n"] += 1
+            if req_count["n"] == 1:
+                # Hold the first async flush open without acknowledging so process.exit() interrupts it.
+                first_seen.set()
+                time.sleep(1.2)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except OSError:
+                    pass
+                return
+            acked_payloads.append(json.loads(raw))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowFirstCollector)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        call_file = tmp_path / "call_inflight"
+        call_file.write_text("call-inflight-1\n", encoding="utf-8")
+        script = (
+            "fetch('http://127.0.0.1:9/v1/chat/completions').catch(() => {});\n"
+            "// Wait past BATCH_DELAY_MS (200ms) so async flush is in-flight when exit runs.\n"
+            "setTimeout(() => process.exit(0), 500);\n"
+        )
+        result = subprocess.run(
+            [_NODE, "-e", script],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "NODE_OPTIONS": pr._node_require_option(_HOOK),
+                "FI_SIMULATION_INSTRUMENT": "traceai",
+                "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port}/v1/traces",
+                "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
+                "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                "FI_SIMULATION_MODEL_HOSTS": "127.0.0.1",
+                "OTEL_RESOURCE_ATTRIBUTES": (
+                    "project_name=fi-sim-hidden,fi.simulation.origin=simulation"
+                ),
+                "FI_SIMULATION_CALL_FILE": str(call_file),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert first_seen.is_set()
+        assert len(acked_payloads) >= 1
+        spans = acked_payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        attrs = _attr_map(spans[0]["attributes"])
+        assert attrs["fi.simulation.instrumentation"] == "partial"
+        assert attrs["fi.simulator.call_execution_id"] == "call-inflight-1"
+    finally:
+        server.shutdown()
+        server.server_close()

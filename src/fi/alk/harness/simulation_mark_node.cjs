@@ -46,6 +46,7 @@ const http = require("node:http");
 const https = require("node:https");
 const nodeModule = require("node:module");
 const nodeUrl = require("node:url");
+const path = require("node:path");
 const zlib = require("node:zlib");
 
 const CALL_FILE = "FI_SIMULATION_CALL_FILE";
@@ -68,6 +69,7 @@ const ORIGIN_KEY = "fi.simulation.origin";
 const PROJECT_KEY = "project_name";
 const PATCHED = Symbol.for("alk.simulation_mark");
 const MEASURE_PATCHED = Symbol.for("alk.simulation_measure");
+const ESM_BRIDGE_KEY = Symbol.for("alk.simulation_measure.esm");
 // The call file is looked at this often, and on every export, so a window's edges are known to
 // within this many milliseconds.
 const POLL_MS = 100;
@@ -86,6 +88,7 @@ const SDK_INSTRUMENTORS = {
 };
 const SDK_SCOPES = new Set([
   "@traceai/fi-instrumentation-openai",
+  "@traceai/instrumentation-anthropic",
   "@traceai/fi-instrumentation-anthropic",
   "@traceai/openai",
   "@traceai/anthropic",
@@ -493,9 +496,16 @@ function installMeasure(env) {
   const attemptedSdks = new Set();
   const flaggedUnseenSdks = new Set();
   const sdkSpanDepth = new AsyncLocalStorage();
+  const undiciOrigins = new WeakMap();
   const pendingByScope = new Map();
   const inFlight = new Set();
+  const unackedBatches = new Set();
   let flushTimer = null;
+
+  function isInSdkSpan() {
+    const frame = sdkSpanDepth.getStore();
+    return Boolean(frame && frame.active);
+  }
 
   function enqueueSpan(scopeName, spanRecord) {
     let bucket = pendingByScope.get(scopeName);
@@ -539,6 +549,8 @@ function installMeasure(env) {
       }),
       "utf8",
     );
+    const batch = { scopeSpans };
+    unackedBatches.add(batch);
     const transport = endpointUrl.protocol === "https:" ? rawHttpsRequest : rawHttpRequest;
     const reqOpts = {
       protocol: endpointUrl.protocol,
@@ -558,8 +570,12 @@ function installMeasure(env) {
     const p = new Promise((resolve) => {
       try {
         const req = transport(reqOpts, (res) => {
+          const ok = Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 300);
           res.resume();
-          res.on("end", resolve);
+          res.on("end", () => {
+            if (ok) unackedBatches.delete(batch);
+            resolve();
+          });
           res.on("error", resolve);
         });
         req.on("error", resolve);
@@ -588,8 +604,6 @@ function installMeasure(env) {
     ]);
   }
 
-  let activeSdkSpans = 0;
-
   const SYNC_FLUSH_SCRIPT = [
     "const fs=require('node:fs'),http=require('node:http'),https=require('node:https');",
     "const cfg=JSON.parse(fs.readFileSync(0,'utf8'));",
@@ -601,16 +615,25 @@ function installMeasure(env) {
   ].join("");
 
   function flushSync() {
-    if (pendingByScope.size === 0) return;
+    if (pendingByScope.size === 0 && unackedBatches.size === 0) return;
     const scopeSpans = [];
+    for (const batch of unackedBatches) {
+      for (const entry of batch.scopeSpans) {
+        scopeSpans.push(entry);
+      }
+    }
+    unackedBatches.clear();
     for (const [scopeName, spans] of pendingByScope.entries()) {
-      scopeSpans.push({ scope: { name: scopeName }, spans });
+      if (spans.length) {
+        scopeSpans.push({ scope: { name: scopeName }, spans });
+      }
     }
     pendingByScope.clear();
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
+    if (!scopeSpans.length) return;
     const payload = JSON.stringify({
       resourceSpans: [
         {
@@ -641,103 +664,233 @@ function installMeasure(env) {
     }
   }
 
-  const privateProvider = {
-    getTracer(scopeName) {
-      const name = String(scopeName || MEASURE_SCOPE);
-      const isSdk = SDK_SCOPES.has(name);
-      const tracer = {
-        startSpan(spanName, options) {
-          const traceId = crypto.randomBytes(16).toString("hex");
-          const spanId = crypto.randomBytes(8).toString("hex");
-          const startTimeUnixNano = nowUnixNanoString();
-          const attrs = Object.assign({}, options && options.attributes);
-          const callId = readCurrentCall(callFile);
-          if (callId) attrs[CALL_KEY] = callId;
-          if (state.partial) attrs[STATE_KEY] = PARTIAL;
-          let statusCode = 0;
-          let ended = false;
-          let resolvedName = String(spanName || "span");
-          if (isSdk) activeSdkSpans += 1;
-          const span = {
-            spanContext() {
-              return { traceId, spanId, traceFlags: 1 };
-            },
-            setAttribute(key, value) {
-              if (!ended) attrs[key] = value;
-              return span;
-            },
-            setAttributes(values) {
-              if (!ended && values && typeof values === "object") {
-                Object.assign(attrs, values);
-              }
-              return span;
-            },
-            addEvent() {
-              // Events may contain prompts, replies or stack traces; never exported.
-              return span;
-            },
-            recordException() {
-              // Exception messages and stack traces stay inside the process.
-              return span;
-            },
-            setStatus(status) {
-              if (!ended && status && typeof status.code === "number") {
-                statusCode = status.code;
-              }
-              return span;
-            },
-            updateName(nextName) {
-              if (!ended && nextName) resolvedName = String(nextName);
-              return span;
-            },
-            isRecording() {
-              return !ended;
-            },
-            end() {
-              if (ended) return;
-              ended = true;
-              if (isSdk && activeSdkSpans > 0) activeSdkSpans -= 1;
-              if (state.partial) attrs[STATE_KEY] = PARTIAL;
-              enqueueSpan(name, {
-                traceId,
-                spanId,
-                name: resolvedName,
-                kind:
-                  options && typeof options.kind === "number"
-                    ? options.kind + 1
-                    : 1,
-                startTimeUnixNano,
-                endTimeUnixNano: nowUnixNanoString(),
-                attributes: sanitizeMeasureAttributes(attrs),
-                events: [],
-                status: { code: statusCode },
-              });
-            },
-          };
-          return span;
-        },
-        startActiveSpan(spanName, optionsOrFn, ctxOrFn, maybeFn) {
-          let options = {};
-          let fn = optionsOrFn;
-          if (typeof optionsOrFn !== "function") {
-            options = optionsOrFn || {};
-            fn = typeof ctxOrFn === "function" ? ctxOrFn : maybeFn;
-          }
-          const span = tracer.startSpan(spanName, options);
-          if (typeof fn !== "function") return span;
-          const depth = (sdkSpanDepth.getStore() || 0) + (isSdk ? 1 : 0);
-          return sdkSpanDepth.run(depth, () => fn(span));
-        },
-      };
-      return tracer;
-    },
-    forceFlush() {
-      return flushAll();
-    },
-    shutdown() {
-      return flushAll();
-    },
-  };
+  function createProvider(defaultIsSdk) {
+    return {
+      getTracer(scopeName) {
+        const name = String(scopeName || MEASURE_SCOPE);
+        const isSdk = Boolean(defaultIsSdk || SDK_SCOPES.has(name));
+        const tracer = {
+          startSpan(spanName, options) {
+            const traceId = crypto.randomBytes(16).toString("hex");
+            const spanId = crypto.randomBytes(8).toString("hex");
+            const startTimeUnixNano = nowUnixNanoString();
+            const attrs = Object.assign({}, options && options.attributes);
+            const callId = readCurrentCall(callFile);
+            if (callId) attrs[CALL_KEY] = callId;
+            if (state.partial) attrs[STATE_KEY] = PARTIAL;
+            let statusCode = 0;
+            let ended = false;
+            let resolvedName = String(spanName || "span");
+            let activeFrame = null;
+            const span = {
+              spanContext() {
+                return { traceId, spanId, traceFlags: 1 };
+              },
+              setAttribute(key, value) {
+                if (!ended) attrs[key] = value;
+                return span;
+              },
+              setAttributes(values) {
+                if (!ended && values && typeof values === "object") {
+                  Object.assign(attrs, values);
+                }
+                return span;
+              },
+              addEvent() {
+                // Events may contain prompts, replies or stack traces; never exported.
+                return span;
+              },
+              recordException() {
+                // Exception messages and stack traces stay inside the process.
+                return span;
+              },
+              setStatus(status) {
+                if (!ended && status && typeof status.code === "number") {
+                  statusCode = status.code;
+                }
+                return span;
+              },
+              updateName(nextName) {
+                if (!ended && nextName) resolvedName = String(nextName);
+                return span;
+              },
+              isRecording() {
+                return !ended;
+              },
+              _bindFrame(frame) {
+                activeFrame = frame;
+              },
+              end() {
+                if (ended) return;
+                ended = true;
+                if (activeFrame) activeFrame.active = false;
+                if (state.partial) attrs[STATE_KEY] = PARTIAL;
+                enqueueSpan(name, {
+                  traceId,
+                  spanId,
+                  name: resolvedName,
+                  kind:
+                    options && typeof options.kind === "number"
+                      ? options.kind + 1
+                      : 1,
+                  startTimeUnixNano,
+                  endTimeUnixNano: nowUnixNanoString(),
+                  attributes: sanitizeMeasureAttributes(attrs),
+                  events: [],
+                  status: { code: statusCode },
+                });
+              },
+            };
+            return span;
+          },
+          startActiveSpan(spanName, optionsOrFn, ctxOrFn, maybeFn) {
+            let options = {};
+            let fn = optionsOrFn;
+            if (typeof optionsOrFn !== "function") {
+              options = optionsOrFn || {};
+              fn = typeof ctxOrFn === "function" ? ctxOrFn : maybeFn;
+            }
+            const span = tracer.startSpan(spanName, options);
+            if (typeof fn !== "function") return span;
+            if (!isSdk) return fn(span);
+            const prev = sdkSpanDepth.getStore();
+            const frame = { active: true, depth: (prev ? prev.depth : 0) + 1 };
+            span._bindFrame(frame);
+            return sdkSpanDepth.run(frame, () => fn(span));
+          },
+        };
+        return tracer;
+      },
+      forceFlush() {
+        return flushAll();
+      },
+      shutdown() {
+        return flushAll();
+      },
+    };
+  }
+
+  const privateProvider = createProvider(false);
+  const sdkProvider = createProvider(true);
+
+  function visitSdkObjects(root, callback) {
+    const seen = new Set();
+    const queue = [{ obj: root, depth: 0 }];
+    while (queue.length > 0) {
+      const { obj, depth } = queue.shift();
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function")) continue;
+      if (seen.has(obj)) continue;
+      seen.add(obj);
+      callback(obj);
+      if (depth >= 5) continue;
+      if (typeof obj === "function" && obj.prototype && typeof obj.prototype === "object") {
+        queue.push({ obj: obj.prototype, depth: depth + 1 });
+      }
+      for (const key of Object.getOwnPropertyNames(obj)) {
+        if (
+          key === "constructor" ||
+          key === "__proto__" ||
+          key === "arguments" ||
+          key === "caller"
+        ) {
+          continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || !("value" in desc)) continue;
+        const val = desc.value;
+        if (val && (typeof val === "object" || typeof val === "function")) {
+          queue.push({ obj: val, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  function snapshotCallables(root) {
+    const snap = new Map();
+    visitSdkObjects(root, (obj) => {
+      const methods = new Map();
+      for (const key of Object.getOwnPropertyNames(obj)) {
+        if (
+          key === "constructor" ||
+          key === "__proto__" ||
+          key === "arguments" ||
+          key === "caller"
+        ) {
+          continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (desc && "value" in desc && typeof desc.value === "function") {
+          methods.set(key, desc.value);
+        }
+      }
+      if (methods.size > 0) snap.set(obj, methods);
+    });
+    return snap;
+  }
+
+  function wrapInstrumentedMethods(root, beforeSnap) {
+    const alsWrappers = [];
+    visitSdkObjects(root, (obj) => {
+      const prevMethods = beforeSnap.get(obj);
+      if (!prevMethods) return;
+      for (const [key, origFn] of prevMethods.entries()) {
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || !("value" in desc)) continue;
+        const patchedFn = desc.value;
+        if (
+          typeof patchedFn !== "function" ||
+          patchedFn === origFn ||
+          patchedFn[MEASURE_PATCHED] ||
+          (!desc.writable && !desc.configurable)
+        ) {
+          continue;
+        }
+        const wrapped = function alkSdkContext(...args) {
+          const prev = sdkSpanDepth.getStore();
+          const frame = { active: true, depth: (prev ? prev.depth : 0) + 1 };
+          return sdkSpanDepth.run(frame, () => {
+            let res;
+            try {
+              res = patchedFn.apply(this, args);
+            } catch (err) {
+              frame.active = false;
+              throw err;
+            }
+            if (res && typeof res.then === "function") {
+              return res.then(
+                (val) => {
+                  frame.active = false;
+                  return val;
+                },
+                (err) => {
+                  frame.active = false;
+                  throw err;
+                },
+              );
+            }
+            frame.active = false;
+            return res;
+          });
+        };
+        wrapped[MEASURE_PATCHED] = true;
+        try {
+          Object.defineProperty(wrapped, "name", {
+            value: patchedFn.name || key,
+            configurable: true,
+          });
+        } catch (_) {
+          // ignore name assignment failure
+        }
+        try {
+          obj[key] = wrapped;
+          alsWrappers.push({ obj, key, patchedFn, wrapped });
+        } catch (_) {
+          // ignore read-only assignment failure
+        }
+      }
+    });
+    return alsWrappers;
+  }
 
   function markCurrentCall() {
     const call = readCurrentCall(callFile);
@@ -764,7 +917,7 @@ function installMeasure(env) {
     }
   }
 
-  function yieldToProcess(InstClass, sdkName, ownInstance) {
+  function yieldToProcess(InstClass, sdkName, ownInstance, alsWrappers) {
     for (const methodName of ["instrument", "enable"]) {
       const original = InstClass && InstClass.prototype && InstClass.prototype[methodName];
       if (typeof original !== "function" || original[MEASURE_PATCHED]) continue;
@@ -772,6 +925,15 @@ function installMeasure(env) {
       const wrapped = function (...args) {
         if (oursActive && this !== ownInstance) {
           oursActive = false;
+          for (const entry of alsWrappers || []) {
+            try {
+              if (entry.obj[entry.key] === entry.wrapped) {
+                entry.obj[entry.key] = entry.patchedFn;
+              }
+            } catch (_) {
+              // ignore restore failure
+            }
+          }
           try {
             if (typeof ownInstance.uninstrument === "function") ownInstance.uninstrument();
             else if (typeof ownInstance.disable === "function") ownInstance.disable();
@@ -788,13 +950,42 @@ function installMeasure(env) {
     }
   }
 
+  function loadInstrumentorModule(instPkg, parent) {
+    if (parent) {
+      try {
+        return originalLoad.call(nodeModule, instPkg, parent, false);
+      } catch (_) {
+        // fall through to root resolvers
+      }
+    }
+    const dirs = [process.cwd()];
+    const mainScript = process.argv && process.argv[1] ? String(process.argv[1]).trim() : "";
+    if (mainScript && !mainScript.startsWith("-")) {
+      try {
+        const mainDir = path.dirname(path.resolve(mainScript));
+        if (mainDir && !dirs.includes(mainDir)) dirs.push(mainDir);
+      } catch (_) {
+        // ignore unresolvable argv[1]
+      }
+    }
+    for (const dir of dirs) {
+      try {
+        const req = nodeModule.createRequire(path.join(dir, "__alk_measure_root__.cjs"));
+        return req(instPkg);
+      } catch (_) {
+        continue;
+      }
+    }
+    return originalLoad.call(nodeModule, instPkg, parent || null, false);
+  }
+
   function instrumentSdk(sdkName, exported, parent) {
     if (attemptedSdks.has(sdkName)) return;
     attemptedSdks.add(sdkName);
     const [instPkg, classNames] = SDK_INSTRUMENTORS[sdkName];
     let instMod;
     try {
-      instMod = originalLoad.call(nodeModule, instPkg, parent, false);
+      instMod = loadInstrumentorModule(instPkg, parent);
     } catch (_) {
       write(`unmeasured ${sdkName}, its instrumentor is not installed`);
       markPartial();
@@ -820,10 +1011,11 @@ function installMeasure(env) {
         return;
       }
     }
+    const beforeSnap = snapshotCallables(exported);
     let activated = false;
     try {
       if (typeof inst.setTracerProvider === "function") {
-        inst.setTracerProvider(privateProvider);
+        inst.setTracerProvider(sdkProvider);
       }
       if (typeof inst.manuallyInstrument === "function") {
         if (typeof inst.enable === "function") inst.enable();
@@ -831,7 +1023,7 @@ function installMeasure(env) {
         activated = typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true;
       } else if (typeof inst.instrument === "function") {
         const res = inst.instrument({
-          tracerProvider: privateProvider,
+          tracerProvider: sdkProvider,
           traceConfig: HIDDEN_CONTENT,
           module: exported,
         });
@@ -851,59 +1043,258 @@ function installMeasure(env) {
       markPartial();
       return;
     }
-    yieldToProcess(InstClass, sdkName, inst);
+    const alsWrappers = wrapInstrumentedMethods(exported, beforeSnap);
+    yieldToProcess(InstClass, sdkName, inst, alsWrappers);
+  }
+
+  function originOfDispatcher(instance) {
+    if (!instance || typeof instance !== "object") return "";
+    const captured = undiciOrigins.get(instance);
+    if (captured) return captured;
+    if (instance.origin) return String(instance.origin);
+    const symOrigin = instance[Symbol.for("undici.client.origin")];
+    if (symOrigin) return String(symOrigin);
+    try {
+      for (const sym of Object.getOwnPropertySymbols(instance)) {
+        if (sym.description === "url" || sym.description === "origin") {
+          const val = instance[sym];
+          if (val instanceof URL) return val.origin;
+          if (typeof val === "string" && /^https?:\/\//i.test(val)) return val;
+        }
+      }
+    } catch (_) {
+      // ignore symbol inspection errors
+    }
+    return "";
+  }
+
+  function extractUndiciTarget(input, opts, fallbackOrigin) {
+    if (typeof input === "string" || input instanceof URL) {
+      try {
+        const u = new URL(String(input));
+        return { host: u.hostname, path: u.pathname };
+      } catch (_) {
+        // relative path with origin in opts or fallbackOrigin
+      }
+    }
+    if (input && typeof input === "object" && input.url) {
+      try {
+        const u = new URL(String(input.url));
+        return { host: u.hostname, path: u.pathname };
+      } catch (_) {
+        // fall through
+      }
+    }
+    const candidateOpts =
+      input && typeof input === "object" && !(input instanceof URL) ? input : opts || {};
+    const origin =
+      (candidateOpts && candidateOpts.origin) ||
+      (opts && opts.origin) ||
+      fallbackOrigin ||
+      "";
+    const reqPath =
+      (candidateOpts && candidateOpts.path) ||
+      (opts && opts.path) ||
+      (typeof input === "string" ? input : "/");
+    if (origin) {
+      try {
+        const u = new URL(String(origin));
+        return { host: u.hostname, path: String(reqPath || u.pathname || "/") };
+      } catch (_) {
+        // ignore malformed origin
+      }
+    }
+    return null;
+  }
+
+  function patchDispatcherProto(proto) {
+    if (!proto || typeof proto !== "object") return;
+    for (const methodName of ["request", "stream", "pipeline", "dispatch"]) {
+      const orig = proto[methodName];
+      if (typeof orig !== "function" || orig[MEASURE_PATCHED]) continue;
+      const wrapped = function undiciDispatcherCall(opts, ...rest) {
+        try {
+          const target = extractUndiciTarget(opts, rest[0], originOfDispatcher(this));
+          if (target) checkWireTarget(target.host, target.path);
+        } catch (_) {
+          // Leave caller's request untouched.
+        }
+        return orig.call(this, opts, ...rest);
+      };
+      wrapped[MEASURE_PATCHED] = true;
+      try {
+        proto[methodName] = wrapped;
+      } catch (_) {
+        // ignore non-writable prototype method
+      }
+    }
   }
 
   function patchUndici(exported) {
     if (!exported || typeof exported !== "object") return;
-    for (const fnName of ["request", "fetch"]) {
+    for (const fnName of ["request", "fetch", "stream", "pipeline"]) {
       const orig = exported[fnName];
       if (typeof orig !== "function" || orig[MEASURE_PATCHED]) continue;
-      const wrapped = function undiciRequest(input, ...rest) {
+      const wrapped = function undiciTopLevel(input, ...rest) {
         try {
-          const url = new URL(
-            typeof input === "string" || input instanceof URL
-              ? String(input)
-              : input && input.url
-                ? String(input.url)
-                : "",
-          );
-          checkWireTarget(url.hostname, url.pathname);
+          const target = extractUndiciTarget(input, rest[0], "");
+          if (target) checkWireTarget(target.host, target.path);
         } catch (_) {
           // Malformed or relative URL is handled by undici itself.
         }
         return orig.call(this, input, ...rest);
       };
       wrapped[MEASURE_PATCHED] = true;
-      exported[fnName] = wrapped;
+      try {
+        exported[fnName] = wrapped;
+      } catch (_) {
+        // ignore frozen ESM namespace
+      }
     }
-    const Client = exported.Client;
-    if (Client && Client.prototype && typeof Client.prototype.request === "function") {
-      const origClientReq = Client.prototype.request;
-      if (!origClientReq[MEASURE_PATCHED]) {
-        const wrappedClientReq = function clientRequest(opts, ...rest) {
-          try {
-            const origin = this && (this[Symbol.for("undici.client.origin")] || this.origin);
-            const path = opts && opts.path ? String(opts.path) : "/";
-            if (origin) {
-              const url = new URL(String(origin));
-              checkWireTarget(url.hostname, path);
-            } else if (opts && opts.origin) {
-              const url = new URL(String(opts.origin));
-              checkWireTarget(url.hostname, path);
+    if (exported.Dispatcher && exported.Dispatcher.prototype) {
+      patchDispatcherProto(exported.Dispatcher.prototype);
+    }
+    for (const clsName of ["Client", "Pool", "Agent", "BalancedPool"]) {
+      const OrigCtor = exported[clsName];
+      if (typeof OrigCtor !== "function") continue;
+      if (OrigCtor.prototype) {
+        patchDispatcherProto(OrigCtor.prototype);
+      }
+      if ((clsName === "Client" || clsName === "Pool") && !OrigCtor[MEASURE_PATCHED]) {
+        const wrappedCtor = new Proxy(OrigCtor, {
+          construct(target, argList, newTarget) {
+            const instance = Reflect.construct(target, argList, newTarget);
+            if (argList && argList.length > 0 && argList[0] != null) {
+              undiciOrigins.set(instance, String(argList[0]));
             }
-          } catch (_) {
-            // Leave caller's request untouched.
-          }
-          return origClientReq.call(this, opts, ...rest);
-        };
-        wrappedClientReq[MEASURE_PATCHED] = true;
-        Client.prototype.request = wrappedClientReq;
+            return instance;
+          },
+        });
+        wrappedCtor[MEASURE_PATCHED] = true;
+        try {
+          exported[clsName] = wrappedCtor;
+        } catch (_) {
+          // ignore frozen ESM namespace
+        }
       }
     }
   }
 
-  // --- Module._load hook for SDK instrumentors and unseen SDKs -----------------------------
+  // --- ESM loader bridge & Module._load hook for SDK instrumentors and unseen SDKs --------
+
+  globalThis[ESM_BRIDGE_KEY] = {
+    onSdk(sdkName, nsObj) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, sdkName)) {
+          instrumentSdk(sdkName, nsObj, null);
+        }
+      } catch (_) {
+        write("failed");
+      }
+    },
+    onUndici(nsObj) {
+      try {
+        patchUndici(nsObj);
+      } catch (_) {
+        write("failed");
+      }
+    },
+    onUnseen(pkgName) {
+      try {
+        if (pkgName && UNSEEN_SDKS.has(pkgName) && !flaggedUnseenSdks.has(pkgName)) {
+          flaggedUnseenSdks.add(pkgName);
+          write(`unmeasured ${pkgName}, no instrumentor covers it`);
+          markPartial();
+        }
+      } catch (_) {
+        write("failed");
+      }
+    },
+  };
+
+  if (typeof nodeModule.register === "function") {
+    const sdkNamesJson = JSON.stringify(Object.keys(SDK_INSTRUMENTORS));
+    const unseenNamesJson = JSON.stringify([...UNSEEN_SDKS]);
+    const esmLoaderSource = [
+      `const SDK_NAMES = new Set(${sdkNamesJson});`,
+      `const UNSEEN_NAMES = new Set(${unseenNamesJson});`,
+      "function pkgOf(spec) {",
+      "  if (typeof spec !== 'string' || !spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || spec.startsWith('file:')) return null;",
+      "  const parts = spec.split('/');",
+      "  return spec.startsWith('@') ? (parts.length >= 2 ? parts[0] + '/' + parts[1] : null) : parts[0];",
+      "}",
+      "export async function resolve(specifier, context, nextResolve) {",
+      "  if (typeof specifier === 'string' && specifier.includes('__alk_esm_raw__=1')) {",
+      "    return nextResolve(specifier, context);",
+      "  }",
+      "  const resolved = await nextResolve(specifier, context);",
+      "  if (!resolved || !resolved.url || !resolved.url.startsWith('file:')) return resolved;",
+      "  if (SDK_NAMES.has(specifier)) {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_sdk__=' + encodeURIComponent(specifier), shortCircuit: true };",
+      "  }",
+      "  const pkg = pkgOf(specifier);",
+      "  if (pkg === 'undici' && specifier === 'undici') {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_undici__=1', shortCircuit: true };",
+      "  }",
+      "  if (pkg && UNSEEN_NAMES.has(pkg)) {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_unseen__=' + encodeURIComponent(pkg), shortCircuit: true };",
+      "  }",
+      "  return resolved;",
+      "}",
+      "export async function load(url, context, nextLoad) {",
+      "  if (typeof url !== 'string' || !url.includes('__alk_esm_')) {",
+      "    return nextLoad(url, context);",
+      "  }",
+      "  const parsed = new URL(url);",
+      "  if (parsed.searchParams.has('__alk_esm_raw__')) {",
+      "    parsed.searchParams.delete('__alk_esm_raw__');",
+      "    return nextLoad(parsed.href, context);",
+      "  }",
+      "  const sdkName = parsed.searchParams.get('__alk_esm_sdk__');",
+      "  const unseenPkg = parsed.searchParams.get('__alk_esm_unseen__');",
+      "  const isUndici = parsed.searchParams.has('__alk_esm_undici__');",
+      "  if (!sdkName && !unseenPkg && !isUndici) {",
+      "    return nextLoad(url, context);",
+      "  }",
+      "  parsed.searchParams.delete('__alk_esm_sdk__');",
+      "  parsed.searchParams.delete('__alk_esm_unseen__');",
+      "  parsed.searchParams.delete('__alk_esm_undici__');",
+      "  const cleanUrl = parsed.href;",
+      "  const loaded = await nextLoad(cleanUrl, context);",
+      "  if (!loaded || loaded.format !== 'module') {",
+      "    return loaded;",
+      "  }",
+      "  const rawText = typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source || '').toString('utf8');",
+      "  if (unseenPkg) {",
+      "    const prefix = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onUnseen(' + JSON.stringify(unseenPkg) + ');\\n';",
+      "    return { format: 'module', source: prefix + rawText, shortCircuit: true };",
+      "  }",
+      "  const rawUrl = cleanUrl + (cleanUrl.includes('?') ? '&' : '?') + '__alk_esm_raw__=1';",
+      "  const hasDefault = /\\bexport\\s+default\\b|\\bexport\\s*\\{[^}]*\\b(?:as\\s+)?default\\b/.test(rawText);",
+      "  const hookCall = sdkName",
+      "    ? 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onSdk(' + JSON.stringify(sdkName) + ', Object.assign({}, __alk_ns));'",
+      "    : 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onUndici(__alk_ns);';",
+      "  const lines = [",
+      "    'import * as __alk_ns from ' + JSON.stringify(rawUrl) + ';',",
+      "    hookCall,",
+      "    'export * from ' + JSON.stringify(rawUrl) + ';',",
+      "  ];",
+      "  if (hasDefault) lines.push('export default __alk_ns.default;');",
+      "  return { format: 'module', source: lines.join('\\n') + '\\n', shortCircuit: true };",
+      "}",
+    ].join("\n");
+    try {
+      nodeModule.register(
+        `data:text/javascript;base64,${Buffer.from(esmLoaderSource, "utf8").toString("base64")}`,
+        nodeUrl.pathToFileURL(__filename),
+      );
+    } catch (_) {
+      // Older Node versions without ESM register() stay on CommonJS hooking.
+    }
+  }
 
   const originalLoad = nodeModule._load;
   if (typeof originalLoad === "function" && !originalLoad[MEASURE_PATCHED]) {
@@ -943,7 +1334,7 @@ function installMeasure(env) {
       if (
         isModelHost(h, extraModelHosts) &&
         !(h === exportHost && p === exportPath) &&
-        !(sdkSpanDepth.getStore() > 0 || activeSdkSpans > 0)
+        !isInSdkSpan()
       ) {
         markPartial();
       }
@@ -1007,7 +1398,7 @@ function installMeasure(env) {
   });
 
   process.on("exit", () => {
-    if (pendingByScope.size > 0) {
+    if (pendingByScope.size > 0 || unackedBatches.size > 0) {
       flushSync();
     }
   });
