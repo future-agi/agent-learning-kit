@@ -1,19 +1,26 @@
 """In-process world door preload and helpers for JavaScript/Node.js agents.
 
-Mirrors ``in_process_door_bootstrap.py`` over the same language-neutral HTTP
+Implements a CommonJS Node.js preload script speaking the language-neutral HTTP
 protocol (``POST /begin`` and ``POST /end`` on ``in_process_door.py``) using
-Node.js built-in modules only, injected via ``NODE_OPTIONS=--require ...``.
+Node.js built-in modules only, injected via ``NODE_OPTIONS=--require="..."``.
 """
 
 from __future__ import annotations
 
 import json
-import shlex
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 JS_DOOR_PRELOAD_FILENAME = "alk_world_door_preload.cjs"
 JS_DOOR_BINDINGS_ENV = "ALK_WORLD_DOOR_JS_BINDINGS"
+
+
+def _node_require_option(path: Path) -> str:
+    """The NODE_OPTIONS entry that preloads ``path`` (matches process_runtime.py)."""
+    quoted = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    return f'--require="{quoted}"'
+
 
 _JS_PRELOAD_SOURCE = r'''"use strict";
 
@@ -26,9 +33,15 @@ const path = require("node:path");
 
 const URL_BASE = String(process.env.ALK_WORLD_DOOR_URL || "").replace(/\/+$/, "");
 const MARK_PATH = String(process.env.ALK_WORLD_DOOR_MARK || "").trim();
+const ROUTE_MODE = Boolean(String(process.env.ALK_WORLD_DOOR_ROUTE || "").trim());
 const TIMEOUT_MS = 35_000;
 const CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id";
+const MAX_JSON_DEPTH = 4;
+const MAX_JSON_ITEMS = 32;
+const MAX_JSON_STRING = 1024;
+const MAX_JSON_BYTES = 16_384;
 const UNRECORDED = Object.create(null);
+const UNREACHED = new Set();
 
 class ToolTimedOut extends Error {
   constructor(message) {
@@ -81,29 +94,95 @@ function currentCallExecutionId() {
   return null;
 }
 
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function boundJsonValue(value, depth, seen) {
+  if (value === undefined || value === null) return null;
+  const t = typeof value;
+  if (t === "boolean") return value;
+  if (t === "number") return Number.isFinite(value) ? value : String(value);
+  if (t === "bigint") return String(value);
+  if (t === "string") {
+    return value.length > MAX_JSON_STRING
+      ? value.slice(0, MAX_JSON_STRING) + "...[truncated]"
+      : value;
+  }
+  if (t === "function") return `[Function ${value.name || "anonymous"}]`;
+  if (t === "symbol") return String(value);
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? "[Invalid Date]" : value.toISOString();
+  }
+  if (value instanceof Error) {
+    return formatError(value);
+  }
+  if (Buffer.isBuffer(value)) {
+    return `[Buffer length=${value.length}]`;
+  }
+  if (seen.has(value)) return "[Circular]";
+  if (depth >= MAX_JSON_DEPTH) {
+    return Array.isArray(value) ? `[Array(${value.length})]` : "[Object]";
+  }
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const out = [];
+    const limit = Math.min(value.length, MAX_JSON_ITEMS);
+    for (let i = 0; i < limit; i += 1) {
+      out.push(boundJsonValue(value[i], depth + 1, seen));
+    }
+    if (value.length > limit) {
+      out.push(`...(${value.length - limit} more)`);
+    }
+    seen.delete(value);
+    return out;
+  }
+  if (!isPlainObject(value)) {
+    const tag = value.constructor && value.constructor.name ? value.constructor.name : "Object";
+    return `[Object ${tag}]`;
+  }
+  seen.add(value);
+  const out = {};
+  const keys = Object.keys(value);
+  const limit = Math.min(keys.length, MAX_JSON_ITEMS);
+  for (let i = 0; i < limit; i += 1) {
+    const k = keys[i];
+    out[k] = boundJsonValue(value[k], depth + 1, seen);
+  }
+  if (keys.length > limit) {
+    out._truncated_keys = keys.length - limit;
+  }
+  seen.delete(value);
+  return out;
+}
+
 function safeJsonValue(value) {
-  if (value === undefined) return null;
   try {
-    return JSON.parse(
-      JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? String(v) : v))
-    );
+    const bounded = boundJsonValue(value, 0, new Set());
+    const encoded = JSON.stringify(bounded);
+    if (encoded && encoded.length > MAX_JSON_BYTES) {
+      return { _truncated: true, bytes: encoded.length };
+    }
+    return bounded;
   } catch (_err) {
-    return String(value);
+    return "[Unserializable]";
   }
 }
 
 function serializeArguments(args) {
-  if (
-    args.length === 1 &&
-    args[0] !== null &&
-    typeof args[0] === "object" &&
-    !Array.isArray(args[0])
-  ) {
-    return safeJsonValue(args[0]);
+  if (args.length === 1 && isPlainObject(args[0])) {
+    const val = safeJsonValue(args[0]);
+    return isPlainObject(val) ? val : { arg0: val };
   }
   const named = {};
-  for (let i = 0; i < args.length; i += 1) {
+  const limit = Math.min(args.length, MAX_JSON_ITEMS);
+  for (let i = 0; i < limit; i += 1) {
     named[`arg${i}`] = safeJsonValue(args[i]);
+  }
+  if (args.length > limit) {
+    named._truncated_args = args.length - limit;
   }
   return named;
 }
@@ -176,6 +255,10 @@ function postJsonAsync(endpoint, body) {
           const chunks = [];
           res.on("data", (c) => chunks.push(c));
           res.on("end", () => {
+            if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+              resolve(null);
+              return;
+            }
             try {
               const raw = Buffer.concat(chunks).toString("utf8") || "{}";
               const parsed = JSON.parse(raw);
@@ -207,7 +290,7 @@ const SYNC_WORKER_SCRIPT = [
   "const transport=target.protocol==='https:'?https:http;",
   "const req=transport.request(target,{method:'POST',headers:cfg.headers,timeout:cfg.timeout},(res)=>{",
   "const c=[];res.on('data',(d)=>c.push(d));",
-  "res.on('end',()=>{process.stdout.write(Buffer.concat(c).toString('utf8')||'{}');});",
+  "res.on('end',()=>{if(!res.statusCode||res.statusCode<200||res.statusCode>=300){process.exit(1);}process.stdout.write(Buffer.concat(c).toString('utf8')||'{}');});",
   "});",
   "req.on('timeout',()=>{req.destroy();process.exit(1);});",
   "req.on('error',()=>{process.exit(1);});",
@@ -267,62 +350,100 @@ function isGeneratorFunction(fn) {
   return ctorName === "GeneratorFunction" || ctorName === "AsyncGeneratorFunction";
 }
 
+function isClassFunction(fn) {
+  if (typeof fn !== "function") return false;
+  try {
+    return /^\s*class\b/.test(Function.prototype.toString.call(fn));
+  } catch (_err) {
+    return false;
+  }
+}
+
+function copyFunctionMetadata(wrapped, fn, fallbackName) {
+  try {
+    Object.defineProperty(wrapped, "name", {
+      value: fn.name || fallbackName,
+      configurable: true,
+    });
+  } catch (_err) {
+    // ignore metadata copy errors
+  }
+  try {
+    Object.defineProperty(wrapped, "length", {
+      value: fn.length,
+      configurable: true,
+    });
+  } catch (_err) {
+    // ignore metadata copy errors
+  }
+}
+
+function runAsyncThroughDoor(toolName, fn, thisArg, args) {
+  return (async () => {
+    const { body, missed } = buildBeginBody(toolName, args);
+    const decision = await postJsonAsync("/begin", body);
+    if (decision === null) {
+      recordMissed(toolName, missed);
+    } else if (decision.run === false) {
+      if (decision.mode === "timeout_before_commit") {
+        await sleepAsync(delayMs(decision));
+      }
+      throw heldError(decision);
+    }
+    const callId = String((decision && decision.id) || "");
+    let result;
+    try {
+      result = await fn.apply(thisArg, args);
+    } catch (err) {
+      if (callId) {
+        await postJsonAsync("/end", { id: callId, ok: false, error: formatError(err) });
+      }
+      throw err;
+    }
+    if (callId) {
+      const answer = await postJsonAsync("/end", {
+        id: callId,
+        ok: true,
+        result: safeJsonValue(result),
+      });
+      if (answer && answer.lost) {
+        await sleepAsync(delayMs(answer));
+        throw new ToolTimedOut("the request timed out");
+      }
+    }
+    return result;
+  })();
+}
+
 function door(toolName, fn) {
-  if (typeof fn !== "function" || fn.__alk_world_door__ || isGeneratorFunction(fn)) {
+  if (
+    typeof fn !== "function" ||
+    fn.__alk_world_door__ ||
+    isGeneratorFunction(fn) ||
+    isClassFunction(fn)
+  ) {
     return fn;
   }
-  const isAsync = fn.constructor && fn.constructor.name === "AsyncFunction";
-  if (isAsync) {
-    const wrappedAsync = async function alkDoorAsync(...args) {
-      const { body, missed } = buildBeginBody(toolName, args);
-      const decision = await postJsonAsync("/begin", body);
-      if (decision === null) {
-        recordMissed(toolName, missed);
-      } else if (decision.run === false) {
-        if (Object.prototype.hasOwnProperty.call(decision, "answered")) {
-          return decision.answered;
-        }
-        if (decision.mode === "timeout_before_commit") {
-          await sleepAsync(delayMs(decision));
-        }
-        throw heldError(decision);
-      }
-      const callId = String((decision && decision.id) || "");
-      let result;
-      try {
-        result = await fn.apply(this, args);
-      } catch (err) {
-        if (callId) {
-          await postJsonAsync("/end", { id: callId, ok: false, error: formatError(err) });
-        }
-        throw err;
-      }
-      if (callId) {
-        const answer = await postJsonAsync("/end", {
-          id: callId,
-          ok: true,
-          result: safeJsonValue(result),
-        });
-        if (answer && answer.lost) {
-          await sleepAsync(delayMs(answer));
-          throw new ToolTimedOut("the request timed out");
-        }
-      }
-      return result;
+  const isAsyncFn = fn.constructor && fn.constructor.name === "AsyncFunction";
+  if (isAsyncFn) {
+    const wrappedAsync = function alkDoorAsync(...args) {
+      return runAsyncThroughDoor(toolName, fn, this, args);
     };
+    copyFunctionMetadata(wrappedAsync, fn, toolName);
     wrappedAsync.__alk_world_door__ = true;
     return wrappedAsync;
   }
 
-  const wrappedSync = function alkDoorSync(...args) {
+  let seenThenable = false;
+  const wrapped = function alkDoor(...args) {
+    if (seenThenable) {
+      return runAsyncThroughDoor(toolName, fn, this, args);
+    }
     const { body, missed } = buildBeginBody(toolName, args);
     const decision = postJsonSync("/begin", body);
     if (decision === null) {
       recordMissed(toolName, missed);
     } else if (decision.run === false) {
-      if (Object.prototype.hasOwnProperty.call(decision, "answered")) {
-        return decision.answered;
-      }
       if (decision.mode === "timeout_before_commit") {
         sleepSync(delayMs(decision));
       }
@@ -339,6 +460,7 @@ function door(toolName, fn) {
       throw err;
     }
     if (result && typeof result.then === "function") {
+      seenThenable = true;
       return result.then(
         async (resolved) => {
           if (callId) {
@@ -379,8 +501,9 @@ function door(toolName, fn) {
     }
     return result;
   };
-  wrappedSync.__alk_world_door__ = true;
-  return wrappedSync;
+  copyFunctionMetadata(wrapped, fn, toolName);
+  wrapped.__alk_world_door__ = true;
+  return wrapped;
 }
 
 function loadBindings() {
@@ -394,29 +517,113 @@ function loadBindings() {
   }
 }
 
-function patchExport(exportsObj, exportPath, toolName) {
-  if (!exportPath) {
-    return typeof exportsObj === "function" ? door(toolName, exportsObj) : exportsObj;
+function writeMarkOnce() {
+  if (!MARK_PATH || writeMarkOnce.done) return;
+  try {
+    fs.writeFileSync(MARK_PATH, "ok\n", "utf8");
+    writeMarkOnce.done = true;
+  } catch (_err) {
+    // ignore mark write failures
   }
-  if (!exportsObj || (typeof exportsObj !== "object" && typeof exportsObj !== "function")) {
-    return exportsObj;
+}
+writeMarkOnce.done = false;
+
+function matchesBindingModule(request, normResolved, modSpec) {
+  if (!modSpec) return false;
+  const isBarePackage =
+    !modSpec.startsWith(".") &&
+    !path.isAbsolute(modSpec) &&
+    !modSpec.includes("/") &&
+    !modSpec.includes("\\");
+  if (isBarePackage) {
+    return request === modSpec;
   }
-  const parts = String(exportPath).split(".").filter(Boolean);
-  if (parts.length === 0) return exportsObj;
-  let owner = exportsObj;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    owner = owner && owner[parts[i]];
-    if (!owner) return exportsObj;
+  const normMod = path.isAbsolute(modSpec)
+    ? path.resolve(modSpec)
+    : path.resolve(process.cwd(), modSpec);
+  if (normResolved === normMod) return true;
+  if (!path.extname(normMod)) {
+    for (const ext of [".js", ".cjs", ".mjs"]) {
+      if (normResolved === normMod + ext) return true;
+    }
   }
-  const leaf = parts[parts.length - 1];
-  if (typeof owner[leaf] === "function") {
-    owner[leaf] = door(toolName, owner[leaf]);
+  return false;
+}
+
+function patchExport(exportsObj, exportPath, toolName, resolvedFilename) {
+  try {
+    if (!exportPath) {
+      if (
+        typeof exportsObj !== "function" ||
+        isGeneratorFunction(exportsObj) ||
+        isClassFunction(exportsObj)
+      ) {
+        return { value: exportsObj, wrapped: false };
+      }
+      const wrappedFn = door(toolName, exportsObj);
+      if (resolvedFilename && Module._cache && Module._cache[resolvedFilename]) {
+        const mod = Module._cache[resolvedFilename];
+        if (mod && mod.exports === exportsObj) {
+          try {
+            mod.exports = wrappedFn;
+          } catch (_err) {
+            // ignore non-writable cache entry
+          }
+        }
+      }
+      return { value: wrappedFn, wrapped: Boolean(wrappedFn.__alk_world_door__) };
+    }
+    if (!exportsObj || (typeof exportsObj !== "object" && typeof exportsObj !== "function")) {
+      return { value: exportsObj, wrapped: false };
+    }
+    const parts = String(exportPath).split(".").filter(Boolean);
+    if (parts.length === 0) return { value: exportsObj, wrapped: false };
+    let owner = exportsObj;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      owner = owner && owner[parts[i]];
+      if (!owner || (typeof owner !== "object" && typeof owner !== "function")) {
+        return { value: exportsObj, wrapped: false };
+      }
+    }
+    const leaf = parts[parts.length - 1];
+    const current = owner[leaf];
+    if (
+      typeof current !== "function" ||
+      isGeneratorFunction(current) ||
+      isClassFunction(current)
+    ) {
+      return { value: exportsObj, wrapped: false };
+    }
+    const wrappedFn = door(toolName, current);
+    const desc = Object.getOwnPropertyDescriptor(owner, leaf);
+    if (desc) {
+      if (desc.writable) {
+        owner[leaf] = wrappedFn;
+        return { value: exportsObj, wrapped: true };
+      }
+      if (desc.configurable) {
+        Object.defineProperty(owner, leaf, {
+          value: wrappedFn,
+          enumerable: Boolean(desc.enumerable),
+          configurable: true,
+          writable: true,
+        });
+        return { value: exportsObj, wrapped: true };
+      }
+      UNREACHED.add(toolName);
+      return { value: exportsObj, wrapped: false };
+    }
+    owner[leaf] = wrappedFn;
+    return { value: exportsObj, wrapped: true };
+  } catch (_err) {
+    UNREACHED.add(toolName);
+    return { value: exportsObj, wrapped: false };
   }
-  return exportsObj;
 }
 
 function installHook() {
   globalThis.__alk_world_door__ = door;
+  globalThis.__alk_world_door_unreached__ = UNREACHED;
   globalThis.__alk_world_door_errors__ = {
     ToolTimedOut,
     ToolUnavailable,
@@ -440,23 +647,22 @@ function installHook() {
         const modSpec = String(binding.module || "").trim();
         const toolName = String(binding.tool || "").trim();
         if (!modSpec || !toolName) continue;
-        const normMod = path.isAbsolute(modSpec)
-          ? path.resolve(modSpec)
-          : path.resolve(process.cwd(), modSpec);
-        if (normResolved === normMod || request === modSpec) {
-          loaded = patchExport(loaded, binding.export || "", toolName);
+        if (!matchesBindingModule(request, normResolved, modSpec)) continue;
+        const outcome = patchExport(loaded, binding.export || "", toolName, resolved);
+        loaded = outcome.value;
+        if (outcome.wrapped) {
+          writeMarkOnce();
+        } else if (ROUTE_MODE && UNREACHED.has(toolName)) {
+          throw new ToolUnavailable(
+            `world door could not wrap bound tool "${toolName}"`
+          );
         }
       }
       return loaded;
     };
     Module._alkWorldDoorPatched = true;
-  }
-  if (MARK_PATH) {
-    try {
-      fs.writeFileSync(MARK_PATH, "ok\n", "utf8");
-    } catch (_err) {
-      // ignore mark write failures
-    }
+  } else if (bindings.length === 0) {
+    writeMarkOnce();
   }
 }
 
@@ -482,18 +688,20 @@ def write_js_door_preload(
     *,
     door_url: str,
     mark_path: Path | None = None,
-    existing_node_options: str = "",
+    route_mode: bool = False,
+    existing_node_options: str | None = None,
 ) -> dict[str, str]:
     """Write ``alk_world_door_preload.cjs`` and return Node env vars to activate it."""
     directory.mkdir(parents=True, exist_ok=True)
     preload_path = (directory / JS_DOOR_PRELOAD_FILENAME).resolve()
     preload_path.write_text(render_js_door_preload(), encoding="utf-8")
-    require_flag = f"--require {shlex.quote(str(preload_path))}"
-    node_options = (
-        f"{existing_node_options.strip()} {require_flag}".strip()
-        if existing_node_options.strip()
-        else require_flag
-    )
+    require_flag = _node_require_option(preload_path)
+    base_options = (
+        os.environ.get("NODE_OPTIONS", "")
+        if existing_node_options is None
+        else existing_node_options
+    ).strip()
+    node_options = f"{base_options} {require_flag}".strip() if base_options else require_flag
     env = {
         "NODE_OPTIONS": node_options,
         "ALK_WORLD_DOOR_URL": door_url.rstrip("/"),
@@ -511,4 +719,6 @@ def write_js_door_preload(
     }
     if mark_path is not None:
         env["ALK_WORLD_DOOR_MARK"] = str(mark_path)
+    if route_mode:
+        env["ALK_WORLD_DOOR_ROUTE"] = "1"
     return env

@@ -2143,3 +2143,326 @@ def test_js_in_process_door_enforces_faults_lost_answers_and_errors_live(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_js_in_process_door_handles_getter_only_and_frozen_exports_and_route_mode(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # 1. Configurable getter-only export (esbuild/tsc style) -> wrapped cleanly
+        getter_mod = tmp_path / "getter_tools.cjs"
+        getter_mod.write_text(
+            "function doRefund(a) { return { ok: true, id: a.id }; }\n"
+            "Object.defineProperty(module.exports, 'doRefund', {\n"
+            "  enumerable: true,\n"
+            "  configurable: true,\n"
+            "  get: () => doRefund,\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        # 2. Frozen module.exports -> fail open in normal mode, fail closed in route mode
+        frozen_mod = tmp_path / "frozen_tools.cjs"
+        frozen_mod.write_text(
+            "module.exports = Object.freeze({ lockedOp: (a) => ({ kept: a.x }) });\n",
+            encoding="utf-8",
+        )
+        agent_normal = tmp_path / "agent_normal.cjs"
+        agent_normal.write_text(
+            "const g = require('./getter_tools.cjs');\n"
+            "const f = require('./frozen_tools.cjs');\n"
+            "const r1 = g.doRefund({ id: 'G1' });\n"
+            "const r2 = f.lockedOp({ x: 9 });\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  r1, r2, unreached: Array.from(globalThis.__alk_world_door_unreached__),\n"
+            "}));\n",
+            encoding="utf-8",
+        )
+        mark_normal = tmp_path / "normal.mark"
+        env_normal = write_js_door_preload(
+            tmp_path / "preload with spaces",
+            [
+                {"module": str(getter_mod), "export": "doRefund", "tool": "do_refund"},
+                {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
+            ],
+            door_url=door_url,
+            mark_path=mark_normal,
+        )
+        proc = subprocess.run(
+            [node, str(agent_normal)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_normal},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"ok": True, "id": "G1"}
+        assert out["r2"] == {"kept": 9}
+        assert out["unreached"] == ["locked_op"]
+        assert mark_normal.is_file()
+        assert [r["name"] for r in log.rows()] == ["do_refund"]
+
+        # Route mode on frozen module -> must fail closed and NOT write mark file.
+        agent_route = tmp_path / "agent_route.cjs"
+        agent_route.write_text("require('./frozen_tools.cjs');\n", encoding="utf-8")
+        mark_route = tmp_path / "route.mark"
+        env_route = write_js_door_preload(
+            tmp_path / "preload route",
+            [{"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"}],
+            door_url=door_url,
+            mark_path=mark_route,
+            route_mode=True,
+        )
+        proc_route = subprocess.run(
+            [node, str(agent_route)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_route},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc_route.returncode != 0
+        assert "ToolUnavailable" in proc_route.stderr
+        assert not mark_route.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_preserves_node_options_thenable_dotted_direct_and_metadata(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    monkeypatch.setenv("NODE_OPTIONS", "--no-warnings")
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        # Dotted export + promise-returning non-async fn + class export + metadata
+        mod_a = tmp_path / "mod_a.cjs"
+        mod_a.write_text(
+            "class Client { constructor(id) { this.id = id; } }\n"
+            "function thenableTool(client, tag) {\n"
+            "  return Promise.resolve({ tag, seen: client.id });\n"
+            "}\n"
+            "module.exports = { Client, api: { nested: { thenableTool } } };\n",
+            encoding="utf-8",
+        )
+        # Direct function export (module.exports = fn)
+        mod_direct = tmp_path / "direct_tool.cjs"
+        mod_direct.write_text(
+            "module.exports = function directAction(x) { return { doubled: x * 2 }; };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const a = require('./mod_a.cjs');\n"
+            "const d1 = require('./direct_tool.cjs');\n"
+            "const d2 = require('./direct_tool.cjs');\n"
+            "(async () => {\n"
+            "  const c = new a.Client('c-1');\n"
+            "  const r1 = await a.api.nested.thenableTool(c, 'first');\n"
+            "  const r2 = await a.api.nested.thenableTool(c, 'second');\n"
+            "  const r3 = d2(21);\n"
+            "  process.stdout.write(JSON.stringify({\n"
+            "    r1, r2, r3,\n"
+            "    sameDirect: d1 === d2,\n"
+            "    classWrapped: Boolean(a.Client.__alk_world_door__),\n"
+            "    fnName: a.api.nested.thenableTool.name,\n"
+            "    fnLength: a.api.nested.thenableTool.length,\n"
+            "  }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        mark_unused = tmp_path / "unused.mark"
+        env_unused = write_js_door_preload(
+            tmp_path / "preload dir",
+            [{"module": str(mod_a), "export": "api.nested.thenableTool", "tool": "thenable_tool"}],
+            door_url=door_url,
+            mark_path=mark_unused,
+        )
+        assert "--no-warnings" in env_unused["NODE_OPTIONS"]
+        assert '--require="' in env_unused["NODE_OPTIONS"]
+        # Mark must NOT be written when bound module is never loaded.
+        noop = subprocess.run(
+            [node, "-e", "process.stdout.write('ok')"],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_unused},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert noop.returncode == 0, noop.stderr
+        assert not mark_unused.exists()
+
+        env_full = write_js_door_preload(
+            tmp_path / "preload dir",
+            [
+                {"module": str(mod_a), "export": "api.nested.thenableTool", "tool": "thenable_tool"},
+                {"module": str(mod_a), "export": "Client", "tool": "client_ctor"},
+                {"module": str(mod_direct), "export": "", "tool": "direct_action"},
+            ],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **env_full},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"tag": "first", "seen": "c-1"}
+        assert out["r2"] == {"tag": "second", "seen": "c-1"}
+        assert out["r3"] == {"doubled": 42}
+        assert out["sameDirect"] is True
+        assert out["classWrapped"] is False
+        assert out["fnName"] == "thenableTool"
+        assert out["fnLength"] == 2
+
+        rows = log.rows()
+        assert [r["name"] for r in rows] == [
+            "thenable_tool",
+            "thenable_tool",
+            "direct_action",
+        ]
+        # Non-plain object positional arg serialized as bounded type tag.
+        assert rows[0]["arguments"]["arg0"] == "[Object Client]"
+        assert rows[0]["arguments"]["arg1"] == "first"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_refused_timeout_before_commit_and_unrecorded_accounting(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    begins: list[dict] = []
+    call_num = {"n": 0}
+
+    class _DoorStub(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if self.path == "/begin":
+                begins.append(body)
+                call_num["n"] += 1
+                n = call_num["n"]
+                if n == 1:
+                    resp = {
+                        "run": False,
+                        "outcome": "refused",
+                        "status": 403,
+                        "detail": "policy_denied",
+                    }
+                elif n == 2:
+                    resp = {
+                        "run": False,
+                        "mode": "timeout_before_commit",
+                        "delay_seconds": 0,
+                    }
+                elif n == 3:
+                    # Simulate malformed/unreachable door response -> counted as unrecorded
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                else:
+                    resp = {"run": True, "id": "call-4"}
+            else:
+                resp = {"lost": False}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DoorStub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    door_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "async function op(a) { return { v: a.n }; }\n"
+            "module.exports = { op };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const t = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const results = [];\n"
+            "  for (const n of [1, 2, 3, 4]) {\n"
+            "    try {\n"
+            "      results.push({ ok: await t.op({ n }) });\n"
+            "    } catch (e) {\n"
+            "      results.push({ err: e.name + ':' + e.message });\n"
+            "    }\n"
+            "  }\n"
+            "  process.stdout.write(JSON.stringify(results));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [{"module": str(tools_js), "export": "op", "tool": "op"}],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        results = json.loads(proc.stdout)
+        assert results[0]["err"].startswith("ToolRefused:")
+        assert results[1]["err"].startswith("ToolTimedOut:")
+        assert results[2] == {"ok": {"v": 3}}
+        assert results[3] == {"ok": {"v": 4}}
+        # Call 3 failed to reach door -> call 4 reports unrecorded=1.
+        assert begins[3].get("unrecorded") == 1
+    finally:
+        server.shutdown()
+        server.server_close()
