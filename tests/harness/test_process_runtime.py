@@ -15863,7 +15863,9 @@ def test_poll_runtime_health_schema_error_scoping_and_reset_offsets() -> None:
         "FATAL: [worker pid 42501] crashed\n",
         "Server failed binding to port 42501\n",
         "ERROR: permission denied for table orders (SQLSTATE 42501)\n",
-        "ERROR: must be owner of table orders (SQLSTATE 42501)\n",
+        "ERROR: permission denied for database world_db (SQLSTATE 42501)\n",
+        "INFO: schema check saw CREATE TABLE orders\n"
+        "ERROR: permission denied for table orders (SQLSTATE 42501)\n",
         "error: { code: '42501' }\n",
     ],
 )
@@ -15956,3 +15958,108 @@ def test_scheduler_health_poll_abort_and_fault_do_not_retry_schema_change() -> N
     dumped = hf.model_dump(mode="json")
     assert dumped["cause"] == "service_schema_change_refused"
     assert "42501" not in dumped["cause"]
+
+
+@pytest.mark.parametrize(
+    "ddl_error_log",
+    [
+        "ERROR: must be owner of table orders (SQLSTATE 42501)\n",
+        "ERROR: must be owner of index idx_orders_created\n",
+        "ERROR: must be owner of materialized view mv_orders\n",
+        'ERROR: permission denied to create extension "pgcrypto"\n',
+    ],
+)
+def test_owner_and_extension_ddl_denials_classify_as_schema_change(
+    ddl_error_log: str,
+) -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle(ddl_error_log)
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.domain is FailureDomain.ENVIRONMENT
+    assert excinfo.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
+def test_reset_sync_plumbs_kept_handle_offsets_to_poll_runtime_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    manifest = _manifest()
+    stale_line = "ERROR: permission denied for schema public\n"
+    kept_tools = FakeHandle(stale_line)
+    live_agent = FakeHandle("")
+    spawned_tools = pr.SpawnedWorldProcess("tools-api", kept_tools, 15001, 0)
+    spawned_agent = pr.SpawnedWorldProcess("agent", live_agent, 15002, 0)
+
+    runtime = pr.EnvironmentRuntime(
+        runtime_id="rt-reset-offset",
+        world_index=0,
+        bundle_digest="abc1234",
+        state=pr.RuntimeState.READY,
+        endpoints={},
+    )
+
+    mgr = pr.ProcessRuntimeManager.__new__(pr.ProcessRuntimeManager)
+    mgr._manifest = manifest
+    mgr._context = SimpleNamespace(
+        egress_proxies={},
+        seed_states={},
+        store_paths={},
+    )
+    mgr._build_output = SimpleNamespace(bundle_digest="abc1234")
+    mgr._world_handles = {
+        0: {"tools-api": spawned_tools, "agent": spawned_agent},
+    }
+    mgr._world_runtimes = {0: runtime}
+    mgr._world_lock = __import__("threading").Lock()
+    mgr._runtime_locks = {}
+
+    captured: dict[str, Any] = {}
+
+    def _fake_reset_world(
+        _manifest,
+        *,
+        world_index: int,
+        context: Any,
+        existing_handles: Any,
+        in_place: bool = False,
+        **_kwargs: Any,
+    ):
+        captured["in_place"] = in_place
+        return pr.WorldSpawnResult(
+            handles=dict(existing_handles),
+            endpoints=runtime.endpoints,
+        )
+
+    def _fake_poll_health(
+        _manifest,
+        _runtime,
+        *,
+        output_offsets: Any = None,
+        **_kwargs: Any,
+    ) -> bool:
+        captured["output_offsets"] = output_offsets
+        return True
+
+    monkeypatch.setattr(pr, "reset_world", _fake_reset_world)
+    monkeypatch.setattr(pr, "_poll_runtime_health", _fake_poll_health)
+    monkeypatch.setattr(mgr, "_surface_for_world", lambda _w: (None, None))
+    monkeypatch.setattr(mgr, "_agent_control_handle", lambda _h: live_agent)
+
+    mgr._reset_sync(runtime, keep_processes=True)
+    assert captured["in_place"] is True
+    assert captured["output_offsets"]["tools-api"] == (kept_tools, len(stale_line))
+    assert captured["output_offsets"]["agent"] == (live_agent, 0)

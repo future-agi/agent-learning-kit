@@ -5393,7 +5393,9 @@ def _postgres_probe_credentials(
 
 _SCHEMA_PERMISSION_DENIED_RE = re.compile(
     r"permission denied for schema\b"
-    r"|permission denied to create temporary tables\b",
+    r"|permission denied to create temporary tables\b"
+    r"|permission denied to create extension\b"
+    r"|must be owner of (?:table|index|sequence|view|materialized view|type)\b",
     re.IGNORECASE,
 )
 _SQLSTATE_42501_RE = re.compile(
@@ -5455,8 +5457,9 @@ def _is_world_db_schema_change_error(output: str) -> bool:
     tail = output[-4096:]
     if _SCHEMA_PERMISSION_DENIED_RE.search(tail):
         return True
-    return bool(
-        _SQLSTATE_42501_RE.search(tail) and _SCHEMA_DDL_CONTEXT_RE.search(tail)
+    return any(
+        _SQLSTATE_42501_RE.search(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
+        for line in tail.splitlines()
     )
 
 
