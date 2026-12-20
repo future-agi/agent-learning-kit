@@ -2991,7 +2991,6 @@ def test_model_error_failure_message_matches_error_kind(
     assert forbidden_substring not in failure["message"].lower()
 
 
-
 def test_free_code_walk_discovers_node_http_agent_from_package_json_without_model_step(
     tmp_path, ai
 ) -> None:
@@ -3045,7 +3044,7 @@ def test_free_code_walk_does_not_promote_plain_node_web_server_without_agent_dep
             ),
         },
     )
-    ai.outcome = AiOutcome("none", (), 0, True)
+    ai.outcome = _outcome("none")
     output = tmp_path / "out"
 
     assert _scan(_job(), source, output) == 0

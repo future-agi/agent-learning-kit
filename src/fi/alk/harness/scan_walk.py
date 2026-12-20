@@ -6500,44 +6500,6 @@ class _Walk:
                 coordinators.add(winner)
                 covered.update(targets)
 
-        # Free Node agent discovery: promote a package.json start/main HTTP server entry
-        # when its project declares an agent framework dependency and has no JS candidate yet.
-        represented_js_projs = {
-            project_of(path)
-            for path in work_signs
-            if not is_side(path) and path.endswith(_SCRIPT_SUFFIXES)
-        }
-        for proj, entries in sorted(self.js_entries.items()):
-            if (
-                proj in represented_js_projs
-                or proj not in self.js_agent_dep_projects
-                or self._is_js_sdk_self_folder(proj)
-            ):
-                continue
-            for entry_path in entries:
-                if (
-                    entry_path in work_signs
-                    or not entry_path.endswith(_SCRIPT_SUFFIXES)
-                    or _is_never_agent_path(entry_path)
-                    or is_side(entry_path)
-                    or is_js_test_path(entry_path)
-                ):
-                    continue
-                facts = self.facts.get(entry_path)
-                if (
-                    facts is None
-                    or facts.is_barrel_only
-                    or facts.is_browser_client_only
-                    or facts.is_react_hook_only
-                    or facts.is_mcp_server_file
-                    or not facts.ast.has_server_or_chat_ui
-                ):
-                    continue
-                work_signs[entry_path] = "agent_py"
-                coordinators.add(entry_path)
-                represented_js_projs.add(proj)
-                break
-
         nodes = sorted(work_signs)
         for node in nodes:
             if work_signs[node] not in ("agent_py", "client", "model") or is_side(node):
@@ -7240,6 +7202,43 @@ class _Walk:
             )
             if sign is not None:
                 signs[path] = sign
+        # Free Node agent discovery: promote a package.json start/main HTTP server entry
+        # directly into `signs` so `agents(signs)`, `candidate_outside_side`, and
+        # `only_weak_outside_side` all recognize it without invoking the model step.
+        represented_js_projs = {
+            self._project_of(path)
+            for path in signs
+            if not _is_side_path(path) and path.endswith(_SCRIPT_SUFFIXES)
+        }
+        for proj, entries in sorted(self.js_entries.items()):
+            if (
+                proj in represented_js_projs
+                or proj not in self.js_agent_dep_projects
+                or self._is_js_sdk_self_folder(proj)
+            ):
+                continue
+            for entry_path in entries:
+                if (
+                    entry_path in signs
+                    or not entry_path.endswith(_SCRIPT_SUFFIXES)
+                    or _is_never_agent_path(entry_path)
+                    or _is_side_path(entry_path)
+                    or is_js_test_path(entry_path)
+                ):
+                    continue
+                facts = self.facts.get(entry_path)
+                if (
+                    facts is None
+                    or facts.is_barrel_only
+                    or facts.is_browser_client_only
+                    or facts.is_react_hook_only
+                    or facts.is_mcp_server_file
+                    or not facts.ast.has_server_or_chat_ui
+                ):
+                    continue
+                signs[entry_path] = "agent_py"
+                represented_js_projs.add(proj)
+                break
         if self.strict_static:
             self._promote_provider_callers(signs)
             if not any(not _is_helper_path(p) for p in signs):
