@@ -637,3 +637,190 @@ def test_a_streamed_tool_call_starts_once(monkeypatch) -> None:
     monkeypatch.setattr(Runner, "run_async", events)
     started = [event for event in asyncio.run(run()) if event.kind == TOOL]
     assert [event.detail.get("call_id") for event in started] == ["fc-1"]
+
+
+def test_repeat_read_guard_denies_redundant_read_and_allows_pagination_or_change(
+    tmp_path,
+) -> None:
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "agent.py"
+    target.write_text(
+        "\n".join(f"line_{i} = {i}" for i in range(1, 21)), encoding="utf-8"
+    )
+
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Read once",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+
+    async def exercise():
+        session._calls = 1
+        first = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 10},
+            tool_context=None,
+        )
+        assert not first.get("is_error")
+
+        session._calls = 2
+        dup = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 10},
+            tool_context=None,
+        )
+        assert dup.get("is_error") is True
+        assert "already in your context" in dup["content"][0]["text"]
+        assert session._rereads.streak[""] == 1
+
+        session._calls = 3
+        page2 = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 11, "limit": 10},
+            tool_context=None,
+        )
+        assert not page2.get("is_error")
+        assert session._rereads.streak[""] == 0
+
+        target.write_text(
+            "\n".join(f"updated_{i} = {i}" for i in range(1, 25)),
+            encoding="utf-8",
+        )
+        session._calls = 4
+        after_edit = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 10},
+            tool_context=None,
+        )
+        assert not after_edit.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_repeat_read_guard_trips_circuit_breaker_before_max_turns(
+    tmp_path, monkeypatch
+) -> None:
+    from google.adk.models.google_llm import Gemini
+    from google.adk.models.llm_response import LlmResponse
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec, StageDone
+    from fi.alk.harness.backends.vertex_gemini import (
+        REREADS_BEFORE_STOP,
+        VertexGeminiSession,
+    )
+
+    target = tmp_path / "loop.py"
+    target.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    call_counter = {"n": 0}
+
+    async def looping_read(self, llm_request, stream=False):
+        call_counter["n"] += 1
+        yield LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=f"fc-{call_counter['n']}",
+                            name="Read",
+                            args={"file_path": str(target)},
+                        )
+                    )
+                ],
+            )
+        )
+
+    monkeypatch.setattr(Gemini, "generate_content_async", looping_read)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
+
+    async def run():
+        session = VertexGeminiSession(
+            SessionSpec(
+                system_prompt="Read loop",
+                builtins=("Read",),
+                cwd=str(tmp_path),
+                max_turns=140,
+            ),
+            model="gemini-3.7-flash",
+        )
+        await session.start()
+        try:
+            await session.send("Inspect loop.py")
+            return [event async for event in session.replies()][-1]
+        finally:
+            await session.stop()
+
+    done = asyncio.run(run())
+    assert isinstance(done, StageDone)
+    assert done.is_error is True
+    assert done.outcome == "failed"
+    assert any("redundant re-reads" in err for err in done.errors)
+    assert call_counter["n"] == REREADS_BEFORE_STOP + 1
+
+
+def test_repeat_read_guard_resets_on_non_read_tool_and_history_pruning(
+    tmp_path,
+) -> None:
+    from fi.alk.harness.backends import SessionSpec, ToolServer, ToolSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "notes.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    async def save_handler(args: dict) -> dict:
+        return {"content": [{"type": "text", "text": "saved"}]}
+
+    server = ToolServer(
+        name="work",
+        tools=(
+            ToolSpec(
+                name="save_note",
+                description="Save a note",
+                input_schema={"type": "object", "properties": {}},
+                handler=save_handler,
+            ),
+        ),
+    )
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Use tools",
+            builtins=("Read",),
+            servers={"work": server},
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    tools = {t.name: t for t in session._tools()}
+
+    async def exercise():
+        session._calls = 1
+        first = await tools["Read"].run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert not first.get("is_error")
+
+        session._calls = 2
+        dup = await tools["Read"].run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert dup.get("is_error") is True
+        assert session._rereads.streak[""] == 1
+
+        await tools["work__save_note"].run_async(args={}, tool_context=None)
+        assert session._rereads.streak[""] == 0
+
+        session._rereads.on_history_pruned("")
+        session._calls = 3
+        reread = await tools["Read"].run_async(
+            args={"file_path": str(target)}, tool_context=None
+        )
+        assert not reread.get("is_error")
+
+    asyncio.run(exercise())
