@@ -52,6 +52,10 @@ const MAX_RESULT_BYTES = 1_048_576;
 const UNRECORDED = Object.create(null);
 const UNREACHED = new Set();
 const BUILTINS = new Set(Module.builtinModules || []);
+const PROXY_TARGET = new WeakMap();
+const PROXY_RAW_FN = new WeakMap();
+const TRANSPILED_ASYNC_CALL_RE =
+  /^(?:\/\*[\s\S]*?\*\/\s*)*(?:(?:\(\s*0\s*,\s*)?(?:[A-Za-z_$][\w$]*\s*\.\s*)?(?:__awaiter|__async|_asyncToGenerator|_async_to_generator)\s*\)?)\s*\(/;
 const SKIP_FUNCTION_META_KEYS = new Set([
   "name",
   "length",
@@ -519,27 +523,142 @@ function recordMissed(toolName, missed) {
 }
 
 function isGeneratorFunction(fn) {
-  const ctorName = fn && fn.constructor ? fn.constructor.name : "";
+  const raw = PROXY_TARGET.get(fn) || PROXY_RAW_FN.get(fn) || fn;
+  const ctorName = raw && raw.constructor ? raw.constructor.name : "";
   return ctorName === "GeneratorFunction" || ctorName === "AsyncGeneratorFunction";
 }
 
 function isClassFunction(fn) {
   if (typeof fn !== "function") return false;
+  const raw = PROXY_TARGET.get(fn) || PROXY_RAW_FN.get(fn) || fn;
   try {
-    return /^\s*class\b/.test(Function.prototype.toString.call(fn));
+    return /^\s*class\b/.test(Function.prototype.toString.call(raw));
   } catch (_err) {
     return false;
   }
 }
 
+function skipJsTrivia(src, startIdx) {
+  let i = startIdx;
+  const len = src.length;
+  while (i < len) {
+    if (/\s/.test(src[i])) {
+      i += 1;
+    } else if (src[i] === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < len && src[i] !== "\n" && src[i] !== "\r") i += 1;
+    } else if (src[i] === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i + 1 < len && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      i = Math.min(i + 2, len);
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function extractTopLevelBody(src) {
+  if (!src || /\{\s*\[native code\]\s*\}$/.test(src)) return "";
+  let i = skipJsTrivia(src, 0);
+  const len = src.length;
+  const singleArrow = src.slice(i).match(/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/);
+  if (singleArrow) {
+    return src.slice(skipJsTrivia(src, i + singleArrow[0].length));
+  }
+  let openIdx = -1;
+  while (i < len) {
+    i = skipJsTrivia(src, i);
+    if (i >= len) break;
+    const ch = src[i];
+    if (ch === "(") {
+      openIdx = i;
+      break;
+    }
+    if (ch === "[") {
+      let bracketDepth = 1;
+      i += 1;
+      while (i < len && bracketDepth > 0) {
+        if (src[i] === "[") bracketDepth += 1;
+        else if (src[i] === "]") bracketDepth -= 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "{" || (ch === "=" && src[i + 1] === ">")) return "";
+    i += 1;
+  }
+  if (openIdx === -1) return "";
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  let closeIdx = -1;
+  for (i = openIdx + 1; i < len; i += 1) {
+    const ch = src[i];
+    const next = i + 1 < len ? src[i + 1] : "";
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 1;
+      while (i + 1 < len && src[i + 1] !== "\n" && src[i + 1] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 1;
+      while (i + 2 < len && !(src[i + 1] === "*" && src[i + 2] === "/")) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth === 0 && ch === ")") {
+        closeIdx = i;
+        break;
+      }
+      depth -= 1;
+    }
+  }
+  if (closeIdx === -1) return "";
+  i = skipJsTrivia(src, closeIdx + 1);
+  if (src[i] === "=" && src[i + 1] === ">") {
+    i = skipJsTrivia(src, i + 2);
+  }
+  return src.slice(i);
+}
+
 function isTranspiledAsyncFunction(fn) {
   if (typeof fn !== "function") return false;
-  if (fn.constructor && fn.constructor.name === "AsyncFunction") return true;
+  const raw = PROXY_TARGET.get(fn) || PROXY_RAW_FN.get(fn) || fn;
+  if (raw.constructor && raw.constructor.name === "AsyncFunction") return true;
   try {
-    const src = Function.prototype.toString.call(fn);
-    return /\b(?:__awaiter|__async|_asyncToGenerator|_async_to_generator)\s*\(/.test(
-      src
-    );
+    const body = extractTopLevelBody(Function.prototype.toString.call(raw));
+    if (!body) return false;
+    if (body[0] === "{") {
+      let inner = body.slice(skipJsTrivia(body, 1));
+      const directive = inner.match(/^(?:"use strict"|'use strict')\s*;?/);
+      if (directive) {
+        inner = inner.slice(skipJsTrivia(inner, directive[0].length));
+      }
+      const ret = inner.match(/^return\b/);
+      if (!ret) return false;
+      const afterIdx = skipJsTrivia(inner, ret[0].length);
+      if (/[\r\n]/.test(inner.slice(ret[0].length, afterIdx))) return false;
+      return TRANSPILED_ASYNC_CALL_RE.test(inner.slice(afterIdx));
+    }
+    return TRANSPILED_ASYNC_CALL_RE.test(body);
   } catch (_err) {
     return false;
   }
@@ -811,26 +930,29 @@ function updateModuleCache(resolvedFilename, oldExports, newExports) {
 
 function makeWrappedDescriptor(owner, origDesc, current, wrappedFn, toolName) {
   if (origDesc && typeof origDesc.get === "function") {
+    const realOwner = PROXY_TARGET.get(owner) || owner;
     let cachedOrig = current;
     let cachedWrapped = wrappedFn;
     return {
       enumerable: Boolean(origDesc.enumerable),
       configurable: true,
       get() {
-        const live = origDesc.get.call(owner);
+        const live = origDesc.get.call(realOwner);
         if (live === cachedOrig) return cachedWrapped;
+        const rawLive = PROXY_RAW_FN.get(live) || live;
+        if (rawLive === cachedOrig) return cachedWrapped;
         if (
-          typeof live === "function" &&
-          !isGeneratorFunction(live) &&
-          !isClassFunction(live)
+          typeof rawLive === "function" &&
+          !isGeneratorFunction(rawLive) &&
+          !isClassFunction(rawLive)
         ) {
-          cachedOrig = live;
-          cachedWrapped = door(toolName, live);
+          cachedOrig = rawLive;
+          cachedWrapped = door(toolName, rawLive);
           return cachedWrapped;
         }
         return live;
       },
-      set: origDesc.set ? (v) => origDesc.set.call(owner, v) : undefined,
+      set: origDesc.set ? (v) => origDesc.set.call(realOwner, v) : undefined,
     };
   }
   return {
@@ -841,79 +963,177 @@ function makeWrappedDescriptor(owner, origDesc, current, wrappedFn, toolName) {
   };
 }
 
+function isConstructible(fn) {
+  if (typeof fn !== "function") return false;
+  try {
+    Reflect.construct(function alkConstructProbe() {}, [], fn);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
 function cloneWithReplacementProperty(target, propKey, replacementDesc) {
-  const proto = Object.getPrototypeOf(target);
-  let clone;
-  if (typeof target === "function") {
-    clone = function alkExportWrapper(...args) {
-      if (new.target) {
-        return Reflect.construct(target, args, new.target);
+  const realTarget = PROXY_TARGET.get(target) || target;
+  const proto = Object.getPrototypeOf(realTarget);
+  let shadow;
+  if (typeof realTarget === "function") {
+    if (isConstructible(realTarget)) {
+      shadow = function alkExportWrapper() {};
+      Object.setPrototypeOf(shadow, proto);
+      if ("prototype" in realTarget) {
+        shadow.prototype = realTarget.prototype;
       }
-      return Reflect.apply(target, this, args);
-    };
-    Object.setPrototypeOf(clone, proto);
-    try {
-      Object.defineProperty(clone, "name", {
-        value: target.name || "exports",
-        configurable: true,
-      });
-    } catch (_err) {
-      // ignore name copy errors
-    }
-    try {
-      Object.defineProperty(clone, "length", {
-        value: target.length,
-        configurable: true,
-      });
-    } catch (_err) {
-      // ignore length copy errors
+    } else {
+      shadow = () => {};
+      Object.setPrototypeOf(shadow, proto);
     }
   } else {
-    clone = Object.create(proto);
+    shadow = Object.create(proto);
   }
-  let definedTargetKey = false;
-  for (const key of Reflect.ownKeys(target)) {
-    if (key === propKey) {
-      Object.defineProperty(clone, propKey, replacementDesc);
-      definedTargetKey = true;
-      continue;
-    }
-    if (
-      typeof target === "function" &&
-      (key === "prototype" || key === "length" || key === "name")
-    ) {
-      continue;
-    }
-    const d = Object.getOwnPropertyDescriptor(target, key);
-    if (!d) continue;
-    if ("get" in d || "set" in d) {
-      Object.defineProperty(clone, key, {
-        enumerable: Boolean(d.enumerable),
-        configurable: true,
-        get: d.get ? () => target[key] : undefined,
-        set: d.set
-          ? (v) => {
-              target[key] = v;
+  const overrides = new Map();
+  overrides.set(propKey, replacementDesc);
+  const fnProxyCache = new WeakMap();
+
+  const proxy = new Proxy(shadow, {
+    get(_s, prop, receiver) {
+      let val;
+      if (overrides.has(prop)) {
+        const desc = overrides.get(prop);
+        val =
+          "get" in desc || "set" in desc
+            ? desc.get
+              ? desc.get.call(receiver === proxy ? realTarget : receiver)
+              : undefined
+            : desc.value;
+      } else {
+        val = Reflect.get(
+          realTarget,
+          prop,
+          receiver === proxy ? realTarget : receiver
+        );
+      }
+      if (
+        typeof val !== "function" ||
+        isClassFunction(val) ||
+        PROXY_TARGET.has(val)
+      ) {
+        return val;
+      }
+      let bound = fnProxyCache.get(val);
+      if (!bound) {
+        bound = new Proxy(val, {
+          apply(fnTarget, thisArg, argList) {
+            return Reflect.apply(
+              fnTarget,
+              thisArg === proxy ? realTarget : thisArg,
+              argList
+            );
+          },
+        });
+        fnProxyCache.set(val, bound);
+        PROXY_RAW_FN.set(bound, val);
+      }
+      return bound;
+    },
+    set(_s, prop, value, receiver) {
+      if (overrides.has(prop)) {
+        const desc = overrides.get(prop);
+        if ("get" in desc || "set" in desc) {
+          if (typeof desc.set === "function") {
+            desc.set.call(receiver === proxy ? realTarget : receiver, value);
+            return true;
+          }
+          return false;
+        }
+        if (!desc.writable) return false;
+        overrides.set(prop, { ...desc, value });
+        return true;
+      }
+      return Reflect.set(
+        realTarget,
+        prop,
+        value,
+        receiver === proxy ? realTarget : receiver
+      );
+    },
+    has(s, prop) {
+      if (overrides.has(prop) || Reflect.has(realTarget, prop)) return true;
+      const sd = Object.getOwnPropertyDescriptor(s, prop);
+      return Boolean(sd && !sd.configurable);
+    },
+    ownKeys(s) {
+      const keys = new Set(Reflect.ownKeys(realTarget));
+      for (const k of overrides.keys()) {
+        keys.add(k);
+      }
+      for (const k of Reflect.ownKeys(s)) {
+        const sd = Object.getOwnPropertyDescriptor(s, k);
+        if (sd && !sd.configurable) {
+          keys.add(k);
+        }
+      }
+      return Array.from(keys);
+    },
+    getOwnPropertyDescriptor(s, prop) {
+      if (prop === "prototype" && typeof s === "function") {
+        const sd = Object.getOwnPropertyDescriptor(s, "prototype");
+        if (sd && !sd.configurable) {
+          return sd;
+        }
+      }
+      if (overrides.has(prop)) {
+        return { ...overrides.get(prop), configurable: true };
+      }
+      const td = Object.getOwnPropertyDescriptor(realTarget, prop);
+      if (!td) return undefined;
+      return { ...td, configurable: true };
+    },
+    defineProperty(s, prop, descriptor) {
+      if (prop === "prototype" && typeof s === "function") {
+        const sd = Object.getOwnPropertyDescriptor(s, "prototype");
+        if (sd && !sd.configurable) {
+          return Reflect.defineProperty(s, prop, descriptor);
+        }
+      }
+      overrides.set(
+        prop,
+        "get" in descriptor || "set" in descriptor
+          ? {
+              enumerable: Boolean(descriptor.enumerable),
+              configurable: true,
+              get: descriptor.get,
+              set: descriptor.set,
             }
-          : undefined,
-      });
-    } else {
-      Object.defineProperty(clone, key, {
-        enumerable: Boolean(d.enumerable),
-        configurable: true,
-        get: () => target[key],
-        set: d.writable
-          ? (v) => {
-              target[key] = v;
+          : {
+              enumerable: Boolean(descriptor.enumerable),
+              configurable: true,
+              value: descriptor.value,
+              writable: Boolean(descriptor.writable),
             }
-          : undefined,
-      });
-    }
-  }
-  if (!definedTargetKey) {
-    Object.defineProperty(clone, propKey, replacementDesc);
-  }
-  return clone;
+      );
+      return true;
+    },
+    getPrototypeOf() {
+      return Object.getPrototypeOf(realTarget);
+    },
+    apply(_s, thisArg, argList) {
+      return Reflect.apply(
+        realTarget,
+        thisArg === proxy ? realTarget : thisArg,
+        argList
+      );
+    },
+    construct(_s, argList, newTarget) {
+      return Reflect.construct(
+        realTarget,
+        argList,
+        newTarget === proxy ? realTarget : newTarget
+      );
+    },
+  });
+  PROXY_TARGET.set(proxy, realTarget);
+  return proxy;
 }
 
 function applyDescriptorOrCloneChain(chain, keys, leafDesc) {
@@ -996,15 +1216,16 @@ function patchExport(exportsObj, exportPath, toolName, resolvedFilename) {
       UNREACHED.add(toolName);
       return { value: exportsObj, wrapped: false, passthrough: false };
     }
-    if (current.__alk_world_door__) {
+    const rawCurrent = PROXY_RAW_FN.get(current) || current;
+    if (rawCurrent.__alk_world_door__) {
       return { value: exportsObj, wrapped: true, passthrough: false };
     }
-    if (isGeneratorFunction(current) || isClassFunction(current)) {
+    if (isGeneratorFunction(rawCurrent) || isClassFunction(rawCurrent)) {
       return { value: exportsObj, wrapped: false, passthrough: true };
     }
-    const wrappedFn = door(toolName, current);
+    const wrappedFn = door(toolName, rawCurrent);
     const origDesc = Object.getOwnPropertyDescriptor(owner, leaf);
-    const leafDesc = makeWrappedDescriptor(owner, origDesc, current, wrappedFn, toolName);
+    const leafDesc = makeWrappedDescriptor(owner, origDesc, rawCurrent, wrappedFn, toolName);
     const updatedRoot = applyDescriptorOrCloneChain(chain, parts, leafDesc);
     if (updatedRoot !== exportsObj) {
       updateModuleCache(resolvedFilename, exportsObj, updatedRoot);
