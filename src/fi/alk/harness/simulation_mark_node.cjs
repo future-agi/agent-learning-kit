@@ -28,9 +28,9 @@
  *
  * Every other request is untouched. When `FI_SIMULATION_INSTRUMENT=traceai` and
  * `FI_SIMULATION_TRACES_ENDPOINT` are set, the hook runs in measurement mode instead: it
- * enables supported traceAI CommonJS SDK instrumentors on a private provider (leaving the
- * customer's own tracing and global OpenTelemetry provider untouched) and marks calls partial
- * on uncovered SDKs or uninstrumented model-host requests. Without `FI_SIMULATION_INSTRUMENT`,
+ * enables supported traceAI SDK instrumentors on a private provider (leaving the customer's
+ * own tracing and global OpenTelemetry provider untouched) and marks calls partial on
+ * uncovered SDKs or uninstrumented model-host requests. Without `FI_SIMULATION_INSTRUMENT`,
  * nothing runs without the ingest key and collector endpoint. As in the Python hook, the ingest
  * key stays under its own names: the process's FI_* variables are never read, set or changed,
  * so an SDK that reads FI_API_KEY finds only the customer's own key, or none. A failure of this
@@ -78,6 +78,7 @@ const WINDOWS_KEPT = 64;
 const BATCH_DELAY_MS = 200;
 const FLUSH_MS = 2000;
 const WATCH_MS = 250;
+const MAX_UNACKED_BATCHES = 32;
 
 const SDK_INSTRUMENTORS = {
   openai: ["@traceai/openai", ["OpenAIInstrumentation", "OpenAIInstrumentor"]],
@@ -86,13 +87,9 @@ const SDK_INSTRUMENTORS = {
     ["AnthropicInstrumentation", "AnthropicInstrumentor"],
   ],
 };
-const SDK_SCOPES = new Set([
-  "@traceai/fi-instrumentation-openai",
-  "@traceai/instrumentation-anthropic",
-  "@traceai/fi-instrumentation-anthropic",
-  "@traceai/openai",
-  "@traceai/anthropic",
-]);
+const INSTRUMENTOR_TO_SDK = Object.fromEntries(
+  Object.entries(SDK_INSTRUMENTORS).map(([sdkName, [instPkg]]) => [instPkg, sdkName]),
+);
 const UNSEEN_SDKS = new Set([
   "@google/generative-ai",
   "@google/genai",
@@ -405,6 +402,44 @@ function packageNameOf(request) {
   return parts[0] || null;
 }
 
+function resolvedPackageInfo(filePath) {
+  if (typeof filePath !== "string" || !filePath) return null;
+  const normalized = filePath.replace(/\\/g, "/");
+  const marker = "/node_modules/";
+  const idx = normalized.lastIndexOf(marker);
+  if (idx < 0) return null;
+  const rest = normalized.slice(idx + marker.length);
+  const parts = rest.split("/").filter(Boolean);
+  if (!parts.length) return null;
+  let pkgName;
+  let subPath;
+  if (parts[0].startsWith("@")) {
+    if (parts.length < 2) return null;
+    pkgName = `${parts[0]}/${parts[1]}`;
+    subPath = parts.slice(2).join("/");
+  } else {
+    pkgName = parts[0];
+    subPath = parts.slice(1).join("/");
+  }
+  const parentDir = filePath.slice(0, idx) || path.sep;
+  return { pkgName, subPath, parentDir };
+}
+
+function isPackageMainFile(filePath, info) {
+  try {
+    const req = nodeModule.createRequire(path.join(info.parentDir, "__alk_measure_resolve__.cjs"));
+    const resolved = req.resolve(info.pkgName);
+    if (path.resolve(filePath) === path.resolve(resolved)) return true;
+    try {
+      return fs.realpathSync(filePath) === fs.realpathSync(resolved);
+    } catch (_) {
+      return false;
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
 function readCurrentCall(path) {
   if (!path) return null;
   try {
@@ -523,6 +558,14 @@ function installMeasure(env) {
     }
   }
 
+  function trackUnackedBatch(batch) {
+    unackedBatches.add(batch);
+    while (unackedBatches.size > MAX_UNACKED_BATCHES) {
+      const oldest = unackedBatches.values().next().value;
+      unackedBatches.delete(oldest);
+    }
+  }
+
   function flush() {
     if (flushTimer) {
       clearTimeout(flushTimer);
@@ -550,7 +593,7 @@ function installMeasure(env) {
       "utf8",
     );
     const batch = { scopeSpans };
-    unackedBatches.add(batch);
+    trackUnackedBatch(batch);
     const transport = endpointUrl.protocol === "https:" ? rawHttpsRequest : rawHttpRequest;
     const reqOpts = {
       protocol: endpointUrl.protocol,
@@ -570,12 +613,14 @@ function installMeasure(env) {
     const p = new Promise((resolve) => {
       try {
         const req = transport(reqOpts, (res) => {
-          const ok = Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 300);
+          const code = res.statusCode || 0;
+          // Drop immediately once response headers arrive for 2xx (already acknowledged) and
+          // non-retryable 3xx/4xx responses (resending on exit will not succeed). Keep only
+          // retryable statuses (408/429/5xx) and unanswered requests for exit resend.
+          const retryable = code === 408 || code === 429 || code >= 500;
+          if (!retryable) unackedBatches.delete(batch);
           res.resume();
-          res.on("end", () => {
-            if (ok) unackedBatches.delete(batch);
-            resolve();
-          });
+          res.on("end", resolve);
           res.on("error", resolve);
         });
         req.on("error", resolve);
@@ -664,11 +709,14 @@ function installMeasure(env) {
     }
   }
 
-  function createProvider(defaultIsSdk) {
+  // Private TracerProvider for measurement mode. Wire suppression for instrumented SDK calls is
+  // driven by wrapInstrumentedMethods (AsyncLocalStorage around patched SDK methods) because
+  // traceAI's FITracer invokes startSpan directly rather than startActiveSpan; startActiveSpan
+  // also enters sdkSpanDepth in case an instrumentor uses it.
+  function createProvider() {
     return {
       getTracer(scopeName) {
         const name = String(scopeName || MEASURE_SCOPE);
-        const isSdk = Boolean(defaultIsSdk || SDK_SCOPES.has(name));
         const tracer = {
           startSpan(spanName, options) {
             const traceId = crypto.randomBytes(16).toString("hex");
@@ -752,7 +800,6 @@ function installMeasure(env) {
             }
             const span = tracer.startSpan(spanName, options);
             if (typeof fn !== "function") return span;
-            if (!isSdk) return fn(span);
             const prev = sdkSpanDepth.getStore();
             const frame = { active: true, depth: (prev ? prev.depth : 0) + 1 };
             span._bindFrame(frame);
@@ -770,25 +817,95 @@ function installMeasure(env) {
     };
   }
 
-  const privateProvider = createProvider(false);
-  const sdkProvider = createProvider(true);
+  const privateProvider = createProvider();
 
-  function visitSdkObjects(root, callback) {
+  function safeGet(obj, key) {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
+    try {
+      return obj[key];
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  function extraSdkRoots(sdkName, exported) {
+    const roots = [{ obj: exported, isProto: false }];
+    if (!exported || (typeof exported !== "object" && typeof exported !== "function")) {
+      return roots;
+    }
+    if (sdkName === "@anthropic-ai/sdk") {
+      const Ctor =
+        safeGet(exported, "Anthropic") ||
+        safeGet(exported, "default") ||
+        (typeof exported === "function" ? exported : null);
+      const hasStaticMessages = Boolean(
+        (Ctor && safeGet(Ctor, "Messages")) || safeGet(exported, "Messages"),
+      );
+      if (typeof Ctor === "function" && !hasStaticMessages) {
+        try {
+          const probe = new Ctor({ apiKey: "alk-measure-probe" });
+          for (const res of [
+            probe && probe.messages,
+            probe && probe.beta && probe.beta.messages,
+          ]) {
+            if (res && typeof res === "object") {
+              const proto = Object.getPrototypeOf(res);
+              if (proto && proto !== Object.prototype) roots.push({ obj: proto, isProto: true });
+            }
+          }
+        } catch (_) {
+          // Ignore if constructor cannot be probed.
+        }
+      }
+    } else if (sdkName === "openai") {
+      const Ctor =
+        safeGet(exported, "OpenAI") ||
+        safeGet(exported, "default") ||
+        (typeof exported === "function" ? exported : null);
+      const hasStaticChat = Boolean(
+        (Ctor && safeGet(Ctor, "Chat")) || safeGet(exported, "Chat"),
+      );
+      if (typeof Ctor === "function" && !hasStaticChat) {
+        try {
+          const probe = new Ctor({ apiKey: "alk-measure-probe" });
+          for (const res of [
+            probe && probe.chat && probe.chat.completions,
+            probe && probe.embeddings,
+            probe && probe.responses,
+            probe && probe.beta && probe.beta.chat && probe.beta.chat.completions,
+          ]) {
+            if (res && typeof res === "object") {
+              const proto = Object.getPrototypeOf(res);
+              if (proto && proto !== Object.prototype) roots.push({ obj: proto, isProto: true });
+            }
+          }
+        } catch (_) {
+          // Ignore if constructor cannot be probed.
+        }
+      }
+    }
+    return roots;
+  }
+
+  function visitSdkObjects(roots, callback) {
     const seen = new Set();
-    const queue = [{ obj: root, depth: 0 }];
+    const queue = Array.isArray(roots)
+      ? roots.map((entry) => ({ obj: entry.obj, depth: 0, isProto: Boolean(entry.isProto) }))
+      : [{ obj: roots, depth: 0, isProto: false }];
     while (queue.length > 0) {
-      const { obj, depth } = queue.shift();
+      const { obj, depth, isProto } = queue.shift();
       if (!obj || (typeof obj !== "object" && typeof obj !== "function")) continue;
       if (seen.has(obj)) continue;
       seen.add(obj);
       callback(obj);
-      if (depth >= 5) continue;
+      if (depth >= 7) continue;
       if (typeof obj === "function" && obj.prototype && typeof obj.prototype === "object") {
-        queue.push({ obj: obj.prototype, depth: depth + 1 });
+        queue.push({ obj: obj.prototype, depth: depth + 1, isProto: true });
       }
       for (const key of Object.getOwnPropertyNames(obj)) {
         if (
           key === "constructor" ||
+          key === "prototype" ||
           key === "__proto__" ||
           key === "arguments" ||
           key === "caller"
@@ -796,22 +913,36 @@ function installMeasure(env) {
           continue;
         }
         const desc = Object.getOwnPropertyDescriptor(obj, key);
-        if (!desc || !("value" in desc)) continue;
-        const val = desc.value;
+        if (!desc) continue;
+        let val;
+        if ("value" in desc) {
+          val = desc.value;
+        } else if (!isProto && typeof desc.get === "function") {
+          // Safely read CJS/TS getter re-exports (e.g., module.OpenAI, module.Anthropic, default);
+          // skip getters on class prototypes where `this` is not an instance.
+          try {
+            val = desc.get.call(obj);
+          } catch (_) {
+            continue;
+          }
+        } else {
+          continue;
+        }
         if (val && (typeof val === "object" || typeof val === "function")) {
-          queue.push({ obj: val, depth: depth + 1 });
+          queue.push({ obj: val, depth: depth + 1, isProto: false });
         }
       }
     }
   }
 
-  function snapshotCallables(root) {
+  function snapshotCallables(roots) {
     const snap = new Map();
-    visitSdkObjects(root, (obj) => {
+    visitSdkObjects(roots, (obj) => {
       const methods = new Map();
       for (const key of Object.getOwnPropertyNames(obj)) {
         if (
           key === "constructor" ||
+          key === "prototype" ||
           key === "__proto__" ||
           key === "arguments" ||
           key === "caller"
@@ -828,9 +959,9 @@ function installMeasure(env) {
     return snap;
   }
 
-  function wrapInstrumentedMethods(root, beforeSnap) {
+  function wrapInstrumentedMethods(roots, beforeSnap) {
     const alsWrappers = [];
-    visitSdkObjects(root, (obj) => {
+    visitSdkObjects(roots, (obj) => {
       const prevMethods = beforeSnap.get(obj);
       if (!prevMethods) return;
       for (const [key, origFn] of prevMethods.entries()) {
@@ -845,32 +976,13 @@ function installMeasure(env) {
         ) {
           continue;
         }
+        // Return patchedFn's result unchanged so SDK Promise subclasses (e.g., APIPromise with
+        // .withResponse(), .asResponse(), ._thenUnwrap()) remain intact. AsyncLocalStorage
+        // already scopes suppression to async continuations started inside the call.
         const wrapped = function alkSdkContext(...args) {
           const prev = sdkSpanDepth.getStore();
           const frame = { active: true, depth: (prev ? prev.depth : 0) + 1 };
-          return sdkSpanDepth.run(frame, () => {
-            let res;
-            try {
-              res = patchedFn.apply(this, args);
-            } catch (err) {
-              frame.active = false;
-              throw err;
-            }
-            if (res && typeof res.then === "function") {
-              return res.then(
-                (val) => {
-                  frame.active = false;
-                  return val;
-                },
-                (err) => {
-                  frame.active = false;
-                  throw err;
-                },
-              );
-            }
-            frame.active = false;
-            return res;
-          });
+          return sdkSpanDepth.run(frame, () => patchedFn.apply(this, args));
         };
         wrapped[MEASURE_PATCHED] = true;
         try {
@@ -917,36 +1029,93 @@ function installMeasure(env) {
     }
   }
 
-  function yieldToProcess(InstClass, sdkName, ownInstance, alsWrappers) {
-    for (const methodName of ["instrument", "enable"]) {
-      const original = InstClass && InstClass.prototype && InstClass.prototype[methodName];
-      if (typeof original !== "function" || original[MEASURE_PATCHED]) continue;
-      let oursActive = true;
+  const customerInstrumentedSdks = new Set();
+  const activeHookInstances = new Map();
+  let creatingOwnInstrumentor = false;
+
+  function isOwnInstrumentorCall(sdkName, self) {
+    if (creatingOwnInstrumentor) return true;
+    const entry = activeHookInstances.get(sdkName);
+    return Boolean(entry && entry.inst === self);
+  }
+
+  function onCustomerInstrumentor(sdkName) {
+    customerInstrumentedSdks.add(sdkName);
+    const entry = activeHookInstances.get(sdkName);
+    if (entry && !entry.yielded) {
+      entry.yielded = true;
+      for (const w of entry.alsWrappers || []) {
+        try {
+          if (w.obj[w.key] === w.wrapped) {
+            w.obj[w.key] = w.patchedFn;
+          }
+        } catch (_) {
+          // ignore restore failure
+        }
+      }
+      creatingOwnInstrumentor = true;
+      try {
+        if (typeof entry.inst.uninstrument === "function") entry.inst.uninstrument();
+        else if (typeof entry.inst.disable === "function") entry.inst.disable();
+      } catch (_) {
+        // Ignore cleanup failure when yielding to process instrumentation.
+      } finally {
+        creatingOwnInstrumentor = false;
+      }
+      write(`unmeasured ${sdkName}, the agent instruments it itself`);
+      markPartial();
+    }
+  }
+
+  function watchInstrumentorClass(sdkName, InstClass) {
+    if (typeof InstClass !== "function" || !InstClass.prototype) return;
+    for (const methodName of ["enable", "instrument", "manuallyInstrument", "setTracerProvider"]) {
+      const ownDesc = Object.getOwnPropertyDescriptor(InstClass.prototype, methodName);
+      if (ownDesc && ownDesc.value && ownDesc.value[MEASURE_PATCHED]) continue;
+      const original = InstClass.prototype[methodName];
+      if (typeof original !== "function") continue;
       const wrapped = function (...args) {
-        if (oursActive && this !== ownInstance) {
-          oursActive = false;
-          for (const entry of alsWrappers || []) {
-            try {
-              if (entry.obj[entry.key] === entry.wrapped) {
-                entry.obj[entry.key] = entry.patchedFn;
-              }
-            } catch (_) {
-              // ignore restore failure
-            }
-          }
-          try {
-            if (typeof ownInstance.uninstrument === "function") ownInstance.uninstrument();
-            else if (typeof ownInstance.disable === "function") ownInstance.disable();
-          } catch (_) {
-            // Ignore cleanup failure when yielding to process instrumentation.
-          }
-          write(`unmeasured ${sdkName}, the agent instruments it itself`);
-          markPartial();
+        if (!isOwnInstrumentorCall(sdkName, this)) {
+          onCustomerInstrumentor(sdkName);
         }
         return original.apply(this, args);
       };
       wrapped[MEASURE_PATCHED] = true;
-      InstClass.prototype[methodName] = wrapped;
+      try {
+        InstClass.prototype[methodName] = wrapped;
+      } catch (_) {
+        // ignore non-writable prototype method
+      }
+    }
+  }
+
+  function watchInstrumentorModule(sdkName, instMod) {
+    if (!instMod || (typeof instMod !== "object" && typeof instMod !== "function")) return;
+    const entry = SDK_INSTRUMENTORS[sdkName];
+    if (!entry) return;
+    const [, classNames] = entry;
+    for (const className of classNames) {
+      const OrigCtor = safeGet(instMod, className);
+      if (typeof OrigCtor !== "function") continue;
+      watchInstrumentorClass(sdkName, OrigCtor);
+      if (OrigCtor[MEASURE_PATCHED]) continue;
+      const desc = Object.getOwnPropertyDescriptor(instMod, className);
+      if (desc && "value" in desc && (desc.writable || desc.configurable)) {
+        const ProxiedCtor = new Proxy(OrigCtor, {
+          construct(target, argList, newTarget) {
+            if (!creatingOwnInstrumentor) {
+              onCustomerInstrumentor(sdkName);
+            }
+            return Reflect.construct(target, argList, newTarget);
+          },
+        });
+        ProxiedCtor[MEASURE_PATCHED] = true;
+        try {
+          instMod[className] = ProxiedCtor;
+        } catch (_) {
+          // Prototype method hooks above still catch enable/instrument/manuallyInstrument/setTracerProvider.
+        }
+      }
     }
   }
 
@@ -982,6 +1151,11 @@ function installMeasure(env) {
   function instrumentSdk(sdkName, exported, parent) {
     if (attemptedSdks.has(sdkName)) return;
     attemptedSdks.add(sdkName);
+    if (customerInstrumentedSdks.has(sdkName)) {
+      write(`unmeasured ${sdkName}, the agent instruments it itself`);
+      markPartial();
+      return;
+    }
     const [instPkg, classNames] = SDK_INSTRUMENTORS[sdkName];
     let instMod;
     try {
@@ -991,31 +1165,45 @@ function installMeasure(env) {
       markPartial();
       return;
     }
+    watchInstrumentorModule(sdkName, instMod);
+    if (customerInstrumentedSdks.has(sdkName)) {
+      write(`unmeasured ${sdkName}, the agent instruments it itself`);
+      markPartial();
+      return;
+    }
     const InstClass =
       instMod &&
-      classNames.map((n) => instMod[n]).find((ctor) => typeof ctor === "function");
+      classNames.map((n) => safeGet(instMod, n)).find((ctor) => typeof ctor === "function");
     if (typeof InstClass !== "function") {
       write(`unmeasured ${sdkName}, its instrumentor is not installed`);
       markPartial();
       return;
     }
-    let inst;
+    let inst = null;
+    creatingOwnInstrumentor = true;
     try {
       inst = new InstClass({ traceConfig: HIDDEN_CONTENT });
     } catch (_) {
       try {
         inst = new InstClass();
       } catch (__) {
-        write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
-        markPartial();
-        return;
+        inst = null;
       }
+    } finally {
+      creatingOwnInstrumentor = false;
     }
-    const beforeSnap = snapshotCallables(exported);
+    if (!inst) {
+      write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+      markPartial();
+      return;
+    }
+    const roots = extraSdkRoots(sdkName, exported);
+    const beforeSnap = snapshotCallables(roots);
     let activated = false;
+    creatingOwnInstrumentor = true;
     try {
       if (typeof inst.setTracerProvider === "function") {
-        inst.setTracerProvider(sdkProvider);
+        inst.setTracerProvider(privateProvider);
       }
       if (typeof inst.manuallyInstrument === "function") {
         if (typeof inst.enable === "function") inst.enable();
@@ -1023,7 +1211,7 @@ function installMeasure(env) {
         activated = typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true;
       } else if (typeof inst.instrument === "function") {
         const res = inst.instrument({
-          tracerProvider: sdkProvider,
+          tracerProvider: privateProvider,
           traceConfig: HIDDEN_CONTENT,
           module: exported,
         });
@@ -1037,14 +1225,30 @@ function installMeasure(env) {
       }
     } catch (_) {
       activated = false;
+    } finally {
+      creatingOwnInstrumentor = false;
     }
     if (!activated) {
       write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
       markPartial();
       return;
     }
-    const alsWrappers = wrapInstrumentedMethods(exported, beforeSnap);
-    yieldToProcess(InstClass, sdkName, inst, alsWrappers);
+    const alsWrappers = wrapInstrumentedMethods(roots, beforeSnap);
+    if (alsWrappers.length === 0) {
+      creatingOwnInstrumentor = true;
+      try {
+        if (typeof inst.uninstrument === "function") inst.uninstrument();
+        else if (typeof inst.disable === "function") inst.disable();
+      } catch (_) {
+        // Ignore cleanup failure when nothing was wrapped.
+      } finally {
+        creatingOwnInstrumentor = false;
+      }
+      write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+      markPartial();
+      return;
+    }
+    activeHookInstances.set(sdkName, { inst, alsWrappers, yielded: false });
   }
 
   function originOfDispatcher(instance) {
@@ -1192,6 +1396,15 @@ function installMeasure(env) {
         write("failed");
       }
     },
+    onInstrumentor(instPkg, nsObj) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, instPkg)) {
+          watchInstrumentorModule(INSTRUMENTOR_TO_SDK[instPkg], nsObj);
+        }
+      } catch (_) {
+        write("failed");
+      }
+    },
     onUndici(nsObj) {
       try {
         patchUndici(nsObj);
@@ -1214,9 +1427,11 @@ function installMeasure(env) {
 
   if (typeof nodeModule.register === "function") {
     const sdkNamesJson = JSON.stringify(Object.keys(SDK_INSTRUMENTORS));
+    const instNamesJson = JSON.stringify(Object.keys(INSTRUMENTOR_TO_SDK));
     const unseenNamesJson = JSON.stringify([...UNSEEN_SDKS]);
     const esmLoaderSource = [
       `const SDK_NAMES = new Set(${sdkNamesJson});`,
+      `const INST_NAMES = new Set(${instNamesJson});`,
       `const UNSEEN_NAMES = new Set(${unseenNamesJson});`,
       "function pkgOf(spec) {",
       "  if (typeof spec !== 'string' || !spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || spec.startsWith('file:')) return null;",
@@ -1229,11 +1444,16 @@ function installMeasure(env) {
       "  }",
       "  const resolved = await nextResolve(specifier, context);",
       "  if (!resolved || !resolved.url || !resolved.url.startsWith('file:')) return resolved;",
+      "  if (resolved.format === 'commonjs') return resolved;",
       "  if (SDK_NAMES.has(specifier)) {",
       "    const sep = resolved.url.includes('?') ? '&' : '?';",
       "    return { ...resolved, url: resolved.url + sep + '__alk_esm_sdk__=' + encodeURIComponent(specifier), shortCircuit: true };",
       "  }",
       "  const pkg = pkgOf(specifier);",
+      "  if (pkg && INST_NAMES.has(pkg)) {",
+      "    const sep = resolved.url.includes('?') ? '&' : '?';",
+      "    return { ...resolved, url: resolved.url + sep + '__alk_esm_inst__=' + encodeURIComponent(pkg), shortCircuit: true };",
+      "  }",
       "  if (pkg === 'undici' && specifier === 'undici') {",
       "    const sep = resolved.url.includes('?') ? '&' : '?';",
       "    return { ...resolved, url: resolved.url + sep + '__alk_esm_undici__=1', shortCircuit: true };",
@@ -1254,12 +1474,14 @@ function installMeasure(env) {
       "    return nextLoad(parsed.href, context);",
       "  }",
       "  const sdkName = parsed.searchParams.get('__alk_esm_sdk__');",
+      "  const instPkg = parsed.searchParams.get('__alk_esm_inst__');",
       "  const unseenPkg = parsed.searchParams.get('__alk_esm_unseen__');",
       "  const isUndici = parsed.searchParams.has('__alk_esm_undici__');",
-      "  if (!sdkName && !unseenPkg && !isUndici) {",
+      "  if (!sdkName && !instPkg && !unseenPkg && !isUndici) {",
       "    return nextLoad(url, context);",
       "  }",
       "  parsed.searchParams.delete('__alk_esm_sdk__');",
+      "  parsed.searchParams.delete('__alk_esm_inst__');",
       "  parsed.searchParams.delete('__alk_esm_unseen__');",
       "  parsed.searchParams.delete('__alk_esm_undici__');",
       "  const cleanUrl = parsed.href;",
@@ -1274,9 +1496,14 @@ function installMeasure(env) {
       "  }",
       "  const rawUrl = cleanUrl + (cleanUrl.includes('?') ? '&' : '?') + '__alk_esm_raw__=1';",
       "  const hasDefault = /\\bexport\\s+default\\b|\\bexport\\s*\\{[^}]*\\b(?:as\\s+)?default\\b/.test(rawText);",
-      "  const hookCall = sdkName",
-      "    ? 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onSdk(' + JSON.stringify(sdkName) + ', Object.assign({}, __alk_ns));'",
-      "    : 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onUndici(__alk_ns);';",
+      "  let hookCall;",
+      "  if (sdkName) {",
+      "    hookCall = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onSdk(' + JSON.stringify(sdkName) + ', Object.assign({}, __alk_ns));';",
+      "  } else if (instPkg) {",
+      "    hookCall = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onInstrumentor(' + JSON.stringify(instPkg) + ', __alk_ns);';",
+      "  } else {",
+      "    hookCall = 'globalThis[Symbol.for(\"alk.simulation_measure.esm\")]?.onUndici(__alk_ns);';",
+      "  }",
       "  const lines = [",
       "    'import * as __alk_ns from ' + JSON.stringify(rawUrl) + ';',",
       "    hookCall,",
@@ -1301,19 +1528,55 @@ function installMeasure(env) {
     const wrappedLoad = function _load(request, parent, isMain) {
       const exported = originalLoad.call(this, request, parent, isMain);
       try {
-        if (
-          typeof request === "string" &&
-          Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, request)
-        ) {
-          instrumentSdk(request, exported, parent);
-        } else {
-          const pkg = packageNameOf(request);
-          if (pkg === "undici") {
-            patchUndici(exported);
-          } else if (pkg && UNSEEN_SDKS.has(pkg) && !flaggedUnseenSdks.has(pkg)) {
-            flaggedUnseenSdks.add(pkg);
-            write(`unmeasured ${pkg}, no instrumentor covers it`);
-            markPartial();
+        if (typeof request === "string") {
+          if (Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, request)) {
+            instrumentSdk(request, exported, parent);
+          } else if (Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, request)) {
+            watchInstrumentorModule(INSTRUMENTOR_TO_SDK[request], exported);
+          } else {
+            const pkg = packageNameOf(request);
+            if (pkg === "undici") {
+              patchUndici(exported);
+            } else if (pkg && Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, pkg)) {
+              watchInstrumentorModule(INSTRUMENTOR_TO_SDK[pkg], exported);
+            } else if (pkg && UNSEEN_SDKS.has(pkg) && !flaggedUnseenSdks.has(pkg)) {
+              flaggedUnseenSdks.add(pkg);
+              write(`unmeasured ${pkg}, no instrumentor covers it`);
+              markPartial();
+            } else if (path.isAbsolute(request)) {
+              // Node's ESM commonjs translator invokes Module._load with the resolved absolute
+              // filename (e.g., for CJS-only `undici`, CJS SDKs, or CJS instrumentors).
+              const info = resolvedPackageInfo(request);
+              if (info) {
+                if (info.pkgName === "undici") {
+                  patchUndici(exported);
+                } else if (
+                  Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, info.pkgName)
+                ) {
+                  watchInstrumentorModule(INSTRUMENTOR_TO_SDK[info.pkgName], exported);
+                } else if (
+                  UNSEEN_SDKS.has(info.pkgName) &&
+                  !flaggedUnseenSdks.has(info.pkgName)
+                ) {
+                  flaggedUnseenSdks.add(info.pkgName);
+                  write(`unmeasured ${info.pkgName}, no instrumentor covers it`);
+                  markPartial();
+                } else if (
+                  Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, info.pkgName) &&
+                  isPackageMainFile(request, info)
+                ) {
+                  instrumentSdk(info.pkgName, exported, parent);
+                }
+              }
+            } else if (parent && typeof parent.filename === "string") {
+              const parentInfo = resolvedPackageInfo(parent.filename);
+              if (
+                parentInfo &&
+                Object.prototype.hasOwnProperty.call(INSTRUMENTOR_TO_SDK, parentInfo.pkgName)
+              ) {
+                watchInstrumentorModule(INSTRUMENTOR_TO_SDK[parentInfo.pkgName], exported);
+              }
+            }
           }
         }
       } catch (_) {
