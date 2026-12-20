@@ -321,7 +321,10 @@ def plain_strings(
     resolved = (
         bindings if bindings is not None else module_bindings(tree, env_values=env_values)
     )
-    found = _plain_strings(tree, resolved) if resolved else _plain_strings(tree)
+    has_fstring = bool(resolved) and any(
+        isinstance(node, ast.JoinedStr) for node in ast.walk(tree)
+    )
+    found = _plain_strings(tree, resolved) if has_fstring else _plain_strings(tree)
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the

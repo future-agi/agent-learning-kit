@@ -843,18 +843,24 @@ def test_text_that_is_sliced_or_chosen_then_changed_stays_as_written(
 def test_fstring_prompt_and_rules_resolve_env_default_placeholders(tmp_path) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY", "ENG")\n'
-        'SYSTEM = f"Find the team with list_teams (use the {TEAM_KEY} team)."\n'
+        'TEAM_SLUG = os.environ.get("DEFAULT_TEAM_SLUG", "ENG")\n'
+        'SYSTEM = f"Find the team with list_teams (use the {TEAM_SLUG} team)."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
-    raw_rule = "Find the team with list_teams (use the {TEAM_KEY} team unless told otherwise)."
-    resolved_rule = "Find the team with list_teams (use the ENG team unless told otherwise)."
+    raw_rule = (
+        "Find the team with list_teams (use the {TEAM_SLUG} team unless told otherwise)."
+    )
+    resolved_rule = (
+        "Find the team with list_teams (use the ENG team unless told otherwise)."
+    )
     contract = AgentContract(
         agent="ticket_writer",
         system_prompt_excerpt="quoted",
         system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
         hard_constraints=[raw_rule],
-        rule_sources=[RuleSource(rule=raw_rule, file="graph.py", quote="use the {TEAM_KEY} team")],
+        rule_sources=[
+            RuleSource(rule=raw_rule, file="graph.py", quote="use the {TEAM_SLUG} team")
+        ],
     )
     as_text: list[str] = []
     assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
@@ -868,8 +874,8 @@ def test_fstring_prompt_and_rules_resolve_env_default_placeholders(tmp_path) -> 
 def test_env_values_override_code_default_including_empty_string(tmp_path) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.getenv("DEFAULT_TEAM_KEY", default="ENG")\n'
-        'SYSTEM = f"Use the {TEAM_KEY} team."\n'
+        'TEAM_SLUG = os.getenv("DEFAULT_TEAM_SLUG", default="ENG")\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
     for env_val, expected in [("CORE", "Use the CORE team."), ("", "Use the  team.")]:
@@ -877,7 +883,7 @@ def test_env_values_override_code_default_including_empty_string(tmp_path) -> No
             agent="ticket_writer",
             system_prompt_excerpt="quoted",
             system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
-            hard_constraints=["Use the {TEAM_KEY} team."],
+            hard_constraints=["Use the {TEAM_SLUG} team."],
         )
         as_text: list[str] = []
         assert (
@@ -885,7 +891,7 @@ def test_env_values_override_code_default_including_empty_string(tmp_path) -> No
                 contract,
                 tmp_path,
                 as_text=as_text,
-                env_values={"DEFAULT_TEAM_KEY": env_val},
+                env_values={"DEFAULT_TEAM_SLUG": env_val},
             )
             == []
         )
@@ -898,28 +904,28 @@ def test_unset_env_without_default_rewrites_rule_placeholder_to_env_name(
 ) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY")\n'
-        'SYSTEM = f"Use the {TEAM_KEY} team."\n'
+        'TEAM_SLUG = os.environ.get("DEFAULT_TEAM_SLUG")\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
     contract = AgentContract(
         agent="ticket_writer",
         system_prompt_excerpt="quoted",
         system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
-        hard_constraints=["Use the {TEAM_KEY} team."],
+        hard_constraints=["Use the {TEAM_SLUG} team."],
     )
     as_text: list[str] = []
     assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
     assert as_text == []
-    assert contract.hard_constraints == ["Use the value set by DEFAULT_TEAM_KEY team."]
+    assert contract.hard_constraints == ["Use the value set by DEFAULT_TEAM_SLUG team."]
 
 
 @pytest.mark.parametrize(
     ("binding_line", "expected"),
     [
-        pytest.param('TEAM_KEY = "OPS"', "Use OPS.", id="static-constant"),
+        pytest.param('TEAM_SLUG = "OPS"', "Use OPS.", id="static-constant"),
         pytest.param(
-            'TEAM_KEY = os.getenv("DEFAULT_TEAM_KEY") or "ENG"',
+            'TEAM_SLUG = os.getenv("DEFAULT_TEAM_SLUG") or "ENG"',
             "Use ENG.",
             id="or-fallback",
         ),
@@ -928,7 +934,7 @@ def test_unset_env_without_default_rewrites_rule_placeholder_to_env_name(
 def test_static_constant_and_or_fallback_resolve_placeholders(
     tmp_path, binding_line: str, expected: str
 ) -> None:
-    source = f'import os\n{binding_line}\nSYSTEM = f"Use {{TEAM_KEY}}."\n'
+    source = f'import os\n{binding_line}\nSYSTEM = f"Use {{TEAM_SLUG}}."\n'
     assert copied(tmp_path, source, 3, 3, name="graph.py")[1] == [expected]
 
 
@@ -936,43 +942,43 @@ def test_static_constant_and_or_fallback_resolve_placeholders(
     ("source", "start", "end"),
     [
         pytest.param(
-            'TEAM_KEY = "ENG"\nif flag:\n    TEAM_KEY = "OPS"\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            'TEAM_SLUG = "ENG"\nif flag:\n    TEAM_SLUG = "OPS"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
             4,
             4,
             id="conditional-reassign",
         ),
         pytest.param(
-            'TEAM_KEY = "ENG"\nTEAM_KEY += "2"\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            'TEAM_SLUG = "ENG"\nTEAM_SLUG += "2"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
             3,
             3,
             id="augmented-assign",
         ),
         pytest.param(
-            'TEAM_KEY, OTHER = "ENG", "OPS"\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            'TEAM_SLUG, OTHER = "ENG", "OPS"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
             2,
             2,
             id="tuple-unpack",
         ),
         pytest.param(
-            'try:\n    TEAM_KEY = "ENG"\nexcept Exception:\n    pass\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            'try:\n    TEAM_SLUG = "ENG"\nexcept Exception:\n    pass\nSYSTEM = f"Use {TEAM_SLUG}."\n',
             5,
             5,
             id="try-block-binding",
         ),
         pytest.param(
-            'TEAM_KEY = "ENG"\ndef build(TEAM_KEY):\n    PROMPT = f"Use {TEAM_KEY}."\n',
+            'TEAM_SLUG = "ENG"\ndef build(TEAM_SLUG):\n    PROMPT = f"Use {TEAM_SLUG}."\n',
             3,
             3,
             id="param-shadow",
         ),
         pytest.param(
-            'TEAM_KEY = "ENG"\nSYSTEM = f"Use {TEAM_KEY}."\nTEAM_KEY = "OPS"\n',
+            'TEAM_SLUG = "ENG"\nSYSTEM = f"Use {TEAM_SLUG}."\nTEAM_SLUG = "OPS"\n',
             2,
             2,
             id="later-reassign",
         ),
         pytest.param(
-            'TEAM_KEY = "ENG"\nTEAM_KEY = compute_team()\nSYSTEM = f"Use {TEAM_KEY} and {OTHER}."\n',
+            'TEAM_SLUG = "ENG"\nTEAM_SLUG = compute_team()\nSYSTEM = f"Use {TEAM_SLUG} and {OTHER}."\n',
             3,
             3,
             id="dynamic-reassign",
@@ -996,7 +1002,7 @@ def test_non_single_or_shadowed_bindings_stay_unresolved(
             id="credential-named-default",
         ),
         pytest.param(
-            'import os\nENDPOINT = os.environ.get("SERVICE_URL", "https://user:pass@api.example.com")\n'
+            'import os\nENDPOINT = os.environ.get("API_ENDPOINT", "https://user:pass@api.example.com")\n'
             'SYSTEM = f"Call {ENDPOINT}."\n',
             id="url-with-credentials-default",
         ),
@@ -1038,8 +1044,8 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
 ) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY", "ENG")\n'
-        'SYSTEM = f"Use the {TEAM_KEY} team unless told otherwise."\n'
+        'TEAM_SLUG = os.environ.get("DEFAULT_TEAM_SLUG", "ENG")\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team unless told otherwise."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
     destination = tmp_path / "out"
@@ -1053,16 +1059,18 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
                 "modality": "chat",
                 "real_use_cases": ["create a ticket"],
                 "tools": [{"name": "list_teams", "args": []}],
-                "system_prompt_excerpt": "Use the {TEAM_KEY} team unless told otherwise.",
+                "system_prompt_excerpt": "Use the {TEAM_SLUG} team unless told otherwise.",
                 "system_prompt_from": [
                     {"path": "graph.py", "start_line": 3, "end_line": 3}
                 ],
-                "hard_constraints": ["Use the {TEAM_KEY} team unless told otherwise."],
+                "hard_constraints": [
+                    "Use the {TEAM_SLUG} team unless told otherwise."
+                ],
                 "rule_sources": [
                     {
-                        "rule": "Use the {TEAM_KEY} team unless told otherwise.",
+                        "rule": "Use the {TEAM_SLUG} team unless told otherwise.",
                         "file": "graph.py",
-                        "quote": "Use the {TEAM_KEY} team unless told otherwise.",
+                        "quote": "Use the {TEAM_SLUG} team unless told otherwise.",
                     }
                 ],
             }
