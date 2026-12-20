@@ -707,7 +707,7 @@ def test_repeat_read_guard_trips_circuit_breaker_before_max_turns(
     from google.adk.models.llm_response import LlmResponse
     from google.genai import types
 
-    from fi.alk.harness.backends import SessionSpec, StageDone
+    from fi.alk.harness.backends import READ_LOOP, SessionSpec, StageDone
     from fi.alk.harness.backends.vertex_gemini import (
         REREADS_BEFORE_STOP,
         VertexGeminiSession,
@@ -759,7 +759,7 @@ def test_repeat_read_guard_trips_circuit_breaker_before_max_turns(
     done = asyncio.run(run())
     assert isinstance(done, StageDone)
     assert done.is_error is True
-    assert done.outcome == "failed"
+    assert done.outcome == READ_LOOP
     assert any("redundant re-reads" in err for err in done.errors)
     assert call_counter["n"] == REREADS_BEFORE_STOP + 1
 

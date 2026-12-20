@@ -35,6 +35,7 @@ from .base import (
     ASK_TOOL,
     CALL_BUDGET_SPENT,
     FILE_TOOLS,
+    READ_LOOP,
     Call,
     ModelReply,
     Say,
@@ -1028,7 +1029,7 @@ class VertexGeminiSession:
                     f"the session spent its whole budget of {self._spec.call_budget} model calls"
                 ]
             elif self._rereads.stopped:
-                done.outcome = "failed"
+                done.outcome = READ_LOOP
                 done.is_error = True
                 done.errors = [self._rereads.stopped]
             elif not settled:

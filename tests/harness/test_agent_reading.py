@@ -3747,3 +3747,64 @@ export function createTools(backend: unknown, state: unknown) {
         contract_text, subfolder=None, framework=None, source=None
     )
     assert "tool_binding" not in without_source["agent"]["extension"]
+
+
+def test_reading_call_limit_lifts_max_turns_above_default_cap(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import agent_reading
+    from fi.alk.harness.backends import SessionSpec, StageDone
+    from fi.alk.harness.job import HarnessJob, SourceSpec
+
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    output = tmp_path / "out"
+    output.mkdir()
+
+    seen_specs: list[SessionSpec] = []
+
+    class RecordingSession:
+        def __init__(self, spec: SessionSpec) -> None:
+            seen_specs.append(spec)
+            self.session_id = "rec-1"
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def send(self, message: str) -> None:
+            return None
+
+        async def replies(self):
+            yield StageDone(session_id="rec-1", outcome="success")
+
+        async def interrupt(self) -> bool:
+            return False
+
+        def take_interrupted_usage(self):
+            return None
+
+    class RecordingBackend:
+        name = "recording"
+
+        def open(self, spec: SessionSpec):
+            return RecordingSession(spec)
+
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "500")
+    monkeypatch.setattr(agent_reading.session, "resolve", lambda: RecordingBackend())
+    job = HarnessJob(
+        id="job-cap-1",
+        source=SourceSpec(kind="repo", uri=str(source)),
+        metadata={"agent_name": "demo"},
+    )
+    asyncio.run(
+        agent_reading._reading(
+            job, source, output, started=0.0, soft_limit=60.0, wait=1.0
+        )
+    )
+    assert len(seen_specs) == 1
+    assert seen_specs[0].call_budget == 500
+    assert seen_specs[0].max_turns >= 500

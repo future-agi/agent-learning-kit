@@ -444,6 +444,8 @@ async def _reading(
     opened, _ = open_stage(agent_source, out=output, **reading_settings(job))
     # One budget for the whole reading, its readers' calls and the reminder's included.
     opened.spec.call_budget = call_limit_setting()
+    if opened.spec.call_budget > opened.spec.max_turns:
+        opened.spec.max_turns = opened.spec.call_budget
     opened.spec.workers_at_once = READERS_AT_ONCE
     # Unattended reading ends as soon as submit_contract saves cleanly, skipping an extra full-
     # context closing turn.
