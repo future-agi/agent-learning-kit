@@ -2120,7 +2120,11 @@ def _command_file_candidates(component: Path, token: str) -> list[Path]:
         )
     resolved: list[Path] = []
     for candidate in candidates:
-        if candidate.is_absolute() or ".." in candidate.parts:
+        if (
+            candidate.is_absolute()
+            or ".." in candidate.parts
+            or any(part in _IGNORED_DIRECTORIES for part in candidate.parts)
+        ):
             continue
         try:
             if component.joinpath(candidate).is_file():

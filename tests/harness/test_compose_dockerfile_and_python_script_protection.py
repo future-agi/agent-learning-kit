@@ -8,32 +8,108 @@ import pytest
 
 from fi.alk.harness import bundle_author_v2 as author
 from fi.alk.harness import generated_runtime
+from fi.alk.harness.job import HarnessJob
 
 
-def test_parse_dockerfile_spec_reads_explicit_compose_dockerfile(tmp_path):
-    (tmp_path / "Dockerfile").write_text(
+def _make_job() -> HarnessJob:
+    return HarnessJob.model_validate(
+        {
+            "job_id": "job-compose-df",
+            "run_id": "run-compose-df",
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "source-1"},
+            "agent": {"connector": "auto", "secret_refs": {}},
+            "scenario_count": 1,
+            "metadata": {},
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+
+def test_resolve_environment_plan_uses_compose_build_dockerfile_and_default(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "wrong.py").write_text("print('wrong')\n")
+    (sub / "custom_agent.py").write_text("print('custom')\n")
+    (sub / "requirements.txt").write_text("fastapi==0.115.0\n")
+    (sub / "Dockerfile").write_text(
         'FROM python:3.12\nCMD ["python", "wrong.py"]\n'
     )
-    custom = tmp_path / "Dockerfile.agent"
-    custom.write_text('FROM python:3.12\nCMD ["python", "custom_agent.py"]\n')
-
-    resolved = author._resolve_service_dockerfile(
-        tmp_path, "Dockerfile.agent", source_root=tmp_path
+    (sub / "Dockerfile.agent").write_text(
+        'FROM python:3.12\nCMD ["python", "custom_agent.py"]\n'
     )
-    spec = author._parse_dockerfile_spec(
-        tmp_path, dockerfile_path=resolved, source_root=tmp_path
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ./sub\n"
+        "      dockerfile: Dockerfile.agent\n"
     )
 
-    assert spec.command == ["python", "custom_agent.py"]
+    plan = author.resolve_environment_plan(
+        tmp_path,
+        _make_job(),
+        contract_interface_kind="http",
+        contract_modality="chat",
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert any("custom_agent.py" in token for token in control.run_command)
+
+    compose.write_text("services:\n  agent:\n    build: ./sub\n")
+    default_plan = author.resolve_environment_plan(
+        tmp_path,
+        _make_job(),
+        contract_interface_kind="http",
+        contract_modality="chat",
+    )
+    default_ctrl = next(
+        p for p in default_plan.processes if p.name == default_plan.control_service
+    )
+    assert any("wrong.py" in token for token in default_ctrl.run_command)
 
 
-def test_resolve_service_dockerfile_rejects_escape(tmp_path):
-    service_dir = tmp_path / "svc"
-    service_dir.mkdir()
+def test_resolve_environment_plan_rejects_escaping_or_missing_compose_dockerfile(
+    tmp_path,
+):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "agent.py").write_text("print('ok')\n")
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ./sub\n"
+        "      dockerfile: ../../outside/Dockerfile\n"
+    )
 
     with pytest.raises(author.BundleAuthorError, match="dockerfile_escape"):
-        author._resolve_service_dockerfile(
-            service_dir, "../../etc/passwd", source_root=tmp_path
+        author.resolve_environment_plan(
+            tmp_path,
+            _make_job(),
+            contract_interface_kind="http",
+            contract_modality="chat",
+        )
+
+    compose.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ./sub\n"
+        "      dockerfile: Dockerfile.missing\n"
+    )
+    with pytest.raises(author.BundleAuthorError, match="dockerfile_not_found"):
+        author.resolve_environment_plan(
+            tmp_path,
+            _make_job(),
+            contract_interface_kind="http",
+            contract_modality="chat",
         )
 
 
@@ -50,13 +126,26 @@ def test_dockerfile_readers_refuse_symlink(tmp_path):
     )
     assert author._parse_dockerfile_spec(service_dir).command is None
     assert author._docker_python(service_dir) == "python3.12"
+    with pytest.raises(
+        author.BundleAuthorError, match="dockerfile_symlink_unsupported"
+    ):
+        author._resolve_service_dockerfile(
+            service_dir, "Dockerfile", source_root=tmp_path
+        )
 
 
-def test_context_excludes_protects_python_start_scripts_from_dockerfile_cmd(tmp_path):
+def test_context_excludes_protects_python_scripts_and_skips_ignored_dirs(tmp_path):
     pkg = tmp_path / "app"
     pkg.mkdir()
     (pkg / "server.py").write_text("app = object()\n")
     (tmp_path / "main.py").write_text("print('ok')\n")
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").write_text("#!/bin/sh\n")
+
+    assert (
+        generated_runtime._command_file_candidates(tmp_path, ".venv/bin/python") == []
+    )
 
     for command, excluded in (
         (["uvicorn", "app.server:app", "--port", "8080"], "app/server.py"),

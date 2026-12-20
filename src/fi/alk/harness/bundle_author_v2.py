@@ -3930,16 +3930,18 @@ def _uv_sync_build_command(
     )
 
 
+_UNBOUNDED_DOCKERFILE_MAX_BYTES = 1024 * 1024
+
+
 def _read_regular_dockerfile(dockerfile: Path, *, root: Path) -> str | None:
-    """Read a Dockerfile only when it is a regular non-symlink file inside ``root``."""
+    """Read a Dockerfile only when it is a bounded regular non-symlink inside ``root``."""
     try:
         if dockerfile.is_symlink() or not dockerfile.is_file():
             return None
-        resolved = dockerfile.resolve()
-        if not resolved.is_relative_to(root.resolve()):
+        if not dockerfile.resolve().is_relative_to(root.resolve()):
             return None
-        return resolved.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        return _bounded_dockerfile(dockerfile, _UNBOUNDED_DOCKERFILE_MAX_BYTES)
+    except (DockerfileUnread, OSError):
         return None
 
 
@@ -3952,10 +3954,12 @@ def _resolve_service_dockerfile(
         return None
     candidate = service_root / cleaned
     if candidate.is_symlink():
-        return candidate
+        raise BundleAuthorError(f"dockerfile_symlink_unsupported: {cleaned}")
     resolved = candidate.resolve()
     if not resolved.is_relative_to(source_root.resolve()):
         raise BundleAuthorError(f"dockerfile_escape: {cleaned}")
+    if not candidate.is_file():
+        raise BundleAuthorError(f"dockerfile_not_found: {cleaned}")
     return candidate
 
 
