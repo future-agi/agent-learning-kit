@@ -3409,6 +3409,11 @@ async def run_job(
                 fail_stage=HarnessStage.BUILDING_ENVIRONMENT,
                 code=_section_2f_code(exc.code),
                 message=message,
+                retryable=(
+                    False
+                    if exc.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                    else None
+                ),
                 details=details,
                 cause=exc.cause,
             )

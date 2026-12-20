@@ -2519,6 +2519,7 @@ def _abort_from_no_worlds(exc: NoWorldsAvailable) -> ReceiptFailure:
             stage=HarnessStage.RUNNING.value,
             code=exc.code,
             message=_truncate(str(exc)),
+            cause=exc.cause,
         )
     failure = _failure("world_pool_exhausted", str(exc))
     return replace(failure, cause=exc.cause)
@@ -5332,7 +5333,11 @@ class HostedScheduler:
         retry: bool | None = None,
         reason: str | None = None,
     ) -> "ResultReceipt | _Retry":
-        should_retry = _is_retryable(failure.code) if retry is None else retry
+        should_retry = (
+            False
+            if failure.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+            else (_is_retryable(failure.code) if retry is None else retry)
+        )
         if should_retry:
             return _Retry(
                 failure,
