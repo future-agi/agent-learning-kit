@@ -1324,12 +1324,9 @@ def test_end_to_end_scan_emits_code_project_in_agents_json(tmp_path: Path) -> No
         'from fi_instrumentation import register\nregister(project_name="e2e-proj")\n',
         encoding="utf-8",
     )
-    scan = SimpleNamespace(
-        source=tmp_path,
-        models_first=False,
-        cut_by_clock=False,
-        deadline=100.0,
-    )
+    from fi.alk.harness.agent_scan import _Scan
+
+    scan = _Scan(upload=False, source=tmp_path, deadline=100.0)
     row = _make_code_project_row(None)
     enriched = _enrich_rows_static(
         scan,
