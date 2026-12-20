@@ -3793,3 +3793,28 @@ export function createTools(backend: unknown, state: unknown) {
         contract_text, subfolder=None, framework=None, source=None
     )
     assert "tool_binding" not in without_source["agent"]["extension"]
+
+
+def test_reading_call_limit_lifts_max_turns_above_default_cap(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "500")
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == 500
+    assert fake.created[0].max_turns >= 500
+
+
+def test_reading_without_call_limit_env_preserves_explicit_lower_max_turns(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
+    monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
+    _few_turns(monkeypatch, 6)
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == agent_reading.DEFAULT_CALL_LIMIT
+    assert fake.created[0].max_turns == 6
