@@ -9270,6 +9270,7 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
 
     class _StubClient:
         capabilities = SimpleNamespace(conversation_id="conv-spend-2")
+        turn_context: dict[str, Any] = {}
 
         async def emit(self, event_type: str, **kwargs: Any) -> None:
             emitted.append((event_type, kwargs))
