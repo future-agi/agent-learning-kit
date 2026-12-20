@@ -1259,6 +1259,7 @@ _JS_SDK_SELF_PACKAGES = frozenset(
         "langchain",
         "@mastra/core",
         "mastra",
+    "omega",
         "@livekit/agents",
         "@openai/agents-realtime",
         "@google/adk",
@@ -1266,6 +1267,7 @@ _JS_SDK_SELF_PACKAGES = frozenset(
         "@google/generative-ai",
         "ai",
         "@voltagent/core",
+        "@future-agi/omega-runtime",
     }
 )
 _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
@@ -1323,6 +1325,7 @@ _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
         "other",
         "pi_agent_core",
     ),
+    (("@future-agi/omega-runtime",), "other", "omega"),
     (("ai",), "other", "vercel_ai"),
 )
 
@@ -1379,6 +1382,7 @@ _FRAMEWORK_PACKAGES: dict[str, tuple[str, ...]] = {
     "google_adk": ("google-adk", "@google/adk"),
     "vercel_ai": ("ai",),
     "mastra": ("@mastra/core", "mastra"),
+    "omega": ("@future-agi/omega-runtime",),
     "livekit": ("livekit-agents", "@livekit/agents", "livekit-server-sdk", "livekit"),
     "pipecat": (
         "pipecat-ai",
@@ -1455,6 +1459,7 @@ _SUPERCEDES: dict[str, frozenset[str]] = {
     "deepagents": frozenset({"langgraph", "langchain", "custom_loop"}),
     "langgraph": frozenset({"langchain", "custom_loop"}),
     "mastra": frozenset({"vercel_ai", "langchain", "custom_loop"}),
+    "omega": frozenset({"vercel_ai", "langchain", "custom_loop"}),
     "llamaindex": frozenset({"vercel_ai", "langchain", "custom_loop"}),
     "llama_index": frozenset({"vercel_ai", "langchain", "custom_loop"}),
     "google_adk": frozenset({"langchain", "custom_loop"}),

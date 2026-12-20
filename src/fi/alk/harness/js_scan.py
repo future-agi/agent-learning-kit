@@ -344,6 +344,12 @@ _JS_FRAMEWORK_ROWS: tuple[_JsFrameworkRow, ...] = (
         builders=frozenset({"VoltAgent", "Agent"}),
     ),
     _JsFrameworkRow(
+        framework="omega",
+        exact_packages=frozenset({"@future-agi/omega-runtime"}),
+        prefix_packages=("@future-agi/omega-runtime/",),
+        builders=frozenset({"agent", "createAgent", "Agent"}),
+    ),
+    _JsFrameworkRow(
         framework="vercel_ai",
         exact_packages=frozenset({"ai"}),
         prefix_packages=("ai/",),
@@ -3110,14 +3116,39 @@ def scan_js_file(
                 if not tname:
                     tname = _assigned_var_before(tokens, i) or f"{path}:{call_line}"
                 add_explicit_tool(tname)
+            elif pkg_root == "@future-agi/omega-runtime" and sym == "defineTool":
+                tname = None
+                if call_args:
+                    a0_s, a0_e = call_args[0]
+                    if tokens[a0_s][0] == "STR":
+                        tname = tokens[a0_s][1]
+                    else:
+                        tname = _object_literal_str_prop(
+                            tokens,
+                            a0_s,
+                            a0_e,
+                            "name",
+                            matches,
+                            work=work,
+                        )
+                if not tname:
+                    tname = _assigned_var_before(tokens, i) or f"{path}:{call_line}"
+                add_explicit_tool(tname)
 
-            # Fallback tool lists: `new ToolNode([...])`, `createReactAgent({ tools: [...] })`
+            # Fallback tool lists: `new ToolNode([...])`, `createReactAgent({ tools: [...] })`,
+            # and Omega `agent({ tools: [...] | { ... } })`.
             if spec in _TOOL_NODE_PACKAGES and sym == "ToolNode" and call_args:
                 for tname in _array_literal_idents(
                     tokens, call_args[0][0], call_args[0][1], matches, work=work
                 ):
                     add_fallback_tool(tname)
-            elif sym == "createReactAgent" and call_args:
+            elif (
+                sym == "createReactAgent"
+                or (
+                    pkg_root == "@future-agi/omega-runtime"
+                    and sym in ("agent", "createAgent", "Agent")
+                )
+            ) and call_args:
                 a0_s, a0_e = call_args[0]
                 if tokens[a0_s][:2] == ("OP", "{"):
                     obj_limit = _clamp_unmatched(a0_s, a0_e, matches)
@@ -3154,6 +3185,44 @@ def scan_js_file(
                                         work=work,
                                     ):
                                         add_fallback_tool(tname)
+                                elif tokens[k + 2][:2] == ("OP", "{"):
+                                    t_end = _clamp_unmatched(
+                                        k + 2,
+                                        _skip_balanced(
+                                            tokens, k + 2, "{", "}", matches
+                                        ),
+                                        matches,
+                                    )
+                                    tk_i = k + 3
+                                    t_depth = 1
+                                    while tk_i < t_end and t_depth > 0:
+                                        ttk, ttv, _ = tokens[tk_i]
+                                        if ttk == "OP":
+                                            if ttv in ("(", "[", "{", "${"):
+                                                if t_depth == 1:
+                                                    t_close = matches.get(tk_i)
+                                                    if (
+                                                        t_close is not None
+                                                        and t_close < t_end
+                                                    ):
+                                                        tk_i = t_close + 1
+                                                        continue
+                                                    break
+                                                t_depth += 1
+                                            elif ttv in (")", "]", "}"):
+                                                t_depth -= 1
+                                        elif (
+                                            t_depth == 1
+                                            and ttk in ("ID", "STR")
+                                            and ttv
+                                            and (
+                                                tk_i + 1 >= t_end
+                                                or tokens[tk_i + 1][:2]
+                                                in (("OP", ":"), ("OP", ","), ("OP", "}"))
+                                            )
+                                        ):
+                                            add_fallback_tool(ttv)
+                                        tk_i += 1
                         k += 1
                     if work is not None and ra_steps % _WORK_CHUNK:
                         work.charge(ra_steps % _WORK_CHUNK)

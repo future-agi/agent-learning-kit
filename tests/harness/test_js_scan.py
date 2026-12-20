@@ -1060,3 +1060,85 @@ def test_google_sdk_implied_keys_match_each_package_default_env_var() -> None:
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     )
+
+
+
+def test_omega_runtime_framework_and_define_tool_detection() -> None:
+    src = (
+        "import { agent, defineTool } from '@future-agi/omega-runtime';\n"
+        "const getItem = defineTool({ name: 'get_item', description: 'Fetch item' });\n"
+        "const submitDrafts = defineTool('submit_drafts', async () => {});\n"
+        "const getDrafts = defineTool({ name: 'get_drafts' });\n"
+        "const skipItem = defineTool({ name: 'skip_item' });\n"
+        "const recall = defineTool({ name: 'recall' });\n"
+        "export const bot = agent({\n"
+        "  tools: [getItem, submitDrafts, getDrafts, skipItem, recall],\n"
+        "});\n"
+    )
+    parsed = js_scan.scan_js_file(src.encode())
+    assert ("omega", 7) in parsed.builds
+    assert parsed.tools == (
+        "get_item",
+        "submit_drafts",
+        "get_drafts",
+        "skip_item",
+        "recall",
+    )
+    fw_hits = js_scan.scan_js_framework(src.encode())
+    assert ("omega", "builds") in fw_hits
+
+
+def test_omega_runtime_agent_tools_array_and_object_fallback() -> None:
+    arr_src = (
+        "import { agent } from '@future-agi/omega-runtime';\n"
+        "export const bot = agent({ tools: [get_item, submit_drafts] });\n"
+    )
+    obj_src = (
+        "import { createAgent } from '@future-agi/omega-runtime';\n"
+        "export const bot = createAgent({ tools: { get_item, submit_drafts: fn } });\n"
+    )
+    arr_parsed = js_scan.scan_js_file(arr_src.encode())
+    assert ("omega", 2) in arr_parsed.builds
+    assert arr_parsed.fallback_tools == ("get_item", "submit_drafts")
+
+    obj_parsed = js_scan.scan_js_file(obj_src.encode())
+    assert ("omega", 2) in obj_parsed.builds
+    assert obj_parsed.fallback_tools == ("get_item", "submit_drafts")
+
+
+def test_omega_runtime_package_json_framework_detection_and_document_title(
+    tmp_path,
+) -> None:
+    import json
+
+    from fi.alk.harness import framework_detection, scan_document
+
+    agent_dir = tmp_path / "agents" / "social-post"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "social-post-agent",
+                "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert framework_detection._js_framework_from_package(agent_dir, tmp_path) == (
+        "other",
+        "omega",
+    )
+
+    sdk_dir = tmp_path / "omega-sdk"
+    sdk_dir.mkdir()
+    (sdk_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@future-agi/omega-runtime",
+                "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert framework_detection._js_framework_from_package(sdk_dir, tmp_path) is None
+    assert scan_document._FRAMEWORK_TITLES["omega"] == "Omega"
