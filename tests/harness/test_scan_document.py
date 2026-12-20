@@ -1160,14 +1160,17 @@ def test_estimates_tools_counted_and_tools_validation_in_wire_problems() -> None
 
 def _make_code_project_row(code_project: str | None = None) -> Row:
     candidate = Candidate(
-        subfolder="",
         entry="agent.py",
-        entry_options=(),
+        subfolder="",
+        sign="framework",
+        side=False,
         builds=("langgraph",),
+        build_may_stop="",
+        partial=False,
         env_names=("OPENAI_API_KEY",),
         tools=1,
         prompt_files=1,
-        evidence=("agent.py",),
+        evidence=(),
     )
     return Row(
         candidate=candidate,
