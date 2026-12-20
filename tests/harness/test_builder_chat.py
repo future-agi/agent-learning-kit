@@ -9115,22 +9115,22 @@ def test_merge_usage_combines_prior_and_retry_spend() -> None:
     from fi.alk.harness.hosted_chat_entrypoint import _merge_usage
 
     prior = {
-        "input_tokens": 1200,
-        "output_tokens": 300,
+        "tokens_in": 1200,
+        "tokens_out": 300,
         "usd": 0.012345,
         "unpriced_turns": 1,
         "models": ["gpt-4o-mini"],
     }
     current = {
-        "input_tokens": 800,
-        "output_tokens": 200,
+        "tokens_in": 800,
+        "tokens_out": 200,
         "usd": 0.007655,
         "unpriced_turns": 0,
         "models": ["claude-sonnet-4-5", "gpt-4o-mini"],
     }
     merged = _merge_usage(prior, current)
-    assert merged["input_tokens"] == 2000
-    assert merged["output_tokens"] == 500
+    assert merged["tokens_in"] == 2000
+    assert merged["tokens_out"] == 500
     assert merged["usd"] == 0.02
     assert merged["unpriced_turns"] == 1
     assert merged["models"] == ["claude-sonnet-4-5", "gpt-4o-mini"]
@@ -9154,14 +9154,14 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
     session._control_only = lambda: False  # type: ignore[method-assign]
     session._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
 
-    # Attempt 1: journal is "started", spend increases, mid-turn checkpoint persists spend.
+    # Attempt 1: journal is "started", spend rises, checkpoint persists spend.
     session._write_journal({"msg-retry-1": "started"})
     attempt1_snap = {
         "stages": [
             {
                 "stage": "builder",
-                "input_tokens": 1000,
-                "output_tokens": 250,
+                "tokens_in": 1000,
+                "tokens_out": 250,
                 "model_turns": {"gpt-4o": 1},
             }
         ],
@@ -9188,8 +9188,8 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
         "stages": [
             {
                 "stage": "builder",
-                "input_tokens": 500,
-                "output_tokens": 150,
+                "tokens_in": 500,
+                "tokens_out": 150,
                 "model_turns": {"claude-sonnet-4-5": 1},
             }
         ],
@@ -9199,8 +9199,8 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
     monkeypatch.setattr(spend, "snapshot", lambda: attempt2_snap)
     ending = restarted._end_turn("msg-retry-1", "success")
 
-    assert ending["usage"]["input_tokens"] == 1500
-    assert ending["usage"]["output_tokens"] == 400
+    assert ending["usage"]["tokens_in"] == 1500
+    assert ending["usage"]["tokens_out"] == 400
     assert ending["usage"]["usd"] == 0.025
     assert ending["usage"]["models"] == ["claude-sonnet-4-5", "gpt-4o"]
     assert not (tmp_path / hce._TURN_SPEND).exists()
