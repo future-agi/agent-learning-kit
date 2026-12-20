@@ -4,7 +4,6 @@ import base64
 import binascii
 import re
 import hashlib
-import ipaddress
 import mmap
 import os
 from pathlib import Path, PurePosixPath
@@ -162,68 +161,49 @@ _NPM_AUTH_SETTING_RE = re.compile(
     r"|email|certfile|keyfile|always-auth)\s*="
 )
 _NPM_TOKEN_RE = re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")
-_INDEX_HOST_RE = re.compile(r"^[a-z0-9.-]+$")
-_INDEX_PATH_SENSITIVE_RE = re.compile(
-    r"(?i)(?:_auth|authtoken|npm_"
-    r"|(?:^|[-_])(?:token|secret|password|passwd|apikey|bearer|credential)(?:$|[-_]))"
+_PUBLIC_NPM_REGISTRY_HOSTS = frozenset(
+    {
+        "registry.npmjs.org",
+        "registry.yarnpkg.com",
+        "npm.pkg.github.com",
+    }
 )
+_PUBLIC_PYTHON_INDEX_PATHS: dict[str, re.Pattern[str]] = {
+    "pypi.org": re.compile(r"^/simple/?$"),
+    "files.pythonhosted.org": re.compile(r"^/simple/?$"),
+    "download.pytorch.org": re.compile(
+        r"^/whl/(?:cpu|cu[0-9]{2,4}|rocm[0-9.]{1,8})/?$"
+    ),
+}
 
 
-def _has_unsafe_index_path_segment(segment: str) -> bool:
-    if segment in (".", "..") or any(ch in segment for ch in (":", ";", "=", "%", "@")):
-        return True
-    if _INDEX_PATH_SENSITIVE_RE.search(segment):
-        return True
-    if len(segment) >= 24:
-        has_alpha = any(ch.isalpha() for ch in segment)
-        has_digit = any(ch.isdigit() for ch in segment)
-        has_mixed_case = any(ch.isupper() for ch in segment) and any(
-            ch.islower() for ch in segment
-        )
-        if (has_alpha and has_digit) or has_mixed_case or len(segment) > 48:
-            return True
-    return False
-
-
-def is_clean_https_index_url(value: str) -> bool:
-    """Return True only for a clean public HTTPS index/registry URL."""
+def is_clean_https_index_url(
+    value: str, *, kind: Literal["any", "npm", "python"] = "any"
+) -> bool:
+    """Return True only for allowlisted public HTTPS registry/index URLs."""
     raw = value.strip()
     if not raw or len(raw) > 512 or "$" in raw or any(ch.isspace() for ch in raw):
         return False
     try:
         parsed = urlparse(raw)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         return False
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return False
+    if port not in (None, 443):
+        return False
     if parsed.username is not None or parsed.password is not None:
         return False
-    if parsed.params or parsed.query or parsed.fragment:
+    if parsed.params or parsed.query or parsed.fragment or ";" in parsed.path:
         return False
     host = parsed.hostname.rstrip(".").lower()
-    if (
-        not host
-        or "." not in host
-        or ".." in host
-        or host.startswith(".")
-        or not _INDEX_HOST_RE.fullmatch(host)
-        or host == "localhost"
-        or host.endswith((".localhost", ".local", ".internal"))
-    ):
-        return False
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        return False
-    if ";" in parsed.path:
-        return False
-    for segment in (part for part in parsed.path.split("/") if part):
-        if _has_unsafe_index_path_segment(segment):
-            return False
-    return True
+    path = parsed.path
+    if kind in ("any", "npm") and host in _PUBLIC_NPM_REGISTRY_HOSTS:
+        return path in ("", "/")
+    if kind in ("any", "python") and host in _PUBLIC_PYTHON_INDEX_PATHS:
+        return bool(_PUBLIC_PYTHON_INDEX_PATHS[host].fullmatch(path))
+    return False
 
 
 def is_public_npm_config(path: Path) -> bool:
@@ -271,7 +251,7 @@ def is_public_npm_config(path: Path) -> bool:
             if value.lower() not in ("true", "false"):
                 return False
         elif key == "registry" or _NPM_SCOPED_REGISTRY_RE.fullmatch(key):
-            if not is_clean_https_index_url(value):
+            if not is_clean_https_index_url(value, kind="npm"):
                 return False
         else:
             return False

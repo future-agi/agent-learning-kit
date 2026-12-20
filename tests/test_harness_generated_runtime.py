@@ -3498,37 +3498,44 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
         "legacy-peer-deps=true\n"
         "engine-strict=false\n"
         "registry=HTTPS://REGISTRY.NPMJS.ORG/\n"
-        "@acme:registry=https://npm.acme.example/registry/\n"
+        "@acme:registry=https://npm.pkg.github.com/\n"
+        "@yarn:registry=https://registry.yarnpkg.com/\n"
         "min-release-age=7\n",
         encoding="utf-8",
     )
     assert is_public_npm_config(safe) is True
 
     for bad_content in (
-        "//npm.acme.example/registry/:_authToken=secret-token\n",
+        "//registry.npmjs.org/:_authToken=secret-token\n",
         "_auth=dXNlcjpwYXNz\n",
         "_password=secret\n",
         "always-auth=true\n",
         "registry=https://registry.npmjs.org/\n"
-        "# //npm.acme.example/registry/:_authToken=commented-token\n",
+        "# //registry.npmjs.org/:_authToken=commented-token\n",
         "registry=https://registry.npmjs.org/\n; _password=commented-secret\n",
         "registry=https://registry.npmjs.org/\n"
         "# npm_1234567890abcdefghij123456\n",
-        "@acme:registry=https://user:pass@npm.acme.example/registry/\n",
-        "@acme:registry=http://npm.acme.example/registry/\n",
-        "@acme:registry=https://npm.acme.example/${NPM_TOKEN}\n",
-        "@acme:registry=https://npm.acme.example/registry;param=1\n",
-        "@acme:registry=https://npm.acme.example/registry?token=abc\n",
-        "@acme:registry=https://npm.acme.example/registry#frag\n",
-        "@acme:registry=https://npm.acme.example/token/abc/registry/\n",
-        "@acme:registry=https://npm.acme.example/AbCdEf1234567890GhIjKlMnOp/\n",
-        "@acme:registry=https://127.0.0.1/registry/\n",
-        "@acme:registry=https://[::1]/registry/\n",
-        "@acme:registry=https://localhost/registry/\n",
-        "@acme:registry=https://intranet/registry/\n",
-        "@acme:registry=https://npm.internal/registry/\n",
-        "@acme:registry=https://npm.local/registry/\n",
-        "@acme:registry=https://npm.acme.example:99999/registry/\n",
+        "@acme:registry=https://npm.acme.example/registry/\n",
+        "@acme:registry=https://npm.pkg.github.com/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
+        "@acme:registry=https://user:pass@registry.npmjs.org/\n",
+        "@acme:registry=http://registry.npmjs.org/\n",
+        "@acme:registry=https://registry.npmjs.org/${NPM_TOKEN}\n",
+        "@acme:registry=https://registry.npmjs.org/;param=1\n",
+        "@acme:registry=https://registry.npmjs.org/?token=abc\n",
+        "@acme:registry=https://registry.npmjs.org/#frag\n",
+        "@acme:registry=https://127.0.0.1/\n",
+        "@acme:registry=https://127.1/\n",
+        "@acme:registry=https://0x7f.0.0.1/\n",
+        "@acme:registry=https://[::1]/\n",
+        "@acme:registry=https://localhost/\n",
+        "@acme:registry=https://intranet/\n",
+        "@acme:registry=https://npm.svc/\n",
+        "@acme:registry=https://npm.cluster.local/\n",
+        "@acme:registry=https://npm.lan/\n",
+        "@acme:registry=https://npm.corp/\n",
+        "@acme:registry=https://npm.home.arpa/\n",
+        "@acme:registry=https://registry.npmjs.org:8443/\n",
+        "@acme:registry=https://registry.npmjs.org:99999/\n",
         "legacy-peer-deps=yes\n",
         "unknown-setting=true\n",
     ):
@@ -3547,8 +3554,8 @@ def test_select_python_requirements_allows_clean_https_index_url_and_refuses_uns
     req = tmp_path / "requirements-extra.txt"
     req.write_text(
         "--extra-index-url HTTPS://DOWNLOAD.PYTORCH.ORG/whl/cpu\n"
-        "--index-url=https://pypi.acme.example/simple\n"
-        "-i https://pypi.org/simple\n"
+        "--index-url=https://pypi.org/simple\n"
+        "-i https://files.pythonhosted.org/simple/\n"
         "torch==2.5.1+cpu\n",
         encoding="utf-8",
     )
@@ -3557,22 +3564,27 @@ def test_select_python_requirements_allows_clean_https_index_url_and_refuses_uns
     )
 
     for bad_line in (
-        "--extra-index-url http://insecure.example/simple\n",
-        "-i http://insecure.example/simple\n",
-        "--extra-index-url https://user:secret@pypi.acme.example/simple\n",
-        "--index-url https://pypi.acme.example/${PIP_TOKEN}\n",
-        "--extra-index-url https://pypi.acme.example/simple;foo=bar\n",
-        "--extra-index-url https://pypi.acme.example/simple?token=abc\n",
-        "--extra-index-url https://pypi.acme.example/simple#frag\n",
-        "--extra-index-url https://pypi.acme.example/token/abc/simple\n",
-        (
-            "--extra-index-url "
-            "https://pypi.acme.example/AbCdEf1234567890GhIjKlMnOp/simple\n"
-        ),
+        "--extra-index-url http://pypi.org/simple\n",
+        "-i http://pypi.org/simple\n",
+        "--index-url=https://pypi.acme.example/simple\n",
+        "--extra-index-url https://registry.npmjs.org/\n",
+        "--extra-index-url https://user:secret@pypi.org/simple\n",
+        "--index-url https://pypi.org/${PIP_TOKEN}\n",
+        "--extra-index-url https://pypi.org/simple;foo=bar\n",
+        "--extra-index-url https://pypi.org/simple?token=abc\n",
+        "--extra-index-url https://pypi.org/simple#frag\n",
+        "--extra-index-url https://pypi.org/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
+        "--extra-index-url https://download.pytorch.org/whl/Ab3dEf7hIj9k/\n",
         "--extra-index-url https://127.0.0.1/simple\n",
+        "--extra-index-url https://127.1/simple\n",
+        "--extra-index-url https://0x7f.0.0.1/simple\n",
         "--extra-index-url https://localhost/simple\n",
-        "--extra-index-url https://pypi.internal/simple\n",
-        "--extra-index-url https://pypi.acme.example:99999/simple\n",
+        "--extra-index-url https://pypi.svc/simple\n",
+        "--extra-index-url https://pypi.cluster.local/simple\n",
+        "--extra-index-url https://pypi.lan/simple\n",
+        "--extra-index-url https://pypi.corp/simple\n",
+        "--extra-index-url https://pypi.home.arpa/simple\n",
+        "--extra-index-url https://pypi.org:99999/simple\n",
         "pkg @ https://example.com/pkg-1.0.tar.gz\n",
     ):
         req.write_text(bad_line, encoding="utf-8")

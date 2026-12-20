@@ -1583,7 +1583,7 @@ def select_python_requirements(
             line,
         )
         if index_match:
-            if is_clean_https_index_url(index_match.group(1)):
+            if is_clean_https_index_url(index_match.group(1), kind="python"):
                 return []
             raise GeneratedRuntimeError(
                 f"generated_runtime_requirements_entry_unsupported: {canonical}"
