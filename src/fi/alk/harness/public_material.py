@@ -154,8 +154,31 @@ def inspect_public_file(
     return digest, size
 
 
+_NPM_SCOPED_REGISTRY_RE = re.compile(r"^@[a-z0-9][a-z0-9._~-]{0,213}:registry$")
+
+
+def is_clean_https_index_url(value: str) -> bool:
+    """Return True only for a clean HTTPS index/registry URL with no credentials or env expansion."""
+    from urllib.parse import urlsplit
+
+    raw = value.strip()
+    if not raw or len(raw) > 512 or "$" in raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    return True
+
+
 def is_public_npm_config(path: Path) -> bool:
-    """Recognize a bounded public release-policy subset, never npm authentication."""
+    """Recognize a bounded non-secret .npmrc subset, never npm authentication."""
     if path.name.lower() != ".npmrc" or path.is_symlink():
         return False
     with path.open("rb") as stream:
@@ -185,6 +208,12 @@ def is_public_npm_config(path: Path) -> bool:
             if len(value) > 214 or not re.fullmatch(
                 r"(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\*?", value
             ):
+                return False
+        elif key in ("legacy-peer-deps", "engine-strict"):
+            if value.lower() not in ("true", "false"):
+                return False
+        elif key == "registry" or _NPM_SCOPED_REGISTRY_RE.fullmatch(key):
+            if not is_clean_https_index_url(value):
                 return False
         else:
             return False

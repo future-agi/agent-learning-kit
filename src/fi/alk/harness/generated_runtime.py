@@ -38,7 +38,12 @@ from .failure_reasons import (
     find_pyproject_optional_dependency_line,
     portable_candidates,
 )
-from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
+from .public_material import (
+    inspect_public_file,
+    is_clean_https_index_url,
+    is_public_npm_config,
+    is_public_pem,
+)
 
 GENERATED_DOCKERFILE = ".alk-generated.Dockerfile"
 GENERATED_PLAN = "generated-runtime.json"
@@ -1571,6 +1576,16 @@ def select_python_requirements(
         include = _single_include_directive(line)
         if include is not None:
             return [canonical.parent / include]
+        index_match = re.fullmatch(
+            r"(?:--extra-index-url|--index-url|-i)(?:=|\s+)(\S+)",
+            line,
+        )
+        if index_match:
+            if is_clean_https_index_url(index_match.group(1)):
+                return []
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_entry_unsupported: {canonical}"
+            )
         hashed = re.fullmatch(
             r"(.+?)(?:\s+--hash(?:=|\s+)(?:sha256:[a-fA-F0-9]{64}"
             r"|sha384:[a-fA-F0-9]{96}|sha512:[a-fA-F0-9]{128}))+",

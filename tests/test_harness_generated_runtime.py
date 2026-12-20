@@ -3484,3 +3484,63 @@ def test_a_start_that_succeeds_keeps_its_trace_volume(
     assert _trace_volumes(calls, "rm") == set()
     kept = provisioning.ProvisionedEnvironment.load(tmp_path).runtime_trace_volume
     assert kept in created
+
+
+
+def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_auth(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.public_material import is_public_npm_config
+
+    safe = tmp_path / ".npmrc"
+    safe.write_text(
+        "# public registry and install policy\n"
+        "legacy-peer-deps=true\n"
+        "engine-strict=false\n"
+        "registry=https://registry.npmjs.org/\n"
+        "@acme:registry=https://npm.acme.example/registry/\n"
+        "min-release-age=7\n",
+        encoding="utf-8",
+    )
+    assert is_public_npm_config(safe) is True
+
+    for bad_content in (
+        "//npm.acme.example/registry/:_authToken=secret-token\n",
+        "@acme:registry=https://user:pass@npm.acme.example/registry/\n",
+        "@acme:registry=http://npm.acme.example/registry/\n",
+        "@acme:registry=https://npm.acme.example/${NPM_TOKEN}\n",
+        "legacy-peer-deps=yes\n",
+        "unknown-setting=true\n",
+    ):
+        safe.write_text(bad_content, encoding="utf-8")
+        assert is_public_npm_config(safe) is False, bad_content
+
+
+def test_select_python_requirements_allows_clean_https_extra_index_url_and_refuses_unsafe(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        select_python_requirements,
+    )
+
+    req = tmp_path / "requirements-extra.txt"
+    req.write_text(
+        "--extra-index-url https://download.pytorch.org/whl/cpu\n"
+        "--index-url=https://pypi.acme.example/simple\n"
+        "torch==2.5.1+cpu\n",
+        encoding="utf-8",
+    )
+    assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
+        "requirements-extra.txt",
+    )
+
+    for bad_line in (
+        "--extra-index-url http://insecure.example/simple\n",
+        "--extra-index-url https://user:secret@pypi.acme.example/simple\n",
+        "--index-url https://pypi.acme.example/${PIP_TOKEN}\n",
+        "pkg @ https://example.com/pkg-1.0.tar.gz\n",
+    ):
+        req.write_text(bad_line, encoding="utf-8")
+        with pytest.raises(GeneratedRuntimeError):
+            select_python_requirements(tmp_path, ["requirements-extra.txt"])
