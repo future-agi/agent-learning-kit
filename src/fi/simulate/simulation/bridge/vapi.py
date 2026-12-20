@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import os
@@ -18,6 +17,16 @@ VAPI_SAMPLE_RATE = 16000
 _WS_HEARTBEAT_SECONDS = 20.0
 _MAX_PROVIDER_MESSAGE_CHARS = 240
 _END_REASON_TOKEN_RE = re.compile(r"[^a-z0-9._-]+")
+_CLEAN_CLOSE_CAUSES = {
+    1000: "provider_ended:normal_close",
+    1001: "provider_ended:going_away",
+}
+
+
+def _close_cause(close_code: int | None) -> str:
+    if close_code in _CLEAN_CLOSE_CAUSES:
+        return _CLEAN_CLOSE_CAUSES[close_code]
+    return "media_closed"
 _CREDENTIAL_FRAGMENT_RE = re.compile(
     r"(?i)(?:(?:bearer|basic)\s+[a-z0-9._\-+/=]+"
     r"|(?:api[\s_-]?key|token|secret)\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+))"
@@ -78,23 +87,6 @@ def _extract_vapi_error_message(raw_body: str) -> str | None:
     if len(compact) > _MAX_PROVIDER_MESSAGE_CHARS:
         return compact[: _MAX_PROVIDER_MESSAGE_CHARS - 3].rstrip() + "..."
     return compact
-
-
-async def _connect_websocket(
-    session: aiohttp.ClientSession,
-    websocket_url: str,
-) -> aiohttp.ClientWebSocketResponse:
-    ws_connect = session.ws_connect
-    try:
-        params = inspect.signature(ws_connect).parameters
-    except (TypeError, ValueError):
-        return await ws_connect(websocket_url, heartbeat=_WS_HEARTBEAT_SECONDS)
-    accepts_heartbeat = "heartbeat" in params or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
-    if accepts_heartbeat:
-        return await ws_connect(websocket_url, heartbeat=_WS_HEARTBEAT_SECONDS)
-    return await ws_connect(websocket_url)
 
 
 class VapiWebSocketConnector(ProviderConnector):
@@ -204,7 +196,10 @@ class VapiWebSocketConnector(ProviderConnector):
             ):
                 raise ValueError("vapi_websocket_response_missing_url")
             self._call_id = call_id
-            self._ws = await _connect_websocket(self._session, websocket_url)
+            self._ws = await self._session.ws_connect(
+                websocket_url,
+                heartbeat=_WS_HEARTBEAT_SECONDS,
+            )
             self._connected = True
             logger.info("vapi_websocket_connected", extra={"call_id": call_id})
         except Exception:
@@ -233,11 +228,17 @@ class VapiWebSocketConnector(ProviderConnector):
                 "vapi_websocket_send_failed",
                 extra={"call_id": self._call_id, "error": type(exc).__name__},
             )
+            if self._ws and not self._ws.closed:
+                try:
+                    await self._ws.close()
+                except Exception:  # noqa: BLE001 - best-effort close after send error
+                    pass
 
     async def recv_audio(self) -> AsyncIterator[tuple[bytes, int]]:
         if not self._ws or self._ws.closed:
             self._connected = False
-            self._mark_ended("media_closed")
+            close_code = getattr(self._ws, "close_code", None) if self._ws else None
+            self._mark_ended(_close_cause(close_code))
             return
         try:
             async for message in self._ws:
@@ -267,12 +268,17 @@ class VapiWebSocketConnector(ProviderConnector):
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSE,
                 }:
-                    self._mark_ended("media_closed")
+                    close_code = getattr(self._ws, "close_code", None)
+                    if close_code is None and isinstance(message.data, int):
+                        close_code = message.data
+                    cause = _close_cause(close_code)
+                    self._mark_ended(cause)
                     logger.warning(
                         "vapi_websocket_closed_without_end_event",
                         extra={
                             "call_id": self._call_id,
-                            "close_code": getattr(self._ws, "close_code", None),
+                            "close_code": close_code,
+                            "end_cause": cause,
                         },
                     )
                     break
@@ -284,7 +290,17 @@ class VapiWebSocketConnector(ProviderConnector):
             )
         finally:
             if self._end_cause is None:
-                self._mark_ended("media_closed")
+                close_code = getattr(self._ws, "close_code", None)
+                cause = _close_cause(close_code)
+                self._mark_ended(cause)
+                logger.warning(
+                    "vapi_websocket_closed_without_end_event",
+                    extra={
+                        "call_id": self._call_id,
+                        "close_code": close_code,
+                        "end_cause": cause,
+                    },
+                )
             self._connected = False
 
     @staticmethod
