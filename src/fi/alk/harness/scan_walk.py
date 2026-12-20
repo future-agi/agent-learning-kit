@@ -790,6 +790,7 @@ _JS_AGENT_FRAMEWORK_DEPS = frozenset(
         "@llamaindex/workflow",
         "@vapi-ai/server-sdk",
         "retell-sdk",
+        "@future-agi/omega-runtime",
     }
 )
 _JS_AGENT_FRAMEWORK_DEP_PREFIXES = (
@@ -801,6 +802,7 @@ _JS_AGENT_FRAMEWORK_DEP_PREFIXES = (
     "@openai/agents",
     "@google/adk",
     "@livekit/",
+    "@future-agi/omega-runtime/",
 )
 _JS_PEER_AGENT_FRAMEWORKS = frozenset(
     {
@@ -4162,6 +4164,123 @@ _NO_SCRIPT_FACTS = _Facts(
 )
 
 
+_JS_FREE_WALK_RUNTIME_DEPS = frozenset(
+    {
+        "@future-agi/omega-runtime",
+        "@openai/agents",
+        "@openai/agents-core",
+        "@openai/agents-realtime",
+        "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
+        "@langchain/langgraph",
+        "@langchain/langgraph-supervisor",
+        "@langchain/langgraph-swarm",
+        "@google/adk",
+        "@mastra/core",
+        "mastra",
+        "@voltagent/core",
+        "@livekit/agents",
+        "llamaindex",
+        "@llamaindex/workflow",
+        "@vapi-ai/server-sdk",
+        "retell-sdk",
+    }
+)
+_JS_SERVER_CALL_NAMES = frozenset(
+    {
+        "listen",
+        "createServer",
+        "createSecureServer",
+        "serve",
+        "WebSocketServer",
+        "Hono",
+        "Fastify",
+        "fastify",
+        "express",
+    }
+)
+_JS_NON_SERVER_LISTEN_RECEIVERS = frozenset(
+    {"history", "router", "window", "document", "emitter", "events", "bus"}
+)
+_JS_MCP_SERVER_SPEC_PREFIX = "@modelcontextprotocol/sdk/server"
+
+
+def _js_matches_runtime_pkg(spec: str) -> bool:
+    return any(
+        spec == pkg or spec.startswith(pkg + "/")
+        for pkg in _JS_FREE_WALK_RUNTIME_DEPS
+    )
+
+
+def _js_nonstrict_signals(
+    data: bytes, *, work: _Work | None = None
+) -> tuple[bool, bool, bool]:
+    """Token-level (has_server_call, has_gating_runtime_import, is_mcp_server) for JS/TS."""
+    text = data.decode("utf-8", errors="ignore")
+    budget = work if work is not None else _Work(_FILE_WORK)
+    tokens = _tokenize_js(text, budget)
+    _, _, _, package_imports, _ = _collect_imports(tokens, work=budget)
+    specs = {spec for spec, _ in package_imports}
+    has_runtime_import = any(_js_matches_runtime_pkg(spec) for spec in specs)
+    is_mcp_server = any(
+        spec == _JS_MCP_SERVER_SPEC_PREFIX
+        or spec.startswith(_JS_MCP_SERVER_SPEC_PREFIX + "/")
+        for spec in specs
+    )
+    has_server_call = False
+    n = len(tokens)
+    for i, (kind, val, _) in enumerate(tokens):
+        if kind != "ID" or val not in _JS_SERVER_CALL_NAMES:
+            continue
+        if i + 1 >= n or tokens[i + 1][:2] != ("OP", "("):
+            continue
+        # Skip function / method declarations (`function createServer()`, `createServer() {`).
+        if i > 0 and tokens[i - 1][:2] in (
+            ("ID", "function"),
+            ("ID", "async"),
+            ("ID", "static"),
+            ("ID", "get"),
+            ("ID", "set"),
+        ):
+            continue
+        # Find matching `)` to distinguish calls from class/object method definitions
+        # including TypeScript return-type annotations (`createServer(): Server {`).
+        depth = 0
+        j = i + 1
+        while j < n:
+            if tokens[j][:2] == ("OP", "("):
+                depth += 1
+            elif tokens[j][:2] == ("OP", ")"):
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        k = j + 1
+        if k < n and tokens[k][:2] == ("OP", ":"):
+            k += 1
+            tdepth = 0
+            limit = min(n, k + 32)
+            while k < limit:
+                tok = tokens[k][:2]
+                if tok in (("OP", "("), ("OP", "["), ("OP", "<")):
+                    tdepth += 1
+                elif tok in (("OP", ")"), ("OP", "]"), ("OP", ">")):
+                    if tdepth > 0:
+                        tdepth -= 1
+                elif tdepth == 0 and tok in (("OP", "{"), ("OP", ";"), ("OP", "=")):
+                    break
+                k += 1
+        if k < n and tokens[k][:2] == ("OP", "{"):
+            continue
+        # Ignore non-server `.listen(` receivers like `history.listen(...)`.
+        if val == "listen" and i >= 2 and tokens[i - 1][:2] in (("OP", "."), ("OP", "?.")):
+            if tokens[i - 2][0] == "ID" and tokens[i - 2][1].lower() in _JS_NON_SERVER_LISTEN_RECEIVERS:
+                continue
+        has_server_call = True
+        break
+    return has_server_call, has_runtime_import, is_mcp_server
+
+
 def _has_kept_script_facts(facts: _Facts) -> bool:
     return bool(
         facts.builds
@@ -4170,6 +4289,8 @@ def _has_kept_script_facts(facts: _Facts) -> bool:
         or facts.keys
         or facts.env
         or facts.js is not None
+        or facts.ast.has_server_or_chat_ui
+        or facts.has_llm_or_agent_import
     )
 
 
@@ -4258,7 +4379,8 @@ def _script_facts(
                 and (b"child_process" in data or b"spawn" in data)
             ),
         )
-    parsed = scan_js_file(data, path, work=_Work(_FILE_WORK))
+    file_work = _Work(_FILE_WORK)
+    parsed = scan_js_file(data, path, work=file_work)
     env_reads = tuple(
         (name, kind, line)
         for name, kind, line in parsed.env_reads
@@ -4291,6 +4413,9 @@ def _script_facts(
         )
         else None
     )
+    has_http_server, has_runtime_import, is_mcp_server = _js_nonstrict_signals(
+        data, work=file_work
+    )
     if not (
         parsed.builds
         or parsed.invokes
@@ -4298,6 +4423,8 @@ def _script_facts(
         or parsed.keys
         or env_reads
         or js_facts is not None
+        or has_http_server
+        or has_runtime_import
     ):
         return _NO_SCRIPT_FACTS
     key_line = parsed.key_line or (parsed.builds[0][1] if parsed.builds else 0)
@@ -4318,6 +4445,9 @@ def _script_facts(
         env_reads=env_reads,
         key_line=key_line,
         js=js_facts,
+        ast=_AstSignals(has_server_or_chat_ui=has_http_server),
+        has_llm_or_agent_import=has_runtime_import,
+        is_mcp_server_file=is_mcp_server,
     )
 
 
@@ -5056,6 +5186,8 @@ class _Walk:
         self.projects = _Projects(self.top, _PROJECT_FILES, self.reader.charge)
         self.js_projects = _Projects(self.top, (_PACKAGE_FILE,), self.reader.charge)
         self.js_entries: dict[str, tuple[str, ...]] = {}
+        self.js_agent_dep_projects: set[str] = set()
+        self.js_published_lib_projects: set[str] = set()
         self._sdk_self_packages: dict[str, bool] = {}
         self._py_sdk_self_projects: set[str] = set()
         self._py_sdk_self_packages: dict[str, bool] = {}
@@ -5194,6 +5326,8 @@ class _Walk:
                         folder
                     ):
                         facts = replace(facts, builds=(), invokes=(), found_any=False)
+                    elif facts.ast.has_server_or_chat_ui:
+                        self._load_package_json(self.js_projects.nearest(folder) or "")
                     if _has_kept_script_facts(facts) or path in self.graphs:
                         self._keep_facts(path, facts)
                 else:
@@ -5443,6 +5577,45 @@ class _Walk:
                     + sum(_text(p) for p in entries)
                 )
                 self.js_entries[project] = entries
+            if not is_sdk and len(data) <= 64 * 1024:
+                try:
+                    pkg_doc = json.loads(data.decode("utf-8-sig"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    pkg_doc = None
+                if isinstance(pkg_doc, dict):
+                    raw_scripts = pkg_doc.get("scripts")
+                    scripts = raw_scripts if isinstance(raw_scripts, dict) else {}
+                    main_val = pkg_doc.get("main")
+                    main_norm = (
+                        main_val[2:]
+                        if isinstance(main_val, str) and main_val.startswith("./")
+                        else main_val
+                    )
+                    has_dist_main = isinstance(main_norm, str) and main_norm.startswith(
+                        ("dist/", "build/", "lib/")
+                    )
+                    if (
+                        not pkg_doc.get("private")
+                        and (
+                            pkg_doc.get("exports")
+                            or pkg_doc.get("types")
+                            or pkg_doc.get("typings")
+                            or has_dist_main
+                        )
+                        and "start" not in scripts
+                        and "serve" not in scripts
+                    ):
+                        self.js_published_lib_projects.add(project)
+                    raw_deps = pkg_doc.get("dependencies")
+                    dep_keys = (
+                        {str(k).lower() for k in raw_deps}
+                        if isinstance(raw_deps, dict)
+                        else set()
+                    )
+                    if not (dep_keys & _DOCS_SITE_DEPS) and bool(
+                        dep_keys & _JS_FREE_WALK_RUNTIME_DEPS
+                    ):
+                        self.js_agent_dep_projects.add(project)
         self._sdk_self_packages[project] = is_sdk
         return is_sdk
 
@@ -7164,6 +7337,95 @@ class _Walk:
             )
             if sign is not None:
                 signs[path] = sign
+        # Free Node agent discovery (non-strict walk only): promote a package.json start/main
+        # HTTP server entry when its project declares a runtime agent framework dependency,
+        # is not a published library/SDK or MCP server, and has code-level import evidence.
+        if not self.strict_static:
+            represented_js_projs = {
+                self._project_of(path)
+                for path in signs
+                if not _is_side_path(path) and path.endswith(_SCRIPT_SUFFIXES)
+            }
+            has_weak_py_outside = any(
+                not _is_side_path(path)
+                and not path.endswith(_SCRIPT_SUFFIXES)
+                and sign in _WEAKEST
+                for path, sign in signs.items()
+            )
+            has_strong_py_outside = any(
+                not _is_side_path(path)
+                and not path.endswith(_SCRIPT_SUFFIXES)
+                and sign not in _WEAKEST
+                for path, sign in signs.items()
+            )
+            projects_with_code_evidence = {
+                self._project_of(path)
+                for path, facts in self.facts.items()
+                if path.endswith(_SCRIPT_SUFFIXES)
+                and not _is_side_path(path)
+                and not _is_never_agent_path(path)
+                and not is_js_test_path(path)
+                and (facts.has_llm_or_agent_import or facts.builds or facts.invokes)
+            }
+            def _reaches_agent_import(entry_path: str, proj: str) -> bool:
+                queue = [entry_path]
+                visited = {entry_path}
+                while queue and len(visited) <= 64:
+                    cur = queue.pop(0)
+                    cf = self.facts.get(cur)
+                    if (
+                        cf is not None
+                        and not _is_side_path(cur)
+                        and not _is_never_agent_path(cur)
+                        and not is_js_test_path(cur)
+                        and (cf.has_llm_or_agent_import or cf.builds or cf.invokes)
+                    ):
+                        return True
+                    for dep in self._imported(cur):
+                        if dep not in visited and self._project_of(dep) == proj:
+                            visited.add(dep)
+                            queue.append(dep)
+                return False
+
+            for proj, entries in sorted(self.js_entries.items()):
+                if (
+                    proj in represented_js_projs
+                    or proj not in self.js_agent_dep_projects
+                    or proj in self.js_published_lib_projects
+                    or proj not in projects_with_code_evidence
+                    or self._is_js_sdk_self_folder(proj)
+                    or (bool(proj) and self._is_js_sdk_self_folder(""))
+                ):
+                    continue
+                for entry_path in entries:
+                    if (
+                        entry_path in signs
+                        or not entry_path.endswith(_SCRIPT_SUFFIXES)
+                        or _is_never_agent_path(entry_path)
+                        or _is_side_path(entry_path)
+                        or is_js_test_path(entry_path)
+                    ):
+                        continue
+                    facts = self.facts.get(entry_path)
+                    if (
+                        facts is None
+                        or facts.is_barrel_only
+                        or facts.is_browser_client_only
+                        or facts.is_react_hook_only
+                        or facts.is_mcp_server_file
+                        or not facts.ast.has_server_or_chat_ui
+                        or not _reaches_agent_import(entry_path, proj)
+                    ):
+                        continue
+                    # In a mixed repo with only weak Python candidates, emit a weak sign so
+                    # `only_weak_outside_side` stays True and the model still disambiguates.
+                    signs[entry_path] = (
+                        "client"
+                        if has_weak_py_outside and not has_strong_py_outside
+                        else "agent_py"
+                    )
+                    represented_js_projs.add(proj)
+                    break
         if self.strict_static:
             self._promote_provider_callers(signs)
             if not any(not _is_helper_path(p) for p in signs):
