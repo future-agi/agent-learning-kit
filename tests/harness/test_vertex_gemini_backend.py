@@ -813,7 +813,7 @@ def test_repeat_read_guard_resets_on_non_read_tool_and_history_pruning(
         assert dup.get("is_error") is True
         assert session._rereads.streak[""] == 1
 
-        await tools["work__save_note"].run_async(args={}, tool_context=None)
+        await tools["mcp__work__save_note"].run_async(args={}, tool_context=None)
         assert session._rereads.streak[""] == 0
 
         session._rereads.on_history_pruned("")
