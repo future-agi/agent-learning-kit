@@ -684,7 +684,8 @@ def test_repeat_read_guard_denies_redundant_read_and_allows_pagination_or_change
             tool_context=None,
         )
         assert not page2.get("is_error")
-        assert session._rereads.streak[""] == 0
+        # Pagination on the same unchanged file does not reset the repeat-read streak.
+        assert session._rereads.streak[""] == 1
 
         target.write_text(
             "\n".join(f"updated_{i} = {i}" for i in range(1, 25)),
@@ -696,6 +697,7 @@ def test_repeat_read_guard_denies_redundant_read_and_allows_pagination_or_change
             tool_context=None,
         )
         assert not after_edit.get("is_error")
+        assert session._rereads.streak[""] == 0
 
     asyncio.run(exercise())
 
