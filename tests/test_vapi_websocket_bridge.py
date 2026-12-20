@@ -66,8 +66,9 @@ class _Session:
         self.request = {"url": url, "headers": headers, "json": json}
         return _Response()
 
-    async def ws_connect(self, url):
+    async def ws_connect(self, url, *, heartbeat=None):
         self.request["websocket_url"] = url
+        self.request["heartbeat"] = heartbeat
         return self.websocket
 
     async def close(self) -> None:
