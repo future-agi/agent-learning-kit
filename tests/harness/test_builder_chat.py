@@ -9150,6 +9150,7 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
 
     class _StubClient:
         capabilities = SimpleNamespace(conversation_id="conv-spend-1")
+        turn_context: dict[str, Any] = {}
 
         async def emit(self, event_type: str, **kwargs: Any) -> None:
             emitted.append((event_type, kwargs))
@@ -9160,8 +9161,13 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
     def _make_runtime() -> hce.HostedChatRuntime:
         rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
         rt.workspace = tmp_path
+        rt.job = {}
         rt.client = _StubClient()
-        rt.conversation = SimpleNamespace(stage_name="builder")
+        rt.conversation = SimpleNamespace(
+            stage_name="builder",
+            stage=None,
+            say=AsyncMock(return_value=None),
+        )
         rt._checkpoint_lock = asyncio.Lock()
         rt._last_tool_checkpoint_at = None
         rt._tool_checkpoint_debounce_seconds = 60.0
@@ -9282,8 +9288,9 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
     def _make_runtime(*, control_only: bool = False) -> hce.HostedChatRuntime:
         rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
         rt.workspace = tmp_path
+        rt.job = {}
         rt.client = _StubClient()
-        rt.conversation = SimpleNamespace(stage_name="builder")
+        rt.conversation = SimpleNamespace(stage_name="builder", stage=None)
         rt._checkpoint_lock = asyncio.Lock()
         rt._last_tool_checkpoint_at = None
         rt._tool_checkpoint_debounce_seconds = 60.0
