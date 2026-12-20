@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import io
+import inspect
 import re
 import tokenize
 import unicodedata
@@ -196,7 +197,20 @@ def plain_strings(
     resolved = (
         bindings if bindings is not None else module_bindings(tree, env_values=env_values)
     )
-    found = _plain_strings(tree, resolved)
+    params = inspect.signature(_plain_strings).parameters
+    accepts_bindings = len(params) > 1 or any(
+        param.kind
+        in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        )
+        for param in params.values()
+    )
+    found = (
+        _plain_strings(tree, resolved)
+        if resolved and accepts_bindings
+        else _plain_strings(tree)
+    )
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the
