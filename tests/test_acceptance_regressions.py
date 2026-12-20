@@ -699,3 +699,68 @@ def test_an_auto_mode_emit_is_recorded_and_forget_names_the_account_copy(
     capsys.readouterr()
     assert main(["runs", "forget", third.run_id[:8], "--content", "--yes"]) == 0
     assert "synced to your account" in capsys.readouterr().out
+
+
+def test_vapi_websocket_unexpected_drop_classifies_as_retryable_media_loss() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.simulate.simulation.bridge import vapi
+    from fi.simulate.simulation.bridge.connector import ConnectorConfig
+    from fi.simulate.simulation.bridge.vapi import VapiWebSocketConnector
+    from fi.simulate.simulation.engines.livekit import (
+        _classify_bridge_end_cause,
+        _conversation_outcome,
+    )
+
+    connector = VapiWebSocketConnector(
+        ConnectorConfig(api_key="k", assistant_id="a", api_url="https://api/call")
+    )
+
+    class _UnexpectedCloseWS:
+        closed = False
+        close_code = 1006
+
+        def __aiter__(self):
+            self._iter = iter(
+                [
+                    SimpleNamespace(type=vapi.aiohttp.WSMsgType.BINARY, data=b"audio"),
+                    SimpleNamespace(type=vapi.aiohttp.WSMsgType.CLOSE, data=1006),
+                ]
+            )
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    connector._ws = _UnexpectedCloseWS()
+    connector._connected = True
+
+    async def drain() -> list[tuple[bytes, int]]:
+        return [chunk async for chunk in connector.recv_audio()]
+
+    assert asyncio.run(drain()) == [(b"audio", vapi.VAPI_SAMPLE_RATE)]
+    assert connector.end_cause == "media_closed"
+
+    stop_reason = _classify_bridge_end_cause(connector.end_cause)
+    assert stop_reason == "provider_media_lost"
+
+    outcome = _conversation_outcome(
+        stop_reason,
+        [{"role": "assistant", "content": "Hello, how can I help?"}],
+        min_turn_messages=4,
+        bridge_end_cause=connector.end_cause,
+    )
+    assert outcome.failure is not None
+    assert outcome.failure.code == "provider_media_lost"
+    assert outcome.failure.retryable is True
+    assert outcome.failure.details == {"bridge_end_cause": "media_closed"}
+
+    ended_cause = VapiWebSocketConnector._call_end_event_cause(
+        '{"type":"status-update","status":"ended","endedReason":"assistant-ended-call"}'
+    )
+    assert ended_cause == "provider_ended:assistant-ended-call"
+    assert _classify_bridge_end_cause(ended_cause) == "provider_disconnected"
