@@ -3775,13 +3775,21 @@ async def run_job(
             # resolves whether every world failed on the SAME never-retried §2f code (environment
             # or agent domain) or a mixed set (`world_pool_exhausted`/`infrastructure`), and this
             # just reports that verdict unchanged.
+            is_schema_change = (
+                result.aborted.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+            )
             return await _finish(
                 HarnessStage.FAILED,
                 failure={
-                    "domain": result.aborted.domain,
+                    "domain": (
+                        FailureDomain.ENVIRONMENT.value
+                        if is_schema_change
+                        else result.aborted.domain
+                    ),
                     "stage": HarnessStage.RUNNING.value,
                     "code": result.aborted.code,
                     "message": result.aborted.message,
+                    **({"retryable": False} if is_schema_change else {}),
                     **(
                         {"cause": result.aborted.cause.value}
                         if result.aborted.cause is not None

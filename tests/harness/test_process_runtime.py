@@ -15645,3 +15645,277 @@ def test_read_job_document_unifies_missing_valid_and_malformed_job_json(
     assert _read_job_metadata(tmp_path) == {"customer_code_environment": {"FI_MARK": "1"}}
     assert _read_customer_code_environment(tmp_path) == {"FI_MARK": "1"}
     assert _read_job_secret_purposes(tmp_path) == {"OPENAI_API_KEY": "agent_runtime"}
+
+
+@pytest.mark.parametrize(
+    "log_line",
+    [
+        "psycopg.errors.InsufficientPrivilege: permission denied for schema public\n",
+        "ERROR:  permission denied for schema public (CREATE TABLE IF NOT EXISTS)\n",
+        "pg error: must be owner of table orders (SQLSTATE 42501)\n",
+        "psycopg error: pgcode='42501' on CREATE TABLE\n",
+    ],
+)
+def test_tools_api_exit_with_schema_change_error_sets_environment_cause(
+    log_line: str,
+) -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle(log_line)
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+
+    assert excinfo.value.code == "spawn_failed"
+    assert excinfo.value.domain is FailureDomain.ENVIRONMENT
+    assert excinfo.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert excinfo.value.reason is None
+
+
+def test_tools_api_timeout_with_sqlstate_42501_sets_environment_cause() -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle("ERROR: permission denied for schema public\n")
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+    ticks = {"t": 0.0}
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+
+    assert excinfo.value.code == "depends_on_timeout"
+    assert excinfo.value.domain is FailureDomain.ENVIRONMENT
+    assert excinfo.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert excinfo.value.reason is None
+
+
+def test_started_check_exit_and_timeout_classify_schema_change_error() -> None:
+    def _with_started_check(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"].pop("tools", None)
+        body["readiness"] = []
+        for proc in body["processes"]:
+            if proc["name"] == "tools-api":
+                proc["started_check"] = {"log_marker": "READY", "timeout_seconds": 5}
+        return body
+
+    manifest = _manifest(_with_started_check)
+    plan = pr.plan_ports(manifest, instances=1)
+
+    exited_handle = FakeHandle("ERROR: SQLSTATE 42501 permission denied\n")
+    exited_handle.terminated = True
+    spawned_exit = pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0)
+    with pytest.raises(pr.ProcessRuntimeError) as exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned_exit,
+            sleep=lambda _: None,
+        )
+    assert exit_exc.value.domain is FailureDomain.ENVIRONMENT
+    assert exit_exc.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert exit_exc.value.reason is None
+
+    stalled_handle = FakeHandle("ERROR: permission denied for schema public\n")
+    spawned_stall = pr.SpawnedWorldProcess("tools-api", stalled_handle, 15001, 0)
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as stall_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned_stall,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert stall_exc.value.domain is FailureDomain.ENVIRONMENT
+    assert stall_exc.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert stall_exc.value.reason is None
+
+
+def test_poll_runtime_health_schema_error_scoping_and_reset_offsets() -> None:
+    manifest = _manifest()
+    runtime = pr.EnvironmentRuntime(
+        runtime_id="rt-schema",
+        world_index=0,
+        bundle_digest="abc1234",
+        state=pr.RuntimeState.PREPARING,
+        endpoints={
+            "tools": pr.RuntimeEndpoint(
+                capability="tools",
+                protocol="http",
+                address="http://127.0.0.1:15001",
+            )
+        },
+    )
+    dead_tools = FakeHandle("ERROR: permission denied for schema public\n")
+    dead_tools.terminated = True
+    live_agent = FakeHandle("")
+    slept: list[float] = []
+
+    healthy = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=live_agent,
+        handles={"tools-api": dead_tools, "agent": live_agent},
+        clock=lambda: 0.0,
+        sleep=slept.append,
+    )
+    assert healthy is False
+    assert slept == []
+    assert runtime.unhealthy_cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    # A still-running sibling with a 42501 line must not override control exit.
+    sibling_tools = FakeHandle("SQLSTATE 42501 from earlier query\n")
+    dead_agent = FakeHandle("Agent crashed with unrelated error\n")
+    dead_agent.terminated = True
+    healthy_exit = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=dead_agent,
+        handles={"tools-api": sibling_tools, "agent": dead_agent},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+    )
+    assert healthy_exit is False
+    assert runtime.unhealthy_cause is FailureCause.AGENT_EXITED_BEFORE_READY
+
+    # Output written before an in-place reset offset must not classify as 42501.
+    stale_line = "ERROR: permission denied for schema public\n"
+    kept_tools = FakeHandle(stale_line + "still starting\n")
+    ticks = {"t": 0.0}
+    healthy_reset = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=live_agent,
+        handles={"tools-api": kept_tools, "agent": live_agent},
+        output_offsets={"tools-api": len(stale_line)},
+        clock=lambda: ticks["t"],
+        sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+    )
+    assert healthy_reset is False
+    assert runtime.unhealthy_cause is FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+
+
+@pytest.mark.parametrize(
+    "benign_log",
+    [
+        "Error: order 42501 not found\n",
+        "FATAL: [worker pid 42501] crashed\n",
+        "Server failed binding to port 42501\n",
+        "ERROR: permission denied for table orders\n",
+        "error: { code: '42501' }\n",
+    ],
+)
+def test_non_schema_42501_or_table_denials_are_not_misclassified(
+    benign_log: str,
+) -> None:
+    manifest = _manifest()
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle(benign_log)
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.cause is not FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
+def test_non_postgres_bundle_does_not_classify_schema_change_cause() -> None:
+    def _drop_postgres(body: dict[str, Any]) -> dict[str, Any]:
+        body["processes"] = [p for p in body["processes"] if p["name"] != "postgres"]
+        for proc in body["processes"]:
+            proc["depends_on"] = [d for d in proc["depends_on"] if d != "postgres"]
+            proc["environment"].pop("DATABASE_URL", None)
+        body["capabilities"].pop("database", None)
+        body["seed"]["stores"] = []
+        return body
+
+    manifest = _manifest(_drop_postgres)
+    plan = pr.plan_ports(manifest, instances=1)
+    handle = FakeHandle("ERROR: permission denied for schema public\n")
+    handle.terminated = True
+    spawned = pr.SpawnedWorldProcess("tools-api", handle, 15001, 0)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned,
+            prober=lambda **kwargs: False,
+            sleep=lambda _: None,
+        )
+    assert excinfo.value.cause is not FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
+def test_scheduler_health_poll_abort_and_fault_do_not_retry_schema_change() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import hosted_scheduler as hs
+    from fi.alk.harness.job import HarnessFailure, HarnessStage
+
+    exc = hs.NoWorldsAvailable(
+        "1/1 worlds unhealthy",
+        cause=FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED,
+    )
+    failure = hs._abort_from_no_worlds(exc)
+    assert failure.domain == FailureDomain.ENVIRONMENT.value
+    assert failure.code == "spawn_failed"
+    assert failure.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    scheduler = hs.HostedScheduler.__new__(hs.HostedScheduler)
+    scenario = SimpleNamespace(scenario_key="s1", scenario_id="id-1")
+    outcome = scheduler._fault(
+        scenario,  # type: ignore[arg-type]
+        world_index=0,
+        attempt=1,
+        failure=failure,
+        sub_goals=(),
+    )
+    assert isinstance(outcome, hs.ResultReceipt)
+    assert outcome.failure is failure
+
+    hf = HarnessFailure(
+        domain=FailureDomain.ENVIRONMENT,
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        code="spawn_failed",
+        message="service schema change refused",
+        retryable=False,
+        cause=FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED,
+    )
+    dumped = hf.model_dump(mode="json")
+    assert dumped["cause"] == "service_schema_change_refused"
+    assert "42501" not in dumped["cause"]

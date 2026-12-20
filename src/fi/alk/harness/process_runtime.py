@@ -5392,11 +5392,9 @@ def _postgres_probe_credentials(
 
 
 _SCHEMA_CHANGE_PERMISSION_RE = re.compile(
-    r"permission denied for schema"
-    r"|\bsqlstate\W*42501\b"
-    r"|\bcode\s*[:=]\s*['\"]?42501['\"]?"
-    r"|\binsufficientprivilege\b"
-    r"|\b(?:error|fatal)\b[^\n]*\b42501\b",
+    r"permission denied for schema\b"
+    r"|\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
+    r"|\bpgcode\s*[:=]\s*['\"]?42501['\"]?",
     re.IGNORECASE,
 )
 
@@ -5454,6 +5452,8 @@ def _schema_change_cause_from_handles(
     preferred_service: str | None = None,
     control_handle: Any = None,
     exited_only: bool = False,
+    include_other_exited: bool = True,
+    output_offsets: Mapping[str, int] | None = None,
 ) -> FailureCause | None:
     if not _bundle_has_world_postgres(manifest):
         return None
@@ -5464,21 +5464,27 @@ def _schema_change_cause_from_handles(
     }
     if not processes_by_name:
         return None
-    ordered_names: list[str] = []
+    candidates: list[str] = []
     if preferred_service and preferred_service in processes_by_name:
-        ordered_names.append(preferred_service)
-    for name in processes_by_name:
-        if name not in ordered_names:
-            ordered_names.append(name)
-    for name in ordered_names:
+        candidates.append(preferred_service)
+    if include_other_exited:
+        for name in processes_by_name:
+            if name not in candidates:
+                candidates.append(name)
+    for name in candidates:
         handle = (handles or {}).get(name)
         if handle is None and name == preferred_service:
             handle = control_handle
         if handle is None:
             continue
-        if exited_only and not _control_handle_exited(handle):
+        is_preferred = name == preferred_service
+        if (exited_only or not is_preferred) and not _control_handle_exited(handle):
             continue
-        if _is_world_db_schema_change_error(_handle_captured_output(handle)):
+        offset = (output_offsets or {}).get(name, 0)
+        output = _handle_captured_output(handle)
+        if offset > 0:
+            output = output[offset:]
+        if _is_world_db_schema_change_error(output):
             return FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
     return None
 
@@ -5593,19 +5599,23 @@ def wait_for_dependency(
                         )
                     ),
                     reason=(
-                        (
-                            FailureReason(
-                                code=ReasonCode.AGENT_CRASHED_ON_START,
-                                owner=RepairOwner.AGENT,
+                        None
+                        if schema_change
+                        else (
+                            (
+                                FailureReason(
+                                    code=ReasonCode.AGENT_CRASHED_ON_START,
+                                    owner=RepairOwner.AGENT,
+                                )
+                                if is_agent
+                                else FailureReason(
+                                    code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                    owner=RepairOwner.SOURCE,
+                                )
                             )
-                            if is_agent
-                            else FailureReason(
-                                code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                                owner=RepairOwner.SOURCE,
-                            )
+                            if is_repository_source
+                            else None
                         )
-                        if is_repository_source
-                        else None
                     ),
                 )
             return False
@@ -5641,21 +5651,25 @@ def wait_for_dependency(
                     )
                 ),
                 reason=(
-                    (
-                        FailureReason(
-                            code=ReasonCode.AGENT_CRASHED_ON_START,
-                            owner=RepairOwner.AGENT,
+                    None
+                    if schema_change
+                    else (
+                        (
+                            FailureReason(
+                                code=ReasonCode.AGENT_CRASHED_ON_START,
+                                owner=RepairOwner.AGENT,
+                            )
+                            if is_agent
+                            else FailureReason(
+                                code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                owner=RepairOwner.SOURCE,
+                            )
                         )
-                        if is_agent
+                        if exited_source
                         else FailureReason(
-                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                            owner=RepairOwner.SOURCE,
+                            code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                            owner=RepairOwner.INFRASTRUCTURE,
                         )
-                    )
-                    if exited_source
-                    else FailureReason(
-                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
-                        owner=RepairOwner.INFRASTRUCTURE,
                     )
                 ),
             )
@@ -5726,19 +5740,23 @@ def wait_for_dependency(
                     )
                 ),
                 reason=(
-                    (
-                        FailureReason(
-                            code=ReasonCode.AGENT_CRASHED_ON_START,
-                            owner=RepairOwner.AGENT,
+                    None
+                    if schema_change
+                    else (
+                        (
+                            FailureReason(
+                                code=ReasonCode.AGENT_CRASHED_ON_START,
+                                owner=RepairOwner.AGENT,
+                            )
+                            if is_agent
+                            else FailureReason(
+                                code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                owner=RepairOwner.SOURCE,
+                            )
                         )
-                        if is_agent
-                        else FailureReason(
-                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                            owner=RepairOwner.SOURCE,
-                        )
+                        if is_repository_source
+                        else None
                     )
-                    if is_repository_source
-                    else None
                 ),
             )
         return False
@@ -5770,21 +5788,25 @@ def wait_for_dependency(
                 )
             ),
             reason=(
-                (
-                    FailureReason(
-                        code=ReasonCode.AGENT_CRASHED_ON_START,
-                        owner=RepairOwner.AGENT,
+                None
+                if schema_change
+                else (
+                    (
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
                     )
-                    if is_agent
+                    if exited
                     else FailureReason(
-                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                        owner=RepairOwner.SOURCE,
+                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                        owner=RepairOwner.INFRASTRUCTURE,
                     )
-                )
-                if exited
-                else FailureReason(
-                    code=ReasonCode.DEPENDS_ON_TIMEOUT,
-                    owner=RepairOwner.INFRASTRUCTURE,
                 )
             ),
         )
@@ -8192,6 +8214,7 @@ def _poll_runtime_health(
     prober: CapabilityProber,
     control_handle: Any = None,
     handles: Mapping[str, Any] | None = None,
+    output_offsets: Mapping[str, int] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -8235,6 +8258,7 @@ def _poll_runtime_health(
             preferred_service=preferred,
             control_handle=control_handle,
             exited_only=True,
+            output_offsets=output_offsets,
         )
         if exited_schema_cause is not None:
             runtime.unhealthy_cause = exited_schema_cause
@@ -8245,6 +8269,7 @@ def _poll_runtime_health(
                 handles,
                 preferred_service=preferred,
                 control_handle=control_handle,
+                output_offsets=output_offsets,
             )
             if schema_cause is not None:
                 runtime.unhealthy_cause = schema_cause
@@ -8261,6 +8286,8 @@ def _poll_runtime_health(
         handles,
         preferred_service=manifest.runtime.control_service,
         control_handle=control_handle,
+        include_other_exited=False,
+        output_offsets=output_offsets,
     )
     runtime.unhealthy_cause = (
         schema_cause
@@ -13870,6 +13897,14 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
+        kept_offsets = (
+            {
+                name: len(_handle_captured_output(h))
+                for name, h in (self._world_handles.get(world_index) or {}).items()
+            }
+            if keep_processes
+            else None
+        )
         existing_proxy = self._context.egress_proxies.get(world_index)
         if existing_proxy is not None:
             existing_proxy.clear_blocked()
@@ -13966,6 +14001,7 @@ class ProcessRuntimeProvider:
             prober=self._context.prober,
             control_handle=self._control_handle_for(world_index),
             handles=self._world_handles.get(world_index),
+            output_offsets=kept_offsets,
         )
         # READY is set last, once the world names its provider clone (when the bundle
         # declares one): a raise on the way leaves it UNHEALTHY, never READY.
