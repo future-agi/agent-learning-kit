@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.harness.contract import AgentContract, PromptSource
+from fi.alk.harness.contract import AgentContract, PromptSource, RuleSource
 from fi.alk.harness.tools import _copy_prompt, contract_tools
 from fi.alk.providers.agent import build_authored_agent
 
@@ -843,48 +843,54 @@ def test_text_that_is_sliced_or_chosen_then_changed_stays_as_written(
 def test_fstring_prompt_and_rules_resolve_env_default_placeholders(tmp_path) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY", "TH")\n'
+        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY", "ENG")\n'
         'SYSTEM = f"Find the team with list_teams (use the {TEAM_KEY} team)."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    raw_rule = "Find the team with list_teams (use the {TEAM_KEY} team unless told otherwise)."
+    resolved_rule = "Find the team with list_teams (use the ENG team unless told otherwise)."
     contract = AgentContract(
         agent="ticket_writer",
         system_prompt_excerpt="quoted",
         system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
-        hard_constraints=[
-            "Find the team with list_teams (use the {TEAM_KEY} team unless told otherwise)."
-        ],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="graph.py", quote="use the {TEAM_KEY} team")],
     )
     as_text: list[str] = []
     assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
-    assert as_text == ["Find the team with list_teams (use the TH team)."]
-    assert contract.hard_constraints == [
-        "Find the team with list_teams (use the TH team unless told otherwise)."
-    ]
+    assert as_text == ["Find the team with list_teams (use the ENG team)."]
+    assert contract.hard_constraints == [resolved_rule]
+    matched = contract.rule_source(resolved_rule)
+    assert matched is not None
+    assert matched.file == "graph.py"
 
 
-def test_env_values_override_code_default_in_prompt_and_rules(tmp_path) -> None:
+def test_env_values_override_code_default_including_empty_string(tmp_path) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.getenv("DEFAULT_TEAM_KEY", default="TH")\n'
+        'TEAM_KEY = os.getenv("DEFAULT_TEAM_KEY", default="ENG")\n'
         'SYSTEM = f"Use the {TEAM_KEY} team."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
-    contract = AgentContract(
-        agent="ticket_writer",
-        system_prompt_excerpt="quoted",
-        system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
-        hard_constraints=["Use the {TEAM_KEY} team."],
-    )
-    as_text: list[str] = []
-    assert (
-        _copy_prompt(
-            contract, tmp_path, as_text=as_text, env_values={"DEFAULT_TEAM_KEY": "ENG"}
+    for env_val, expected in [("CORE", "Use the CORE team."), ("", "Use the  team.")]:
+        contract = AgentContract(
+            agent="ticket_writer",
+            system_prompt_excerpt="quoted",
+            system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
+            hard_constraints=["Use the {TEAM_KEY} team."],
         )
-        == []
-    )
-    assert as_text == ["Use the ENG team."]
-    assert contract.hard_constraints == ["Use the ENG team."]
+        as_text: list[str] = []
+        assert (
+            _copy_prompt(
+                contract,
+                tmp_path,
+                as_text=as_text,
+                env_values={"DEFAULT_TEAM_KEY": env_val},
+            )
+            == []
+        )
+        assert as_text == [expected]
+        assert contract.hard_constraints == [expected]
 
 
 def test_unset_env_without_default_rewrites_rule_placeholder_to_env_name(
@@ -913,8 +919,8 @@ def test_unset_env_without_default_rewrites_rule_placeholder_to_env_name(
     [
         pytest.param('TEAM_KEY = "OPS"', "Use OPS.", id="static-constant"),
         pytest.param(
-            'TEAM_KEY = os.getenv("DEFAULT_TEAM_KEY") or "TH"',
-            "Use TH.",
+            'TEAM_KEY = os.getenv("DEFAULT_TEAM_KEY") or "ENG"',
+            "Use ENG.",
             id="or-fallback",
         ),
     ],
@@ -926,25 +932,105 @@ def test_static_constant_and_or_fallback_resolve_placeholders(
     assert copied(tmp_path, source, 3, 3, name="graph.py")[1] == [expected]
 
 
-def test_reassigned_dynamic_binding_and_unknown_placeholders_stay_untouched(
-    tmp_path,
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param(
+            'TEAM_KEY = "ENG"\nif flag:\n    TEAM_KEY = "OPS"\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            4,
+            4,
+            id="conditional-reassign",
+        ),
+        pytest.param(
+            'TEAM_KEY = "ENG"\nTEAM_KEY += "2"\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            3,
+            3,
+            id="augmented-assign",
+        ),
+        pytest.param(
+            'TEAM_KEY, OTHER = "ENG", "OPS"\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            2,
+            2,
+            id="tuple-unpack",
+        ),
+        pytest.param(
+            'try:\n    TEAM_KEY = "ENG"\nexcept Exception:\n    pass\nSYSTEM = f"Use {TEAM_KEY}."\n',
+            5,
+            5,
+            id="try-block-binding",
+        ),
+        pytest.param(
+            'TEAM_KEY = "ENG"\ndef build(TEAM_KEY):\n    PROMPT = f"Use {TEAM_KEY}."\n',
+            3,
+            3,
+            id="param-shadow",
+        ),
+        pytest.param(
+            'TEAM_KEY = "ENG"\nSYSTEM = f"Use {TEAM_KEY}."\nTEAM_KEY = "OPS"\n',
+            2,
+            2,
+            id="later-reassign",
+        ),
+        pytest.param(
+            'TEAM_KEY = "ENG"\nTEAM_KEY = compute_team()\nSYSTEM = f"Use {TEAM_KEY} and {OTHER}."\n',
+            3,
+            3,
+            id="dynamic-reassign",
+        ),
+    ],
+)
+def test_non_single_or_shadowed_bindings_stay_unresolved(
+    tmp_path, source: str, start: int, end: int
 ) -> None:
-    source = (
-        'TEAM_KEY = "TH"\n'
-        "TEAM_KEY = compute_team()\n"
-        'SYSTEM = f"Use {TEAM_KEY} and {OTHER}."\n'
-    )
+    excerpt, as_text = copied(tmp_path, source, start, end, name="graph.py")
+    assert as_text == []
+    assert excerpt == as_written(source, start, end)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            'import os\nAPI_KEY = os.environ.get("API_KEY", "demo-key")\n'
+            'SYSTEM = f"Key {API_KEY}."\n',
+            id="credential-named-default",
+        ),
+        pytest.param(
+            'import os\nENDPOINT = os.environ.get("SERVICE_URL", "https://user:pass@api.example.com")\n'
+            'SYSTEM = f"Call {ENDPOINT}."\n',
+            id="url-with-credentials-default",
+        ),
+    ],
+)
+def test_credential_named_and_redactable_url_defaults_are_not_resolved(
+    tmp_path, source: str
+) -> None:
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
     contract = AgentContract(
         agent="ticket_writer",
         system_prompt_excerpt="quoted",
         system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
-        hard_constraints=["Use {TEAM_KEY}, {{TEAM_KEY}}, and {OTHER}."],
+        hard_constraints=["Never leak {API_KEY} or {ENDPOINT}."],
     )
     as_text: list[str] = []
     assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
     assert as_text == []
-    assert contract.hard_constraints == ["Use {TEAM_KEY}, {{TEAM_KEY}}, and {OTHER}."]
+    assert contract.hard_constraints == ["Never leak {API_KEY} or {ENDPOINT}."]
+
+
+def test_placeholder_expansion_cap_blocks_amplified_prompt(tmp_path) -> None:
+    big = "x" * 10000
+    placeholders = "{BIG}" * 120
+    source = f'BIG = "{big}"\nSYSTEM = f"{placeholders}"\n'
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=2, end_line=2)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == []
 
 
 def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
@@ -952,7 +1038,7 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
 ) -> None:
     source = (
         "import os\n"
-        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY", "TH")\n'
+        'TEAM_KEY = os.environ.get("DEFAULT_TEAM_KEY", "ENG")\n'
         'SYSTEM = f"Use the {TEAM_KEY} team unless told otherwise."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
@@ -972,11 +1058,19 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
                     {"path": "graph.py", "start_line": 3, "end_line": 3}
                 ],
                 "hard_constraints": ["Use the {TEAM_KEY} team unless told otherwise."],
+                "rule_sources": [
+                    {
+                        "rule": "Use the {TEAM_KEY} team unless told otherwise.",
+                        "file": "graph.py",
+                        "quote": "Use the {TEAM_KEY} team unless told otherwise.",
+                    }
+                ],
             }
         )
     )
 
     assert not result.get("is_error"), result
     saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
-    assert saved["system_prompt_excerpt"] == "Use the TH team unless told otherwise."
-    assert saved["hard_constraints"] == ["Use the TH team unless told otherwise."]
+    assert saved["system_prompt_excerpt"] == "Use the ENG team unless told otherwise."
+    assert saved["hard_constraints"] == ["Use the ENG team unless told otherwise."]
+    assert saved["rule_sources"][0]["rule"] == "Use the ENG team unless told otherwise."

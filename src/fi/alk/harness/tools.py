@@ -15,7 +15,7 @@ import secrets
 import sys
 import textwrap
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -597,8 +597,14 @@ def _checked_against_source(
             stage_ended("tool_evidence", "prompt_copy")
             as_text: list[str] = []
             part_texts: list[str] = []
+            rule_bindings: dict[str, Any] = {}
             copy_problems = _copy_prompt(
-                contract, source_root, as_text=as_text, part_texts=part_texts
+                contract,
+                source_root,
+                as_text=as_text,
+                part_texts=part_texts,
+                resolve_rules=False,
+                rule_bindings=rule_bindings,
             )
             problems.extend(copy_problems)
             if contract.system_prompt_from and not copy_problems:
@@ -683,19 +689,21 @@ def _checked_against_source(
                             "unconfirmed and keeps the quote, or saves no prompt if the quote has "
                             "fewer than 16 letters"
                         )
-                if not mismatch and as_text:
-                    # The lines hold the quote: the prompt is kept as the text they hold, and so
-                    # is each part that keeps its own copy.
-                    contract.system_prompt_excerpt = as_text[0]
-                    # Text read out of Python strings is whole; a file of another kind (a yaml
-                    # key, a block) is kept as its lines, so the agent document unwraps it.
-                    contract.system_prompt_is_text = all(
-                        Path(where.path).suffix == ".py"
-                        for where in contract.system_prompt_from
-                    )
-                    for where, text in zip(contract.system_prompt_from, part_texts):
-                        if where.text:
-                            where.text = text
+                if not mismatch:
+                    _apply_rule_bindings(contract, rule_bindings)
+                    if as_text:
+                        # The lines hold the quote: the prompt is kept as the text they hold, and so
+                        # is each part that keeps its own copy.
+                        contract.system_prompt_excerpt = as_text[0]
+                        # Text read out of Python strings is whole; a file of another kind (a yaml
+                        # key, a block) is kept as its lines, so the agent document unwraps it.
+                        contract.system_prompt_is_text = all(
+                            Path(where.path).suffix == ".py"
+                            for where in contract.system_prompt_from
+                        )
+                        for where, text in zip(contract.system_prompt_from, part_texts):
+                            if where.text:
+                                where.text = text
             stage_ended("prompt_copy", "model")
             # Where the model's path resolved and its file's syntax tree, so the check made again
             # below costs no lookups and no parse.
@@ -1442,7 +1450,13 @@ class _PromptReader:
             excerpt = _strip_js_template_literal(
                 "\n".join(lines[where.start_line - 1 : where.end_line]), where.path
             )
-            self.copied_bytes += utf8_size(excerpt)
+            resolved_text = (
+                self._text(path, lines, where, excerpt) if texts is not None else None
+            )
+            self.copied_bytes += max(
+                utf8_size(excerpt),
+                utf8_size(resolved_text) if resolved_text is not None else 0,
+            )
             if self.copied_bytes > _LARGEST_PROMPT_FILE:
                 problems.append(
                     f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
@@ -1451,7 +1465,7 @@ class _PromptReader:
                 break
             parts.append(excerpt)
             if texts is not None:
-                texts.append(self._text(path, lines, where, excerpt))
+                texts.append(resolved_text)
         return parts, problems
 
     def _text(
@@ -1515,12 +1529,40 @@ def _clear_copied_text(contract: AgentContract) -> None:
         where.text = ""
 
 
+def _apply_rule_bindings(
+    contract: AgentContract, bindings: Mapping[str, Any]
+) -> None:
+    """Resolve placeholders in ``contract.hard_constraints`` and keep ``rule_sources`` in sync."""
+    if not contract.hard_constraints or not bindings:
+        return
+    from .prompt_text import resolve_placeholders
+
+    original_rules = list(contract.hard_constraints)
+    resolved_rules = resolve_placeholders(original_rules, bindings)
+    if _redact(list(resolved_rules)) != list(resolved_rules):
+        return
+    contract.hard_constraints = resolved_rules
+    if contract.rule_sources:
+        mapping = {
+            old: new
+            for old, new in zip(original_rules, resolved_rules)
+            if old != new
+        }
+        if mapping:
+            for source in contract.rule_sources:
+                if source.rule in mapping:
+                    source.rule = mapping[source.rule]
+
+
 def _copy_prompt(
     contract: AgentContract,
     source_root: Path,
     as_text: list[str] | None = None,
     part_texts: list[str] | None = None,
     env_values: dict[str, str] | None = None,
+    *,
+    resolve_rules: bool = True,
+    rule_bindings: dict[str, Any] | None = None,
 ) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`.
@@ -1529,8 +1571,6 @@ def _copy_prompt(
     ``prompt_text``), the prompt's text is put in it, and each part's text, in order, in
     ``part_texts`` when that is given. The save checks the quote against the lines as written,
     then keeps the text, in the excerpt and in each part's own copy."""
-    from .prompt_text import resolve_placeholders
-
     _clear_copied_text(contract)
     reader = _PromptReader(source_root.resolve(), env_values=env_values)
     texts: list[str | None] | None = None if as_text is None else []
@@ -1547,8 +1587,9 @@ def _copy_prompt(
             for where, excerpt in zip(contract.system_prompt_from, parts):
                 where.text = excerpt
         # All parts or none: a prompt partly text and partly code would be neither. And none when
-        # the cleaner would change a part as written (a value masked beside its name): the lines
-        # are then kept as written, which the save masks as it does any lines, never as bare text.
+        # the cleaner would change a part as written or resolved (a value masked beside its name):
+        # the lines are then kept as written, which the save masks as it does any lines, never as
+        # bare text.
         if (
             as_text is not None
             and texts
@@ -1556,17 +1597,16 @@ def _copy_prompt(
             and _redact(list(parts)) == list(parts)
         ):
             plain = [text for text in texts if text is not None]
-            as_text.append("\n\n".join(plain))
-            if part_texts is not None:
-                part_texts.extend(plain)
+            if _redact(list(plain)) == list(plain):
+                as_text.append("\n\n".join(plain))
+                if part_texts is not None:
+                    part_texts.extend(plain)
         if contract.hard_constraints:
             bindings = reader.collect_bindings(contract.system_prompt_from)
-            if bindings:
-                resolved_rules = resolve_placeholders(
-                    contract.hard_constraints, bindings
-                )
-                if _redact(list(resolved_rules)) == list(resolved_rules):
-                    contract.hard_constraints = resolved_rules
+            if rule_bindings is not None:
+                rule_bindings.update(bindings)
+            if resolve_rules:
+                _apply_rule_bindings(contract, bindings)
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:

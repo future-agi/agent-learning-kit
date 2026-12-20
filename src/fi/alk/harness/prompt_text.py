@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import ast
 import io
-import inspect
 import re
 import tokenize
 import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
+from .model_citation import names_a_credential
 from .python_source import LARGEST_PARSED_MODULE, parsed, utf8_size
 
 # What may stand on the named lines beside the one string, comments taken out: the name or
@@ -42,6 +42,10 @@ _UNSEEN = frozenset(
     "\u206a\u206b\u206c\u206d\u206e\u206f\ufff9\ufffa\ufffb"
 )
 _TAGS = range(0xE0000, 0xE0080)
+# Bound resolved string expansion so repeated placeholders cannot blow up memory or bypass
+# the 1 MiB prompt budget.
+_MAX_RESOLVED_STRING_BYTES = 1024 * 1024
+_MAX_TOTAL_RESOLVED_BYTES = 1024 * 1024
 
 
 def python_tree(lines: list[str]) -> ast.Module | None:
@@ -125,11 +129,113 @@ def _extract_env_call(node: ast.expr) -> tuple[str | None, str | None]:
     return None, None
 
 
+_SCOPE_NODES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _bound_names_in_scope(
+    nodes: Sequence[ast.AST], *, include_self_defs: bool = True
+) -> dict[str, int]:
+    """Count every binding/mutation of a name within one lexical scope (without descending into
+    nested function/class/comprehension scopes)."""
+    counts: dict[str, int] = {}
+
+    def bump(name: str | None) -> None:
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+
+    waiting: list[ast.AST] = list(nodes)
+    while waiting:
+        node = waiting.pop()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bump(node.id)
+            continue
+        if isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                # Count twice so any augmented assignment disqualifies a single-bind constant.
+                bump(node.target.id)
+                bump(node.target.id)
+            waiting.append(node.value)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound != "*":
+                    bump(bound)
+            continue
+        if isinstance(node, ast.ExceptHandler):
+            if node.name:
+                bump(node.name)
+            waiting.extend(node.body)
+            if node.type is not None:
+                waiting.append(node.type)
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if include_self_defs:
+                bump(node.name)
+            # Decorators and defaults/bases run in the enclosing scope; the body is its own scope.
+            waiting.extend(node.decorator_list)
+            if isinstance(node, ast.ClassDef):
+                waiting.extend(node.bases)
+                waiting.extend(node.keywords)
+            else:
+                waiting.extend(node.args.defaults)
+                waiting.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            continue
+        waiting.extend(ast.iter_child_nodes(node))
+    return counts
+
+
+def _global_declared_names(tree: ast.Module) -> set[str]:
+    declared: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            declared.update(node.names)
+    return declared
+
+
+def _scope_shadowed_names(node: ast.AST) -> frozenset[str]:
+    """Names bound locally inside a function, class, lambda, or comprehension scope."""
+    names: set[str] = set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        args = node.args
+        for arg in (
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            *(a for a in (args.vararg, args.kwarg) if a is not None),
+        ):
+            names.add(arg.arg)
+        if not isinstance(node, ast.Lambda):
+            names.update(_bound_names_in_scope(node.body))
+    elif isinstance(node, ast.ClassDef):
+        names.update(_bound_names_in_scope(node.body))
+    elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        for gen in node.generators:
+            for sub in ast.walk(gen.target):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    names.add(sub.id)
+    return frozenset(names)
+
+
 def module_bindings(
     tree: ast.Module, *, env_values: Mapping[str, str] | None = None
 ) -> dict[str, StaticBinding]:
-    """Extract top-level static string and env-default bindings without running code."""
-    seen: dict[str, StaticBinding | None] = {}
+    """Extract top-level static string and env-default bindings bound exactly once at module
+    level, skipping credential-named variables and env vars."""
+    module_counts = _bound_names_in_scope(tree.body)
+    globals_declared = _global_declared_names(tree)
+    resolved_bindings: dict[str, StaticBinding] = {}
     for stmt in tree.body:
         name: str | None = None
         rhs: ast.expr | None = None
@@ -143,28 +249,33 @@ def module_bindings(
             name, rhs = stmt.target.id, stmt.value
         if name is None or rhs is None:
             continue
+        if module_counts.get(name, 0) != 1 or name in globals_declared:
+            continue
+        if names_a_credential(name):
+            continue
         literal = _literal_value(rhs, None)
         if literal is not None:
-            seen[name] = (
-                None if _holds_a_control(literal) else StaticBinding(literal, None)
-            )
+            if not _holds_a_control(literal):
+                resolved_bindings[name] = StaticBinding(literal, None)
             continue
         env_var, default = _extract_env_call(rhs)
         if env_var is not None:
-            override = (
-                env_values.get(env_var)
-                if env_values is not None and isinstance(env_values.get(env_var), str)
-                else None
-            )
+            if names_a_credential(env_var):
+                continue
+            override: str | None = None
+            if (
+                env_values is not None
+                and env_var in env_values
+                and isinstance(env_values[env_var], str)
+            ):
+                override = env_values[env_var]
             resolved: str | None = None
-            if override:
+            if override is not None:
                 resolved = None if _holds_a_control(override) else override
             elif default is not None:
                 resolved = None if _holds_a_control(default) else default
-            seen[name] = StaticBinding(resolved, env_var)
-        else:
-            seen[name] = None
-    return {name: binding for name, binding in seen.items() if binding is not None}
+            resolved_bindings[name] = StaticBinding(resolved, env_var)
+    return resolved_bindings
 
 
 def resolve_placeholders(
@@ -184,7 +295,20 @@ def resolve_placeholders(
             return f"value set by {binding.env_var}"
         return match.group(0)
 
-    return [_PLACEHOLDER.sub(_replace, text) for text in texts]
+    out: list[str] = []
+    total_bytes = 0
+    for text in texts:
+        replaced = _PLACEHOLDER.sub(_replace, text)
+        size = utf8_size(replaced)
+        if (
+            size > _MAX_RESOLVED_STRING_BYTES
+            or total_bytes + size > _MAX_TOTAL_RESOLVED_BYTES
+        ):
+            out.append(text)
+            continue
+        total_bytes += size
+        out.append(replaced)
+    return out
 
 
 def plain_strings(
@@ -197,20 +321,7 @@ def plain_strings(
     resolved = (
         bindings if bindings is not None else module_bindings(tree, env_values=env_values)
     )
-    params = inspect.signature(_plain_strings).parameters
-    accepts_bindings = len(params) > 1 or any(
-        param.kind
-        in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        )
-        for param in params.values()
-    )
-    found = (
-        _plain_strings(tree, resolved)
-        if resolved and accepts_bindings
-        else _plain_strings(tree)
-    )
+    found = _plain_strings(tree, resolved) if resolved else _plain_strings(tree)
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the
@@ -273,25 +384,61 @@ def _plain_strings(
     method called on it, a ``%``, a call's positional argument, a ``+`` with something else).
     Nothing here recurses: a file may hold a chain of ``+`` deeper than Python's call stack."""
     found: list[tuple[ast.expr, str]] = []
-    waiting: list[tuple[ast.AST, bool]] = [(tree, True)]
+    total_resolved_bytes = 0
+    cap_reached = False
+    waiting: list[tuple[ast.AST, bool, frozenset[str]]] = [(tree, True, frozenset())]
     while waiting:
-        node, stands_alone = waiting.pop()
+        node, stands_alone, shadowed = waiting.pop()
         if not isinstance(node, ast.expr):
-            waiting.extend((child, True) for child in ast.iter_child_nodes(node))
+            child_shadowed = (
+                shadowed | _scope_shadowed_names(node)
+                if isinstance(node, _SCOPE_NODES)
+                else shadowed
+            )
+            waiting.extend(
+                (child, True, child_shadowed) for child in ast.iter_child_nodes(node)
+            )
             continue
+        active_bindings = None if cap_reached else bindings
         operands = _operands(node)
-        values = [_literal_value(operand, bindings) for operand in operands]
+        used_binding = False
+        values: list[str | None] = []
+        for operand in operands:
+            val, resolved_from_binding = _literal_value_with_flag(
+                operand, active_bindings, shadowed
+            )
+            if resolved_from_binding:
+                used_binding = True
+            values.append(val)
         plain = [value for value in values if value is not None]
         if len(plain) == len(values):
             if stands_alone:
-                found.append((node, "".join(plain)))
+                joined = "".join(plain)
+                if used_binding:
+                    size = utf8_size(joined)
+                    if (
+                        size > _MAX_RESOLVED_STRING_BYTES
+                        or total_resolved_bytes + size > _MAX_TOTAL_RESOLVED_BYTES
+                    ):
+                        cap_reached = True
+                        continue
+                    total_resolved_bytes += size
+                found.append((node, joined))
             continue
         if len(operands) > 1:
             # Joined with something else: its pieces are parts of a text only known at run time.
-            waiting.extend((operand, False) for operand in operands)
+            waiting.extend((operand, False, shadowed) for operand in operands)
         elif not isinstance(node, ast.JoinedStr):
             # An f-string with a {} in it: its pieces are not strings of their own.
-            waiting.extend(_inside(node, stands_alone))
+            child_shadowed = (
+                shadowed | _scope_shadowed_names(node)
+                if isinstance(node, _SCOPE_NODES)
+                else shadowed
+            )
+            waiting.extend(
+                (child, child_stands_alone, child_shadowed)
+                for child, child_stands_alone in _inside(node, stands_alone)
+            )
     return found
 
 
@@ -333,16 +480,32 @@ def _operands(node: ast.expr) -> list[ast.expr]:
 
 
 def _literal_value(
-    node: ast.expr, bindings: Mapping[str, StaticBinding] | None = None
+    node: ast.expr,
+    bindings: Mapping[str, StaticBinding] | None = None,
+    shadowed: frozenset[str] = frozenset(),
 ) -> str | None:
     """The value of one plain literal: a string, literals side by side, or an f-string whose
     placeholders all resolve from static/env bindings. None for anything else."""
+    value, _ = _literal_value_with_flag(node, bindings, shadowed)
+    return value
+
+
+def _literal_value_with_flag(
+    node: ast.expr,
+    bindings: Mapping[str, StaticBinding] | None = None,
+    shadowed: frozenset[str] = frozenset(),
+) -> tuple[str | None, bool]:
     if isinstance(node, ast.Constant):
-        return node.value if isinstance(node.value, str) else None
+        return (node.value, False) if isinstance(node.value, str) else (None, False)
     if isinstance(node, ast.JoinedStr):
         pieces: list[str] = []
+        used_binding = False
+        running_bytes = 0
         for piece in node.values:
             if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
+                running_bytes += utf8_size(piece.value)
+                if used_binding and running_bytes > _MAX_RESOLVED_STRING_BYTES:
+                    return None, True
                 pieces.append(piece.value)
             elif (
                 bindings
@@ -350,15 +513,20 @@ def _literal_value(
                 and piece.conversion == -1
                 and piece.format_spec is None
                 and isinstance(piece.value, ast.Name)
+                and piece.value.id not in shadowed
             ):
                 binding = bindings.get(piece.value.id)
                 if binding is None or binding.value is None:
-                    return None
+                    return None, False
+                used_binding = True
+                running_bytes += utf8_size(binding.value)
+                if running_bytes > _MAX_RESOLVED_STRING_BYTES:
+                    return None, True
                 pieces.append(binding.value)
             else:
-                return None
-        return "".join(pieces)
-    return None
+                return None, False
+        return "".join(pieces), used_binding
+    return None, False
 
 
 def _column(line: str, offset: int) -> int:
