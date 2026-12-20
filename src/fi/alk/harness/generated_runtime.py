@@ -22,7 +22,7 @@ import urllib.parse
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
@@ -38,7 +38,12 @@ from .failure_reasons import (
     find_pyproject_optional_dependency_line,
     portable_candidates,
 )
-from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
+from .public_material import (
+    inspect_public_file,
+    is_clean_https_index_url,
+    is_public_npm_config,
+    is_public_pem,
+)
 
 GENERATED_DOCKERFILE = ".alk-generated.Dockerfile"
 GENERATED_PLAN = "generated-runtime.json"
@@ -893,6 +898,13 @@ def python_workspace_root(source: Path, component: Path) -> Path:
 
 
 _INLINE_REQ_COMMENT = re.compile(r"(?:^|\s)#.*$")
+_UV_INLINE_REQ_COMMENT = re.compile(r"(?:^|[ \t])#.*$")
+_STRICT_INCLUDE_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+", re.ASCII)
+_STRICT_INCLUDE_DIRECTIVE_RE = re.compile(
+    r"(?:--requirement|--constraint|-r|-c)(?:=|[ \t]+)(.+)",
+    re.ASCII,
+)
+_LineT = TypeVar("_LineT")
 _REMOTE_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _VCS_PREFIXES = ("git+", "hg+", "svn+", "bzr+")
 _TRAILING_EXTRAS = re.compile(r"\[[^\]]*\]$")
@@ -931,7 +943,7 @@ def _strip_matching_quotes(token: str) -> str:
 
 
 def _requirements_logical_lines(text: str) -> list[str]:
-    """Join backslash line continuations and strip comments as pip/uv do."""
+    """Join backslash line continuations and strip comments as pip does."""
     joined: list[str] = []
     pending = ""
     for raw in text.splitlines():
@@ -957,11 +969,52 @@ def _requirements_logical_lines(text: str) -> list[str]:
     return joined
 
 
+def _uv_requirements_logical_lines(text: str) -> list[tuple[str, bool]]:
+    """Parse physical lines as uv does, returning ``(line, had_continuation)`` pairs."""
+    if re.search(r"\r(?!\n)", text):
+        raise GeneratedRuntimeError("generated_runtime_requirements_entry_unsupported")
+    joined: list[tuple[str, bool]] = []
+    pending = ""
+    pending_continued = False
+    raw_lines = re.split(r"\r?\n", text)
+    last_index = len(raw_lines) - 1
+    for idx, raw in enumerate(raw_lines):
+        uncommented = _UV_INLINE_REQ_COMMENT.sub("", raw)
+        if not uncommented.strip(" \t"):
+            if pending:
+                cleaned = pending.strip(" \t")
+                if cleaned:
+                    joined.append((cleaned, pending_continued))
+                pending = ""
+            pending_continued = False
+            continue
+        if idx < last_index and uncommented.endswith("\\"):
+            prefix = uncommented[:-1]
+            if prefix and prefix[-1] not in (" ", "\t"):
+                prefix += " "
+            pending += prefix
+            pending_continued = True
+            continue
+        line = pending + uncommented
+        had_continuation = pending_continued
+        pending = ""
+        pending_continued = False
+        cleaned = line.strip(" \t")
+        if cleaned:
+            joined.append((cleaned, had_continuation))
+    if pending:
+        cleaned = pending.strip(" \t")
+        if cleaned:
+            joined.append((cleaned, pending_continued))
+    return joined
+
+
 def _walk_requirements_graph(
     roots: Sequence[Path],
     *,
     resolve_file: Callable[[Path], tuple[Path, Path] | None],
-    on_line: Callable[[Path, Path, str], list[Path]],
+    on_line: Callable[[Path, Path, _LineT], list[Path]],
+    line_reader: Callable[[str], Sequence[_LineT]],
     allow_cycles: bool = False,
 ) -> None:
     """Walk a requirements.txt include graph with shared limits, cycle handling, and line parsing."""
@@ -989,8 +1042,8 @@ def _walk_requirements_graph(
         visited.add(key)
         active.add(key)
         try:
-            text = disk_path.read_text(encoding="utf-8", errors="replace")
-            for line in _requirements_logical_lines(text):
+            text = disk_path.read_bytes().decode("utf-8", errors="replace")
+            for line in line_reader(text):
                 for child in on_line(ref, key, line):
                     visit(child, depth + 1)
         finally:
@@ -1082,16 +1135,20 @@ def _requirement_directives(line: str) -> list[tuple[str, str]]:
     return [("requirement", req.url)] if req.url else []
 
 
-def _single_include_directive(line: str) -> str | None:
-    """Return the path when ``line`` is solely a ``-r``/``-c`` include directive."""
-    parts = _split_requirement_tokens(line)
-    if not parts or not parts[0].startswith("-"):
+def _single_include_directive(line: str, *, continued: bool = False) -> str | None:
+    """Return a safe local path when ``line`` is a single-line ``-r``/``-c`` include."""
+    if continued:
         return None
-    matched = _match_path_option_flag(parts, 0)
+    matched = _STRICT_INCLUDE_DIRECTIVE_RE.fullmatch(line)
     if matched is None:
         return None
-    kind, value, next_index = matched
-    if kind != "include" or not value or next_index != len(parts):
+    value = matched.group(1)
+    if (
+        not _STRICT_INCLUDE_PATH_RE.fullmatch(value)
+        or value.startswith("/")
+        or value.endswith("/")
+        or "//" in value
+    ):
         return None
     return value
 
@@ -1101,8 +1158,10 @@ def python_requirements_root(source: Path, component: Path) -> Path:
     nested ``-r``/``-c`` includes) references parent or sibling paths (e.g. ``-e ../../..``,
     ``pkg @ file://../../../``, ``-r ../../common.txt``, or ``-f ../../wheels``).
 
-    Supplemental ``runtime.requirements_files`` are validated by ``select_python_requirements``
-    to stay strictly inside ``component`` without URLs or editable installs, so only
+    Supplemental ``runtime.requirements_files`` are validated by
+    ``select_python_requirements`` to stay strictly inside ``component`` (admitting
+    only allowlisted public HTTPS ``--index-url`` / ``--extra-index-url`` / ``-i``
+    directives, never direct URL requirements or editable installs), so only
     ``component/requirements.txt`` and its include graph can require widening.
 
     Rejects absolute local paths, non-relative ``file://`` host authorities, missing nested
@@ -1265,6 +1324,7 @@ def python_requirements_root(source: Path, component: Path) -> Path:
         [root_req],
         resolve_file=_resolve_req_file,
         on_line=_handle_line,
+        line_reader=_requirements_logical_lines,
         allow_cycles=True,
     )
     return root
@@ -1567,12 +1627,25 @@ def select_python_requirements(
             )
         return canonical, target
 
-    def _handle_line(_ref: Path, canonical: Path, line: str) -> list[Path]:
-        include = _single_include_directive(line)
+    def _handle_line(
+        _ref: Path, canonical: Path, entry: tuple[str, bool]
+    ) -> list[Path]:
+        line, had_continuation = entry
+        include = _single_include_directive(line, continued=had_continuation)
         if include is not None:
             return [canonical.parent / include]
+        index_match = re.fullmatch(
+            r"(?:--extra-index-url|--index-url|-i)(?:=|[ \t]+)(\S+)",
+            line,
+        )
+        if index_match:
+            if is_clean_https_index_url(index_match.group(1), kind="python"):
+                return []
+            raise GeneratedRuntimeError(
+                f"generated_runtime_requirements_entry_unsupported: {canonical}"
+            )
         hashed = re.fullmatch(
-            r"(.+?)(?:\s+--hash(?:=|\s+)(?:sha256:[a-fA-F0-9]{64}"
+            r"(.+?)(?:[ \t]+--hash(?:=|[ \t]+)(?:sha256:[a-fA-F0-9]{64}"
             r"|sha384:[a-fA-F0-9]{96}|sha512:[a-fA-F0-9]{128}))+",
             line,
         )
@@ -1595,6 +1668,7 @@ def select_python_requirements(
         [Path(name) for name in names],
         resolve_file=_resolve,
         on_line=_handle_line,
+        line_reader=_uv_requirements_logical_lines,
         allow_cycles=False,
     )
     return names
