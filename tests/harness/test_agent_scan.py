@@ -2994,13 +2994,14 @@ def test_model_error_failure_message_matches_error_kind(
 def test_free_code_walk_discovers_node_http_agent_from_package_json_without_model_step(
     tmp_path, ai
 ) -> None:
-    """A Node subfolder with package.json start script, agent dependency, and HTTP listen is found for free."""
+    """A Node subfolder with package.json start script, runtime agent dep + import, and HTTP listen is found for free."""
     source = _write(
         tmp_path / "source",
         {
             "agents/social-post/package.json": json.dumps(
                 {
                     "name": "social-post-agent",
+                    "private": True,
                     "scripts": {"start": "node server.mjs"},
                     "dependencies": {
                         "@future-agi/omega-runtime": "file:./omega-runtime.tgz",
@@ -3009,7 +3010,9 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
             ),
             "agents/social-post/server.mjs": (
                 "import http from 'node:http';\n"
-                "const server = http.createServer((_req, res) => res.end('ok'));\n"
+                "import { agent } from '@future-agi/omega-runtime';\n"
+                "const bot = agent({ name: 'social' });\n"
+                "const server = http.createServer((_req, res) => res.end(String(bot)));\n"
                 "server.listen(process.env.PORT || 3000);\n"
             ),
         },
@@ -3021,6 +3024,184 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
     result = _read(output, "agents.json")
     entries = [row["entry"] for row in result["agents"]]
     assert entries == ["agents/social-post/server.mjs"]
+
+
+@pytest.mark.parametrize(
+    ("files",),
+    [
+        # 1. Express server calling Vercel AI generateText once (no gating agent framework dep)
+        (
+            {
+                "app/package.json": json.dumps(
+                    {
+                        "name": "express-gen",
+                        "private": True,
+                        "scripts": {"start": "node server.mjs"},
+                        "dependencies": {"ai": "^4.0.0", "express": "^4.19.0"},
+                    }
+                ),
+                "app/server.mjs": (
+                    "import express from 'express';\n"
+                    "import { generateText } from 'ai';\n"
+                    "const app = express();\n"
+                    "app.post('/gen', () => generateText({ prompt: 'hi' }));\n"
+                    "app.listen(3000);\n"
+                ),
+            },
+        ),
+        # 2. Plain Express API with agent framework ONLY in devDependencies
+        (
+            {
+                "app/package.json": json.dumps(
+                    {
+                        "name": "devdep-only",
+                        "private": True,
+                        "scripts": {"start": "node server.mjs"},
+                        "dependencies": {"express": "^4.19.0"},
+                        "devDependencies": {"@langchain/core": "^0.3.0"},
+                    }
+                ),
+                "app/server.mjs": (
+                    "import express from 'express';\n"
+                    "const app = express();\n"
+                    "app.listen(3000);\n"
+                ),
+            },
+        ),
+        # 3. Vite/React app with UI packages (@ai-sdk/react, @livekit/components-react)
+        (
+            {
+                "ui/package.json": json.dumps(
+                    {
+                        "name": "web-ui",
+                        "private": True,
+                        "scripts": {"start": "node server.mjs"},
+                        "dependencies": {
+                            "@ai-sdk/react": "^1.0.0",
+                            "@livekit/components-react": "^2.0.0",
+                            "express": "^4.19.0",
+                        },
+                    }
+                ),
+                "ui/server.mjs": (
+                    "import express from 'express';\n"
+                    "const app = express();\n"
+                    "app.use(express.static('dist'));\n"
+                    "app.listen(3000);\n"
+                ),
+            },
+        ),
+        # 4. Published library exporting createServer (not private, main: dist/index.js)
+        (
+            {
+                "lib/package.json": json.dumps(
+                    {
+                        "name": "my-agent-lib",
+                        "main": "dist/index.js",
+                        "exports": {".": "./dist/index.js"},
+                        "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+                    }
+                ),
+                "lib/dist/index.js": (
+                    "import { agent } from '@future-agi/omega-runtime';\n"
+                    "export function createServer() { return agent({}); }\n"
+                ),
+            },
+        ),
+        # 5. MCP server importing @modelcontextprotocol/sdk/server
+        (
+            {
+                "mcp/package.json": json.dumps(
+                    {
+                        "name": "my-mcp",
+                        "private": True,
+                        "scripts": {"start": "node server.mjs"},
+                        "dependencies": {
+                            "@future-agi/omega-runtime": "^1.0.0",
+                            "@modelcontextprotocol/sdk": "^1.0.0",
+                        },
+                    }
+                ),
+                "mcp/server.mjs": (
+                    "import { Server } from '@modelcontextprotocol/sdk/server/index.js';\n"
+                    "import { agent } from '@future-agi/omega-runtime';\n"
+                    "const s = new Server({ name: 't' });\n"
+                    "s.listen(3000);\n"
+                ),
+            },
+        ),
+        # 6. Commented server call, function definition, and history.listen() never match
+        (
+            {
+                "comments/package.json": json.dumps(
+                    {
+                        "name": "comment-only",
+                        "private": True,
+                        "scripts": {"start": "node server.mjs"},
+                        "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+                    }
+                ),
+                "comments/server.mjs": (
+                    "import { agent } from '@future-agi/omega-runtime';\n"
+                    "// http.createServer().listen(3000)\n"
+                    "export function createServer() { return agent({}); }\n"
+                    "history.listen(() => {});\n"
+                ),
+            },
+        ),
+    ],
+    ids=[
+        "express-generateText",
+        "devDependencies-only",
+        "vite-react-ui",
+        "published-library",
+        "mcp-server",
+        "comments-defs-history-listen",
+    ],
+)
+def test_free_code_walk_does_not_promote_non_agent_node_projects(
+    tmp_path, ai, files
+) -> None:
+    """Non-agent Node servers, devDep-only apps, UI apps, libraries, MCP servers, and comments still ask the model."""
+    source = _write(tmp_path / "source", files)
+    ai.outcome = _outcome("none")
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 0
+    assert len(ai.calls) == 1
+    assert _read(output, "agents.json")["agents"] == []
+
+
+def test_mixed_weak_python_and_node_server_still_asks_model(tmp_path, ai) -> None:
+    """A Node server in a repo with a weak Python candidate does not suppress the model step."""
+    source = _write(
+        tmp_path / "source",
+        {
+            "py_app/app.py": (
+                "from openai import OpenAI\n"
+                "client = OpenAI()\n"
+            ),
+            "node_app/package.json": json.dumps(
+                {
+                    "name": "node-agent",
+                    "private": True,
+                    "scripts": {"start": "node server.mjs"},
+                    "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
+                }
+            ),
+            "node_app/server.mjs": (
+                "import http from 'node:http';\n"
+                "import { agent } from '@future-agi/omega-runtime';\n"
+                "const bot = agent({ name: 'x' });\n"
+                "http.createServer((_req, res) => res.end(String(bot))).listen(3000);\n"
+            ),
+        },
+    )
+    ai.outcome = _outcome("pairs", [("node_app", "node_app/server.mjs")])
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 0
+    assert len(ai.calls) == 1
 
 
 def test_free_code_walk_does_not_promote_plain_node_web_server_without_agent_dep(
