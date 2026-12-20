@@ -407,6 +407,7 @@ def _compose_referenced_paths(
     session: Path,
     project_dir: Path | None = None,
     service_filter: str | None = None,
+    widen_to_source: list[bool] | None = None,
     _visited: set[tuple[Path, str | None]] | None = None,
 ) -> list[Path]:
     import yaml
@@ -436,11 +437,19 @@ def _compose_referenced_paths(
     base_dir = project_dir.resolve() if project_dir is not None else file_dir
     refs: list[Path] = []
 
-    def _add_path(raw_value: str, *, anchor: Path) -> Path | None:
+    def _add_path(
+        raw_value: str, *, anchor: Path, allow_var_widen: bool = True
+    ) -> Path | None:
         val = raw_value.strip()
         if not val:
             return None
-        if "$" in val or val.startswith("~"):
+        if val.startswith("~"):
+            raise BundleError(f"bundle_compose_path_outside_source: {val}")
+        if "$" in val:
+            if allow_var_widen:
+                if widen_to_source is not None:
+                    widen_to_source[0] = True
+                return None
             raise BundleError(f"bundle_compose_path_outside_source: {val}")
         cand = Path(val)
         resolved = cand.resolve() if cand.is_absolute() else (anchor / cand).resolve()
@@ -472,6 +481,7 @@ def _compose_referenced_paths(
                                     target,
                                     source=source,
                                     session=session,
+                                    widen_to_source=widen_to_source,
                                     _visited=visited,
                                 )
                             )
@@ -494,7 +504,9 @@ def _compose_referenced_paths(
                                         inc_targets.append(target)
                         env_anchor = resolved_proj or base_dir
                         for env_path in _env_file_paths(entry.get("env_file")):
-                            _add_path(env_path, anchor=env_anchor)
+                            _add_path(
+                                env_path, anchor=env_anchor, allow_var_widen=False
+                            )
                         for target in inc_targets:
                             refs.extend(
                                 _compose_referenced_paths(
@@ -502,6 +514,7 @@ def _compose_referenced_paths(
                                     source=source,
                                     session=session,
                                     project_dir=resolved_proj,
+                                    widen_to_source=widen_to_source,
                                     _visited=visited,
                                 )
                             )
@@ -530,7 +543,7 @@ def _compose_referenced_paths(
             for build_path in _build_paths(service.get("build")):
                 _add_path(build_path, anchor=base_dir)
             for env_path in _env_file_paths(service.get("env_file")):
-                _add_path(env_path, anchor=base_dir)
+                _add_path(env_path, anchor=base_dir, allow_var_widen=False)
             for label_path in _env_file_paths(service.get("label_file")):
                 _add_path(label_path, anchor=base_dir)
             extends = service.get("extends")
@@ -544,6 +557,7 @@ def _compose_referenced_paths(
                             session=session,
                             project_dir=project_dir,
                             service_filter=ext_service,
+                            widen_to_source=widen_to_source,
                             _visited=visited,
                         )
                     )
@@ -558,6 +572,7 @@ def _compose_referenced_paths(
                                 source=source,
                                 session=session,
                                 service_filter=ext_service,
+                                widen_to_source=widen_to_source,
                                 _visited=visited,
                             )
                         )
@@ -569,6 +584,7 @@ def _compose_referenced_paths(
                             session=session,
                             project_dir=project_dir,
                             service_filter=ext_service,
+                            widen_to_source=widen_to_source,
                             _visited=visited,
                         )
                     )
@@ -578,18 +594,18 @@ def _compose_referenced_paths(
                     if isinstance(vol, str):
                         short_host, sep, _ = vol.partition(":")
                         if sep and "$" in short_host:
-                            raise BundleError(
-                                f"bundle_compose_path_outside_source: {short_host.strip()}"
-                            )
+                            if widen_to_source is not None:
+                                widen_to_source[0] = True
+                            continue
                     elif (
                         isinstance(vol, dict)
                         and str(vol.get("type") or "bind") == "bind"
                     ):
                         raw_src = str(vol.get("source") or "").strip()
                         if "$" in raw_src:
-                            raise BundleError(
-                                f"bundle_compose_path_outside_source: {raw_src}"
-                            )
+                            if widen_to_source is not None:
+                                widen_to_source[0] = True
+                            continue
                     host_src = _host_path(vol)
                     if host_src is None or host_src == "/dev/null":
                         continue
@@ -663,6 +679,7 @@ def _bundle_source_roots(
         if import_stopped[0] or import_limit_cut[0]:
             unparsed_py = _unparsed_python_files(source, subfolder_path)
     # Include the selected compose file and its referenced build contexts/Dockerfiles/bind mounts.
+    compose_widen = [False]
     if compose is not None:
         resolved_compose = compose.resolve()
         if resolved_compose.is_relative_to(source) and resolved_compose.exists():
@@ -670,10 +687,13 @@ def _bundle_source_roots(
         if resolved_compose.is_file():
             roots.extend(
                 _compose_referenced_paths(
-                    resolved_compose, source=source, session=session
+                    resolved_compose,
+                    source=source,
+                    session=session,
+                    widen_to_source=compose_widen,
                 )
             )
-    if import_walk_fallback:
+    if import_walk_fallback or compose_widen[0]:
         return [source], import_walk_fallback, unparsed_py
     return roots, import_walk_fallback, unparsed_py
 

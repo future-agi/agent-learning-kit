@@ -176,6 +176,7 @@ _FRAMEWORK_TITLES = {
     "crewai": "CrewAI",
     "pipecat": "Pipecat",
     "deepagents": "Deep Agents",
+    "omega": "Omega",
 }
 # Line numbers past this are a broken fact, and would eat the room the path needs.
 _LINE_SHOWN_BELOW = 10_000_000
