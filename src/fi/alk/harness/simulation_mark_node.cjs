@@ -35,6 +35,8 @@
  * carries the customer's key, and one fixed line goes to stderr.
  */
 
+const { AsyncLocalStorage } = require("node:async_hooks");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
@@ -48,6 +50,11 @@ const INGEST_API_KEY = "FI_SIMULATION_INGEST_API_KEY";
 const INGEST_SECRET_KEY = "FI_SIMULATION_INGEST_SECRET_KEY";
 const TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
 const MEASURE = "FI_SIMULATION_INSTRUMENT";
+const MEASURED_ENDPOINT = "FI_SIMULATION_TRACES_ENDPOINT";
+const MODEL_HOSTS_ENV = "FI_SIMULATION_MODEL_HOSTS";
+const STATE_KEY = "fi.simulation.instrumentation";
+const PARTIAL = "partial";
+const MEASURE_SCOPE = "alk_simulation_measure";
 const AUTH_HEADERS = ["x-api-key", "x-secret-key"];
 // An ingest key is printable ASCII.
 const HEADER_VALUE = /^[\x20-\x7e]+$/;
@@ -56,11 +63,83 @@ const MARK_PREFIX = "fi.simulation.";
 const ORIGIN_KEY = "fi.simulation.origin";
 const PROJECT_KEY = "project_name";
 const PATCHED = Symbol.for("alk.simulation_mark");
+const MEASURE_PATCHED = Symbol.for("alk.simulation_measure");
 // The call file is looked at this often, and on every export, so a window's edges are known to
 // within this many milliseconds.
 const POLL_MS = 100;
 // A process runs one call at a time; this many recent windows outlast any export queue.
 const WINDOWS_KEPT = 64;
+const BATCH_DELAY_MS = 200;
+const FLUSH_MS = 2000;
+const WATCH_MS = 250;
+
+const SDK_INSTRUMENTORS = {
+  openai: ["@traceai/openai", "OpenAIInstrumentor"],
+  "@anthropic-ai/sdk": ["@traceai/anthropic", "AnthropicInstrumentor"],
+};
+const SDK_SCOPES = new Set(Object.values(SDK_INSTRUMENTORS).map(([name]) => name));
+const UNSEEN_SDKS = new Set([
+  "@google/generative-ai",
+  "@google/genai",
+  "@google-cloud/vertexai",
+  "@aws-sdk/client-bedrock-runtime",
+]);
+const MODEL_HOSTS = new Set([
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+  "api.mistral.ai",
+  "api.cohere.ai",
+  "api.cohere.com",
+  "api.groq.com",
+  "api.together.xyz",
+  "api.fireworks.ai",
+  "openrouter.ai",
+  "api.deepseek.com",
+  "api.x.ai",
+  "api.perplexity.ai",
+  "api.cerebras.ai",
+  "api.replicate.com",
+]);
+const MODEL_HOST_SUFFIXES = [".openai.azure.com", "aiplatform.googleapis.com"];
+const MEASURE_KEPT_KEYS = new Set([
+  "llm.model_name",
+  "llm.request.model",
+  "gen_ai.request.model",
+  "gen_ai.response.model",
+  "gen_ai.provider.name",
+  "gen_ai.system",
+  "llm.system",
+  "llm.vendor",
+  "llm.provider",
+  "fi.span.kind",
+  "gen_ai.span.kind",
+  "llm.request.type",
+  "openinference.span.kind",
+  "gen_ai.operation.name",
+  "fi.normalization.profile",
+  CALL_KEY,
+  STATE_KEY,
+]);
+const MEASURE_KEPT_PREFIXES = [
+  "gen_ai.usage.",
+  "llm.token_count.",
+  "llm.usage.",
+  "gen_ai.cost.",
+  "llm.cost.",
+];
+const HIDDEN_CONTENT = Object.freeze({
+  hideLlmInvocationParameters: true,
+  hideInputs: true,
+  hideOutputs: true,
+  hideInputMessages: true,
+  hideOutputMessages: true,
+  hideInputImages: true,
+  hideInputText: true,
+  hideOutputText: true,
+  hideEmbeddingVectors: true,
+  hideErrorDetails: true,
+});
 
 let failedWritten = false;
 
@@ -288,9 +367,542 @@ function markedBody(body, contentType, contentEncoding, pairs, calls) {
   return encoding === "gzip" ? zlib.gzipSync(out) : out;
 }
 
+function normalHost(host) {
+  return String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function isModelHost(host, extraHosts) {
+  const name = normalHost(host);
+  if (!name) return false;
+  if (MODEL_HOSTS.has(name) || extraHosts.has(name)) return true;
+  if (MODEL_HOST_SUFFIXES.some((suffix) => name.endsWith(suffix))) return true;
+  return name.startsWith("bedrock-runtime.") && name.endsWith(".amazonaws.com");
+}
+
+function packageNameOf(request) {
+  if (typeof request !== "string" || !request || request.startsWith(".") || request.startsWith("/")) {
+    return null;
+  }
+  if (request.startsWith("node:")) return null;
+  const parts = request.split("/");
+  if (request.startsWith("@")) {
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null;
+  }
+  return parts[0] || null;
+}
+
+function readCurrentCall(path) {
+  if (!path) return null;
+  try {
+    return (fs.readFileSync(path, "utf8").split(/\r?\n/, 1)[0] || "").trim() || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function otlpAnyValue(value) {
+  if (typeof value === "string") return { stringValue: value };
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value };
+  }
+  return null;
+}
+
+function isKeptMeasureKey(key) {
+  if (MEASURE_KEPT_KEYS.has(key)) return true;
+  return MEASURE_KEPT_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function sanitizeMeasureAttributes(attrs) {
+  const out = [];
+  if (!attrs || typeof attrs !== "object") return out;
+  for (const [key, value] of Object.entries(attrs)) {
+    if (!isKeptMeasureKey(key)) continue;
+    const encoded = otlpAnyValue(value);
+    if (encoded !== null) out.push({ key, value: encoded });
+  }
+  return out;
+}
+
+function nowUnixNanoString() {
+  return String(BigInt(Date.now()) * 1000000n);
+}
+
+/**
+ * Measure an untraced Node/TypeScript agent's model calls on a private TracerProvider:
+ * turns on traceAI's JS instrumentors for supported SDKs, exports only model/tokens/timing/call_id
+ * to FI_SIMULATION_TRACES_ENDPOINT, marks calls partial on unseen SDKs or raw model-host requests,
+ * and leaves the process's own tracing untouched.
+ */
+function installMeasure(env) {
+  const apiKey = env[INGEST_API_KEY];
+  const secretKey = env[INGEST_SECRET_KEY];
+  const pairs = readPairs(env.OTEL_RESOURCE_ATTRIBUTES);
+  let endpointUrl;
+  try {
+    endpointUrl = new URL(env[MEASURED_ENDPOINT]);
+  } catch (_) {
+    write("failed");
+    return;
+  }
+  if (
+    !apiKey ||
+    !secretKey ||
+    !pairs ||
+    !HEADER_VALUE.test(apiKey) ||
+    !HEADER_VALUE.test(secretKey) ||
+    !(endpointUrl.protocol in DEFAULT_PORTS) ||
+    !endpointUrl.hostname
+  ) {
+    write("failed");
+    return;
+  }
+
+  const callFile = env[CALL_FILE] || "";
+  const extraModelHosts = new Set(
+    String(env[MODEL_HOSTS_ENV] || "")
+      .split(",")
+      .map(normalHost)
+      .filter(Boolean),
+  );
+  const exportHost = normalHost(endpointUrl.hostname);
+  const exportPath = routeOf(endpointUrl.pathname);
+  const resourceAttributes = [...pairs].map(([key, value]) => stringAttribute(key, value));
+
+  // Capture raw http/https request functions before our wire check wraps them.
+  const rawHttpRequest = http.request;
+  const rawHttpsRequest = https.request;
+
+  const state = {
+    partial: false,
+    watching: false,
+  };
+  const flaggedCalls = new Set();
+  const attemptedSdks = new Set();
+  const flaggedUnseenSdks = new Set();
+  const sdkSpanDepth = new AsyncLocalStorage();
+  const pendingByScope = new Map();
+  const inFlight = new Set();
+  let flushTimer = null;
+
+  function enqueueSpan(scopeName, spanRecord) {
+    let bucket = pendingByScope.get(scopeName);
+    if (!bucket) {
+      bucket = [];
+      pendingByScope.set(scopeName, bucket);
+    }
+    bucket.push(spanRecord);
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flush();
+      }, BATCH_DELAY_MS);
+      flushTimer.unref();
+    }
+  }
+
+  function flush() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingByScope.size === 0) return Promise.resolve();
+    const scopeSpans = [];
+    for (const [scopeName, spans] of pendingByScope.entries()) {
+      if (spans.length) {
+        scopeSpans.push({ scope: { name: scopeName }, spans });
+      }
+    }
+    pendingByScope.clear();
+    if (!scopeSpans.length) return Promise.resolve();
+
+    const body = Buffer.from(
+      JSON.stringify({
+        resourceSpans: [
+          {
+            resource: { attributes: resourceAttributes },
+            scopeSpans,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const transport = endpointUrl.protocol === "https:" ? rawHttpsRequest : rawHttpRequest;
+    const reqOpts = {
+      protocol: endpointUrl.protocol,
+      hostname: endpointUrl.hostname,
+      port: endpointUrl.port || DEFAULT_PORTS[endpointUrl.protocol],
+      path: `${endpointUrl.pathname}${endpointUrl.search}`,
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": body.length,
+        [AUTH_HEADERS[0]]: apiKey,
+        [AUTH_HEADERS[1]]: secretKey,
+      },
+      timeout: FLUSH_MS,
+    };
+
+    const p = new Promise((resolve) => {
+      try {
+        const req = transport(reqOpts, (res) => {
+          res.resume();
+          res.on("end", resolve);
+          res.on("error", resolve);
+        });
+        req.on("error", resolve);
+        req.on("timeout", () => {
+          req.destroy();
+          resolve();
+        });
+        req.end(body);
+      } catch (_) {
+        resolve();
+      }
+    });
+    inFlight.add(p);
+    p.finally(() => inFlight.delete(p));
+    return p;
+  }
+
+  function flushAll(timeoutMs = FLUSH_MS) {
+    const p = Promise.all([flush(), ...inFlight]);
+    return Promise.race([
+      p,
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, timeoutMs);
+        t.unref();
+      }),
+    ]);
+  }
+
+  const privateProvider = {
+    getTracer(scopeName) {
+      const name = String(scopeName || MEASURE_SCOPE);
+      const isSdk = SDK_SCOPES.has(name);
+      const tracer = {
+        startSpan(spanName, options) {
+          const traceId = crypto.randomBytes(16).toString("hex");
+          const spanId = crypto.randomBytes(8).toString("hex");
+          const startTimeUnixNano = nowUnixNanoString();
+          const attrs = Object.assign({}, options && options.attributes);
+          const callId = readCurrentCall(callFile);
+          if (callId) attrs[CALL_KEY] = callId;
+          if (state.partial) attrs[STATE_KEY] = PARTIAL;
+          let statusCode = 0;
+          let ended = false;
+          let resolvedName = String(spanName || "span");
+          const span = {
+            spanContext() {
+              return { traceId, spanId, traceFlags: 1 };
+            },
+            setAttribute(key, value) {
+              if (!ended) attrs[key] = value;
+              return span;
+            },
+            setAttributes(values) {
+              if (!ended && values && typeof values === "object") {
+                Object.assign(attrs, values);
+              }
+              return span;
+            },
+            addEvent() {
+              // Events may contain prompts, replies or stack traces; never exported.
+              return span;
+            },
+            recordException() {
+              // Exception messages and stack traces stay inside the process.
+              return span;
+            },
+            setStatus(status) {
+              if (!ended && status && typeof status.code === "number") {
+                statusCode = status.code;
+              }
+              return span;
+            },
+            updateName(nextName) {
+              if (!ended && nextName) resolvedName = String(nextName);
+              return span;
+            },
+            isRecording() {
+              return !ended;
+            },
+            end() {
+              if (ended) return;
+              ended = true;
+              if (state.partial) attrs[STATE_KEY] = PARTIAL;
+              enqueueSpan(name, {
+                traceId,
+                spanId,
+                name: resolvedName,
+                kind: (options && typeof options.kind === "number" ? options.kind : 1),
+                startTimeUnixNano,
+                endTimeUnixNano: nowUnixNanoString(),
+                attributes: sanitizeMeasureAttributes(attrs),
+                events: [],
+                status: { code: statusCode },
+              });
+            },
+          };
+          return span;
+        },
+        startActiveSpan(spanName, optionsOrFn, ctxOrFn, maybeFn) {
+          let options = {};
+          let fn = optionsOrFn;
+          if (typeof optionsOrFn !== "function") {
+            options = optionsOrFn || {};
+            fn = typeof ctxOrFn === "function" ? ctxOrFn : maybeFn;
+          }
+          const span = tracer.startSpan(spanName, options);
+          if (typeof fn !== "function") return span;
+          const depth = (sdkSpanDepth.getStore() || 0) + (isSdk ? 1 : 0);
+          return sdkSpanDepth.run(depth, () => fn(span));
+        },
+      };
+      return tracer;
+    },
+    forceFlush() {
+      return flushAll();
+    },
+    shutdown() {
+      return flushAll();
+    },
+  };
+
+  function markCurrentCall() {
+    const call = readCurrentCall(callFile);
+    if (!call || flaggedCalls.has(call)) return;
+    flaggedCalls.add(call);
+    const span = privateProvider
+      .getTracer(MEASURE_SCOPE)
+      .startSpan("unmeasured model call", { attributes: { [STATE_KEY]: PARTIAL } });
+    span.end();
+  }
+
+  function markPartial() {
+    state.partial = true;
+    markCurrentCall();
+    if (!state.watching && callFile) {
+      state.watching = true;
+      setInterval(() => {
+        try {
+          markCurrentCall();
+        } catch (_) {
+          // Best-effort call file watcher.
+        }
+      }, WATCH_MS).unref();
+    }
+  }
+
+  function yieldToProcess(InstClass, sdkName, ownInstance) {
+    for (const methodName of ["instrument", "enable"]) {
+      const original = InstClass && InstClass.prototype && InstClass.prototype[methodName];
+      if (typeof original !== "function" || original[MEASURE_PATCHED]) continue;
+      let oursActive = true;
+      const wrapped = function (...args) {
+        if (oursActive && this !== ownInstance) {
+          oursActive = false;
+          try {
+            if (typeof ownInstance.uninstrument === "function") ownInstance.uninstrument();
+            else if (typeof ownInstance.disable === "function") ownInstance.disable();
+          } catch (_) {
+            // Ignore cleanup failure when yielding to process instrumentation.
+          }
+          write(`unmeasured ${sdkName}, the agent instruments it itself`);
+          markPartial();
+        }
+        return original.apply(this, args);
+      };
+      wrapped[MEASURE_PATCHED] = true;
+      InstClass.prototype[methodName] = wrapped;
+    }
+  }
+
+  function instrumentSdk(sdkName, exported, parent) {
+    if (attemptedSdks.has(sdkName)) return;
+    attemptedSdks.add(sdkName);
+    const [instPkg, className] = SDK_INSTRUMENTORS[sdkName];
+    let instMod;
+    try {
+      instMod = originalLoad.call(nodeModule, instPkg, parent, false);
+    } catch (_) {
+      write(`unmeasured ${sdkName}, its instrumentor is not installed`);
+      markPartial();
+      return;
+    }
+    const InstClass = instMod && instMod[className];
+    if (typeof InstClass !== "function") {
+      write(`unmeasured ${sdkName}, its instrumentor is not installed`);
+      markPartial();
+      return;
+    }
+    let inst;
+    try {
+      inst = new InstClass({ traceConfig: HIDDEN_CONTENT });
+    } catch (_) {
+      try {
+        inst = new InstClass();
+      } catch (__) {
+        write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+        markPartial();
+        return;
+      }
+    }
+    let activated = false;
+    try {
+      if (typeof inst.setTracerProvider === "function") {
+        inst.setTracerProvider(privateProvider);
+      }
+      if (typeof inst.manuallyInstrument === "function") {
+        if (typeof inst.enable === "function") inst.enable();
+        inst.manuallyInstrument(exported);
+        activated = typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true;
+      } else if (typeof inst.instrument === "function") {
+        const res = inst.instrument({
+          tracerProvider: privateProvider,
+          traceConfig: HIDDEN_CONTENT,
+          module: exported,
+        });
+        activated =
+          res !== false &&
+          (typeof inst.isInstrumented === "boolean" ? inst.isInstrumented : true) &&
+          (typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true);
+      } else if (typeof inst.enable === "function") {
+        inst.enable();
+        activated = typeof inst.isEnabled === "function" ? Boolean(inst.isEnabled()) : true;
+      }
+    } catch (_) {
+      activated = false;
+    }
+    if (!activated) {
+      write(`unmeasured ${sdkName}, its instrumentor did not turn on`);
+      markPartial();
+      return;
+    }
+    yieldToProcess(InstClass, sdkName, inst);
+  }
+
+  // --- Module._load hook for SDK instrumentors and unseen SDKs -----------------------------
+
+  const originalLoad = nodeModule._load;
+  if (typeof originalLoad === "function" && !originalLoad[MEASURE_PATCHED]) {
+    const wrappedLoad = function _load(request, parent, isMain) {
+      const exported = originalLoad.call(this, request, parent, isMain);
+      try {
+        const pkg = packageNameOf(request);
+        if (pkg && Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, pkg)) {
+          instrumentSdk(pkg, exported, parent);
+        } else if (pkg && UNSEEN_SDKS.has(pkg) && !flaggedUnseenSdks.has(pkg)) {
+          flaggedUnseenSdks.add(pkg);
+          write(`unmeasured ${pkg}, no instrumentor covers it`);
+          markPartial();
+        }
+      } catch (_) {
+        write("failed");
+      }
+      return exported;
+    };
+    wrappedLoad[MEASURE_PATCHED] = true;
+    nodeModule._load = wrappedLoad;
+  }
+
+  // --- Wire check: fetch, http.request, https.request --------------------------------------
+
+  function checkWireTarget(host, path) {
+    try {
+      const h = normalHost(host);
+      const p = routeOf(path);
+      if (
+        isModelHost(h, extraModelHosts) &&
+        !(h === exportHost && p === exportPath) &&
+        !(sdkSpanDepth.getStore() > 0)
+      ) {
+        markPartial();
+      }
+    } catch (_) {
+      write("failed");
+    }
+  }
+
+  const originalFetch = globalThis.fetch;
+  if (typeof originalFetch === "function" && !originalFetch[MEASURE_PATCHED]) {
+    const wrappedFetch = function fetch(input, init) {
+      try {
+        const url = new URL(
+          typeof input === "string" || input instanceof URL ? String(input) : input.url,
+        );
+        checkWireTarget(url.hostname, url.pathname);
+      } catch (_) {
+        // Malformed or relative URL is handled by fetch itself.
+      }
+      return originalFetch.call(this, input, init);
+    };
+    wrappedFetch[MEASURE_PATCHED] = true;
+    globalThis.fetch = wrappedFetch;
+  }
+
+  function patchMeasureRequest(mod) {
+    const original = mod.request;
+    if (typeof original !== "function" || original[MEASURE_PATCHED]) return;
+    const wrapped = function request(...args) {
+      try {
+        let url = null;
+        let index = 0;
+        if (typeof args[0] === "string" || args[0] instanceof URL) {
+          url = new URL(String(args[0]));
+          index = 1;
+        }
+        const opts = args[index] && typeof args[index] === "object" ? args[index] : {};
+        const target = url ? { ...nodeUrl.urlToHttpOptions(url), ...opts } : opts;
+        const host = target.hostname || target.host || "";
+        const path = target.path || "/";
+        checkWireTarget(host, path);
+      } catch (_) {
+        // Leave caller's request untouched.
+      }
+      return original.apply(this, args);
+    };
+    wrapped[MEASURE_PATCHED] = true;
+    mod.request = wrapped;
+  }
+
+  patchMeasureRequest(http);
+  patchMeasureRequest(https);
+  nodeModule.syncBuiltinESMExports();
+
+  // --- Flush before exit and SIGTERM -------------------------------------------------------
+
+  process.on("beforeExit", () => {
+    if (pendingByScope.size > 0) {
+      flush();
+    }
+  });
+
+  const onSigterm = () => {
+    const others = process.listeners("SIGTERM").filter((fn) => fn !== onSigterm);
+    flushAll(FLUSH_MS).finally(() => {
+      if (others.length === 0) {
+        process.removeListener("SIGTERM", onSigterm);
+        try {
+          process.kill(process.pid, "SIGTERM");
+        } catch (_) {
+          process.exit(143);
+        }
+      }
+    });
+  };
+  process.on("SIGTERM", onSigterm);
+}
+
 function install() {
   const env = process.env;
-  if (env[MEASURE]) return;
+  if (env[MEASURE]) {
+    if (env[MEASURE] === "traceai" && env[MEASURED_ENDPOINT]) {
+      installMeasure(env);
+    }
+    return;
+  }
   const apiKey = env[INGEST_API_KEY];
   const secretKey = env[INGEST_SECRET_KEY];
   const collector = destinations(env[TRACES_ENDPOINT]);
