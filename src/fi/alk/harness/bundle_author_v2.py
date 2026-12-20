@@ -1740,6 +1740,7 @@ _PYTHON_MANIFEST_NAMES: tuple[str, ...] = (
     "setup.py",
     "setup.cfg",
     "Pipfile",
+    "Pipfile.lock",
     "poetry.lock",
     "uv.lock",
 )
@@ -1841,8 +1842,14 @@ def _unsupported_non_python_language(
     run_override: Sequence[str] | None,
     *,
     excluded_names: set[str],
+    language: str = "",
+    requirements_files: Sequence[str] | None = None,
+    entry: str | None = None,
+    run_folder: Path | None = None,
 ) -> str | None:
     """Identify an unsupported non-Python/Node/Bun runtime on a service routed to ``_plan_python``."""
+    if language.strip().lower() in {"python", "py"}:
+        return None
     exe = _command_executable(run_override)
     if exe in _UNSUPPORTED_PROCESS_LAUNCHERS:
         return _UNSUPPORTED_PROCESS_LAUNCHERS[exe]
@@ -1857,7 +1864,15 @@ def _unsupported_non_python_language(
         (root / manifest).is_file() and manifest not in excluded_names
         for manifest in _PYTHON_MANIFEST_NAMES
     )
-    if has_python_manifest:
+    has_requirements_files = bool(
+        requirements_files and any(str(req).strip() for req in requirements_files)
+    )
+    has_python_entry = bool(
+        entry
+        and entry.endswith(".py")
+        and ((run_folder or root) / entry).is_file()
+    )
+    if has_python_manifest or has_requirements_files or has_python_entry:
         return None
 
     dockerfile = root / "Dockerfile"
@@ -1926,10 +1941,17 @@ def _plan_python(
     run_folder: Path | None = None,
     python_version_override: str | None = None,
     python_extras_override: Sequence[str] | None = None,
+    language: str = "",
 ) -> SourceProcess:
     excluded_names = {Path(p).name for p in context_excludes}
     unsupported_lang = _unsupported_non_python_language(
-        root, run_override, excluded_names=excluded_names
+        root,
+        run_override,
+        excluded_names=excluded_names,
+        language=language,
+        requirements_files=requirements_files,
+        entry=entry,
+        run_folder=run_folder,
     )
     if unsupported_lang is not None:
         raise BundleAuthorError(
@@ -3681,7 +3703,7 @@ def _plan_source_process(
     )
     if not is_bun:
         python_kwargs = {k: v for k, v in kwargs.items() if k != "node_lockfile"}
-        return _plan_python(source, **python_kwargs)
+        return _plan_python(source, language=language, **python_kwargs)
     if not command or command[0] != "bun":
         raise BundleAuthorError("runtime_bun_command_required: expected bun argv")
     if (

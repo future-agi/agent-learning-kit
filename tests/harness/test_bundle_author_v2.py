@@ -17374,4 +17374,56 @@ def test_unsupported_non_python_language_exempts_node_bun_launchers_and_docker_i
         )
         is None
     )
+    assert (
+        _unsupported_non_python_language(
+            repo, ["deno", "run", "server.ts"], excluded_names=set()
+        )
+        is None
+    )
     assert _unsupported_non_python_language(repo, None, excluded_names=set()) is None
+
+
+def test_declared_python_with_requirements_files_and_root_go_mod_is_not_refused(
+    tmp_path,
+):
+    """A declared Python service with nested requirements_files and root go.mod plans cleanly."""
+    source = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/aux\n",
+            "agent.py": "print('agent')\n",
+            "requirements/base.txt": "\n",
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    command: [sh, -c, 'python agent.py']\n"
+                "    ports: ['9000:9000']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "requirements_files": ["requirements/base.txt"],
+                    "interface": {"kind": "http", "port": 9000, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
+    )
+    assert any(process.name == "agent" for process in manifest.processes)
