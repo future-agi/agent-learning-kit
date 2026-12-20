@@ -1023,17 +1023,143 @@ def test_user_turn_compaction_and_non_int_offset_normalization(tmp_path) -> None
         )
         assert not after_compact.get("is_error")
 
-        # User turn clears both main seen reads and streak (even after stopped).
+        # Nudging after a read-loop stop keeps streak and seen so a repeat stops immediately.
         session._rereads.streak[""] = 10
         session._rereads.stopped = "stopped"
         session._rereads.on_user_turn()
         assert session._rereads.stopped == ""
-        assert session._rereads.streak == {}
+        assert session._rereads.streak[""] == 10
         session._calls = 4
+        still_denied = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert still_denied.get("is_error") is True
+        assert session._rereads.stopped != ""
+
+        # Normal user turn (when not stopped) clears streak and seen reads.
+        session._rereads.stopped = ""
+        session._rereads.on_user_turn()
+        assert session._rereads.streak == {}
+        session._calls = 5
         after_turn = await read_tool.run_async(
             args={"file_path": str(target), "offset": 1, "limit": 5},
             tool_context=None,
         )
         assert not after_turn.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_forget_old_reads_fresh_request_copies_and_idless_calls(tmp_path) -> None:
+    """Rebuilding fresh unmutated request copies (ADK 2.7.1 model_copy) never invalidates
+    a path that still has a surviving full Read in context, even when all call ids are None."""
+    from types import SimpleNamespace
+
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    file_a = tmp_path / "a.py"
+    file_b = tmp_path / "b.py"
+    file_c = tmp_path / "c.py"
+    for f in (file_a, file_b, file_c):
+        f.write_text("line\n" * 10, encoding="utf-8")
+
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Fresh copies + idless test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+    big = "x" * 100_000
+
+    def build_fresh_contents() -> list[Any]:
+        # Order: old Read(a), Read(b), newer Read(a) — all with id=None (plain Gemini).
+        # _READS_KEPT_WHOLE = 2 -> Read(b) and newer Read(a) survive; old Read(a) is dropped,
+        # while a still has a surviving full Read in context!
+        return [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_a)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_c)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_b)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id=None, name="Read", args={"file_path": str(file_a)}
+                        )
+                    ),
+                ],
+            ),
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=None, name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                ],
+            ),
+        ]
+
+    async def exercise():
+        session._calls = 1
+        for f in (file_a, file_b, file_c):
+            assert not (
+                await read_tool.run_async(args={"file_path": str(f)}, tool_context=None)
+            ).get("is_error")
+
+        # Simulate ADK rebuilding fresh unmutated contents on each model call.
+        for call_num in (2, 3):
+            session._before_main_call(
+                None, SimpleNamespace(contents=build_fresh_contents())
+            )
+            session._calls = call_num
+            # file_a STILL has a surviving Read in context -> re-read MUST be refused!
+            res_a = await read_tool.run_async(
+                args={"file_path": str(file_a)}, tool_context=None
+            )
+            assert res_a.get("is_error") is True
+
+        # file_c had ONLY its old Read dropped (no surviving Read, id=None) -> allowed!
+        session._calls = 4
+        res_c = await read_tool.run_async(
+            args={"file_path": str(file_c)}, tool_context=None
+        )
+        assert not res_c.get("is_error")
 
     asyncio.run(exercise())

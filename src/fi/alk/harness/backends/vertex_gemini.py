@@ -23,7 +23,8 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections import deque
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -218,53 +219,82 @@ def _bare(name: str) -> str:
     return name.rsplit("__", 1)[-1]
 
 
-def _forget_old_reads(contents: list[Any]) -> set[str]:
-    """Collapse superseded reads; return raw file paths of Read responses dropped now."""
+def _forget_old_reads(
+    contents: list[Any],
+    *,
+    normalize: Callable[[str], str | None] | None = None,
+) -> set[str]:
+    """Collapse superseded reads; return Read paths dropped with no surviving full Read."""
     from google.genai import types
 
-    arguments: dict[str, str] = {}
-    read_paths: dict[str, str] = {}
-    reads: list[tuple[Any, str, str, int]] = []
+    arguments_by_id: dict[str, str] = {}
+    read_paths_by_id: dict[str, str] = {}
+    pending_calls_by_name: dict[str, deque[tuple[str, str | None]]] = {}
+    reads: list[tuple[Any, str, str, str, str | None, int]] = []
     held = 0
     for content in contents:
         for part in getattr(content, "parts", None) or []:
             call = getattr(part, "function_call", None)
             if call is not None:
+                call_name = _bare(getattr(call, "name", "") or "")
                 call_id = getattr(call, "id", "") or ""
                 call_args = dict(getattr(call, "args", None) or {})
-                arguments[call_id] = json.dumps(call_args, default=str)[:160]
+                said = json.dumps(call_args, default=str)[:160]
                 raw_path = call_args.get("file_path") or call_args.get("path")
-                if isinstance(raw_path, str) and raw_path.strip():
-                    read_paths[call_id] = raw_path
+                path_val = (
+                    raw_path if isinstance(raw_path, str) and raw_path.strip() else None
+                )
+                if call_id:
+                    arguments_by_id[call_id] = said
+                    if path_val is not None:
+                        read_paths_by_id[call_id] = path_val
+                else:
+                    pending_calls_by_name.setdefault(call_name, deque()).append(
+                        (said, path_val)
+                    )
             answer = getattr(part, "function_response", None)
             if answer is None:
                 continue
             name = _bare(getattr(answer, "name", "") or "")
             if name not in _REREADABLE:
                 continue
+            resp_id = getattr(answer, "id", "") or ""
+            if resp_id:
+                said = arguments_by_id.get(resp_id, "")
+                path_val = read_paths_by_id.get(resp_id)
+            else:
+                queue = pending_calls_by_name.get(name)
+                said, path_val = queue.popleft() if queue else ("", None)
             text = _flattened(getattr(answer, "response", None))
             if text.startswith(_FORGOTTEN):
                 continue
             held += len(text)
-            reads.append((part, name, getattr(answer, "id", "") or "", len(text)))
+            reads.append((part, name, resp_id, said, path_val, len(text)))
     if held <= _READ_CHARS_BEFORE_FORGETTING:
         return set()
     recent: dict[str, int] = {}
     kept_chars = 0
+    kept_paths: set[str] = set()
     dropped_paths: set[str] = set()
-    for part, name, call_id, size in reversed(reads):
+    for part, name, resp_id, said, path_val, size in reversed(reads):
         recent[name] = recent.get(name, 0) + 1
+        norm_path = (
+            (normalize(path_val) if normalize is not None else path_val)
+            if name == "Read" and path_val is not None
+            else None
+        )
         if (
             recent[name] <= _READS_KEPT_WHOLE
             or kept_chars + size <= _READ_CHARS_BEFORE_FORGETTING
         ):
             kept_chars += size
+            if norm_path is not None:
+                kept_paths.add(norm_path)
             continue
-        if name == "Read" and call_id in read_paths:
-            dropped_paths.add(read_paths[call_id])
-        said = arguments.get(call_id, "")
+        if norm_path is not None:
+            dropped_paths.add(norm_path)
         part.function_response = types.FunctionResponse(
-            id=call_id or None,
+            id=resp_id or None,
             name=part.function_response.name,
             response={
                 "content": [
@@ -275,11 +305,7 @@ def _forget_old_reads(contents: list[Any]) -> set[str]:
                 ]
             },
         )
-    return dropped_paths
-
-
-def _pruned_history(callback_context: Any, llm_request: Any) -> None:
-    _forget_old_reads(llm_request.contents or [])
+    return dropped_paths - kept_paths
 
 
 REREAD_COVERED = 0.8
@@ -412,9 +438,12 @@ class _GeminiRereads:
 
     def on_user_turn(self) -> None:
         self.last_denied_call.clear()
-        self.stopped = ""
-        self.streak.clear()
-        self.on_history_pruned("")
+        if self.stopped:
+            # Nudging after a read-loop stop keeps streak and seen so a repeat stops immediately.
+            self.stopped = ""
+        else:
+            self.streak.clear()
+            self.on_history_pruned("")
 
     def on_history_pruned(self, agent: str, paths: set[str] | None = None) -> None:
         if paths is None:
@@ -535,7 +564,7 @@ class _GeminiRereads:
         else:
             spans = [(start, end)] if total > 0 and start <= total else []
             self.seen[key] = _SeenRead(stat=stat, total=total, spans=spans)
-        self.streak[agent] = 0
+            self.streak[agent] = 0
 
 
 def _stopped(said: str) -> Any:
@@ -598,8 +627,8 @@ def _spec_tool(name: str, spec: ToolSpec, *, with_context: Any = None) -> Any:
 
 
 def _ask_tool(callback: Any) -> Any:
-    async def ask(args: dict[str, Any]) -> dict[str, Any]:
-        return await callback(ASK_TOOL, args, None)
+    async def ask(args: dict[str, Any], tool_context: Any = None) -> dict[str, Any]:
+        return await callback(ASK_TOOL, args, tool_context)
 
     return _spec_tool(
         ASK_TOOL,
@@ -619,6 +648,7 @@ def _ask_tool(callback: Any) -> Any:
             },
             handler=ask,
         ),
+        with_context=ask,
     )
 
 
@@ -651,11 +681,12 @@ class VertexGeminiSession:
         raw = args.get("file_path") or args.get("path")
         if not isinstance(raw, str) or not raw.strip():
             return None
+        expanded = os.path.expanduser(raw.strip())
         cwd = self._spec.cwd
         candidate = (
-            raw
-            if os.path.isabs(raw) or not cwd
-            else os.path.join(str(cwd), raw)
+            expanded
+            if os.path.isabs(expanded) or not cwd
+            else os.path.join(str(cwd), expanded)
         )
         try:
             return os.path.realpath(candidate)
@@ -716,7 +747,7 @@ class VertexGeminiSession:
             async def tracked_ask(
                 tool_name: str, args: dict[str, Any], ctx: Any
             ) -> Any:
-                self._rereads.on_non_read_tool(agent_key)
+                self._rereads.on_non_read_tool(_run_scope_key(agent_key, ctx))
                 return await ask_callback(tool_name, args, ctx)
 
             offered.append(_ask_tool(tracked_ask))
@@ -741,14 +772,10 @@ class VertexGeminiSession:
         return None
 
     def _invalidate_dropped_reads(self, scope: str, contents: list[Any]) -> None:
-        dropped = _forget_old_reads(contents)
-        if not dropped:
-            return
-        canonical_dropped = {
-            c
-            for raw_path in dropped
-            if (c := self._canonical_read_path({"file_path": raw_path})) is not None
-        }
+        canonical_dropped = _forget_old_reads(
+            contents,
+            normalize=lambda raw: self._canonical_read_path({"file_path": raw}),
+        )
         if canonical_dropped:
             self._rereads.on_history_pruned(scope, canonical_dropped)
 
