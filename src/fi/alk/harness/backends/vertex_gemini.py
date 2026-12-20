@@ -223,14 +223,18 @@ def _forget_old_reads(
     contents: list[Any],
     *,
     normalize: Callable[[str], str | None] | None = None,
-) -> set[str]:
-    """Collapse superseded reads; return Read paths dropped with no surviving full Read."""
+) -> dict[str, list[tuple[int, int]] | None]:
+    """Collapse superseded reads; return dropped Read spans not covered by surviving Reads."""
     from google.genai import types
 
     arguments_by_id: dict[str, str] = {}
-    read_paths_by_id: dict[str, str] = {}
-    pending_calls_by_name: dict[str, deque[tuple[str, str | None]]] = {}
-    reads: list[tuple[Any, str, str, str, str | None, int]] = []
+    read_calls_by_id: dict[str, tuple[str, tuple[int, int] | None]] = {}
+    pending_calls_by_name: dict[
+        str, deque[tuple[str, str | None, tuple[int, int] | None]]
+    ] = {}
+    reads: list[
+        tuple[Any, str, str, str, str | None, tuple[int, int] | None, bool, int]
+    ] = []
     held = 0
     for content in contents:
         for part in getattr(content, "parts", None) or []:
@@ -238,19 +242,26 @@ def _forget_old_reads(
             if call is not None:
                 call_name = _bare(getattr(call, "name", "") or "")
                 call_id = getattr(call, "id", "") or ""
-                call_args = dict(getattr(call, "args", None) or {})
+                raw_args = getattr(call, "args", None)
+                call_args = dict(raw_args) if isinstance(raw_args, dict) else {}
                 said = json.dumps(call_args, default=str)[:160]
                 raw_path = call_args.get("file_path") or call_args.get("path")
                 path_val = (
                     raw_path if isinstance(raw_path, str) and raw_path.strip() else None
                 )
+                read_span: tuple[int, int] | None = None
+                if call_name == "Read":
+                    window = _read_window(call_args)
+                    if window is not None:
+                        start, limit = window
+                        read_span = (start, start + limit - 1)
                 if call_id:
                     arguments_by_id[call_id] = said
                     if path_val is not None:
-                        read_paths_by_id[call_id] = path_val
+                        read_calls_by_id[call_id] = (path_val, read_span)
                 else:
                     pending_calls_by_name.setdefault(call_name, deque()).append(
-                        (said, path_val)
+                        (said, path_val, read_span)
                     )
             answer = getattr(part, "function_response", None)
             if answer is None:
@@ -261,22 +272,37 @@ def _forget_old_reads(
             resp_id = getattr(answer, "id", "") or ""
             if resp_id:
                 said = arguments_by_id.get(resp_id, "")
-                path_val = read_paths_by_id.get(resp_id)
+                path_val, read_span = read_calls_by_id.get(resp_id, (None, None))
             else:
                 queue = pending_calls_by_name.get(name)
-                said, path_val = queue.popleft() if queue else ("", None)
-            text = _flattened(getattr(answer, "response", None))
+                said, path_val, read_span = (
+                    queue.popleft() if queue else ("", None, None)
+                )
+            resp = getattr(answer, "response", None)
+            is_error = bool(isinstance(resp, dict) and resp.get("is_error"))
+            text = _flattened(resp)
             if text.startswith(_FORGOTTEN):
                 continue
             held += len(text)
-            reads.append((part, name, resp_id, said, path_val, len(text)))
+            reads.append(
+                (part, name, resp_id, said, path_val, read_span, is_error, len(text))
+            )
     if held <= _READ_CHARS_BEFORE_FORGETTING:
-        return set()
+        return {}
     recent: dict[str, int] = {}
     kept_chars = 0
-    kept_paths: set[str] = set()
-    dropped_paths: set[str] = set()
-    for part, name, resp_id, said, path_val, size in reversed(reads):
+    kept_spans: dict[str, list[tuple[int, int]]] = {}
+    dropped_spans: dict[str, list[tuple[int, int] | None]] = {}
+    for (
+        part,
+        name,
+        resp_id,
+        said,
+        path_val,
+        read_span,
+        is_error,
+        size,
+    ) in reversed(reads):
         recent[name] = recent.get(name, 0) + 1
         norm_path = (
             (normalize(path_val) if normalize is not None else path_val)
@@ -288,11 +314,11 @@ def _forget_old_reads(
             or kept_chars + size <= _READ_CHARS_BEFORE_FORGETTING
         ):
             kept_chars += size
-            if norm_path is not None:
-                kept_paths.add(norm_path)
+            if norm_path is not None and not is_error and read_span is not None:
+                kept_spans.setdefault(norm_path, []).append(read_span)
             continue
-        if norm_path is not None:
-            dropped_paths.add(norm_path)
+        if norm_path is not None and not is_error:
+            dropped_spans.setdefault(norm_path, []).append(read_span)
         part.function_response = types.FunctionResponse(
             id=resp_id or None,
             name=part.function_response.name,
@@ -305,7 +331,19 @@ def _forget_old_reads(
                 ]
             },
         )
-    return dropped_paths - kept_paths
+    invalidated: dict[str, list[tuple[int, int]] | None] = {}
+    for path, spans in dropped_spans.items():
+        if any(span is None for span in spans):
+            invalidated[path] = None
+            continue
+        merged_drops: list[tuple[int, int]] = []
+        for span in spans:
+            if span is not None:
+                merged_drops = _merged_spans(merged_drops, span[0], span[1])
+        uncovered = _subtract_spans(merged_drops, kept_spans.get(path, []))
+        if uncovered:
+            invalidated[path] = uncovered
+    return invalidated
 
 
 REREAD_COVERED = 0.8
@@ -381,6 +419,30 @@ def _merged_spans(
     return merged
 
 
+def _subtract_spans(
+    spans: list[tuple[int, int]],
+    removed: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return intervals in ``spans`` not covered by ``removed``."""
+    if not spans or not removed:
+        return list(spans)
+    result = list(spans)
+    for r_lo, r_hi in removed:
+        next_result: list[tuple[int, int]] = []
+        for s_lo, s_hi in result:
+            if r_hi < s_lo or r_lo > s_hi:
+                next_result.append((s_lo, s_hi))
+            else:
+                if s_lo < r_lo:
+                    next_result.append((s_lo, r_lo - 1))
+                if r_hi < s_hi:
+                    next_result.append((r_hi + 1, s_hi))
+        result = next_result
+        if not result:
+            break
+    return result
+
+
 def _uncovered_gaps(
     spans: list[tuple[int, int]], start: int, end: int
 ) -> list[tuple[int, int]]:
@@ -443,12 +505,35 @@ class _GeminiRereads:
             self.stopped = ""
         else:
             self.streak.clear()
-            self.on_history_pruned("")
+            self.seen.clear()
 
-    def on_history_pruned(self, agent: str, paths: set[str] | None = None) -> None:
+    def clear_agent(self, agent: str) -> None:
+        self.on_history_pruned(agent)
+        self.streak.pop(agent, None)
+        self.last_denied_call.pop(agent, None)
+
+    def on_history_pruned(
+        self,
+        agent: str,
+        paths: dict[str, list[tuple[int, int]] | None] | set[str] | None = None,
+    ) -> None:
         if paths is None:
             for key in [k for k in self.seen if k[0] == agent]:
                 self.seen.pop(key, None)
+        elif isinstance(paths, dict):
+            for path, spans in paths.items():
+                key = (agent, path)
+                if spans is None:
+                    self.seen.pop(key, None)
+                    continue
+                entry = self.seen.get(key)
+                if entry is None:
+                    continue
+                remaining = _subtract_spans(entry.spans, spans)
+                if remaining:
+                    entry.spans = remaining
+                else:
+                    self.seen.pop(key, None)
         else:
             for path in paths:
                 self.seen.pop((agent, path), None)
@@ -817,6 +902,13 @@ class VertexGeminiSession:
 
             return before
 
+        def cleanup(worker_key: str) -> Any:
+            def after(callback_context: Any) -> Any:
+                self._rereads.clear_agent(_run_scope_key(worker_key, callback_context))
+                return None
+
+            return after
+
         built: list[Any] = []
         for name, worker in self._spec.workers.items():
             built.append(
@@ -836,6 +928,7 @@ class VertexGeminiSession:
                         agent_key=name,
                     ),
                     before_model_callback=capped(worker.max_turns, name),
+                    after_agent_callback=cleanup(name),
                 )
             )
         return built
@@ -912,6 +1005,9 @@ class VertexGeminiSession:
         )
 
     async def stop(self) -> None:
+        self._rereads.seen.clear()
+        self._rereads.streak.clear()
+        self._rereads.last_denied_call.clear()
         if self._runner is not None:
             await self._runner.close()
             self._runner = None
