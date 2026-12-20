@@ -3018,7 +3018,7 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
 
     assert _scan(_job(), source, output) == 0
     assert ai.calls == []
-    result = _read(output, "result.json")
+    result = _read(output, "cost.json")
     entries = [row["entry"] for row in result["agents"]]
     assert entries == ["agents/social-post/server.mjs"]
 
@@ -3048,5 +3048,5 @@ def test_free_code_walk_does_not_promote_plain_node_web_server_without_agent_dep
     output = tmp_path / "out"
 
     assert _scan(_job(), source, output) == 0
-    result = _read(output, "result.json")
+    result = _read(output, "cost.json")
     assert result["agents"] == []
