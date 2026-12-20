@@ -9140,22 +9140,65 @@ def test_merge_usage_combines_prior_and_retry_spend() -> None:
 def test_retried_turn_reports_cumulative_usage_across_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
     from fi.alk.harness import hosted_chat_entrypoint as hce
     from fi.alk.harness import spend
 
-    session = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
-    session.workspace = tmp_path
-    session._turn_message_id = "msg-retry-1"
-    session._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
-    session._turn_prior_usage = None
-    session._endings = None
-    session._pending_endings = {}
-    session._loose_ending_paths = set()
-    session._control_only = lambda: False  # type: ignore[method-assign]
-    session._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+    emitted: list[tuple[str, dict[str, Any]]] = []
 
-    # Attempt 1: journal is "started", spend rises, checkpoint persists spend.
-    session._write_journal({"msg-retry-1": "started"})
+    class _StubClient:
+        capabilities = SimpleNamespace(conversation_id="conv-spend-1")
+
+        async def emit(self, event_type: str, **kwargs: Any) -> None:
+            emitted.append((event_type, kwargs))
+
+        async def checkpoint(self, _ws: Path, **_kwargs: Any) -> dict[str, Any]:
+            return {"stored": True}
+
+    def _make_runtime() -> hce.HostedChatRuntime:
+        rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
+        rt.workspace = tmp_path
+        rt.client = _StubClient()
+        rt.conversation = SimpleNamespace(stage_name="builder")
+        rt._checkpoint_lock = asyncio.Lock()
+        rt._last_tool_checkpoint_at = None
+        rt._tool_checkpoint_debounce_seconds = 60.0
+        rt._turn_acknowledged_through = 0
+        rt._tool_names = []
+        rt._turn_message_id = ""
+        rt._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+        rt._turn_prior_usage = None
+        rt._terminal_turn_failure = ""
+        rt._last_health = ""
+        rt._failed_turns = 0
+        rt._partial_turns = 0
+        rt._last_failure_error = ""
+        rt._endings = None
+        rt._loose_ending_paths = set()
+        rt._pending_endings = {}
+        rt._nudge = None
+        rt._from_platform = False
+        rt._control_only = lambda: False  # type: ignore[method-assign]
+        rt._record_provider_session = lambda: False  # type: ignore[method-assign]
+        rt._build_finished_stamp = lambda: None  # type: ignore[method-assign]
+        rt._progress_mark = lambda: None  # type: ignore[method-assign]
+        rt._publish_if_changed = AsyncMock(return_value=("", False))
+        rt._review_line = lambda: ""  # type: ignore[method-assign]
+        rt._report_again_if_written = AsyncMock(return_value=None)
+        rt._overview = AsyncMock(return_value={})
+        rt._close_with_proof_counts = lambda text, _before: text
+        rt._closing_status = lambda _overview: "Done."
+        rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+        rt._pump_events = AsyncMock(return_value=None)
+        rt._turn_until_interrupted = AsyncMock(return_value=None)
+        return rt
+
+    # Attempt 1: journal is "started", spend accrues, real _checkpoint persists spend.
+    attempt1 = _make_runtime()
+    attempt1._turn_message_id = "msg-retry-1"
+    attempt1._write_journal({"msg-retry-1": "started"})
     attempt1_snap = {
         "stages": [
             {
@@ -9169,21 +9212,11 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
         "unpriced_turns": 0,
     }
     monkeypatch.setattr(spend, "snapshot", lambda: attempt1_snap)
-    session._record_turn_spend()
+    asyncio.run(attempt1._checkpoint(force=True))
     assert (tmp_path / hce._TURN_SPEND).is_file()
 
-    # Restart: fresh session starts with an empty spend ledger and loads prior spend.
-    restarted = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
-    restarted.workspace = tmp_path
-    restarted._turn_message_id = "msg-retry-1"
-    restarted._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
-    restarted._turn_prior_usage = restarted._read_turn_spend().get("msg-retry-1")
-    restarted._endings = None
-    restarted._pending_endings = {}
-    restarted._loose_ending_paths = set()
-    restarted._control_only = lambda: False  # type: ignore[method-assign]
-    restarted._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
-
+    # Restart: drive through _run_command; retry adds spend and reports total.
+    empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
     attempt2_snap = {
         "stages": [
             {
@@ -9196,11 +9229,114 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
         "total_usd": 0.010,
         "unpriced_turns": 0,
     }
-    monkeypatch.setattr(spend, "snapshot", lambda: attempt2_snap)
-    ending = restarted._end_turn("msg-retry-1", "success")
+    snaps = iter([empty_snap, attempt2_snap, attempt2_snap])
+    monkeypatch.setattr(spend, "snapshot", lambda: next(snaps, attempt2_snap))
 
-    assert ending["usage"]["tokens_in"] == 1500
-    assert ending["usage"]["tokens_out"] == 400
-    assert ending["usage"]["usd"] == 0.025
-    assert ending["usage"]["models"] == ["claude-sonnet-4-5", "gpt-4o"]
+    restarted = _make_runtime()
+    asyncio.run(
+        restarted._run_command(
+            sequence=2,
+            message_id="msg-retry-1",
+            payload={"text": "continue"},
+        )
+    )
+
+    completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
+    assert len(completed) == 1
+    usage = completed[0]["usage"]
+    assert usage["tokens_in"] == 1500
+    assert usage["tokens_out"] == 400
+    assert usage["usd"] == 0.025
+    assert usage["models"] == ["claude-sonnet-4-5", "gpt-4o"]
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+
+
+def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    saved_sessions: list[list[dict[str, Any]]] = []
+
+    class _StubClient:
+        capabilities = SimpleNamespace(conversation_id="conv-spend-2")
+
+        async def emit(self, event_type: str, **kwargs: Any) -> None:
+            emitted.append((event_type, kwargs))
+
+        async def checkpoint(self, _ws: Path, **_kwargs: Any) -> dict[str, Any]:
+            return {"stored": True}
+
+        async def append_session(
+            self, _key: dict[str, str], entries: list[dict[str, Any]]
+        ) -> None:
+            saved_sessions.append(entries)
+
+        async def load_session(self, _key: dict[str, str]) -> dict[str, Any]:
+            return {"entries": [e for batch in saved_sessions for e in batch]}
+
+    def _make_runtime(*, control_only: bool = False) -> hce.HostedChatRuntime:
+        rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
+        rt.workspace = tmp_path
+        rt.client = _StubClient()
+        rt.conversation = SimpleNamespace(stage_name="builder")
+        rt._checkpoint_lock = asyncio.Lock()
+        rt._last_tool_checkpoint_at = None
+        rt._tool_checkpoint_debounce_seconds = 60.0
+        rt._turn_message_id = ""
+        rt._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+        rt._turn_prior_usage = None
+        rt._endings = None
+        rt._loose_ending_paths = set()
+        rt._pending_endings = {}
+        rt._checkpointed_journal = {}
+        rt._from_platform = False
+        rt._control_only = lambda: control_only  # type: ignore[method-assign]
+        rt._record_provider_session = lambda: False  # type: ignore[method-assign]
+        rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+        return rt
+
+    # Persist prior spend + malformed entry (which _read_turn_spend skips safely).
+    rt = _make_runtime(control_only=True)
+    rt._write_journal({"msg-retry-2": "retried"})
+    rt._write_dotfile(
+        hce._TURN_SPEND,
+        {
+            "msg-retry-2": {
+                "tokens_in": 900,
+                "tokens_out": 100,
+                "usd": 0.012,
+                "unpriced_turns": 0,
+                "models": ["gpt-4o"],
+            },
+            "msg-bad": {"usd": "not-a-number"},
+        },
+    )
+    # Control-only checkpoint saves _TURN_SPEND and restore reloads it cleanly.
+    asyncio.run(rt._checkpoint(force=True))
+    (tmp_path / hce._TURN_SPEND).unlink()
+    asyncio.run(rt._restore_coordinator_state())
+    restored_spend = rt._read_turn_spend()
+    assert list(restored_spend.keys()) == ["msg-retry-2"]
+
+    # Second restart hits state == "retried": emits interrupted ending with prior usage.
+    empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    monkeypatch.setattr(spend, "snapshot", lambda: empty_snap)
+    rt2 = _make_runtime(control_only=False)
+    asyncio.run(
+        rt2._run_command(
+            sequence=3,
+            message_id="msg-retry-2",
+            payload={"text": "continue"},
+        )
+    )
+    completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["interrupted"] is True
+    assert completed[0]["usage"]["tokens_in"] == 900
+    assert completed[0]["usage"]["usd"] == 0.012
     assert not (tmp_path / hce._TURN_SPEND).exists()

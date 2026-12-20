@@ -276,36 +276,6 @@ _JOURNAL = ".futureagi-conversation.json"
 # checkpoint, so a restart after a failed delivery replays the same ending.
 _TURN_ENDINGS = ".futureagi-turn-endings.json"
 _TURN_SPEND = ".futureagi-turn-spend.json"
-
-
-def _merge_usage(
-    prior: dict[str, Any] | None, current: dict[str, Any]
-) -> dict[str, Any]:
-    """Combine persisted prior-attempt usage with current-attempt usage for a retried turn."""
-    if not isinstance(prior, dict) or not prior:
-        return current
-    merged: dict[str, Any] = dict(current)
-    for key, val in prior.items():
-        if key == "usd":
-            merged["usd"] = round(
-                max(0.0, float(val or 0.0))
-                + max(0.0, float(current.get("usd") or 0.0)),
-                6,
-            )
-        elif key == "models":
-            prior_models = val if isinstance(val, list) else []
-            cur_models = current.get("models")
-            cur_list = cur_models if isinstance(cur_models, list) else []
-            merged["models"] = sorted({*prior_models, *cur_list})
-        elif isinstance(val, int) and not isinstance(val, bool):
-            cur_val = current.get(key)
-            cur_int = (
-                cur_val
-                if isinstance(cur_val, int) and not isinstance(cur_val, bool)
-                else 0
-            )
-            merged[key] = max(0, val) + max(0, cur_int)
-    return merged
 _ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
@@ -1138,6 +1108,65 @@ def _turn_exception_reason(exc: BaseException) -> str:
     if readable is not None:
         return readable
     return f"{type(exc).__name__}: {_redact(str(exc))[:400]}"
+
+
+def _is_valid_turn_spend_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if "usd" in entry:
+        usd = entry["usd"]
+        if (
+            usd is not None
+            and (
+                isinstance(usd, bool)
+                or not isinstance(usd, (int, float))
+                or not math.isfinite(float(usd))
+            )
+        ):
+            return False
+    if "models" in entry:
+        models = entry["models"]
+        if models is not None and (
+            not isinstance(models, list)
+            or not all(isinstance(m, str) for m in models)
+        ):
+            return False
+    for key, val in entry.items():
+        if key in {"usd", "models"} or val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, int):
+            return False
+    return True
+
+
+def _merge_usage(
+    prior: dict[str, Any] | None, current: dict[str, Any]
+) -> dict[str, Any]:
+    """Combine prior-attempt usage with current-attempt usage for a retried turn."""
+    if not isinstance(prior, dict) or not prior:
+        return current
+    merged: dict[str, Any] = dict(current)
+    for key, val in prior.items():
+        if key == "usd":
+            merged["usd"] = round(
+                max(0.0, float(val or 0.0))
+                + max(0.0, float(current.get("usd") or 0.0)),
+                6,
+            )
+        elif key == "models":
+            prior_models = val if isinstance(val, list) else []
+            cur_models = current.get("models")
+            cur_list = cur_models if isinstance(cur_models, list) else []
+            merged["models"] = sorted({*prior_models, *cur_list})
+        elif isinstance(val, int) and not isinstance(val, bool):
+            cur_val = current.get(key)
+            cur_int = (
+                cur_val
+                if isinstance(cur_val, int) and not isinstance(cur_val, bool)
+                else 0
+            )
+            merged[key] = max(0, val) + max(0, cur_int)
+    return merged
 
 
 class HostedChatRuntime:
@@ -3590,11 +3619,13 @@ class HostedChatRuntime:
             return {}
         if not isinstance(data, dict):
             return {}
-        return {
-            str(k): v
-            for k, v in data.items()
-            if isinstance(k, str) and isinstance(v, dict)
-        }
+        valid: dict[str, dict[str, Any]] = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not _is_valid_turn_spend_entry(v):
+                logger.warning("ignoring malformed turn spend entry for %r", k)
+                continue
+            valid[k] = v
+        return valid
 
     def _record_turn_spend(self) -> None:
         msg_id = getattr(self, "_turn_message_id", None)
@@ -3940,6 +3971,7 @@ class HostedChatRuntime:
             return
         # A restart can redeliver the build command to a fresh sandbox after its job has ended.
         if self._from_platform and self._build_is_over():
+            self._clear_turn_spend(message_id)
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
@@ -3959,6 +3991,12 @@ class HostedChatRuntime:
             self._write_journal(journal)
             await self._checkpoint()
         if state == "retried":
+            from . import spend
+
+            self._turn_message_id = message_id
+            self._turn_prior_usage = self._read_turn_spend().get(message_id)
+            self._turn_spent = spend.snapshot()
+            ending = self._end_turn(message_id, "interrupted", interrupted=True)
             await self.client.emit(
                 "turn_interrupted",
                 stage=self.conversation.stage_name,
@@ -3972,7 +4010,7 @@ class HostedChatRuntime:
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={"command_message_id": message_id, "interrupted": True},
+                payload=ending,
                 acknowledge_through=sequence,
             )
             return
@@ -5033,6 +5071,7 @@ class HostedChatRuntime:
                 pass
         if self._control_only():
             async with self._checkpoint_lock:
+                self._record_turn_spend()
                 files: dict[str, Any] = {}
                 current_journal = self._read_journal()
                 journal_delta: dict[str, str | None] = {
@@ -5055,6 +5094,9 @@ class HostedChatRuntime:
                 new_endings = self._pending_endings.copy()
                 if new_endings:
                     files[_TURN_ENDINGS] = new_endings
+                turn_spend = self._read_turn_spend()
+                if turn_spend:
+                    files[_TURN_SPEND] = turn_spend
                 await self.client.append_session(
                     self._coordinator_state_key(),
                     [
@@ -5161,7 +5203,7 @@ class HostedChatRuntime:
             }
             if terminal:
                 files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
-        for name in (_JOURNAL, _PENDING_QUESTION):
+        for name in (_JOURNAL, _PENDING_QUESTION, _TURN_SPEND):
             path = self.workspace / name
             if name in files:
                 temporary = path.with_suffix(".tmp")
