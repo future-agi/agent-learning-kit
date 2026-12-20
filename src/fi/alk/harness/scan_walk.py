@@ -790,6 +790,7 @@ _JS_AGENT_FRAMEWORK_DEPS = frozenset(
         "@llamaindex/workflow",
         "@vapi-ai/server-sdk",
         "retell-sdk",
+        "@future-agi/omega-runtime",
     }
 )
 _JS_AGENT_FRAMEWORK_DEP_PREFIXES = (
@@ -801,6 +802,7 @@ _JS_AGENT_FRAMEWORK_DEP_PREFIXES = (
     "@openai/agents",
     "@google/adk",
     "@livekit/",
+    "@future-agi/omega-runtime/",
 )
 _JS_PEER_AGENT_FRAMEWORKS = frozenset(
     {
@@ -4162,6 +4164,11 @@ _NO_SCRIPT_FACTS = _Facts(
 )
 
 
+_JS_HTTP_SERVER_RE = re.compile(
+    rb"\b(?:createServer|createSecureServer|Bun\.serve|Deno\.serve|fastify|express|Hono)\s*\(|\.\s*listen\s*\("
+)
+
+
 def _has_kept_script_facts(facts: _Facts) -> bool:
     return bool(
         facts.builds
@@ -4170,6 +4177,7 @@ def _has_kept_script_facts(facts: _Facts) -> bool:
         or facts.keys
         or facts.env
         or facts.js is not None
+        or facts.ast.has_server_or_chat_ui
     )
 
 
@@ -4291,6 +4299,7 @@ def _script_facts(
         )
         else None
     )
+    has_http_server = bool(_JS_HTTP_SERVER_RE.search(data))
     if not (
         parsed.builds
         or parsed.invokes
@@ -4298,6 +4307,7 @@ def _script_facts(
         or parsed.keys
         or env_reads
         or js_facts is not None
+        or has_http_server
     ):
         return _NO_SCRIPT_FACTS
     key_line = parsed.key_line or (parsed.builds[0][1] if parsed.builds else 0)
@@ -4318,6 +4328,7 @@ def _script_facts(
         env_reads=env_reads,
         key_line=key_line,
         js=js_facts,
+        ast=_AstSignals(has_server_or_chat_ui=has_http_server),
     )
 
 
@@ -5056,6 +5067,7 @@ class _Walk:
         self.projects = _Projects(self.top, _PROJECT_FILES, self.reader.charge)
         self.js_projects = _Projects(self.top, (_PACKAGE_FILE,), self.reader.charge)
         self.js_entries: dict[str, tuple[str, ...]] = {}
+        self.js_agent_dep_projects: set[str] = set()
         self._sdk_self_packages: dict[str, bool] = {}
         self._py_sdk_self_projects: set[str] = set()
         self._py_sdk_self_packages: dict[str, bool] = {}
@@ -5194,6 +5206,8 @@ class _Walk:
                         folder
                     ):
                         facts = replace(facts, builds=(), invokes=(), found_any=False)
+                    elif facts.ast.has_server_or_chat_ui:
+                        self._load_package_json(self.js_projects.nearest(folder) or "")
                     if _has_kept_script_facts(facts) or path in self.graphs:
                         self._keep_facts(path, facts)
                 else:
@@ -5443,6 +5457,30 @@ class _Walk:
                     + sum(_text(p) for p in entries)
                 )
                 self.js_entries[project] = entries
+            if not is_sdk:
+                try:
+                    pkg_doc = json.loads(data.decode("utf-8-sig"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    pkg_doc = None
+                if isinstance(pkg_doc, dict):
+                    dep_keys = {
+                        str(k).lower()
+                        for sec in (
+                            "dependencies",
+                            "optionalDependencies",
+                            "devDependencies",
+                        )
+                        if isinstance(pkg_doc.get(sec), dict)
+                        for k in pkg_doc[sec]
+                    }
+                    if not (dep_keys & _DOCS_SITE_DEPS) and (
+                        bool(dep_keys & _JS_AGENT_FRAMEWORK_DEPS)
+                        or any(
+                            dep.startswith(_JS_AGENT_FRAMEWORK_DEP_PREFIXES)
+                            for dep in dep_keys
+                        )
+                    ):
+                        self.js_agent_dep_projects.add(project)
         self._sdk_self_packages[project] = is_sdk
         return is_sdk
 
@@ -6461,6 +6499,44 @@ class _Walk:
                 work_signs[winner] = "agent_py"
                 coordinators.add(winner)
                 covered.update(targets)
+
+        # Free Node agent discovery: promote a package.json start/main HTTP server entry
+        # when its project declares an agent framework dependency and has no JS candidate yet.
+        represented_js_projs = {
+            project_of(path)
+            for path in work_signs
+            if not is_side(path) and path.endswith(_SCRIPT_SUFFIXES)
+        }
+        for proj, entries in sorted(self.js_entries.items()):
+            if (
+                proj in represented_js_projs
+                or proj not in self.js_agent_dep_projects
+                or self._is_js_sdk_self_folder(proj)
+            ):
+                continue
+            for entry_path in entries:
+                if (
+                    entry_path in work_signs
+                    or not entry_path.endswith(_SCRIPT_SUFFIXES)
+                    or _is_never_agent_path(entry_path)
+                    or is_side(entry_path)
+                    or is_js_test_path(entry_path)
+                ):
+                    continue
+                facts = self.facts.get(entry_path)
+                if (
+                    facts is None
+                    or facts.is_barrel_only
+                    or facts.is_browser_client_only
+                    or facts.is_react_hook_only
+                    or facts.is_mcp_server_file
+                    or not facts.ast.has_server_or_chat_ui
+                ):
+                    continue
+                work_signs[entry_path] = "agent_py"
+                coordinators.add(entry_path)
+                represented_js_projs.add(proj)
+                break
 
         nodes = sorted(work_signs)
         for node in nodes:

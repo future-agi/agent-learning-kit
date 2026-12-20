@@ -2989,3 +2989,65 @@ def test_model_error_failure_message_matches_error_kind(
     assert failure["retryable"] is retryable
     assert expected_substring in failure["message"]
     assert forbidden_substring not in failure["message"].lower()
+
+
+
+def test_free_code_walk_discovers_node_http_agent_from_package_json_without_model_step(
+    tmp_path, ai
+) -> None:
+    """A Node subfolder with package.json start script, agent dependency, and HTTP listen is found for free."""
+    source = _write(
+        tmp_path / "source",
+        {
+            "agents/social-post/package.json": json.dumps(
+                {
+                    "name": "social-post-agent",
+                    "scripts": {"start": "node server.mjs"},
+                    "dependencies": {
+                        "@future-agi/omega-runtime": "file:./omega-runtime.tgz",
+                    },
+                }
+            ),
+            "agents/social-post/server.mjs": (
+                "import http from 'node:http';\n"
+                "const server = http.createServer((_req, res) => res.end('ok'));\n"
+                "server.listen(process.env.PORT || 3000);\n"
+            ),
+        },
+    )
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 0
+    assert ai.calls == []
+    result = _read(output, "result.json")
+    entries = [row["entry"] for row in result["agents"]]
+    assert entries == ["agents/social-post/server.mjs"]
+
+
+def test_free_code_walk_does_not_promote_plain_node_web_server_without_agent_dep(
+    tmp_path, ai
+) -> None:
+    """A plain Node HTTP server with no agent framework dependency is not falsely promoted by the free walk."""
+    source = _write(
+        tmp_path / "source",
+        {
+            "web/package.json": json.dumps(
+                {
+                    "name": "plain-web-app",
+                    "scripts": {"start": "node server.mjs"},
+                    "dependencies": {"express": "^4.19.0"},
+                }
+            ),
+            "web/server.mjs": (
+                "import express from 'express';\n"
+                "const app = express();\n"
+                "app.listen(3000);\n"
+            ),
+        },
+    )
+    ai.outcome = AiOutcome("none", (), 0, True)
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 0
+    result = _read(output, "result.json")
+    assert result["agents"] == []
