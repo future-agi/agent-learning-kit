@@ -1106,8 +1106,10 @@ def python_requirements_root(source: Path, component: Path) -> Path:
     nested ``-r``/``-c`` includes) references parent or sibling paths (e.g. ``-e ../../..``,
     ``pkg @ file://../../../``, ``-r ../../common.txt``, or ``-f ../../wheels``).
 
-    Supplemental ``runtime.requirements_files`` are validated by ``select_python_requirements``
-    to stay strictly inside ``component`` without URLs or editable installs, so only
+    Supplemental ``runtime.requirements_files`` are validated by
+    ``select_python_requirements`` to stay strictly inside ``component`` (admitting
+    only clean HTTPS ``--index-url`` / ``--extra-index-url`` / ``-i`` directives,
+    never direct URL requirements or editable installs), so only
     ``component/requirements.txt`` and its include graph can require widening.
 
     Rejects absolute local paths, non-relative ``file://`` host authorities, missing nested

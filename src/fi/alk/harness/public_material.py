@@ -4,10 +4,12 @@ import base64
 import binascii
 import re
 import hashlib
+import ipaddress
 import mmap
 import os
 from pathlib import Path, PurePosixPath
 from typing import Literal, Sequence
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -155,25 +157,72 @@ def inspect_public_file(
 
 
 _NPM_SCOPED_REGISTRY_RE = re.compile(r"^@[a-z0-9][a-z0-9._~-]{0,213}:registry$")
+_NPM_AUTH_SETTING_RE = re.compile(
+    r"(?i)(?:^|[:/\s])(?:_auth|_authtoken|_password|username|password"
+    r"|email|certfile|keyfile|always-auth)\s*="
+)
+_NPM_TOKEN_RE = re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")
+_INDEX_HOST_RE = re.compile(r"^[a-z0-9.-]+$")
+_INDEX_PATH_SENSITIVE_RE = re.compile(
+    r"(?i)(?:_auth|authtoken|npm_"
+    r"|(?:^|[-_])(?:token|secret|password|passwd|apikey|bearer|credential)(?:$|[-_]))"
+)
+
+
+def _has_unsafe_index_path_segment(segment: str) -> bool:
+    if segment in (".", "..") or any(ch in segment for ch in (":", ";", "=", "%", "@")):
+        return True
+    if _INDEX_PATH_SENSITIVE_RE.search(segment):
+        return True
+    if len(segment) >= 24:
+        has_alpha = any(ch.isalpha() for ch in segment)
+        has_digit = any(ch.isdigit() for ch in segment)
+        has_mixed_case = any(ch.isupper() for ch in segment) and any(
+            ch.islower() for ch in segment
+        )
+        if (has_alpha and has_digit) or has_mixed_case or len(segment) > 48:
+            return True
+    return False
 
 
 def is_clean_https_index_url(value: str) -> bool:
-    """Return True only for a clean HTTPS index/registry URL with no credentials or env expansion."""
-    from urllib.parse import urlsplit
-
+    """Return True only for a clean public HTTPS index/registry URL."""
     raw = value.strip()
     if not raw or len(raw) > 512 or "$" in raw or any(ch.isspace() for ch in raw):
         return False
     try:
-        parsed = urlsplit(raw)
+        parsed = urlparse(raw)
+        _ = parsed.port
     except ValueError:
         return False
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
-    if parsed.query or parsed.fragment:
+    if parsed.params or parsed.query or parsed.fragment:
         return False
+    host = parsed.hostname.rstrip(".").lower()
+    if (
+        not host
+        or "." not in host
+        or ".." in host
+        or host.startswith(".")
+        or not _INDEX_HOST_RE.fullmatch(host)
+        or host == "localhost"
+        or host.endswith((".localhost", ".local", ".internal"))
+    ):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    if ";" in parsed.path:
+        return False
+    for segment in (part for part in parsed.path.split("/") if part):
+        if _has_unsafe_index_path_segment(segment):
+            return False
     return True
 
 
@@ -194,8 +243,17 @@ def is_public_npm_config(path: Path) -> bool:
     seen_age = False
     for line in text.splitlines():
         line = line.strip()
-        if not line or line.startswith(("#", ";")):
+        if not line:
             continue
+        if _NPM_TOKEN_RE.search(line):
+            return False
+        if line.startswith(("#", ";")):
+            comment_body = line.lstrip("#; \t")
+            if "=" in comment_body or _NPM_AUTH_SETTING_RE.search(comment_body):
+                return False
+            continue
+        if _NPM_AUTH_SETTING_RE.search(line):
+            return False
         key, separator, value = line.partition("=")
         key, value = key.strip(), value.strip()
         if not separator:

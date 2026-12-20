@@ -3486,7 +3486,6 @@ def test_a_start_that_succeeds_keeps_its_trace_volume(
     assert kept in created
 
 
-
 def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_auth(
     tmp_path: Path,
 ) -> None:
@@ -3495,9 +3494,10 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
     safe = tmp_path / ".npmrc"
     safe.write_text(
         "# public registry and install policy\n"
+        "; semicolon comment without settings\n"
         "legacy-peer-deps=true\n"
         "engine-strict=false\n"
-        "registry=https://registry.npmjs.org/\n"
+        "registry=HTTPS://REGISTRY.NPMJS.ORG/\n"
         "@acme:registry=https://npm.acme.example/registry/\n"
         "min-release-age=7\n",
         encoding="utf-8",
@@ -3506,9 +3506,29 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
 
     for bad_content in (
         "//npm.acme.example/registry/:_authToken=secret-token\n",
+        "_auth=dXNlcjpwYXNz\n",
+        "_password=secret\n",
+        "always-auth=true\n",
+        "registry=https://registry.npmjs.org/\n"
+        "# //npm.acme.example/registry/:_authToken=commented-token\n",
+        "registry=https://registry.npmjs.org/\n; _password=commented-secret\n",
+        "registry=https://registry.npmjs.org/\n"
+        "# npm_1234567890abcdefghij123456\n",
         "@acme:registry=https://user:pass@npm.acme.example/registry/\n",
         "@acme:registry=http://npm.acme.example/registry/\n",
         "@acme:registry=https://npm.acme.example/${NPM_TOKEN}\n",
+        "@acme:registry=https://npm.acme.example/registry;param=1\n",
+        "@acme:registry=https://npm.acme.example/registry?token=abc\n",
+        "@acme:registry=https://npm.acme.example/registry#frag\n",
+        "@acme:registry=https://npm.acme.example/token/abc/registry/\n",
+        "@acme:registry=https://npm.acme.example/AbCdEf1234567890GhIjKlMnOp/\n",
+        "@acme:registry=https://127.0.0.1/registry/\n",
+        "@acme:registry=https://[::1]/registry/\n",
+        "@acme:registry=https://localhost/registry/\n",
+        "@acme:registry=https://intranet/registry/\n",
+        "@acme:registry=https://npm.internal/registry/\n",
+        "@acme:registry=https://npm.local/registry/\n",
+        "@acme:registry=https://npm.acme.example:99999/registry/\n",
         "legacy-peer-deps=yes\n",
         "unknown-setting=true\n",
     ):
@@ -3516,7 +3536,7 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
         assert is_public_npm_config(safe) is False, bad_content
 
 
-def test_select_python_requirements_allows_clean_https_extra_index_url_and_refuses_unsafe(
+def test_select_python_requirements_allows_clean_https_index_url_and_refuses_unsafe(
     tmp_path: Path,
 ) -> None:
     from fi.alk.harness.generated_runtime import (
@@ -3526,8 +3546,9 @@ def test_select_python_requirements_allows_clean_https_extra_index_url_and_refus
 
     req = tmp_path / "requirements-extra.txt"
     req.write_text(
-        "--extra-index-url https://download.pytorch.org/whl/cpu\n"
+        "--extra-index-url HTTPS://DOWNLOAD.PYTORCH.ORG/whl/cpu\n"
         "--index-url=https://pypi.acme.example/simple\n"
+        "-i https://pypi.org/simple\n"
         "torch==2.5.1+cpu\n",
         encoding="utf-8",
     )
@@ -3537,8 +3558,21 @@ def test_select_python_requirements_allows_clean_https_extra_index_url_and_refus
 
     for bad_line in (
         "--extra-index-url http://insecure.example/simple\n",
+        "-i http://insecure.example/simple\n",
         "--extra-index-url https://user:secret@pypi.acme.example/simple\n",
         "--index-url https://pypi.acme.example/${PIP_TOKEN}\n",
+        "--extra-index-url https://pypi.acme.example/simple;foo=bar\n",
+        "--extra-index-url https://pypi.acme.example/simple?token=abc\n",
+        "--extra-index-url https://pypi.acme.example/simple#frag\n",
+        "--extra-index-url https://pypi.acme.example/token/abc/simple\n",
+        (
+            "--extra-index-url "
+            "https://pypi.acme.example/AbCdEf1234567890GhIjKlMnOp/simple\n"
+        ),
+        "--extra-index-url https://127.0.0.1/simple\n",
+        "--extra-index-url https://localhost/simple\n",
+        "--extra-index-url https://pypi.internal/simple\n",
+        "--extra-index-url https://pypi.acme.example:99999/simple\n",
         "pkg @ https://example.com/pkg-1.0.tar.gz\n",
     ):
         req.write_text(bad_line, encoding="utf-8")
