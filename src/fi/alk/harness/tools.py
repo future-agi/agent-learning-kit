@@ -15,7 +15,7 @@ import secrets
 import sys
 import textwrap
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -597,8 +597,14 @@ def _checked_against_source(
             stage_ended("tool_evidence", "prompt_copy")
             as_text: list[str] = []
             part_texts: list[str] = []
+            rule_bindings: list[dict[str, Any]] = []
             copy_problems = _copy_prompt(
-                contract, source_root, as_text=as_text, part_texts=part_texts
+                contract,
+                source_root,
+                as_text=as_text,
+                part_texts=part_texts,
+                resolve_rules=False,
+                rule_bindings=rule_bindings,
             )
             problems.extend(copy_problems)
             if contract.system_prompt_from and not copy_problems:
@@ -683,19 +689,23 @@ def _checked_against_source(
                             "unconfirmed and keeps the quote, or saves no prompt if the quote has "
                             "fewer than 16 letters"
                         )
-                if not mismatch and as_text:
-                    # The lines hold the quote: the prompt is kept as the text they hold, and so
-                    # is each part that keeps its own copy.
-                    contract.system_prompt_excerpt = as_text[0]
-                    # Text read out of Python strings is whole; a file of another kind (a yaml
-                    # key, a block) is kept as its lines, so the agent document unwraps it.
-                    contract.system_prompt_is_text = all(
-                        Path(where.path).suffix == ".py"
-                        for where in contract.system_prompt_from
-                    )
-                    for where, text in zip(contract.system_prompt_from, part_texts):
-                        if where.text:
-                            where.text = text
+                if not mismatch:
+                    _apply_rule_bindings(contract, rule_bindings)
+                    if as_text:
+                        # The lines hold the quote: the prompt is kept as the text they hold, and so
+                        # is each part that keeps its own copy.
+                        contract.system_prompt_excerpt = as_text[0]
+                        # Text read out of Python strings is whole; a file of another kind (a yaml
+                        # key, a block) is kept as its lines, so the agent document unwraps it.
+                        contract.system_prompt_is_text = all(
+                            Path(where.path).suffix == ".py"
+                            for where in contract.system_prompt_from
+                        )
+                        for where, text in zip(contract.system_prompt_from, part_texts):
+                            if where.text:
+                                where.text = text
+            elif not copy_problems and rule_bindings:
+                _apply_rule_bindings(contract, rule_bindings)
             stage_ended("prompt_copy", "model")
             # Where the model's path resolved and its file's syntax tree, so the check made again
             # below costs no lookups and no parse.
@@ -1371,13 +1381,17 @@ def _quote_matches(quote: str, contract: AgentContract, named: str) -> str | Non
 @dataclass
 class _PromptReader:
     root: Path
+    env_values: dict[str, str] | None = None
     lines_of: dict[Path, list[str]] = field(default_factory=dict)
     too_large: set[Path] = field(default_factory=set)
     found_at: dict[str, Path | None] = field(default_factory=dict)
-    # Each Python file's plain strings, walked once for all the parts it holds.
+    # Each Python file's AST, plain strings, and static bindings, walked once for all parts.
+    trees_of: dict[Path, Any] = field(default_factory=dict)
     strings_of: dict[Path, Any] = field(default_factory=dict)
+    bindings_of: dict[Path, dict[str, Any]] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
+    resolved_bytes: int = 0
 
     def copy(
         self,
@@ -1449,14 +1463,21 @@ class _PromptReader:
                 break
             parts.append(excerpt)
             if texts is not None:
-                texts.append(self._text(path, lines, where, excerpt))
+                resolved_text = self._text(path, lines, where, excerpt)
+                if resolved_text is not None:
+                    resolved_size = utf8_size(resolved_text)
+                    if self.resolved_bytes + resolved_size > _LARGEST_PROMPT_FILE:
+                        resolved_text = None
+                    else:
+                        self.resolved_bytes += resolved_size
+                texts.append(resolved_text)
         return parts, problems
 
     def _text(
         self, path: Path, lines: list[str], where: Any, excerpt: str
     ) -> str | None:
         """The part's text, or None to keep it as written."""
-        from .prompt_text import plain_strings, prompt_text, python_tree
+        from .prompt_text import module_bindings, plain_strings, prompt_text, python_tree
 
         if path.suffix != ".py":
             # A prompt file that isn't Python is text already.
@@ -1464,16 +1485,156 @@ class _PromptReader:
         try:
             if path not in self.strings_of:
                 tree = python_tree(lines)
-                self.strings_of[path] = None if tree is None else plain_strings(tree)
+                self.trees_of[path] = tree
+                if tree is None:
+                    self.strings_of[path] = None
+                    self.bindings_of[path] = {}
+                else:
+                    bindings = module_bindings(tree, env_values=self.env_values)
+                    self.bindings_of[path] = bindings
+                    self.strings_of[path] = plain_strings(tree, bindings=bindings)
             strings = self.strings_of[path]
             if strings is None:
                 return None
             return prompt_text(lines, where.start_line, where.end_line, strings)
         except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
             # Whatever reading the text fails on, the lines as written are saved, as before.
+            self.trees_of[path] = None
             self.strings_of[path] = None
+            self.bindings_of[path] = {}
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
+
+    def collect_rule_bindings(
+        self, sources: list[Any], contract: AgentContract
+    ) -> list[dict[str, Any]]:
+        """Collect per-rule static/env bindings scoped to cited Python prompt parts.
+
+        When a rule has ``rule_sources`` entries, placeholders resolve only from
+        bindings resolved unshadowed in the rule's own cited ``.py`` source file(s).
+        Rules without ``rule_sources`` entries use bindings that are unshadowed and
+        unconflicted across all cited prompt parts."""
+        if not contract.hard_constraints:
+            return []
+        from .prompt_text import (
+            cited_fstring_names,
+            module_bindings,
+            placeholder_names,
+            python_tree,
+        )
+
+        merged: dict[str, Any] = {}
+        by_path: dict[Path, dict[str, Any]] = {}
+        excluded: set[str] = set()
+        ranges_by_path: dict[Path, list[tuple[int, int]]] = {}
+        for where in sources:
+            path = self.found_at.get(where.path)
+            if path is None or path not in self.lines_of:
+                continue
+            ranges_by_path.setdefault(path, []).append(
+                (where.start_line, where.end_line)
+            )
+
+        def _exclude_text_placeholders(
+            lines: list[str], ranges: list[tuple[int, int]]
+        ) -> None:
+            for start_line, end_line in ranges:
+                excluded.update(
+                    placeholder_names("\n".join(lines[start_line - 1 : end_line]))
+                )
+
+        for path, ranges in ranges_by_path.items():
+            lines = self.lines_of[path]
+            if path.suffix != ".py":
+                _exclude_text_placeholders(lines, ranges)
+                continue
+            if path not in self.trees_of:
+                try:
+                    self.trees_of[path] = python_tree(lines)
+                except Exception:  # noqa: BLE001 - keep rules as written on parse errors
+                    self.trees_of[path] = None
+            tree = self.trees_of[path]
+            if tree is None:
+                _exclude_text_placeholders(lines, ranges)
+                continue
+            if path not in self.bindings_of:
+                try:
+                    self.bindings_of[path] = module_bindings(
+                        tree, env_values=self.env_values
+                    )
+                except Exception:  # noqa: BLE001 - keep rules as written on parse errors
+                    self.bindings_of[path] = {}
+            file_bindings = self.bindings_of[path]
+            try:
+                resolved_names, excluded_names = cited_fstring_names(
+                    tree, ranges, file_bindings
+                )
+            except Exception:  # noqa: BLE001 - keep rules as written on AST walk errors
+                _exclude_text_placeholders(lines, ranges)
+                continue
+            file_resolved = {
+                name: file_bindings[name]
+                for name in resolved_names - excluded_names
+            }
+            if file_resolved:
+                by_path[path] = file_resolved
+            excluded.update(excluded_names)
+            for name in resolved_names:
+                binding = file_bindings[name]
+                if name in merged and merged[name] != binding:
+                    excluded.add(name)
+                else:
+                    merged[name] = binding
+        for name in excluded:
+            merged.pop(name, None)
+
+        if not by_path:
+            return [{} for _ in contract.hard_constraints]
+
+        sources_by_rule: dict[str, list[str]] = {}
+        sources_by_stripped: dict[str, list[str]] = {}
+        for source in contract.rule_sources:
+            sources_by_rule.setdefault(source.rule, []).append(source.file)
+            sources_by_stripped.setdefault(source.rule.strip(), []).append(source.file)
+
+        def _resolve_rule_file(raw_file: str) -> Path | None:
+            if not raw_file:
+                return None
+            if raw_file not in self.found_at:
+                self.found_at[raw_file] = resolved_in_source(self.root, raw_file)
+            return self.found_at[raw_file]
+
+        per_rule: list[dict[str, Any]] = []
+        for rule in contract.hard_constraints:
+            if not placeholder_names(rule):
+                per_rule.append({})
+                continue
+            rule_files = sources_by_rule.get(rule) or sources_by_stripped.get(
+                rule.strip()
+            )
+            if not rule_files:
+                per_rule.append(dict(merged))
+                continue
+            file_dicts: list[dict[str, Any]] = []
+            for raw_file in rule_files:
+                path = _resolve_rule_file(raw_file)
+                if path is None or path not in by_path:
+                    file_dicts = []
+                    break
+                file_dicts.append(by_path[path])
+            if not file_dicts:
+                per_rule.append({})
+            elif len(file_dicts) == 1:
+                per_rule.append(dict(file_dicts[0]))
+            else:
+                per_rule.append(
+                    {
+                        name: binding
+                        for name, binding in file_dicts[0].items()
+                        if all(other.get(name) == binding for other in file_dicts[1:])
+                    }
+                )
+        return per_rule
 
 
 def _clear_copied_text(contract: AgentContract) -> None:
@@ -1484,11 +1645,41 @@ def _clear_copied_text(contract: AgentContract) -> None:
         where.text = ""
 
 
+def _apply_rule_bindings(
+    contract: AgentContract,
+    bindings: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> None:
+    """Resolve placeholders in ``contract.hard_constraints`` and keep ``rule_sources`` in sync."""
+    if not contract.hard_constraints or not bindings:
+        return
+    from .prompt_text import resolve_placeholders
+
+    original_rules = list(contract.hard_constraints)
+    resolved_rules = resolve_placeholders(original_rules, bindings)
+    if _redact(list(resolved_rules)) != list(resolved_rules):
+        return
+    contract.hard_constraints = resolved_rules
+    if contract.rule_sources:
+        mapping = {
+            old: new
+            for old, new in zip(original_rules, resolved_rules)
+            if old != new
+        }
+        if mapping:
+            for source in contract.rule_sources:
+                if source.rule in mapping:
+                    source.rule = mapping[source.rule]
+
+
 def _copy_prompt(
     contract: AgentContract,
     source_root: Path,
     as_text: list[str] | None = None,
     part_texts: list[str] | None = None,
+    env_values: dict[str, str] | None = None,
+    *,
+    resolve_rules: bool = True,
+    rule_bindings: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`.
@@ -1498,12 +1689,14 @@ def _copy_prompt(
     ``part_texts`` when that is given. The save checks the quote against the lines as written,
     then keeps the text, in the excerpt and in each part's own copy."""
     _clear_copied_text(contract)
-    reader = _PromptReader(source_root.resolve())
+    reader = _PromptReader(source_root.resolve(), env_values=env_values)
     texts: list[str | None] | None = None if as_text is None else []
     parts, problems = reader.copy(
         contract.system_prompt_from, "system_prompt_from", texts=texts
     )
+    copied_sources: list[Any] = []
     if parts and not problems:
+        copied_sources.extend(contract.system_prompt_from)
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
         keep_parts = len(parts) > 1 or any(
@@ -1513,8 +1706,9 @@ def _copy_prompt(
             for where, excerpt in zip(contract.system_prompt_from, parts):
                 where.text = excerpt
         # All parts or none: a prompt partly text and partly code would be neither. And none when
-        # the cleaner would change a part as written (a value masked beside its name): the lines
-        # are then kept as written, which the save masks as it does any lines, never as bare text.
+        # the cleaner would change a part as written or resolved (a value masked beside its name):
+        # the lines are then kept as written, which the save masks as it does any lines, never as
+        # bare text.
         if (
             as_text is not None
             and texts
@@ -1522,9 +1716,10 @@ def _copy_prompt(
             and _redact(list(parts)) == list(parts)
         ):
             plain = [text for text in texts if text is not None]
-            as_text.append("\n\n".join(plain))
-            if part_texts is not None:
-                part_texts.extend(plain)
+            if _redact(list(plain)) == list(plain):
+                as_text.append("\n\n".join(plain))
+                if part_texts is not None:
+                    part_texts.extend(plain)
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
@@ -1535,6 +1730,14 @@ def _copy_prompt(
         problems.extend(w_problems)
         if w_parts and not w_problems:
             worker.instructions = "\n\n".join(w_parts)
+            copied_sources.extend(worker.prompt_from)
+
+    if copied_sources and not problems and contract.hard_constraints:
+        per_rule = reader.collect_rule_bindings(copied_sources, contract)
+        if rule_bindings is not None:
+            rule_bindings.extend(per_rule)
+        if resolve_rules:
+            _apply_rule_bindings(contract, per_rule)
     return problems
 
 
