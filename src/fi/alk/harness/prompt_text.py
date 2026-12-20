@@ -31,6 +31,7 @@ _AROUND = re.compile(
 )
 _COMMENT = re.compile(r"#[^\n]*")
 _PLACEHOLDER = re.compile(r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*)\}(?!\})")
+_ANY_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # Characters that reorder how text is shown, or that show as nothing, so what a reader sees
 # isn't what the model reads: the bidi controls, the zero-width space, the word joiner and the
 # invisible operators, the byte order mark, the line and paragraph separators, the Mongolian vowel
@@ -253,8 +254,10 @@ def _scope_shadowed_names(node: ast.AST) -> frozenset[str]:
             *(a for a in (args.vararg, args.kwarg) if a is not None),
         ):
             names.add(arg.arg)
-        if not isinstance(node, ast.Lambda):
-            names.update(_bound_names_in_scope(node.body))
+        body: Sequence[ast.AST] = (
+            [node.body] if isinstance(node, ast.Lambda) else node.body
+        )
+        names.update(_bound_names_in_scope(body))
     elif isinstance(node, ast.ClassDef):
         names.update(_bound_names_in_scope(node.body))
     elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -317,18 +320,31 @@ def module_bindings(
     return resolved_bindings
 
 
+def placeholder_names(text: str) -> set[str]:
+    """Return identifier names appearing inside ``{NAME}`` placeholders in ``text``."""
+    return set(_ANY_PLACEHOLDER.findall(text))
+
+
+def _overlaps_any(
+    start: int | None, end: int | None, ranges: Sequence[tuple[int, int]]
+) -> bool:
+    if start is None:
+        return False
+    node_end = start if end is None else end
+    return any(start <= r_end and node_end >= r_start for r_start, r_end in ranges)
+
+
 def cited_fstring_names(
     tree: ast.Module,
-    start: int,
-    end: int,
+    ranges: Sequence[tuple[int, int]],
     bindings: Mapping[str, StaticBinding],
 ) -> tuple[set[str], set[str]]:
-    """Return ``(resolved, shadowed)`` binding names referenced by f-strings on lines
-    ``start``-``end`` (1-indexed)."""
-    if not bindings:
+    """Return ``(resolved, excluded)`` names referenced on cited 1-indexed line ``ranges``
+    (``(start, end)`` pairs), walking ``tree`` once."""
+    if not ranges:
         return set(), set()
     resolved: set[str] = set()
-    shadowed_names: set[str] = set()
+    excluded: set[str] = set()
     waiting: list[tuple[ast.AST, frozenset[str]]] = [(tree, frozenset())]
     while waiting:
         node, shadowed = waiting.pop()
@@ -337,32 +353,40 @@ def cited_fstring_names(
             node_end = getattr(node, "end_lineno", None)
             if node_end is None:
                 node_end = node_start
-            if (
-                node_start is not None
-                and node_end is not None
-                and node_start <= end
-                and node_end >= start
-            ):
+            if _overlaps_any(node_start, node_end, ranges):
                 for piece in node.values:
+                    if not isinstance(piece, ast.FormattedValue):
+                        continue
+                    piece_start = getattr(piece, "lineno", None)
+                    if piece_start is None:
+                        piece_start = node_start
+                    piece_end = getattr(piece, "end_lineno", None)
+                    if piece_end is None:
+                        piece_end = node_end
+                    if not _overlaps_any(piece_start, piece_end, ranges):
+                        continue
                     if (
-                        isinstance(piece, ast.FormattedValue)
-                        and piece.conversion == -1
+                        piece.conversion == -1
                         and piece.format_spec is None
                         and isinstance(piece.value, ast.Name)
                     ):
-                        piece_start = getattr(piece, "lineno", None)
-                        if piece_start is None:
-                            piece_start = node_start
-                        piece_end = getattr(piece, "end_lineno", None)
-                        if piece_end is None:
-                            piece_end = node_end
-                        if piece_start <= end and piece_end >= start:
-                            name = piece.value.id
-                            if name in bindings:
-                                if name in shadowed:
-                                    shadowed_names.add(name)
-                                else:
-                                    resolved.add(name)
+                        name = piece.value.id
+                        if name in bindings and name not in shadowed:
+                            resolved.add(name)
+                        else:
+                            excluded.add(name)
+                    else:
+                        for sub in ast.walk(piece):
+                            if isinstance(sub, ast.Name) and isinstance(
+                                sub.ctx, ast.Load
+                            ):
+                                excluded.add(sub.id)
+            continue
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            node_start = getattr(node, "lineno", None)
+            node_end = getattr(node, "end_lineno", None)
+            if _overlaps_any(node_start, node_end, ranges):
+                excluded.update(placeholder_names(node.value))
             continue
         child_shadowed = (
             shadowed | _scope_shadowed_names(node)
@@ -370,7 +394,7 @@ def cited_fstring_names(
             else shadowed
         )
         waiting.extend((child, child_shadowed) for child in ast.iter_child_nodes(node))
-    return resolved, shadowed_names
+    return resolved, excluded
 
 
 def resolve_placeholders(
@@ -380,29 +404,54 @@ def resolve_placeholders(
     if not bindings:
         return list(texts)
 
-    def _replace(match: re.Match[str]) -> str:
-        binding = bindings.get(match.group(1))
-        if binding is None:
-            return match.group(0)
-        if binding.value is not None:
-            return binding.value
-        if binding.env_var is not None:
-            return f"value set by {binding.env_var}"
-        return match.group(0)
-
     out: list[str] = []
     total_bytes = 0
     for text in texts:
-        replaced = _PLACEHOLDER.sub(_replace, text)
-        size = utf8_size(replaced)
-        if (
-            size > _MAX_RESOLVED_STRING_BYTES
-            or total_bytes + size > _MAX_TOTAL_RESOLVED_BYTES
-        ):
+        remaining = min(
+            _MAX_RESOLVED_STRING_BYTES, _MAX_TOTAL_RESOLVED_BYTES - total_bytes
+        )
+        pieces: list[str] = []
+        pos = 0
+        running_bytes = 0
+        changed = False
+        exceeded = False
+        for match in _PLACEHOLDER.finditer(text):
+            if match.start() > pos:
+                chunk = text[pos : match.start()]
+                running_bytes += utf8_size(chunk)
+                if running_bytes > remaining:
+                    exceeded = True
+                    break
+                pieces.append(chunk)
+            binding = bindings.get(match.group(1))
+            if binding is None:
+                replacement = match.group(0)
+            elif binding.value is not None:
+                replacement = binding.value
+                changed = True
+            elif binding.env_var is not None:
+                replacement = f"value set by {binding.env_var}"
+                changed = True
+            else:
+                replacement = match.group(0)
+            running_bytes += utf8_size(replacement)
+            if running_bytes > remaining:
+                exceeded = True
+                break
+            pieces.append(replacement)
+            pos = match.end()
+        if not exceeded and changed and pos < len(text):
+            tail = text[pos:]
+            running_bytes += utf8_size(tail)
+            if running_bytes > remaining:
+                exceeded = True
+            else:
+                pieces.append(tail)
+        if exceeded or not changed:
             out.append(text)
             continue
-        total_bytes += size
-        out.append(replaced)
+        total_bytes += running_bytes
+        out.append("".join(pieces))
     return out
 
 
@@ -536,7 +585,11 @@ def _plain_strings(
             continue
         if len(operands) > 1:
             # Joined with something else: its pieces are parts of a text only known at run time.
-            waiting.extend((operand, False, shadowed) for operand in reversed(operands))
+            waiting.extend(
+                (operand, False, shadowed)
+                for operand in reversed(operands)
+                if not isinstance(operand, (ast.Constant, ast.JoinedStr))
+            )
         elif not isinstance(node, ast.JoinedStr):
             # An f-string with a {} in it: its pieces are not strings of their own.
             child_shadowed = (

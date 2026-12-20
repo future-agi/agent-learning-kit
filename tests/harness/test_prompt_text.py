@@ -3,14 +3,18 @@ plain literals, and as written otherwise. Nothing in the customer's file is run.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 
+from fi.alk.harness import prompt_text as prompt_text_mod
 from fi.alk.harness.contract import AgentContract, PromptSource, RuleSource
+from fi.alk.harness.prompt_text import StaticBinding
 from fi.alk.harness.tools import _copy_prompt, contract_tools
 from fi.alk.providers.agent import build_authored_agent
 
@@ -1029,6 +1033,12 @@ def test_static_constant_and_or_fallback_resolve_placeholders(
             3,
             id="comprehension-walrus",
         ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nfn = lambda: (\n    (TEAM_SLUG := "OPS"),\n    f"Use {TEAM_SLUG}.",\n)\n',
+            4,
+            4,
+            id="lambda-walrus",
+        ),
     ],
 )
 def test_non_single_or_shadowed_bindings_stay_unresolved(
@@ -1102,7 +1112,9 @@ def test_credential_named_and_redactable_url_defaults_are_not_resolved(
     assert contract.hard_constraints == ["Never leak {API_KEY} or {ENDPOINT}."]
 
 
-def test_placeholder_expansion_cap_blocks_amplified_prompt(tmp_path) -> None:
+def test_placeholder_expansion_cap_blocks_amplified_prompt(
+    tmp_path, monkeypatch
+) -> None:
     big = "x" * 10000
     placeholders = "{BIG}" * 120
     source = f'BIG = "{big}"\nSYSTEM = f"{placeholders}"\n'
@@ -1117,18 +1129,32 @@ def test_placeholder_expansion_cap_blocks_amplified_prompt(tmp_path) -> None:
     assert as_text == []
 
     # A `+` chain of under-cap f-strings must stop at the running cap before joining.
+    # Call prompt_text.plain_strings directly so tools.py cannot mask a missing chain cap,
+    # and assert the 3rd operand is never evaluated.
     sixty = "{BIG}" * 60
     operand = f'f"{sixty}"'
     chain_source = f'BIG = "{big}"\nSYSTEM = {operand} + {operand} + {operand}\n'
-    (tmp_path / "chain.py").write_text(chain_source, encoding="utf-8", newline="")
-    chain_contract = AgentContract(
-        agent="ticket_writer",
-        system_prompt_excerpt="quoted",
-        system_prompt_from=[PromptSource(path="chain.py", start_line=2, end_line=2)],
-    )
-    chain_text: list[str] = []
-    assert _copy_prompt(chain_contract, tmp_path, as_text=chain_text) == []
-    assert chain_text == []
+    chain_lines = chain_source.split("\n")
+    chain_tree = prompt_text_mod.python_tree(chain_lines)
+    assert chain_tree is not None
+    evaluated_fstrings: list[ast.JoinedStr] = []
+    real_literal_value = prompt_text_mod._literal_value_with_flag
+
+    def spy_literal_value(
+        node: ast.expr,
+        bindings=None,
+        shadowed=frozenset(),
+        *,
+        max_bytes: int = prompt_text_mod._MAX_RESOLVED_STRING_BYTES,
+    ):
+        if isinstance(node, ast.JoinedStr):
+            evaluated_fstrings.append(node)
+        return real_literal_value(node, bindings, shadowed, max_bytes=max_bytes)
+
+    monkeypatch.setattr(prompt_text_mod, "_literal_value_with_flag", spy_literal_value)
+    strings = prompt_text_mod.plain_strings(chain_tree)
+    assert prompt_text_mod.prompt_text(chain_lines, 2, 2, strings) is None
+    assert len(evaluated_fstrings) == 2
 
     # Resolved expansion across parts exceeding 1 MiB falls back to lines as written
     # without failing the save when raw excerpts stay within 1 MiB.
@@ -1147,6 +1173,139 @@ def test_placeholder_expansion_cap_blocks_amplified_prompt(tmp_path) -> None:
     multi_text: list[str] = []
     assert _copy_prompt(multi_contract, tmp_path, as_text=multi_text) == []
     assert multi_text == []
+
+
+def test_resolve_placeholders_stops_early_when_cap_exceeded() -> None:
+    class CountingBindings(Mapping[str, StaticBinding]):
+        def __init__(self, data: dict[str, StaticBinding]) -> None:
+            self._data = data
+            self.lookups = 0
+
+        def __getitem__(self, key: str) -> StaticBinding:
+            self.lookups += 1
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    big = "x" * 100_000
+    amplified = "{BIG}" * 2000
+    bindings = CountingBindings({"BIG": StaticBinding(big, None)})
+    assert prompt_text_mod.resolve_placeholders([amplified], bindings) == [amplified]
+    assert bindings.lookups == 11
+
+    ten = "{BIG}" * 10
+    total_bindings = CountingBindings({"BIG": StaticBinding(big, None)})
+    assert prompt_text_mod.resolve_placeholders([ten, amplified], total_bindings) == [
+        big * 10,
+        amplified,
+    ]
+    assert total_bindings.lookups == 11
+
+
+def test_cross_file_rule_scope_excludes_runtime_and_non_python_placeholders(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "a.py").write_text(
+        'TEAM_SLUG = "ENG"\nA = f"Use {TEAM_SLUG}."\nA2 = f"Confirm {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "b.py").write_text(
+        'TEAM_SLUG = compute()\nB = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "c.py").write_text(
+        'OTHER = "OPS"\nTEAM_SLUG = compute()\nC = f"Use {OTHER} and {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "notes.md").write_text(
+        "Escalate to {TEAM_SLUG}.\nBe concise.\n",
+        encoding="utf-8",
+        newline="",
+    )
+
+    # 1. Runtime-only binding in a second .py file with no static bindings excludes the name.
+    raw_rule = "Escalate to {TEAM_SLUG}."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="b.py", start_line=2, end_line=2),
+        ],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="b.py", quote=raw_rule)],
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    assert contract.hard_constraints == [raw_rule]
+    assert contract.rule_sources[0].rule == raw_rule
+
+    # 2. A file with other static bindings still excludes its own unresolved f-string name.
+    mixed_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="c.py", start_line=3, end_line=3),
+        ],
+        hard_constraints=["Use {OTHER} and {TEAM_SLUG}."],
+    )
+    assert _copy_prompt(mixed_contract, tmp_path, as_text=[]) == []
+    assert mixed_contract.hard_constraints == ["Use OPS and {TEAM_SLUG}."]
+
+    # 3. A cited non-.py part excludes placeholder names it contains, but not unrelated ones.
+    md_conflict = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="notes.md", start_line=1, end_line=1),
+        ],
+        hard_constraints=[raw_rule],
+    )
+    assert _copy_prompt(md_conflict, tmp_path, as_text=[]) == []
+    assert md_conflict.hard_constraints == [raw_rule]
+
+    md_unrelated = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="notes.md", start_line=2, end_line=2),
+        ],
+        hard_constraints=["Use {TEAM_SLUG}."],
+    )
+    assert _copy_prompt(md_unrelated, tmp_path, as_text=[]) == []
+    assert md_unrelated.hard_constraints == ["Use ENG."]
+
+    # 4. Multiple cited parts in one .py file walk the file AST only once.
+    calls = 0
+    real_cited = prompt_text_mod.cited_fstring_names
+
+    def spy_cited(tree, ranges, bindings):
+        nonlocal calls
+        calls += 1
+        return real_cited(tree, ranges, bindings)
+
+    monkeypatch.setattr(prompt_text_mod, "cited_fstring_names", spy_cited)
+    multi_part_same_file = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="a.py", start_line=3, end_line=3),
+        ],
+        hard_constraints=["Use {TEAM_SLUG}."],
+    )
+    assert _copy_prompt(multi_part_same_file, tmp_path, as_text=[]) == []
+    assert multi_part_same_file.hard_constraints == ["Use ENG."]
+    assert calls == 1
 
 
 def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(

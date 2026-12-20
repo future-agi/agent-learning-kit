@@ -1505,21 +1505,45 @@ class _PromptReader:
 
     def collect_bindings(self, sources: list[Any]) -> dict[str, Any]:
         """Collect static/env bindings referenced unshadowed in cited Python prompt parts."""
-        from .prompt_text import cited_fstring_names, module_bindings, python_tree
+        from .prompt_text import (
+            cited_fstring_names,
+            module_bindings,
+            placeholder_names,
+            python_tree,
+        )
 
         merged: dict[str, Any] = {}
         excluded: set[str] = set()
+        ranges_by_path: dict[Path, list[tuple[int, int]]] = {}
         for where in sources:
             path = self.found_at.get(where.path)
-            if path is None or path.suffix != ".py" or path not in self.lines_of:
+            if path is None or path not in self.lines_of:
+                continue
+            ranges_by_path.setdefault(path, []).append(
+                (where.start_line, where.end_line)
+            )
+
+        def _exclude_text_placeholders(
+            lines: list[str], ranges: list[tuple[int, int]]
+        ) -> None:
+            for start_line, end_line in ranges:
+                excluded.update(
+                    placeholder_names("\n".join(lines[start_line - 1 : end_line]))
+                )
+
+        for path, ranges in ranges_by_path.items():
+            lines = self.lines_of[path]
+            if path.suffix != ".py":
+                _exclude_text_placeholders(lines, ranges)
                 continue
             if path not in self.trees_of:
                 try:
-                    self.trees_of[path] = python_tree(self.lines_of[path])
+                    self.trees_of[path] = python_tree(lines)
                 except Exception:  # noqa: BLE001 - keep rules as written on parse errors
                     self.trees_of[path] = None
             tree = self.trees_of[path]
             if tree is None:
+                _exclude_text_placeholders(lines, ranges)
                 continue
             if path not in self.bindings_of:
                 try:
@@ -1529,12 +1553,14 @@ class _PromptReader:
                 except Exception:  # noqa: BLE001 - keep rules as written on parse errors
                     self.bindings_of[path] = {}
             file_bindings = self.bindings_of[path]
-            if not file_bindings:
+            try:
+                resolved_names, excluded_names = cited_fstring_names(
+                    tree, ranges, file_bindings
+                )
+            except Exception:  # noqa: BLE001 - keep rules as written on AST walk errors
+                _exclude_text_placeholders(lines, ranges)
                 continue
-            resolved_names, shadowed_names = cited_fstring_names(
-                tree, where.start_line, where.end_line, file_bindings
-            )
-            excluded.update(shadowed_names)
+            excluded.update(excluded_names)
             for name in resolved_names:
                 binding = file_bindings[name]
                 if name in merged and merged[name] != binding:
