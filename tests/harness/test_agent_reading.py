@@ -3808,3 +3808,16 @@ def test_reading_call_limit_lifts_max_turns_above_default_cap(
     assert len(seen_specs) == 1
     assert seen_specs[0].call_budget == 500
     assert seen_specs[0].max_turns >= 500
+
+    # Without CALL_LIMIT_ENV, an explicit lower max_turns from open_stage is preserved.
+    seen_specs.clear()
+    monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
+    _few_turns(monkeypatch, 6)
+    asyncio.run(
+        agent_reading._reading(
+            job, source, output, started=0.0, soft_limit=60.0, wait=1.0
+        )
+    )
+    assert len(seen_specs) == 1
+    assert seen_specs[0].call_budget == agent_reading.DEFAULT_CALL_LIMIT
+    assert seen_specs[0].max_turns == 6
