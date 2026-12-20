@@ -4,6 +4,9 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
+  a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
+  modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.
 - Opt-in continuous weighted training reward (`fi.alk.harness.reward_weighting`, `fi.alk.harness.catalogue`,
   `fi.alk.harness.ors_routes`, `fi.alk.trainer`, `fi.alk.trainer_adapters.rewards`, TH-15423):
   - Added optional `weight` (1 to 5, default 1) and `role` (`progress`, `guard`, or empty) fields on `SubGoal`,

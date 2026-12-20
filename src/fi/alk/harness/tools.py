@@ -1721,6 +1721,7 @@ def contract_tools(
     provider_owned_state: bool = False,
     provider_profile: dict[str, Any] | None = None,
     declared_surface: Literal["browser", "desktop"] | None = None,
+    declared_modality: Literal["chat"] | None = None,
 ) -> Any:
     """A server exposing ``submit_contract``, writing to ``destination`` on acceptance.
 
@@ -2930,6 +2931,8 @@ def contract_tools(
                     "collateral_kinds": [],
                 }
         else:
+            if declared_modality is not None:
+                payload["modality"] = declared_modality
             claimed = modality_text(payload.get("modality"))
             if claimed and not is_browser(claimed) and claimed not in known_modalities():
                 return _problems(
