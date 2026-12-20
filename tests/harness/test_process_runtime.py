@@ -15645,3 +15645,92 @@ def test_read_job_document_unifies_missing_valid_and_malformed_job_json(
     assert _read_job_metadata(tmp_path) == {"customer_code_environment": {"FI_MARK": "1"}}
     assert _read_customer_code_environment(tmp_path) == {"FI_MARK": "1"}
     assert _read_job_secret_purposes(tmp_path) == {"OPENAI_API_KEY": "agent_runtime"}
+
+
+def test_relocate_runtime_files_rewrites_links_and_launchers_by_descriptor(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import relocate_runtime_files
+    from fi.alk.harness.user_files import copy_tree
+
+    build = tmp_path / "build"
+    scripts = build / ".venv" / "bin"
+    site = build / ".venv" / "lib" / "site-packages"
+    scripts.mkdir(parents=True)
+    site.mkdir(parents=True)
+    resolved_build = str(build.resolve())
+    (scripts / "serve").write_text(f"#!{resolved_build}/.venv/bin/python\n")
+    (scripts / "python").symlink_to("/usr/bin/python3")
+    (site / "app.pth").write_text(f"{resolved_build}/src\n")
+    (site / "__editable___app_1_finder.py").write_text(
+        f"ROOT = {resolved_build!r}\n"
+    )
+    (build / "launch").symlink_to(f"{resolved_build}/.venv/bin/serve")
+    (build / "external").symlink_to("/usr/bin/env")
+
+    runtime = tmp_path / "world-0"
+    copy_tree(build, runtime, ignore=frozenset())
+    relocate_runtime_files(build, runtime)
+
+    resolved_runtime = str(runtime.resolve())
+    assert (runtime / ".venv" / "bin" / "serve").read_text() == (
+        f"#!{resolved_runtime}/.venv/bin/python\n"
+    )
+    assert (runtime / ".venv" / "lib" / "site-packages" / "app.pth").read_text() == (
+        f"{resolved_runtime}/src\n"
+    )
+    finder_text = (
+        runtime / ".venv" / "lib" / "site-packages" / "__editable___app_1_finder.py"
+    ).read_text()
+    assert finder_text == f"ROOT = {resolved_runtime!r}\n"
+    assert os.readlink(runtime / "launch") == f"{resolved_runtime}/.venv/bin/serve"
+    assert os.readlink(runtime / "external") == "/usr/bin/env"
+    assert (scripts / "serve").read_text() == f"#!{resolved_build}/.venv/bin/python\n"
+
+
+def test_relocate_runtime_files_refuses_symlinked_root_and_skips_dir_symlinks(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import relocate_runtime_files
+
+    build = tmp_path / "build"
+    build.mkdir()
+    outside = tmp_path / "outside"
+    outside_bin = outside / "bin"
+    outside_bin.mkdir(parents=True)
+    outside_script = outside_bin / "tool"
+    original = f"#!{build.resolve()}/python\n"
+    outside_script.write_text(original)
+
+    runtime_link = tmp_path / "runtime-link"
+    runtime_link.symlink_to(outside)
+    with pytest.raises(OSError):
+        relocate_runtime_files(build, runtime_link)
+    assert outside_script.read_text() == original
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "linked_dir").symlink_to(outside)
+    relocate_runtime_files(build, runtime)
+    assert outside_script.read_text() == original
+    assert os.readlink(runtime / "linked_dir") == str(outside)
+
+
+def test_relocate_runtime_files_refuses_hard_linked_candidate_files(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.runtime_files import relocate_runtime_files
+
+    build = tmp_path / "build"
+    build.mkdir()
+    outside_target = tmp_path / "outside_launcher"
+    original = f"#!{build.resolve()}/python\n"
+    outside_target.write_text(original)
+
+    runtime = tmp_path / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    os.link(outside_target, runtime / "bin" / "serve")
+
+    with pytest.raises(OSError):
+        relocate_runtime_files(build, runtime)
+    assert outside_target.read_text() == original
