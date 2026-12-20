@@ -9111,7 +9111,6 @@ def test_turn_ending_persisted_and_replays_assistant_message_after_emit_failure(
     assert "final_text" not in emitted[1][1]["payload"]
 
 
-
 def test_merge_usage_combines_prior_and_retry_spend() -> None:
     from fi.alk.harness.hosted_chat_entrypoint import _merge_usage
 
@@ -9144,7 +9143,7 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
     from fi.alk.harness import hosted_chat_entrypoint as hce
     from fi.alk.harness import spend
 
-    session = hce.HostedChatSession.__new__(hce.HostedChatSession)
+    session = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
     session.workspace = tmp_path
     session._turn_message_id = "msg-retry-1"
     session._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
@@ -9174,7 +9173,7 @@ def test_retried_turn_reports_cumulative_usage_across_restart(
     assert (tmp_path / hce._TURN_SPEND).is_file()
 
     # Restart: fresh session starts with an empty spend ledger and loads prior spend.
-    restarted = hce.HostedChatSession.__new__(hce.HostedChatSession)
+    restarted = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
     restarted.workspace = tmp_path
     restarted._turn_message_id = "msg-retry-1"
     restarted._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}

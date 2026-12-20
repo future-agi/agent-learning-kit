@@ -3999,7 +3999,9 @@ class HostedChatRuntime:
         from . import spend
 
         self._turn_prior_usage = (
-            self._read_turn_spend().get(message_id) if state == "started" else None
+            self._read_turn_spend().get(message_id)
+            if state in {"started", "retried"}
+            else None
         )
         self._turn_spent = spend.snapshot()
         await self.client.emit(
