@@ -802,6 +802,7 @@ _JS_AGENT_FRAMEWORK_DEP_PREFIXES = (
     "@openai/agents",
     "@google/adk",
     "@livekit/",
+    "@future-agi/omega-runtime/",
 )
 _JS_PEER_AGENT_FRAMEWORKS = frozenset(
     {
