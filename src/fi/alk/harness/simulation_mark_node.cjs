@@ -26,16 +26,20 @@
  * started outside every window is never given a call: it keeps one the exporter named itself
  * only when that is a call the hook saw.
  *
- * Every other request is untouched. Nothing runs without the ingest key and the collector
- * endpoint, or while the sandbox measures the agent itself (`FI_SIMULATION_INSTRUMENT`): that
- * endpoint is then the customer's own. As in the Python hook, the ingest key stays under its own
- * names: the process's FI_* variables are never read, set or changed, so an SDK that reads
- * FI_API_KEY finds only the customer's own key, or none. A failure of this hook never fails the
- * request: the body goes out as the caller wrote it, except that a request to our collector never
- * carries the customer's key, and one fixed line goes to stderr.
+ * Every other request is untouched. When `FI_SIMULATION_INSTRUMENT=traceai` and
+ * `FI_SIMULATION_TRACES_ENDPOINT` are set, the hook runs in measurement mode instead: it
+ * enables supported traceAI CommonJS SDK instrumentors on a private provider (leaving the
+ * customer's own tracing and global OpenTelemetry provider untouched) and marks calls partial
+ * on uncovered SDKs or uninstrumented model-host requests. Without `FI_SIMULATION_INSTRUMENT`,
+ * nothing runs without the ingest key and collector endpoint. As in the Python hook, the ingest
+ * key stays under its own names: the process's FI_* variables are never read, set or changed,
+ * so an SDK that reads FI_API_KEY finds only the customer's own key, or none. A failure of this
+ * hook never fails the request: the body goes out as the caller wrote it, except that a request
+ * to our collector never carries the customer's key, and one fixed line goes to stderr.
  */
 
 const { AsyncLocalStorage } = require("node:async_hooks");
+const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -74,10 +78,18 @@ const FLUSH_MS = 2000;
 const WATCH_MS = 250;
 
 const SDK_INSTRUMENTORS = {
-  openai: ["@traceai/openai", "OpenAIInstrumentor"],
-  "@anthropic-ai/sdk": ["@traceai/anthropic", "AnthropicInstrumentor"],
+  openai: ["@traceai/openai", ["OpenAIInstrumentation", "OpenAIInstrumentor"]],
+  "@anthropic-ai/sdk": [
+    "@traceai/anthropic",
+    ["AnthropicInstrumentation", "AnthropicInstrumentor"],
+  ],
 };
-const SDK_SCOPES = new Set(Object.values(SDK_INSTRUMENTORS).map(([name]) => name));
+const SDK_SCOPES = new Set([
+  "@traceai/fi-instrumentation-openai",
+  "@traceai/fi-instrumentation-anthropic",
+  "@traceai/openai",
+  "@traceai/anthropic",
+]);
 const UNSEEN_SDKS = new Set([
   "@google/generative-ai",
   "@google/genai",
@@ -129,7 +141,6 @@ const MEASURE_KEPT_PREFIXES = [
   "llm.cost.",
 ];
 const HIDDEN_CONTENT = Object.freeze({
-  hideLlmInvocationParameters: true,
   hideInputs: true,
   hideOutputs: true,
   hideInputMessages: true,
@@ -577,6 +588,59 @@ function installMeasure(env) {
     ]);
   }
 
+  let activeSdkSpans = 0;
+
+  const SYNC_FLUSH_SCRIPT = [
+    "const fs=require('node:fs'),http=require('node:http'),https=require('node:https');",
+    "const cfg=JSON.parse(fs.readFileSync(0,'utf8'));",
+    "const u=new URL(cfg.url);",
+    "const b=Buffer.from(cfg.body,'utf8');",
+    "const t=u.protocol==='https:'?https:http;",
+    "const r=t.request(u,{method:'POST',headers:cfg.headers,timeout:cfg.timeout},(res)=>{res.resume();});",
+    "r.on('error',()=>{});r.on('timeout',()=>{r.destroy();});r.end(b);",
+  ].join("");
+
+  function flushSync() {
+    if (pendingByScope.size === 0) return;
+    const scopeSpans = [];
+    for (const [scopeName, spans] of pendingByScope.entries()) {
+      scopeSpans.push({ scope: { name: scopeName }, spans });
+    }
+    pendingByScope.clear();
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    const payload = JSON.stringify({
+      resourceSpans: [
+        {
+          resource: { attributes: resourceAttrs },
+          scopeSpans,
+        },
+      ],
+    });
+    const headers = {
+      "content-type": "application/json",
+      "content-length": String(Buffer.byteLength(payload, "utf8")),
+      [AUTH_HEADERS[0]]: apiKey,
+      [AUTH_HEADERS[1]]: secretKey,
+    };
+    try {
+      childProcess.spawnSync(process.execPath, ["-e", SYNC_FLUSH_SCRIPT], {
+        input: JSON.stringify({
+          url: endpointUrl.toString(),
+          body: payload,
+          headers,
+          timeout: FLUSH_MS,
+        }),
+        timeout: FLUSH_MS + 1000,
+        env: { ...process.env, NODE_OPTIONS: "" },
+      });
+    } catch (_) {
+      // Best-effort exit flush.
+    }
+  }
+
   const privateProvider = {
     getTracer(scopeName) {
       const name = String(scopeName || MEASURE_SCOPE);
@@ -593,6 +657,7 @@ function installMeasure(env) {
           let statusCode = 0;
           let ended = false;
           let resolvedName = String(spanName || "span");
+          if (isSdk) activeSdkSpans += 1;
           const span = {
             spanContext() {
               return { traceId, spanId, traceFlags: 1 };
@@ -631,12 +696,16 @@ function installMeasure(env) {
             end() {
               if (ended) return;
               ended = true;
+              if (isSdk && activeSdkSpans > 0) activeSdkSpans -= 1;
               if (state.partial) attrs[STATE_KEY] = PARTIAL;
               enqueueSpan(name, {
                 traceId,
                 spanId,
                 name: resolvedName,
-                kind: (options && typeof options.kind === "number" ? options.kind : 1),
+                kind:
+                  options && typeof options.kind === "number"
+                    ? options.kind + 1
+                    : 1,
                 startTimeUnixNano,
                 endTimeUnixNano: nowUnixNanoString(),
                 attributes: sanitizeMeasureAttributes(attrs),
@@ -722,7 +791,7 @@ function installMeasure(env) {
   function instrumentSdk(sdkName, exported, parent) {
     if (attemptedSdks.has(sdkName)) return;
     attemptedSdks.add(sdkName);
-    const [instPkg, className] = SDK_INSTRUMENTORS[sdkName];
+    const [instPkg, classNames] = SDK_INSTRUMENTORS[sdkName];
     let instMod;
     try {
       instMod = originalLoad.call(nodeModule, instPkg, parent, false);
@@ -731,7 +800,9 @@ function installMeasure(env) {
       markPartial();
       return;
     }
-    const InstClass = instMod && instMod[className];
+    const InstClass =
+      instMod &&
+      classNames.map((n) => instMod[n]).find((ctor) => typeof ctor === "function");
     if (typeof InstClass !== "function") {
       write(`unmeasured ${sdkName}, its instrumentor is not installed`);
       markPartial();
@@ -783,6 +854,55 @@ function installMeasure(env) {
     yieldToProcess(InstClass, sdkName, inst);
   }
 
+  function patchUndici(exported) {
+    if (!exported || typeof exported !== "object") return;
+    for (const fnName of ["request", "fetch"]) {
+      const orig = exported[fnName];
+      if (typeof orig !== "function" || orig[MEASURE_PATCHED]) continue;
+      const wrapped = function undiciRequest(input, ...rest) {
+        try {
+          const url = new URL(
+            typeof input === "string" || input instanceof URL
+              ? String(input)
+              : input && input.url
+                ? String(input.url)
+                : "",
+          );
+          checkWireTarget(url.hostname, url.pathname);
+        } catch (_) {
+          // Malformed or relative URL is handled by undici itself.
+        }
+        return orig.call(this, input, ...rest);
+      };
+      wrapped[MEASURE_PATCHED] = true;
+      exported[fnName] = wrapped;
+    }
+    const Client = exported.Client;
+    if (Client && Client.prototype && typeof Client.prototype.request === "function") {
+      const origClientReq = Client.prototype.request;
+      if (!origClientReq[MEASURE_PATCHED]) {
+        const wrappedClientReq = function clientRequest(opts, ...rest) {
+          try {
+            const origin = this && (this[Symbol.for("undici.client.origin")] || this.origin);
+            const path = opts && opts.path ? String(opts.path) : "/";
+            if (origin) {
+              const url = new URL(String(origin));
+              checkWireTarget(url.hostname, path);
+            } else if (opts && opts.origin) {
+              const url = new URL(String(opts.origin));
+              checkWireTarget(url.hostname, path);
+            }
+          } catch (_) {
+            // Leave caller's request untouched.
+          }
+          return origClientReq.call(this, opts, ...rest);
+        };
+        wrappedClientReq[MEASURE_PATCHED] = true;
+        Client.prototype.request = wrappedClientReq;
+      }
+    }
+  }
+
   // --- Module._load hook for SDK instrumentors and unseen SDKs -----------------------------
 
   const originalLoad = nodeModule._load;
@@ -790,13 +910,20 @@ function installMeasure(env) {
     const wrappedLoad = function _load(request, parent, isMain) {
       const exported = originalLoad.call(this, request, parent, isMain);
       try {
-        const pkg = packageNameOf(request);
-        if (pkg && Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, pkg)) {
-          instrumentSdk(pkg, exported, parent);
-        } else if (pkg && UNSEEN_SDKS.has(pkg) && !flaggedUnseenSdks.has(pkg)) {
-          flaggedUnseenSdks.add(pkg);
-          write(`unmeasured ${pkg}, no instrumentor covers it`);
-          markPartial();
+        if (
+          typeof request === "string" &&
+          Object.prototype.hasOwnProperty.call(SDK_INSTRUMENTORS, request)
+        ) {
+          instrumentSdk(request, exported, parent);
+        } else {
+          const pkg = packageNameOf(request);
+          if (pkg === "undici") {
+            patchUndici(exported);
+          } else if (pkg && UNSEEN_SDKS.has(pkg) && !flaggedUnseenSdks.has(pkg)) {
+            flaggedUnseenSdks.add(pkg);
+            write(`unmeasured ${pkg}, no instrumentor covers it`);
+            markPartial();
+          }
         }
       } catch (_) {
         write("failed");
@@ -807,7 +934,7 @@ function installMeasure(env) {
     nodeModule._load = wrappedLoad;
   }
 
-  // --- Wire check: fetch, http.request, https.request --------------------------------------
+  // --- Wire check: fetch, http.request, https.request, undici ------------------------------
 
   function checkWireTarget(host, path) {
     try {
@@ -816,7 +943,7 @@ function installMeasure(env) {
       if (
         isModelHost(h, extraModelHosts) &&
         !(h === exportHost && p === exportPath) &&
-        !(sdkSpanDepth.getStore() > 0)
+        !(sdkSpanDepth.getStore() > 0 || activeSdkSpans > 0)
       ) {
         markPartial();
       }
@@ -876,6 +1003,12 @@ function installMeasure(env) {
   process.on("beforeExit", () => {
     if (pendingByScope.size > 0) {
       flush();
+    }
+  });
+
+  process.on("exit", () => {
+    if (pendingByScope.size > 0) {
+      flushSync();
     }
   });
 

@@ -170,11 +170,22 @@ def _attr_map(attributes: list[dict]) -> dict[str, object]:
 
 def _write_fake_openai_and_traceai(node_modules: Path) -> None:
     openai_dir = node_modules / "openai"
-    openai_dir.mkdir(parents=True)
+    (openai_dir / "shims").mkdir(parents=True)
     (openai_dir / "package.json").write_text('{"name":"openai","main":"index.js"}')
+    (openai_dir / "shims" / "node.js").write_text(
+        "module.exports = { runtime: 'node' };\n", encoding="utf-8"
+    )
     (openai_dir / "index.js").write_text(
         "class OpenAI {\n"
-        "  async complete() { return { model: 'gpt-4o-mini', usage: { in: 12, out: 8 } }; }\n"
+        "  constructor(opts) { this.baseURL = opts && opts.baseURL; }\n"
+        "  async complete() {\n"
+        "    if (this.baseURL) {\n"
+        "      await fetch(this.baseURL + '/v1/chat/completions', {\n"
+        "        method: 'POST', body: '{}'\n"
+        "      });\n"
+        "    }\n"
+        "    return { model: 'gpt-4o-mini', usage: { in: 12, out: 8 } };\n"
+        "  }\n"
         "}\n"
         "module.exports = { OpenAI };\n",
         encoding="utf-8",
@@ -185,7 +196,7 @@ def _write_fake_openai_and_traceai(node_modules: Path) -> None:
         '{"name":"@traceai/openai","main":"index.js"}'
     )
     (inst_dir / "index.js").write_text(
-        "class OpenAIInstrumentor {\n"
+        "class OpenAIInstrumentation {\n"
         "  constructor(opts) { this.opts = opts; this.enabled = false; this.provider = null; }\n"
         "  setTracerProvider(provider) { this.provider = provider; }\n"
         "  enable() { this.enabled = true; }\n"
@@ -198,26 +209,29 @@ def _write_fake_openai_and_traceai(node_modules: Path) -> None:
         "    this._cls = mod.OpenAI;\n"
         "    this._orig = mod.OpenAI.prototype.complete;\n"
         "    const self = this;\n"
-        "    mod.OpenAI.prototype.complete = function (...args) {\n"
-        "      const tracer = self.provider.getTracer('@traceai/openai');\n"
-        "      return tracer.startActiveSpan('openai.chat', (span) => {\n"
-        "        span.setAttributes({\n"
-        "          'llm.model_name': 'gpt-4o-mini',\n"
-        "          'gen_ai.usage.input_tokens': 12,\n"
-        "          'gen_ai.usage.output_tokens': 8,\n"
-        "          'fi.span.kind': 'LLM',\n"
-        "          'input.value': 'secret prompt',\n"
-        "          'output.value': 'secret reply',\n"
-        "          'llm.tools': '[{\"name\":\"secret_tool\"}]',\n"
-        "        });\n"
-        "        span.addEvent('exception', { 'exception.message': 'secret error' });\n"
-        "        span.setStatus({ code: 2, message: 'secret failure text' });\n"
-        "        return self._orig.apply(this, args).finally(() => span.end());\n"
+        "    mod.OpenAI.prototype.complete = async function (...args) {\n"
+        "      const tracer = self.provider.getTracer('@traceai/fi-instrumentation-openai');\n"
+        "      const span = tracer.startSpan('openai.chat', { kind: 2 });\n"
+        "      span.setAttributes({\n"
+        "        'llm.model_name': 'gpt-4o-mini',\n"
+        "        'gen_ai.usage.input_tokens': 12,\n"
+        "        'gen_ai.usage.output_tokens': 8,\n"
+        "        'fi.span.kind': 'LLM',\n"
+        "        'input.value': 'secret prompt',\n"
+        "        'output.value': 'secret reply',\n"
+        "        'llm.tools': '[{\"name\":\"secret_tool\"}]',\n"
         "      });\n"
+        "      span.addEvent('exception', { 'exception.message': 'secret error' });\n"
+        "      span.setStatus({ code: 2, message: 'secret failure text' });\n"
+        "      try {\n"
+        "        return await self._orig.apply(this, args);\n"
+        "      } finally {\n"
+        "        span.end();\n"
+        "      }\n"
         "    };\n"
         "  }\n"
         "}\n"
-        "module.exports = { OpenAIInstrumentor };\n",
+        "module.exports = { OpenAIInstrumentation };\n",
         encoding="utf-8",
     )
 
@@ -232,11 +246,18 @@ def test_node_measure_untraced_agent_exports_only_model_tokens_timing_and_call_i
     call_file = tmp_path / "simulation_call_execution_id"
     call_file.write_text("call-untraced-1\n1\n", encoding="utf-8")
     server, received = _start_json_collector()
+    model_server, _model_received = _start_json_collector()
     try:
         port = server.server_address[1]
+        model_port = model_server.server_address[1]
+        # Require a subpath first to verify instrumentation waits for main 'openai' entry.
         script = (
+            "require('openai/shims/node');\n"
             "const { OpenAI } = require('openai');\n"
-            "(async () => { await new OpenAI().complete(); })();\n"
+            "(async () => {\n"
+            f"  await new OpenAI({{ baseURL: 'http://127.0.0.1:{model_port}' }}).complete();\n"
+            "  process.exit(0);\n"
+            "})();\n"
         )
         result = subprocess.run(
             [_NODE, "-e", script],
@@ -249,6 +270,7 @@ def test_node_measure_untraced_agent_exports_only_model_tokens_timing_and_call_i
                 "FI_SIMULATION_TRACES_ENDPOINT": f"http://127.0.0.1:{port}/v1/traces",
                 "FI_SIMULATION_INGEST_API_KEY": "ingest-key",
                 "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret",
+                "FI_SIMULATION_MODEL_HOSTS": "127.0.0.1",
                 "OTEL_RESOURCE_ATTRIBUTES": (
                     "service.name=customer-secret-svc,"
                     "project_name=fi-sim-hidden,"
@@ -273,6 +295,7 @@ def test_node_measure_untraced_agent_exports_only_model_tokens_timing_and_call_i
         spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
         assert len(spans) == 1
         span = spans[0]
+        assert span["kind"] == 3
         attrs = _attr_map(span["attributes"])
         assert attrs["llm.model_name"] == "gpt-4o-mini"
         assert attrs["gen_ai.usage.input_tokens"] == 12
@@ -288,6 +311,8 @@ def test_node_measure_untraced_agent_exports_only_model_tokens_timing_and_call_i
     finally:
         server.shutdown()
         server.server_close()
+        model_server.shutdown()
+        model_server.server_close()
 
 
 def test_node_measure_self_traced_agent_keeps_own_tracing_and_yields(
@@ -306,9 +331,9 @@ def test_node_measure_self_traced_agent_keeps_own_tracing_and_yields(
         c_port = customer_server.server_address[1]
         script = (
             "const { OpenAI } = require('openai');\n"
-            "const { OpenAIInstrumentor } = require('@traceai/openai');\n"
+            "const { OpenAIInstrumentation } = require('@traceai/openai');\n"
             "(async () => {\n"
-            "  const own = new OpenAIInstrumentor();\n"
+            "  const own = new OpenAIInstrumentation();\n"
             "  own.enable();\n"
             "  await new OpenAI().complete();\n"
             f"  await fetch('http://127.0.0.1:{c_port}/v1/traces', {{\n"
@@ -366,6 +391,12 @@ def test_node_measure_uncovered_sdk_and_raw_model_host_mark_call_partial(
     genai_dir.mkdir(parents=True)
     (genai_dir / "package.json").write_text('{"name":"@google/genai","main":"index.js"}')
     (genai_dir / "index.js").write_text("module.exports = { GoogleGenAI: class {} };\n")
+    undici_dir = node_modules / "undici"
+    undici_dir.mkdir(parents=True)
+    (undici_dir / "package.json").write_text('{"name":"undici","main":"index.js"}')
+    (undici_dir / "index.js").write_text(
+        "module.exports = { request: async () => ({ statusCode: 200 }) };\n"
+    )
 
     for label, call_id, script, extra_env in [
         (
@@ -378,6 +409,13 @@ def test_node_measure_uncovered_sdk_and_raw_model_host_mark_call_partial(
             "raw_fetch",
             "call-raw-fetch-1",
             "",
+            {"FI_SIMULATION_MODEL_HOSTS": "127.0.0.1"},
+        ),
+        (
+            "undici_request",
+            "call-undici-1",
+            "const u = require('undici');\n"
+            "u.request('http://127.0.0.1:9999/v1/chat/completions');\n",
             {"FI_SIMULATION_MODEL_HOSTS": "127.0.0.1"},
         ),
     ]:
