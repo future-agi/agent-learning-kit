@@ -5391,6 +5391,137 @@ def _postgres_probe_credentials(
     return creds.username, creds.password, f"w{world_index}"
 
 
+_SCHEMA_PERMISSION_DENIED_RE = re.compile(
+    r"permission denied for schema\b"
+    r"|permission denied to create temporary tables\b"
+    r"|permission denied to create extension\b"
+    r"|must be owner of (?:table|index|sequence|view|materialized view|type)\b",
+    re.IGNORECASE,
+)
+_SQLSTATE_42501_RE = re.compile(
+    r"\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
+    r"|\bpgcode\s*[:=]\s*['\"]?42501['\"]?",
+    re.IGNORECASE,
+)
+_SCHEMA_DDL_CONTEXT_RE = re.compile(
+    r"\b(?:create\s+(?:temp(?:orary)?\s+)?table|alter\s+table|drop\s+table"
+    r"|truncate\b|create\s+(?:unique\s+)?index|create\s+schema|create_all\b)",
+    re.IGNORECASE,
+)
+
+
+def _bundle_has_world_postgres(manifest: EnvironmentBundleV2) -> bool:
+    capabilities = getattr(manifest, "capabilities", None) or {}
+    if any(
+        getattr(cap, "protocol", None) is CapabilityProtocol.POSTGRES
+        for cap in capabilities.values()
+    ):
+        return True
+    processes = getattr(manifest, "processes", None) or ()
+    return any(
+        isinstance(proc, ManagedProcess) and proc.engine is ManagedEngine.POSTGRES
+        for proc in processes
+    )
+
+
+def _handle_captured_output(handle: Any) -> str:
+    if handle is None:
+        return ""
+    target = handle.handle if isinstance(handle, SpawnedWorldProcess) else handle
+    fn = getattr(target, "captured_output", None)
+    if not callable(fn):
+        return ""
+    output = fn()
+    return output if isinstance(output, str) else ""
+
+
+def _output_since_offset(
+    handle: Any, entry: int | tuple[Any, int] | None = None
+) -> str:
+    output = _handle_captured_output(handle)
+    if entry is None:
+        return output
+    target = handle.handle if isinstance(handle, SpawnedWorldProcess) else handle
+    if isinstance(entry, tuple):
+        expected_handle, offset = entry
+        if expected_handle is not target:
+            return output
+    else:
+        offset = entry
+    return output[offset:] if offset > 0 else output
+
+
+def _is_world_db_schema_change_error(output: str) -> bool:
+    if not output:
+        return False
+    tail = output[-4096:]
+    if _SCHEMA_PERMISSION_DENIED_RE.search(tail):
+        return True
+    return any(
+        _SQLSTATE_42501_RE.search(line) and _SCHEMA_DDL_CONTEXT_RE.search(line)
+        for line in tail.splitlines()
+    )
+
+
+def _is_world_db_schema_change_failure(
+    manifest: EnvironmentBundleV2,
+    process: Any,
+    handle: Any,
+    *,
+    output_offset: int | tuple[Any, int] | None = None,
+) -> bool:
+    if not (
+        isinstance(process, SourceProcess) and process.source_origin != "bundle"
+    ):
+        return False
+    if not _bundle_has_world_postgres(manifest):
+        return False
+    return _is_world_db_schema_change_error(
+        _output_since_offset(handle, output_offset)
+    )
+
+
+def _schema_change_cause_from_handles(
+    manifest: EnvironmentBundleV2,
+    handles: Mapping[str, Any] | None,
+    *,
+    preferred_service: str | None = None,
+    control_handle: Any = None,
+    exited_only: bool = False,
+    include_other_exited: bool = True,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
+) -> FailureCause | None:
+    if not _bundle_has_world_postgres(manifest):
+        return None
+    processes_by_name = {
+        proc.name: proc
+        for proc in (getattr(manifest, "processes", None) or ())
+        if isinstance(proc, SourceProcess) and proc.source_origin != "bundle"
+    }
+    if not processes_by_name:
+        return None
+    candidates: list[str] = []
+    if preferred_service and preferred_service in processes_by_name:
+        candidates.append(preferred_service)
+    if include_other_exited:
+        for name in processes_by_name:
+            if name not in candidates:
+                candidates.append(name)
+    for name in candidates:
+        handle = (handles or {}).get(name)
+        if handle is None and name == preferred_service:
+            handle = control_handle
+        if handle is None:
+            continue
+        is_preferred = name == preferred_service
+        if (exited_only or not is_preferred) and not _control_handle_exited(handle):
+            continue
+        output = _output_since_offset(handle, (output_offsets or {}).get(name))
+        if _is_world_db_schema_change_error(output):
+            return FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    return None
+
+
 def wait_for_dependency(
     manifest: EnvironmentBundleV2,
     dependency_name: str,
@@ -5400,6 +5531,7 @@ def wait_for_dependency(
     spawned: SpawnedWorldProcess,
     credentials: dict[str, EngineCredentials] | None = None,
     prober: CapabilityProber = default_capability_prober,
+    output_offset: int | tuple[Any, int] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -5473,6 +5605,12 @@ def wait_for_dependency(
                 # A dead process cannot become ready. Returning ``False`` here used to make
                 # validation wait the full (typically 180-second) probe deadline on every repair
                 # attempt, hiding an immediately actionable target-process crash.
+                schema_change = _is_world_db_schema_change_failure(
+                    manifest,
+                    dependency,
+                    spawned.handle,
+                    output_offset=output_offset,
+                )
                 raise ProcessRuntimeError(
                     "depends_on",
                     "spawn_failed",
@@ -5480,16 +5618,82 @@ def wait_for_dependency(
                     f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                     process=dependency_name,
                     domain=(
-                        FailureDomain.AGENT
-                        if is_repository_source
-                        else FailureDomain.INFRASTRUCTURE
+                        FailureDomain.ENVIRONMENT
+                        if schema_change
+                        else (
+                            FailureDomain.AGENT
+                            if is_repository_source
+                            else FailureDomain.INFRASTRUCTURE
+                        )
                     ),
                     cause=(
-                        FailureCause.AGENT_EXITED_BEFORE_READY
-                        if is_agent and is_repository_source
-                        else None
+                        FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                        if schema_change
+                        else (
+                            FailureCause.AGENT_EXITED_BEFORE_READY
+                            if is_agent and is_repository_source
+                            else None
+                        )
                     ),
                     reason=(
+                        None
+                        if schema_change
+                        else (
+                            (
+                                FailureReason(
+                                    code=ReasonCode.AGENT_CRASHED_ON_START,
+                                    owner=RepairOwner.AGENT,
+                                )
+                                if is_agent
+                                else FailureReason(
+                                    code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                    owner=RepairOwner.SOURCE,
+                                )
+                            )
+                            if is_repository_source
+                            else None
+                        )
+                    ),
+                )
+            return False
+
+        combined_timeout = max(probe.timeout_seconds for probe in probes)
+
+        def _probe_timeout_error() -> ProcessRuntimeError:
+            exited_source = is_repository_source and _handle_exited(spawned.handle)
+            schema_change = _is_world_db_schema_change_failure(
+                manifest,
+                dependency,
+                spawned.handle,
+                output_offset=output_offset,
+            )
+            return ProcessRuntimeError(
+                "depends_on",
+                "depends_on_timeout",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
+                process=dependency_name,
+                domain=(
+                    FailureDomain.ENVIRONMENT
+                    if schema_change
+                    else (
+                        FailureDomain.AGENT
+                        if exited_source
+                        else FailureDomain.INFRASTRUCTURE
+                    )
+                ),
+                cause=(
+                    FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                    if schema_change
+                    else (
+                        FailureCause.AGENT_NOT_READY_IN_TIME
+                        if is_agent and is_repository_source
+                        else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                    )
+                ),
+                reason=(
+                    None
+                    if schema_change
+                    else (
                         (
                             FailureReason(
                                 code=ReasonCode.AGENT_CRASHED_ON_START,
@@ -5501,47 +5705,11 @@ def wait_for_dependency(
                                 owner=RepairOwner.SOURCE,
                             )
                         )
-                        if is_repository_source
-                        else None
-                    ),
-                )
-            return False
-
-        combined_timeout = max(probe.timeout_seconds for probe in probes)
-
-        def _probe_timeout_error() -> ProcessRuntimeError:
-            exited_source = is_repository_source and _handle_exited(spawned.handle)
-            return ProcessRuntimeError(
-                "depends_on",
-                "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
-                process=dependency_name,
-                domain=(
-                    FailureDomain.AGENT
-                    if exited_source
-                    else FailureDomain.INFRASTRUCTURE
-                ),
-                cause=(
-                    FailureCause.AGENT_NOT_READY_IN_TIME
-                    if is_agent and is_repository_source
-                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-                ),
-                reason=(
-                    (
-                        FailureReason(
-                            code=ReasonCode.AGENT_CRASHED_ON_START,
-                            owner=RepairOwner.AGENT,
-                        )
-                        if is_agent
+                        if exited_source
                         else FailureReason(
-                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                            owner=RepairOwner.SOURCE,
+                            code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                            owner=RepairOwner.INFRASTRUCTURE,
                         )
-                    )
-                    if exited_source
-                    else FailureReason(
-                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
-                        owner=RepairOwner.INFRASTRUCTURE,
                     )
                 ),
             )
@@ -5584,6 +5752,12 @@ def wait_for_dependency(
             # A dependency that has already died can never pass its check; waiting out the
             # full timeout only hides the crash. Surface its own output instead: this is the
             # customer's process (`SourceProcess`), so the fault is theirs to read, not infra.
+            schema_change = _is_world_db_schema_change_failure(
+                manifest,
+                dependency,
+                spawned.handle,
+                output_offset=output_offset,
+            )
             raise ProcessRuntimeError(
                 "depends_on",
                 "spawn_failed",
@@ -5591,16 +5765,78 @@ def wait_for_dependency(
                 f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                 process=dependency_name,
                 domain=(
-                    FailureDomain.AGENT
-                    if is_repository_source
-                    else FailureDomain.INFRASTRUCTURE
+                    FailureDomain.ENVIRONMENT
+                    if schema_change
+                    else (
+                        FailureDomain.AGENT
+                        if is_repository_source
+                        else FailureDomain.INFRASTRUCTURE
+                    )
                 ),
                 cause=(
-                    FailureCause.AGENT_EXITED_BEFORE_READY
-                    if is_agent and is_repository_source
-                    else None
+                    FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                    if schema_change
+                    else (
+                        FailureCause.AGENT_EXITED_BEFORE_READY
+                        if is_agent and is_repository_source
+                        else None
+                    )
                 ),
                 reason=(
+                    None
+                    if schema_change
+                    else (
+                        (
+                            FailureReason(
+                                code=ReasonCode.AGENT_CRASHED_ON_START,
+                                owner=RepairOwner.AGENT,
+                            )
+                            if is_agent
+                            else FailureReason(
+                                code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                owner=RepairOwner.SOURCE,
+                            )
+                        )
+                        if is_repository_source
+                        else None
+                    )
+                ),
+            )
+        return False
+
+    def _started_check_timeout_error() -> ProcessRuntimeError:
+        exited = is_repository_source and _handle_exited(spawned.handle)
+        schema_change = _is_world_db_schema_change_failure(
+            manifest,
+            dependency,
+            spawned.handle,
+            output_offset=output_offset,
+        )
+        return ProcessRuntimeError(
+            "depends_on",
+            "depends_on_timeout",
+            f"{dependency_name}: started_check did not pass within "
+            f"{started_check.timeout_seconds}s{given}"
+            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
+            process=dependency_name,
+            domain=(
+                FailureDomain.ENVIRONMENT
+                if schema_change
+                else (FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE)
+            ),
+            cause=(
+                FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+                if schema_change
+                else (
+                    FailureCause.AGENT_NOT_READY_IN_TIME
+                    if is_agent and is_repository_source
+                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                )
+            ),
+            reason=(
+                None
+                if schema_change
+                else (
                     (
                         FailureReason(
                             code=ReasonCode.AGENT_CRASHED_ON_START,
@@ -5612,43 +5848,11 @@ def wait_for_dependency(
                             owner=RepairOwner.SOURCE,
                         )
                     )
-                    if is_repository_source
-                    else None
-                ),
-            )
-        return False
-
-    def _started_check_timeout_error() -> ProcessRuntimeError:
-        exited = is_repository_source and _handle_exited(spawned.handle)
-        return ProcessRuntimeError(
-            "depends_on",
-            "depends_on_timeout",
-            f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s{given}"
-            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
-            process=dependency_name,
-            domain=FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE,
-            cause=(
-                FailureCause.AGENT_NOT_READY_IN_TIME
-                if is_agent and is_repository_source
-                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-            ),
-            reason=(
-                (
-                    FailureReason(
-                        code=ReasonCode.AGENT_CRASHED_ON_START,
-                        owner=RepairOwner.AGENT,
-                    )
-                    if is_agent
+                    if exited
                     else FailureReason(
-                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                        owner=RepairOwner.SOURCE,
+                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                        owner=RepairOwner.INFRASTRUCTURE,
                     )
-                )
-                if exited
-                else FailureReason(
-                    code=ReasonCode.DEPENDS_ON_TIMEOUT,
-                    owner=RepairOwner.INFRASTRUCTURE,
                 )
             ),
         )
@@ -7463,6 +7667,7 @@ def spawn_world(
     shared_handles: dict[str, SpawnedWorldProcess] | None = None,
     preserve_site_key: bool = False,
     keep_surface_alive: bool = False,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
 ) -> WorldSpawnResult:
     """Spawns every process for ONE world in dependency order, waiting for each dependency and
     every spawned source process's own readiness/started check (§2b). The latter matters for a
@@ -7530,6 +7735,7 @@ def spawn_world(
                     spawned=handles[dependency_name],
                     credentials=context.credentials,
                     prober=context.prober,
+                    output_offset=(output_offsets or {}).get(dependency_name),
                 )
             if isinstance(process, ManagedProcess):
                 data_dir = managed_engine_data_dir(
@@ -8055,6 +8261,8 @@ def _poll_runtime_health(
     *,
     prober: CapabilityProber,
     control_handle: Any = None,
+    handles: Mapping[str, Any] | None = None,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -8090,9 +8298,30 @@ def _poll_runtime_health(
         if failed is None:
             runtime.unhealthy_cause = None
             return True
+        capability = manifest.capabilities.get(failed.capability)
+        preferred = capability.service if capability is not None else None
+        exited_schema_cause = _schema_change_cause_from_handles(
+            manifest,
+            handles,
+            preferred_service=preferred,
+            control_handle=control_handle,
+            exited_only=True,
+            output_offsets=output_offsets,
+        )
+        if exited_schema_cause is not None:
+            runtime.unhealthy_cause = exited_schema_cause
+            return False
         if clock() >= deadline:
-            capability = manifest.capabilities.get(failed.capability)
-            if capability is not None and failed.capability in runtime.endpoints:
+            schema_cause = _schema_change_cause_from_handles(
+                manifest,
+                handles,
+                preferred_service=preferred,
+                control_handle=control_handle,
+                output_offsets=output_offsets,
+            )
+            if schema_cause is not None:
+                runtime.unhealthy_cause = schema_cause
+            elif capability is not None and failed.capability in runtime.endpoints:
                 runtime.unhealthy_cause = (
                     FailureCause.AGENT_NOT_READY_IN_TIME
                     if capability.service == manifest.runtime.control_service
@@ -8100,7 +8329,19 @@ def _poll_runtime_health(
                 )
             return False
         sleep(interval)
-    runtime.unhealthy_cause = FailureCause.AGENT_EXITED_BEFORE_READY
+    schema_cause = _schema_change_cause_from_handles(
+        manifest,
+        handles,
+        preferred_service=manifest.runtime.control_service,
+        control_handle=control_handle,
+        include_other_exited=False,
+        output_offsets=output_offsets,
+    )
+    runtime.unhealthy_cause = (
+        schema_cause
+        if schema_cause is not None
+        else FailureCause.AGENT_EXITED_BEFORE_READY
+    )
     return False
 
 
@@ -10658,6 +10899,10 @@ def _clone_or_reset_world(
             agent_process_names
             or manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
         ):
+            kept_offsets = {
+                name: (h.handle, len(_handle_captured_output(h)))
+                for name, h in kept_handles.items()
+            }
             return spawn_world(
                 manifest,
                 world_index=world_index,
@@ -10665,6 +10910,7 @@ def _clone_or_reset_world(
                 shared_handles=kept_handles,
                 preserve_site_key=True,
                 keep_surface_alive=True,
+                output_offsets=kept_offsets,
             )
         return WorldSpawnResult(
             handles=kept_handles,
@@ -12563,6 +12809,7 @@ class ProcessRuntimeProvider:
                     runtime,
                     prober=context.prober,
                     control_handle=self._control_handle_for(world_index),
+                    handles=self._world_handles.get(world_index),
                 )
                 runtime.state = (
                     RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
@@ -13703,6 +13950,17 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
+        kept_offsets: dict[str, tuple[Any, int]] | None = (
+            {
+                name: (
+                    h.handle if isinstance(h, SpawnedWorldProcess) else h,
+                    len(_handle_captured_output(h)),
+                )
+                for name, h in (self._world_handles.get(world_index) or {}).items()
+            }
+            if keep_processes
+            else None
+        )
         existing_proxy = self._context.egress_proxies.get(world_index)
         if existing_proxy is not None:
             existing_proxy.clear_blocked()
@@ -13798,6 +14056,8 @@ class ProcessRuntimeProvider:
             current,
             prober=self._context.prober,
             control_handle=self._control_handle_for(world_index),
+            handles=self._world_handles.get(world_index),
+            output_offsets=kept_offsets,
         )
         # READY is set last, once the world names its provider clone (when the bundle
         # declares one): a raise on the way leaves it UNHEALTHY, never READY.

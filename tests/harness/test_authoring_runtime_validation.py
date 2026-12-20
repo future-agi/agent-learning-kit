@@ -2707,6 +2707,35 @@ def test_chat_probe_fails_fast_when_full_restart_leaves_runtime_unhealthy(
     ]
 
 
+def test_certify_reset_unhealthy_propagates_schema_change_cause(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness.job import FailureCause
+    from fi.alk.harness.process_runtime import RuntimeState
+
+    def on_reset(rt, *args, keep_processes=False, **kwargs):
+        rt.state = RuntimeState.UNHEALTHY
+        rt.unhealthy_cause = FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    async def unexpected_probe(**kwargs):
+        raise AssertionError("probe should not run when restarted runtime is unhealthy")
+
+    with pytest.raises(
+        RuntimeValidationError, match="s0: agent did not become healthy after restart"
+    ) as exc_info:
+        _validate_chat_with_stubs(
+            tmp_path,
+            monkeypatch,
+            scenarios=_chat_scenarios(requires_tool_evidence=False),
+            workflow_probe=unexpected_probe,
+            ingress_probe=unexpected_probe,
+            uncovered_tools=unexpected_probe,
+            on_reset=on_reset,
+        )
+
+    assert exc_info.value.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+
 @pytest.mark.parametrize(
     ("project", "reads"),
     [
