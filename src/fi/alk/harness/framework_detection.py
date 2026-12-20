@@ -2145,15 +2145,25 @@ def folder_findings(
 def _apply_supercedes(candidates: set[str]) -> set[str]:
     remaining = set(candidates)
     for winner in list(candidates):
-        dropped = _SUPERCEDES.get(winner)
+        norm = winner.removeprefix("other:")
+        dropped = _SUPERCEDES.get(winner) or _SUPERCEDES.get(norm)
         if dropped:
-            remaining -= dropped - {winner}
+            remaining = {
+                cand
+                for cand in remaining
+                if cand == winner
+                or (
+                    cand not in dropped
+                    and cand.removeprefix("other:") not in dropped
+                )
+            }
     return remaining if remaining else set(candidates)
 
 
 def _specificity_rank(fw: str) -> int:
+    norm = fw.removeprefix("other:")
     try:
-        return _SPECIFICITY_ORDER.index(fw)
+        return _SPECIFICITY_ORDER.index(norm)
     except ValueError:
         return len(_SPECIFICITY_ORDER)
 
@@ -2374,7 +2384,11 @@ def detect_framework_rich(
     def _is_helper_rel(rel_path: str) -> bool:
         return any(part.lower() in _helper_dirs for part in rel_path.split("/")[:-1])
 
-    build_findings = [f for f in found.findings if f.strength in ("builds", "invokes")]
+    build_findings = [
+        f
+        for f in (*found.findings, *found.js_findings)
+        if f.strength in ("builds", "invokes")
+    ]
     non_helper_builds = [f for f in build_findings if not _is_helper_rel(f.file)]
     active_findings = non_helper_builds if non_helper_builds else build_findings
 
