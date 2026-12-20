@@ -1077,11 +1077,11 @@ def test_omega_runtime_framework_and_define_tool_detection() -> None:
     parsed = js_scan.scan_js_file(src.encode())
     assert ("omega", 7) in parsed.builds
     assert parsed.tools == (
-        "get_item",
-        "submit_drafts",
         "get_drafts",
-        "skip_item",
+        "get_item",
         "recall",
+        "skip_item",
+        "submit_drafts",
     )
     fw_hits = js_scan.scan_js_framework(src.encode())
     assert ("omega", "builds") in fw_hits
