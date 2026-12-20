@@ -1190,11 +1190,19 @@ def test_omega_runtime_ts_ast_and_end_to_end_walk_and_framework_detection(
     )
     (agent_dir / "server.mjs").write_text(server_src, encoding="utf-8")
 
-    # 1. Strict-static TS AST detects other:omega builds & tools
+    # 1. Strict-static TS AST registers other:omega (and parses when tree-sitter is installed)
+    assert any(
+        fw == "other:omega"
+        and "@future-agi/omega-runtime" in pkgs
+        and "agent" in builders
+        and "defineTool" in invokers
+        for fw, pkgs, builders, invokers in ts_ast._TS_FRAMEWORK_BUILDERS
+    )
     ts_res = ts_ast.analyze_ts_file(server_src.encode(), "agents/social-post/server.mjs")
-    assert any(fw == "other:omega" for fw, _ in ts_res.builds)
-    folder_fws = ts_ast.scan_ts_folder_frameworks(agent_dir)
-    assert "other:omega" in folder_fws
+    if ts_res.parsed_ok:
+        assert any(fw == "other:omega" for fw, _ in ts_res.builds)
+        folder_fws = ts_ast.scan_ts_folder_frameworks(agent_dir)
+        assert "other:omega" in folder_fws
 
     # 2. End-to-end walk_repo finds the Omega agent and counts all 5 tools
     walk = scan_walk.walk_repo(tmp_path, deadline=time.monotonic() + 30.0)
@@ -1204,8 +1212,9 @@ def test_omega_runtime_ts_ast_and_end_to_end_walk_and_framework_detection(
 
     # 3. detect_framework_rich resolves omega superseding langchain
     rich = framework_detection.detect_framework_rich(agent_dir, repo_root=tmp_path)
-    assert rich.primary_framework in ("omega", "other")
-    assert rich.label == "omega" or rich.primary_framework == "omega"
+    assert rich["framework"] == "omega" or rich["framework_label"] == "omega"
+    assert rich["legacy"]["name"] == "other"
+    assert rich["legacy"]["label"] == "omega"
     assert "langchain" in framework_detection._DOMINATES["omega"]
     assert "omega" in framework_detection._SPECIFICITY_ORDER
     assert framework_detection._FRAMEWORK_PACKAGES["omega"] == (
