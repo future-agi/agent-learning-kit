@@ -15652,8 +15652,8 @@ def test_read_job_document_unifies_missing_valid_and_malformed_job_json(
     [
         "psycopg.errors.InsufficientPrivilege: permission denied for schema public\n",
         "ERROR:  permission denied for schema public (CREATE TABLE IF NOT EXISTS)\n",
-        "pg error: must be owner of table orders (SQLSTATE 42501)\n",
-        "psycopg error: pgcode='42501' on CREATE TABLE\n",
+        "pg error: CREATE TABLE IF NOT EXISTS items (SQLSTATE 42501)\n",
+        "psycopg error: pgcode='42501' on ALTER TABLE orders ADD COLUMN x INT\n",
     ],
 )
 def test_tools_api_exit_with_schema_change_error_sets_environment_cause(
@@ -15719,7 +15719,9 @@ def test_started_check_exit_and_timeout_classify_schema_change_error() -> None:
     manifest = _manifest(_with_started_check)
     plan = pr.plan_ports(manifest, instances=1)
 
-    exited_handle = FakeHandle("ERROR: SQLSTATE 42501 permission denied\n")
+    exited_handle = FakeHandle(
+        "ERROR: SQLSTATE 42501 on CREATE TABLE IF NOT EXISTS items\n"
+    )
     exited_handle.terminated = True
     spawned_exit = pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0)
     with pytest.raises(pr.ProcessRuntimeError) as exit_exc:
@@ -15812,12 +15814,46 @@ def test_poll_runtime_health_schema_error_scoping_and_reset_offsets() -> None:
         prober=lambda **kwargs: False,
         control_handle=live_agent,
         handles={"tools-api": kept_tools, "agent": live_agent},
-        output_offsets={"tools-api": len(stale_line)},
+        output_offsets={"tools-api": (kept_tools, len(stale_line))},
         clock=lambda: ticks["t"],
         sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
     )
     assert healthy_reset is False
     assert runtime.unhealthy_cause is FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+
+    # A respawned handle with a new (truncated) log ignores the old handle's offset.
+    respawned_tools = FakeHandle("ERROR: permission denied for schema public\n")
+    respawned_tools.terminated = True
+    healthy_respawn = pr._poll_runtime_health(
+        manifest,
+        runtime,
+        prober=lambda **kwargs: False,
+        control_handle=live_agent,
+        handles={"tools-api": respawned_tools, "agent": live_agent},
+        output_offsets={"tools-api": (kept_tools, len(stale_line) + 100)},
+        clock=lambda: 0.0,
+        sleep=lambda _: None,
+    )
+    assert healthy_respawn is False
+    assert runtime.unhealthy_cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+
+    # wait_for_dependency also honors the since-reset offset on kept handles.
+    plan = pr.plan_ports(manifest, instances=1)
+    spawned_kept = pr.SpawnedWorldProcess("tools-api", kept_tools, 15001, 0)
+    dep_ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as dep_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=spawned_kept,
+            prober=lambda **kwargs: False,
+            output_offset=(kept_tools, len(stale_line)),
+            clock=lambda: dep_ticks["t"],
+            sleep=lambda s: dep_ticks.__setitem__("t", dep_ticks["t"] + s),
+        )
+    assert dep_exc.value.cause is FailureCause.DEPENDENCY_NOT_READY_IN_TIME
 
 
 @pytest.mark.parametrize(
@@ -15826,7 +15862,8 @@ def test_poll_runtime_health_schema_error_scoping_and_reset_offsets() -> None:
         "Error: order 42501 not found\n",
         "FATAL: [worker pid 42501] crashed\n",
         "Server failed binding to port 42501\n",
-        "ERROR: permission denied for table orders\n",
+        "ERROR: permission denied for table orders (SQLSTATE 42501)\n",
+        "ERROR: must be owner of table orders (SQLSTATE 42501)\n",
         "error: { code: '42501' }\n",
     ],
 )

@@ -5391,10 +5391,19 @@ def _postgres_probe_credentials(
     return creds.username, creds.password, f"w{world_index}"
 
 
-_SCHEMA_CHANGE_PERMISSION_RE = re.compile(
+_SCHEMA_PERMISSION_DENIED_RE = re.compile(
     r"permission denied for schema\b"
-    r"|\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
+    r"|permission denied to create temporary tables\b",
+    re.IGNORECASE,
+)
+_SQLSTATE_42501_RE = re.compile(
+    r"\bsqlstate\s*[\[:(=]?\s*['\"]?42501['\"]?"
     r"|\bpgcode\s*[:=]\s*['\"]?42501['\"]?",
+    re.IGNORECASE,
+)
+_SCHEMA_DDL_CONTEXT_RE = re.compile(
+    r"\b(?:create\s+(?:temp(?:orary)?\s+)?table|alter\s+table|drop\s+table"
+    r"|truncate\b|create\s+(?:unique\s+)?index|create\s+schema|create_all\b)",
     re.IGNORECASE,
 )
 
@@ -5424,17 +5433,39 @@ def _handle_captured_output(handle: Any) -> str:
     return output if isinstance(output, str) else ""
 
 
+def _output_since_offset(
+    handle: Any, entry: int | tuple[Any, int] | None = None
+) -> str:
+    output = _handle_captured_output(handle)
+    if entry is None:
+        return output
+    target = handle.handle if isinstance(handle, SpawnedWorldProcess) else handle
+    if isinstance(entry, tuple):
+        expected_handle, offset = entry
+        if expected_handle is not target:
+            return output
+    else:
+        offset = entry
+    return output[offset:] if offset > 0 else output
+
+
 def _is_world_db_schema_change_error(output: str) -> bool:
     if not output:
         return False
     tail = output[-4096:]
-    return bool(_SCHEMA_CHANGE_PERMISSION_RE.search(tail))
+    if _SCHEMA_PERMISSION_DENIED_RE.search(tail):
+        return True
+    return bool(
+        _SQLSTATE_42501_RE.search(tail) and _SCHEMA_DDL_CONTEXT_RE.search(tail)
+    )
 
 
 def _is_world_db_schema_change_failure(
     manifest: EnvironmentBundleV2,
     process: Any,
     handle: Any,
+    *,
+    output_offset: int | tuple[Any, int] | None = None,
 ) -> bool:
     if not (
         isinstance(process, SourceProcess) and process.source_origin != "bundle"
@@ -5442,7 +5473,9 @@ def _is_world_db_schema_change_failure(
         return False
     if not _bundle_has_world_postgres(manifest):
         return False
-    return _is_world_db_schema_change_error(_handle_captured_output(handle))
+    return _is_world_db_schema_change_error(
+        _output_since_offset(handle, output_offset)
+    )
 
 
 def _schema_change_cause_from_handles(
@@ -5453,7 +5486,7 @@ def _schema_change_cause_from_handles(
     control_handle: Any = None,
     exited_only: bool = False,
     include_other_exited: bool = True,
-    output_offsets: Mapping[str, int] | None = None,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
 ) -> FailureCause | None:
     if not _bundle_has_world_postgres(manifest):
         return None
@@ -5480,10 +5513,7 @@ def _schema_change_cause_from_handles(
         is_preferred = name == preferred_service
         if (exited_only or not is_preferred) and not _control_handle_exited(handle):
             continue
-        offset = (output_offsets or {}).get(name, 0)
-        output = _handle_captured_output(handle)
-        if offset > 0:
-            output = output[offset:]
+        output = _output_since_offset(handle, (output_offsets or {}).get(name))
         if _is_world_db_schema_change_error(output):
             return FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
     return None
@@ -5498,6 +5528,7 @@ def wait_for_dependency(
     spawned: SpawnedWorldProcess,
     credentials: dict[str, EngineCredentials] | None = None,
     prober: CapabilityProber = default_capability_prober,
+    output_offset: int | tuple[Any, int] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -5572,7 +5603,10 @@ def wait_for_dependency(
                 # validation wait the full (typically 180-second) probe deadline on every repair
                 # attempt, hiding an immediately actionable target-process crash.
                 schema_change = _is_world_db_schema_change_failure(
-                    manifest, dependency, spawned.handle
+                    manifest,
+                    dependency,
+                    spawned.handle,
+                    output_offset=output_offset,
                 )
                 raise ProcessRuntimeError(
                     "depends_on",
@@ -5625,7 +5659,10 @@ def wait_for_dependency(
         def _probe_timeout_error() -> ProcessRuntimeError:
             exited_source = is_repository_source and _handle_exited(spawned.handle)
             schema_change = _is_world_db_schema_change_failure(
-                manifest, dependency, spawned.handle
+                manifest,
+                dependency,
+                spawned.handle,
+                output_offset=output_offset,
             )
             return ProcessRuntimeError(
                 "depends_on",
@@ -5713,7 +5750,10 @@ def wait_for_dependency(
             # full timeout only hides the crash. Surface its own output instead: this is the
             # customer's process (`SourceProcess`), so the fault is theirs to read, not infra.
             schema_change = _is_world_db_schema_change_failure(
-                manifest, dependency, spawned.handle
+                manifest,
+                dependency,
+                spawned.handle,
+                output_offset=output_offset,
             )
             raise ProcessRuntimeError(
                 "depends_on",
@@ -5764,7 +5804,10 @@ def wait_for_dependency(
     def _started_check_timeout_error() -> ProcessRuntimeError:
         exited = is_repository_source and _handle_exited(spawned.handle)
         schema_change = _is_world_db_schema_change_failure(
-            manifest, dependency, spawned.handle
+            manifest,
+            dependency,
+            spawned.handle,
+            output_offset=output_offset,
         )
         return ProcessRuntimeError(
             "depends_on",
@@ -7621,6 +7664,7 @@ def spawn_world(
     shared_handles: dict[str, SpawnedWorldProcess] | None = None,
     preserve_site_key: bool = False,
     keep_surface_alive: bool = False,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
 ) -> WorldSpawnResult:
     """Spawns every process for ONE world in dependency order, waiting for each dependency and
     every spawned source process's own readiness/started check (§2b). The latter matters for a
@@ -7688,6 +7732,7 @@ def spawn_world(
                     spawned=handles[dependency_name],
                     credentials=context.credentials,
                     prober=context.prober,
+                    output_offset=(output_offsets or {}).get(dependency_name),
                 )
             if isinstance(process, ManagedProcess):
                 data_dir = managed_engine_data_dir(
@@ -8214,7 +8259,7 @@ def _poll_runtime_health(
     prober: CapabilityProber,
     control_handle: Any = None,
     handles: Mapping[str, Any] | None = None,
-    output_offsets: Mapping[str, int] | None = None,
+    output_offsets: Mapping[str, int | tuple[Any, int]] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -10851,6 +10896,10 @@ def _clone_or_reset_world(
             agent_process_names
             or manifest.metadata.get("packaging") == REMOTE_CUA_PACKAGING
         ):
+            kept_offsets = {
+                name: (h.handle, len(_handle_captured_output(h)))
+                for name, h in kept_handles.items()
+            }
             return spawn_world(
                 manifest,
                 world_index=world_index,
@@ -10858,6 +10907,7 @@ def _clone_or_reset_world(
                 shared_handles=kept_handles,
                 preserve_site_key=True,
                 keep_surface_alive=True,
+                output_offsets=kept_offsets,
             )
         return WorldSpawnResult(
             handles=kept_handles,
@@ -13897,9 +13947,12 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
-        kept_offsets = (
+        kept_offsets: dict[str, tuple[Any, int]] | None = (
             {
-                name: len(_handle_captured_output(h))
+                name: (
+                    h.handle if isinstance(h, SpawnedWorldProcess) else h,
+                    len(_handle_captured_output(h)),
+                )
                 for name, h in (self._world_handles.get(world_index) or {}).items()
             }
             if keep_processes
