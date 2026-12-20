@@ -3185,7 +3185,10 @@ def scan_js_file(
                                         work=work,
                                     ):
                                         add_fallback_tool(tname)
-                                elif tokens[k + 2][:2] == ("OP", "{"):
+                                elif (
+                                    pkg_root == "@future-agi/omega-runtime"
+                                    and tokens[k + 2][:2] == ("OP", "{")
+                                ):
                                     t_end = _clamp_unmatched(
                                         k + 2,
                                         _skip_balanced(
@@ -3196,7 +3199,14 @@ def scan_js_file(
                                     tk_i = k + 3
                                     t_depth = 1
                                     expect_key = True
+                                    t_steps = 0
                                     while tk_i < t_end and t_depth > 0:
+                                        t_steps += 1
+                                        if (
+                                            work is not None
+                                            and t_steps % _WORK_CHUNK == 0
+                                        ):
+                                            work.charge(_WORK_CHUNK)
                                         ttk, ttv, _ = tokens[tk_i]
                                         if ttk == "OP":
                                             if ttv in ("(", "[", "{", "${"):
@@ -3215,7 +3225,7 @@ def scan_js_file(
                                                 t_depth -= 1
                                             elif t_depth == 1 and ttv == ",":
                                                 expect_key = True
-                                            elif t_depth == 1 and ttv == ":":
+                                            elif t_depth == 1 and ttv in (":", "..."):
                                                 expect_key = False
                                         elif (
                                             t_depth == 1
@@ -3231,6 +3241,8 @@ def scan_js_file(
                                             add_fallback_tool(ttv)
                                             expect_key = False
                                         tk_i += 1
+                                    if work is not None and t_steps % _WORK_CHUNK:
+                                        work.charge(t_steps % _WORK_CHUNK)
                         k += 1
                     if work is not None and ra_steps % _WORK_CHUNK:
                         work.charge(ra_steps % _WORK_CHUNK)

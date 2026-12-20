@@ -1313,6 +1313,7 @@ _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
         "other",
         "llama_index",
     ),
+    (("@future-agi/omega-runtime",), "other", "omega"),
     (("langchain", "@langchain/core"), "langchain", None),
     (("@voltagent/core",), "other", "voltagent"),
     (
@@ -1324,7 +1325,6 @@ _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
         "other",
         "pi_agent_core",
     ),
-    (("@future-agi/omega-runtime",), "other", "omega"),
     (("ai",), "other", "vercel_ai"),
 )
 

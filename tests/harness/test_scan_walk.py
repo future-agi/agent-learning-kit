@@ -6618,8 +6618,13 @@ def test_try_constructor_with_assign_none_fallback_is_optional(tmp_path: Path) -
             'import { Agent } from "@voltagent/core";\nexport const agent = new Agent({ name: "helper" });\n',
             {"voltagent", "other:voltagent"},
         ),
+        (
+            "@future-agi/omega-runtime",
+            'import { agent } from "@future-agi/omega-runtime";\nexport const bot = agent({ tools: [] });\n',
+            {"omega", "other:omega"},
+        ),
     ],
-    ids=["langchain", "google_adk", "voltagent_core"],
+    ids=["langchain", "google_adk", "voltagent_core", "omega_runtime"],
 )
 def test_js_agent_packages_with_dist_main_are_not_blocked_as_library(
     tmp_path: Path, pkg: str, code: str, expected_builds: set[str]
