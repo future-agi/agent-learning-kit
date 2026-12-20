@@ -17427,3 +17427,104 @@ def test_declared_python_with_requirements_files_and_root_go_mod_is_not_refused(
         output=tmp_path / "bundle",
     )
     assert any(process.name == "agent" for process in manifest.processes)
+def test_resolve_environment_plan_uses_compose_build_dockerfile_and_default(tmp_path: Path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "wrong.py").write_text("print('wrong')\n")
+    (sub / "custom_agent.py").write_text("print('custom')\n")
+    (sub / "requirements.txt").write_text("fastapi==0.115.0\n")
+    (sub / "Dockerfile").write_text(
+        'FROM python:3.12\nCMD ["python", "wrong.py"]\n'
+    )
+    (sub / "Dockerfile.agent").write_text(
+        'FROM python:3.12\nCMD ["python", "custom_agent.py"]\n'
+    )
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ./sub\n"
+        "      dockerfile: Dockerfile.agent\n"
+    )
+
+    plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_interface_kind="http",
+        contract_modality="chat",
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert any("custom_agent.py" in token for token in control.run_command)
+
+    compose.write_text("services:\n  agent:\n    build: ./sub\n")
+    default_plan = resolve_environment_plan(
+        tmp_path,
+        _job(connector="auto"),
+        contract_interface_kind="http",
+        contract_modality="chat",
+    )
+    default_ctrl = next(
+        p for p in default_plan.processes if p.name == default_plan.control_service
+    )
+    assert any("wrong.py" in token for token in default_ctrl.run_command)
+
+
+def test_resolve_environment_plan_rejects_escaping_or_missing_compose_dockerfile(
+    tmp_path: Path,
+):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "agent.py").write_text("print('ok')\n")
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ./sub\n"
+        "      dockerfile: ../../outside/Dockerfile\n"
+    )
+
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        resolve_environment_plan(
+            tmp_path,
+            _job(connector="auto"),
+            contract_interface_kind="http",
+            contract_modality="chat",
+        )
+
+    compose.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    build:\n"
+        "      context: ./sub\n"
+        "      dockerfile: Dockerfile.missing\n"
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_not_found"):
+        resolve_environment_plan(
+            tmp_path,
+            _job(connector="auto"),
+            contract_interface_kind="http",
+            contract_modality="chat",
+        )
+
+
+def test_dockerfile_readers_refuse_symlink(tmp_path: Path):
+    from fi.alk.harness import bundle_author_v2 as author
+
+    outside = tmp_path / "outside.dockerfile"
+    outside.write_text('FROM python:3.11\nCMD ["python", "secret.py"]\n')
+    service_dir = tmp_path / "service"
+    service_dir.mkdir()
+    (service_dir / "Dockerfile").symlink_to(outside)
+
+    assert (
+        author._read_regular_dockerfile(service_dir / "Dockerfile", root=service_dir)
+        is None
+    )
+    assert author._parse_dockerfile_spec(service_dir).command is None
+    assert _docker_python(service_dir) == "python3.12"
+    with pytest.raises(BundleAuthorError, match="dockerfile_symlink_unsupported"):
+        author._resolve_service_dockerfile(
+            service_dir, "Dockerfile", source_root=tmp_path
+        )
