@@ -1226,6 +1226,8 @@ class FailureCause(str, Enum):
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
     EGRESS_BLOCKED = "egress_blocked"
+    # A source process tried to change the world database schema at start-up.
+    SERVICE_SCHEMA_CHANGE_REFUSED = "service_schema_change_refused"
     TOOL_NOT_BOUND = "tool_not_bound"
 
 

@@ -3317,6 +3317,7 @@ async def validate_once(
                             raise RuntimeValidationError(
                                 "runtime",
                                 detail,
+                                cause=getattr(against, "unhealthy_cause", None),
                                 diagnostics=(
                                     HarnessDiagnostic.create(
                                         stage=HarnessStage.BUILDING_ENVIRONMENT,
