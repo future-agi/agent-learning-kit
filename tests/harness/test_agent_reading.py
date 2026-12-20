@@ -3760,11 +3760,15 @@ def test_reading_call_limit_lifts_max_turns_above_default_cap(
     assert fake.created[0].call_budget == 500
     assert fake.created[0].max_turns >= 500
 
-    # Without CALL_LIMIT_ENV, an explicit lower max_turns from open_stage is preserved.
-    fake2 = model(_submits(CHAT))
+
+def test_reading_without_call_limit_env_preserves_explicit_lower_max_turns(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
     monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
     _few_turns(monkeypatch, 6)
     assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
-    assert len(fake2.created) == 1
-    assert fake2.created[0].call_budget == agent_reading.DEFAULT_CALL_LIMIT
-    assert fake2.created[0].max_turns == 6
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == agent_reading.DEFAULT_CALL_LIMIT
+    assert fake.created[0].max_turns == 6
