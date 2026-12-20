@@ -5473,8 +5473,13 @@ class _Walk:
                         if isinstance(pkg_doc.get(sec), dict)
                         for k in pkg_doc[sec]
                     }
+                    agent_fw_deps = _JS_AGENT_FRAMEWORK_DEPS - {
+                        "@anthropic-ai/sdk",
+                        "@google/genai",
+                        "@google/generative-ai",
+                    }
                     if not (dep_keys & _DOCS_SITE_DEPS) and (
-                        bool(dep_keys & _JS_AGENT_FRAMEWORK_DEPS)
+                        bool(dep_keys & agent_fw_deps)
                         or any(
                             dep.startswith(_JS_AGENT_FRAMEWORK_DEP_PREFIXES)
                             for dep in dep_keys
