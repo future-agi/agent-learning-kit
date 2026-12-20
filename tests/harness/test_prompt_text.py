@@ -13,7 +13,12 @@ from pathlib import Path
 import pytest
 
 from fi.alk.harness import prompt_text as prompt_text_mod
-from fi.alk.harness.contract import AgentContract, PromptSource, RuleSource
+from fi.alk.harness.contract import (
+    AgentContract,
+    DeclaredWorker,
+    PromptSource,
+    RuleSource,
+)
 from fi.alk.harness.prompt_text import StaticBinding
 from fi.alk.harness.tools import _copy_prompt, contract_tools
 from fi.alk.providers.agent import build_authored_agent
@@ -1284,7 +1289,33 @@ def test_cross_file_rule_scope_excludes_runtime_and_non_python_placeholders(
     assert _copy_prompt(md_unrelated, tmp_path, as_text=[]) == []
     assert md_unrelated.hard_constraints == ["Use ENG."]
 
-    # 4. Multiple cited parts in one .py file walk the file AST only once.
+    # 4. Conservative exclusion branches in cited .py files: .format templates,
+    #    {NAME!r} conversions, format specs / expressions, and unparseable .py files.
+    conservative_files = {
+        "fmt.py": (
+            'TEAM_SLUG = "ENG"\nT = "Escalate to {TEAM_SLUG}.".format(TEAM_SLUG=compute())\n',
+            2,
+        ),
+        "conv.py": ('TEAM_SLUG = "ENG"\nR = f"Escalate to {TEAM_SLUG!r}."\n', 2),
+        "spec.py": ('TEAM_SLUG = "ENG"\nS = f"Escalate to {TEAM_SLUG:>5}."\n', 2),
+        "expr.py": ('TEAM_SLUG = "ENG"\nE = f"Escalate to {TEAM_SLUG.lower()}."\n', 2),
+        "broken.py": ('def (:\n    "Escalate to {TEAM_SLUG}."\n', 2),
+    }
+    for filename, (content, line_no) in conservative_files.items():
+        (tmp_path / filename).write_text(content, encoding="utf-8", newline="")
+        branch_contract = AgentContract(
+            agent="ticket_writer",
+            system_prompt_excerpt="quoted",
+            system_prompt_from=[
+                PromptSource(path="a.py", start_line=2, end_line=2),
+                PromptSource(path=filename, start_line=line_no, end_line=line_no),
+            ],
+            hard_constraints=[raw_rule],
+        )
+        assert _copy_prompt(branch_contract, tmp_path, as_text=[]) == []
+        assert branch_contract.hard_constraints == [raw_rule], filename
+
+    # 5. Multiple cited parts in one .py file walk the file AST only once.
     calls = 0
     real_cited = prompt_text_mod.cited_fstring_names
 
@@ -1308,6 +1339,96 @@ def test_cross_file_rule_scope_excludes_runtime_and_non_python_placeholders(
     assert calls == 1
 
 
+def test_rule_source_outside_cited_python_parts_stays_unresolved(tmp_path) -> None:
+    (tmp_path / "a.py").write_text(
+        'TEAM_SLUG = "ENG"\nA = f"Use {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "b.py").write_text(
+        'TEAM_SLUG = compute()\nRULE = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "policy.md").write_text(
+        "Escalate to {TEAM_SLUG}.\n",
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "worker_static.py").write_text(
+        'WORKER_TEAM = "OPS"\nW = f"Route to {WORKER_TEAM}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "worker_runtime.py").write_text(
+        'TEAM_SLUG = compute()\nW = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+
+    # Non-cited b.py and policy.md rule_sources must not borrow a.py's TEAM_SLUG,
+    # while a rule sourced from cited a.py resolves normally.
+    from_a = "Use {TEAM_SLUG}."
+    from_b = "Escalate to {TEAM_SLUG}."
+    from_md = "Follow {TEAM_SLUG} policy."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="a.py", start_line=2, end_line=2)],
+        hard_constraints=[from_a, from_b, from_md],
+        rule_sources=[
+            RuleSource(rule=from_a, file="a.py", quote=from_a),
+            RuleSource(rule=from_b, file="b.py", quote=from_b),
+            RuleSource(rule=from_md, file="policy.md", quote=from_b),
+        ],
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    assert contract.hard_constraints == ["Use ENG.", from_b, from_md]
+    assert [src.rule for src in contract.rule_sources] == ["Use ENG.", from_b, from_md]
+
+    # Worker prompt_from files resolve only their own unshadowed bindings and
+    # still exclude runtime bindings across unattributed rules.
+    worker_rule = "Route to {WORKER_TEAM}."
+    worker_cross = "Use {TEAM_SLUG} in worker."
+    worker_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="a.py", start_line=2, end_line=2)],
+        workers=[
+            DeclaredWorker(
+                id="router",
+                prompt_from=[
+                    PromptSource(path="worker_static.py", start_line=2, end_line=2)
+                ],
+            ),
+            DeclaredWorker(
+                id="escalator",
+                prompt_from=[
+                    PromptSource(path="worker_runtime.py", start_line=2, end_line=2)
+                ],
+            ),
+        ],
+        hard_constraints=[worker_rule, worker_cross, from_b, "Unattributed {TEAM_SLUG}."],
+        rule_sources=[
+            RuleSource(rule=worker_rule, file="worker_static.py", quote=worker_rule),
+            RuleSource(rule=worker_cross, file="worker_static.py", quote=worker_cross),
+            RuleSource(rule=from_b, file="worker_runtime.py", quote=from_b),
+        ],
+    )
+    assert _copy_prompt(worker_contract, tmp_path, as_text=[]) == []
+    assert worker_contract.hard_constraints == [
+        "Route to OPS.",
+        worker_cross,
+        from_b,
+        "Unattributed {TEAM_SLUG}.",
+    ]
+    assert [src.rule for src in worker_contract.rule_sources] == [
+        "Route to OPS.",
+        worker_cross,
+        from_b,
+    ]
+
+
 def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
     tmp_path,
 ) -> None:
@@ -1317,6 +1438,11 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
         'SYSTEM = f"Use the {TEAM_SLUG} team unless told otherwise."\n'
     )
     (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    (tmp_path / "other.py").write_text(
+        'TEAM_SLUG = compute()\nRULE = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
     destination = tmp_path / "out"
     server = contract_tools(destination, source_root=tmp_path)
     submit = next(tool for tool in server.tools if tool.name == "submit_contract")
@@ -1333,14 +1459,20 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
                     {"path": "graph.py", "start_line": 3, "end_line": 3}
                 ],
                 "hard_constraints": [
-                    "Use the {TEAM_SLUG} team unless told otherwise."
+                    "Use the {TEAM_SLUG} team unless told otherwise.",
+                    "Escalate to {TEAM_SLUG}.",
                 ],
                 "rule_sources": [
                     {
                         "rule": "Use the {TEAM_SLUG} team unless told otherwise.",
                         "file": "graph.py",
                         "quote": "Use the {TEAM_SLUG} team unless told otherwise.",
-                    }
+                    },
+                    {
+                        "rule": "Escalate to {TEAM_SLUG}.",
+                        "file": "other.py",
+                        "quote": "Escalate to {TEAM_SLUG}.",
+                    },
                 ],
             }
         )
@@ -1349,5 +1481,11 @@ def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
     assert not result.get("is_error"), result
     saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
     assert saved["system_prompt_excerpt"] == "Use the ENG team unless told otherwise."
-    assert saved["hard_constraints"] == ["Use the ENG team unless told otherwise."]
-    assert saved["rule_sources"][0]["rule"] == "Use the ENG team unless told otherwise."
+    assert saved["hard_constraints"] == [
+        "Use the ENG team unless told otherwise.",
+        "Escalate to {TEAM_SLUG}.",
+    ]
+    assert [src["rule"] for src in saved["rule_sources"]] == [
+        "Use the ENG team unless told otherwise.",
+        "Escalate to {TEAM_SLUG}.",
+    ]

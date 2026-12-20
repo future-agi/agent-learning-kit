@@ -398,15 +398,33 @@ def cited_fstring_names(
 
 
 def resolve_placeholders(
-    texts: Sequence[str], bindings: Mapping[str, StaticBinding]
+    texts: Sequence[str],
+    bindings: Mapping[str, StaticBinding] | Sequence[Mapping[str, StaticBinding]],
 ) -> list[str]:
-    """Replace ``{NAME}`` placeholders using resolved static/env bindings."""
-    if not bindings:
-        return list(texts)
+    """Replace ``{NAME}`` placeholders using resolved static/env bindings.
+
+    ``bindings`` may be a single mapping applied to every entry in ``texts``, or a
+    sequence of per-text mappings aligned with ``texts``."""
+    if isinstance(bindings, Mapping):
+        if not bindings:
+            return list(texts)
+        per_text: Sequence[Mapping[str, StaticBinding]] | None = None
+        shared: Mapping[str, StaticBinding] = bindings
+    else:
+        if len(bindings) != len(texts):
+            raise ValueError("per-text bindings length must match texts length")
+        if not any(bindings):
+            return list(texts)
+        per_text = bindings
+        shared = {}
 
     out: list[str] = []
     total_bytes = 0
-    for text in texts:
+    for index, text in enumerate(texts):
+        text_bindings = per_text[index] if per_text is not None else shared
+        if not text_bindings:
+            out.append(text)
+            continue
         remaining = min(
             _MAX_RESOLVED_STRING_BYTES, _MAX_TOTAL_RESOLVED_BYTES - total_bytes
         )
@@ -423,7 +441,7 @@ def resolve_placeholders(
                     exceeded = True
                     break
                 pieces.append(chunk)
-            binding = bindings.get(match.group(1))
+            binding = text_bindings.get(match.group(1))
             if binding is None:
                 replacement = match.group(0)
             elif binding.value is not None:

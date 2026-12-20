@@ -15,7 +15,7 @@ import secrets
 import sys
 import textwrap
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
@@ -597,7 +597,7 @@ def _checked_against_source(
             stage_ended("tool_evidence", "prompt_copy")
             as_text: list[str] = []
             part_texts: list[str] = []
-            rule_bindings: dict[str, Any] = {}
+            rule_bindings: list[dict[str, Any]] = []
             copy_problems = _copy_prompt(
                 contract,
                 source_root,
@@ -704,6 +704,8 @@ def _checked_against_source(
                         for where, text in zip(contract.system_prompt_from, part_texts):
                             if where.text:
                                 where.text = text
+            elif not copy_problems and rule_bindings:
+                _apply_rule_bindings(contract, rule_bindings)
             stage_ended("prompt_copy", "model")
             # Where the model's path resolved and its file's syntax tree, so the check made again
             # below costs no lookups and no parse.
@@ -1503,8 +1505,17 @@ class _PromptReader:
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
 
-    def collect_bindings(self, sources: list[Any]) -> dict[str, Any]:
-        """Collect static/env bindings referenced unshadowed in cited Python prompt parts."""
+    def collect_rule_bindings(
+        self, sources: list[Any], contract: AgentContract
+    ) -> list[dict[str, Any]]:
+        """Collect per-rule static/env bindings scoped to cited Python prompt parts.
+
+        When a rule has ``rule_sources`` entries, placeholders resolve only from
+        bindings resolved unshadowed in the rule's own cited ``.py`` source file(s).
+        Rules without ``rule_sources`` entries use bindings that are unshadowed and
+        unconflicted across all cited prompt parts."""
+        if not contract.hard_constraints:
+            return []
         from .prompt_text import (
             cited_fstring_names,
             module_bindings,
@@ -1513,6 +1524,7 @@ class _PromptReader:
         )
 
         merged: dict[str, Any] = {}
+        by_path: dict[Path, dict[str, Any]] = {}
         excluded: set[str] = set()
         ranges_by_path: dict[Path, list[tuple[int, int]]] = {}
         for where in sources:
@@ -1560,6 +1572,12 @@ class _PromptReader:
             except Exception:  # noqa: BLE001 - keep rules as written on AST walk errors
                 _exclude_text_placeholders(lines, ranges)
                 continue
+            file_resolved = {
+                name: file_bindings[name]
+                for name in resolved_names - excluded_names
+            }
+            if file_resolved:
+                by_path[path] = file_resolved
             excluded.update(excluded_names)
             for name in resolved_names:
                 binding = file_bindings[name]
@@ -1569,7 +1587,54 @@ class _PromptReader:
                     merged[name] = binding
         for name in excluded:
             merged.pop(name, None)
-        return merged
+
+        if not by_path:
+            return [{} for _ in contract.hard_constraints]
+
+        sources_by_rule: dict[str, list[str]] = {}
+        sources_by_stripped: dict[str, list[str]] = {}
+        for source in contract.rule_sources:
+            sources_by_rule.setdefault(source.rule, []).append(source.file)
+            sources_by_stripped.setdefault(source.rule.strip(), []).append(source.file)
+
+        def _resolve_rule_file(raw_file: str) -> Path | None:
+            if not raw_file:
+                return None
+            if raw_file not in self.found_at:
+                self.found_at[raw_file] = resolved_in_source(self.root, raw_file)
+            return self.found_at[raw_file]
+
+        per_rule: list[dict[str, Any]] = []
+        for rule in contract.hard_constraints:
+            if not placeholder_names(rule):
+                per_rule.append({})
+                continue
+            rule_files = sources_by_rule.get(rule) or sources_by_stripped.get(
+                rule.strip()
+            )
+            if not rule_files:
+                per_rule.append(dict(merged))
+                continue
+            file_dicts: list[dict[str, Any]] = []
+            for raw_file in rule_files:
+                path = _resolve_rule_file(raw_file)
+                if path is None or path not in by_path:
+                    file_dicts = []
+                    break
+                file_dicts.append(by_path[path])
+            if not file_dicts:
+                per_rule.append({})
+            elif len(file_dicts) == 1:
+                per_rule.append(dict(file_dicts[0]))
+            else:
+                per_rule.append(
+                    {
+                        name: binding
+                        for name, binding in file_dicts[0].items()
+                        if all(other.get(name) == binding for other in file_dicts[1:])
+                    }
+                )
+        return per_rule
 
 
 def _clear_copied_text(contract: AgentContract) -> None:
@@ -1581,7 +1646,8 @@ def _clear_copied_text(contract: AgentContract) -> None:
 
 
 def _apply_rule_bindings(
-    contract: AgentContract, bindings: Mapping[str, Any]
+    contract: AgentContract,
+    bindings: Mapping[str, Any] | Sequence[Mapping[str, Any]],
 ) -> None:
     """Resolve placeholders in ``contract.hard_constraints`` and keep ``rule_sources`` in sync."""
     if not contract.hard_constraints or not bindings:
@@ -1613,7 +1679,7 @@ def _copy_prompt(
     env_values: dict[str, str] | None = None,
     *,
     resolve_rules: bool = True,
-    rule_bindings: dict[str, Any] | None = None,
+    rule_bindings: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`.
@@ -1628,7 +1694,9 @@ def _copy_prompt(
     parts, problems = reader.copy(
         contract.system_prompt_from, "system_prompt_from", texts=texts
     )
+    copied_sources: list[Any] = []
     if parts and not problems:
+        copied_sources.extend(contract.system_prompt_from)
         contract.system_prompt_excerpt = "\n\n".join(parts)
         contract.system_prompt_copied = True
         keep_parts = len(parts) > 1 or any(
@@ -1652,12 +1720,6 @@ def _copy_prompt(
                 as_text.append("\n\n".join(plain))
                 if part_texts is not None:
                     part_texts.extend(plain)
-        if contract.hard_constraints:
-            bindings = reader.collect_bindings(contract.system_prompt_from)
-            if rule_bindings is not None:
-                rule_bindings.update(bindings)
-            if resolve_rules:
-                _apply_rule_bindings(contract, bindings)
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
@@ -1668,6 +1730,14 @@ def _copy_prompt(
         problems.extend(w_problems)
         if w_parts and not w_problems:
             worker.instructions = "\n\n".join(w_parts)
+            copied_sources.extend(worker.prompt_from)
+
+    if copied_sources and not problems and contract.hard_constraints:
+        per_rule = reader.collect_rule_bindings(copied_sources, contract)
+        if rule_bindings is not None:
+            rule_bindings.extend(per_rule)
+        if resolve_rules:
+            _apply_rule_bindings(contract, per_rule)
     return problems
 
 
