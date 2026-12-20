@@ -614,7 +614,7 @@ function installMeasure(env) {
     const payload = JSON.stringify({
       resourceSpans: [
         {
-          resource: { attributes: resourceAttrs },
+          resource: { attributes: resourceAttributes },
           scopeSpans,
         },
       ],
