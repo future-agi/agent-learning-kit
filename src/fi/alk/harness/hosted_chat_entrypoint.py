@@ -3640,15 +3640,16 @@ class HostedChatRuntime:
         spend_map[msg_id] = usage
         self._write_dotfile(_TURN_SPEND, spend_map)
 
-    def _clear_turn_spend(self, message_id: str) -> None:
+    def _clear_turn_spend(self, message_id: str) -> bool:
         spend_map = self._read_turn_spend()
         if message_id not in spend_map:
-            return
+            return False
         del spend_map[message_id]
         if spend_map:
             self._write_dotfile(_TURN_SPEND, spend_map)
         else:
             (self.workspace / _TURN_SPEND).unlink(missing_ok=True)
+        return True
 
     def _end_turn(self, message_id: str, outcome: str, **detail: Any) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
@@ -3971,7 +3972,7 @@ class HostedChatRuntime:
             return
         # A restart can redeliver the build command to a fresh sandbox after its job has ended.
         if self._from_platform and self._build_is_over():
-            self._clear_turn_spend(message_id)
+            cleared_spend = self._clear_turn_spend(message_id)
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
@@ -3982,6 +3983,8 @@ class HostedChatRuntime:
                 acknowledge_through=sequence,
             )
             self._journal_unsuccessful(journal, message_id)
+            if cleared_spend:
+                await self._checkpoint()
             return
         if state == "started":
             # The turn is never resumed: the session database a new sandbox holds is the cleaned
@@ -4037,9 +4040,7 @@ class HostedChatRuntime:
         from . import spend
 
         self._turn_prior_usage = (
-            self._read_turn_spend().get(message_id)
-            if state in {"started", "retried"}
-            else None
+            self._read_turn_spend().get(message_id) if state == "started" else None
         )
         self._turn_spent = spend.snapshot()
         await self.client.emit(

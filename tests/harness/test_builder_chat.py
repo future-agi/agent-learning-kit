@@ -9270,7 +9270,9 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
 
     class _StubClient:
         capabilities = SimpleNamespace(conversation_id="conv-spend-2")
-        turn_context: dict[str, Any] = {}
+
+        def __init__(self, turn_context: dict[str, Any] | None = None) -> None:
+            self.turn_context: dict[str, Any] = dict(turn_context or {})
 
         async def emit(self, event_type: str, **kwargs: Any) -> None:
             emitted.append((event_type, kwargs))
@@ -9286,11 +9288,16 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
         async def load_session(self, _key: dict[str, str]) -> dict[str, Any]:
             return {"entries": [e for batch in saved_sessions for e in batch]}
 
-    def _make_runtime(*, control_only: bool = False) -> hce.HostedChatRuntime:
+    def _make_runtime(
+        *,
+        control_only: bool = False,
+        from_platform: bool = False,
+        turn_context: dict[str, Any] | None = None,
+    ) -> hce.HostedChatRuntime:
         rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
         rt.workspace = tmp_path
         rt.job = {}
-        rt.client = _StubClient()
+        rt.client = _StubClient(turn_context)
         rt.conversation = SimpleNamespace(stage_name="builder", stage=None)
         rt._checkpoint_lock = asyncio.Lock()
         rt._last_tool_checkpoint_at = None
@@ -9305,7 +9312,7 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
         rt._checkpointed_journal = {}
         rt._nudge = None
         rt._tool_names = {}
-        rt._from_platform = False
+        rt._from_platform = from_platform
         rt._land_on_turn_complete = False
         rt._restart_after_turn = False
         rt._control_only = lambda: control_only  # type: ignore[method-assign]
@@ -9313,30 +9320,43 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
         rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
         return rt
 
-    # Persist prior spend + malformed entry (which _read_turn_spend skips safely).
+    # Control-only _checkpoint records in-progress spend via _record_turn_spend,
+    # ignores malformed entries, and _restore_coordinator_state reloads it cleanly.
     rt = _make_runtime(control_only=True)
-    rt._write_journal({"msg-retry-2": "retried"})
+    rt._turn_message_id = "msg-retry-2"
+    rt._write_journal({"msg-retry-2": "started"})
     rt._write_dotfile(
         hce._TURN_SPEND,
-        {
-            "msg-retry-2": {
+        {"msg-bad": {"usd": "not-a-number"}},
+    )
+    ctrl_snap = {
+        "stages": [
+            {
+                "stage": "builder",
                 "tokens_in": 900,
                 "tokens_out": 100,
-                "usd": 0.012,
-                "unpriced_turns": 0,
-                "models": ["gpt-4o"],
-            },
-            "msg-bad": {"usd": "not-a-number"},
-        },
-    )
-    # Control-only checkpoint saves _TURN_SPEND and restore reloads it cleanly.
+                "model_turns": {"gpt-4o": 1},
+            }
+        ],
+        "total_usd": 0.012,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: ctrl_snap)
     asyncio.run(rt._checkpoint(force=True))
+    saved_spend = saved_sessions[-1][0]["files"][hce._TURN_SPEND]
+    assert list(saved_spend.keys()) == ["msg-retry-2"]
+    assert saved_spend["msg-retry-2"]["tokens_in"] == 900
+    assert saved_spend["msg-retry-2"]["tokens_out"] == 100
+    assert saved_spend["msg-retry-2"]["usd"] == 0.012
+    assert saved_spend["msg-retry-2"]["models"] == ["gpt-4o"]
     (tmp_path / hce._TURN_SPEND).unlink()
     asyncio.run(rt._restore_coordinator_state())
     restored_spend = rt._read_turn_spend()
     assert list(restored_spend.keys()) == ["msg-retry-2"]
+    assert restored_spend["msg-retry-2"]["tokens_in"] == 900
 
     # Second restart hits state == "retried": emits interrupted ending with prior usage.
+    rt._write_journal({"msg-retry-2": "retried"})
     empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
     monkeypatch.setattr(spend, "snapshot", lambda: empty_snap)
     rt2 = _make_runtime(control_only=False)
@@ -9350,6 +9370,38 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
     completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
     assert len(completed) == 1
     assert completed[0]["interrupted"] is True
+    assert completed[0]["outcome"] == "interrupted"
     assert completed[0]["usage"]["tokens_in"] == 900
     assert completed[0]["usage"]["usd"] == 0.012
     assert not (tmp_path / hce._TURN_SPEND).exists()
+
+    # Build-over redelivery clears in-progress spend locally and in coordinator_state.
+    rt_active = _make_runtime(control_only=True)
+    rt_active._turn_message_id = "msg-over-1"
+    rt_active._write_journal({"msg-over-1": "started"})
+    monkeypatch.setattr(spend, "snapshot", lambda: ctrl_snap)
+    asyncio.run(rt_active._checkpoint(force=True))
+    assert "msg-over-1" in saved_sessions[-1][0]["files"][hce._TURN_SPEND]
+    assert (tmp_path / hce._TURN_SPEND).is_file()
+
+    rt_over = _make_runtime(
+        control_only=True,
+        from_platform=True,
+        turn_context={"status": {"state": "canceled"}},
+    )
+    asyncio.run(
+        rt_over._run_command(
+            sequence=4,
+            message_id="msg-over-1",
+            payload={"text": "build"},
+        )
+    )
+    assert emitted[-1][0] == "turn_completed"
+    assert emitted[-1][1]["payload"] == {
+        "command_message_id": "msg-over-1",
+        "ignored": "the build is over",
+    }
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+    assert hce._TURN_SPEND not in saved_sessions[-1][0]["files"]
+    asyncio.run(rt_over._restore_coordinator_state())
+    assert rt_over._read_turn_spend() == {}
