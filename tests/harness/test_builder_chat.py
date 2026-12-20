@@ -9109,3 +9109,99 @@ def test_turn_ending_persisted_and_replays_assistant_message_after_emit_failure(
     assert emitted[0][1]["payload"]["text"] == "All checks green."
     assert emitted[1][1]["payload"]["replayed"] is True
     assert "final_text" not in emitted[1][1]["payload"]
+
+
+
+def test_merge_usage_combines_prior_and_retry_spend() -> None:
+    from fi.alk.harness.hosted_chat_entrypoint import _merge_usage
+
+    prior = {
+        "input_tokens": 1200,
+        "output_tokens": 300,
+        "usd": 0.012345,
+        "unpriced_turns": 1,
+        "models": ["gpt-4o-mini"],
+    }
+    current = {
+        "input_tokens": 800,
+        "output_tokens": 200,
+        "usd": 0.007655,
+        "unpriced_turns": 0,
+        "models": ["claude-sonnet-4-5", "gpt-4o-mini"],
+    }
+    merged = _merge_usage(prior, current)
+    assert merged["input_tokens"] == 2000
+    assert merged["output_tokens"] == 500
+    assert merged["usd"] == 0.02
+    assert merged["unpriced_turns"] == 1
+    assert merged["models"] == ["claude-sonnet-4-5", "gpt-4o-mini"]
+    assert _merge_usage(None, current) == current
+
+
+def test_retried_turn_reports_cumulative_usage_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    session = hce.HostedChatSession.__new__(hce.HostedChatSession)
+    session.workspace = tmp_path
+    session._turn_message_id = "msg-retry-1"
+    session._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    session._turn_prior_usage = None
+    session._endings = None
+    session._pending_endings = {}
+    session._loose_ending_paths = set()
+    session._control_only = lambda: False  # type: ignore[method-assign]
+    session._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+
+    # Attempt 1: journal is "started", spend increases, mid-turn checkpoint persists spend.
+    session._write_journal({"msg-retry-1": "started"})
+    attempt1_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "input_tokens": 1000,
+                "output_tokens": 250,
+                "model_turns": {"gpt-4o": 1},
+            }
+        ],
+        "total_usd": 0.015,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: attempt1_snap)
+    session._record_turn_spend()
+    assert (tmp_path / hce._TURN_SPEND).is_file()
+
+    # Restart: fresh session starts with an empty spend ledger and loads prior spend.
+    restarted = hce.HostedChatSession.__new__(hce.HostedChatSession)
+    restarted.workspace = tmp_path
+    restarted._turn_message_id = "msg-retry-1"
+    restarted._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    restarted._turn_prior_usage = restarted._read_turn_spend().get("msg-retry-1")
+    restarted._endings = None
+    restarted._pending_endings = {}
+    restarted._loose_ending_paths = set()
+    restarted._control_only = lambda: False  # type: ignore[method-assign]
+    restarted._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+
+    attempt2_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "input_tokens": 500,
+                "output_tokens": 150,
+                "model_turns": {"claude-sonnet-4-5": 1},
+            }
+        ],
+        "total_usd": 0.010,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: attempt2_snap)
+    ending = restarted._end_turn("msg-retry-1", "success")
+
+    assert ending["usage"]["input_tokens"] == 1500
+    assert ending["usage"]["output_tokens"] == 400
+    assert ending["usage"]["usd"] == 0.025
+    assert ending["usage"]["models"] == ["claude-sonnet-4-5", "gpt-4o"]
+    assert not (tmp_path / hce._TURN_SPEND).exists()

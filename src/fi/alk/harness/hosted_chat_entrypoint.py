@@ -275,6 +275,37 @@ _JOURNAL = ".futureagi-conversation.json"
 # Each turn's ending as it was reported, usage included: kept before the turn's final
 # checkpoint, so a restart after a failed delivery replays the same ending.
 _TURN_ENDINGS = ".futureagi-turn-endings.json"
+_TURN_SPEND = ".futureagi-turn-spend.json"
+
+
+def _merge_usage(
+    prior: dict[str, Any] | None, current: dict[str, Any]
+) -> dict[str, Any]:
+    """Combine persisted prior-attempt usage with current-attempt usage for a retried turn."""
+    if not isinstance(prior, dict) or not prior:
+        return current
+    merged: dict[str, Any] = dict(current)
+    for key, val in prior.items():
+        if key == "usd":
+            merged["usd"] = round(
+                max(0.0, float(val or 0.0))
+                + max(0.0, float(current.get("usd") or 0.0)),
+                6,
+            )
+        elif key == "models":
+            prior_models = val if isinstance(val, list) else []
+            cur_models = current.get("models")
+            cur_list = cur_models if isinstance(cur_models, list) else []
+            merged["models"] = sorted({*prior_models, *cur_list})
+        elif isinstance(val, int) and not isinstance(val, bool):
+            cur_val = current.get(key)
+            cur_int = (
+                cur_val
+                if isinstance(cur_val, int) and not isinstance(cur_val, bool)
+                else 0
+            )
+            merged[key] = max(0, val) + max(0, cur_int)
+    return merged
 _ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
@@ -1182,6 +1213,7 @@ class HostedChatRuntime:
         # The spend when the running turn began: every turn reports what it spent with its
         # ending, so the platform can meter a turn no build ledger covers.
         self._turn_spent: dict[str, Any] = {}
+        self._turn_prior_usage: dict[str, Any] | None = None
         # The last report_update's arguments, and whether a write came after it.
         self._nudge_reported: dict[str, Any] = {}
         self._nudge_dirty = False
@@ -3545,12 +3577,53 @@ class HostedChatRuntime:
         from . import spend
         from .nudge import usage_delta
 
-        return {"usage": usage_delta(self._turn_spent, spend.snapshot())}
+        current = usage_delta(self._turn_spent, spend.snapshot())
+        return {"usage": _merge_usage(self._turn_prior_usage, current)}
+
+    def _read_turn_spend(self) -> dict[str, dict[str, Any]]:
+        path = self.workspace / _TURN_SPEND
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k): v
+            for k, v in data.items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
+
+    def _record_turn_spend(self) -> None:
+        msg_id = self._turn_message_id
+        if not msg_id:
+            return
+        if self._read_journal().get(msg_id) not in {"started", "retried"}:
+            return
+        usage = self._turn_usage().get("usage")
+        if not isinstance(usage, dict):
+            return
+        spend_map = self._read_turn_spend()
+        spend_map[msg_id] = usage
+        self._write_dotfile(_TURN_SPEND, spend_map)
+
+    def _clear_turn_spend(self, message_id: str) -> None:
+        spend_map = self._read_turn_spend()
+        if message_id not in spend_map:
+            return
+        del spend_map[message_id]
+        if spend_map:
+            self._write_dotfile(_TURN_SPEND, spend_map)
+        else:
+            (self.workspace / _TURN_SPEND).unlink(missing_ok=True)
 
     def _end_turn(self, message_id: str, outcome: str, **detail: Any) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
         delivery fails, the restart replays this same ending."""
         ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage(), **detail}
+        self._clear_turn_spend(message_id)
         endings = self._read_turn_endings()
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
@@ -3925,6 +3998,9 @@ class HostedChatRuntime:
         self._turn_message_id = message_id
         from . import spend
 
+        self._turn_prior_usage = (
+            self._read_turn_spend().get(message_id) if state == "started" else None
+        )
         self._turn_spent = spend.snapshot()
         await self.client.emit(
             "turn_started",
@@ -5001,6 +5077,7 @@ class HostedChatRuntime:
                     < self._tool_checkpoint_debounce_seconds
                 ):
                     return None
+            self._record_turn_spend()
             self._consolidate_ending_shards()
             previous_digest = getattr(self.client, "_last_checkpoint_digest", None)
             if not force and isinstance(self.client, ConversationClient):
