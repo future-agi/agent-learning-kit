@@ -1876,11 +1876,8 @@ def _unsupported_non_python_language(
         return None
 
     dockerfile = root / "Dockerfile"
-    if dockerfile.is_file() and "Dockerfile" not in excluded_names:
-        try:
-            text = dockerfile.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
+    if "Dockerfile" not in excluded_names:
+        text = _read_regular_dockerfile(dockerfile, root=root) or ""
         from_images = re.findall(
             r"(?mi)^FROM\s+(?:--platform=\S+\s+)?([^\s]+)", text
         )
@@ -3933,11 +3930,40 @@ def _uv_sync_build_command(
     )
 
 
+def _read_regular_dockerfile(dockerfile: Path, *, root: Path) -> str | None:
+    """Read a Dockerfile only when it is a regular non-symlink file inside ``root``."""
+    try:
+        if dockerfile.is_symlink() or not dockerfile.is_file():
+            return None
+        resolved = dockerfile.resolve()
+        if not resolved.is_relative_to(root.resolve()):
+            return None
+        return resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _resolve_service_dockerfile(
+    service_root: Path, dockerfile_rel: str, *, source_root: Path
+) -> Path | None:
+    """Resolve an explicit Compose ``build.dockerfile`` relative to ``service_root``."""
+    cleaned = dockerfile_rel.strip()
+    if not cleaned:
+        return None
+    candidate = service_root / cleaned
+    if candidate.is_symlink():
+        return candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(source_root.resolve()):
+        raise BundleAuthorError(f"dockerfile_escape: {cleaned}")
+    return candidate
+
+
 def _docker_python(root: Path) -> str:
     dockerfile = root / "Dockerfile"
     candidate = "3.12"
-    if dockerfile.is_file():
-        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+    text = _read_regular_dockerfile(dockerfile, root=root)
+    if text is not None:
         argument = re.search(
             r"(?mi)^ARG\s+PYTHON_VERSION\s*=\s*([0-9]+\.[0-9]+)\s*$", text
         )
@@ -4129,19 +4155,19 @@ def _parse_dockerfile_spec(
     entry: Path | None = None,
     *,
     largest: int | None = None,
+    dockerfile_path: Path | None = None,
+    source_root: Path | None = None,
 ) -> _DockerfileSpec:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
     # With ``largest`` (the save's reading), a Dockerfile that is a link to a file, larger than
     # that many bytes or unreadable raises DockerfileUnread: the CMD it may name is not known.
     project = project or root
-    dockerfile = root / "Dockerfile"
+    dockerfile = dockerfile_path or (root / "Dockerfile")
     if largest is not None:
         text = _bounded_dockerfile(dockerfile, largest)
-    elif dockerfile.is_file():
-        text = dockerfile.read_text(encoding="utf-8", errors="replace")
     else:
-        text = None
+        text = _read_regular_dockerfile(dockerfile, root=source_root or root)
     if text is None:
         return _DockerfileSpec(command=None, env={})
 
@@ -4242,9 +4268,14 @@ def _dockerfile_run(
     entry: Path | None = None,
     *,
     largest: int | None = None,
+    dockerfile_path: Path | None = None,
 ) -> list[str] | None:
     return _parse_dockerfile_spec(
-        root, project=project, entry=entry, largest=largest
+        root,
+        project=project,
+        entry=entry,
+        largest=largest,
+        dockerfile_path=dockerfile_path,
     ).command
 
 
@@ -7595,11 +7626,16 @@ def resolve_environment_plan(
             build = service.get("build", ".")
             if isinstance(build, dict):
                 context = str(build.get("context") or ".")
+                dockerfile_rel = str(build.get("dockerfile") or "").strip()
             else:
                 context = str(build)
+                dockerfile_rel = ""
             service_root = (compose.parent / context).resolve()
             if not service_root.is_relative_to(root):
                 raise BundleAuthorError(f"build_context_escape: {service_name}")
+            service_dockerfile = _resolve_service_dockerfile(
+                service_root, dockerfile_rel, source_root=root
+            )
             environment = _compose_environment(service)
             depends = (
                 list((service.get("depends_on") or {}).keys())
@@ -7655,7 +7691,11 @@ def resolve_environment_plan(
             if declared_runtime:
                 port = int(interface_port) if interface_port else port
             service_language = runtime_model.language if declared_runtime else ""
-            service_df = _parse_dockerfile_spec(service_root)
+            service_df = _parse_dockerfile_spec(
+                service_root,
+                dockerfile_path=service_dockerfile,
+                source_root=root,
+            )
             if service_df.unapplied_runs:
                 logger.warning(
                     "dockerfile_unapplied_run",

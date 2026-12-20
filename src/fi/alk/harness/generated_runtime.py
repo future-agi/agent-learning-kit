@@ -2087,6 +2087,49 @@ def _node_dockerfile(
     )
 
 
+def _command_file_candidates(component: Path, token: str) -> list[Path]:
+    """Resolve relative files, container /app paths, and Python module specs."""
+    cleaned = token.strip()
+    if not cleaned:
+        return []
+    candidates: list[Path] = []
+    if cleaned.startswith("/app/"):
+        rel = cleaned.removeprefix("/app/").lstrip("/")
+        if rel:
+            candidates.append(Path(rel))
+    else:
+        path = Path(cleaned)
+        if not path.is_absolute() and ".." not in path.parts:
+            candidates.append(path)
+    module_part = cleaned.split(":", 1)[0]
+    if (
+        module_part
+        and not module_part.startswith("-")
+        and "/" not in module_part
+        and "\\" not in module_part
+        and all(part.isidentifier() for part in module_part.split("."))
+    ):
+        rel_mod = Path(*module_part.split("."))
+        candidates.extend(
+            [
+                rel_mod.with_suffix(".py"),
+                rel_mod / "__init__.py",
+                Path("src") / rel_mod.with_suffix(".py"),
+                Path("src") / rel_mod / "__init__.py",
+            ]
+        )
+    resolved: list[Path] = []
+    for candidate in candidates:
+        if candidate.is_absolute() or ".." in candidate.parts:
+            continue
+        try:
+            if component.joinpath(candidate).is_file():
+                resolved.append(candidate)
+        except OSError:
+            continue
+    return resolved
+
+
 def _required_context_paths(
     component: Path, dependency: str, command: Sequence[str]
 ) -> set[Path]:
@@ -2095,16 +2138,18 @@ def _required_context_paths(
         for name in (dependency, "pyproject.toml", "package.json")
         if name and component.joinpath(name).is_file()
     }
-    for token in command:
-        path = Path(token)
-        if not token or path.is_absolute() or ".." in path.parts:
-            continue
+    tokens = list(command)
+    if (
+        len(tokens) >= 3
+        and Path(tokens[0]).name in {"sh", "bash"}
+        and tokens[1] in {"-c", "-lc"}
+    ):
         try:
-            if component.joinpath(path).is_file():
-                required.add(path)
-        except OSError:
-            # Inline interpreter programs are arguments, not filesystem paths.
-            continue
+            tokens.extend(shlex.split(tokens[2]))
+        except ValueError:
+            pass
+    for token in tokens:
+        required.update(_command_file_candidates(component, token))
     return required
 
 
