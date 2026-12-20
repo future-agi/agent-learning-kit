@@ -1969,3 +1969,177 @@ def test_tools_left_off_the_door_for_sharing_a_callable_are_not_planned_onto_a_s
     offered = {tool for mapped in servers.values() for tool in mapped.values()}
     assert "slack_post_message" in offered
     assert not offered & {"describe_schema", "run_sql"}
+
+
+def _serve_in_process_door(monkeypatch, faults=()):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    door, log = _door(faults)
+    monkeypatch.setattr(in_process_door, "_DOOR", door)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), in_process_door.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_port}", log
+
+
+def test_js_in_process_door_records_async_and_sync_tool_calls_live(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    server, door_url, log = _serve_in_process_door(monkeypatch)
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "async function issueRefund(args) {\n"
+            "  return { refund_id: 'RF-' + args.order_id, amount: args.amount };\n"
+            "}\n"
+            "function lookupOrder(args) {\n"
+            "  return { order_id: args.order_id, status: 'paid' };\n"
+            "}\n"
+            "function* streamSteps() { yield 'a'; yield 'b'; }\n"
+            "module.exports = { issueRefund, lookupOrder, streamSteps };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const tools = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const r1 = await tools.issueRefund({ order_id: '1043', amount: 42 });\n"
+            "  const r2 = tools.lookupOrder({ order_id: '1043' });\n"
+            "  const streamed = Array.from(tools.streamSteps());\n"
+            "  const wrapped = Boolean(tools.issueRefund.__alk_world_door__);\n"
+            "  process.stdout.write(JSON.stringify({ r1, r2, streamed, wrapped }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        mark = tmp_path / "door.mark"
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [
+                {"module": str(tools_js), "export": "issueRefund", "tool": "issue_refund"},
+                {"module": str(tools_js), "export": "lookupOrder", "tool": "lookup_order"},
+                {"module": str(tools_js), "export": "streamSteps", "tool": "stream_steps"},
+            ],
+            door_url=door_url,
+            mark_path=mark,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["r1"] == {"refund_id": "RF-1043", "amount": 42}
+        assert out["r2"] == {"order_id": "1043", "status": "paid"}
+        assert out["streamed"] == ["a", "b"]
+        assert out["wrapped"] is True
+        assert mark.is_file()
+
+        rows = log.rows()
+        assert [(r["name"], r["outcome"], r["result"], r["actor_id"]) for r in rows] == [
+            ("issue_refund", "committed", {"refund_id": "RF-1043", "amount": 42}, "agent"),
+            ("lookup_order", "committed", {"order_id": "1043", "status": "paid"}, "agent"),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_js_in_process_door_enforces_faults_lost_answers_and_errors_live(
+    tmp_path, monkeypatch
+):
+    import os
+    import shutil
+    import subprocess
+
+    from fi.alk.harness.in_process_door_js import write_js_door_preload
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for JS in-process door tests"
+
+    faults = [
+        {"action": "issue_refund", "mode": "unavailable", "on_call": 1},
+        {
+            "action": "issue_refund",
+            "mode": "timeout_after_commit",
+            "on_call": 2,
+            "delay_seconds": 0,
+        },
+    ]
+    server, door_url, log = _serve_in_process_door(monkeypatch, faults=faults)
+    try:
+        tools_js = tmp_path / "tools.cjs"
+        tools_js.write_text(
+            "let calls = 0;\n"
+            "async function issueRefund(args) {\n"
+            "  calls += 1;\n"
+            "  if (args.fail) throw new Error('card declined');\n"
+            "  return { refund_id: 'RF-' + calls };\n"
+            "}\n"
+            "module.exports = { issueRefund, getCalls: () => calls };\n",
+            encoding="utf-8",
+        )
+        agent_js = tmp_path / "agent.cjs"
+        agent_js.write_text(
+            "const tools = require('./tools.cjs');\n"
+            "(async () => {\n"
+            "  const errs = [];\n"
+            "  for (const args of [{ order: 1 }, { order: 2 }, { order: 3, fail: true }]) {\n"
+            "    try {\n"
+            "      await tools.issueRefund(args);\n"
+            "      errs.push('ok');\n"
+            "    } catch (e) {\n"
+            "      errs.push(e.name + ':' + e.message);\n"
+            "    }\n"
+            "  }\n"
+            "  process.stdout.write(JSON.stringify({ errs, calls: tools.getCalls() }));\n"
+            "})().catch((err) => { console.error(err); process.exit(1); });\n",
+            encoding="utf-8",
+        )
+        door_env = write_js_door_preload(
+            tmp_path / "preload",
+            [{"module": str(tools_js), "export": "issueRefund", "tool": "issue_refund"}],
+            door_url=door_url,
+        )
+        proc = subprocess.run(
+            [node, str(agent_js)],
+            cwd=str(tmp_path),
+            env={**os.environ, **door_env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        # Call 1 held (unavailable) never ran; call 2 ran then timed out; call 3 threw.
+        assert out["calls"] == 2
+        assert out["errs"][0].startswith("ToolUnavailable:")
+        assert out["errs"][1].startswith("ToolTimedOut:")
+        assert "card declined" in out["errs"][2]
+
+        rows = log.rows()
+        assert len(rows) == 3
+        assert rows[0]["outcome"] == "faulted"
+        assert (rows[1]["outcome"], rows[1]["error"]) == ("committed", "response_lost")
+        assert (rows[2]["outcome"], rows[2]["error"]) == (
+            "refused",
+            "Error: card declined",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
