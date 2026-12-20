@@ -1062,7 +1062,6 @@ def test_google_sdk_implied_keys_match_each_package_default_env_var() -> None:
     )
 
 
-
 def test_omega_runtime_framework_and_define_tool_detection() -> None:
     src = (
         "import { agent, defineTool } from '@future-agi/omega-runtime';\n"

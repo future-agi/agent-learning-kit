@@ -3195,11 +3195,13 @@ def scan_js_file(
                                     )
                                     tk_i = k + 3
                                     t_depth = 1
+                                    expect_key = True
                                     while tk_i < t_end and t_depth > 0:
                                         ttk, ttv, _ = tokens[tk_i]
                                         if ttk == "OP":
                                             if ttv in ("(", "[", "{", "${"):
                                                 if t_depth == 1:
+                                                    expect_key = False
                                                     t_close = matches.get(tk_i)
                                                     if (
                                                         t_close is not None
@@ -3211,8 +3213,13 @@ def scan_js_file(
                                                 t_depth += 1
                                             elif ttv in (")", "]", "}"):
                                                 t_depth -= 1
+                                            elif t_depth == 1 and ttv == ",":
+                                                expect_key = True
+                                            elif t_depth == 1 and ttv == ":":
+                                                expect_key = False
                                         elif (
                                             t_depth == 1
+                                            and expect_key
                                             and ttk in ("ID", "STR")
                                             and ttv
                                             and (
@@ -3222,6 +3229,7 @@ def scan_js_file(
                                             )
                                         ):
                                             add_fallback_tool(ttv)
+                                            expect_key = False
                                         tk_i += 1
                         k += 1
                     if work is not None and ra_steps % _WORK_CHUNK:
