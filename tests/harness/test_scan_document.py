@@ -1251,7 +1251,7 @@ def test_wire_row_and_schema_validate_code_project() -> None:
     assert "code_project" not in agent_without
 
     doc = {
-        "schema_version": "agent-scan.v1",
+        "schema_version": sd.SCHEMA_VERSION,
         "status": "found",
         "commit_sha": "a" * 40,
         "agents": [agent_with],
