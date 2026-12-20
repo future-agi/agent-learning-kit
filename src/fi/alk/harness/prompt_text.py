@@ -16,6 +16,7 @@ import io
 import re
 import tokenize
 import unicodedata
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 from .python_source import LARGEST_PARSED_MODULE, parsed, utf8_size
@@ -27,6 +28,7 @@ _AROUND = re.compile(
     r"\s*(?:[A-Za-z_]\w*\s*(?::\s*[A-Za-z_][\w.\[\], ]*)?=\s*)?(?:\(\s*)*(?:\)\s*)*,?\s*"
 )
 _COMMENT = re.compile(r"#[^\n]*")
+_PLACEHOLDER = re.compile(r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*)\}(?!\})")
 # Characters that reorder how text is shown, or that show as nothing, so what a reader sees
 # isn't what the model reads: the bidi controls, the zero-width space, the word joiner and the
 # invisible operators, the byte order mark, the line and paragraph separators, the Mongolian vowel
@@ -53,6 +55,13 @@ def python_tree(lines: list[str]) -> ast.Module | None:
     return parsed(text)
 
 
+class StaticBinding(NamedTuple):
+    """A module-level string or environment-variable binding resolved statically."""
+
+    value: str | None
+    env_var: str | None
+
+
 class PlainStrings(NamedTuple):
     """A file's strings made only of plain literals, walked once, and the strings each line
     holds part of."""
@@ -63,9 +72,131 @@ class PlainStrings(NamedTuple):
     quoted: dict[int, str | None]
 
 
-def plain_strings(tree: ast.Module) -> PlainStrings:
+def _const_str(node: ast.expr | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _is_os_environ_get(func: ast.expr) -> bool:
+    if not isinstance(func, ast.Attribute):
+        return False
+    if func.attr == "getenv" and isinstance(func.value, ast.Name):
+        return func.value.id == "os"
+    if func.attr == "get" and isinstance(func.value, ast.Attribute):
+        return (
+            func.value.attr == "environ"
+            and isinstance(func.value.value, ast.Name)
+            and func.value.value.id == "os"
+        )
+    return False
+
+
+def _extract_env_call(node: ast.expr) -> tuple[str | None, str | None]:
+    """Return ``(env_var, default)`` for ``os.environ.get`` / ``os.getenv`` / ``os.environ[...]``."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) == 2:
+        env_var, default = _extract_env_call(node.values[0])
+        fallback = _const_str(node.values[1])
+        if env_var is not None and default is None and fallback is not None:
+            return env_var, fallback
+        return None, None
+    if isinstance(node, ast.Subscript):
+        if (
+            isinstance(node.value, ast.Attribute)
+            and node.value.attr == "environ"
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == "os"
+        ):
+            env_var = _const_str(node.slice)
+            if env_var:
+                return env_var, None
+        return None, None
+    if isinstance(node, ast.Call) and _is_os_environ_get(node.func):
+        env_var = _const_str(node.args[0]) if node.args else None
+        if not env_var:
+            return None, None
+        if len(node.args) >= 2:
+            return env_var, _const_str(node.args[1])
+        for kw in node.keywords:
+            if kw.arg == "default":
+                return env_var, _const_str(kw.value)
+        return env_var, None
+    return None, None
+
+
+def module_bindings(
+    tree: ast.Module, *, env_values: Mapping[str, str] | None = None
+) -> dict[str, StaticBinding]:
+    """Extract top-level static string and env-default bindings without running code."""
+    seen: dict[str, StaticBinding | None] = {}
+    for stmt in tree.body:
+        name: str | None = None
+        rhs: ast.expr | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            name, rhs = stmt.targets[0].id, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name, rhs = stmt.target.id, stmt.value
+        if name is None or rhs is None:
+            continue
+        literal = _literal_value(rhs, None)
+        if literal is not None:
+            seen[name] = (
+                None if _holds_a_control(literal) else StaticBinding(literal, None)
+            )
+            continue
+        env_var, default = _extract_env_call(rhs)
+        if env_var is not None:
+            override = (
+                env_values.get(env_var)
+                if env_values is not None and isinstance(env_values.get(env_var), str)
+                else None
+            )
+            resolved: str | None = None
+            if override:
+                resolved = None if _holds_a_control(override) else override
+            elif default is not None:
+                resolved = None if _holds_a_control(default) else default
+            seen[name] = StaticBinding(resolved, env_var)
+        else:
+            seen[name] = None
+    return {name: binding for name, binding in seen.items() if binding is not None}
+
+
+def resolve_placeholders(
+    texts: Sequence[str], bindings: Mapping[str, StaticBinding]
+) -> list[str]:
+    """Replace ``{NAME}`` placeholders using resolved static/env bindings."""
+    if not bindings:
+        return list(texts)
+
+    def _replace(match: re.Match[str]) -> str:
+        binding = bindings.get(match.group(1))
+        if binding is None:
+            return match.group(0)
+        if binding.value is not None:
+            return binding.value
+        if binding.env_var is not None:
+            return f"value set by {binding.env_var}"
+        return match.group(0)
+
+    return [_PLACEHOLDER.sub(_replace, text) for text in texts]
+
+
+def plain_strings(
+    tree: ast.Module,
+    *,
+    bindings: Mapping[str, StaticBinding] | None = None,
+    env_values: Mapping[str, str] | None = None,
+) -> PlainStrings:
     """Each plain string in ``tree`` once, for every part of the prompt the file holds."""
-    found = _plain_strings(tree)
+    resolved = (
+        bindings if bindings is not None else module_bindings(tree, env_values=env_values)
+    )
+    found = _plain_strings(tree, resolved)
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the
@@ -120,7 +251,9 @@ def _holds_a_control(text: str) -> bool:
     )
 
 
-def _plain_strings(tree: ast.Module) -> list[tuple[ast.expr, str]]:
+def _plain_strings(
+    tree: ast.Module, bindings: Mapping[str, StaticBinding] | None = None
+) -> list[tuple[ast.expr, str]]:
     """Each string expression made only of plain literals, with its value, outermost only, and
     only where it stands as the text itself: not where code changes it when the agent runs (a
     method called on it, a ``%``, a call's positional argument, a ``+`` with something else).
@@ -133,7 +266,7 @@ def _plain_strings(tree: ast.Module) -> list[tuple[ast.expr, str]]:
             waiting.extend((child, True) for child in ast.iter_child_nodes(node))
             continue
         operands = _operands(node)
-        values = [_literal_value(operand) for operand in operands]
+        values = [_literal_value(operand, bindings) for operand in operands]
         plain = [value for value in values if value is not None]
         if len(plain) == len(values):
             if stands_alone:
@@ -185,18 +318,32 @@ def _operands(node: ast.expr) -> list[ast.expr]:
     return operands
 
 
-def _literal_value(node: ast.expr) -> str | None:
-    """The value of one plain literal: a string, literals side by side, an f-string with no
-    ``{}``. None for anything else."""
+def _literal_value(
+    node: ast.expr, bindings: Mapping[str, StaticBinding] | None = None
+) -> str | None:
+    """The value of one plain literal: a string, literals side by side, or an f-string whose
+    placeholders all resolve from static/env bindings. None for anything else."""
     if isinstance(node, ast.Constant):
         return node.value if isinstance(node.value, str) else None
     if isinstance(node, ast.JoinedStr):
-        pieces = [
-            piece.value
-            for piece in node.values
-            if isinstance(piece, ast.Constant) and isinstance(piece.value, str)
-        ]
-        return "".join(pieces) if len(pieces) == len(node.values) else None
+        pieces: list[str] = []
+        for piece in node.values:
+            if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
+                pieces.append(piece.value)
+            elif (
+                bindings
+                and isinstance(piece, ast.FormattedValue)
+                and piece.conversion == -1
+                and piece.format_spec is None
+                and isinstance(piece.value, ast.Name)
+            ):
+                binding = bindings.get(piece.value.id)
+                if binding is None or binding.value is None:
+                    return None
+                pieces.append(binding.value)
+            else:
+                return None
+        return "".join(pieces)
     return None
 
 

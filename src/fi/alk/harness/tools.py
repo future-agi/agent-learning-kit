@@ -1371,11 +1371,13 @@ def _quote_matches(quote: str, contract: AgentContract, named: str) -> str | Non
 @dataclass
 class _PromptReader:
     root: Path
+    env_values: dict[str, str] | None = None
     lines_of: dict[Path, list[str]] = field(default_factory=dict)
     too_large: set[Path] = field(default_factory=set)
     found_at: dict[str, Path | None] = field(default_factory=dict)
-    # Each Python file's plain strings, walked once for all the parts it holds.
+    # Each Python file's plain strings and static bindings, walked once for all parts it holds.
     strings_of: dict[Path, Any] = field(default_factory=dict)
+    bindings_of: dict[Path, dict[str, Any]] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
 
@@ -1456,7 +1458,7 @@ class _PromptReader:
         self, path: Path, lines: list[str], where: Any, excerpt: str
     ) -> str | None:
         """The part's text, or None to keep it as written."""
-        from .prompt_text import plain_strings, prompt_text, python_tree
+        from .prompt_text import module_bindings, plain_strings, prompt_text, python_tree
 
         if path.suffix != ".py":
             # A prompt file that isn't Python is text already.
@@ -1464,7 +1466,13 @@ class _PromptReader:
         try:
             if path not in self.strings_of:
                 tree = python_tree(lines)
-                self.strings_of[path] = None if tree is None else plain_strings(tree)
+                if tree is None:
+                    self.strings_of[path] = None
+                    self.bindings_of[path] = {}
+                else:
+                    bindings = module_bindings(tree, env_values=self.env_values)
+                    self.bindings_of[path] = bindings
+                    self.strings_of[path] = plain_strings(tree, bindings=bindings)
             strings = self.strings_of[path]
             if strings is None:
                 return None
@@ -1472,8 +1480,31 @@ class _PromptReader:
         except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
             # Whatever reading the text fails on, the lines as written are saved, as before.
             self.strings_of[path] = None
+            self.bindings_of[path] = {}
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
+
+    def collect_bindings(self, sources: list[Any]) -> dict[str, Any]:
+        """Collect static/env bindings from Python files referenced by ``sources``."""
+        from .prompt_text import module_bindings, python_tree
+
+        merged: dict[str, Any] = {}
+        for where in sources:
+            path = self.found_at.get(where.path)
+            if path is None or path.suffix != ".py" or path not in self.lines_of:
+                continue
+            if path not in self.bindings_of:
+                try:
+                    tree = python_tree(self.lines_of[path])
+                    self.bindings_of[path] = (
+                        {}
+                        if tree is None
+                        else module_bindings(tree, env_values=self.env_values)
+                    )
+                except Exception:  # noqa: BLE001 - keep rules as written on parse errors
+                    self.bindings_of[path] = {}
+            merged.update(self.bindings_of[path])
+        return merged
 
 
 def _clear_copied_text(contract: AgentContract) -> None:
@@ -1489,6 +1520,7 @@ def _copy_prompt(
     source_root: Path,
     as_text: list[str] | None = None,
     part_texts: list[str] | None = None,
+    env_values: dict[str, str] | None = None,
 ) -> list[str]:
     """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
     and copy each worker's `prompt_from` into `worker.instructions`.
@@ -1497,8 +1529,10 @@ def _copy_prompt(
     ``prompt_text``), the prompt's text is put in it, and each part's text, in order, in
     ``part_texts`` when that is given. The save checks the quote against the lines as written,
     then keeps the text, in the excerpt and in each part's own copy."""
+    from .prompt_text import resolve_placeholders
+
     _clear_copied_text(contract)
-    reader = _PromptReader(source_root.resolve())
+    reader = _PromptReader(source_root.resolve(), env_values=env_values)
     texts: list[str | None] | None = None if as_text is None else []
     parts, problems = reader.copy(
         contract.system_prompt_from, "system_prompt_from", texts=texts
@@ -1525,6 +1559,14 @@ def _copy_prompt(
             as_text.append("\n\n".join(plain))
             if part_texts is not None:
                 part_texts.extend(plain)
+        if contract.hard_constraints:
+            bindings = reader.collect_bindings(contract.system_prompt_from)
+            if bindings:
+                resolved_rules = resolve_placeholders(
+                    contract.hard_constraints, bindings
+                )
+                if _redact(list(resolved_rules)) == list(resolved_rules):
+                    contract.hard_constraints = resolved_rules
 
     for w_index, worker in enumerate(contract.workers):
         if not worker.prompt_from:
