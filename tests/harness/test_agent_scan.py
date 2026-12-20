@@ -2994,7 +2994,7 @@ def test_model_error_failure_message_matches_error_kind(
 def test_free_code_walk_discovers_node_http_agent_from_package_json_without_model_step(
     tmp_path, ai
 ) -> None:
-    """A Node subfolder with package.json start script, runtime agent dep + import, and HTTP listen is found for free."""
+    """A Node subfolder with package.json start script, non-builder runtime import, and HTTP listen is found for free."""
     source = _write(
         tmp_path / "source",
         {
@@ -3010,9 +3010,9 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
             ),
             "agents/social-post/server.mjs": (
                 "import http from 'node:http';\n"
-                "import { agent } from '@future-agi/omega-runtime';\n"
-                "const bot = agent({ name: 'social' });\n"
-                "const server = http.createServer((_req, res) => res.end(String(bot)));\n"
+                "import { createRuntime } from '@future-agi/omega-runtime';\n"
+                "const runtime = createRuntime({ name: 'social' });\n"
+                "const server = http.createServer((_req, res) => res.end(String(runtime)));\n"
                 "server.listen(process.env.PORT || 3000);\n"
             ),
         },
@@ -3063,9 +3063,9 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                 ),
                 "app/server.mjs": (
                     "import http from 'node:http';\n"
-                    "import { agent } from '@future-agi/omega-runtime';\n"
-                    "const bot = agent({ name: 'dev-only' });\n"
-                    "http.createServer((_req, res) => res.end(String(bot))).listen(3000);\n"
+                    "import { createRuntime } from '@future-agi/omega-runtime';\n"
+                    "const runtime = createRuntime({ name: 'dev-only' });\n"
+                    "http.createServer((_req, res) => res.end(String(runtime))).listen(3000);\n"
                 ),
             },
         ),
@@ -3106,9 +3106,9 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                 ),
                 "lib/index.mjs": (
                     "import http from 'node:http';\n"
-                    "import { agent } from '@future-agi/omega-runtime';\n"
-                    "const bot = agent({ name: 'lib-bot' });\n"
-                    "http.createServer((_req, res) => res.end(String(bot))).listen(3000);\n"
+                    "import { createRuntime } from '@future-agi/omega-runtime';\n"
+                    "const runtime = createRuntime({ name: 'lib-bot' });\n"
+                    "http.createServer((_req, res) => res.end(String(runtime))).listen(3000);\n"
                 ),
             },
         ),
@@ -3146,9 +3146,9 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                     }
                 ),
                 "comments/server.ts": (
-                    "import { agent } from '@future-agi/omega-runtime';\n"
+                    "import { createRuntime } from '@future-agi/omega-runtime';\n"
                     "// http.createServer().listen(3000)\n"
-                    "class Factory { createServer(): Promise<void> { return agent({}); } }\n"
+                    "class Factory { createServer(): Promise<void> { return createRuntime({}); } }\n"
                     "history.listen(() => {});\n"
                 ),
             },
@@ -3172,8 +3172,8 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                     "http.createServer((_req, res) => res.end('ok')).listen(3000);\n"
                 ),
                 "split/unused_worker.mjs": (
-                    "import { agent } from '@future-agi/omega-runtime';\n"
-                    "export const bot = agent({ name: 'unused' });\n"
+                    "import { createRuntime } from '@future-agi/omega-runtime';\n"
+                    "export const runtime = createRuntime({ name: 'unused' });\n"
                 ),
             },
         ),
@@ -3220,9 +3220,9 @@ def test_mixed_weak_python_and_node_server_still_asks_model(tmp_path, ai) -> Non
             ),
             "node_app/server.mjs": (
                 "import http from 'node:http';\n"
-                "import { agent } from '@future-agi/omega-runtime';\n"
-                "const bot = agent({ name: 'x' });\n"
-                "http.createServer((_req, res) => res.end(String(bot))).listen(3000);\n"
+                "import { createRuntime } from '@future-agi/omega-runtime';\n"
+                "const runtime = createRuntime({ name: 'x' });\n"
+                "http.createServer((_req, res) => res.end(String(runtime))).listen(3000);\n"
             ),
         },
     )
