@@ -3616,3 +3616,81 @@ def test_select_python_requirements_allows_clean_https_index_url_and_refuses_uns
         req.write_text(bad_line, encoding="utf-8")
         with pytest.raises(GeneratedRuntimeError):
             select_python_requirements(tmp_path, ["requirements-extra.txt"])
+
+
+def test_select_python_requirements_rejects_divergent_include_paths_and_separates_pip(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        python_requirements_root,
+        select_python_requirements,
+    )
+
+    # Valid single-line includes with conservative relative paths still pass.
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "sub" / "constraints.txt").write_text(
+        "requests<3.0\n", encoding="utf-8"
+    )
+    req = tmp_path / "requirements-extra.txt"
+    req.write_text(
+        "-r sub/x.txt\n"
+        "-c sub/constraints.txt # inline comment\n"
+        "--requirement=sub/x.txt\n"
+        "--constraint sub/constraints.txt\n",
+        encoding="utf-8",
+    )
+    assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
+        "requirements-extra.txt",
+    )
+
+    # Plant local decoy files a permissive parser would walk instead of uv's target.
+    (tmp_path / "a#b.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "https:" / "other.example").mkdir(parents=True)
+    (tmp_path / "https:" / "other.example" / "r.txt").write_text(
+        "requests>=2.0\n", encoding="utf-8"
+    )
+    (tmp_path / "${PYTHONUNBUFFERED}.txt").write_text(
+        "requests>=2.0\n", encoding="utf-8"
+    )
+    (tmp_path / "a.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "a").write_text("requests>=2.0\n", encoding="utf-8")
+
+    for bad_include in (
+        # (a) backslash unquoting vs path normalization
+        "-r sub\\x.txt\n",
+        # (b) inline '#' comment truncation
+        "-r a#b.txt\n",
+        # (c) URL scheme with local double-slash decoy
+        "-r https://other.example/r.txt\n",
+        # (d) environment variable expansion with literal decoy
+        "-r ${PYTHONUNBUFFERED}.txt\n",
+        # (e) trailing backslash at EOF and line continuations on includes
+        "-r a.txt \\",
+        "-r a.txt \\\n",
+        "-r \\\na.txt\n",
+        "-r a\\\n.txt\n",
+        # (f) control-character whitespace/comment divergence
+        "-r a\x1f#b\n",
+        "-r a.txt\x1f\n",
+        "-r a.txt\r# comment\n",
+        "-r a.txt\x0b\n",
+        "-r a.txt\u00a0\n",
+        # quotes, spaces, double-slash, and constraint variants
+        '-r "a.txt"\n',
+        "-c sub\\x.txt\n",
+        "--requirement=https://other.example/r.txt\n",
+        "--constraint=${PYTHONUNBUFFERED}.txt\n",
+        "-r sub//x.txt\n",
+    ):
+        req.write_bytes(bad_include.encode("utf-8"))
+        with pytest.raises(GeneratedRuntimeError):
+            select_python_requirements(tmp_path, ["requirements-extra.txt"])
+
+    # python_requirements_root uses the pip line reader (no separator on continuations).
+    repo = tmp_path / "repo"
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    (sub / "requirements.txt").write_text("-e ..\\\n/..\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == repo.resolve()
