@@ -9109,3 +9109,299 @@ def test_turn_ending_persisted_and_replays_assistant_message_after_emit_failure(
     assert emitted[0][1]["payload"]["text"] == "All checks green."
     assert emitted[1][1]["payload"]["replayed"] is True
     assert "final_text" not in emitted[1][1]["payload"]
+
+
+def test_merge_usage_combines_prior_and_retry_spend() -> None:
+    from fi.alk.harness.hosted_chat_entrypoint import _merge_usage
+
+    prior = {
+        "tokens_in": 1200,
+        "tokens_out": 300,
+        "usd": 0.012345,
+        "unpriced_turns": 1,
+        "models": ["gpt-4o-mini"],
+    }
+    current = {
+        "tokens_in": 800,
+        "tokens_out": 200,
+        "usd": 0.007655,
+        "unpriced_turns": 0,
+        "models": ["claude-sonnet-4-5", "gpt-4o-mini"],
+    }
+    merged = _merge_usage(prior, current)
+    assert merged["tokens_in"] == 2000
+    assert merged["tokens_out"] == 500
+    assert merged["usd"] == 0.02
+    assert merged["unpriced_turns"] == 1
+    assert merged["models"] == ["claude-sonnet-4-5", "gpt-4o-mini"]
+    assert _merge_usage(None, current) == current
+
+
+def test_retried_turn_reports_cumulative_usage_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _StubClient:
+        capabilities = SimpleNamespace(conversation_id="conv-spend-1")
+        turn_context: dict[str, Any] = {}
+
+        async def emit(self, event_type: str, **kwargs: Any) -> None:
+            emitted.append((event_type, kwargs))
+
+        async def checkpoint(self, _ws: Path, **_kwargs: Any) -> dict[str, Any]:
+            return {"stored": True}
+
+    def _make_runtime() -> hce.HostedChatRuntime:
+        rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
+        rt.workspace = tmp_path
+        rt.job = {}
+        rt.client = _StubClient()
+        rt.conversation = SimpleNamespace(
+            stage_name="builder",
+            stage=None,
+            say=AsyncMock(return_value=None),
+        )
+        rt._checkpoint_lock = asyncio.Lock()
+        rt._last_tool_checkpoint_at = None
+        rt._tool_checkpoint_debounce_seconds = 60.0
+        rt._turn_acknowledged_through = 0
+        rt._tool_names = []
+        rt._turn_message_id = ""
+        rt._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+        rt._turn_prior_usage = None
+        rt._terminal_turn_failure = ""
+        rt._last_health = ""
+        rt._failed_turns = 0
+        rt._partial_turns = 0
+        rt._last_failure_error = ""
+        rt._endings = None
+        rt._loose_ending_paths = set()
+        rt._pending_endings = {}
+        rt._nudge = None
+        rt._from_platform = False
+        rt._control_only = lambda: False  # type: ignore[method-assign]
+        rt._record_provider_session = lambda: False  # type: ignore[method-assign]
+        rt._build_finished_stamp = lambda: None  # type: ignore[method-assign]
+        rt._progress_mark = lambda: None  # type: ignore[method-assign]
+        rt._publish_if_changed = AsyncMock(return_value=("", False))
+        rt._review_line = lambda: ""  # type: ignore[method-assign]
+        rt._report_again_if_written = AsyncMock(return_value=None)
+        rt._overview = AsyncMock(return_value={})
+        rt._close_with_proof_counts = lambda text, _before: text
+        rt._closing_status = lambda _overview: "Done."
+        rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+        rt._pump_events = AsyncMock(return_value=None)
+        rt._turn_until_interrupted = AsyncMock(return_value=None)
+        return rt
+
+    # Attempt 1: journal is "started", spend accrues, real _checkpoint persists spend.
+    attempt1 = _make_runtime()
+    attempt1._turn_message_id = "msg-retry-1"
+    attempt1._write_journal({"msg-retry-1": "started"})
+    attempt1_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "tokens_in": 1000,
+                "tokens_out": 250,
+                "model_turns": {"gpt-4o": 1},
+            }
+        ],
+        "total_usd": 0.015,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: attempt1_snap)
+    asyncio.run(attempt1._checkpoint(force=True))
+    assert (tmp_path / hce._TURN_SPEND).is_file()
+
+    # Restart: drive through _run_command; retry adds spend and reports total.
+    empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    attempt2_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "tokens_in": 500,
+                "tokens_out": 150,
+                "model_turns": {"claude-sonnet-4-5": 1},
+            }
+        ],
+        "total_usd": 0.010,
+        "unpriced_turns": 0,
+    }
+    snaps = iter([empty_snap, attempt2_snap, attempt2_snap])
+    monkeypatch.setattr(spend, "snapshot", lambda: next(snaps, attempt2_snap))
+
+    restarted = _make_runtime()
+    asyncio.run(
+        restarted._run_command(
+            sequence=2,
+            message_id="msg-retry-1",
+            payload={"text": "continue"},
+        )
+    )
+
+    completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
+    assert len(completed) == 1
+    usage = completed[0]["usage"]
+    assert usage["tokens_in"] == 1500
+    assert usage["tokens_out"] == 400
+    assert usage["usd"] == 0.025
+    assert usage["models"] == ["claude-sonnet-4-5", "gpt-4o"]
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+
+
+def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    saved_sessions: list[list[dict[str, Any]]] = []
+
+    class _StubClient:
+        capabilities = SimpleNamespace(conversation_id="conv-spend-2")
+
+        def __init__(self, turn_context: dict[str, Any] | None = None) -> None:
+            self.turn_context: dict[str, Any] = dict(turn_context or {})
+
+        async def emit(self, event_type: str, **kwargs: Any) -> None:
+            emitted.append((event_type, kwargs))
+
+        async def checkpoint(self, _ws: Path, **_kwargs: Any) -> dict[str, Any]:
+            return {"stored": True}
+
+        async def append_session(
+            self, _key: dict[str, str], entries: list[dict[str, Any]]
+        ) -> None:
+            saved_sessions.append(entries)
+
+        async def load_session(self, _key: dict[str, str]) -> dict[str, Any]:
+            return {"entries": [e for batch in saved_sessions for e in batch]}
+
+    def _make_runtime(
+        *,
+        control_only: bool = False,
+        from_platform: bool = False,
+        turn_context: dict[str, Any] | None = None,
+    ) -> hce.HostedChatRuntime:
+        rt = hce.HostedChatRuntime.__new__(hce.HostedChatRuntime)
+        rt.workspace = tmp_path
+        rt.job = {}
+        rt.client = _StubClient(turn_context)
+        rt.conversation = SimpleNamespace(stage_name="builder", stage=None)
+        rt._checkpoint_lock = asyncio.Lock()
+        rt._last_tool_checkpoint_at = None
+        rt._tool_checkpoint_debounce_seconds = 60.0
+        rt._turn_message_id = ""
+        rt._turn_spent = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+        rt._turn_prior_usage = None
+        rt._endings = None
+        rt._loose_ending_paths = set()
+        rt._pending_endings = {}
+        rt._skipped_endings = set()
+        rt._checkpointed_journal = {}
+        rt._nudge = None
+        rt._tool_names = {}
+        rt._from_platform = from_platform
+        rt._land_on_turn_complete = False
+        rt._restart_after_turn = False
+        rt._control_only = lambda: control_only  # type: ignore[method-assign]
+        rt._record_provider_session = lambda: False  # type: ignore[method-assign]
+        rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
+        return rt
+
+    # Control-only _checkpoint records in-progress spend via _record_turn_spend,
+    # ignores malformed entries, and _restore_coordinator_state reloads it cleanly.
+    rt = _make_runtime(control_only=True)
+    rt._turn_message_id = "msg-retry-2"
+    rt._write_journal({"msg-retry-2": "started"})
+    rt._write_dotfile(
+        hce._TURN_SPEND,
+        {"msg-bad": {"usd": "not-a-number"}},
+    )
+    ctrl_snap = {
+        "stages": [
+            {
+                "stage": "builder",
+                "tokens_in": 900,
+                "tokens_out": 100,
+                "model_turns": {"gpt-4o": 1},
+            }
+        ],
+        "total_usd": 0.012,
+        "unpriced_turns": 0,
+    }
+    monkeypatch.setattr(spend, "snapshot", lambda: ctrl_snap)
+    asyncio.run(rt._checkpoint(force=True))
+    saved_spend = saved_sessions[-1][0]["files"][hce._TURN_SPEND]
+    assert list(saved_spend.keys()) == ["msg-retry-2"]
+    assert saved_spend["msg-retry-2"]["tokens_in"] == 900
+    assert saved_spend["msg-retry-2"]["tokens_out"] == 100
+    assert saved_spend["msg-retry-2"]["usd"] == 0.012
+    assert saved_spend["msg-retry-2"]["models"] == ["gpt-4o"]
+    (tmp_path / hce._TURN_SPEND).unlink()
+    asyncio.run(rt._restore_coordinator_state())
+    restored_spend = rt._read_turn_spend()
+    assert list(restored_spend.keys()) == ["msg-retry-2"]
+    assert restored_spend["msg-retry-2"]["tokens_in"] == 900
+
+    # Second restart hits state == "retried": emits interrupted ending with prior usage.
+    rt._write_journal({"msg-retry-2": "retried"})
+    empty_snap = {"stages": [], "total_usd": 0.0, "unpriced_turns": 0}
+    monkeypatch.setattr(spend, "snapshot", lambda: empty_snap)
+    rt2 = _make_runtime(control_only=False)
+    asyncio.run(
+        rt2._run_command(
+            sequence=3,
+            message_id="msg-retry-2",
+            payload={"text": "continue"},
+        )
+    )
+    completed = [kw["payload"] for et, kw in emitted if et == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["interrupted"] is True
+    assert completed[0]["outcome"] == "interrupted"
+    assert completed[0]["usage"]["tokens_in"] == 900
+    assert completed[0]["usage"]["usd"] == 0.012
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+
+    # Build-over redelivery clears in-progress spend locally and in coordinator_state.
+    rt_active = _make_runtime(control_only=True)
+    rt_active._turn_message_id = "msg-over-1"
+    rt_active._write_journal({"msg-over-1": "started"})
+    monkeypatch.setattr(spend, "snapshot", lambda: ctrl_snap)
+    asyncio.run(rt_active._checkpoint(force=True))
+    assert "msg-over-1" in saved_sessions[-1][0]["files"][hce._TURN_SPEND]
+    assert (tmp_path / hce._TURN_SPEND).is_file()
+
+    rt_over = _make_runtime(
+        control_only=True,
+        from_platform=True,
+        turn_context={"status": {"state": "canceled"}},
+    )
+    asyncio.run(
+        rt_over._run_command(
+            sequence=4,
+            message_id="msg-over-1",
+            payload={"text": "build"},
+        )
+    )
+    assert emitted[-1][0] == "turn_completed"
+    assert emitted[-1][1]["payload"] == {
+        "command_message_id": "msg-over-1",
+        "ignored": "the build is over",
+    }
+    assert not (tmp_path / hce._TURN_SPEND).exists()
+    assert hce._TURN_SPEND not in saved_sessions[-1][0]["files"]
+    asyncio.run(rt_over._restore_coordinator_state())
+    assert rt_over._read_turn_spend() == {}
