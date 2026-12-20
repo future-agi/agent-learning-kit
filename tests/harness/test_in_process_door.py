@@ -2185,19 +2185,37 @@ def test_js_in_process_door_handles_getter_only_frozen_exports_route_refusal_and
             "module.exports = Object.freeze({ lockedOp: (a) => ({ kept: a.x }) });\n",
             encoding="utf-8",
         )
+        # 2b. Frozen callable export (function with bound property) -> clone preserves
+        #     callability, name/length, sibling properties, and wraps bound property.
+        frozen_fn_mod = tmp_path / "frozen_fn_tools.cjs"
+        frozen_fn_mod.write_text(
+            "function api(x) { return { base: x }; }\n"
+            "module.exports = Object.freeze(\n"
+            "  Object.assign(api, { op: (a) => ({ keptFn: a.n }), label: 'v1' })\n"
+            ");\n",
+            encoding="utf-8",
+        )
         agent_normal = tmp_path / "agent_normal.cjs"
         agent_normal.write_text(
             "const g1 = require('./esbuild_tools.cjs');\n"
             "const g2 = require('./esbuild_tools.cjs');\n"
             "const f1 = require('./frozen_tools.cjs');\n"
             "const f2 = require('./frozen_tools.cjs');\n"
+            "const c1 = require('./frozen_fn_tools.cjs');\n"
+            "const c2 = require('./frozen_fn_tools.cjs');\n"
             "const r1 = g1.doRefund({ id: 'G1' });\n"
             "const r2 = g2.lookupOrder({ id: 'G2' });\n"
             "const r3 = f1.lockedOp({ x: 9 });\n"
+            "const r4 = c1(5);\n"
+            "const r5 = c1.op({ n: 7 });\n"
             "process.stdout.write(JSON.stringify({\n"
-            "  r1, r2, r3,\n"
+            "  r1, r2, r3, r4, r5,\n"
             "  sameGetter: g1 === g2,\n"
             "  sameFrozen: f1 === f2,\n"
+            "  sameFrozenFn: c1 === c2,\n"
+            "  frozenFnName: c1.name,\n"
+            "  frozenFnLength: c1.length,\n"
+            "  frozenFnLabel: c1.label,\n"
             "  esModule: g1.__esModule,\n"
             "  unreached: Array.from(globalThis.__alk_world_door_unreached__),\n"
             "}));\n",
@@ -2211,6 +2229,7 @@ def test_js_in_process_door_handles_getter_only_frozen_exports_route_refusal_and
                 {"module": str(getter_mod), "export": "lookupOrder", "tool": "lookup_order"},
                 {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
                 {"module": str(frozen_mod), "export": "missingExport", "tool": "missing_op"},
+                {"module": str(frozen_fn_mod), "export": "op", "tool": "frozen_fn_op"},
             ],
             door_url=door_url,
             mark_path=mark_normal,
@@ -2231,8 +2250,14 @@ def test_js_in_process_door_handles_getter_only_frozen_exports_route_refusal_and
         assert out["r1"] == {"ok": True, "id": "G1"}
         assert out["r2"] == {"found": "G2"}
         assert out["r3"] == {"kept": 9}
+        assert out["r4"] == {"base": 5}
+        assert out["r5"] == {"keptFn": 7}
         assert out["sameGetter"] is True
         assert out["sameFrozen"] is True
+        assert out["sameFrozenFn"] is True
+        assert out["frozenFnName"] == "api"
+        assert out["frozenFnLength"] == 1
+        assert out["frozenFnLabel"] == "v1"
         assert out["esModule"] is True
         assert out["unreached"] == ["missing_op"]
         assert mark_normal.is_file()
@@ -2240,16 +2265,21 @@ def test_js_in_process_door_handles_getter_only_frozen_exports_route_refusal_and
             "do_refund",
             "lookup_order",
             "locked_op",
+            "frozen_fn_op",
         ]
 
         # 3. Fail-closed mode (dedicated ALK_WORLD_DOOR_JS_FAIL_CLOSED env var) refuses
-        #    a mistyped/missing export and does NOT write the mark file.
+        #    a mistyped/missing export and does NOT write the mark file even when an
+        #    earlier binding on the same module succeeded.
         agent_missing = tmp_path / "agent_missing.cjs"
         agent_missing.write_text("require('./frozen_tools.cjs');\n", encoding="utf-8")
         mark_fc = tmp_path / "fail_closed.mark"
         env_fc = write_js_door_preload(
             tmp_path / "preload fail closed",
-            [{"module": str(frozen_mod), "export": "mistypedName", "tool": "mistyped_op"}],
+            [
+                {"module": str(frozen_mod), "export": "lockedOp", "tool": "locked_op"},
+                {"module": str(frozen_mod), "export": "mistypedName", "tool": "mistyped_op"},
+            ],
             door_url=door_url,
             mark_path=mark_fc,
             fail_closed=True,

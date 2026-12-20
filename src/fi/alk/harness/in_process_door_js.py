@@ -852,7 +852,22 @@ function cloneWithReplacementProperty(target, propKey, replacementDesc) {
       return Reflect.apply(target, this, args);
     };
     Object.setPrototypeOf(clone, proto);
-    copyFunctionMetadata(clone, target, target.name || "exports");
+    try {
+      Object.defineProperty(clone, "name", {
+        value: target.name || "exports",
+        configurable: true,
+      });
+    } catch (_err) {
+      // ignore name copy errors
+    }
+    try {
+      Object.defineProperty(clone, "length", {
+        value: target.length,
+        configurable: true,
+      });
+    } catch (_err) {
+      // ignore length copy errors
+    }
   } else {
     clone = Object.create(proto);
   }
@@ -1089,16 +1104,20 @@ function installHook() {
     if (!matched || matched.length === 0) {
       return loaded;
     }
+    let anyWrapped = false;
     for (const binding of matched) {
       const outcome = patchExport(loaded, binding.export, binding.tool, resolved);
       loaded = outcome.value;
       if (outcome.wrapped) {
-        writeMarkOnce();
+        anyWrapped = true;
       } else if (FAIL_CLOSED && !outcome.passthrough) {
         throw new ToolUnavailable(
           `world door could not wrap bound tool "${binding.tool}"`
         );
       }
+    }
+    if (anyWrapped) {
+      writeMarkOnce();
     }
     return loaded;
   };
@@ -1141,7 +1160,9 @@ def write_js_door_preload(
         if existing_node_options is None
         else existing_node_options
     ).strip()
-    node_options = f"{base_options} {require_flag}".strip() if base_options else require_flag
+    node_options = (
+        f"{base_options} {require_flag}".strip() if base_options else require_flag
+    )
     env = {
         "NODE_OPTIONS": node_options,
         "ALK_WORLD_DOOR_URL": door_url.rstrip("/"),
