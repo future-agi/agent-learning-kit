@@ -824,3 +824,216 @@ def test_repeat_read_guard_resets_on_non_read_tool_and_history_pruning(
         assert not reread.get("is_error")
 
     asyncio.run(exercise())
+
+
+def test_worker_read_guard_scopes_state_per_run_not_worker_name(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "shared.py"
+    target.write_text("line1 = 1\nline2 = 2\n", encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Worker test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(
+        t for t in session._tools(agent_key="agent_reader") if t.name == "Read"
+    )
+    run1_ctx = SimpleNamespace(isolation_scope="run-1")
+    run2_ctx = SimpleNamespace(isolation_scope="run-2")
+
+    async def exercise():
+        session._calls = 1
+        first = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=run1_ctx
+        )
+        assert not first.get("is_error")
+
+        # Same run re-reading is refused.
+        session._calls = 2
+        dup = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=run1_ctx
+        )
+        assert dup.get("is_error") is True
+
+        # Fresh/parallel worker run of the same worker name is NOT refused.
+        session._calls = 3
+        fresh = await read_tool.run_async(
+            args={"file_path": str(target)}, tool_context=run2_ctx
+        )
+        assert not fresh.get("is_error")
+
+    asyncio.run(exercise())
+
+
+def test_forget_old_reads_invalidates_only_dropped_paths_once(tmp_path) -> None:
+    from types import SimpleNamespace
+    from google.genai import types
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import (
+        _READ_CHARS_BEFORE_FORGETTING,
+        VertexGeminiSession,
+    )
+
+    dropped_file = tmp_path / "old.py"
+    kept_file = tmp_path / "recent.py"
+    dropped_file.write_text("old = 1\n", encoding="utf-8")
+    kept_file.write_text("new = 2\n", encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Prune test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+
+    async def exercise():
+        session._calls = 1
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(dropped_file)}, tool_context=None
+            )
+        ).get("is_error")
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(kept_file)}, tool_context=None
+            )
+        ).get("is_error")
+
+        big = "x" * (_READ_CHARS_BEFORE_FORGETTING // 2 + 5000)
+        contents = [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id="r1", name="Read", args={"file_path": str(dropped_file)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id="r2", name="Read", args={"file_path": str(kept_file)}
+                        )
+                    ),
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            id="r3", name="Read", args={"file_path": str(kept_file)}
+                        )
+                    ),
+                ],
+            ),
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id="r1", name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id="r2", name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id="r3", name="Read", response={"content": [{"text": big}]}
+                        )
+                    ),
+                ],
+            ),
+        ]
+        session._before_main_call(None, SimpleNamespace(contents=contents))
+
+        # Dropped file can now be re-read; kept file is STILL blocked.
+        session._calls = 2
+        assert not (
+            await read_tool.run_async(
+                args={"file_path": str(dropped_file)}, tool_context=None
+            )
+        ).get("is_error")
+        still_blocked = await read_tool.run_async(
+            args={"file_path": str(kept_file)}, tool_context=None
+        )
+        assert still_blocked.get("is_error") is True
+
+        # Second call with same already-forgotten history does not re-invalidate.
+        session._before_main_call(None, SimpleNamespace(contents=contents))
+        session._calls = 3
+        still_blocked2 = await read_tool.run_async(
+            args={"file_path": str(kept_file)}, tool_context=None
+        )
+        assert still_blocked2.get("is_error") is True
+
+    asyncio.run(exercise())
+
+
+def test_user_turn_compaction_and_non_int_offset_normalization(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import SessionSpec
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+
+    target = tmp_path / "norm.py"
+    target.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 20)), encoding="utf-8")
+    session = VertexGeminiSession(
+        SessionSpec(
+            system_prompt="Norm test",
+            builtins=("Read",),
+            cwd=str(tmp_path),
+            max_turns=20,
+        ),
+        model="gemini-3.7-flash",
+    )
+    read_tool = next(t for t in session._tools() if t.name == "Read")
+
+    async def exercise():
+        session._calls = 1
+        first = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1.0, "limit": "5"},
+            tool_context=None,
+        )
+        assert not first.get("is_error")
+
+        session._calls = 2
+        dup = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert dup.get("is_error") is True
+
+        # Compaction / trim (shrinking contents) clears main agent seen reads.
+        session._last_main_contents_len = 10
+        session._before_main_call(None, SimpleNamespace(contents=["only-1"]))
+        session._calls = 3
+        after_compact = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert not after_compact.get("is_error")
+
+        # User turn clears both main seen reads and streak (even after stopped).
+        session._rereads.streak[""] = 10
+        session._rereads.stopped = "stopped"
+        session._rereads.on_user_turn()
+        assert session._rereads.stopped == ""
+        assert session._rereads.streak == {}
+        session._calls = 4
+        after_turn = await read_tool.run_async(
+            args={"file_path": str(target), "offset": 1, "limit": 5},
+            tool_context=None,
+        )
+        assert not after_turn.get("is_error")
+
+    asyncio.run(exercise())

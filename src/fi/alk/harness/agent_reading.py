@@ -99,8 +99,13 @@ def _explicit_call_limit() -> int | None:
     try:
         calls = int(raw)
     except ValueError:
-        return None
-    return calls if calls > 0 else None
+        calls = 0
+    if calls > 0:
+        return calls
+    logger.warning(
+        "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
+    )
+    return None
 
 
 def call_limit_setting() -> int:
@@ -109,18 +114,8 @@ def call_limit_setting() -> int:
     Anything else falls back to the default rather than to no limit, so a mistyped setting never
     lets a reading run unbounded.
     """
-    raw = os.environ.get(CALL_LIMIT_ENV, "").strip()
-    try:
-        calls = int(raw)
-    except ValueError:
-        calls = 0
-    if calls > 0:
-        return calls
-    if raw:
-        logger.warning(
-            "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
-        )
-    return DEFAULT_CALL_LIMIT
+    explicit = _explicit_call_limit()
+    return explicit if explicit is not None else DEFAULT_CALL_LIMIT
 
 
 def _hosted(job: HarnessJob) -> bool:
@@ -456,7 +451,7 @@ async def _reading(
     # One budget for the whole reading, its readers' calls and the reminder's included.
     explicit_limit = _explicit_call_limit()
     opened.spec.call_budget = (
-        explicit_limit if explicit_limit is not None else call_limit_setting()
+        explicit_limit if explicit_limit is not None else DEFAULT_CALL_LIMIT
     )
     if explicit_limit is not None and explicit_limit > opened.spec.max_turns:
         opened.spec.max_turns = explicit_limit
