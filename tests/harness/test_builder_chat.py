@@ -9301,8 +9301,13 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
         rt._endings = None
         rt._loose_ending_paths = set()
         rt._pending_endings = {}
+        rt._skipped_endings = set()
         rt._checkpointed_journal = {}
+        rt._nudge = None
+        rt._tool_names = {}
         rt._from_platform = False
+        rt._land_on_turn_complete = False
+        rt._restart_after_turn = False
         rt._control_only = lambda: control_only  # type: ignore[method-assign]
         rt._record_provider_session = lambda: False  # type: ignore[method-assign]
         rt._consolidate_ending_shards = lambda: None  # type: ignore[method-assign]
