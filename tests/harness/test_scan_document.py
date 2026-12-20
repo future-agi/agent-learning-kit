@@ -186,6 +186,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "required_env_choices",
         "entry_options",
         "instrumentation",
+        "code_project",
         "tools",
         "tool_names",
         "prompt",

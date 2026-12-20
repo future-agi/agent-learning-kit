@@ -1414,7 +1414,9 @@ def _enrich_rows_static(
             prompt_files=new_prompt_files,
         )
         row_code_project = row.code_project or _detect_code_project(
-            source, candidate.subfolder, deeper
+            scan.source,
+            candidate.subfolder,
+            _deeper_subfolders(candidate.subfolder, all_subfolders),
         )
         enriched.append(
             replace(
