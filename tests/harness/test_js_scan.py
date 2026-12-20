@@ -1215,7 +1215,7 @@ def test_omega_runtime_ts_ast_and_end_to_end_walk_and_framework_detection(
     assert rich["framework"] == "omega" or rich["framework_label"] == "omega"
     assert rich["legacy"]["name"] == "other"
     assert rich["legacy"]["label"] == "omega"
-    assert "langchain" in framework_detection._DOMINATES["omega"]
+    assert "langchain" in framework_detection._SUPERCEDES["omega"]
     assert "omega" in framework_detection._SPECIFICITY_ORDER
     assert framework_detection._FRAMEWORK_PACKAGES["omega"] == (
         "@future-agi/omega-runtime",
