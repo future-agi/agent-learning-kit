@@ -2,11 +2,12 @@
 
 A prompt written in Python is copied from its lines as the code that holds it: its quotes, the
 name it is given to, the brackets around it. When the lines hold one string made only of plain
-literals, the prompt is that string's text instead. Nothing is run: the text is read from the
-parsed file. Anything whose text is only known when the agent runs (a name, a call, a ``{}``
-in an f-string) stays as written, and so does a text holding a control character other than a
-line break or a tab, or one that shows as nothing: the escape as written is safer to store and
-show than the character.
+literals — or an f-string whose ``{NAME}`` placeholders all resolve to single-bound, unshadowed,
+non-credential module constants or environment defaults — the prompt is that string's text instead.
+Nothing is run: the text is read from the parsed file. Anything whose text is only known when the
+agent runs (a shadowed, dynamically rebound, or unknown name, a call, a format spec) stays as
+written, and so does a text holding a control character other than a line break or a tab, or one
+that shows as nothing: the escape as written is safer to store and show than the character.
 """
 
 from __future__ import annotations
@@ -97,14 +98,19 @@ def _is_os_environ_get(func: ast.expr) -> bool:
     return False
 
 
-def _extract_env_call(node: ast.expr) -> tuple[str | None, str | None]:
-    """Return ``(env_var, default)`` for ``os.environ.get`` / ``os.getenv`` / ``os.environ[...]``."""
-    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) == 2:
-        env_var, default = _extract_env_call(node.values[0])
+def _extract_env_call(node: ast.expr) -> tuple[str | None, str | None, bool]:
+    """Return ``(env_var, default, fallback_on_empty)`` for ``os.environ.get`` /
+    ``os.getenv`` / ``os.environ[...]`` (and ``or`` fallbacks)."""
+    if (
+        isinstance(node, ast.BoolOp)
+        and isinstance(node.op, ast.Or)
+        and len(node.values) == 2
+    ):
+        env_var, default, _ = _extract_env_call(node.values[0])
         fallback = _const_str(node.values[1])
         if env_var is not None and default is None and fallback is not None:
-            return env_var, fallback
-        return None, None
+            return env_var, fallback, True
+        return None, None, False
     if isinstance(node, ast.Subscript):
         if (
             isinstance(node.value, ast.Attribute)
@@ -114,19 +120,19 @@ def _extract_env_call(node: ast.expr) -> tuple[str | None, str | None]:
         ):
             env_var = _const_str(node.slice)
             if env_var:
-                return env_var, None
-        return None, None
+                return env_var, None, False
+        return None, None, False
     if isinstance(node, ast.Call) and _is_os_environ_get(node.func):
         env_var = _const_str(node.args[0]) if node.args else None
         if not env_var:
-            return None, None
+            return None, None, False
         if len(node.args) >= 2:
-            return env_var, _const_str(node.args[1])
+            return env_var, _const_str(node.args[1]), False
         for kw in node.keywords:
             if kw.arg == "default":
-                return env_var, _const_str(kw.value)
-        return env_var, None
-    return None, None
+                return env_var, _const_str(kw.value), False
+        return env_var, None, False
+    return None, None, False
 
 
 _SCOPE_NODES = (
@@ -168,8 +174,7 @@ def _bound_names_in_scope(
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bound = alias.asname or alias.name.split(".")[0]
-                if bound != "*":
-                    bump(bound)
+                bump(bound)
             continue
         if isinstance(node, ast.ExceptHandler):
             if node.name:
@@ -177,6 +182,22 @@ def _bound_names_in_scope(
             waiting.extend(node.body)
             if node.type is not None:
                 waiting.append(node.type)
+            continue
+        if isinstance(node, ast.MatchAs):
+            if node.name:
+                bump(node.name)
+            if node.pattern is not None:
+                waiting.append(node.pattern)
+            continue
+        if isinstance(node, ast.MatchStar):
+            if node.name:
+                bump(node.name)
+            continue
+        if isinstance(node, ast.MatchMapping):
+            if node.rest:
+                bump(node.rest)
+            waiting.extend(node.keys)
+            waiting.extend(node.patterns)
             continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if include_self_defs:
@@ -190,7 +211,23 @@ def _bound_names_in_scope(
                 waiting.extend(node.args.defaults)
                 waiting.extend(d for d in node.args.kw_defaults if d is not None)
             continue
-        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        if isinstance(node, ast.Lambda):
+            waiting.extend(node.args.defaults)
+            waiting.extend(d for d in node.args.kw_defaults if d is not None)
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Comprehension loop targets stay local, but PEP 572 walrus targets bind in
+            # the enclosing scope.
+            comp_waiting: list[ast.AST] = list(ast.iter_child_nodes(node))
+            while comp_waiting:
+                sub = comp_waiting.pop()
+                if isinstance(
+                    sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+                ):
+                    continue
+                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                    bump(sub.target.id)
+                comp_waiting.extend(ast.iter_child_nodes(sub))
             continue
         waiting.extend(ast.iter_child_nodes(node))
     return counts
@@ -234,6 +271,8 @@ def module_bindings(
     """Extract top-level static string and env-default bindings bound exactly once at module
     level, skipping credential-named variables and env vars."""
     module_counts = _bound_names_in_scope(tree.body)
+    if "*" in module_counts:
+        return {}
     globals_declared = _global_declared_names(tree)
     resolved_bindings: dict[str, StaticBinding] = {}
     for stmt in tree.body:
@@ -258,9 +297,9 @@ def module_bindings(
             if not _holds_a_control(literal):
                 resolved_bindings[name] = StaticBinding(literal, None)
             continue
-        env_var, default = _extract_env_call(rhs)
+        env_var, default, fallback_on_empty = _extract_env_call(rhs)
         if env_var is not None:
-            if names_a_credential(env_var):
+            if names_a_credential(env_var) or _holds_a_control(env_var):
                 continue
             override: str | None = None
             if (
@@ -270,12 +309,68 @@ def module_bindings(
             ):
                 override = env_values[env_var]
             resolved: str | None = None
-            if override is not None:
+            if override is not None and not (fallback_on_empty and override == ""):
                 resolved = None if _holds_a_control(override) else override
             elif default is not None:
                 resolved = None if _holds_a_control(default) else default
             resolved_bindings[name] = StaticBinding(resolved, env_var)
     return resolved_bindings
+
+
+def cited_fstring_names(
+    tree: ast.Module,
+    start: int,
+    end: int,
+    bindings: Mapping[str, StaticBinding],
+) -> tuple[set[str], set[str]]:
+    """Return ``(resolved, shadowed)`` binding names referenced by f-strings on lines
+    ``start``-``end`` (1-indexed)."""
+    if not bindings:
+        return set(), set()
+    resolved: set[str] = set()
+    shadowed_names: set[str] = set()
+    waiting: list[tuple[ast.AST, frozenset[str]]] = [(tree, frozenset())]
+    while waiting:
+        node, shadowed = waiting.pop()
+        if isinstance(node, ast.JoinedStr):
+            node_start = getattr(node, "lineno", None)
+            node_end = getattr(node, "end_lineno", None)
+            if node_end is None:
+                node_end = node_start
+            if (
+                node_start is not None
+                and node_end is not None
+                and node_start <= end
+                and node_end >= start
+            ):
+                for piece in node.values:
+                    if (
+                        isinstance(piece, ast.FormattedValue)
+                        and piece.conversion == -1
+                        and piece.format_spec is None
+                        and isinstance(piece.value, ast.Name)
+                    ):
+                        piece_start = getattr(piece, "lineno", None)
+                        if piece_start is None:
+                            piece_start = node_start
+                        piece_end = getattr(piece, "end_lineno", None)
+                        if piece_end is None:
+                            piece_end = node_end
+                        if piece_start <= end and piece_end >= start:
+                            name = piece.value.id
+                            if name in bindings:
+                                if name in shadowed:
+                                    shadowed_names.add(name)
+                                else:
+                                    resolved.add(name)
+            continue
+        child_shadowed = (
+            shadowed | _scope_shadowed_names(node)
+            if isinstance(node, _SCOPE_NODES)
+            else shadowed
+        )
+        waiting.extend((child, child_shadowed) for child in ast.iter_child_nodes(node))
+    return resolved, shadowed_names
 
 
 def resolve_placeholders(
@@ -321,10 +416,7 @@ def plain_strings(
     resolved = (
         bindings if bindings is not None else module_bindings(tree, env_values=env_values)
     )
-    has_fstring = bool(resolved) and any(
-        isinstance(node, ast.JoinedStr) for node in ast.walk(tree)
-    )
-    found = _plain_strings(tree, resolved) if has_fstring else _plain_strings(tree)
+    found = _plain_strings(tree, resolved)
     by_line: dict[int, list[int]] = {}
     for index, (node, _) in enumerate(found):
         # The outermost strings don't overlap, so the lines they cover add up to about the
@@ -399,38 +491,52 @@ def _plain_strings(
                 else shadowed
             )
             waiting.extend(
-                (child, True, child_shadowed) for child in ast.iter_child_nodes(node)
+                (child, True, child_shadowed)
+                for child in reversed(list(ast.iter_child_nodes(node)))
             )
             continue
-        active_bindings = None if cap_reached else bindings
+        active_bindings = None if cap_reached or not stands_alone else bindings
         operands = _operands(node)
         used_binding = False
-        values: list[str | None] = []
+        chain_bytes = 0
+        values: list[str] = []
+        all_plain = True
         for operand in operands:
-            val, resolved_from_binding = _literal_value_with_flag(
-                operand, active_bindings, shadowed
+            remaining = min(
+                _MAX_RESOLVED_STRING_BYTES - chain_bytes,
+                _MAX_TOTAL_RESOLVED_BYTES - total_resolved_bytes - chain_bytes,
             )
+            val, resolved_from_binding, hit_cap = _literal_value_with_flag(
+                operand, active_bindings, shadowed, max_bytes=remaining
+            )
+            if hit_cap:
+                cap_reached = True
+                all_plain = False
+                break
+            if val is None:
+                all_plain = False
+                break
             if resolved_from_binding:
                 used_binding = True
+            chain_bytes += utf8_size(val)
+            if used_binding and (
+                chain_bytes > _MAX_RESOLVED_STRING_BYTES
+                or total_resolved_bytes + chain_bytes > _MAX_TOTAL_RESOLVED_BYTES
+            ):
+                cap_reached = True
+                all_plain = False
+                break
             values.append(val)
-        plain = [value for value in values if value is not None]
-        if len(plain) == len(values):
+        if all_plain:
             if stands_alone:
-                joined = "".join(plain)
+                joined = "".join(values)
                 if used_binding:
-                    size = utf8_size(joined)
-                    if (
-                        size > _MAX_RESOLVED_STRING_BYTES
-                        or total_resolved_bytes + size > _MAX_TOTAL_RESOLVED_BYTES
-                    ):
-                        cap_reached = True
-                        continue
-                    total_resolved_bytes += size
+                    total_resolved_bytes += chain_bytes
                 found.append((node, joined))
             continue
         if len(operands) > 1:
             # Joined with something else: its pieces are parts of a text only known at run time.
-            waiting.extend((operand, False, shadowed) for operand in operands)
+            waiting.extend((operand, False, shadowed) for operand in reversed(operands))
         elif not isinstance(node, ast.JoinedStr):
             # An f-string with a {} in it: its pieces are not strings of their own.
             child_shadowed = (
@@ -440,7 +546,7 @@ def _plain_strings(
             )
             waiting.extend(
                 (child, child_stands_alone, child_shadowed)
-                for child, child_stands_alone in _inside(node, stands_alone)
+                for child, child_stands_alone in reversed(_inside(node, stands_alone))
             )
     return found
 
@@ -489,7 +595,7 @@ def _literal_value(
 ) -> str | None:
     """The value of one plain literal: a string, literals side by side, or an f-string whose
     placeholders all resolve from static/env bindings. None for anything else."""
-    value, _ = _literal_value_with_flag(node, bindings, shadowed)
+    value, _, _ = _literal_value_with_flag(node, bindings, shadowed)
     return value
 
 
@@ -497,9 +603,15 @@ def _literal_value_with_flag(
     node: ast.expr,
     bindings: Mapping[str, StaticBinding] | None = None,
     shadowed: frozenset[str] = frozenset(),
-) -> tuple[str | None, bool]:
+    *,
+    max_bytes: int = _MAX_RESOLVED_STRING_BYTES,
+) -> tuple[str | None, bool, bool]:
     if isinstance(node, ast.Constant):
-        return (node.value, False) if isinstance(node.value, str) else (None, False)
+        return (
+            (node.value, False, False)
+            if isinstance(node.value, str)
+            else (None, False, False)
+        )
     if isinstance(node, ast.JoinedStr):
         pieces: list[str] = []
         used_binding = False
@@ -507,8 +619,8 @@ def _literal_value_with_flag(
         for piece in node.values:
             if isinstance(piece, ast.Constant) and isinstance(piece.value, str):
                 running_bytes += utf8_size(piece.value)
-                if used_binding and running_bytes > _MAX_RESOLVED_STRING_BYTES:
-                    return None, True
+                if used_binding and running_bytes > max_bytes:
+                    return None, True, True
                 pieces.append(piece.value)
             elif (
                 bindings
@@ -520,16 +632,16 @@ def _literal_value_with_flag(
             ):
                 binding = bindings.get(piece.value.id)
                 if binding is None or binding.value is None:
-                    return None, False
+                    return None, False, False
                 used_binding = True
                 running_bytes += utf8_size(binding.value)
-                if running_bytes > _MAX_RESOLVED_STRING_BYTES:
-                    return None, True
+                if running_bytes > max_bytes:
+                    return None, True, True
                 pieces.append(binding.value)
             else:
-                return None, False
-        return "".join(pieces), used_binding
-    return None, False
+                return None, False, False
+        return "".join(pieces), used_binding, False
+    return None, False, False
 
 
 def _column(line: str, offset: int) -> int:

@@ -459,7 +459,10 @@ def test_a_file_is_walked_once_for_all_the_parts_it_holds(
     walks: list[object] = []
     real = prompt_text._plain_strings
     monkeypatch.setattr(
-        prompt_text, "_plain_strings", lambda tree: walks.append(tree) or real(tree)
+        prompt_text,
+        "_plain_strings",
+        lambda tree, *args, **kwargs: walks.append(tree)
+        or real(tree, *args, **kwargs),
     )
     (tmp_path / "persona.py").write_text(
         "".join(f'P{number} = "Part {number}."\n' for number in range(50)),
@@ -898,6 +901,31 @@ def test_env_values_override_code_default_including_empty_string(tmp_path) -> No
         assert as_text == [expected]
         assert contract.hard_constraints == [expected]
 
+    or_source = (
+        "import os\n"
+        'TEAM_SLUG = os.getenv("DEFAULT_TEAM_SLUG") or "ENG"\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team."\n'
+    )
+    (tmp_path / "or_graph.py").write_text(or_source, encoding="utf-8", newline="")
+    or_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="or_graph.py", start_line=3, end_line=3)],
+        hard_constraints=["Use the {TEAM_SLUG} team."],
+    )
+    or_text: list[str] = []
+    assert (
+        _copy_prompt(
+            or_contract,
+            tmp_path,
+            as_text=or_text,
+            env_values={"DEFAULT_TEAM_SLUG": ""},
+        )
+        == []
+    )
+    assert or_text == ["Use the ENG team."]
+    assert or_contract.hard_constraints == ["Use the ENG team."]
+
 
 def test_unset_env_without_default_rewrites_rule_placeholder_to_env_name(
     tmp_path,
@@ -983,14 +1011,64 @@ def test_static_constant_and_or_fallback_resolve_placeholders(
             3,
             id="dynamic-reassign",
         ),
+        pytest.param(
+            'from config import *\nTEAM_SLUG = "ENG"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            3,
+            3,
+            id="star-import",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nmatch x:\n    case TEAM_SLUG:\n        pass\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            5,
+            5,
+            id="match-capture",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\n_ = [TEAM_SLUG := "OPS" for _ in range(1)]\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            3,
+            3,
+            id="comprehension-walrus",
+        ),
     ],
 )
 def test_non_single_or_shadowed_bindings_stay_unresolved(
     tmp_path, source: str, start: int, end: int
 ) -> None:
-    excerpt, as_text = copied(tmp_path, source, start, end, name="graph.py")
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    raw_rule = "Use {TEAM_SLUG}."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="graph.py", start_line=start, end_line=end)
+        ],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="graph.py", quote=raw_rule)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
     assert as_text == []
-    assert excerpt == as_written(source, start, end)
+    assert contract.system_prompt_excerpt == as_written(source, start, end)
+    assert contract.hard_constraints == [raw_rule]
+    assert contract.rule_sources[0].rule == raw_rule
+
+
+def test_rule_placeholders_ignore_unreferenced_module_constants(tmp_path) -> None:
+    source = 'TEAM_SLUG = "ENG"\nSYSTEM = "Use {TEAM_SLUG}."\n'
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    raw_rule = "Use {TEAM_SLUG}."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=2, end_line=2)],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="graph.py", quote=raw_rule)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == ["Use {TEAM_SLUG}."]
+    assert contract.hard_constraints == [raw_rule]
+    assert contract.rule_sources[0].rule == raw_rule
 
 
 @pytest.mark.parametrize(
@@ -1037,6 +1115,38 @@ def test_placeholder_expansion_cap_blocks_amplified_prompt(tmp_path) -> None:
     as_text: list[str] = []
     assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
     assert as_text == []
+
+    # A `+` chain of under-cap f-strings must stop at the running cap before joining.
+    sixty = "{BIG}" * 60
+    operand = f'f"{sixty}"'
+    chain_source = f'BIG = "{big}"\nSYSTEM = {operand} + {operand} + {operand}\n'
+    (tmp_path / "chain.py").write_text(chain_source, encoding="utf-8", newline="")
+    chain_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="chain.py", start_line=2, end_line=2)],
+    )
+    chain_text: list[str] = []
+    assert _copy_prompt(chain_contract, tmp_path, as_text=chain_text) == []
+    assert chain_text == []
+
+    # Resolved expansion across parts exceeding 1 MiB falls back to lines as written
+    # without failing the save when raw excerpts stay within 1 MiB.
+    ninety = "{BIG}" * 90
+    part_source = f'BIG = "{big}"\nSYSTEM = f"{ninety}"\n'
+    (tmp_path / "part.py").write_text(part_source, encoding="utf-8", newline="")
+    (tmp_path / "extra.txt").write_text("y" * 200000, encoding="utf-8", newline="")
+    multi_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="part.py", start_line=2, end_line=2),
+            PromptSource(path="extra.txt", start_line=1, end_line=1),
+        ],
+    )
+    multi_text: list[str] = []
+    assert _copy_prompt(multi_contract, tmp_path, as_text=multi_text) == []
+    assert multi_text == []
 
 
 def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(

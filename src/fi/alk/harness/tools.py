@@ -1383,11 +1383,13 @@ class _PromptReader:
     lines_of: dict[Path, list[str]] = field(default_factory=dict)
     too_large: set[Path] = field(default_factory=set)
     found_at: dict[str, Path | None] = field(default_factory=dict)
-    # Each Python file's plain strings and static bindings, walked once for all parts it holds.
+    # Each Python file's AST, plain strings, and static bindings, walked once for all parts.
+    trees_of: dict[Path, Any] = field(default_factory=dict)
     strings_of: dict[Path, Any] = field(default_factory=dict)
     bindings_of: dict[Path, dict[str, Any]] = field(default_factory=dict)
     read_bytes: int = 0
     copied_bytes: int = 0
+    resolved_bytes: int = 0
 
     def copy(
         self,
@@ -1450,13 +1452,7 @@ class _PromptReader:
             excerpt = _strip_js_template_literal(
                 "\n".join(lines[where.start_line - 1 : where.end_line]), where.path
             )
-            resolved_text = (
-                self._text(path, lines, where, excerpt) if texts is not None else None
-            )
-            self.copied_bytes += max(
-                utf8_size(excerpt),
-                utf8_size(resolved_text) if resolved_text is not None else 0,
-            )
+            self.copied_bytes += utf8_size(excerpt)
             if self.copied_bytes > _LARGEST_PROMPT_FILE:
                 problems.append(
                     f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
@@ -1465,6 +1461,13 @@ class _PromptReader:
                 break
             parts.append(excerpt)
             if texts is not None:
+                resolved_text = self._text(path, lines, where, excerpt)
+                if resolved_text is not None:
+                    resolved_size = utf8_size(resolved_text)
+                    if self.resolved_bytes + resolved_size > _LARGEST_PROMPT_FILE:
+                        resolved_text = None
+                    else:
+                        self.resolved_bytes += resolved_size
                 texts.append(resolved_text)
         return parts, problems
 
@@ -1480,6 +1483,7 @@ class _PromptReader:
         try:
             if path not in self.strings_of:
                 tree = python_tree(lines)
+                self.trees_of[path] = tree
                 if tree is None:
                     self.strings_of[path] = None
                     self.bindings_of[path] = {}
@@ -1493,31 +1497,52 @@ class _PromptReader:
             return prompt_text(lines, where.start_line, where.end_line, strings)
         except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
             # Whatever reading the text fails on, the lines as written are saved, as before.
+            self.trees_of[path] = None
             self.strings_of[path] = None
             self.bindings_of[path] = {}
             _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
             return None
 
     def collect_bindings(self, sources: list[Any]) -> dict[str, Any]:
-        """Collect static/env bindings from Python files referenced by ``sources``."""
-        from .prompt_text import module_bindings, python_tree
+        """Collect static/env bindings referenced unshadowed in cited Python prompt parts."""
+        from .prompt_text import cited_fstring_names, module_bindings, python_tree
 
         merged: dict[str, Any] = {}
+        excluded: set[str] = set()
         for where in sources:
             path = self.found_at.get(where.path)
             if path is None or path.suffix != ".py" or path not in self.lines_of:
                 continue
+            if path not in self.trees_of:
+                try:
+                    self.trees_of[path] = python_tree(self.lines_of[path])
+                except Exception:  # noqa: BLE001 - keep rules as written on parse errors
+                    self.trees_of[path] = None
+            tree = self.trees_of[path]
+            if tree is None:
+                continue
             if path not in self.bindings_of:
                 try:
-                    tree = python_tree(self.lines_of[path])
-                    self.bindings_of[path] = (
-                        {}
-                        if tree is None
-                        else module_bindings(tree, env_values=self.env_values)
+                    self.bindings_of[path] = module_bindings(
+                        tree, env_values=self.env_values
                     )
                 except Exception:  # noqa: BLE001 - keep rules as written on parse errors
                     self.bindings_of[path] = {}
-            merged.update(self.bindings_of[path])
+            file_bindings = self.bindings_of[path]
+            if not file_bindings:
+                continue
+            resolved_names, shadowed_names = cited_fstring_names(
+                tree, where.start_line, where.end_line, file_bindings
+            )
+            excluded.update(shadowed_names)
+            for name in resolved_names:
+                binding = file_bindings[name]
+                if name in merged and merged[name] != binding:
+                    excluded.add(name)
+                else:
+                    merged[name] = binding
+        for name in excluded:
+            merged.pop(name, None)
         return merged
 
 
