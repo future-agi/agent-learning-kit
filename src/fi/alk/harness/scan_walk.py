@@ -4211,12 +4211,14 @@ def _js_matches_runtime_pkg(spec: str) -> bool:
     )
 
 
-def _js_nonstrict_signals(data: bytes) -> tuple[bool, bool, bool]:
+def _js_nonstrict_signals(
+    data: bytes, *, work: _Work | None = None
+) -> tuple[bool, bool, bool]:
     """Token-level (has_server_call, has_gating_runtime_import, is_mcp_server) for JS/TS."""
     text = data.decode("utf-8", errors="ignore")
-    work = _Work(_FILE_WORK)
-    tokens = _tokenize_js(text, work)
-    _, _, _, package_imports, _ = _collect_imports(tokens, work=work)
+    budget = work if work is not None else _Work(_FILE_WORK)
+    tokens = _tokenize_js(text, budget)
+    _, _, _, package_imports, _ = _collect_imports(tokens, work=budget)
     specs = {spec for spec, _ in package_imports}
     has_runtime_import = any(_js_matches_runtime_pkg(spec) for spec in specs)
     is_mcp_server = any(
@@ -4240,7 +4242,8 @@ def _js_nonstrict_signals(data: bytes) -> tuple[bool, bool, bool]:
             ("ID", "set"),
         ):
             continue
-        # Find matching `)` to distinguish calls from class/object method definitions `foo() {`.
+        # Find matching `)` to distinguish calls from class/object method definitions
+        # including TypeScript return-type annotations (`createServer(): Server {`).
         depth = 0
         j = i + 1
         while j < n:
@@ -4251,7 +4254,22 @@ def _js_nonstrict_signals(data: bytes) -> tuple[bool, bool, bool]:
                 if depth == 0:
                     break
             j += 1
-        if j + 1 < n and tokens[j + 1][:2] == ("OP", "{"):
+        k = j + 1
+        if k < n and tokens[k][:2] == ("OP", ":"):
+            k += 1
+            tdepth = 0
+            limit = min(n, k + 32)
+            while k < limit:
+                tok = tokens[k][:2]
+                if tok in (("OP", "("), ("OP", "["), ("OP", "<")):
+                    tdepth += 1
+                elif tok in (("OP", ")"), ("OP", "]"), ("OP", ">")):
+                    if tdepth > 0:
+                        tdepth -= 1
+                elif tdepth == 0 and tok in (("OP", "{"), ("OP", ";"), ("OP", "=")):
+                    break
+                k += 1
+        if k < n and tokens[k][:2] == ("OP", "{"):
             continue
         # Ignore non-server `.listen(` receivers like `history.listen(...)`.
         if val == "listen" and i >= 2 and tokens[i - 1][:2] in (("OP", "."), ("OP", "?.")):
@@ -4360,7 +4378,8 @@ def _script_facts(
                 and (b"child_process" in data or b"spawn" in data)
             ),
         )
-    parsed = scan_js_file(data, path, work=_Work(_FILE_WORK))
+    file_work = _Work(_FILE_WORK)
+    parsed = scan_js_file(data, path, work=file_work)
     env_reads = tuple(
         (name, kind, line)
         for name, kind, line in parsed.env_reads
@@ -4393,7 +4412,9 @@ def _script_facts(
         )
         else None
     )
-    has_http_server, has_runtime_import, is_mcp_server = _js_nonstrict_signals(data)
+    has_http_server, has_runtime_import, is_mcp_server = _js_nonstrict_signals(
+        data, work=file_work
+    )
     if not (
         parsed.builds
         or parsed.invokes
@@ -5165,6 +5186,7 @@ class _Walk:
         self.js_projects = _Projects(self.top, (_PACKAGE_FILE,), self.reader.charge)
         self.js_entries: dict[str, tuple[str, ...]] = {}
         self.js_agent_dep_projects: set[str] = set()
+        self.js_published_lib_projects: set[str] = set()
         self._sdk_self_packages: dict[str, bool] = {}
         self._py_sdk_self_projects: set[str] = set()
         self._py_sdk_self_packages: dict[str, bool] = {}
@@ -5560,6 +5582,29 @@ class _Walk:
                 except (UnicodeDecodeError, ValueError, RecursionError):
                     pkg_doc = None
                 if isinstance(pkg_doc, dict):
+                    raw_scripts = pkg_doc.get("scripts")
+                    scripts = raw_scripts if isinstance(raw_scripts, dict) else {}
+                    main_val = pkg_doc.get("main")
+                    main_norm = (
+                        main_val[2:]
+                        if isinstance(main_val, str) and main_val.startswith("./")
+                        else main_val
+                    )
+                    has_dist_main = isinstance(main_norm, str) and main_norm.startswith(
+                        ("dist/", "build/", "lib/")
+                    )
+                    if (
+                        not pkg_doc.get("private")
+                        and (
+                            pkg_doc.get("exports")
+                            or pkg_doc.get("types")
+                            or pkg_doc.get("typings")
+                            or has_dist_main
+                        )
+                        and "start" not in scripts
+                        and "serve" not in scripts
+                    ):
+                        self.js_published_lib_projects.add(project)
                     raw_deps = pkg_doc.get("dependencies")
                     dep_keys = (
                         {str(k).lower() for k in raw_deps}
@@ -7321,13 +7366,34 @@ class _Walk:
                 and not is_js_test_path(path)
                 and (facts.has_llm_or_agent_import or facts.builds or facts.invokes)
             }
+            def _reaches_agent_import(entry_path: str, proj: str) -> bool:
+                queue = [entry_path]
+                visited = {entry_path}
+                while queue and len(visited) <= 64:
+                    cur = queue.pop(0)
+                    cf = self.facts.get(cur)
+                    if (
+                        cf is not None
+                        and not _is_side_path(cur)
+                        and not _is_never_agent_path(cur)
+                        and not is_js_test_path(cur)
+                        and (cf.has_llm_or_agent_import or cf.builds or cf.invokes)
+                    ):
+                        return True
+                    for dep in self._imported(cur):
+                        if dep not in visited and self._project_of(dep) == proj:
+                            visited.add(dep)
+                            queue.append(dep)
+                return False
+
             for proj, entries in sorted(self.js_entries.items()):
                 if (
                     proj in represented_js_projs
                     or proj not in self.js_agent_dep_projects
+                    or proj in self.js_published_lib_projects
                     or proj not in projects_with_code_evidence
                     or self._is_js_sdk_self_folder(proj)
-                    or self._is_js_sdk_self_project(proj)
+                    or (bool(proj) and self._is_js_sdk_self_folder(""))
                 ):
                     continue
                 for entry_path in entries:
@@ -7347,6 +7413,7 @@ class _Walk:
                         or facts.is_react_hook_only
                         or facts.is_mcp_server_file
                         or not facts.ast.has_server_or_chat_ui
+                        or not _reaches_agent_import(entry_path, proj)
                     ):
                         continue
                     # In a mixed repo with only weak Python candidates, emit a weak sign so

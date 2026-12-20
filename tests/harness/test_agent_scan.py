@@ -3049,7 +3049,7 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                 ),
             },
         ),
-        # 2. Plain Express API with agent framework ONLY in devDependencies
+        # 2. devDependencies-only agent framework with real server + import
         (
             {
                 "app/package.json": json.dumps(
@@ -3058,13 +3058,14 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                         "private": True,
                         "scripts": {"start": "node server.mjs"},
                         "dependencies": {"express": "^4.19.0"},
-                        "devDependencies": {"@langchain/core": "^0.3.0"},
+                        "devDependencies": {"@future-agi/omega-runtime": "^1.0.0"},
                     }
                 ),
                 "app/server.mjs": (
-                    "import express from 'express';\n"
-                    "const app = express();\n"
-                    "app.listen(3000);\n"
+                    "import http from 'node:http';\n"
+                    "import { agent } from '@future-agi/omega-runtime';\n"
+                    "const bot = agent({ name: 'dev-only' });\n"
+                    "http.createServer((_req, res) => res.end(String(bot))).listen(3000);\n"
                 ),
             },
         ),
@@ -3091,20 +3092,23 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                 ),
             },
         ),
-        # 4. Published library exporting createServer (not private, main: dist/index.js)
+        # 4. Published library with real createServer().listen() + runtime dep import
         (
             {
                 "lib/package.json": json.dumps(
                     {
                         "name": "my-agent-lib",
-                        "main": "dist/index.js",
-                        "exports": {".": "./dist/index.js"},
+                        "main": "index.mjs",
+                        "exports": {".": "./index.mjs"},
+                        "types": "index.d.ts",
                         "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
                     }
                 ),
-                "lib/dist/index.js": (
+                "lib/index.mjs": (
+                    "import http from 'node:http';\n"
                     "import { agent } from '@future-agi/omega-runtime';\n"
-                    "export function createServer() { return agent({}); }\n"
+                    "const bot = agent({ name: 'lib-bot' });\n"
+                    "http.createServer((_req, res) => res.end(String(bot))).listen(3000);\n"
                 ),
             },
         ),
@@ -3130,22 +3134,46 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
                 ),
             },
         ),
-        # 6. Commented server call, function definition, and history.listen() never match
+        # 6. Commented server call, TS method decl, and history.listen() never match
         (
             {
                 "comments/package.json": json.dumps(
                     {
                         "name": "comment-only",
                         "private": True,
-                        "scripts": {"start": "node server.mjs"},
+                        "scripts": {"start": "node server.ts"},
                         "dependencies": {"@future-agi/omega-runtime": "^1.0.0"},
                     }
                 ),
-                "comments/server.mjs": (
+                "comments/server.ts": (
                     "import { agent } from '@future-agi/omega-runtime';\n"
                     "// http.createServer().listen(3000)\n"
-                    "export function createServer() { return agent({}); }\n"
+                    "class Factory { createServer(): Promise<void> { return agent({}); } }\n"
                     "history.listen(() => {});\n"
+                ),
+            },
+        ),
+        # 7. Unrelated sibling imports agent dep, but server entry never reaches it
+        (
+            {
+                "split/package.json": json.dumps(
+                    {
+                        "name": "unrelated-server",
+                        "private": True,
+                        "scripts": {"start": "node server.mjs"},
+                        "dependencies": {
+                            "express": "^4.19.0",
+                            "@future-agi/omega-runtime": "^1.0.0",
+                        },
+                    }
+                ),
+                "split/server.mjs": (
+                    "import http from 'node:http';\n"
+                    "http.createServer((_req, res) => res.end('ok')).listen(3000);\n"
+                ),
+                "split/unused_worker.mjs": (
+                    "import { agent } from '@future-agi/omega-runtime';\n"
+                    "export const bot = agent({ name: 'unused' });\n"
                 ),
             },
         ),
@@ -3157,6 +3185,7 @@ def test_free_code_walk_discovers_node_http_agent_from_package_json_without_mode
         "published-library",
         "mcp-server",
         "comments-defs-history-listen",
+        "unreachable-agent-import",
     ],
 )
 def test_free_code_walk_does_not_promote_non_agent_node_projects(
