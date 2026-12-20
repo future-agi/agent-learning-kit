@@ -1416,7 +1416,7 @@ def _enrich_rows_static(
         row_code_project = row.code_project or _detect_code_project(
             scan.source,
             candidate.subfolder,
-            _deeper_subfolders(candidate.subfolder, all_subfolders),
+            _deeper_subfolders(candidate.subfolder, candidate.entry, all_subfolders),
         )
         enriched.append(
             replace(
