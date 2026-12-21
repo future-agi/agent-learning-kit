@@ -573,6 +573,11 @@ def _make_node_repo(
         (">=20", "22"),
         (">=18", "22"),
         ("20.x || 22.x", "22"),
+        ("~20.11", "20"),
+        (">20", "22"),
+        ("<=20", "20"),
+        ("*", "22"),
+        ("lts/*", "22"),
     ],
 )
 def test_node_process_selects_shipped_major_from_engines_node(
@@ -598,6 +603,7 @@ def test_node_process_selects_shipped_major_from_engines_node(
         ("v20.18.0\n", "20"),
         ("# pin lts\nlts/iron\n", "20"),
         ("lts/jod\n", "22"),
+        ("\ufeff20\n", "20"),
     ],
 )
 def test_node_process_selects_shipped_major_from_nvmrc_and_prefers_engines(
@@ -629,7 +635,9 @@ def test_node_process_selects_shipped_major_from_nvmrc_and_prefers_engines(
     assert both_proc.node_version == "20"
 
 
-@pytest.mark.parametrize("spec", ["18", "^18.17.0", ">=24", "<20", "lts/hydrogen"])
+@pytest.mark.parametrize(
+    "spec", ["18", "^18.17.0", ">=24", "<20", "lts/hydrogen", "lts/krypton"]
+)
 def test_node_process_rejects_unsatisfiable_node_version_range(
     tmp_path: Path, spec: str
 ) -> None:
@@ -698,3 +706,145 @@ def test_base_process_env_prepends_selected_node_major_bin_dir(
     path_parts = env["PATH"].split(":")
     assert str(node20_bin) in path_parts
     assert path_parts.index(str(node20_bin)) < path_parts.index(str(node22_bin))
+def test_workspace_member_inherits_root_engines_node_and_root_nvmrc(
+    tmp_path: Path,
+) -> None:
+    def _make_workspace(
+        name: str, *, root_engines_node: str | None = None, root_nvmrc: str | None = None
+    ) -> tuple[Path, Path]:
+        ws = tmp_path / name
+        member = ws / "packages" / "agent"
+        member.mkdir(parents=True)
+        root_pkg: dict[str, object] = {
+            "name": name,
+            "private": True,
+            "workspaces": ["packages/*"],
+        }
+        if root_engines_node is not None:
+            root_pkg["engines"] = {"node": root_engines_node}
+        (ws / "package.json").write_text(json.dumps(root_pkg), encoding="utf-8")
+        (ws / "package-lock.json").write_text(
+            json.dumps({"name": name, "lockfileVersion": 3}), encoding="utf-8"
+        )
+        if root_nvmrc is not None:
+            (ws / ".nvmrc").write_text(root_nvmrc, encoding="utf-8")
+        (member / "package.json").write_text(
+            json.dumps({"name": f"@{name}/agent", "version": "1.0.0"}), encoding="utf-8"
+        )
+        (member / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+        return ws, member
+
+    ws_engines, member_engines = _make_workspace("ws_engines", root_engines_node="20.x")
+    proc_engines = bundle_author_v2._plan_node_process(
+        ws_engines,
+        name="agent",
+        root=member_engines,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "server.js"],
+    )
+    assert proc_engines.node_version == "20"
+
+    ws_nvmrc, member_nvmrc = _make_workspace("ws_nvmrc", root_nvmrc="\ufeff20\n")
+    proc_nvmrc = bundle_author_v2._plan_node_process(
+        ws_nvmrc,
+        name="agent",
+        root=member_nvmrc,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "server.js"],
+    )
+    assert proc_nvmrc.node_version == "20"
+
+
+@pytest.mark.parametrize("bad_version", ["20.1", "../x", "v20", ""])
+def test_source_process_rejects_invalid_node_version(bad_version: str) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="source_process_node_version_invalid"):
+        SourceProcess(
+            name="agent",
+            working_directory="svc",
+            build_commands=[["npm", "ci"]],
+            run_command=["node", "server.js"],
+            user=ProcessUser.SVC_AGENT,
+            node_version=bad_version,
+        )
+
+
+def test_build_process_tree_and_spawn_source_process_prepend_selected_node_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opt_root = tmp_path / "opt"
+    node20_bin = opt_root / "node20" / "bin"
+    node22_bin = opt_root / "node22" / "bin"
+    node20_bin.mkdir(parents=True)
+    node22_bin.mkdir(parents=True)
+    monkeypatch.setattr(process_runtime, "_NODE_RUNTIME_OPT_ROOT", opt_root)
+    monkeypatch.setenv("PATH", f"{node22_bin}:/usr/bin")
+
+    source_root = tmp_path / "source"
+    (source_root / "svc").mkdir(parents=True)
+    (source_root / "svc" / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    build_root = tmp_path / "build"
+
+    process = SourceProcess(
+        name="agent",
+        working_directory="svc",
+        build_commands=[["npm", "ci"]],
+        run_command=["node", "server.js"],
+        user=ProcessUser.SVC_AGENT,
+        node_version="20",
+    )
+
+    build_envs: list[dict[str, str]] = []
+
+    def _fake_run(step, *, cwd, env, **kwargs):
+        build_envs.append(dict(env))
+        return subprocess.CompletedProcess(step, 0, "", "")
+
+    build_dir = process_runtime.build_process_tree(
+        process,
+        source_root=source_root,
+        build_root=build_root,
+        run=_fake_run,
+        user_resolver=lambda _u: None,
+    )
+    assert len(build_envs) == 1
+    build_path_parts = build_envs[0]["PATH"].split(":")
+    assert str(node20_bin) in build_path_parts
+    assert build_path_parts.index(str(node20_bin)) < build_path_parts.index(
+        str(node22_bin)
+    )
+
+    spawn_envs: list[dict[str, str]] = []
+
+    def _fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        spawn_envs.append(dict(env))
+        return object()
+
+    port_plan = process_runtime.PortPlan(
+        ordinals={"agent": 0},
+        job_shared=frozenset(),
+        fixed_ports={},
+        effective_instances=1,
+        degraded_reason=None,
+    )
+    process_runtime.spawn_source_process(
+        process,
+        build_dir=build_dir,
+        world_dir=tmp_path / "worlds" / "w0" / "agent",
+        world_index=0,
+        port_plan=port_plan,
+        configuration_addresses={},
+        secret_values={},
+        secret_purposes={},
+        runner=_fake_runner,
+        user_resolver=lambda _u: None,
+    )
+    assert len(spawn_envs) == 1
+    spawn_path_parts = spawn_envs[0]["PATH"].split(":")
+    assert str(node20_bin) in spawn_path_parts
+    assert spawn_path_parts.index(str(node20_bin)) < spawn_path_parts.index(
+        str(node22_bin)
+    )

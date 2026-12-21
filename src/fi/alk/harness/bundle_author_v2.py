@@ -3441,6 +3441,7 @@ _NODE_LTS_MAJORS: dict[str, int] = {
     "hydrogen": 18,
     "iron": 20,
     "jod": 22,
+    "krypton": 24,
 }
 _NODE_COMPARATOR_RE = re.compile(
     r"^(>=|<=|>|<|=|\^|~)?v?(\d+)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?(?:[-+][0-9A-Za-z.-]+)?$"
@@ -3557,7 +3558,7 @@ def _read_nvmrc(folder: Path, source: Path) -> str | None:
     if not nvmrc.resolve().is_relative_to(source):
         raise BundleAuthorError("runtime_node_manifest_unsafe")
     try:
-        raw = nvmrc.read_text(encoding="utf-8")
+        raw = nvmrc.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return None
     for line in raw.splitlines():
