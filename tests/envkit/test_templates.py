@@ -19,9 +19,17 @@ from fi.alk.envkit.certify import (
     PREVIEW_FILENAME,
     PUBLIC_SUITE_RELEASE_ARCHIVE,
     SUITE_RELEASE_ARCHIVE,
+    CertificationStatus,
 )
-from fi.alk.envkit.cli import SKILL_DESTINATIONS, SKILL_PATH
+from fi.alk.envkit.cli import (
+    SKILL_DESTINATIONS,
+    SKILL_PATH,
+    DoctorCheckStatus,
+    EnvTemplate,
+    build_serve_app,
+)
 from fi.alk.envkit.files import select
+from fi.alk.envkit.host import IsolationMode
 from fi.alk.envkit.manifest import load_manifest
 from fi.alk.envkit.package import pack
 
@@ -302,6 +310,138 @@ def test_template_round_trip_init_doctor_test_certify_and_withheld_exclusion(
         packed_dir,
         _TEMPLATE_WITHHELD_MARKERS[template],
     )
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        EnvTemplate.PYTHON.value,
+        EnvTemplate.CUA.value,
+        EnvTemplate.AGENT.value,
+    ],
+)
+def test_templates_pass_init_doctor_test_and_certify_with_handler_isolation_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    template: str,
+) -> None:
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+    assert all(key not in os.environ for key in _MODEL_KEY_NAMES)
+    monkeypatch.chdir(tmp_path)
+
+    target = tmp_path / f"unset_pkg_{template}"
+    cert_out = tmp_path / f"unset_out_{template}"
+
+    init_code, _, _ = _run_alk(
+        ["env", "init", str(target), "--template", template],
+        capsys,
+    )
+    assert init_code == 0
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    doctor_code, doctor_out, doctor_err = _run_alk(
+        ["env", "doctor", str(target)],
+        capsys,
+    )
+    assert doctor_code == 0, f"doctor failed for {template}: {doctor_out}\n{doctor_err}"
+    doctor_payload = _parse_json_stdout(doctor_out)
+    assert doctor_payload["status"] == DoctorCheckStatus.PASSED.value
+    assert doctor_payload["checks"]["isolation"]["status"] == DoctorCheckStatus.PASSED.value
+    assert doctor_payload["checks"]["isolation"]["mode"] == IsolationMode.PROCESS.value
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    test_code, test_out, test_err = _run_alk(
+        ["env", "test", str(target)],
+        capsys,
+    )
+    assert test_code == EXIT_CERTIFIED, (
+        f"alk env test failed for {template}: {test_out}\n{test_err}"
+    )
+    test_cert = _parse_json_stdout(test_out)
+    assert test_cert["schema_version"] == CERTIFICATION_SCHEMA_VERSION
+    assert test_cert["status"] == CertificationStatus.CERTIFIED.value
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    certify_code, certify_out, certify_err = _run_alk(
+        ["env", "certify", str(target), "--out", str(cert_out)],
+        capsys,
+    )
+    assert certify_code == EXIT_CERTIFIED, (
+        f"alk env certify --out failed for {template}: {certify_out}\n{certify_err}"
+    )
+    certificate = _parse_json_stdout(certify_out)
+    assert certificate["schema_version"] == CERTIFICATION_SCHEMA_VERSION
+    assert certificate["status"] == CertificationStatus.CERTIFIED.value
+    assert (cert_out / CERTIFICATE_FILENAME).is_file()
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+
+def test_cua_template_serve_passes_with_handler_isolation_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    target = tmp_path / "unset_cua_serve"
+    init_code, _, _ = _run_alk(
+        ["env", "init", str(target), "--template", EnvTemplate.CUA.value],
+        capsys,
+    )
+    assert init_code == 0
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    handle = build_serve_app(target)
+    try:
+        assert "ALK_HANDLER_ISOLATION" not in os.environ
+        assert handle.environments == ("deskboard_site",)
+        headers = {
+            "X-Api-Key": handle.api_key,
+            "X-Secret-Key": handle.secret_key,
+        }
+        with fastapi_testclient.TestClient(handle.app) as client:
+            assert os.environ.get("ALK_HANDLER_ISOLATION") == IsolationMode.PROCESS.value
+            create_response = client.post(
+                "/batch/create",
+                headers=headers,
+                json={
+                    "items": [
+                        {
+                            "env_name": "deskboard_site",
+                            "split": "train",
+                            "index": 0,
+                        }
+                    ]
+                },
+            )
+            assert create_response.status_code == 200, create_response.text
+            created = create_response.json()["results"][0]
+            assert created["ok"] is True
+
+            call_response = client.post(
+                "/batch/call",
+                headers=headers,
+                json={
+                    "calls": [
+                        {
+                            "session_id": created["sid"],
+                            "name": "board_list_cards",
+                            "input": {"column": "Work"},
+                        }
+                    ]
+                },
+            )
+            assert call_response.status_code == 200, call_response.text
+            called = call_response.json()["results"][0]
+            assert called["ok"] is True
+        assert "ALK_HANDLER_ISOLATION" not in os.environ
+    finally:
+        handle.close()
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
 
 
 def test_python_template_is_parcel_desk_50_tasks_f1_round_trip(
