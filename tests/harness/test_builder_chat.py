@@ -9566,3 +9566,170 @@ def test_lost_automatic_continuation_ending_is_replayed_after_restart(
     assert completed[0]["usage"]["usd"] == 0.02
     assert not (fresh / hce._PENDING_CONTINUATION).exists()
     assert asyncio.run(restarted._replay_pending_continuation()) is False
+
+
+def test_successful_continuation_clears_marker_in_checkpoint_and_does_not_replay(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client = LosingClient(control_only=True)
+    client.lost = True  # delivery succeeds on the first try
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+
+    asyncio.run(runtime._run_continuation("carry on"))
+
+    assert not (tmp_path / hce._PENDING_CONTINUATION).exists()
+    last_files = client.sessions["futureagi-coordinator-state"][-1]["files"]
+    assert hce._PENDING_CONTINUATION not in last_files
+
+    fresh = tmp_path / "restarted"
+    fresh.mkdir()
+    client.events.clear()
+    restarted = _runtime(fresh, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._read_pending_continuation() is None
+    assert asyncio.run(restarted._replay_pending_continuation()) is False
+    assert client.events == []
+
+
+def test_carry_on_and_carry_on_designing_wire_lost_continuation_replay(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+    from fi.alk.harness.design import session as design_session
+    from fi.alk.harness.design import workspace as design_workspace
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError("replayed continuation must not rerun model turn")
+
+    # 1. Building-mode _carry_on -> _run_continuation wiring.
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    client = LosingClient(control_only=True)
+    runtime = _runtime(build_dir, client, monkeypatch)
+    runtime.conversation = SpendingConversation(build_dir, writes=False)
+    monkeypatch.setattr(runtime, "_after_saved", lambda: None)
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(runtime._carry_on())
+
+    pending_id = runtime._read_pending_continuation()
+    assert pending_id
+
+    fresh = tmp_path / "build_restarted"
+    fresh.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(fresh, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    restarted.conversation = MustNotRunConversation(fresh, writes=False)
+    monkeypatch.setattr(restarted, "_build_is_over", lambda: True)
+    assert asyncio.run(restarted._carry_on()) is True
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["command_message_id"] == pending_id
+    assert completed[0]["replayed"] is True
+
+    # 2. Designing-mode _carry_on_designing -> _run_continuation wiring.
+    design_dir = tmp_path / "design"
+    design_dir.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    design_client = LosingClient(control_only=False)
+    design_rt = _runtime(design_dir, design_client, monkeypatch)
+    design_rt.job = {"metadata": {"design": {"name": "demo"}}}
+    design_rt.design_tools = SimpleNamespace(reopen=False, done=False)
+    design_rt.conversation = SpendingConversation(design_dir, writes=False)
+    monkeypatch.setattr(
+        design_workspace,
+        "load_design",
+        lambda _ws: SimpleNamespace(stage="contract"),
+    )
+    monkeypatch.setattr(design_session, "unfinished", lambda _stage: "keep designing")
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(design_rt._carry_on_designing())
+
+    design_pending = design_rt._read_pending_continuation()
+    assert design_pending
+    design_client.events.clear()
+    design_restarted = _runtime(design_dir, design_client, monkeypatch)
+    design_restarted.job = {"metadata": {"design": {"name": "demo"}}}
+    design_restarted.conversation = MustNotRunConversation(design_dir, writes=False)
+    assert asyncio.run(design_restarted._carry_on()) is True
+    d_completed = [
+        e["payload"] for e in design_client.events if e["kind"] == "turn_completed"
+    ]
+    assert len(d_completed) == 1
+    assert d_completed[0]["command_message_id"] == design_pending
+    assert d_completed[0]["replayed"] is True
+
+
+def test_run_loop_replays_pending_continuation_before_polling_commands(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+
+    order: list[object] = []
+
+    class OrderedLoopClient(LosingClient):
+        def __init__(self) -> None:
+            super().__init__(control_only=True)
+            self.lost = True
+            self._served = False
+
+        async def emit(self, kind, **kwargs):
+            if kind == "turn_completed":
+                payload = kwargs.get("payload") or {}
+                order.append(("turn_completed", payload.get("command_message_id")))
+            return await super().emit(kind, **kwargs)
+
+        async def commands(self):
+            order.append("commands_polled")
+            if not self._served:
+                self._served = True
+                return [
+                    {
+                        "sequence": 1,
+                        "message_id": "queued-cmd-1",
+                        "kind": "user_message",
+                        "payload": {"content": "hello"},
+                    }
+                ]
+            runtime.stopping.set()
+            return []
+
+    client = OrderedLoopClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+    monkeypatch.setattr(runtime, "_restore_provider_sessions", lambda: _noop_async())
+    monkeypatch.setattr(runtime, "_restore_coordinator_state", lambda: _noop_async())
+
+    async def _noop_async():
+        return None
+
+    async def _noop_activity():
+        return None
+
+    monkeypatch.setattr(runtime, "_pump_authoring_activity", _noop_activity)
+    monkeypatch.setattr(runtime, "_build_is_over", lambda: True)
+
+    # Seed a completed automatic continuation whose turn_completed was lost before restart.
+    pending_id = "cont-lost-startup-1"
+    runtime._write_dotfile(hce._PENDING_CONTINUATION, {"message_id": pending_id})
+    runtime._write_journal({pending_id: "completed"})
+    runtime._end_turn(pending_id, "success")
+
+    asyncio.run(runtime._run_loop())
+
+    assert ("turn_completed", pending_id) in order
+    assert "commands_polled" in order
+    assert order.index(("turn_completed", pending_id)) < order.index("commands_polled")

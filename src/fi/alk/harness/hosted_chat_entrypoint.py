@@ -3217,7 +3217,8 @@ class HostedChatRuntime:
             self._clear_pending_continuation()
             await self._checkpoint()
             return True
-        self._clear_pending_continuation()
+        if self._clear_pending_continuation():
+            await self._checkpoint()
         return False
 
     async def _run_continuation(self, said: str) -> None:
@@ -3231,7 +3232,8 @@ class HostedChatRuntime:
                 "payload": {"content": said},
             }
         )
-        self._clear_pending_continuation()
+        if self._clear_pending_continuation():
+            await self._checkpoint()
 
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
