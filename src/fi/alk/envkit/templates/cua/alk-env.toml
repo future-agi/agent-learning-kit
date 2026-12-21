@@ -1,0 +1,27 @@
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/deskboard-site"
+version = "1.0.0"
+kind = "release_pair"
+title = "Deskboard site"
+summary = "One-page browser task board backed by SQLite site handlers."
+domain = "computer_use"
+modalities = ["browser", "text", "tool"]
+withheld = ["suite/splits.json", "suite/scenarios/test_*/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 2
+test = 1
+
+[limits]
+max_turns = 15
+call_timeout_seconds = 30
+memory_mb = 1024

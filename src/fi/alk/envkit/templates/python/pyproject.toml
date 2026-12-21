@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "parcel-desk"
+version = "1.0.0"
+description = "Reroute parcels without breaking delivery rules."
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.entry-points."fi.alk.environments"]
+parcel_desk = "parcel_desk"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/parcel_desk"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"alk-env.toml" = "parcel_desk/alk-env.toml"

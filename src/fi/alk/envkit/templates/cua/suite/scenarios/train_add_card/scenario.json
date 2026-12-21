@@ -1,0 +1,44 @@
+{
+  "name": "train_add_card",
+  "scenario_key": "train-add-card",
+  "scenario_id": "",
+  "use_case": "task_completion",
+  "branch": "Add a new Work card on Deskboard.",
+  "tests": "Verifies board_add_card inserts an open Work entry.",
+  "instruction": "You are Maya Chen. Ask the assistant to open a new item titled 'Schedule onboarding walkthrough' under the Work column on Deskboard (http://app.deskboard.test/).",
+  "keywords": [
+    "add_card",
+    "work"
+  ],
+  "persona": {
+    "name": "Maya Chen",
+    "initial_message": "Could you create a Work item called 'Schedule onboarding walkthrough'?",
+    "languages": [
+      "English"
+    ]
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "board_add_card",
+      "arguments": {
+        "title": "Schedule onboarding walkthrough",
+        "column": "Work",
+        "note": "Send agenda."
+      },
+      "environment_arguments": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_completion",
+    "interface": "browser_site"
+  },
+  "sub_goals": [
+    "card_added_to_board"
+  ],
+  "max_turns": 8
+}
