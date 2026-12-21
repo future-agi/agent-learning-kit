@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ._examples import resolve_example_path
 from ._paths import project_root as discover_project_root
@@ -80,6 +80,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from fi.alk.rl_cli import main as rl_main
 
         return int(rl_main(args[1:]))
+    if command == "env":
+        from fi.alk.envkit.cli import main as env_main
+
+        return int(env_main(args[1:]))
     if command in {"bench", "benchmark"}:
         return _bench(args[1:])
     if command in {"inspect-model", "model-inspect", "scan-model"}:
@@ -7546,7 +7550,7 @@ def _help(error: Optional[str] = None) -> int:
             "replay, report, compare, baseline, promote-to-regression, shrink, "
             "optimize-eval, optimize-suite, suite, capabilities, actions, "
             "action-run, action-optimize, trust, redteam-corpus, release-proof, "
-            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, inspect-model, harness, rl, release"
+            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, inspect-model, harness, rl, env, release"
         ),
     )
     parser.print_help(sys.stderr if error else sys.stdout)
