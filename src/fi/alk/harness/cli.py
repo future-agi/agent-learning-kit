@@ -530,6 +530,7 @@ async def _build(args: argparse.Namespace) -> int:
         deferred_runtime=bool(getattr(args, "skip_source_provision", False)),
         external_runtime=external_runtime,
         native_runtime=native_runtime,
+        keep_contract_tools=True,
     )
     if reviewed := getattr(args, "reviewed", None):
         stage.spec.servers.update(reviewed.tool_servers())
