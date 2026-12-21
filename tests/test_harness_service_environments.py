@@ -4654,3 +4654,164 @@ def test_the_managed_store_schema_mount_built_by_the_harness_follows_the_rule(
     _runner_mounts(monkeypatch, [_bind("/elsewhere")])
     with pytest.raises(ProvisionError, match="clickhouse: bind not shown"):
         _validate_compose_security(stack, root)
+
+
+def test_container_cleanup_strays_removes_only_alk_store_containers(
+    monkeypatch,
+) -> None:
+    from fi.alk.harness.world.stores import container as store_container
+
+    calls: list[tuple[str, ...]] = []
+
+    def fake_docker(*args: str, check: bool = True) -> str:
+        calls.append(args)
+        if args and args[0] == "ps":
+            return "alk-store-aaa111\nunrelated-app\nalk-store-bbb222\n"
+        return ""
+
+    monkeypatch.setattr(store_container, "docker", fake_docker)
+
+    removed = store_container.cleanup_strays()
+
+    assert removed == ["alk-store-aaa111", "alk-store-bbb222"]
+    assert calls[-1] == (
+        "rm",
+        "--force",
+        "--volumes",
+        "alk-store-aaa111",
+        "alk-store-bbb222",
+    )
+
+
+def test_container_store_atexit_cleanup_stops_running_stores(monkeypatch) -> None:
+    from fi.alk.harness.world.stores import container as store_container
+
+    stopped: list[str] = []
+
+    class DummyStore(store_container.ContainerStore):
+        engine = "dummy"
+        image = "dummy:1"
+        container_port = 5432
+
+        def probe(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        store_container,
+        "docker",
+        lambda *args, check=True: (
+            stopped.append(args[-1]) or ""
+            if args and args[0] == "rm"
+            else "127.0.0.1:55432"
+        ),
+    )
+
+    store = DummyStore()
+    store.start()
+    assert store in store_container._ACTIVE_STORES
+
+    store_container._cleanup_active_stores()
+
+    assert stopped == [store.container]
+    assert store not in store_container._ACTIVE_STORES
+
+
+def test_doctor_reports_host_binaries_strays_and_cleanup(
+    monkeypatch, capsys
+) -> None:
+    from fi.alk import cli as alk_cli
+    from fi.alk import trinity
+    from fi.alk.harness.world.stores import container as store_container
+
+    monkeypatch.setattr(
+        trinity,
+        "trinity_status",
+        lambda: {"status": "passed", "summary": {}},
+    )
+    bins = {"docker": "/usr/bin/docker", "postgres": "/usr/bin/postgres"}
+    monkeypatch.setattr(alk_cli.shutil, "which", lambda name: bins.get(name))
+    monkeypatch.setattr(store_container, "strays", lambda: ["alk-store-abc123"])
+    cleaned: list[list[str]] = []
+    monkeypatch.setattr(
+        store_container,
+        "cleanup_strays",
+        lambda names=None: cleaned.append(list(names or [])) or list(names or []),
+    )
+
+    # Default doctor stays exit 0 even when local host binaries or strays warn.
+    rc = alk_cli.main(["doctor"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    local = payload["local_runtime"]
+    assert local["host_binaries"]["postgres"]["available"] is True
+    assert local["host_binaries"]["initdb"]["available"] is False
+    assert local["host_binaries"]["redis-server"]["available"] is False
+    assert local["stray_containers"]["running"] == ["alk-store-abc123"]
+    assert cleaned == []
+
+    # --cleanup-strays invokes cleanup_strays and reports removed containers.
+    rc2 = alk_cli.main(["doctor", "--cleanup-strays"])
+    payload2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 0
+    assert cleaned == [["alk-store-abc123"]]
+    assert payload2["local_runtime"]["stray_containers"]["removed"] == [
+        "alk-store-abc123"
+    ]
+
+
+def test_doctor_strict_local_fails_on_missing_binary_or_bind_mount_denial(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    import subprocess
+
+    from fi.alk import cli as alk_cli
+    from fi.alk import trinity
+    from fi.alk.harness.world.stores import container as store_container
+
+    monkeypatch.setattr(
+        trinity,
+        "trinity_status",
+        lambda: {"status": "passed", "summary": {}},
+    )
+    monkeypatch.setattr(store_container, "strays", lambda: [])
+    all_bins = {
+        "docker": "/usr/bin/docker",
+        "postgres": "/usr/bin/postgres",
+        "initdb": "/usr/bin/initdb",
+        "redis-server": "/usr/bin/redis-server",
+    }
+    monkeypatch.setattr(alk_cli.shutil, "which", lambda name: all_bins.get(name))
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+
+    # Bind-mount denied -> --strict-local exits 1.
+    monkeypatch.setattr(
+        alk_cli.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=args[0], returncode=125, stdout="", stderr="Mounts denied"
+        ),
+    )
+    rc_fail = alk_cli.main(
+        ["doctor", "--agent-path", str(agent_dir), "--strict-local"]
+    )
+    out_fail = json.loads(capsys.readouterr().out)
+    assert rc_fail == 1
+    assert out_fail["local_runtime"]["docker_bind_mount"]["status"] == "failed"
+
+    # Bind-mount succeeds + all host binaries present -> --strict-local exits 0.
+    monkeypatch.setattr(
+        alk_cli.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=args[0], returncode=0, stdout="", stderr=""
+        ),
+    )
+    rc_ok = alk_cli.main(
+        ["doctor", "--agent-path", str(agent_dir), "--strict-local"]
+    )
+    out_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0
+    assert out_ok["local_runtime"]["status"] == "passed"
+    assert out_ok["local_runtime"]["docker_bind_mount"]["status"] == "passed"
