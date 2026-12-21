@@ -17,6 +17,7 @@ import sys
 from typing import Any, Literal
 
 from fi.alk import _mode
+from . import outbound
 from .submit_secrets import SecretPlan, describe, plan_secrets
 from .source_files import SOURCE_IGNORED, source_files as _source_files
 
@@ -25,6 +26,8 @@ WAIT_TIMEOUT = 3600.0
 POLL_INTERVAL = 5.0
 POLL_RETRIES = 3
 BUNDLE_UPLOAD_TIMEOUT = 600.0
+_ERROR_CODE_PATTERN = re.compile(r'[a-z][a-z0-9_]{0,63}')
+_MAX_PLATFORM_MESSAGE_LENGTH = 300
 
 
 class SubmitError(RuntimeError):
@@ -189,6 +192,35 @@ def _pair_check(exc: Exception) -> str | None:
     return None
 
 
+def _platform_reason(exc: Exception, plan: SecretPlan | None) -> str:
+    """The platform's own code and message, or '' when there is nothing safe to show."""
+    raw_code = getattr(exc, 'code', None)
+    code = raw_code if isinstance(raw_code, str) and _ERROR_CODE_PATTERN.fullmatch(raw_code) else ''
+    body = getattr(exc, 'body', None)
+    raw_message = body.get('message') if isinstance(body, dict) else None
+    message = ''
+    if isinstance(raw_message, str):
+        declared_secrets = (
+            tuple(value for value in plan.values.values() if isinstance(value, str) and value)
+            if plan is not None
+            else ()
+        )
+        cleaned = outbound.redact_outbound_text(raw_message, declared_secrets)
+        one_line = ' '.join(cleaned.split())
+        if not any(secret in cleaned or secret in one_line for secret in declared_secrets):
+            message = one_line[:_MAX_PLATFORM_MESSAGE_LENGTH].rstrip()
+    text = ': '.join(part for part in (code, message) if part)
+    status = getattr(exc, 'status_code', None)
+    valid_status = isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599
+    if text and valid_status:
+        return f'{text} (HTTP {status})'
+    if text:
+        return text
+    if valid_status:
+        return f'HTTP {status}'
+    return ''
+
+
 def _bundle_default_version(environments: Any, jobs: Any, env_id: str) -> tuple[Any, str] | None:
     """The default agent version of an environment made from an uploaded bundle, with the code
     fingerprint the bundle was certified for; None for any other environment."""
@@ -342,6 +374,7 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
     owned = client is None
     step = 'upload_source'
     job_id = None
+    plan: SecretPlan | None = None
     try:
         if owned:
             try:
@@ -622,7 +655,11 @@ async def submit(*, source: Path, out: Path, name: str, count: int,
               f'fetch it later with fi.platform: Client().simulation.jobs.get("{job_id}")', file=sys.stderr)
         return 130
     except Exception as exc:
-        failure = exc if isinstance(exc, SubmitError) else SubmitError(step)
+        if isinstance(exc, SubmitError):
+            failure = exc
+        else:
+            reason = _platform_reason(exc, plan)
+            failure = SubmitError(step, f'platform submission failed at {step}: {reason}' if reason else None)
         suffix = f' (job {job_id})' if job_id else ''
         # SDK exceptions can include request bodies and echoed credentials: never render them.
         print(f'{failure}{suffix}', file=sys.stderr)
