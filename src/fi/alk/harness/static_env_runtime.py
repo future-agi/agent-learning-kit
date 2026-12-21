@@ -3115,6 +3115,24 @@ _TS_AI_SDK_OPENAI_NAMED_IMPORT_RE = re.compile(
 )
 _TS_CALL_OPEN_TAIL_RE = re.compile(r"(?<![\w$.])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*$")
 _TS_TEXT_SCAN_BUDGET = 65_536
+_TS_BRACE_RE = re.compile(r"[{}]")
+_TS_TRAILING_WORD_RE = re.compile(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*$")
+_TS_BRANCH_HEAD_WORDS = frozenset({"if", "for", "while", "with"})
+_TS_BLOCK_HEAD_WORDS = frozenset({"if", "for", "while", "switch", "catch"})
+_TS_BLOCK_KEYWORDS = frozenset({"else", "try", "finally", "do"})
+_TS_CONDITIONAL_TYPES = frozenset(
+    {
+        "if_statement",
+        "ternary_expression",
+        "for_statement",
+        "for_in_statement",
+        "while_statement",
+        "do_statement",
+        "switch_statement",
+        "try_statement",
+    }
+)
+_TS_LOGICAL_OPS = frozenset({"&&", "||", "??"})
 _TS_SCOPE_TYPES = frozenset(
     {
         "program",
@@ -3279,6 +3297,23 @@ def _ts_decl_scope(
     return scope_chain[-1]
 
 
+def _ts_runs_unconditionally_in(node: Any, scope_id: int, src: bytes) -> bool:
+    cur = node.parent
+    for _ in range(256):
+        if cur is None:
+            return False
+        if cur.id == scope_id:
+            return True
+        if cur.type in _TS_SCOPE_TYPES or cur.type in _TS_CONDITIONAL_TYPES:
+            return False
+        if cur.type == "binary_expression":
+            op = cur.child_by_field_name("operator")
+            if op is not None and _ts_text(op, src).strip() in _TS_LOGICAL_OPS:
+                return False
+        cur = cur.parent
+    return False
+
+
 def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]]:
     if not any(k in src for k in _TS_API_KEY_PROP_BYTES):
         return False, frozenset()
@@ -3289,9 +3324,10 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
     declared_in_scope: set[tuple[int, str]] = set()
     obj_var_nodes: list[tuple[str, Any, tuple[int, ...]]] = []
     bind_values: list[tuple[str, Any, tuple[int, ...], bool]] = []
-    prop_key_assigns: list[tuple[str, tuple[int, ...]]] = []
+    prop_key_assigns: list[tuple[str, Any, tuple[int, ...]]] = []
     openai_calls: list[tuple[str, str, bool, Any, tuple[int, ...]]] = []
     bare_calls: list[tuple[str, Any, tuple[int, ...]]] = []
+    default_openai_aliases: set[str] = set()
 
     stack: list[tuple[Any, tuple[int, ...]]] = [(root, (root.id,))]
     while stack:
@@ -3332,7 +3368,7 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
                         and _ts_text(prop_n, src).strip() in _TS_API_KEY_PROPS
                     ):
                         prop_key_assigns.append(
-                            (_ts_text(obj_n, src).strip(), scope_chain)
+                            (_ts_text(obj_n, src).strip(), node, scope_chain)
                         )
         elif ntype in ("required_parameter", "optional_parameter"):
             pat = node.child_by_field_name("pattern")
@@ -3342,6 +3378,21 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
                 declared_in_scope.add((cur_scope, vname))
                 if _ts_object_type_has_api_key_prop(tann, src):
                     scoped_vars_with_key.add((cur_scope, vname))
+        elif ntype == "import_specifier":
+            imported = node.child_by_field_name("name")
+            alias = node.child_by_field_name("alias")
+            stmt = node.parent
+            while stmt is not None and stmt.type != "import_statement":
+                stmt = stmt.parent
+            source = stmt.child_by_field_name("source") if stmt is not None else None
+            if (
+                imported is not None
+                and alias is not None
+                and source is not None
+                and _ts_text(imported, src).strip() == "openai"
+                and _strip_quotes(_ts_text(source, src)) == "@ai-sdk/openai"
+            ):
+                default_openai_aliases.add(_ts_text(alias, src).strip())
         elif ntype in ("new_expression", "call_expression"):
             name, is_bare = _ts_callee_name(node, src)
             args_node = node.child_by_field_name("arguments")
@@ -3355,10 +3406,10 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
     if not openai_calls:
         return False, frozenset()
 
-    for obj_name, s_chain in prop_key_assigns:
-        scoped_vars_with_key.add(
-            (_ts_decl_scope(obj_name, s_chain, declared_in_scope), obj_name)
-        )
+    for obj_name, assign_node, s_chain in prop_key_assigns:
+        decl_scope = _ts_decl_scope(obj_name, s_chain, declared_in_scope)
+        if _ts_runs_unconditionally_in(assign_node, decl_scope, src):
+            scoped_vars_with_key.add((decl_scope, obj_name))
 
     for _ in range(3):
         added = False
@@ -3405,6 +3456,13 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
         for arg in args_node.named_children
         if arg.type in ("string", "template_string")
     )
+
+    if any(
+        name in default_openai_aliases
+        and not any((sid, name) in declared_in_scope for sid in s_chain)
+        for name, _, s_chain in bare_calls
+    ):
+        return False, keyed_model_arg_starts
 
     found = 0
     for ntype, name, is_bare, args_node, s_chain in openai_calls:
@@ -3483,31 +3541,112 @@ def _ts_text_arg_passes_api_key(arg_text: str, vars_with_key: set[str]) -> bool:
     return False
 
 
+def _ts_mask_span(text: str) -> str:
+    blank = _TS_NON_NEWLINE_RE.sub(" ", text)
+    if text[0] not in ("'", '"', "`"):
+        return blank
+    if len(text) > 1 and text[-1] == text[0]:
+        return text[0] + blank[1:-1] + text[-1]
+    return text[0] + blank[1:]
+
+
 def _ts_mask_comments_and_strings(content: str) -> str:
-    return _TS_COMMENT_OR_STRING_RE.sub(
-        lambda m: _TS_NON_NEWLINE_RE.sub(" ", m.group(0)), content
-    )
+    return _TS_COMMENT_OR_STRING_RE.sub(lambda m: _ts_mask_span(m.group(0)), content)
 
 
-def _ts_text_imports_default_openai(content: str) -> bool:
+def _ts_text_default_openai_locals(content: str) -> set[str]:
+    locals_: set[str] = set()
     for m in _TS_AI_SDK_OPENAI_NAMED_IMPORT_RE.finditer(content):
         for spec in (m.group(1) or m.group(2) or "").split(","):
             tok = spec.strip()
             if tok.startswith("type "):
                 tok = tok[5:].strip()
-            if re.split(r"\s+as\s+|\s*:\s*", tok, maxsplit=1)[0] == "openai":
-                return True
-    return False
+            parts = re.split(r"\s+as\s+|\s*:\s*", tok, maxsplit=1)
+            if parts[0] == "openai":
+                locals_.add(parts[-1].strip())
+    return locals_
+
+
+def _ts_text_paren_head(masked: str, close_idx: int) -> str | None:
+    depth = 0
+    for i in range(close_idx, max(-1, close_idx - 1024), -1):
+        ch = masked[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                wm = _TS_TRAILING_WORD_RE.search(masked, max(0, i - 40), i)
+                return wm.group(1) if wm else ""
+    return None
+
+
+def _ts_text_prev_token(masked: str, pos: int) -> tuple[int, bool]:
+    j = pos - 1
+    saw_newline = False
+    while j >= 0 and masked[j].isspace():
+        saw_newline = saw_newline or masked[j] == "\n"
+        j -= 1
+    return j, saw_newline
+
+
+def _ts_text_is_branch_body(masked: str, pos: int) -> bool:
+    j, saw_newline = _ts_text_prev_token(masked, pos)
+    if j < 0 or masked[j] in ";{}":
+        return False
+    ch = masked[j]
+    if ch == ")":
+        head = _ts_text_paren_head(masked, j)
+        return head is None or head in _TS_BRANCH_HEAD_WORDS
+    if ch.isalnum() or ch in "_$'\"`]":
+        wm = _TS_TRAILING_WORD_RE.search(masked, max(0, j - 40), j + 1)
+        if wm is not None and wm.group(1) in ("else", "do"):
+            return True
+        return not saw_newline
+    return True
+
+
+def _ts_text_brace_is_control(masked: str, open_idx: int) -> bool:
+    j, _ = _ts_text_prev_token(masked, open_idx)
+    if j < 0:
+        return False
+    if masked[j] == ")":
+        head = _ts_text_paren_head(masked, j)
+        return head is None or head in _TS_BLOCK_HEAD_WORDS
+    wm = _TS_TRAILING_WORD_RE.search(masked, max(0, j - 40), j + 1)
+    return wm is not None and wm.group(1) in _TS_BLOCK_KEYWORDS
+
+
+def _ts_text_unconditional_prop_key_vars(masked: str) -> set[str]:
+    found: set[str] = set()
+    opens: list[int] = []
+    control: dict[int, bool] = {}
+    last = 0
+    for m in _TS_PROP_API_KEY_ASSIGN_RE.finditer(masked):
+        for bm in _TS_BRACE_RE.finditer(masked, last, m.start()):
+            if bm.group(0) == "{":
+                opens.append(bm.start())
+            elif opens:
+                opens.pop()
+        last = m.start()
+        if len(opens) > 64 or _ts_text_is_branch_body(masked, m.start()):
+            continue
+        for o in opens:
+            if o not in control:
+                control[o] = _ts_text_brace_is_control(masked, o)
+        if any(control[o] for o in opens):
+            continue
+        found.add(m.group(1))
+    return found
 
 
 def _ts_text_keyed_factory_bindings(
-    content: str, vars_with_key: set[str]
+    content: str, masked: str, vars_with_key: set[str], default_locals: set[str]
 ) -> frozenset[str]:
     if "createOpenAI" not in content:
         return frozenset()
-    masked = _ts_mask_comments_and_strings(content)
     names = {m.group(1) for m in _TS_CREATE_OPENAI_BIND_RE.finditer(masked)}
-    if "openai" in names and _ts_text_imports_default_openai(content):
+    if default_locals:
         names.discard("openai")
 
     def _is_keyed_factory_rhs(pos: int) -> bool:
@@ -3535,9 +3674,13 @@ def _ts_text_openai_key_scan(content: str) -> tuple[bool, frozenset[str]]:
         return False, frozenset()
     if _TS_OPENAI_CALL_RE.search(content) is None:
         return False, frozenset()
-    prop_key_vars: set[str] = {
-        m.group(1) for m in _TS_PROP_API_KEY_ASSIGN_RE.finditer(content)
-    }
+    needs_mask = (
+        "createOpenAI" in content
+        or "@ai-sdk/openai" in content
+        or any(f".{prop}" in content for prop in _TS_API_KEY_PROPS)
+    )
+    masked = _ts_mask_comments_and_strings(content) if needs_mask else content
+    prop_key_vars = _ts_text_unconditional_prop_key_vars(masked)
     vars_with_key: set[str] = set(prop_key_vars)
     scan_budget = _TS_TEXT_SCAN_BUDGET
     obj_var_bodies: list[tuple[str, str]] = []
@@ -3579,7 +3722,17 @@ def _ts_text_openai_key_scan(content: str) -> tuple[bool, frozenset[str]]:
         and not _ts_text_arg_passes_api_key(body, vars_with_key)
     }
     vars_with_key.difference_update(unkeyed_obj_vars)
-    keyed_factory_bindings = _ts_text_keyed_factory_bindings(content, vars_with_key)
+    default_locals = (
+        _ts_text_default_openai_locals(content)
+        if "@ai-sdk/openai" in content
+        else set()
+    )
+    keyed_factory_bindings = _ts_text_keyed_factory_bindings(
+        content, masked, vars_with_key, default_locals
+    )
+    for local in default_locals - {"openai"}:
+        if re.search(rf"(?<![\w$.]){re.escape(local)}\s*\(", masked):
+            return False, keyed_factory_bindings
 
     found = 0
     for m in _TS_OPENAI_CALL_RE.finditer(content):

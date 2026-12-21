@@ -1036,6 +1036,33 @@ def test_ts_create_openai_and_options_variable_patterns(
     assert "OPENAI_API_KEY" not in res_var_keyed["env_vars"]["required"]
     assert "GATEWAY_KEY" in res_var_keyed["env_vars"]["required"]
 
+    prop_assign_cases = {
+        "cfg.apiKey = process.env.K;\n": False,
+        "if (process.env.K) cfg.apiKey = process.env.K;\n": True,
+        "if (process.env.K) {\n  cfg.apiKey = process.env.K;\n}\n": True,
+        "process.env.K && (cfg.apiKey = process.env.K);\n": True,
+        "// cfg.apiKey = process.env.K;\n": True,
+    }
+    for idx, (assign, needs_default_key) in enumerate(prop_assign_cases.items()):
+        prop_assign = tmp_path / f"prop_assign_{idx}"
+        _write(
+            prop_assign,
+            {
+                "package.json": json.dumps(
+                    {"name": "prop-assign", "dependencies": {"openai": "^4.0.0"}}
+                ),
+                "src/agent.ts": (
+                    "import OpenAI from 'openai';\n"
+                    "const cfg: any = { baseURL: 'https://x.example.com' };\n"
+                    f"{assign}"
+                    "export const c = new OpenAI(cfg);\n"
+                ),
+            },
+        )
+        res_prop = analyze_env_and_runtime(prop_assign, ["src/agent.ts"], "custom_loop")
+        required_prop = res_prop["env_vars"]["required"]
+        assert ("OPENAI_API_KEY" in required_prop) is needs_default_key, assign
+
     var_config_unkeyed = tmp_path / "var_config_unkeyed"
     _write(
         var_config_unkeyed,
@@ -1249,6 +1276,32 @@ _MASTRA_DEPS = {
             {"OPENAI_API_KEY", "GW_KEY"},
             set(),
             id="local-keyed-binding-plus-default-import",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { openai as def, createOpenAI } from '@ai-sdk/openai';\n"
+            "const a = () => {\n"
+            "  const openai = createOpenAI({ apiKey: process.env.K });\n"
+            "  return openai('gpt-4o');\n"
+            "};\n"
+            "export const r = () => generateText({ model: def('gpt-4o'), prompt: 'hi' });\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="aliased-default-import-beside-local-keyed-binding",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { openai as oai, createOpenAI } from '@ai-sdk/openai';\n"
+            "const openai = createOpenAI({ apiKey: process.env.K });\n"
+            "export const a = () => generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "export const b = () => generateText({ model: oai('gpt-4o'), prompt: 'hi' });\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="aliased-default-import-beside-module-keyed-binding",
         ),
         pytest.param(
             _MASTRA_DEPS,

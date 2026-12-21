@@ -977,8 +977,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   `createOpenAI({ apiKey })` binding, an options variable, a spread or a typed `{ apiKey: string }` parameter no
   longer makes `OPENAI_API_KEY` required. The default provider still requires it: a binding counts as keyed only
   when every value assigned to it is a keyed `createOpenAI(...)` call, bindings written in comments or strings are
-  ignored, a file that imports the default `openai` from `@ai-sdk/openai` keeps the key, and Mastra
+  ignored, a file that imports the default `openai` from `@ai-sdk/openai` (under any name) keeps the key, an
+  `options.apiKey = ...` assignment keys the options only when it runs unconditionally, and Mastra
   `new Agent({ model: 'openai/...' })` model strings require it on both the tree-sitter and the fallback scan.
+  Out of scope, unchanged from before: a factory imported under another name (`createOpenAI as mk`) is not
+  tracked, and `apiKey: undefined` still counts as an explicit key.
 
 ## v1.0.0-rc.1 — 2026-06-10
 
