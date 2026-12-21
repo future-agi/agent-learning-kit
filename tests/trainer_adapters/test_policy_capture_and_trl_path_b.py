@@ -187,6 +187,7 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
         assert len(att2) == 2
         assert att1[0] == {
             "call_index": 0,
+            "call_seq": 1,
             "attempt_id": "1",
             "attempt_number": 1,
             "model": "qwen-7b",
@@ -194,6 +195,9 @@ def test_proxy_header_and_path_modes_key_identically_and_inject_flags(
             "completion_token_ids": [101, 102],
             "logprobs": [-0.1, -0.2],
             "finish_reason": "stop",
+            "complete": True,
+            "has_tools": False,
+            "constrained": False,
         }
         assert [c["call_index"] for c in att2] == [0, 1]
         assert [c["attempt_number"] for c in att2] == [2, 2]
@@ -642,19 +646,22 @@ def test_join_path_b_rollouts_multiturn_env_mask_one_sample_per_episode() -> Non
 
     batch = join_path_b_rollouts(episodes)
     assert len(batch["prompt_ids"]) == 2
+    # D3 fix: non-prefix turn 2 opens a new exact branch rather than splicing partial LCP.
+    # join_path_b_rollouts (sync contract: one row per episode) picks the branch with the
+    # most trainable tokens (call 2: 2 tokens > call 1: 1 token), preserving exact conditioning.
     assert batch == {
-        "prompt_ids": [[1, 2, 3], [4, 5]],
+        "prompt_ids": [[1, 2, 3], [4, 5, 99, 50]],
         "completion_ids": [
             [10, 11, 20, 21, 22, 30, 31],
-            [40, 99, 50, 60, 61],
+            [60, 61],
         ],
         "logprobs": [
             [-0.1, -0.2, 0.0, 0.0, 0.0, -0.3, -0.4],
-            [-0.5, 0.0, 0.0, -0.6, -0.7],
+            [-0.6, -0.7],
         ],
         "env_mask": [
             [1, 1, 0, 0, 0, 1, 1],
-            [1, 0, 0, 1, 1],
+            [1, 1],
         ],
         "rewards": [1.0, 0.25],
     }

@@ -845,6 +845,106 @@ def _run(args: Sequence[str]) -> int:
     return int(payload.get("exit_code", 0))
 
 
+def _bench_from_repo(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn bench from-repo",
+        description=(
+            "Generate and optionally seal Harbor benchmark task bundles from a git "
+            "repository using deterministic oracle-pass / nop-fail contrast."
+        ),
+    )
+    parser.add_argument("--repo", required=True, help="Local git repo path or URL.")
+    parser.add_argument("--ref", default="HEAD", help="Git ref/branch/commit (default: HEAD).")
+    parser.add_argument(
+        "--strategy",
+        default="commit",
+        choices=["pr", "commit", "cve"],
+        help="Candidate discovery strategy (default: commit).",
+    )
+    parser.add_argument("--limit", type=int, default=50, help="Max commits/candidates to inspect.")
+    parser.add_argument(
+        "--max-repairs",
+        type=int,
+        default=3,
+        help="Max deterministic repair attempts per candidate (0..5, default: 3).",
+    )
+    parser.add_argument(
+        "--contrast-runs",
+        type=int,
+        default=3,
+        help="Number of post-fix oracle contrast runs to drop flaky tests (default: 3).",
+    )
+    parser.add_argument(
+        "--validation-timeout-seconds",
+        type=float,
+        default=120.0,
+        help="Per-stage validation timeout in seconds (default: 120).",
+    )
+    parser.add_argument(
+        "--min-fail-to-pass",
+        type=int,
+        default=1,
+        help="Minimum non-flaky fail-to-pass tests required (default: 1).",
+    )
+    parser.add_argument(
+        "--benchmark-id",
+        default="repo2rlenv",
+        help="Benchmark identifier recorded in emitted Harbor bundles (default: repo2rlenv).",
+    )
+    parser.add_argument(
+        "--seal",
+        action="store_true",
+        help="Seal emitted Harbor tasks into environment_release.tar.gz + suite_release.tar.gz.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Output directory for emitted Harbor task bundles.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="emit_json",
+        help="Print RepoTaskResult summary as JSON.",
+    )
+    parsed = parser.parse_args(list(args))
+
+    from .bench._errors import BenchError
+    from .bench.from_repo import RepoTaskRequest, generate_tasks
+
+    try:
+        req = RepoTaskRequest(
+            repo=parsed.repo,
+            ref=parsed.ref,
+            strategy=parsed.strategy,
+            limit=parsed.limit,
+            max_repairs=parsed.max_repairs,
+            contrast_runs=parsed.contrast_runs,
+            validation_timeout_seconds=parsed.validation_timeout_seconds,
+            min_fail_to_pass=parsed.min_fail_to_pass,
+            out_dir=Path(parsed.output),
+            seal=bool(parsed.seal),
+            benchmark_id=parsed.benchmark_id,
+        )
+        result = generate_tasks(req)
+    except NotImplementedError as exc:
+        print(f"agent-learn bench from-repo: {exc}", file=sys.stderr)
+        return 2
+    except (BenchError, OSError, ValueError) as exc:
+        print(f"agent-learn bench from-repo: {exc}", file=sys.stderr)
+        return 1
+
+    if parsed.emit_json:
+        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    else:
+        print(
+            f"candidates={result.candidates} emitted={result.emitted} "
+            f"skipped={result.skipped} out_dir={result.out_dir}"
+        )
+    return 0 if result.emitted > 0 else 1
+
+
 def _inspect_model(args: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="agent-learn inspect-model",
@@ -987,6 +1087,12 @@ def _bench(args: Sequence[str]) -> int:
         return _public_benchmarks(args[1:])
     if args and args[0] == "import-public":
         return _bench_import_public(args[1:])
+    if args and args[0] == "from-repo":
+        return _bench_from_repo(args[1:])
+    if args and args[0] in {"seal", "seal-all", "verify-seal", "seal-retro"}:
+        from .bench.sealers._cli import main as sealers_main
+
+        return sealers_main(list(args))
     parser = argparse.ArgumentParser(
         prog="agent-learn bench",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -7552,8 +7658,8 @@ def _runs_sync_dry_run(
     print("\ndestination")
     print(f"  POST {destination['endpoint']}      (OTLP HTTP)")
     print(
-        f"  headers: X-Api-Key=[{destination['headers']['X-Api-Key']}] · "
-        f"X-Secret-Key=[{destination['headers']['X-Secret-Key']}]   "
+        "  headers: X-Api-Key=[present] · "
+        "X-Secret-Key=[present]   "
         "(values never printed)"
     )
     if parsed.content and not _sync.content_sync_admissible(row):

@@ -17,11 +17,35 @@ from .function_calling import FunctionCallingBenchmarkRunner
 from .verifiable_reasoning import VerifiableReasoningBenchmarkRunner
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CardArithmeticRunner": (
+        "fi.alk.bench.runners.card_arithmetic",
+        "CardArithmeticRunner",
+    ),
     "ContainerShellTaskRunner": (
         "fi.alk.bench.runners.container_shell",
         "ContainerShellTaskRunner",
     ),
+    "DiscreteEventOpsRunner": (
+        "fi.alk.bench.runners.discrete_event",
+        "DiscreteEventOpsRunner",
+    ),
+    "HarborBundleTaskRunner": (
+        "fi.alk.bench.runners.harbor_bundle",
+        "HarborBundleTaskRunner",
+    ),
+    "NotebookCellsRunner": (
+        "fi.alk.bench.runners.notebook_cells",
+        "NotebookCellsRunner",
+    ),
     "RepoPatchSWERunner": ("fi.alk.bench.runners.repo_patch_swe", "RepoPatchSWERunner"),
+    "RetroSynthesisRunner": (
+        "fi.alk.bench.runners.retro",
+        "RetroSynthesisRunner",
+    ),
+    "StatefulGameRunner": (
+        "fi.alk.bench.runners.game",
+        "StatefulGameRunner",
+    ),
 }
 
 
@@ -36,8 +60,14 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "CardArithmeticRunner",
     "ContainerShellTaskRunner",
+    "DiscreteEventOpsRunner",
     "FunctionCallingBenchmarkRunner",
+    "HarborBundleTaskRunner",
+    "NotebookCellsRunner",
     "RepoPatchSWERunner",
+    "RetroSynthesisRunner",
+    "StatefulGameRunner",
     "VerifiableReasoningBenchmarkRunner",
 ]

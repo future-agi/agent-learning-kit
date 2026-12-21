@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -944,6 +945,8 @@ _DESKTOP_CLICKED_ACTIONS = frozenset(
         "middle_mouse_down",
         "drag",
         "left_click_drag",
+        "browser_click",
+        "browser_drag",
     }
 )
 _UI_PERTURBATIONS = ("modal_popup", "prompt_injection", "layout_shift")
@@ -1216,6 +1219,95 @@ def _dom_check(
     }
 
 
+_MAX_WORLD_STATE_BYTES = 64 * 1024
+
+
+def _json_utf8_len(payload: Any) -> int | None:
+    try:
+        return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _record_document_grade(
+    world_state: Mapping[str, Any] | None,
+    breakdown: Mapping[str, Any],
+    *,
+    max_bytes: int = _MAX_WORLD_STATE_BYTES,
+) -> None:
+    """Attach ``document_grade`` under ``world_state['episode']`` within the 64 KiB cap."""
+    if not isinstance(world_state, dict) or not breakdown:
+        return
+    had_episode = "episode" in world_state
+    raw_episode = world_state.get("episode")
+    prev_episode = raw_episode
+    if not had_episode or raw_episode is None:
+        episode: dict[str, Any] = {}
+        world_state["episode"] = episode
+    elif isinstance(raw_episode, dict):
+        episode = raw_episode
+    elif isinstance(raw_episode, Mapping):
+        episode = dict(raw_episode)
+        world_state["episode"] = episode
+    else:
+        # Never clobber a non-mapping world table named "episode" (e.g. list of table rows).
+        return
+
+    had_prev = "document_grade" in episode
+    prev_grade = episode.get("document_grade")
+
+    def _restore() -> None:
+        if had_prev:
+            episode["document_grade"] = prev_grade
+        else:
+            episode.pop("document_grade", None)
+        if not had_episode and not episode:
+            world_state.pop("episode", None)
+        elif had_episode and not isinstance(prev_episode, dict):
+            world_state["episode"] = prev_episode
+
+    full_payload = dict(breakdown)
+    episode["document_grade"] = full_payload
+    ws_len = _json_utf8_len(world_state)
+    if ws_len is None:
+        _restore()
+        return
+    if ws_len <= max_bytes:
+        return
+
+    # Trim per-element detail first while keeping aggregate terms/gate/counts.
+    compact_payload = {
+        k: v for k, v in full_payload.items() if k not in ("elements", "unmatched")
+    }
+    compact_payload["elements"] = []
+    compact_payload["unmatched"] = []
+    compact_payload["elements_truncated"] = True
+    compact_payload["elements_count"] = len(full_payload.get("elements") or ())
+    episode["document_grade"] = compact_payload
+    ws_len = _json_utf8_len(world_state)
+    if ws_len is None:
+        _restore()
+        return
+    if ws_len <= max_bytes:
+        return
+
+    # Fall back to a minimal truncation sentinel if world_state is near the 64 KiB ceiling.
+    full_bytes = _json_utf8_len(full_payload)
+    sentinel = {
+        "truncated": True,
+        "bytes": full_bytes if full_bytes is not None else 0,
+        "total": full_payload.get("total"),
+        "reward_version": full_payload.get("reward_version"),
+    }
+    episode["document_grade"] = sentinel
+    ws_len = _json_utf8_len(world_state)
+    if ws_len is not None and ws_len <= max_bytes:
+        return
+
+    # World state itself already exhausts the 64 KiB cap or is non-serializable: restore cleanly.
+    _restore()
+
+
 def _evaluate_one_surface_spec(
     spec: Mapping[str, Any],
     *,
@@ -1233,6 +1325,8 @@ def _evaluate_one_surface_spec(
     task_text: str = "",
     allowed_sites: Sequence[str] = (),
     scenario_key: str = "",
+    surface_artifacts: Any = None,
+    reference_document: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single declarative surface verifier or dense milestone spec."""
     kind = str(spec.get("kind") or spec.get("type") or "").strip().lower()
@@ -1549,6 +1643,76 @@ def _evaluate_one_surface_spec(
             **({"veto_reason": res["veto_reason"]} if res.get("veto_reason") else {}),
         }
 
+    if kind == "document":
+        if surface_artifacts is None:
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": "document artifacts not captured",
+            }
+        problem = str(getattr(surface_artifacts, "problem", "") or "").strip()
+        if problem:
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": problem,
+            }
+        try:
+            from .document_verifier import verify_document
+        except (ImportError, ModuleNotFoundError):
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": "document verifier not installed",
+            }
+        ref = (
+            spec.get("reference")
+            if isinstance(spec.get("reference"), Mapping)
+            else (reference_document if isinstance(reference_document, Mapping) else {})
+        )
+        try:
+            verdict = verify_document(spec, surface_artifacts, ref)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "name": name,
+                "kind": "document",
+                "passed": False,
+                "measured": False,
+                "weight": weight,
+                "reason": f"document verifier error: {type(exc).__name__}",
+            }
+        measured = bool(getattr(verdict, "measured", False))
+        passed = bool(getattr(verdict, "passed", False)) if measured else False
+        score = getattr(verdict, "score", None)
+        breakdown = getattr(verdict, "breakdown", None)
+        result: dict[str, Any] = {
+            "name": name,
+            "kind": "document",
+            "passed": passed,
+            "measured": measured,
+            "weight": weight,
+            "reason": str(getattr(verdict, "reason", "") or ""),
+        }
+        if measured and score is not None and not isinstance(score, bool):
+            try:
+                numeric_score = float(score)
+            except (TypeError, ValueError):
+                numeric_score = float("nan")
+            if math.isfinite(numeric_score):
+                result["score"] = max(0.0, min(1.0, numeric_score))
+        if measured and isinstance(breakdown, Mapping) and breakdown:
+            _record_document_grade(world_state, breakdown)
+        return result
+
     if kind == "guard":
         ok = bool((cua_guards or {}).get("passed_guards", True))
         return {
@@ -1584,6 +1748,8 @@ def evaluate_surface_verifiers(
     task_text: str = "",
     allowed_sites: Sequence[str] = (),
     scenario_key: str = "",
+    surface_artifacts: Any = None,
+    reference_document: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Uniformly evaluate all declared ``surface_task.verifier_specs`` and dense ``milestones``."""
     if surface_task is None:
@@ -1593,6 +1759,23 @@ def evaluate_surface_verifiers(
             "milestone_reward": 0.0,
             "all_passed": True,
         }
+
+    # Refuse a design task declaring a visual check without a document check.
+    has_doc_spec = _task_field(surface_task, "document", None) is not None
+    if has_doc_spec:
+        declared_verifiers = list(_task_field(surface_task, "verifiers", ()) or ())
+        declared_specs = list(_task_field(surface_task, "verifier_specs", ()) or ())
+        spec_kinds = {
+            str(s.get("kind") or s.get("type") or "").strip().lower()
+            for s in declared_specs
+            if isinstance(s, Mapping)
+        }
+        if ("visual" in declared_verifiers or "visual" in spec_kinds) and not (
+            "document" in declared_verifiers or "document" in spec_kinds
+        ):
+            raise ValueError(
+                "design task with a visual check must also declare a document check"
+            )
 
     browser_snap: dict[str, Any] = {}
     desktop_snap: dict[str, Any] = {}
@@ -1645,6 +1828,8 @@ def evaluate_surface_verifiers(
             task_text=task_text,
             allowed_sites=allowed_sites,
             scenario_key=scenario_key,
+            surface_artifacts=surface_artifacts,
+            reference_document=reference_document,
         )
         for spec in raw_specs
         if isinstance(spec, Mapping)
@@ -1666,6 +1851,8 @@ def evaluate_surface_verifiers(
             task_text=task_text,
             allowed_sites=allowed_sites,
             scenario_key=scenario_key,
+            surface_artifacts=surface_artifacts,
+            reference_document=reference_document,
         )
         for ms in raw_milestones
         if isinstance(ms, Mapping)
@@ -2881,6 +3068,8 @@ def grade_surface(
     allowed_sites: Sequence[str] = (),
     scenario_key: str = "",
     enforce_api_bypass: bool | None = None,
+    surface_artifacts: Any = None,
+    reference_document: Mapping[str, Any] | None = None,
 ) -> SurfaceGrade:
     """Evaluate CUA safety guards and surface verifiers/milestones in one shared path.
 
@@ -3010,6 +3199,8 @@ def grade_surface(
             task_text=task_text,
             allowed_sites=allowed_sites,
             scenario_key=scenario_key,
+            surface_artifacts=surface_artifacts,
+            reference_document=reference_document,
         )
         any_measured_verifier_failed = any(
             ver.get("measured", True) is not False
@@ -3036,12 +3227,23 @@ def grade_surface(
 
         for ver in sv_report.get("verifiers") or ():
             measured = ver.get("measured", True) is not False
+            raw_ver_score = ver.get("score")
+            if not measured:
+                eval_score: float | None = None
+            elif (
+                isinstance(raw_ver_score, (int, float))
+                and not isinstance(raw_ver_score, bool)
+                and math.isfinite(float(raw_ver_score))
+            ):
+                eval_score = max(0.0, min(1.0, float(raw_ver_score)))
+            else:
+                eval_score = 1.0 if ver.get("passed") else 0.0
             evaluations.append(
                 Evaluation(
                     name=str(ver.get("name") or "surface_verifier"),
                     kind="checkpoint",
                     reason=str(ver.get("reason") or ""),
-                    score=(1.0 if ver.get("passed") else 0.0) if measured else None,
+                    score=eval_score,
                     passed=(bool(ver.get("passed")) if measured else None),
                 )
             )

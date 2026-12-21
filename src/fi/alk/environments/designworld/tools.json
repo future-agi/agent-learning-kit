@@ -1,0 +1,42 @@
+[
+  {
+    "name": "design_load",
+    "description": "Load the active open design task metadata, allowed asset IDs, and current saved document version.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "Optional open task identifier; defaults to the single active open task."
+        }
+      },
+      "additionalProperties": false
+    },
+    "mutates_state": false
+  },
+  {
+    "name": "design_save",
+    "description": "Validate and persist the full design document for the active open task with optimistic version checking.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "Identifier of the active open design task."
+        },
+        "expected_version": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Expected current document version (0 for initial save)."
+        },
+        "document": {
+          "type": "object",
+          "description": "Full design document payload conforming to alk.design-document.v1."
+        }
+      },
+      "required": ["task_id", "expected_version", "document"],
+      "additionalProperties": false
+    },
+    "mutates_state": true
+  }
+]

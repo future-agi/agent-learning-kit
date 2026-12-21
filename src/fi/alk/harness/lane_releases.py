@@ -151,6 +151,56 @@ def _busy(detail: str) -> OrsError:
     )
 
 
+def _load_surface_reference_png(
+    simulator_root: Path, task_key: str, compiled: Any
+) -> bytes | None:
+    """Read an optional plain-filename ``surface_task.reference_image`` from the scenario folder."""
+    st = getattr(compiled, "surface_task", None)
+    if st is None:
+        return None
+    raw_name = (
+        st.get("reference_image")
+        if isinstance(st, Mapping)
+        else getattr(st, "reference_image", None)
+    )
+    if not isinstance(raw_name, str):
+        return None
+    cleaned = raw_name.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or any(ch in cleaned for ch in ("/", "\\", "\0"))
+    ):
+        return None
+    candidate_keys = [
+        k
+        for k in (
+            task_key,
+            getattr(compiled, "source_scenario_key", None),
+            getattr(compiled, "scenario_key", None),
+        )
+        if isinstance(k, str) and k.strip()
+    ]
+    roots = (simulator_root / BUNDLE / "scenarios", simulator_root / "scenarios")
+    for base in roots:
+        if not base.is_dir():
+            continue
+        for key in candidate_keys:
+            folder = (base / key).resolve()
+            try:
+                folder.relative_to(base.resolve())
+            except ValueError:
+                continue
+            target = (folder / cleaned).resolve()
+            try:
+                target.relative_to(folder)
+            except ValueError:
+                continue
+            if target.is_file():
+                return target.read_bytes()
+    return None
+
+
 class _TurnRefused(Exception):
     """The provider's turn is held by a job that outlived its timeout, or by any job when the caller would not wait for
     it: the job asked for did not run."""
@@ -858,6 +908,9 @@ class LaneReleases(Served):
                 getattr(world, "browser_session", None), "_egress_proxy", None
             )
             ep_id = uuid.uuid4().hex
+            reference_png = _load_surface_reference_png(
+                built.simulator_root, task, compiled
+            )
             return CuaEpisode(
                 episode_id=ep_id,
                 scenario=compiled,
@@ -872,6 +925,7 @@ class LaneReleases(Served):
                 egress_proxy=egress_proxy,
                 trajectory_dir=self._lanes.work / "trajectories" / ep_id,
                 release=_release_world,
+                reference_png=reference_png,
             )
         except BaseException:
             _release_world()

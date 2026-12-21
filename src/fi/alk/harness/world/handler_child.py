@@ -1622,7 +1622,8 @@ def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
         _send({"raised": _raised(exc)})
 
 
-# An agent's child is given only its socket's descriptor (`fi.alk.harness.handler_child`); a world's, world_door's source.
+# An agent's child is given its socket's descriptor (`fi.alk.harness.handler_child`); a world's receives world_door's
+# source as the first JSON line on stdin (or via argv[1] for backward compatibility).
 _AGENT_SOCKET = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].isdigit() else None
 
 
@@ -1633,9 +1634,17 @@ if __name__ == "__main__":
         # import on the oldest Pythons an agent may use.
         from types import ModuleType
 
+        if len(sys.argv) > 1:
+            _door_source = sys.argv[1]
+        else:
+            _bootstrap_line = sys.stdin.readline()
+            if not _bootstrap_line:
+                sys.exit(0)
+            _door_source = json.loads(_bootstrap_line)["world_door"]
+
         _door = ModuleType("world_door")
         sys.modules["world_door"] = _door
-        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        exec(compile(_door_source, "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
         from world_door import (  # noqa: E402
             AGENT,
             is_committed,

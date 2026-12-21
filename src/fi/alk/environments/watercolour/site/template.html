@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script>
+// Deterministic LCG seeded BEFORE p5.js and p5.brush evaluate, because p5.brush
+// captures its internal PRNG seed at module load time.
+(function () {
+  let s = (%%SEED%% >>> 0) || 1;
+  Math.random = function () {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+})();
+</script>
+<script>%%P5%%</script>
+<script>%%BRUSH%%</script>
+<style>html,body{margin:0;background:#fff}</style>
+</head>
+<body>
+<script>
+window.__errors = [];
+window.__setupDone = false;
+window.onerror = function (message) {
+  window.__errors.push(String(message));
+  return true;
+};
+window.addEventListener("unhandledrejection", function (e) {
+  window.__errors.push(String(e && e.reason !== undefined ? e.reason : "unhandledrejection"));
+});
+%%SKETCH%%
+</script>
+<script>
+// Wrap window.setup in its own script block running after sketch definition and before p5 load.
+if (typeof window.setup === "function") {
+  const originalSetup = window.setup;
+  window.setup = function () {
+    try {
+      return originalSetup.apply(this, arguments);
+    } finally {
+      window.__setupDone = true;
+    }
+  };
+} else {
+  window.__setupDone = true;
+}
+</script>
+</body>
+</html>

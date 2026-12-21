@@ -35,6 +35,13 @@ EXPLICIT_OPT_IN_DESELECTED_TESTS: dict[str, str] = {
         "Opt-in live Docker Hub container test (python:3.11-slim); "
         "the remaining 5 subprocess tests in test_bench_command_graded.py run in CI."
     ),
+    "tests/bench/test_airops_crews_pax.py::"
+    "test_airops_solver_highspy_mip_solve_when_installed": (
+        "Opt-in HiGHS MIP solver test (requires optional highspy extra not installed in kit-tests)."
+    ),
+    "tests/bench/test_portsim_v3_v5.py::test_berth_solver_live_cpsat": (
+        "Opt-in OR-Tools CP-SAT solver test (requires optional bench-or extra not installed in kit-tests)."
+    ),
 }
 
 MIN_OFFLINE_TAU_UPSTREAM_TESTS = 11

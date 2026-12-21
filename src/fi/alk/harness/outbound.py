@@ -2754,6 +2754,8 @@ class CallSummary(BaseModel):
     reward_definition: str | None = None
     # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
     mode: Literal["text_rehearsal"] | None = None
+    # RL path B multi-harness: trusted CLI harness summary from CliHarnessDriver & PolicyRelay.
+    cli_harness: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2810,6 +2812,7 @@ _LATER_CALL_FIELDS = frozenset(
         "attempt_id",
         "reward_definition",
         "mode",
+        "cli_harness",
     }
 )
 
