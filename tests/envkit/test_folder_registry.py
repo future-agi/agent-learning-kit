@@ -8,12 +8,74 @@ from pathlib import Path
 
 import pytest
 
+from pydantic import ValidationError
+
 from fi.alk import release_registry
 from fi.alk.bench import tau_world_sealing
 from fi.alk.cli import main as cli_main
 from fi.alk.envkit import files as envkit_files
-from fi.alk.envkit.files import SecretFileError, SymlinkError
+from fi.alk.envkit.files import (
+    SecretFileError,
+    SymlinkError,
+    UnmatchedEntrypointError,
+    UnmatchedWithheldPatternError,
+)
+from fi.alk.envkit.manifest import ManifestError
 from fi.alk.envkit.refs import RefError
+
+PYTHON_WHEEL_MANIFEST_TOML = """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/parcel-desk"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel desk"
+summary = "Reroute parcels without breaking delivery rules."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+withheld = ["src/parcel_desk/held/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+source_url = "https://acme.example/parcel-desk"
+notice = "NOTICE"
+
+[entrypoints]
+world = "parcel_desk.world:ParcelDesk"
+tasks = "parcel_desk.held.tasks:Tasks"
+verifier = "parcel_desk.held.verify:Held"
+reference = "parcel_desk.held.verify:Solve"
+
+[splits]
+train = 40
+test = 10
+"""
+
+HARBOR_MANIFEST_TOML = """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/shell-ops"
+version = "1.0.0"
+kind = "harbor"
+title = "Shell ops"
+summary = "Fix a broken service in a shell container."
+domain = "terminal_ops"
+modalities = ["shell"]
+withheld = []
+answer_exposure = "withheld"
+
+[license]
+package = "MIT"
+
+[harbor]
+root = "tasks"
+
+[splits]
+train = 5
+test = 2
+"""
 
 
 def _write_text(root: Path, rel: str, text: str) -> Path:
@@ -237,52 +299,76 @@ def test_parse_versioned_ref_and_registry_apis_use_envkit_refs(
         "parcel-desk",
         "1.0.0",
     )
-    assert release_registry.parse_versioned_ref("@acme/parcel-desk@1.0.0-rc.1") == (
-        "acme",
+    assert release_registry.parse_versioned_ref("hr/parcel-desk@1.0.0") == (
+        "hr",
         "parcel-desk",
-        "1.0.0-rc.1",
+        "1.0.0",
+    )
+    assert release_registry.parse_versioned_ref("@hr/parcel-desk@1.0.0") == (
+        "hr",
+        "parcel-desk",
+        "1.0.0",
     )
 
-    for bad_version_ref in ("acme/parcel-desk@v1", "@acme/parcel-desk@v1"):
+    for bad_version_ref in (
+        "acme/parcel-desk@v1",
+        "@acme/parcel-desk@v1",
+        "acme/parcel-desk@1.0.0-rc.1",
+        "@acme/parcel-desk@1.0.0-rc.1",
+    ):
         with pytest.raises(RefError) as exc_info:
             release_registry.parse_versioned_ref(bad_version_ref)
         message = str(exc_info.value)
         assert "semver" in message.lower()
         assert "1.0.0" in message
 
-    for bad_slug_ref in (
-        "hr/parcel-desk@1.0.0",
-        "@hr/parcel-desk@1.0.0",
+    for bad_ref in (
+        "a/parcel-desk@1.0.0",
+        "@a/parcel-desk@1.0.0",
+        "1acme/parcel-desk@1.0.0",
+        "@1acme/parcel-desk@1.0.0",
+        "acme/hr@1.0.0",
+        "@acme/hr@1.0.0",
+        "acme/1desk@1.0.0",
+        "@acme/1desk@1.0.0",
         "acme/clinic_scheduling@1.0.0",
         "@acme/clinic_scheduling@1.0.0",
         "@@acme/parcel-desk@1.0.0",
     ):
         with pytest.raises(RefError):
-            release_registry.parse_versioned_ref(bad_slug_ref)
+            release_registry.parse_versioned_ref(bad_ref)
 
     source = tmp_path / "source"
     _write_text(source, "environment.json", '{"name": "parcel-desk"}\n')
     registry = tmp_path / "registry"
     install_dir = tmp_path / "installed"
 
-    # Optional leading '@' on owner works cleanly across publish/list/install.
-    rc_manifest = release_registry.publish_environment_release(
+    v1_manifest = release_registry.publish_environment_release(
         source,
         owner="@acme",
-        name="parcel-desk",
-        version="1.0.0-rc.1",
-        registry_dir=registry,
-    )
-    final_manifest = release_registry.publish_environment_release(
-        source,
-        owner="acme",
         name="parcel-desk",
         version="1.0.0",
         registry_dir=registry,
     )
-    assert rc_manifest["owner"] == "acme"
-    assert rc_manifest["ref"] == "acme/parcel-desk@1.0.0-rc.1"
-    assert final_manifest["ref"] == "acme/parcel-desk@1.0.0"
+    v2_manifest = release_registry.publish_environment_release(
+        source,
+        owner="acme",
+        name="parcel-desk",
+        version="1.1.0",
+        registry_dir=registry,
+    )
+    short_owner_manifest = release_registry.publish_environment_release(
+        source,
+        owner="@hr",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry,
+    )
+    assert v1_manifest["owner"] == "acme"
+    assert v1_manifest["ref"] == "acme/parcel-desk@1.0.0"
+    assert v2_manifest["ref"] == "acme/parcel-desk@1.1.0"
+    assert short_owner_manifest["owner"] == "hr"
+    assert short_owner_manifest["ref"] == "hr/parcel-desk@1.0.0"
 
     listed = release_registry.list_environment_versions(
         "@acme",
@@ -290,7 +376,15 @@ def test_parse_versioned_ref_and_registry_apis_use_envkit_refs(
         registry_dir=registry,
         viewer_owner="@acme",
     )
-    assert [item["version"] for item in listed] == ["1.0.0", "1.0.0-rc.1"]
+    assert [item["version"] for item in listed] == ["1.1.0", "1.0.0"]
+
+    short_owner_listed = release_registry.list_environment_versions(
+        "@hr",
+        "parcel-desk",
+        registry_dir=registry,
+        viewer_owner="hr",
+    )
+    assert [item["ref"] for item in short_owner_listed] == ["hr/parcel-desk@1.0.0"]
 
     bare_install = release_registry.install_environment_version(
         "acme/parcel-desk@1.0.0",
@@ -299,15 +393,27 @@ def test_parse_versioned_ref_and_registry_apis_use_envkit_refs(
         viewer_owner="acme",
     )
     at_install = release_registry.install_environment_version(
-        "@acme/parcel-desk@1.0.0-rc.1",
+        "@acme/parcel-desk@1.1.0",
         registry_dir=registry,
         install_root=install_dir,
         viewer_owner="@acme",
     )
+    short_owner_install = release_registry.install_environment_version(
+        "hr/parcel-desk@1.0.0",
+        registry_dir=registry,
+        install_root=install_dir,
+        viewer_owner="hr",
+    )
     assert bare_install["ref"] == "acme/parcel-desk@1.0.0"
-    assert at_install["ref"] == "acme/parcel-desk@1.0.0-rc.1"
+    assert at_install["ref"] == "acme/parcel-desk@1.1.0"
+    assert short_owner_install["ref"] == "hr/parcel-desk@1.0.0"
 
-    for bad_spec in ("acme/parcel-desk@v1", "@acme/parcel-desk@v1"):
+    for bad_spec in (
+        "acme/parcel-desk@v1",
+        "@acme/parcel-desk@v1",
+        "acme/parcel-desk@1.0.0-rc.1",
+        "@acme/parcel-desk@1.0.0-rc.1",
+    ):
         with pytest.raises(RefError) as exc_info:
             release_registry.install_environment_version(
                 bad_spec,
@@ -318,7 +424,13 @@ def test_parse_versioned_ref_and_registry_apis_use_envkit_refs(
         assert "semver" in str(exc_info.value).lower()
         assert "1.0.0" in str(exc_info.value)
 
-    for bad_spec in ("hr/parcel-desk@1.0.0", "acme/clinic_scheduling@1.0.0"):
+    for bad_spec in (
+        "a/parcel-desk@1.0.0",
+        "1acme/parcel-desk@1.0.0",
+        "acme/hr@1.0.0",
+        "acme/1desk@1.0.0",
+        "acme/clinic_scheduling@1.0.0",
+    ):
         with pytest.raises(RefError):
             release_registry.install_environment_version(
                 bad_spec,
@@ -327,20 +439,23 @@ def test_parse_versioned_ref_and_registry_apis_use_envkit_refs(
                 viewer_owner="acme",
             )
 
-    # publish_environment_release validates slugs and strict semver too.
-    with pytest.raises(RefError) as exc_info:
-        release_registry.publish_environment_release(
-            source,
-            owner="acme",
-            name="parcel-desk",
-            version="@v1",
-            registry_dir=registry,
-        )
-    assert "1.0.0" in str(exc_info.value)
+    for bad_version in ("@v1", "1.0.0-rc.1"):
+        with pytest.raises(RefError) as exc_info:
+            release_registry.publish_environment_release(
+                source,
+                owner="acme",
+                name="parcel-desk",
+                version=bad_version,
+                registry_dir=registry,
+            )
+        assert "1.0.0" in str(exc_info.value)
 
     for bad_owner, bad_name in (
-        ("hr", "parcel-desk"),
+        ("a", "parcel-desk"),
+        ("1acme", "parcel-desk"),
         ("@@acme", "parcel-desk"),
+        ("acme", "hr"),
+        ("acme", "1desk"),
         ("acme", "clinic_scheduling"),
     ):
         with pytest.raises(RefError):
@@ -349,6 +464,12 @@ def test_parse_versioned_ref_and_registry_apis_use_envkit_refs(
                 owner=bad_owner,
                 name=bad_name,
                 version="1.0.0",
+                registry_dir=registry,
+            )
+        with pytest.raises(RefError):
+            release_registry.list_environment_versions(
+                bad_owner,
+                bad_name,
                 registry_dir=registry,
             )
 
@@ -414,7 +535,10 @@ def test_cli_release_commands_emit_json_stdout_and_alk_env_pointer_stderr(
 
     # Invalid versions targets fail cleanly with exit 1.
     for bad_target in (
-        "hr/parcel-desk",
+        "a/parcel-desk",
+        "1acme/parcel-desk",
+        "acme/hr",
+        "acme/1desk",
         "acme/clinic_scheduling",
         "@acme/parcel-desk@1.0.0",
     ):
@@ -493,3 +617,315 @@ def test_cli_release_commands_emit_json_stdout_and_alk_env_pointer_stderr(
     ]
     assert "alk env" in ls_io.err
     assert "alk env list" in ls_io.err
+
+
+@pytest.mark.parametrize("visibility", ["public", "private"])
+def test_publish_python_wheel_manifest_withholds_declared_and_entrypoint_files(
+    tmp_path: Path,
+    visibility: str,
+) -> None:
+    source = tmp_path / "parcel_desk"
+    registry = tmp_path / "registry"
+    install_dir = tmp_path / "installed"
+    _write_text(source, "alk-env.toml", PYTHON_WHEEL_MANIFEST_TOML)
+    _write_text(source, "NOTICE", "Copyright Acme Corp\n")
+    _write_text(source, "src/parcel_desk/__init__.py", "")
+    _write_text(source, "src/parcel_desk/world.py", "class ParcelDesk:\n    pass\n")
+    _write_text(source, "src/parcel_desk/held/__init__.py", "")
+    _write_text(source, "src/parcel_desk/held/tasks.py", "class Tasks:\n    pass\n")
+    _write_text(
+        source,
+        "src/parcel_desk/held/verify.py",
+        "class Held:\n    pass\n\nclass Solve:\n    pass\n",
+    )
+    _write_text(source, "solution/solve.py", "# always withheld\n")
+    _write_text(source, "answers.json", '{"test-001": "secret-answer"}\n')
+
+    manifest = release_registry.publish_environment_release(
+        source,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry,
+        visibility=visibility,
+    )
+
+    with tarfile.open(Path(manifest["archive"]), mode="r:gz") as archive:
+        members = sorted(archive.getnames())
+
+    assert members == [
+        "NOTICE",
+        "alk-env.toml",
+        "src/parcel_desk/__init__.py",
+        "src/parcel_desk/world.py",
+    ]
+    withheld_paths = (
+        "src/parcel_desk/held/__init__.py",
+        "src/parcel_desk/held/tasks.py",
+        "src/parcel_desk/held/verify.py",
+        "solution/solve.py",
+        "answers.json",
+    )
+    for withheld_path in withheld_paths:
+        assert withheld_path not in members
+
+    installed = release_registry.install_environment_version(
+        "acme/parcel-desk@1.0.0",
+        registry_dir=registry,
+        install_root=install_dir,
+        viewer_owner="acme",
+    )
+    install_path = Path(installed["install_path"])
+    assert (install_path / "alk-env.toml").is_file()
+    assert (install_path / "NOTICE").is_file()
+    assert (install_path / "src" / "parcel_desk" / "world.py").is_file()
+    for withheld_path in withheld_paths:
+        assert not (install_path / withheld_path).exists()
+
+
+def test_publish_python_wheel_empty_withheld_still_withholds_entrypoints_under_lib(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "parcel_desk_lib"
+    registry = tmp_path / "registry"
+    install_dir = tmp_path / "installed"
+    empty_withheld_manifest = PYTHON_WHEEL_MANIFEST_TOML.replace(
+        'withheld = ["src/parcel_desk/held/**"]',
+        "withheld = []",
+    )
+    _write_text(source, "alk-env.toml", empty_withheld_manifest)
+    _write_text(source, "NOTICE", "Copyright Acme Corp\n")
+    _write_text(source, "lib/parcel_desk/__init__.py", "")
+    _write_text(source, "lib/parcel_desk/world.py", "class ParcelDesk:\n    pass\n")
+    _write_text(source, "lib/parcel_desk/held/tasks.py", "class Tasks:\n    pass\n")
+    _write_text(
+        source,
+        "lib/parcel_desk/held/verify.py",
+        "class Held:\n    pass\n\nclass Solve:\n    pass\n",
+    )
+    _write_text(
+        source,
+        "lib/parcel_desk/held/tasks_public.py",
+        "PUBLIC_HELPER = True\n",
+    )
+
+    manifest = release_registry.publish_environment_release(
+        source,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry,
+        visibility="public",
+    )
+
+    with tarfile.open(Path(manifest["archive"]), mode="r:gz") as archive:
+        members = sorted(archive.getnames())
+
+    assert members == [
+        "NOTICE",
+        "alk-env.toml",
+        "lib/parcel_desk/__init__.py",
+        "lib/parcel_desk/held/tasks_public.py",
+        "lib/parcel_desk/world.py",
+    ]
+    assert "lib/parcel_desk/held/tasks.py" not in members
+    assert "lib/parcel_desk/held/verify.py" not in members
+
+    installed = release_registry.install_environment_version(
+        "acme/parcel-desk@1.0.0",
+        registry_dir=registry,
+        install_root=install_dir,
+        viewer_owner="acme",
+    )
+    install_path = Path(installed["install_path"])
+    assert (install_path / "lib" / "parcel_desk" / "world.py").is_file()
+    assert not (install_path / "lib" / "parcel_desk" / "held" / "tasks.py").exists()
+    assert not (install_path / "lib" / "parcel_desk" / "held" / "verify.py").exists()
+
+
+def test_publish_harbor_manifest_withholds_tests_and_solutions(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "shell_ops"
+    registry = tmp_path / "registry"
+    install_dir = tmp_path / "installed"
+    _write_text(source, "alk-env.toml", HARBOR_MANIFEST_TOML)
+    _write_text(source, "tasks/t1/task.toml", 'name = "t1"\n')
+    _write_text(source, "tasks/t1/instruction.md", "Fix the broken service.\n")
+    _write_text(source, "tests/test.sh", "pytest\n")
+    _write_text(source, "tasks/t1/tests/test_outputs.py", "assert True\n")
+    _write_text(source, "tasks/t1/steps/01/tests/verify.py", "assert True\n")
+    _write_text(source, "tasks/t1/solution/solve.sh", "echo ok\n")
+
+    manifest = release_registry.publish_environment_release(
+        source,
+        owner="acme",
+        name="shell-ops",
+        version="1.0.0",
+        registry_dir=registry,
+        visibility="public",
+    )
+
+    with tarfile.open(Path(manifest["archive"]), mode="r:gz") as archive:
+        members = sorted(archive.getnames())
+
+    assert members == [
+        "alk-env.toml",
+        "tasks/t1/instruction.md",
+        "tasks/t1/task.toml",
+    ]
+    withheld_paths = (
+        "tests/test.sh",
+        "tasks/t1/tests/test_outputs.py",
+        "tasks/t1/steps/01/tests/verify.py",
+        "tasks/t1/solution/solve.sh",
+    )
+    for withheld_path in withheld_paths:
+        assert withheld_path not in members
+
+    installed = release_registry.install_environment_version(
+        "acme/shell-ops@1.0.0",
+        registry_dir=registry,
+        install_root=install_dir,
+        viewer_owner="acme",
+    )
+    install_path = Path(installed["install_path"])
+    assert (install_path / "alk-env.toml").is_file()
+    assert (install_path / "tasks" / "t1" / "task.toml").is_file()
+    assert (install_path / "tasks" / "t1" / "instruction.md").is_file()
+    for withheld_path in withheld_paths:
+        assert not (install_path / withheld_path).exists()
+
+
+def test_publish_invalid_manifest_stops_cleanly_without_registry_artifacts(
+    tmp_path: Path,
+) -> None:
+    malformed_source = tmp_path / "malformed_source"
+    malformed_registry = tmp_path / "malformed_registry"
+    _write_text(malformed_source, "alk-env.toml", "schema = [unterminated\n")
+    _write_text(malformed_source, "environment.json", "{}\n")
+    with pytest.raises(ManifestError):
+        release_registry.publish_environment_release(
+            malformed_source,
+            owner="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            registry_dir=malformed_registry,
+        )
+    assert not malformed_registry.exists()
+
+    schema_invalid_source = tmp_path / "schema_invalid_source"
+    schema_invalid_registry = tmp_path / "schema_invalid_registry"
+    _write_text(
+        schema_invalid_source,
+        "alk-env.toml",
+        HARBOR_MANIFEST_TOML + "\nnetwork = true\n",
+    )
+    _write_text(schema_invalid_source, "tasks/t1/task.toml", 'name = "t1"\n')
+    with pytest.raises(ValidationError):
+        release_registry.publish_environment_release(
+            schema_invalid_source,
+            owner="acme",
+            name="shell-ops",
+            version="1.0.0",
+            registry_dir=schema_invalid_registry,
+        )
+    assert not schema_invalid_registry.exists()
+
+    external_manifest = _write_text(
+        tmp_path,
+        "external-alk-env.toml",
+        HARBOR_MANIFEST_TOML,
+    )
+    symlink_source = tmp_path / "symlink_manifest_source"
+    symlink_registry = tmp_path / "symlink_manifest_registry"
+    _write_text(symlink_source, "tasks/t1/task.toml", 'name = "t1"\n')
+    os.symlink(external_manifest, symlink_source / "alk-env.toml")
+    with pytest.raises(SymlinkError) as exc_info:
+        release_registry.publish_environment_release(
+            symlink_source,
+            owner="acme",
+            name="shell-ops",
+            version="1.0.0",
+            registry_dir=symlink_registry,
+        )
+    assert exc_info.value.path == "alk-env.toml"
+    assert not symlink_registry.exists()
+
+    broken_symlink_source = tmp_path / "broken_symlink_manifest_source"
+    broken_symlink_registry = tmp_path / "broken_symlink_manifest_registry"
+    _write_text(broken_symlink_source, "tasks/t1/task.toml", 'name = "t1"\n')
+    os.symlink(
+        tmp_path / "missing-manifest.toml",
+        broken_symlink_source / "alk-env.toml",
+    )
+    with pytest.raises(SymlinkError) as exc_info:
+        release_registry.publish_environment_release(
+            broken_symlink_source,
+            owner="acme",
+            name="shell-ops",
+            version="1.0.0",
+            registry_dir=broken_symlink_registry,
+        )
+    assert exc_info.value.path == "alk-env.toml"
+    assert not broken_symlink_registry.exists()
+
+    dir_manifest_source = tmp_path / "dir_manifest_source"
+    dir_manifest_registry = tmp_path / "dir_manifest_registry"
+    _write_text(dir_manifest_source, "environment.json", "{}\n")
+    (dir_manifest_source / "alk-env.toml").mkdir()
+    with pytest.raises(ManifestError):
+        release_registry.publish_environment_release(
+            dir_manifest_source,
+            owner="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            registry_dir=dir_manifest_registry,
+        )
+    assert not dir_manifest_registry.exists()
+
+    unmatched_pattern_source = tmp_path / "unmatched_pattern_source"
+    unmatched_pattern_registry = tmp_path / "unmatched_pattern_registry"
+    _write_text(
+        unmatched_pattern_source,
+        "alk-env.toml",
+        HARBOR_MANIFEST_TOML.replace(
+            "withheld = []",
+            'withheld = ["missing-dir/**"]',
+        ),
+    )
+    _write_text(unmatched_pattern_source, "tasks/t1/task.toml", 'name = "t1"\n')
+    with pytest.raises(UnmatchedWithheldPatternError):
+        release_registry.publish_environment_release(
+            unmatched_pattern_source,
+            owner="acme",
+            name="shell-ops",
+            version="1.0.0",
+            registry_dir=unmatched_pattern_registry,
+        )
+    assert not unmatched_pattern_registry.exists()
+
+    unmatched_entrypoint_source = tmp_path / "unmatched_entrypoint_source"
+    unmatched_entrypoint_registry = tmp_path / "unmatched_entrypoint_registry"
+    _write_text(
+        unmatched_entrypoint_source,
+        "alk-env.toml",
+        PYTHON_WHEEL_MANIFEST_TOML.replace(
+            'withheld = ["src/parcel_desk/held/**"]',
+            "withheld = []",
+        ),
+    )
+    _write_text(
+        unmatched_entrypoint_source,
+        "src/parcel_desk/world.py",
+        "class ParcelDesk:\n    pass\n",
+    )
+    with pytest.raises(UnmatchedEntrypointError):
+        release_registry.publish_environment_release(
+            unmatched_entrypoint_source,
+            owner="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            registry_dir=unmatched_entrypoint_registry,
+        )
+    assert not unmatched_entrypoint_registry.exists()

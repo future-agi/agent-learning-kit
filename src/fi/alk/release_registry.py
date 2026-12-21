@@ -12,6 +12,7 @@ from typing import Any
 
 from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
 from fi.alk.envkit import files as envkit_files
+from fi.alk.envkit import manifest as envkit_manifest
 from fi.alk.envkit import refs as envkit_refs
 
 AGENT_LEARNING_RELEASE_REGISTRY_KIND = "agent-learning.release-registry.v1"
@@ -31,7 +32,7 @@ def _now_iso() -> str:
 def _normalize_owner(owner: str) -> str:
     if not isinstance(owner, str):
         raise envkit_refs.RefError("Invalid owner: expected a string.")
-    return envkit_refs.validate_slug(owner.removeprefix("@"), label="owner")
+    return envkit_refs.validate_handle(owner.removeprefix("@"), label="owner")
 
 
 def parse_versioned_ref(spec: str) -> tuple[str, str, str]:
@@ -51,7 +52,22 @@ def _build_deterministic_tar_gz(source_dir: Path, archive_path: Path) -> int:
     source = source_dir.resolve()
     if not source.is_dir():
         raise FileNotFoundError(f"Environment source directory not found: {source}")
-    selection = envkit_files.select(source)
+    manifest_path = source / envkit_manifest.MANIFEST_FILENAME
+    if manifest_path.is_symlink():
+        raise envkit_files.SymlinkError(
+            f"Symlink is not allowed in package: {envkit_manifest.MANIFEST_FILENAME!r}",
+            path=envkit_manifest.MANIFEST_FILENAME,
+        )
+    manifest: envkit_manifest.EnvPackageManifest | None
+    if manifest_path.exists():
+        if not manifest_path.is_file():
+            raise envkit_manifest.ManifestError(
+                f"{envkit_manifest.MANIFEST_FILENAME} must be a regular file."
+            )
+        manifest = envkit_manifest.load_manifest(manifest_path)
+    else:
+        manifest = None
+    selection = envkit_files.select(source, manifest)
     selected_files = selection.environment_files
     if not selected_files:
         raise ValueError(
@@ -133,7 +149,7 @@ def publish_environment_release(
 ) -> dict[str, Any]:
     """Publish an immutable versioned environment archive (private by default)."""
     owner_clean = _normalize_owner(owner)
-    name_clean = envkit_refs.validate_slug(name, label="environment name")
+    name_clean = envkit_refs.validate_name(name, label="environment name")
     version_clean = envkit_refs.parse_semver(version).canonical
     vis = visibility.strip().lower()
     if vis not in ALLOWED_VISIBILITIES:
@@ -191,7 +207,7 @@ def list_environment_versions(
 ) -> list[dict[str, Any]]:
     """List all published versions visible to the caller (retains every historical version)."""
     owner_clean = _normalize_owner(owner)
-    name_clean = envkit_refs.validate_slug(name, label="environment name")
+    name_clean = envkit_refs.validate_name(name, label="environment name")
     env_root = Path(registry_dir).expanduser().resolve() / owner_clean / name_clean
     if not env_root.is_dir():
         return []
