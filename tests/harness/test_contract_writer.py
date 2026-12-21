@@ -2180,7 +2180,7 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
         "_probe_runtime_readiness",
-    ): (1, _READS + " (the readiness record)"),
+    ): (2, _READS + " (the readiness record)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
         "validate_once",
