@@ -99,8 +99,10 @@ def _duration_to_slurm_time(raw: str) -> str:
     return "04:00:00"
 
 
-def render_sbatch_script(spec: Mapping[str, Any]) -> str:
-    """Render a runnable ``sbatch`` script from a Slurm job spec dict."""
+def _render_sbatch_body(
+    spec: Mapping[str, Any], *, required_env_names: Sequence[str] = ()
+) -> str:
+    """Render an ``sbatch`` script from non-sensitive Slurm spec fields."""
     job_name = _validate_slurm_header("job_name", spec.get("job_name"))
     partition = _validate_slurm_header("partition", spec.get("partition"))
     cpus = _validate_positive_int("cpus_per_task", spec.get("cpus_per_task"), allow_zero=False)
@@ -125,19 +127,16 @@ def render_sbatch_script(spec: Mapping[str, Any]) -> str:
             "",
             "set -euo pipefail",
             "",
-            "# Required secrets (populated from caller environment, never embedded):",
+            "# Required environment variables (populated from caller environment, never embedded):",
         ]
     )
-    for key, placeholder in (spec.get("secrets") or {}).items():
-        ident = _validate_shell_ident("secret", key)
-        ph_text = str(placeholder)
-        if "\n" in ph_text or "\r" in ph_text:
-            raise ValueError(f"unsafe secret placeholder for {ident!r}: newlines forbidden")
-        lines.append(f': "${{{ident}:?must set {ident} before submitting}}"  # placeholder={ph_text}')
+    for var_name in required_env_names:
+        ident = _validate_shell_ident("required_env", var_name)
+        lines.append(f': "${{{ident}:?must set {ident} before submitting}}"')
     lines.append("")
-    for key, value in (spec.get("env") or {}).items():
-        ident = _validate_shell_ident("env", key)
-        lines.append(f"export {ident}={shlex.quote(str(value))}")
+    for env_name, env_val in (spec.get("env") or {}).items():
+        ident = _validate_shell_ident("env", env_name)
+        lines.append(f"export {ident}={shlex.quote(str(env_val))}")
     cmd_args = [str(arg) for arg in spec["command"]]
     if any("\x00" in a for a in cmd_args):
         raise ValueError("NUL byte forbidden in SLURM command arguments")
@@ -156,7 +155,13 @@ def render_sbatch_script(spec: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render_slurm_job_spec(
+def render_sbatch_script(spec: Mapping[str, Any]) -> str:
+    """Render a runnable ``sbatch`` script from a Slurm job spec dict (never embeds values)."""
+    env_var_names = list((spec.get("secrets") or {}).keys())
+    return _render_sbatch_body(spec, required_env_names=env_var_names)
+
+
+def _build_slurm_job_base_spec(
     recipe: Mapping[str, Any],
     *,
     smoke: bool = False,
@@ -172,7 +177,7 @@ def render_slurm_job_spec(
     num_generations: int | None = None,
     full_ft: bool = False,
 ) -> dict[str, Any]:
-    """Render a zero-network Slurm job specification from a ``recipe.json`` dict."""
+    """Render the non-sensitive fields of a Slurm job specification."""
     hw = recipe.get("hardware") or {}
     defaults = recipe.get("default_args") or {}
     smoke_args = recipe.get("smoke_args") or {}
@@ -229,10 +234,7 @@ def render_slurm_job_spec(
     if full_ft:
         command.append("--full-ft")
 
-    secret_names = list(recipe.get("required_secrets") or ("FI_API_KEY", "FI_SECRET_KEY", "HF_TOKEN"))
-    secrets = {name: f"${{{name}}}" for name in secret_names}
-
-    spec: dict[str, Any] = {
+    return {
         "schema_version": "futureagi.slurm-job-spec.v1",
         "launcher": "slurm",
         "dry_run": True,
@@ -258,8 +260,45 @@ def render_slurm_job_spec(
             "ALK_MODEL": resolved_model,
             "ALK_SMOKE": "1" if smoke else "0",
         },
-        "secrets": secrets,
     }
+
+
+def render_slurm_job_spec(
+    recipe: Mapping[str, Any],
+    *,
+    smoke: bool = False,
+    partition: str | None = None,
+    gpus: int | None = None,
+    cpus_per_task: int | None = None,
+    mem: str | None = None,
+    time_limit: str | None = None,
+    image: str | None = None,
+    job_name: str | None = None,
+    model: str | None = None,
+    max_steps: int | None = None,
+    num_generations: int | None = None,
+    full_ft: bool = False,
+) -> dict[str, Any]:
+    """Render a zero-network Slurm job specification from a ``recipe.json`` dict."""
+    spec = _build_slurm_job_base_spec(
+        recipe,
+        smoke=smoke,
+        partition=partition,
+        gpus=gpus,
+        cpus_per_task=cpus_per_task,
+        mem=mem,
+        time_limit=time_limit,
+        image=image,
+        job_name=job_name,
+        model=model,
+        max_steps=max_steps,
+        num_generations=num_generations,
+        full_ft=full_ft,
+    )
+    required_vars = list(
+        recipe.get("required_secrets") or ("FI_API_KEY", "FI_SECRET_KEY", "HF_TOKEN")
+    )
+    spec["secrets"] = {name: f"${{{name}}}" for name in required_vars}
     spec["sbatch_script"] = render_sbatch_script(spec)
     return spec
 
@@ -324,7 +363,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     recipe = load_recipe(args.recipe)
-    spec = render_slurm_job_spec(
+    if args.submit:
+        spec = render_slurm_job_spec(
+            recipe,
+            smoke=bool(args.smoke),
+            partition=args.partition,
+            gpus=args.gpus,
+            cpus_per_task=args.cpus_per_task,
+            mem=args.mem,
+            time_limit=args.time,
+            image=args.image,
+            job_name=args.job_name,
+            model=args.model,
+            max_steps=args.max_steps,
+            num_generations=args.num_generations,
+            full_ft=bool(args.full_ft),
+        )
+        try:
+            result = submit_slurm_job(spec)
+        except LaunchRefusedError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
+    preview = _build_slurm_job_base_spec(
         recipe,
         smoke=bool(args.smoke),
         partition=args.partition,
@@ -339,20 +402,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_generations=args.num_generations,
         full_ft=bool(args.full_ft),
     )
-
-    if args.submit:
-        try:
-            result = submit_slurm_job(spec)
-        except LaunchRefusedError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
-
+    preview_script = _render_sbatch_body(preview)
     if args.format == "sbatch":
-        print(spec["sbatch_script"], end="")
+        print(preview_script, end="")
     else:
-        print(json.dumps(spec, indent=2, sort_keys=True))
+        preview["sbatch_script"] = preview_script
+        preview["secrets_redacted"] = True
+        print(json.dumps(preview, indent=2, sort_keys=True))
     return 0
 
 

@@ -2104,6 +2104,10 @@ def _worker_failure_retryable(
 
 def _allowed_source(raw: str) -> Path:
     source_text = raw
+    if "\x00" in source_text:
+        raise HTTPException(
+            status_code=400, detail="source_path contains invalid NUL byte"
+        )
     for mapping in os.getenv("ALK_SANDBOX_PATH_MAP", "").split(os.pathsep):
         if "=" not in mapping:
             continue
@@ -2115,22 +2119,36 @@ def _allowed_source(raw: str) -> Path:
                 internal.rstrip("/") + source_text[len(external.rstrip("/")) :]
             )
             break
-    source = Path(source_text).expanduser().resolve()
-    if not source.is_dir():
-        raise HTTPException(
-            status_code=400, detail="source_path must be an existing directory"
-        )
     configured = os.getenv("ALK_SANDBOX_SOURCE_ROOTS")
-    roots = [
-        Path(item).expanduser().resolve()
+    raw_roots = [
+        item
         for item in (
             configured.split(os.pathsep) if configured else [str(Path.cwd().parent)]
         )
         if item
     ]
-    if not any(source == root or root in source.parents for root in roots):
+    resolved_roots = [Path(item).expanduser().resolve() for item in raw_roots]
+    candidate = os.path.normpath(os.path.abspath(os.path.expanduser(source_text)))
+    source: Path | None = None
+    for item, resolved_root in zip(raw_roots, resolved_roots):
+        norm_root = os.path.normpath(os.path.abspath(os.path.expanduser(item)))
+        for root_str in dict.fromkeys((norm_root, str(resolved_root))):
+            prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+            if candidate == root_str:
+                source = resolved_root
+                break
+            if candidate.startswith(prefix):
+                source = Path(candidate).resolve()
+                break
+        if source is not None:
+            break
+    if source is None or not any(source.is_relative_to(root) for root in resolved_roots):
         raise HTTPException(
             status_code=403, detail="source_path is outside allowed roots"
+        )
+    if not source.is_dir():
+        raise HTTPException(
+            status_code=400, detail="source_path must be an existing directory"
         )
     return source
 

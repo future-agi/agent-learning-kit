@@ -52,7 +52,7 @@ def load_recipe(recipe_arg: str | Path) -> dict[str, Any]:
     return data
 
 
-def render_hf_job_spec(
+def _build_hf_job_base_spec(
     recipe: Mapping[str, Any],
     *,
     smoke: bool = False,
@@ -65,7 +65,7 @@ def render_hf_job_spec(
     num_generations: int | None = None,
     full_ft: bool = False,
 ) -> dict[str, Any]:
-    """Render a zero-network Hugging Face Jobs spec from a ``recipe.json`` dict."""
+    """Render the non-sensitive fields of a Hugging Face Jobs spec."""
     hw = recipe.get("hardware") or {}
     defaults = recipe.get("default_args") or {}
     smoke_args = recipe.get("smoke_args") or {}
@@ -113,9 +113,6 @@ def render_hf_job_spec(
     if full_ft:
         command.append("--full-ft")
 
-    secret_names = list(recipe.get("required_secrets") or ("FI_API_KEY", "FI_SECRET_KEY", "HF_TOKEN"))
-    secrets = {name: f"${{{name}}}" for name in secret_names}
-
     return {
         "schema_version": "futureagi.hf-job-spec.v1",
         "launcher": "hf_jobs",
@@ -138,13 +135,45 @@ def render_hf_job_spec(
             "ALK_MODEL": resolved_model,
             "ALK_SMOKE": "1" if smoke else "0",
         },
-        "secrets": secrets,
         "labels": {
             "project": "futureagi-alk",
             "module": str(recipe["module"]),
             "trainer": str(recipe.get("trainer") or "grpo"),
         },
     }
+
+
+def render_hf_job_spec(
+    recipe: Mapping[str, Any],
+    *,
+    smoke: bool = False,
+    flavor: str | None = None,
+    image: str | None = None,
+    timeout: str | None = None,
+    namespace: str | None = None,
+    model: str | None = None,
+    max_steps: int | None = None,
+    num_generations: int | None = None,
+    full_ft: bool = False,
+) -> dict[str, Any]:
+    """Render a zero-network Hugging Face Jobs spec from a ``recipe.json`` dict."""
+    spec = _build_hf_job_base_spec(
+        recipe,
+        smoke=smoke,
+        flavor=flavor,
+        image=image,
+        timeout=timeout,
+        namespace=namespace,
+        model=model,
+        max_steps=max_steps,
+        num_generations=num_generations,
+        full_ft=full_ft,
+    )
+    required_vars = list(
+        recipe.get("required_secrets") or ("FI_API_KEY", "FI_SECRET_KEY", "HF_TOKEN")
+    )
+    spec["secrets"] = {name: f"${{{name}}}" for name in required_vars}
+    return spec
 
 
 def require_submit_confirmation(env: Mapping[str, str] | None = None) -> None:
@@ -210,7 +239,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     recipe = load_recipe(args.recipe)
-    spec = render_hf_job_spec(
+    if args.submit:
+        spec = render_hf_job_spec(
+            recipe,
+            smoke=bool(args.smoke),
+            flavor=args.flavor,
+            image=args.image,
+            timeout=args.timeout,
+            namespace=args.namespace,
+            model=args.model,
+            max_steps=args.max_steps,
+            num_generations=args.num_generations,
+            full_ft=bool(args.full_ft),
+        )
+        try:
+            result = submit_hf_job(spec)
+        except LaunchRefusedError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
+    preview = _build_hf_job_base_spec(
         recipe,
         smoke=bool(args.smoke),
         flavor=args.flavor,
@@ -222,17 +272,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_generations=args.num_generations,
         full_ft=bool(args.full_ft),
     )
-
-    if args.submit:
-        try:
-            result = submit_hf_job(spec)
-        except LaunchRefusedError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
-
-    print(json.dumps(spec, indent=2, sort_keys=True))
+    preview["secrets_redacted"] = True
+    print(json.dumps(preview, indent=2, sort_keys=True))
     return 0
 
 

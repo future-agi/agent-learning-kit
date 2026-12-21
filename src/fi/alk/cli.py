@@ -7658,8 +7658,8 @@ def _runs_sync_dry_run(
     print("\ndestination")
     print(f"  POST {destination['endpoint']}      (OTLP HTTP)")
     print(
-        f"  headers: X-Api-Key=[{destination['headers']['X-Api-Key']}] · "
-        f"X-Secret-Key=[{destination['headers']['X-Secret-Key']}]   "
+        "  headers: X-Api-Key=[present] · "
+        "X-Secret-Key=[present]   "
         "(values never printed)"
     )
     if parsed.content and not _sync.content_sync_admissible(row):

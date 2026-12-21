@@ -6,6 +6,7 @@ import ast
 import math
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 
@@ -528,11 +529,13 @@ def test_offline_day_pack_and_public_domain_fetcher(tmp_path: Path) -> None:
     assert "passenger_summary" in sample_charge
 
     # Public-domain URL builders + offline fetcher with injectable opener (zero network!)
-    assert "transtats.bts.gov" in airops_solver.bts_ontime_url("2024-07")
-    assert "fly.faa.gov/adv/adv_list" in airops_solver.faa_atcscc_list_url("2024-07-15")
-    assert "registry.faa.gov" in airops_solver.faa_registry_url()
-    assert "mesonet.agron.iastate.edu" in airops_solver.iem_metar_url("JFK", "2024-07")
-    assert "mesonet.agron.iastate.edu" in airops_solver.iem_afos_url("TAFJFK", "2024-07")
+    assert urlparse(airops_solver.bts_ontime_url("2024-07")).hostname == "transtats.bts.gov"
+    atcscc = urlparse(airops_solver.faa_atcscc_list_url("2024-07-15"))
+    assert atcscc.hostname == "www.fly.faa.gov"
+    assert atcscc.path == "/adv/adv_list"
+    assert urlparse(airops_solver.faa_registry_url()).hostname == "registry.faa.gov"
+    assert urlparse(airops_solver.iem_metar_url("JFK", "2024-07")).hostname == "mesonet.agron.iastate.edu"
+    assert urlparse(airops_solver.iem_afos_url("TAFJFK", "2024-07")).hostname == "mesonet.agron.iastate.edu"
 
     seen_urls: list[str] = []
 
