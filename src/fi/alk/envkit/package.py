@@ -342,22 +342,10 @@ def pack(
             )
         active_manifest = manifest
 
-    exclude_paths: list[Path] = []
-    if resolved_output == resolved_root:
-        exclude_paths.extend(
-            (
-                resolved_output / PACKAGE_ARCHIVE_FILENAME,
-                resolved_output / ENVIRONMENT_ARCHIVE_FILENAME,
-            )
-        )
-    elif resolved_output.is_relative_to(resolved_root):
-        exclude_paths.append(resolved_output)
-
     selection = select(
         resolved_root,
         active_manifest,
         refuse_secret_names=refuse_secret_names,
-        exclude_paths=exclude_paths,
     )
 
     member_count = len(selection.suite_files) + 1

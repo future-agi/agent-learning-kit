@@ -541,3 +541,161 @@ def test_pack_size_limits_and_secret_content_rejection(tmp_path: Path) -> None:
         pack(pkg_dir, tmp_path / "out_secret")
     assert "src/parcel_desk/world.py" in str(exc_info.value)
     assert secret_val not in str(exc_info.value)
+
+
+def test_pack_to_dist_then_other_dir_keeps_same_digest_and_no_nested_archives(
+    tmp_path: Path,
+) -> None:
+    pkg_dir = tmp_path / "pkg"
+    _create_sample_package(pkg_dir)
+
+    packed_dist = pack(pkg_dir, pkg_dir / "dist")
+    packed_other = pack(pkg_dir, tmp_path / "other_dir")
+
+    assert packed_dist.package_digest == packed_other.package_digest
+    assert packed_dist.archive_sha256 == packed_other.archive_sha256
+    assert (
+        packed_dist.environment_archive_sha256
+        == packed_other.environment_archive_sha256
+    )
+    assert packed_dist.archive_path.read_bytes() == packed_other.archive_path.read_bytes()
+    assert packed_dist.environment_archive_path is not None
+    assert packed_other.environment_archive_path is not None
+    assert (
+        packed_dist.environment_archive_path.read_bytes()
+        == packed_other.environment_archive_path.read_bytes()
+    )
+
+    for archive_path in (
+        packed_other.archive_path,
+        packed_other.environment_archive_path,
+    ):
+        members = _tar_member_names(archive_path)
+        assert "dist/package.tar.gz" not in members
+        assert "dist/environment.tar.gz" not in members
+        assert "dist/alk-env.lock.json" not in members
+        assert all(not member.endswith(PACKAGE_ARCHIVE_FILENAME) for member in members)
+        assert all(
+            not member.endswith(ENVIRONMENT_ARCHIVE_FILENAME) for member in members
+        )
+
+
+def test_verify_lock_and_read_package_after_in_place_and_dist_pack(
+    tmp_path: Path,
+) -> None:
+    pkg_in_place = tmp_path / "pkg_in_place"
+    _create_sample_package(pkg_in_place)
+    packed_in_place = pack(pkg_in_place, pkg_in_place)
+
+    verified_in_place = verify_lock(
+        pkg_in_place,
+        expected_digest=packed_in_place.package_digest,
+    )
+    assert verified_in_place == packed_in_place.lock
+
+    loaded_in_place = read_package(
+        pkg_in_place,
+        expected_digest=packed_in_place.package_digest,
+    )
+    assert loaded_in_place.package_digest == packed_in_place.package_digest
+    assert PACKAGE_ARCHIVE_FILENAME not in loaded_in_place.files
+    assert ENVIRONMENT_ARCHIVE_FILENAME not in loaded_in_place.files
+    assert LOCK_FILENAME not in loaded_in_place.files
+
+    pkg_dist = tmp_path / "pkg_dist"
+    _create_sample_package(pkg_dist)
+    packed_dist = pack(pkg_dist, pkg_dist / "dist")
+
+    verified_dist = verify_lock(
+        pkg_dist,
+        lock_path=packed_dist.lock_path,
+        expected_digest=packed_dist.package_digest,
+    )
+    assert verified_dist == packed_dist.lock
+
+    (pkg_dist / LOCK_FILENAME).write_bytes(packed_dist.lock_path.read_bytes())
+    loaded_dist = read_package(
+        pkg_dist,
+        expected_digest=packed_dist.package_digest,
+    )
+    assert loaded_dist.package_digest == packed_dist.package_digest
+    assert "dist/package.tar.gz" not in loaded_dist.files
+    assert "dist/environment.tar.gz" not in loaded_dist.files
+    assert "dist/alk-env.lock.json" not in loaded_dist.files
+
+
+def test_read_package_rejects_smuggled_pack_archives(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "pkg"
+    _create_sample_package(pkg_dir)
+    packed = pack(pkg_dir, tmp_path / "out")
+
+    raw_lock = json.loads(packed.lock_path.read_text(encoding="utf-8"))
+    base_files = {
+        record["path"]: (pkg_dir / record["path"]).read_bytes()
+        for record in raw_lock["files"]
+    }
+
+    for smuggled_path in ("dist/package.tar.gz", "environment.tar.gz"):
+        smuggled_files = dict(base_files)
+        smuggled_files[smuggled_path] = b"smuggled archive bytes\n"
+        smuggled_records = sorted(
+            [
+                {
+                    "path": path,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                }
+                for path, data in smuggled_files.items()
+            ],
+            key=lambda record: record["path"],
+        )
+        smuggled_lock = {
+            "schema_version": LOCK_SCHEMA_VERSION,
+            "manifest": raw_lock["manifest"],
+            "files": smuggled_records,
+        }
+        smuggled_lock["digest"] = _benchmark_release_digest(smuggled_lock)
+        smuggled_files[LOCK_FILENAME] = (
+            json.dumps(smuggled_lock, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        archive_path = tmp_path / f"smuggled_{smuggled_path.replace('/', '_')}"
+        _write_reproducible_tar_gz(archive_path, smuggled_files)
+        with pytest.raises(PackageIntegrityError, match=smuggled_path):
+            read_package(archive_path)
+
+
+def test_pack_lib_layout_without_withheld_globs_excludes_entrypoint_modules(
+    tmp_path: Path,
+) -> None:
+    lib_manifest = SAMPLE_MANIFEST_TOML.replace(
+        'withheld = ["src/parcel_desk/held/**"]',
+        "withheld = []",
+    )
+    pkg_dir = tmp_path / "lib_pkg"
+    _write_file(pkg_dir, "alk-env.toml", lib_manifest)
+    _write_file(pkg_dir, "NOTICE", "Copyright Acme Corp\n")
+    _write_file(pkg_dir, "lib/parcel_desk/__init__.py", "")
+    _write_file(pkg_dir, "lib/parcel_desk/world.py", "class ParcelDesk:\n    pass\n")
+    _write_file(pkg_dir, "lib/parcel_desk/held/tasks.py", "class Tasks:\n    pass\n")
+    _write_file(
+        pkg_dir,
+        "lib/parcel_desk/held/verify.py",
+        "class Held:\n    pass\n\nclass Solve:\n    pass\n",
+    )
+
+    packed = pack(pkg_dir, tmp_path / "out_lib")
+    assert packed.environment_archive_path is not None
+
+    env_members = _tar_member_names(packed.environment_archive_path)
+    assert env_members == [
+        "NOTICE",
+        "alk-env.toml",
+        "lib/parcel_desk/__init__.py",
+        "lib/parcel_desk/world.py",
+    ]
+    assert "lib/parcel_desk/held/tasks.py" not in env_members
+    assert "lib/parcel_desk/held/verify.py" not in env_members
+
+    pkg_members = _tar_member_names(packed.archive_path)
+    assert "lib/parcel_desk/held/tasks.py" in pkg_members
+    assert "lib/parcel_desk/held/verify.py" in pkg_members

@@ -9,8 +9,10 @@ from fi.alk.envkit import files as files_module
 from fi.alk.envkit.files import (
     FileDisposition,
     FileReason,
+    FileSelectionError,
     SecretFileError,
     SymlinkError,
+    UnmatchedEntrypointError,
     UnmatchedWithheldPatternError,
     select,
 )
@@ -707,6 +709,214 @@ def test_select_exclude_paths_and_missing_root_errors(tmp_path: Path) -> None:
 
     pkg = tmp_path / "pkg"
     _write_text(pkg, "environment.json", "{}\n")
-    _write_text(pkg, "dist/package.tar.gz", "old archive\n")
-    selection = select(pkg, exclude_paths=[pkg / "dist"])
-    assert {d.path for d in selection.environment_files} == {"environment.json"}
+    _write_text(pkg, "scratch/extra.txt", "temporary note\n")
+    unfiltered = select(pkg)
+    assert {decision.path for decision in unfiltered.environment_files} == {
+        "environment.json",
+        "scratch/extra.txt",
+    }
+    selection = select(pkg, exclude_paths=[pkg / "scratch"])
+    assert {decision.path for decision in selection.environment_files} == {
+        "environment.json",
+    }
+
+
+def test_pack_output_archives_stripped_at_any_depth_without_exclude_paths(
+    tmp_path: Path,
+) -> None:
+    _write_text(tmp_path, "environment.json", "{}\n")
+    pack_outputs = [
+        "package.tar.gz",
+        "environment.tar.gz",
+        "alk-env.lock.json",
+        "dist/package.tar.gz",
+        "dist/environment.tar.gz",
+        "dist/alk-env.lock.json",
+        "nested/deep/package.tar.gz",
+        "nested/environment.tar.gz",
+    ]
+    for relative_path in pack_outputs:
+        _write_text(tmp_path, relative_path, "pack output\n")
+
+    selection = select(tmp_path)
+    by_path = selection.by_path
+
+    assert {decision.path for decision in selection.environment_files} == {
+        "environment.json",
+    }
+    assert {decision.path for decision in selection.suite_files} == {
+        "environment.json",
+    }
+    assert {decision.path for decision in selection.stripped_files} == set(pack_outputs)
+    for relative_path in pack_outputs:
+        decision = by_path[relative_path]
+        assert decision.disposition is FileDisposition.STRIPPED, relative_path
+        assert decision.reason is FileReason.STRIPPED_ARTIFACT, relative_path
+        assert decision.environment_archive is False, relative_path
+        assert decision.suite_archive is False, relative_path
+        assert decision.public_suite is False, relative_path
+        assert decision.preview is False, relative_path
+
+
+def test_python_wheel_entrypoint_modules_withheld_under_lib_layout(
+    tmp_path: Path,
+) -> None:
+    manifest = _make_manifest(PYTHON_WHEEL_MANIFEST, withheld=[])
+
+    module_layout = tmp_path / "module_layout"
+    _write_text(module_layout, "alk-env.toml", PYTHON_WHEEL_MANIFEST)
+    _write_text(module_layout, "lib/parcel_desk/__init__.py", "")
+    _write_text(module_layout, "lib/parcel_desk/world.py", "class ParcelDesk: ...\n")
+    _write_text(module_layout, "lib/parcel_desk/held/tasks.py", "class Tasks: ...\n")
+    _write_text(module_layout, "lib/parcel_desk/held/verify.py", "class Held: ...\n")
+    _write_text(
+        module_layout, "lib/parcel_desk/held/tasks_public.py", "public sibling\n"
+    )
+    _write_text(
+        module_layout, "lib/other_parcel_desk/held/tasks.py", "other package\n"
+    )
+
+    selection = select(module_layout, manifest)
+    by_path = selection.by_path
+    environment_paths = {decision.path for decision in selection.environment_files}
+
+    for withheld_path in (
+        "lib/parcel_desk/held/tasks.py",
+        "lib/parcel_desk/held/verify.py",
+    ):
+        decision = by_path[withheld_path]
+        assert decision.disposition is FileDisposition.WITHHELD, withheld_path
+        assert decision.reason is FileReason.ENTRYPOINT_WITHHELD, withheld_path
+        assert decision.environment_archive is False, withheld_path
+        assert decision.suite_archive is True, withheld_path
+        assert withheld_path not in environment_paths
+
+    for public_path in (
+        "lib/parcel_desk/world.py",
+        "lib/parcel_desk/held/tasks_public.py",
+        "lib/other_parcel_desk/held/tasks.py",
+    ):
+        decision = by_path[public_path]
+        assert decision.disposition is FileDisposition.PUBLIC, public_path
+        assert public_path in environment_paths
+
+    package_layout = tmp_path / "package_layout"
+    _write_text(package_layout, "alk-env.toml", PYTHON_WHEEL_MANIFEST)
+    _write_text(package_layout, "lib/parcel_desk/world.py", "class ParcelDesk: ...\n")
+    _write_text(
+        package_layout, "lib/parcel_desk/held/tasks/__init__.py", "class Tasks: ...\n"
+    )
+    _write_text(
+        package_layout, "lib/parcel_desk/held/tasks/generator.py", "def gen(): ...\n"
+    )
+    _write_text(package_layout, "lib/parcel_desk/held/verify.py", "class Held: ...\n")
+
+    package_selection = select(package_layout, manifest)
+    package_by_path = package_selection.by_path
+    package_environment_paths = {
+        decision.path for decision in package_selection.environment_files
+    }
+
+    for withheld_path in (
+        "lib/parcel_desk/held/tasks/__init__.py",
+        "lib/parcel_desk/held/tasks/generator.py",
+        "lib/parcel_desk/held/verify.py",
+    ):
+        decision = package_by_path[withheld_path]
+        assert decision.disposition is FileDisposition.WITHHELD, withheld_path
+        assert decision.reason is FileReason.ENTRYPOINT_WITHHELD, withheld_path
+        assert withheld_path not in package_environment_paths
+
+    assert (
+        package_by_path["lib/parcel_desk/world.py"].disposition
+        is FileDisposition.PUBLIC
+    )
+    assert "lib/parcel_desk/world.py" in package_environment_paths
+
+
+def test_unmatched_python_wheel_entrypoints_fail_closed(tmp_path: Path) -> None:
+    manifest = _make_manifest(PYTHON_WHEEL_MANIFEST, withheld=[])
+
+    missing_tasks = tmp_path / "missing_tasks"
+    _write_text(missing_tasks, "alk-env.toml", PYTHON_WHEEL_MANIFEST)
+    _write_text(missing_tasks, "lib/parcel_desk/world.py", "world\n")
+    _write_text(missing_tasks, "lib/parcel_desk/held/verify.py", "verify\n")
+    with pytest.raises(FileSelectionError) as exc_info:
+        select(missing_tasks, manifest)
+    assert isinstance(exc_info.value, UnmatchedEntrypointError)
+    assert exc_info.value.entrypoints == (("tasks", "parcel_desk.held.tasks:Tasks"),)
+    assert "tasks" in str(exc_info.value)
+    assert "parcel_desk.held.tasks:Tasks" in str(exc_info.value)
+
+    missing_verifier_and_ref = tmp_path / "missing_verifier_and_ref"
+    _write_text(missing_verifier_and_ref, "alk-env.toml", PYTHON_WHEEL_MANIFEST)
+    _write_text(missing_verifier_and_ref, "lib/parcel_desk/world.py", "world\n")
+    _write_text(missing_verifier_and_ref, "lib/parcel_desk/held/tasks.py", "tasks\n")
+    with pytest.raises(FileSelectionError) as exc_info:
+        select(missing_verifier_and_ref, manifest)
+    assert isinstance(exc_info.value, UnmatchedEntrypointError)
+    assert exc_info.value.entrypoints == (
+        ("verifier", "parcel_desk.held.verify:Held"),
+        ("reference", "parcel_desk.held.verify:Solve"),
+    )
+    assert "verifier" in str(exc_info.value)
+    assert "parcel_desk.held.verify:Held" in str(exc_info.value)
+    assert "reference" in str(exc_info.value)
+    assert "parcel_desk.held.verify:Solve" in str(exc_info.value)
+
+    distinct_ref_manifest = load_manifest_toml(
+        PYTHON_WHEEL_MANIFEST.replace(
+            'reference = "parcel_desk.held.verify:Solve"',
+            'reference = "parcel_desk.held.ref_solver:Solve"',
+        )
+    ).model_copy(update={"withheld": []})
+    missing_reference = tmp_path / "missing_reference"
+    _write_text(missing_reference, "alk-env.toml", PYTHON_WHEEL_MANIFEST)
+    _write_text(missing_reference, "lib/parcel_desk/world.py", "world\n")
+    _write_text(missing_reference, "lib/parcel_desk/held/tasks.py", "tasks\n")
+    _write_text(missing_reference, "lib/parcel_desk/held/verify.py", "verify\n")
+    with pytest.raises(FileSelectionError) as exc_info:
+        select(missing_reference, distinct_ref_manifest)
+    assert isinstance(exc_info.value, UnmatchedEntrypointError)
+    assert exc_info.value.entrypoints == (
+        ("reference", "parcel_desk.held.ref_solver:Solve"),
+    )
+    assert "reference" in str(exc_info.value)
+    assert "parcel_desk.held.ref_solver:Solve" in str(exc_info.value)
+
+    only_skipped_or_secret = tmp_path / "only_skipped_or_secret"
+    _write_text(only_skipped_or_secret, "alk-env.toml", PYTHON_WHEEL_MANIFEST)
+    _write_text(only_skipped_or_secret, "lib/parcel_desk/world.py", "world\n")
+    _write_text(only_skipped_or_secret, "lib/parcel_desk/held/verify.py", "verify\n")
+    _write_text(
+        only_skipped_or_secret, ".venv/lib/parcel_desk/held/tasks.py", "skipped dir\n"
+    )
+    _write_text(
+        only_skipped_or_secret,
+        "lib/parcel_desk/held/tasks/.env",
+        "TOKEN=not-shipped\n",
+    )
+    _write_text(
+        only_skipped_or_secret, "lib/parcel_desk/held/tasks/stale.pyc", "bytecode"
+    )
+    _write_text(
+        only_skipped_or_secret,
+        "lib/parcel_desk/held/tasks/certificate.json",
+        "{}\n",
+    )
+    _write_text(
+        only_skipped_or_secret,
+        "lib/parcel_desk/held/tasks_public.py",
+        "sibling only\n",
+    )
+    _write_text(
+        only_skipped_or_secret,
+        "lib/other_parcel_desk/held/tasks.py",
+        "wrong parent package\n",
+    )
+    with pytest.raises(FileSelectionError) as exc_info:
+        select(only_skipped_or_secret, manifest)
+    assert isinstance(exc_info.value, UnmatchedEntrypointError)
+    assert exc_info.value.entrypoints == (("tasks", "parcel_desk.held.tasks:Tasks"),)
+    assert "tasks" in str(exc_info.value)
+    assert "parcel_desk.held.tasks:Tasks" in str(exc_info.value)

@@ -28,6 +28,7 @@ __all__ = [
     "FileSelectionError",
     "SecretFileError",
     "SymlinkError",
+    "UnmatchedEntrypointError",
     "UnmatchedWithheldPatternError",
     "select",
 ]
@@ -59,6 +60,8 @@ STRIPPED_FILE_NAMES: Final[frozenset[str]] = frozenset(
         "coverage.json",
         "preview.json",
         "alk-env.lock.json",
+        "package.tar.gz",
+        "environment.tar.gz",
     }
 )
 
@@ -110,6 +113,20 @@ class UnmatchedWithheldPatternError(FileSelectionError):
         rendered = ", ".join(repr(pattern) for pattern in self.patterns)
         super().__init__(
             f"Declared withheld pattern(s) matched no files: {rendered}"
+        )
+
+
+class UnmatchedEntrypointError(FileSelectionError):
+    """Raised when one or more declared withheld entrypoints match no package files."""
+
+    def __init__(self, entrypoints: Sequence[tuple[str, str]]) -> None:
+        self.entrypoints = tuple(entrypoints)
+        rendered = ", ".join(
+            f"{field_name}={entrypoint!r}"
+            for field_name, entrypoint in self.entrypoints
+        )
+        super().__init__(
+            f"Declared withheld entrypoint(s) matched no files: {rendered}"
         )
 
 
@@ -266,45 +283,42 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(parts))
 
 
-def _withheld_entrypoint_prefixes(
+def _declared_withheld_entrypoints(
     manifest: EnvPackageManifest | None,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, str, str], ...]:
     if (
         manifest is None
         or manifest.kind is not PackageKind.PYTHON_WHEEL
         or manifest.entrypoints is None
     ):
         return ()
-    prefixes: list[str] = []
-    seen: set[str] = set()
-    for entrypoint in (
-        manifest.entrypoints.tasks,
-        manifest.entrypoints.verifier,
-        manifest.entrypoints.reference,
+    declared: list[tuple[str, str, str]] = []
+    for field_name, entrypoint in (
+        ("tasks", manifest.entrypoints.tasks),
+        ("verifier", manifest.entrypoints.verifier),
+        ("reference", manifest.entrypoints.reference),
     ):
         if not entrypoint:
             continue
         module_path = entrypoint.split(":", 1)[0].replace(".", "/")
-        for candidate in (module_path, f"src/{module_path}"):
-            if candidate not in seen:
-                seen.add(candidate)
-                prefixes.append(candidate)
-    return tuple(prefixes)
+        declared.append((field_name, entrypoint, module_path))
+    return tuple(declared)
 
 
 def _matches_entrypoint_module(
     relative: str,
-    prefixes: tuple[str, ...],
+    module_path: str,
 ) -> bool:
-    for prefix in prefixes:
-        if any(
-            relative == f"{prefix}{suffix}"
-            for suffix in _ENTRYPOINT_MODULE_SUFFIXES
-        ):
-            return True
-        if relative.startswith(f"{prefix}/"):
-            return True
-    return False
+    if any(
+        relative == f"{module_path}{suffix}"
+        or relative.endswith(f"/{module_path}{suffix}")
+        for suffix in _ENTRYPOINT_MODULE_SUFFIXES
+    ):
+        return True
+    return (
+        relative.startswith(f"{module_path}/")
+        or f"/{module_path}/" in relative
+    )
 
 
 def _is_always_withheld_path(relative: str) -> bool:
@@ -413,7 +427,8 @@ def select(
         (pattern, _compile_glob(pattern)) for pattern in declared_patterns
     )
     matched_patterns: set[str] = set()
-    entrypoint_prefixes = _withheld_entrypoint_prefixes(manifest)
+    declared_entrypoints = _declared_withheld_entrypoints(manifest)
+    matched_entrypoints: set[tuple[str, str]] = set()
 
     walked_files, skipped_dirs = _walk_entries(
         resolved_root,
@@ -489,8 +504,14 @@ def select(
                 matched_patterns.add(pattern)
                 pattern_matched = True
 
+        entrypoint_matched = False
+        for field_name, entrypoint, module_path in declared_entrypoints:
+            if _matches_entrypoint_module(relative, module_path):
+                matched_entrypoints.add((field_name, entrypoint))
+                entrypoint_matched = True
+
         withheld_reason: FileReason | None = None
-        if _matches_entrypoint_module(relative, entrypoint_prefixes):
+        if entrypoint_matched:
             withheld_reason = FileReason.ENTRYPOINT_WITHHELD
         elif _is_always_withheld_path(relative):
             withheld_reason = FileReason.ALWAYS_WITHHELD
@@ -537,6 +558,14 @@ def select(
     ]
     if unmatched:
         raise UnmatchedWithheldPatternError(unmatched)
+
+    unmatched_entrypoints = [
+        (field_name, entrypoint)
+        for field_name, entrypoint, _module_path in declared_entrypoints
+        if (field_name, entrypoint) not in matched_entrypoints
+    ]
+    if unmatched_entrypoints:
+        raise UnmatchedEntrypointError(unmatched_entrypoints)
 
     return FileSelection(
         root=resolved_root,
