@@ -3217,7 +3217,9 @@ class HostedChatRuntime:
             self._clear_pending_continuation()
             await self._checkpoint()
             return True
-        if self._clear_pending_continuation():
+        if self._clear_pending_continuation() and getattr(
+            self, "_pending_continuation_checkpointed", False
+        ):
             await self._checkpoint()
         return False
 
@@ -3232,7 +3234,9 @@ class HostedChatRuntime:
                 "payload": {"content": said},
             }
         )
-        if self._clear_pending_continuation():
+        if self._clear_pending_continuation() and getattr(
+            self, "_pending_continuation_checkpointed", False
+        ):
             await self._checkpoint()
 
     async def _carry_on(self) -> bool:
@@ -5166,6 +5170,7 @@ class HostedChatRuntime:
                     ],
                 )
                 self._checkpointed_journal = dict(current_journal)
+                self._pending_continuation_checkpointed = bool(pending_continuation)
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
@@ -5182,12 +5187,14 @@ class HostedChatRuntime:
             self._record_turn_spend()
             self._consolidate_ending_shards()
             previous_digest = getattr(self.client, "_last_checkpoint_digest", None)
+            pending_continuation = self._read_pending_continuation()
             if not force and isinstance(self.client, ConversationClient):
                 result = await self.client.checkpoint(
                     self.workspace, skip_if_unchanged=True
                 )
             else:
                 result = await self.client.checkpoint(self.workspace)
+            self._pending_continuation_checkpointed = bool(pending_continuation)
             # Only per-tool checkpoints advance the tool debounce timer; turn-boundary
             # checkpoints (force=True) reset it so the next turn's first write persists.
             self._last_tool_checkpoint_at = None if force else time.monotonic()
@@ -5272,6 +5279,7 @@ class HostedChatRuntime:
         path = self.workspace / _TURN_ENDINGS
         # Install the reconciled snapshot before discarding superseded local shards.
         self._checkpointed_journal = dict(journal_state)
+        self._pending_continuation_checkpointed = _PENDING_CONTINUATION in files
         self._endings = reconciled
         self._pending_endings = local_only
         if self._endings:
