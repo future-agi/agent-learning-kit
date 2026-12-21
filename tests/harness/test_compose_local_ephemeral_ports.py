@@ -1,0 +1,70 @@
+"""Unit tests for ephemeral loopback port publishing on portless Compose services."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+from fi.alk.harness.provision import ProvisionedEnvironment, _write_port_override
+
+
+def _make_env(tmp_path: Path) -> ProvisionedEnvironment:
+    compose = tmp_path / "compose.yaml"
+    compose.write_text("services: {}\n", encoding="utf-8")
+    return ProvisionedEnvironment(
+        project="alk-test",
+        source=str(tmp_path),
+        compose_file=str(compose),
+    )
+
+
+def test_write_port_override_publishes_exposed_ports_on_loopback(tmp_path: Path):
+    env = _make_env(tmp_path)
+    config = {
+        "services": {
+            "api": {
+                "image": "custom/api:latest",
+                "expose": ["8080", "9090/udp"],
+            }
+        }
+    }
+
+    _write_port_override(tmp_path / "out", env, config)
+
+    assert env.compose_override_file
+    override_text = Path(env.compose_override_file).read_text(encoding="utf-8")
+    assert "ports: !override" in override_text
+    assert "target: 8080" in override_text
+    assert "target: 9090" in override_text
+    assert 'published: "0"' in override_text
+    assert 'host_ip: "127.0.0.1"' in override_text
+    assert "protocol: udp" in override_text
+
+
+def test_write_port_override_publishes_known_store_default_ports_without_ports_or_expose(
+    tmp_path: Path,
+):
+    env = _make_env(tmp_path)
+    config = {
+        "services": {
+            "db": {"image": "postgres:16"},
+            "cache": {"image": "redis:7"},
+            "worker": {"image": "custom/worker:latest"},
+            "debug_pg": {"image": "postgres:16", "profiles": ["debug"]},
+        }
+    }
+
+    _write_port_override(tmp_path / "out", env, config)
+
+    assert env.compose_override_file
+    raw = Path(env.compose_override_file).read_text(encoding="utf-8")
+    # Strip Compose YAML tags before safe_load for structural assertions.
+    parsed = yaml.safe_load(raw.replace("!override", ""))
+    assert set(parsed["services"].keys()) == {"db", "cache"}
+    assert parsed["services"]["db"]["ports"] == [
+        {"target": 5432, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}
+    ]
+    assert parsed["services"]["cache"]["ports"] == [
+        {"target": 6379, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}
+    ]

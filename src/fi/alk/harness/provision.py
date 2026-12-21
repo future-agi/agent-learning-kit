@@ -70,7 +70,7 @@ from .secrets import (
     target_provider_aliases,
     tool_credential_name,
 )
-from .service_catalog import address, profile_for
+from .service_catalog import address, default_ports_for, profile_for
 from .source_discovery import parse_schema_from_entries
 
 logger = logging.getLogger(__name__)
@@ -1165,10 +1165,13 @@ def _write_port_override(
         if not _service_starts_by_default(service):
             continue
         ports: list[dict[str, Any]] = []
+        seen_targets: set[tuple[int, str]] = set()
         for item in service.get("ports") or []:
             target = int(item.get("target") or 0)
             if not target:
                 continue
+            protocol = str(item.get("protocol") or "tcp")
+            seen_targets.add((target, protocol))
             # Every published port, a variable one too: Docker picks the host port on the kit's
             # bind host, and _published_port reads it back. A fixed 0.0.0.0:2375 beside a
             # variable port on the same target can't slip through.
@@ -1180,9 +1183,43 @@ def _write_port_override(
                     # supposedly free port races concurrent worlds.
                     "published": "0",
                     "host_ip": bind_host,
-                    "protocol": str(item.get("protocol") or "tcp"),
+                    "protocol": protocol,
                 }
             )
+        if not ports:
+            # Local runs also need loopback reachability for services that only declare
+            # `expose:` or omit `ports:` altogether (for example internal Postgres/Redis stores).
+            for entry in service.get("expose") or []:
+                rendered = str(entry).strip()
+                port_part, _, proto_part = rendered.partition("/")
+                if not port_part.isdigit():
+                    continue
+                target = int(port_part)
+                protocol = proto_part.strip().lower() or "tcp"
+                if (target, protocol) in seen_targets:
+                    continue
+                seen_targets.add((target, protocol))
+                ports.append(
+                    {
+                        "target": target,
+                        "published": "0",
+                        "host_ip": bind_host,
+                        "protocol": protocol,
+                    }
+                )
+        if not ports:
+            for target in default_ports_for(name, str(service.get("image") or "")):
+                if (target, "tcp") in seen_targets:
+                    continue
+                seen_targets.add((target, "tcp"))
+                ports.append(
+                    {
+                        "target": target,
+                        "published": "0",
+                        "host_ip": bind_host,
+                        "protocol": "tcp",
+                    }
+                )
         fixed_container_name = bool(str(service.get("container_name") or "").strip())
         if ports or fixed_container_name:
             services.append((name, ports, fixed_container_name))

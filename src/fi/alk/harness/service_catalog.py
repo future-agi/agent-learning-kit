@@ -94,4 +94,18 @@ def address(protocol: str, host: str, port: int) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-__all__ = ["ServiceProfile", "address", "profile_for"]
+def default_ports_for(service: str, image: str) -> tuple[int, ...]:
+    """Return conventional container ports for a known service that publishes none."""
+    haystack = f"{service} {image}".lower()
+    ports: list[int] = []
+    for profile in _PROFILES:
+        names = {
+            profile.kind,
+            *[key for key, value in _ALIASES.items() if value == profile.kind],
+        }
+        if any(name in haystack for name in names) and profile.port not in ports:
+            ports.append(profile.port)
+    return tuple(ports)
+
+
+__all__ = ["ServiceProfile", "address", "default_ports_for", "profile_for"]
