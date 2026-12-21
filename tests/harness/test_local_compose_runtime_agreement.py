@@ -5,7 +5,6 @@ from __future__ import annotations
 from fi.alk.harness.build import blockers, uses_native_runtime
 from fi.alk.harness.contract import AgentContract, Runtime, ToolSpec
 from fi.alk.harness.sources import LocalRepo
-from fi.alk.harness.tools import _compose_runtime_unavailable_problem
 from fi.alk.harness.understand import open_stage
 
 
@@ -18,7 +17,7 @@ def _compose_runtime() -> Runtime:
     )
 
 
-def test_local_understand_includes_compose_capability_briefing(tmp_path, monkeypatch):
+def test_local_understand_includes_compose_disabled_briefing(tmp_path, monkeypatch):
     monkeypatch.delenv("ALK_COMPOSE_BROKER_SOCKET", raising=False)
     monkeypatch.delenv("ALK_TRUSTED_COMPOSE_SOCKET", raising=False)
     (tmp_path / "agent.py").write_text("def handle(msg): return msg\n", encoding="utf-8")
@@ -30,23 +29,29 @@ def test_local_understand_includes_compose_capability_briefing(tmp_path, monkeyp
         require_setup_contract=False,
     )
 
-    assert "Managed source-owned Compose deployment is not enabled in this session." in stage.spec.system_prompt
+    assert (
+        "Managed source-owned Compose deployment is not enabled in this session."
+        in stage.spec.system_prompt
+    )
 
 
-def test_compose_runtime_rejected_when_managed_compose_unavailable(monkeypatch):
-    monkeypatch.setattr("fi.alk.harness.tools._managed_compose_available", lambda: False)
+def test_local_understand_includes_compose_enabled_briefing_when_socket_set(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/tmp/broker.sock")
+    (tmp_path / "agent.py").write_text("def handle(msg): return msg\n", encoding="utf-8")
 
-    problem = _compose_runtime_unavailable_problem(_compose_runtime())
+    source = LocalRepo(name="demo", root=tmp_path)
+    stage, _ = open_stage(
+        source,
+        out=tmp_path / "out",
+        require_setup_contract=False,
+    )
 
-    assert problem is not None
-    assert "runtime.execution='compose'" in problem
-    assert "native" in problem
-
-
-def test_compose_runtime_allowed_when_managed_compose_available(monkeypatch):
-    monkeypatch.setattr("fi.alk.harness.tools._managed_compose_available", lambda: True)
-
-    assert _compose_runtime_unavailable_problem(_compose_runtime()) is None
+    assert (
+        "Managed source-owned Compose deployment is available"
+        in stage.spec.system_prompt
+    )
 
 
 def test_local_build_reports_clear_blocker_for_compose_contract_without_managed_compose(
