@@ -15,6 +15,7 @@ from typing import Callable, Protocol
 from .failure_file import FAILURE_FILE
 from .runtime import RuntimeProvider, resolve_runtime_provider
 from .job import (
+    ExecutionMode,
     FailureDomain,
     HarnessFailure,
     HarnessJob,
