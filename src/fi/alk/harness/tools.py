@@ -806,6 +806,8 @@ def _checked_against_source(
     elif runtime is not None and runtime.source_subfolder:
         runtime = runtime.model_copy(update={"source_subfolder": ""})
     if runtime is not None and source_root is not None:
+        if compose_problem := _compose_runtime_unavailable_problem(runtime):
+            problems.append(compose_problem)
         # The first save is the only place a listed name can be stopped from entering the
         # contract: a later repair judges only the names it adds. Only this model-facing route
         # asks (the kit's own write_contract does not pass through here). The name isn't echoed.
@@ -1037,6 +1039,18 @@ def _runs_as_a_compose_service(source_root: Path, runtime: Runtime) -> bool:
             # A folder the disk won't answer for selects nothing here; bundling meets it.
             return False
     return _managed_compose_available()
+
+
+def _compose_runtime_unavailable_problem(runtime: Runtime | None) -> str | None:
+    if runtime is None or runtime.execution != "compose":
+        return None
+    if _managed_compose_available():
+        return None
+    return (
+        "runtime.execution='compose' requires managed Compose execution, which is not "
+        "enabled in this session; declare native source startup "
+        "(runtime.execution='native' or 'auto' with a native command and interface) instead"
+    )
 
 
 def _managed_compose_available() -> bool:
