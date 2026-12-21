@@ -9115,3 +9115,25 @@ def test_scheduler_forwards_voice_failure_causes_to_wire_receipt() -> None:
     silent_wire = silent_harness.transport.receipts[("job-1", "s-sil")]
     assert silent_wire["failure"]["code"] == "evidence_missing"
     assert silent_wire["failure"]["cause"] == "voice_agent_never_spoke"
+
+    class _PureConversationScenario(FakeScenario):
+        requires_tool_evidence: bool = False
+
+    pure_harness = _build_harness(
+        scenarios=[_PureConversationScenario("s-pure", "id-pure", [])]
+    )
+    pure_deps = replace(
+        pure_harness.deps,
+        build_call_runner=lambda *_a, **_kw: _SilentSpokenRunner(),
+    )
+    asyncio.run(
+        he.run_job(
+            pure_harness.job_path,
+            pure_harness.source,
+            pure_harness.output,
+            deps=pure_deps,
+        )
+    )
+    pure_wire = pure_harness.transport.receipts[("job-1", "s-pure")]
+    assert pure_wire["failure"]["code"] == "evidence_missing"
+    assert pure_wire["failure"]["cause"] == "voice_agent_never_spoke"

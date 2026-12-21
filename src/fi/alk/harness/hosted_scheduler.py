@@ -4232,6 +4232,7 @@ class HostedScheduler:
             )
         if not calls and (
             call_outcome.tool_capture_failed
+            or call_outcome.failure_cause is not None
             or (
                 not call_outcome.evidence_collected
                 and (self._require_tool_workflow or requires_tool_evidence)
@@ -4243,11 +4244,15 @@ class HostedScheduler:
             # harness itself wrote, or the agent's own where its tracer covers every declared
             # tool, was read in full (`evidence_collected`): then no call is a
             # result, and the scenario is graded. A scenario that needs no tool call still stops
-            # here when capture failed: a call nothing recorded can hold what its claim forbids.
+            # here when capture failed or a closed voice silence cause was classified.
             evidence_message = (
                 "tool capture failed for this scenario's call"
                 if call_outcome.tool_capture_failed
-                else "no tool calls were captured for this scenario's call"
+                else (
+                    "the voice agent never spoke during this scenario's call"
+                    if call_outcome.failure_cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+                    else "no tool calls were captured for this scenario's call"
+                )
             )
             evidence_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
