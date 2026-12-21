@@ -5,7 +5,12 @@ from dataclasses import dataclass
 from typing import Final
 
 __all__ = [
+    "HANDLE_PATTERN",
+    "HANDLE_RE",
+    "NAME_PATTERN",
+    "NAME_RE",
     "REF",
+    "SEMVER_PART_PATTERN",
     "SEMVER_PATTERN",
     "SEMVER_RE",
     "SLUG_PATTERN",
@@ -17,64 +22,71 @@ __all__ = [
     "parse_ref",
     "parse_semver",
     "parse_versioned_ref",
+    "validate_handle",
+    "validate_name",
     "validate_slug",
 ]
 
-SLUG_PATTERN: Final[str] = r"[a-z0-9][a-z0-9-]{1,38}[a-z0-9]"
-SLUG_RE: Final[re.Pattern[str]] = re.compile(rf"^{SLUG_PATTERN}$", re.ASCII)
-
-_PRERELEASE_IDENT: Final[str] = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+HANDLE_PATTERN: Final[str] = r"[a-z][a-z0-9-]{1,38}"
+NAME_PATTERN: Final[str] = r"[a-z][a-z0-9-]{2,39}"
+SEMVER_PART_PATTERN: Final[str] = r"(?:0|[1-9][0-9]{0,5})"
 SEMVER_PATTERN: Final[str] = (
-    rf"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    rf"(?:-{_PRERELEASE_IDENT}(?:\.{_PRERELEASE_IDENT})*)?"
+    rf"{SEMVER_PART_PATTERN}\.{SEMVER_PART_PATTERN}\.{SEMVER_PART_PATTERN}"
 )
-SEMVER_RE: Final[re.Pattern[str]] = re.compile(rf"^{SEMVER_PATTERN}$", re.ASCII)
+
+HANDLE_RE: Final[re.Pattern[str]] = re.compile(rf"^{HANDLE_PATTERN}\Z", re.ASCII)
+NAME_RE: Final[re.Pattern[str]] = re.compile(rf"^{NAME_PATTERN}\Z", re.ASCII)
+SEMVER_RE: Final[re.Pattern[str]] = re.compile(rf"^{SEMVER_PATTERN}\Z", re.ASCII)
 
 REF: Final[re.Pattern[str]] = re.compile(
-    rf"^@?(?P<handle>{SLUG_PATTERN})/(?P<name>{SLUG_PATTERN})"
-    rf"(?:@(?P<version>{SEMVER_PATTERN}))?$",
+    rf"^@?(?P<handle>{HANDLE_PATTERN})/(?P<name>{NAME_PATTERN})"
+    rf"(?:@(?P<version>{SEMVER_PATTERN}))?\Z",
     re.ASCII,
 )
 
-_ASCII_NUMERIC_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+$", re.ASCII)
+SLUG_PATTERN: Final[str] = NAME_PATTERN
+SLUG_RE: Final[re.Pattern[str]] = NAME_RE
+
+_MAX_SEMVER_PART: Final[int] = 999_999
+_ASCII_NUMERIC_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+\Z", re.ASCII)
 
 
 class RefError(ValueError):
-    """Raised when an environment reference, slug, or semver string is invalid."""
+    """Raised when an environment reference, handle, name, or semver string is invalid."""
 
 
 def _suggest_semver(raw: str) -> str:
-    cleaned = raw.strip().lstrip("@").lstrip("vV").split("+", 1)[0]
-    if SEMVER_RE.fullmatch(cleaned):
+    cleaned = raw.strip().lstrip("@").lstrip("vV").split("+", 1)[0].split("-", 1)[0]
+    if SEMVER_RE.match(cleaned) is not None:
         return cleaned
-    core = cleaned.split("-", 1)[0]
-    parts = core.split(".")
+    parts = cleaned.split(".")
     if 1 <= len(parts) <= 3 and all(
-        _ASCII_NUMERIC_SEGMENT_RE.fullmatch(part) for part in parts
+        _ASCII_NUMERIC_SEGMENT_RE.match(part) is not None for part in parts
     ):
         normalized = [str(int(part)) for part in parts]
         while len(normalized) < 3:
             normalized.append("0")
-        return ".".join(normalized)
+        candidate = ".".join(normalized)
+        if SEMVER_RE.match(candidate) is not None:
+            return candidate
     return "1.0.0"
 
 
 def _has_leading_zero_segment(raw: str) -> bool:
-    core, _, prerelease = raw.partition("-")
-    core_parts = core.split(".")
+    core_parts = raw.split(".")
     if len(core_parts) == 3 and all(
-        _ASCII_NUMERIC_SEGMENT_RE.fullmatch(part) for part in core_parts
+        _ASCII_NUMERIC_SEGMENT_RE.match(part) is not None for part in core_parts
     ):
-        if any(len(part) > 1 and part.startswith("0") for part in core_parts):
-            return True
-    if prerelease:
-        for identifier in prerelease.split("."):
-            if (
-                _ASCII_NUMERIC_SEGMENT_RE.fullmatch(identifier)
-                and len(identifier) > 1
-                and identifier.startswith("0")
-            ):
-                return True
+        return any(len(part) > 1 and part.startswith("0") for part in core_parts)
+    return False
+
+
+def _has_oversized_segment(raw: str) -> bool:
+    core_parts = raw.split(".")
+    if len(core_parts) == 3 and all(
+        _ASCII_NUMERIC_SEGMENT_RE.match(part) is not None for part in core_parts
+    ):
+        return any(int(part) > _MAX_SEMVER_PART for part in core_parts)
     return False
 
 
@@ -82,6 +94,11 @@ def _semver_error_message(raw: str) -> str:
     suggestion = _suggest_semver(raw)
     if not raw:
         return "Version must be a non-empty strict semver string (hint: use '1.0.0')."
+    if raw != raw.strip():
+        return (
+            f"Invalid version {raw!r}: strict semver forbids leading or trailing "
+            f"whitespace (hint: use '{suggestion}')."
+        )
     if raw.startswith("@"):
         return (
             f"Invalid version {raw!r}: strict semver is required without a leading '@' "
@@ -97,10 +114,20 @@ def _semver_error_message(raw: str) -> str:
             f"Invalid version {raw!r}: strict semver build metadata ('+...') is not allowed "
             f"(hint: use '{suggestion}')."
         )
+    if "-" in raw:
+        return (
+            f"Invalid version {raw!r}: strict semver prerelease suffixes ('-...') are not allowed "
+            f"(hint: use '{suggestion}')."
+        )
     if _has_leading_zero_segment(raw):
         return (
             f"Invalid version {raw!r}: strict semver forbids leading zeros in numeric "
             f"identifiers (hint: use '{suggestion}')."
+        )
+    if _has_oversized_segment(raw):
+        return (
+            f"Invalid version {raw!r}: strict semver parts must be at most 6 digits "
+            f"(0..999999) (hint: use '{suggestion}')."
         )
     return (
         f"Invalid version {raw!r}: strict semver MAJOR.MINOR.PATCH is required "
@@ -108,81 +135,79 @@ def _semver_error_message(raw: str) -> str:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class SemVer:
     major: int
     minor: int
     patch: int
-    prerelease: str | None = None
+
+    def __post_init__(self) -> None:
+        for part_name, part_value in (
+            ("major", self.major),
+            ("minor", self.minor),
+            ("patch", self.patch),
+        ):
+            if (
+                isinstance(part_value, bool)
+                or not isinstance(part_value, int)
+                or not (0 <= part_value <= _MAX_SEMVER_PART)
+            ):
+                raise RefError(
+                    f"Invalid semver {part_name} {part_value!r}: expected an integer "
+                    "between 0 and 999999 (hint: use '1.0.0')."
+                )
 
     @property
     def canonical(self) -> str:
-        base = f"{self.major}.{self.minor}.{self.patch}"
-        if self.prerelease is None:
-            return base
-        return f"{base}-{self.prerelease}"
+        return f"{self.major}.{self.minor}.{self.patch}"
+
+    @property
+    def semver_key(self) -> str:
+        return f"{self.major:06d}.{self.minor:06d}.{self.patch:06d}"
 
     def __str__(self) -> str:
         return self.canonical
 
-    def _comparison_key(
-        self,
-    ) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
-        if self.prerelease is None:
-            return (self.major, self.minor, self.patch, 1, ())
-        identifiers = tuple(
-            (0, int(ident)) if _ASCII_NUMERIC_SEGMENT_RE.fullmatch(ident) else (1, ident)
-            for ident in self.prerelease.split(".")
-        )
-        return (self.major, self.minor, self.patch, 0, identifiers)
-
-    def __lt__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._comparison_key() < other._comparison_key()
-
-    def __le__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._comparison_key() <= other._comparison_key()
-
-    def __gt__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._comparison_key() > other._comparison_key()
-
-    def __ge__(self, other: object) -> bool:
-        if not isinstance(other, SemVer):
-            return NotImplemented
-        return self._comparison_key() >= other._comparison_key()
-
 
 def parse_semver(version: str) -> SemVer:
-    """Parse a strict SemVer 2.0.0 string (no leading 'v', leading zeros, or build metadata)."""
+    """Parse a plain strict SemVer string (MAJOR.MINOR.PATCH, max 6 digits, no leading zeros)."""
     if not isinstance(version, str):
         raise RefError("Version must be a strict semver string (hint: use '1.0.0').")
-    if SEMVER_RE.fullmatch(version) is None:
+    if SEMVER_RE.match(version) is None:
         raise RefError(_semver_error_message(version))
-    core, separator, prerelease = version.partition("-")
-    major_text, minor_text, patch_text = core.split(".")
+    major_text, minor_text, patch_text = version.split(".")
     return SemVer(
         major=int(major_text),
         minor=int(minor_text),
         patch=int(patch_text),
-        prerelease=prerelease if separator else None,
     )
 
 
-def validate_slug(value: str, *, label: str = "slug") -> str:
-    """Validate a handle or package name (3..40 lowercase letters, digits, hyphens)."""
+def validate_handle(value: str, *, label: str = "handle") -> str:
+    """Validate a publisher handle (2..39 lowercase ASCII letters, digits, or hyphens)."""
     if not isinstance(value, str):
         raise RefError(f"Invalid {label}: expected a string.")
-    if SLUG_RE.fullmatch(value) is None:
+    if HANDLE_RE.match(value) is None:
         raise RefError(
-            f"Invalid {label} {value!r}: expected 3 to 40 lowercase ASCII letters, "
-            "digits, or hyphens, starting and ending with a letter or digit."
+            f"Invalid {label} {value!r}: expected 2 to 39 lowercase ASCII letters, "
+            "digits, or hyphens, starting with a lowercase letter."
         )
     return value
+
+
+def validate_name(value: str, *, label: str = "name") -> str:
+    """Validate a package name (3..40 lowercase ASCII letters, digits, or hyphens)."""
+    if not isinstance(value, str):
+        raise RefError(f"Invalid {label}: expected a string.")
+    if NAME_RE.match(value) is None:
+        raise RefError(
+            f"Invalid {label} {value!r}: expected 3 to 40 lowercase ASCII letters, "
+            "digits, or hyphens, starting with a lowercase letter."
+        )
+    return value
+
+
+validate_slug = validate_name
 
 
 @dataclass(frozen=True)
@@ -192,8 +217,8 @@ class EnvRef:
     version: str | None = None
 
     def __post_init__(self) -> None:
-        validate_slug(self.handle, label="handle")
-        validate_slug(self.name, label="name")
+        validate_handle(self.handle)
+        validate_name(self.name)
         if self.version is not None:
             parse_semver(self.version)
 
@@ -247,8 +272,8 @@ def parse_ref(spec: str, *, require_version: bool = False) -> EnvRef:
             f"Invalid reference {spec!r}: expected '@handle/name' or '@handle/name@version'."
         )
     handle, name = target.split("/", 1)
-    validate_slug(handle, label="handle")
-    validate_slug(name, label="name")
+    validate_handle(handle)
+    validate_name(name)
 
     if raw_version is not None:
         parse_semver(raw_version)

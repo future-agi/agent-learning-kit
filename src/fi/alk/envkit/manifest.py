@@ -10,7 +10,14 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .refs import SEMVER_PATTERN, SLUG_PATTERN, EnvRef, parse_ref, parse_semver
+from .refs import (
+    HANDLE_PATTERN,
+    NAME_PATTERN,
+    SEMVER_PATTERN,
+    EnvRef,
+    parse_ref,
+    parse_semver,
+)
 
 __all__ = [
     "MANIFEST_API_VERSION",
@@ -47,9 +54,9 @@ MANIFEST_FILENAME: Final[str] = "alk-env.toml"
 SCHEMA_PATH: Final[Path] = Path(__file__).with_name("alk-env.schema.json")
 
 _JSON_SCHEMA_DRAFT: Final[str] = "https://json-schema.org/draft/2020-12/schema"
-_MANIFEST_NAME_PATTERN: Final[str] = rf"^@{SLUG_PATTERN}/{SLUG_PATTERN}$"
+_MANIFEST_NAME_PATTERN: Final[str] = rf"^@{HANDLE_PATTERN}/{NAME_PATTERN}$"
 _VERSIONED_REF_PATTERN: Final[str] = (
-    rf"^@{SLUG_PATTERN}/{SLUG_PATTERN}@{SEMVER_PATTERN}$"
+    rf"^@{HANDLE_PATTERN}/{NAME_PATTERN}@{SEMVER_PATTERN}$"
 )
 _SEMVER_ANCHORED_PATTERN: Final[str] = rf"^{SEMVER_PATTERN}$"
 _SHA256_DIGEST_PATTERN: Final[str] = r"^sha256:[0-9a-f]{64}$"

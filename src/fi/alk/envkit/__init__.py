@@ -29,6 +29,10 @@ from .manifest import (
     schema_sha256,
 )
 from .refs import (
+    HANDLE_PATTERN,
+    HANDLE_RE,
+    NAME_PATTERN,
+    NAME_RE,
     REF,
     SEMVER_PATTERN,
     SEMVER_RE,
@@ -41,13 +45,19 @@ from .refs import (
     parse_ref,
     parse_semver,
     parse_versioned_ref,
+    validate_handle,
+    validate_name,
     validate_slug,
 )
 
 __all__ = [
+    "HANDLE_PATTERN",
+    "HANDLE_RE",
     "MANIFEST_API_VERSION",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_ID",
+    "NAME_PATTERN",
+    "NAME_RE",
     "REF",
     "SCHEMA_PATH",
     "SEMVER_PATTERN",
@@ -83,5 +93,7 @@ __all__ = [
     "parse_semver",
     "parse_versioned_ref",
     "schema_sha256",
+    "validate_handle",
+    "validate_name",
     "validate_slug",
 ]

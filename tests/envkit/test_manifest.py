@@ -36,7 +36,7 @@ from fi.alk.envkit.manifest import (
 from fi.alk.envkit.refs import EnvRef
 
 # Pinned SHA-256 of src/fi/alk/envkit/alk-env.schema.json for cross-repo parity.
-PINNED_SCHEMA_SHA256 = "9f02068292546256e85e54d369bef83609a1dda79e9d164c25586d83f8114d76"
+PINNED_SCHEMA_SHA256 = "eb40a3a89a6fdb7c8ccbdef8a369b13925806f4f53ef2f9ff65e0e2453816b5d"
 
 SAMPLE_DIGEST = "sha256:" + ("a" * 64)
 
@@ -241,6 +241,7 @@ def test_base_fork_config_supported_for_release_pair_and_python_wheel() -> None:
         {"ref": "@futureagi/retail", "digest": SAMPLE_DIGEST, "override": ["tasks"]},
         {"ref": "futureagi/retail@1.0.0", "digest": SAMPLE_DIGEST, "override": ["tasks"]},
         {"ref": "@futureagi/retail@v1", "digest": SAMPLE_DIGEST, "override": ["tasks"]},
+        {"ref": "@futureagi/retail@1.0.0-rc.1", "digest": SAMPLE_DIGEST, "override": ["tasks"]},
         {"ref": "@futureagi/retail@1.0.0", "digest": "md5:1234", "override": ["tasks"]},
         {"ref": "@futureagi/retail@1.0.0", "digest": "sha256:short", "override": ["tasks"]},
         {"ref": "@futureagi/retail@1.0.0", "digest": SAMPLE_DIGEST, "override": []},
@@ -420,7 +421,17 @@ def test_unknown_nested_keys_refused(
 
 @pytest.mark.parametrize(
     "bad_version",
-    ["v1", "@v1", "v1.0.0", "1.0", "01.0.0", "latest", "1.0.0+build.1"],
+    [
+        "v1",
+        "@v1",
+        "v1.0.0",
+        "1.0",
+        "01.0.0",
+        "latest",
+        "1.0.0+build.1",
+        "1.0.0-rc.1",
+        "1000000.0.0",
+    ],
 )
 def test_manifest_version_enforces_strict_semver_with_hint(bad_version: str) -> None:
     raw = _base_manifest_dict(PackageKind.PYTHON_WHEEL)
@@ -440,7 +451,10 @@ def test_manifest_version_enforces_strict_semver_with_hint(bad_version: str) -> 
     [
         "acme/parcel-desk",
         "@acme/parcel-desk@1.0.0",
-        "@hr/parcel-desk",
+        "@a/parcel-desk",
+        "@1acme/parcel-desk",
+        "@acme/hr",
+        "@acme/1desk",
         "@acme/clinic_scheduling",
         "@Acme/parcel-desk",
         "@@acme/parcel-desk",
@@ -454,6 +468,15 @@ def test_manifest_name_requires_canonical_unversioned_ref(bad_name: str) -> None
 
     validator = jsonschema.Draft202012Validator(export_json_schema())
     assert list(validator.iter_errors(raw))
+
+
+def test_manifest_accepts_two_char_handle() -> None:
+    raw = _base_manifest_dict(PackageKind.PYTHON_WHEEL)
+    raw["name"] = "@hr/parcel-desk"
+    parsed = EnvPackageManifest.model_validate(raw)
+    assert parsed.handle == "hr"
+    assert parsed.package_name == "parcel-desk"
+    jsonschema.Draft202012Validator(export_json_schema()).validate(raw)
 
 
 def test_schema_and_api_constants_enforced() -> None:
@@ -644,11 +667,17 @@ def test_envkit_init_exports_manifest_and_refs_without_coupling_licenses() -> No
     expected_symbols = {
         "EnvPackageManifest",
         "EnvRef",
+        "HANDLE_PATTERN",
+        "HANDLE_RE",
+        "NAME_PATTERN",
+        "NAME_RE",
         "PackageKind",
         "export_json_schema",
         "load_manifest",
         "parse_ref",
         "parse_versioned_ref",
+        "validate_handle",
+        "validate_name",
     }
     assert expected_symbols.issubset(set(envkit.__all__))
     assert "LICENSE_TABLE" not in envkit.__all__
