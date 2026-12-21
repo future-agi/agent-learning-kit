@@ -837,6 +837,7 @@ jobs:
               tests/bench/test_portsim_v3_v5.py \
               tests/bench/test_airops_crews_pax.py \
               tests/bench/test_retro_c10.py \
+              tests/bench/test_package_rl_catalog_release.py \
               tests/test_pydantic_floor.py \
               tests/test_hosted_runner.py \
               tests/test_rw1_decision_score.py \

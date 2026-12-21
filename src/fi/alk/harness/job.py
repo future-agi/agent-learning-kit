@@ -32,6 +32,7 @@ from pydantic import (
 
 from fi.simulate.runtime.spec import RuntimeIsolation, RuntimeRequirements, SecretRef
 
+from ._cli_harness_plan import resolve_cli_harness_assignment
 from .public_material import PublicMaterialAdmission, PublicTestFixtureAdmission
 from .github import parse_github_location
 from .secrets import process_secret_environment_names
@@ -724,15 +725,7 @@ class CliHarnessPlan(BaseModel):
 
     def harness_for(self, task_key: str, trial_index: int = 1) -> str:
         """Return the assigned CLI harness for ``(task_key, trial_index)`` (1-based)."""
-        names = self.assignments.get(task_key)
-        if not names:
-            raise KeyError(f"no CLI harness assignment for task {task_key!r}")
-        idx = int(trial_index) - 1
-        if idx < 0 or idx >= len(names):
-            raise IndexError(
-                f"trial_index {trial_index} out of bounds for task {task_key!r} ({len(names)} assignments)"
-            )
-        return names[idx]
+        return resolve_cli_harness_assignment(self.assignments, task_key, trial_index)
 
 
 class HarnessJobMetadata(BaseModel):
