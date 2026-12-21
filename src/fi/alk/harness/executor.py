@@ -207,6 +207,33 @@ class HarnessExecutor:
         understanding_kind = str(job.metadata.get("source_kind") or "repo")
         if understanding_kind not in {"repo", "spec"}:
             understanding_kind = "repo"
+        if job.execution is ExecutionMode.LOCAL:
+            from .process_runtime import ProcessRuntimeError, admit_parallelism
+
+            try:
+                admit_parallelism(
+                    job.runtime.parallelism,
+                    cpu_observed=None,
+                    mem_observed_gib=None,
+                    cpu_declared=float(job.runtime.cpu_units),
+                    mem_declared_gib=job.runtime.memory_mb / 1024.0,
+                )
+            except ProcessRuntimeError as exc:
+                return HarnessJobStatus(
+                    job_id=job.job_id,
+                    run_id=job.run_id,
+                    stage=HarnessStage.FAILED,
+                    updated_at=datetime.now(timezone.utc),
+                    detail=exc.message,
+                    failure=HarnessFailure(
+                        domain=exc.domain,
+                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                        code=exc.code,
+                        message=exc.message,
+                    ),
+                    total_scenarios=job.scenario_count,
+                )
+
         from .local_certified_runtime import check_local_runtime_readiness
 
         args = argparse.Namespace(

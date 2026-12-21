@@ -1024,6 +1024,13 @@ class HarnessJob(BaseModel):
             raise ValueError("direct_model_names_must_be_a_list_of_names")
         if (
             self.execution is ExecutionMode.LOCAL
+            and "runtime" not in self.model_fields_set
+        ):
+            from .local_certified_runtime import local_runtime_requirements
+
+            self.runtime = local_runtime_requirements()
+        if (
+            self.execution is ExecutionMode.LOCAL
             and self.source.kind is SourceKind.GITHUB
             and (
                 self.source.visibility is not SourceVisibility.PUBLIC
