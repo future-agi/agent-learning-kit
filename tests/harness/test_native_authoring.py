@@ -407,3 +407,148 @@ def test_native_selection_uses_public_configuration_without_optional_dependencie
     )
     monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/broker.sock")
     assert uses_native_runtime(contract, str(tmp_path))
+
+
+def test_isolated_check_truncated_call_and_local_process_isolation(
+    monkeypatch, tmp_path
+):
+    from fi.alk.harness.checks import run_check
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world.runtime import Call, GeneratedWorld
+
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    try:
+        world.isolated = True
+        truncated = Call(
+            name="lookup",
+            arguments={"id": "first"},
+            result="prefix [cut from 4096 characters]",
+            truncated=True,
+        )
+        cut_outcome = run_check(
+            "def check(world, calls):\n    return calls[0].result == 'prefix'\n",
+            world,
+            [truncated],
+        )
+        assert not cut_outcome.held
+        assert not cut_outcome.broken
+        assert cut_outcome.unmeasured
+
+        safe_outcome = run_check(
+            "def check(world, calls):\n    return calls[0].name == 'lookup'\n",
+            world,
+            [truncated],
+        )
+        assert safe_outcome.held, safe_outcome.said
+    finally:
+        world.close()
+
+    missing = tmp_path / "missing-subuid"
+    monkeypatch.setattr(handler_host, "_SUBUID", missing)
+    monkeypatch.setattr(handler_host, "_SUBGID", missing)
+    obs = ObservationWorld(0, random.Random(0))
+    assert handler_host.execution_mode(obs) == "namespace"
+    assert handler_host.phase_worker_uses_namespace() is True
+    with handler_host.trusted_local_run():
+        assert handler_host.execution_mode(obs) == "process"
+        assert handler_host.phase_worker_uses_namespace() is False
+        monkeypatch.setenv("ALK_PROCESS_ISOLATION", "required")
+        assert handler_host.execution_mode(obs) == "namespace"
+        assert handler_host.phase_worker_uses_namespace() is True
+
+
+def test_mountable_source_ignores_vcs_and_caches_per_proof_world(
+    monkeypatch, tmp_path, scenario_launcher
+):
+    from fi.alk.harness.grounding import SOURCE_ROOT_ENV
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    monkeypatch.setenv(SOURCE_ROOT_ENV, str(tmp_path))
+    tool_file = tmp_path / "agent_tools.py"
+    tool_file.write_text("def ping():\n    return 'pong'\n", encoding="utf-8")
+    tool_file.chmod(0o600)
+    for ignored in (".git", "node_modules", ".venv", "__pycache__"):
+        (tmp_path / ignored).mkdir()
+        (tmp_path / ignored / "skip.txt").write_text("x", encoding="utf-8")
+
+    real_prepare = handler_host.prepare_mountable_source
+    calls: list[object] = []
+
+    def spy(source):
+        root, scratch = real_prepare(source)
+        calls.append((root, scratch))
+        return root, scratch
+
+    monkeypatch.setattr(handler_host, "prepare_mountable_source", spy)
+    with handler_host.proving_bundle():
+        world = GeneratedWorld()
+        try:
+            world.reach(str(tmp_path))
+            world.handlers = {
+                "ping": (
+                    "from agent_tools import ping\n"
+                    "def handle(args, db):\n"
+                    "    return ping()\n"
+                )
+            }
+            assert world.call("ping", {}).result == "pong"
+            assert world.call("ping", {}).result == "pong"
+            assert len(calls) == 1
+            staged, _ = calls[0]
+            assert staged is not None
+            for ignored in (".git", "node_modules", ".venv", "__pycache__"):
+                assert not (staged / ignored).exists()
+        finally:
+            world.close()
+    assert not staged.exists()
+
+
+def test_phase_worker_native_observation_env_allowlist(monkeypatch, tmp_path):
+    from fi.alk.harness import isolated_process
+    from fi.alk.harness.world import handler_host
+
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/ca.pem")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+
+    class _Captured(Exception):
+        pass
+
+    captured: list[dict[str, str]] = []
+
+    async def fake_exec(*_command, **kwargs):
+        captured.append(dict(kwargs["env"]))
+        raise _Captured
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with handler_host.trusted_local_run():
+        with pytest.raises(_Captured):
+            asyncio.run(
+                isolated_process.run_json_worker(
+                    "fi.alk.harness.phase_worker",
+                    {"world": {"kind": "native_observation"}},
+                    environ={},
+                    work_directory=tmp_path / "native",
+                )
+            )
+        with pytest.raises(_Captured):
+            asyncio.run(
+                isolated_process.run_json_worker(
+                    "fi.alk.harness.phase_worker",
+                    {"world": {"kind": "hosted"}},
+                    environ={},
+                    work_directory=tmp_path / "hosted",
+                )
+            )
+
+    assert captured[0].get("TZ") == "UTC"
+    assert captured[0].get("SSL_CERT_FILE") == "/etc/ssl/ca.pem"
+    assert "OPENAI_API_KEY" not in captured[0]
+    assert "TZ" not in captured[1]
+    assert "SSL_CERT_FILE" not in captured[1]
+    assert "OPENAI_API_KEY" not in captured[1]

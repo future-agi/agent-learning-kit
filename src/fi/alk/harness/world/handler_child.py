@@ -1140,6 +1140,22 @@ class _MissingField:
     reads: set[str]
 
 
+class _Call:
+    """Plain Python call record inside the isolated child, compatible with guarded_calls."""
+
+    def __init__(self, **fields: Any) -> None:
+        vars(self).update(fields)
+
+    def __repr__(self) -> str:
+        items = ", ".join(f"{key}={value!r}" for key, value in vars(self).items())
+        return f"_Call({items})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _Call):
+            return vars(self) == vars(other)
+        return NotImplemented
+
+
 class _CheckFields:
     def __getattribute__(self, name: str) -> Any:
         value = super().__getattribute__(name)
@@ -1169,7 +1185,7 @@ def guarded_calls(calls: Sequence[Any], reads: set[str]) -> list[Any]:
             kind = type(call)
             if kind not in types:
                 types[kind] = type("_CheckCall", (_CheckFields, kind), {})
-            guarded: Any = object.__new__(types[kind])
+            guarded: Any = types[kind].__new__(types[kind])
             vars(guarded).update(fields)
             call = guarded
         checked.append(call)
@@ -1410,7 +1426,7 @@ class _World:
             raised = type(str(reply["error"]["type"]), (Exception,), {})
             raise raised(str(reply["error"]["message"]))
         value = decode(reply["reply"])
-        return SimpleNamespace(**value) if method == "call" else value
+        return _Call(**value) if method == "call" else value
 
     def __getattr__(self, method: str) -> Any:
         if "capabilities" in vars(self) and method in HOSTED_METHODS:
@@ -1442,7 +1458,7 @@ class _World:
     def drop(self, collection: str, key: str = "", *, by: str = "") -> Any:
         return self._ask("drop", collection, key, by=by)
 
-    def call(self, name: str, arguments: dict[str, Any] | None = None) -> SimpleNamespace:
+    def call(self, name: str, arguments: dict[str, Any] | None = None) -> _Call:
         return self._ask("call", name, dict(arguments or {}))
 
 
@@ -1497,7 +1513,7 @@ def main() -> None:
         while (request := _receive()) is not None:
             if "authored" in request:
                 authored = request["authored"]
-                calls = [SimpleNamespace(**decode(one)) for one in authored.get("calls") or []]
+                calls = [_Call(**decode(one)) for one in authored.get("calls") or []]
                 world = _World(authored)
                 # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
                 with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):

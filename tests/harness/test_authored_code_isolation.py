@@ -482,3 +482,184 @@ def test_a_check_that_never_finishes_is_no_verdict() -> None:
             mode="process",
             timeout=1.0,
         )
+
+
+def test_isolated_check_handles_truncated_calls_without_type_error(monkeypatch) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    world = _world()
+    truncated_call = Call(
+        name="close_order",
+        arguments={"order_id": "O1"},
+        result="partial [cut from 5000 characters]",
+        truncated=True,
+    )
+
+    reading_cut = run_check(
+        "def check(world, calls):\n    return calls[0].result == 'partial'\n",
+        world,
+        [truncated_call],
+    )
+    assert not reading_cut.held
+    assert not reading_cut.broken
+    assert reading_cut.unmeasured
+
+    reading_safe = run_check(
+        "def check(world, calls):\n    return calls[0].name == 'close_order'\n",
+        world,
+        [truncated_call],
+    )
+    assert reading_safe.held, reading_safe.said
+    assert not reading_safe.broken
+    assert not reading_safe.unmeasured
+
+
+def test_trusted_local_run_honors_process_mode_without_subuid_while_hosted_refuses_fallback(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    missing = tmp_path / "missing-subuid"
+    monkeypatch.setattr(handler_host, "_SUBUID", missing)
+    monkeypatch.setattr(handler_host, "_SUBGID", missing)
+
+    hosted = _hosted()
+    assert handler_host.execution_mode(hosted) == "namespace"
+    assert handler_host.phase_worker_uses_namespace() is True
+    with pytest.raises(handler_host.HandlerHostError):
+        run_check("def check(world, calls): return True", hosted, [])
+
+    with handler_host.trusted_local_run():
+        assert handler_host.execution_mode(hosted) == "process"
+        assert handler_host.phase_worker_uses_namespace() is False
+        outcome = run_check("def check(world, calls): return True", hosted, [])
+        assert outcome.held, outcome.said
+
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+        assert handler_host.execution_mode(hosted) == "namespace"
+        assert handler_host.phase_worker_uses_namespace() is True
+
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+        monkeypatch.setenv("ALK_PROCESS_ISOLATION", "required")
+        assert handler_host.execution_mode(hosted) == "namespace"
+        assert handler_host.phase_worker_uses_namespace() is True
+
+
+def test_mountable_source_ignores_heavy_dirs_and_proof_world_caches_once(
+    monkeypatch, tmp_path, scenario_launcher
+) -> None:
+    from fi.alk.harness.grounding import SOURCE_ROOT_ENV
+
+    monkeypatch.setenv(SOURCE_ROOT_ENV, str(tmp_path))
+    tool_file = tmp_path / "agent_tools.py"
+    tool_file.write_text(
+        "def increment(state):\n    state['count'] += 1\n    return state['count']\n",
+        encoding="utf-8",
+    )
+    tool_file.chmod(0o600)
+    for ignored, rel in (
+        (".git", "config"),
+        ("node_modules", "pkg/index.js"),
+        (".venv", "bin/python"),
+        ("__pycache__", "agent_tools.cpython-312.pyc"),
+    ):
+        target = tmp_path / ignored / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("ignored", encoding="utf-8")
+
+    real_prepare = handler_host.prepare_mountable_source
+    prepared: list[object] = []
+
+    def spy_prepare(source):
+        root, scratch = real_prepare(source)
+        prepared.append((root, scratch))
+        return root, scratch
+
+    monkeypatch.setattr(handler_host, "prepare_mountable_source", spy_prepare)
+
+    with handler_host.proving_bundle():
+        world = GeneratedWorld()
+        try:
+            world.reach(str(tmp_path))
+            world.state_object = {"count": 0}
+            world.handlers = {
+                "increment": (
+                    "from agent_tools import increment\n"
+                    "from fi.alk.harness.world.runtime import call_agent_tool\n"
+                    "def handle(args, db):\n"
+                    "    return call_agent_tool(increment, args, db, state=True)\n"
+                )
+            }
+            assert world.call("increment", {}).result == 1
+            assert world.call("increment", {}).result == 2
+            assert len(prepared) == 1
+            staged_root, scratch = prepared[0]
+            assert staged_root is not None and scratch is not None
+            assert (staged_root / "agent_tools.py").is_file()
+            for ignored in (".git", "node_modules", ".venv", "__pycache__"):
+                assert not (staged_root / ignored).exists()
+        finally:
+            world.close()
+
+    assert not staged_root.exists()
+
+
+def test_phase_worker_forwards_allowlisted_tz_and_tls_vars_only_for_native_observation(
+    monkeypatch, tmp_path
+) -> None:
+    import asyncio
+
+    from fi.alk.harness import isolated_process
+
+    monkeypatch.delenv("ALK_PROCESS_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    allowlisted = {
+        "TZ": "UTC",
+        "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
+        "REQUESTS_CA_BUNDLE": "/etc/ssl/certs/requests.pem",
+        "NODE_EXTRA_CA_CERTS": "/etc/ssl/certs/node.pem",
+        "CURL_CA_BUNDLE": "/etc/ssl/certs/curl.pem",
+    }
+    for key, value in allowlisted.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-controller-secret")
+
+    class _Captured(Exception):
+        pass
+
+    seen: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    async def fake_exec(*command, **kwargs):
+        seen.append((command, dict(kwargs["env"])))
+        raise _Captured
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    with handler_host.trusted_local_run():
+        with pytest.raises(_Captured):
+            asyncio.run(
+                isolated_process.run_json_worker(
+                    "fi.alk.harness.phase_worker",
+                    {"world": {"kind": "native_observation"}},
+                    environ={},
+                    work_directory=tmp_path / "native",
+                )
+            )
+        with pytest.raises(_Captured):
+            asyncio.run(
+                isolated_process.run_json_worker(
+                    "fi.alk.harness.phase_worker",
+                    {"world": {"kind": "hosted"}},
+                    environ={},
+                    work_directory=tmp_path / "hosted",
+                )
+            )
+
+    native_cmd, native_env = seen[0]
+    hosted_cmd, hosted_env = seen[1]
+    assert native_cmd[0] == sys.executable and "-I" in native_cmd
+    for key, value in allowlisted.items():
+        assert native_env.get(key) == value
+        assert key not in hosted_env
+    assert "OPENAI_API_KEY" not in native_env
+    assert "OPENAI_API_KEY" not in hosted_env
+    assert hosted_cmd[0] == sys.executable and "-I" in hosted_cmd

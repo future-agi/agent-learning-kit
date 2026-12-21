@@ -548,6 +548,9 @@ class GeneratedWorld(EnvironmentAdapter):
         self.source_root = type(self).source_root
         self.source_subfolder = ""
         self._source_child: HandlerSession | None = None
+        self._mounted_source_key: Path | None = None
+        self._mounted_source_root: Path | None = None
+        self._mounted_source_scratch: Any = None
         self.database = str(database)
         # Where this agent's records live. Given rather than assumed, because the harness
         # writes statements in whatever the agent's own store speaks and they have to reach
@@ -823,12 +826,34 @@ class GeneratedWorld(EnvironmentAdapter):
             )
         return self._record(Call(name=name, arguments=args, result=value))
 
+    def _mountable_source(self, source: Path | None) -> Path | None:
+        if source is None:
+            return None
+        if self._mounted_source_key == source and self._mounted_source_root is not None:
+            return self._mounted_source_root
+        self._release_mounted_source()
+        from .handler_host import prepare_mountable_source
+
+        root, scratch = prepare_mountable_source(source)
+        self._mounted_source_key = source
+        self._mounted_source_root = root
+        self._mounted_source_scratch = scratch
+        return root
+
+    def _release_mounted_source(self) -> None:
+        scratch = self._mounted_source_scratch
+        self._mounted_source_key = None
+        self._mounted_source_root = None
+        self._mounted_source_scratch = None
+        if scratch is not None:
+            scratch.cleanup()
+
     def _handle(self, name: str, args: dict[str, Any], db: Db) -> Any:
         """Run one tool's handler: its value, or what it raised. Where it runs is the world's business (in process, in
         the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
         means is `_call`'s."""
         from .handler_child import run_handler as run_in_process
-        from .handler_host import execution_mode, mountable_source, run_handler
+        from .handler_host import execution_mode, run_handler
 
         mode = execution_mode(self)
         if mode is not None:
@@ -847,14 +872,14 @@ class GeneratedWorld(EnvironmentAdapter):
                         os.path.relpath(path, source)
                         for path in import_paths(str(source), self.source_subfolder)
                     ]
-            with mountable_source(source) as root:
-                try:
-                    return run_handler(
-                        self.handlers[name], name, args, db, mode=mode, source_root=root, paths=paths
-                    )
-                finally:
-                    if root:
-                        self.state_object = db.state
+            root = self._mountable_source(source)
+            try:
+                return run_handler(
+                    self.handlers[name], name, args, db, mode=mode, source_root=root, paths=paths
+                )
+            finally:
+                if root:
+                    self.state_object = db.state
         if self._source_child is not None:
             try:
                 return self._source_child.run(self.handlers[name], name, args, db)
@@ -1111,8 +1136,11 @@ class GeneratedWorld(EnvironmentAdapter):
 
     def close(self) -> None:
         try:
-            if self._source_child is not None:
-                self._source_child.close()
+            try:
+                if self._source_child is not None:
+                    self._source_child.close()
+            finally:
+                self._release_mounted_source()
         finally:
             self.store.close()
 

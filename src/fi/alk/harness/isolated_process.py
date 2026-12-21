@@ -284,6 +284,10 @@ async def run_json_worker(
     The worker inherits `pass_fds`; the caller keeps its own copies and closes them.
     With ``serve``, the worker also gets a channel to this process (its descriptor is named by
     ``CHANNEL_FD_ENV``), and ``serve`` answers each of its requests while it runs.
+    ``fi.alk.harness.phase_worker`` runs under ``-I`` with a minimal environment (forwarding only
+    allowlisted timezone and TLS trust-store variables for ``native_observation`` worlds) and inside
+    a user/mount namespace unless invoked from a trusted local entrypoint with explicit
+    ``ALK_HANDLER_ISOLATION=process`` and no hosted isolation requirement.
     """
     if os.name != "posix":
         raise IsolatedWorkerError("isolated workers require POSIX process groups")
@@ -328,7 +332,10 @@ async def _run_json_worker(
         root = Path(directory)
         result_path = root / "result.json"
         if module == "fi.alk.harness.phase_worker":
-            from .world.handler_host import namespace_command
+            from .world.handler_host import (
+                namespace_command,
+                phase_worker_uses_namespace,
+            )
 
             # The worker cannot open the controller's private result directory.
             cwd = Path("/")
@@ -336,10 +343,23 @@ async def _run_json_worker(
             pass_fds = (*pass_fds, result_file.fileno())
             command = [sys.executable, "-I", "-m", module, str(result_file.fileno())]
             child_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-            command = namespace_command(
-                command,
-                network=payload["world"]["kind"] == "native_observation",
-            )
+            is_native_observation = payload["world"]["kind"] == "native_observation"
+            if is_native_observation:
+                for key in (
+                    "TZ",
+                    "SSL_CERT_FILE",
+                    "REQUESTS_CA_BUNDLE",
+                    "NODE_EXTRA_CA_CERTS",
+                    "CURL_CA_BUNDLE",
+                ):
+                    value = environ.get(key) or os.environ.get(key)
+                    if value:
+                        child_env[key] = value
+            if phase_worker_uses_namespace():
+                command = namespace_command(
+                    command,
+                    network=is_native_observation,
+                )
         else:
             child_env = dict(environ)
             # Runtime scratch is invocation-private, including libraries using tempfile.

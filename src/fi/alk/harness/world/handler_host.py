@@ -20,8 +20,10 @@ Any other value is refused. Outside bundle proofs, a local world's own agent bin
 
 The setting covers what reaches this module: an isolated world's handler calls, a release's tool
 server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. Hosted
-proofs always require the namespace. Scheduled phases run in `phase_worker` with a separate
-OS identity. Only native HTTP phases need the world's network.
+and untrusted proofs always require the namespace; explicit `ALK_HANDLER_ISOLATION=process` is
+honored only inside trusted local entrypoints (`trusted_local_run`, such as local `design run` or
+local CLI runs without `ALK_PROCESS_ISOLATION=required`). Scheduled phases run in `phase_worker`
+with a separate OS identity. Only native HTTP phases need the world's network.
 
 The child reaches a handler's database, or setup and checks' documented world methods, only through
 requests this process answers on the real world. Messages are JSON lines (see `handler_child`);
@@ -109,6 +111,7 @@ def isolation_mode() -> str | None:
 
 
 proving = contextvars.ContextVar("proving_bundle", default=False)
+trusted_local = contextvars.ContextVar("trusted_local_run", default=False)
 
 
 @contextlib.contextmanager
@@ -121,8 +124,58 @@ def proving_bundle():
         proving.reset(token)
 
 
+@contextlib.contextmanager
+def trusted_local_run():
+    """Mark a trusted local CLI entrypoint so explicit `ALK_HANDLER_ISOLATION=process` is honored
+    when hosted isolation (`ALK_PROCESS_ISOLATION=required` / `PER_USER`) is not enabled."""
+    token = trusted_local.set(True)
+    try:
+        yield
+    finally:
+        trusted_local.reset(token)
+
+
+def _hosted_isolation_required() -> bool:
+    from ..privilege import (
+        ISOLATION_ENV,
+        IsolationMode,
+        isolation_mode as process_isolation_mode,
+    )
+
+    return (
+        os.environ.get(ISOLATION_ENV, "").strip().lower() == "required"
+        or process_isolation_mode() is IsolationMode.PER_USER
+    )
+
+
+def _allow_local_process_mode() -> bool:
+    return (
+        trusted_local.get()
+        and not _hosted_isolation_required()
+        and isolation_mode() == "process"
+    )
+
+
+def phase_worker_uses_namespace() -> bool:
+    """Whether `phase_worker` must run inside a user/mount namespace.
+
+    Hosted and untrusted runs always require the namespace. Only a trusted local entrypoint
+    with explicit `ALK_HANDLER_ISOLATION=process` and no hosted isolation requirement may run
+    the stripped `-I` worker directly as a child process.
+    """
+    return not _allow_local_process_mode()
+
+
 def execution_mode(world: Any) -> str | None:
+    """Choose `namespace`, `process`, or `None` (in-process) for `world`.
+
+    Worlds with `requires_namespace=True` (hosted worlds and bundle proofs) require `namespace`
+    unless invoked inside `trusted_local_run()` with explicit `ALK_HANDLER_ISOLATION=process`
+    and no hosted isolation requirement. They never fall back to `in-process`.
+    """
     if getattr(world, "requires_namespace", False) is True:
+        if _allow_local_process_mode():
+            return "process"
         return "namespace"
     return isolation_mode() if getattr(world, "isolated", False) else None
 
@@ -215,30 +268,57 @@ def _source_handler_identity() -> dict[str, Any]:
     return _as_declared_user({"user": user, "group": user})
 
 
+_SOURCE_COPY_IGNORE = frozenset({".git", "node_modules", ".venv", "__pycache__"})
+
+
 def _source_readable(path: Path) -> bool:
     mode = path.lstat().st_mode
     if stat.S_ISDIR(mode):
-        return mode & 0o005 == 0o005 and all(_source_readable(child) for child in path.iterdir())
+        return mode & 0o005 == 0o005 and all(
+            _source_readable(child)
+            for child in path.iterdir()
+            if child.name not in _SOURCE_COPY_IGNORE
+        )
     return stat.S_ISLNK(mode) or bool(mode & stat.S_IROTH)
 
 
-@contextlib.contextmanager
-def mountable_source(source: Path | None):
+def prepare_mountable_source(
+    source: Path | None,
+) -> tuple[Path | None, tempfile.TemporaryDirectory[str] | None]:
+    """Return `(root, scratch)` where `root` is readable by the isolated child.
+
+    When `source` is already world-readable (ignoring VCS, dependency, and cache directories),
+    returns `(source, None)` without copying. Otherwise stages a readable copy into a private
+    temporary directory that the caller cleans up when done.
+    """
     if source is None or _source_readable(source):
-        yield source
-        return
+        return source, None
 
     from ..user_files import copy_tree
 
     # Only the child gets the inner tree as its cwd, behind a private temporary directory.
-    with tempfile.TemporaryDirectory() as private:
-        staged = Path(private) / "source"
-        copy_tree(source, staged, ignore=frozenset())
+    scratch = tempfile.TemporaryDirectory()
+    try:
+        staged = Path(scratch.name) / "source"
+        copy_tree(source, staged, ignore=_SOURCE_COPY_IGNORE)
         staged.chmod(0o755)
         for path in staged.rglob("*"):
             if not path.is_symlink():
                 path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+    except BaseException:
+        scratch.cleanup()
+        raise
+    return staged, scratch
+
+
+@contextlib.contextmanager
+def mountable_source(source: Path | None):
+    staged, scratch = prepare_mountable_source(source)
+    try:
         yield staged
+    finally:
+        if scratch is not None:
+            scratch.cleanup()
 
 
 def _command(mode: str, *, mapped_user: bool = False, source: bool = False) -> list[str]:
