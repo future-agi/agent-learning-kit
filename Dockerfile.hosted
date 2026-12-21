@@ -153,10 +153,7 @@ ENV PIP_DEFAULT_TIMEOUT=300 \
 # The ADK instrumentor is installed without its declared dependencies: it still pins
 # google-genai<2 while google-adk 2.7 needs >=2.12, and it works against 2.12. An absent or
 # broken instrumentor is skipped at runtime, so a failure here costs tracing, never a run.
-# OQ-L1 (Legal Compliance): proprietary Claude Code is NOT baked into the default image.
-# Keep ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0 for any redistributed image; this gates both
-# the optional npm CLI harness AND strips the bundled `claude` binary inside claude-agent-sdk.
-ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0
+# Keep claude-agent-sdk's _bundled/claude intact: ALK's hosted builder (ClaudeBackend) requires it.
 RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
@@ -165,9 +162,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python --no-deps 'traceai-google-adk==0.1.5' \
-    && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" != "1" ]; then \
-         rm -rf /opt/alk-venv/lib/python*/site-packages/claude_agent_sdk/_bundled; \
-       fi \
+    && /opt/alk-venv/bin/python -c 'import claude_agent_sdk, os, pathlib; p = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"; assert p.is_file() and os.access(p, os.X_OK), f"missing claude_agent_sdk bundled CLI: {p}"' \
     && rm /tmp/alk-requirements.txt \
     && chmod -R a-w /opt/alk-venv
 
@@ -181,7 +176,9 @@ RUN cd /opt/mcp-servers/filesystem \
 # Pinned open-source coding CLI harnesses for Path B multi-harness RL (Codex, OpenCode,
 # Mini-SWE-Agent), installed from committed lockfiles and kept off the global PATH
 # (fi.alk.harness.cli_harness.HARNESSES invokes them by absolute path).
-# OQ-L1 (Legal Compliance): ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0 declared above.
+# OQ-L1 (Legal Compliance): gates ONLY the optional Path B Claude Code CLI harness
+# under /opt/cli-harnesses (not claude_agent_sdk/_bundled used by hosted ClaudeBackend).
+ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0
 COPY cli-harnesses/package.json cli-harnesses/package-lock.json /opt/cli-harnesses/npm/
 COPY cli-harnesses/mini-swe-agent.txt /opt/cli-harnesses/mini-swe-agent.txt
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -401,8 +398,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && chmod 0444 /opt/alk/build-id \
     && chmod -R a-w /opt/alk \
     && if [ "${ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE}" != "1" ]; then \
-         found="$(find / -xdev -type f -name 'claude' -perm /111 2>/dev/null || true)"; \
-         test -z "$found" || { echo "FORBIDDEN proprietary claude binary found: $found" >&2; exit 1; }; \
+         found="$(find /opt/cli-harnesses -type f -name 'claude' -perm /111 2>/dev/null || true)"; \
+         test -z "$found" || { echo "FORBIDDEN proprietary claude CLI harness binary found: $found" >&2; exit 1; }; \
        fi \
     && rm /tmp/alk-install-start
 

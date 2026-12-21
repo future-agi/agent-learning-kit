@@ -640,7 +640,7 @@ def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script
             "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.154.0\n",
             "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
             "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
-            "find / -xdev -type f -name 'claude'": "",
+            "find /opt/cli-harnesses -type f -name 'claude'": "",
         },
     )
     labels = script._verify_cli_harnesses(sb)
@@ -663,7 +663,7 @@ def test_cli_harness_cert_checks_open_source_and_skips_opt_in_claude_code(script
             "/opt/cli-harnesses/codex/bin/codex": "codex-cli 0.999.0\n",
             "/opt/cli-harnesses/opencode/bin/opencode": "opencode 1.18.31\n",
             "/opt/cli-harnesses/mini-swe-agent/bin/mini-swe-agent": "2.4.6\n",
-            "find / -xdev -type f -name 'claude'": "",
+            "find /opt/cli-harnesses -type f -name 'claude'": "",
         },
     )
     with pytest.raises(RuntimeError, match="expected version '0.154.0'"):
@@ -701,6 +701,8 @@ def test_fineenvs_port_base_and_desktop_checks_present(script):
 
     assert "inkscape" in catalog["binaries"]
     assert "binary-inkscape" in checks
+    assert "claude-agent-sdk-bundled-cli" in checks
+    assert "_bundled" in checks["claude-agent-sdk-bundled-cli"]
 
 
 def test_dockerfile_hosted_fineenvs_port_and_legal_compliance():

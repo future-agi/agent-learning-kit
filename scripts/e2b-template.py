@@ -964,6 +964,30 @@ PY""",
     )
     checks.extend(_desktop_checks())
     checks.extend(_phase2_hosted_base_checks())
+    checks.append(
+        (
+            "claude-agent-sdk-bundled-cli",
+            """/opt/alk-venv/bin/python - <<'PY'
+import os, pathlib, subprocess, tempfile
+import claude_agent_sdk
+
+cli = pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+assert cli.is_file() and os.access(cli, os.X_OK), f"missing claude_agent_sdk bundled CLI: {cli}"
+with tempfile.TemporaryDirectory() as home:
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home)
+    proc = subprocess.run(
+        [str(cli), "--version"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert (proc.stdout or proc.stderr).strip(), "empty --version output from claude_agent_sdk bundled CLI"
+PY""",
+        )
+    )
     for version in catalog["runtimes"].get("python", []):
         token = re.sub(r"[^0-9.]", "", str(version))
         if not re.fullmatch(r"\d+\.\d+", token):
@@ -1238,18 +1262,18 @@ def _verify_cli_harnesses(sandbox: Any) -> list[str]:
     if "claude-code" not in manifest:
         found_claude = _sandbox_command(
             sandbox,
-            "find / -xdev -type f -name 'claude' -perm /111 2>/dev/null || true",
+            "find /opt/cli-harnesses -type f -name 'claude' -perm /111 2>/dev/null || true",
             label="cli-harness-no-bundled-claude",
             user="svc-agent",
         ).strip()
         if found_claude:
             raise RuntimeError(
                 "certification failed [cli-harness-no-bundled-claude]: proprietary claude "
-                f"executable present in opt-out image: {found_claude!r}"
+                f"CLI harness executable present in opt-out image: {found_claude!r}"
             )
         labels.append("cli-harness-no-bundled-claude")
         print(
-            "VERIFIED cli-harness-no-bundled-claude (0 proprietary claude executables in image; OQ-L1)"
+            "VERIFIED cli-harness-no-bundled-claude (0 proprietary claude executables in /opt/cli-harnesses; OQ-L1)"
         )
     return labels
 

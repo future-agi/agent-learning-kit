@@ -293,8 +293,11 @@ def test_dockerfile_hosted_keeps_claude_code_opt_out_and_excludes_or_solvers() -
     hosted_df = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
     lower = hosted_df.lower()
     assert "ARG ALK_INCLUDE_PROPRIETARY_CLAUDE_CODE=0" in hosted_df
-    assert "claude_agent_sdk/_bundled" in hosted_df
-    assert "find / -xdev -type f -name 'claude' -perm /111" in hosted_df
+    # Hosted ClaudeBackend requires claude_agent_sdk/_bundled/claude; never strip it.
+    assert "rm -rf /opt/alk-venv/lib/python*/site-packages/claude_agent_sdk/_bundled" not in hosted_df
+    assert 'pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"' in hosted_df
+    assert "find / -xdev -type f -name 'claude'" not in hosted_df
+    assert "find /opt/cli-harnesses -type f -name 'claude' -perm /111" in hosted_df
     assert "ortools" not in lower
     assert "highspy" not in lower
 
