@@ -1163,3 +1163,90 @@ def test_ts_text_openai_fallback_skips_brace_scan_when_no_openai_call(
     monkeypatch.setattr(ser, "_ts_scan_balanced", _fail_scan)
     content = "const cfg = { apiKey: 'x' }; function f(opts: { apiKey: string }) {}"
     assert ser._ts_text_openai_calls_all_pass_api_key(content) is False
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_ts_agent_model_router_string_not_hidden_by_keyed_openai_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_fallback: bool
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr(ser, "_get_ts_parser", lambda _suffix: None)
+
+    proj = tmp_path / "agent_router_next_to_keyed_openai"
+    _write(
+        proj,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "agent-router",
+                    "dependencies": {"openai": "^4.0.0", "@mastra/core": "^0.1.0"},
+                }
+            ),
+            "src/agent.ts": (
+                "import OpenAI from 'openai';\n"
+                "import { Agent } from '@mastra/core/agent';\n"
+                "const embed = new OpenAI({ apiKey: process.env.EMBED_KEY });\n"
+                "export const agent = new Agent({\n"
+                "  name: 'a',\n"
+                "  instructions: 'x',\n"
+                "  model: 'openai/gpt-4o-mini',\n"
+                "});\n"
+                "export { embed };\n"
+            ),
+        },
+    )
+    res = analyze_env_and_runtime(proj, ["src/agent.ts"], "mastra")
+    assert "OPENAI_API_KEY" in res["env_vars"]["required"]
+    assert "EMBED_KEY" in res["env_vars"]["required"]
+
+
+def test_ts_fallback_ignores_equality_comparison_on_api_key_prop() -> None:
+    content = (
+        "const cfg = { model: 'gpt-4o-mini' };\n"
+        "if (cfg.apiKey === '') { console.log('missing'); }\n"
+        "const client = new OpenAI(cfg);\n"
+    )
+    assert ser._ts_text_openai_calls_all_pass_api_key(content) is False
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_ts_cjs_require_openai_respects_explicit_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_fallback: bool
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr(ser, "_get_ts_parser", lambda _suffix: None)
+
+    keyed_proj = tmp_path / "cjs_keyed"
+    _write(
+        keyed_proj,
+        {
+            "package.json": json.dumps(
+                {"name": "cjs-keyed", "dependencies": {"openai": "^4.0.0"}}
+            ),
+            "src/agent.js": (
+                "const OpenAI = require('openai');\n"
+                "const client = new OpenAI({ apiKey: process.env.CUSTOM_KEY });\n"
+                "module.exports = { client };\n"
+            ),
+        },
+    )
+    res_keyed = analyze_env_and_runtime(keyed_proj, ["src/agent.js"], "generic")
+    assert "OPENAI_API_KEY" not in res_keyed["env_vars"]["required"]
+    assert "CUSTOM_KEY" in res_keyed["env_vars"]["required"]
+
+    unkeyed_proj = tmp_path / "cjs_unkeyed"
+    _write(
+        unkeyed_proj,
+        {
+            "package.json": json.dumps(
+                {"name": "cjs-unkeyed", "dependencies": {"openai": "^4.0.0"}}
+            ),
+            "src/agent.js": (
+                "const OpenAI = require('openai');\n"
+                "const client = new OpenAI({});\n"
+                "module.exports = { client };\n"
+            ),
+        },
+    )
+    res_unkeyed = analyze_env_and_runtime(unkeyed_proj, ["src/agent.js"], "generic")
+    assert "OPENAI_API_KEY" in res_unkeyed["env_vars"]["required"]

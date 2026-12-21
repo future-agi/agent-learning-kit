@@ -3093,7 +3093,7 @@ _TS_OBJ_VAR_ASSIGN_RE = re.compile(
     r"(?:\b(?:const|let|var)[ \t]+|(?:^|[;\n])[ \t]*)([A-Za-z_$][A-Za-z0-9_$]*)(?:[ \t]*:[^=\n]{0,80})?[ \t]*=[ \t]*\{"
 )
 _TS_PROP_API_KEY_ASSIGN_RE = re.compile(
-    r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.(?:apiKey|openAIApiKey|api_key)[ \t]*="
+    r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.(?:apiKey|openAIApiKey|api_key)[ \t]*=(?!=)"
 )
 _TS_TYPED_PARAM_OBJ_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\??[ \t]*:[ \t]*\{")
 _TS_TYPED_PARAM_API_KEY_RE = re.compile(
@@ -3484,15 +3484,27 @@ def _extract_ts_env_fallback(
             elif "ollama" in mod.lower():
                 collector.local_llm_only_signals = True
 
+        keyed_openai_factory = (
+            has_explicit_api_key
+            and any(
+                bm.group(1) == "openai"
+                for bm in _TS_CREATE_OPENAI_BIND_RE.finditer(content)
+            )
+        )
         for m in re.finditer(
-            r"""\b(?:Agent|Mastra|openai|anthropic|google|groq|mistral)\s*\(([^)]{0,400})\)""",
+            r"""\b(Agent|Mastra|openai|anthropic|google|groq|mistral)\s*\(([^)]{0,400})\)""",
             content,
         ):
-            arg_txt = m.group(1)
+            callee_name = m.group(1)
+            arg_txt = m.group(2)
             line = content.count("\n", 0, m.start()) + 1
             for pref, mkey in MODEL_PREFIX_TO_KEY.items():
                 if f'"{pref}' in arg_txt or f"'{pref}" in arg_txt:
-                    if mkey == "OPENAI_API_KEY" and has_explicit_api_key:
+                    if (
+                        mkey == "OPENAI_API_KEY"
+                        and callee_name == "openai"
+                        and keyed_openai_factory
+                    ):
                         continue
                     collector.cloud_llm_signals = True
                     collector.record(
@@ -4654,7 +4666,15 @@ def _extract_ts_env_ast(
                     arg_txt = _ts_text(args_node, src)
                     for pref, mkey in MODEL_PREFIX_TO_KEY.items():
                         if f'"{pref}' in arg_txt or f"'{pref}" in arg_txt:
-                            if mkey == "OPENAI_API_KEY" and has_explicit_api_key:
+                            if (
+                                mkey == "OPENAI_API_KEY"
+                                and fnt == "openai"
+                                and has_explicit_api_key
+                                and any(
+                                    bm.group(1) == "openai"
+                                    for bm in _TS_CREATE_OPENAI_BIND_RE.finditer(content)
+                                )
+                            ):
                                 continue
                             collector.cloud_llm_signals = True
                             in_cond = _in_provider_branch(node) or is_provider_file
