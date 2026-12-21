@@ -3172,7 +3172,10 @@ class HostedChatRuntime:
         )
 
     def _read_pending_continuation(self) -> str | None:
-        path = self.workspace / _PENDING_CONTINUATION
+        workspace = getattr(self, "workspace", None)
+        if workspace is None:
+            return None
+        path = workspace / _PENDING_CONTINUATION
         if not path.is_file():
             return None
         try:
@@ -3185,7 +3188,10 @@ class HostedChatRuntime:
         return message_id if isinstance(message_id, str) and message_id else None
 
     def _clear_pending_continuation(self) -> bool:
-        path = self.workspace / _PENDING_CONTINUATION
+        workspace = getattr(self, "workspace", None)
+        if workspace is None:
+            return False
+        path = workspace / _PENDING_CONTINUATION
         if not path.is_file():
             return False
         path.unlink(missing_ok=True)
