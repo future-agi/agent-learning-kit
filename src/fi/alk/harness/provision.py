@@ -1208,7 +1208,8 @@ def _write_port_override(
                     }
                 )
         if not ports:
-            for target in default_ports_for(name, str(service.get("image") or "")):
+            image = str(service.get("image") or "").strip()
+            for target in default_ports_for(name, image) if image else ():
                 if (target, "tcp") in seen_targets:
                     continue
                 seen_targets.add((target, "tcp"))
