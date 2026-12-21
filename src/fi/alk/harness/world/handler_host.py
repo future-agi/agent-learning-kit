@@ -36,6 +36,7 @@ import atexit
 import json
 import os
 import pwd
+import re
 import selectors
 import subprocess
 import sys
@@ -54,6 +55,8 @@ IN_PROCESS = "in-process"
 _SUBUID = Path("/etc/subuid")
 _SUBGID = Path("/etc/subgid")
 _HIDDEN = ("/work", "/run", "/home", "/tmp")
+_DEFAULT_TMP_SIZE = "1m"
+_TMP_SIZE_PATTERN = re.compile(r"[1-9][0-9]*[kmgKMG]?")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
 # The child's one kit module, handed in as source because the namespace hides the checkout.
 # shortcut: an argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN); send it over stdin past ~110 KiB.
@@ -179,12 +182,30 @@ def _subordinate_id(ranges: Path) -> int:
     )
 
 
-def _command(mode: str) -> list[str]:
-    python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
+def _command(
+    mode: str,
+    *,
+    program: str | None = None,
+    tmp_size: str | None = None,
+) -> list[str]:
+    if program is not None and (not isinstance(program, str) or not program.strip()):
+        raise ValueError("program must be a non-empty string")
+    effective_tmp_size = _DEFAULT_TMP_SIZE if tmp_size is None else tmp_size
+    if (
+        not isinstance(effective_tmp_size, str)
+        or _TMP_SIZE_PATTERN.fullmatch(effective_tmp_size) is None
+    ):
+        raise ValueError(f"invalid tmpfs size: {effective_tmp_size!r}")
+    python = (
+        [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
+        if program is None
+        else [sys.executable, "-I", "-c", program]
+    )
     if mode == "process":
         return python
     hide = "; ".join(
-        f"mount -t tmpfs -o size=1m,mode=0755 none {path}" for path in _HIDDEN
+        f"mount -t tmpfs -o size={effective_tmp_size if path == '/tmp' else _DEFAULT_TMP_SIZE},mode=0755 none {path}"
+        for path in _HIDDEN
     )
     return [
         "unshare",
@@ -207,11 +228,22 @@ def _command(mode: str) -> list[str]:
 
 
 class _Child:
-    def __init__(self, mode: str) -> None:
+    def __init__(
+        self,
+        mode: str,
+        *,
+        program: str | None = None,
+        tmp_size: str | None = None,
+    ) -> None:
         self.mode = mode
+        command = (
+            _command(mode)
+            if program is None and tmp_size is None
+            else _command(mode, program=program, tmp_size=tmp_size)
+        )
         try:
             self.process = subprocess.Popen(
-                _command(mode),
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
