@@ -189,6 +189,9 @@ def test_doctor_path_reports_all_table_gaps_at_once(
     )
 
     monkeypatch.setattr(shutil, "which", lambda _binary: None)
+    monkeypatch.setattr(
+        process_runtime_module, "_resolve_postgres_binary", lambda binary: binary
+    )
     _block_modules(
         monkeypatch,
         {"psycopg", "rdkit", "pyarrow", "PIL", "fastapi", "uvicorn", "fi.platform"},
@@ -268,6 +271,9 @@ def test_doctor_path_detects_postgres_dependency_without_compose(
     target_file.write_text(content, encoding="utf-8")
 
     monkeypatch.setattr(shutil, "which", lambda _binary: None)
+    monkeypatch.setattr(
+        process_runtime_module, "_resolve_postgres_binary", lambda binary: binary
+    )
     _block_modules(monkeypatch, {"psycopg"})
 
     exit_code = main(["doctor", "--path", str(tmp_path)])
@@ -373,6 +379,54 @@ def test_doctor_path_passes_when_all_requirements_present(
     assert payload["status"] == "passed"
     assert payload["gaps"] == []
     assert len(payload["signals"]) == 7
+
+
+def test_doctor_path_accepts_postgres_binaries_outside_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "docker-compose.yml").write_text(
+        "services:\n  db:\n    image: postgres:16\n",
+        encoding="utf-8",
+    )
+
+    postgres_bin_dir = tmp_path / "postgresql" / "bin"
+    postgres_bin_dir.mkdir(parents=True)
+    resolved_binaries: dict[str, str] = {}
+    for binary_name in ("postgres", "initdb"):
+        binary_path = postgres_bin_dir / binary_name
+        binary_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        binary_path.chmod(0o755)
+        resolved_binaries[binary_name] = str(binary_path)
+
+    real_which = shutil.which
+
+    def fake_which(command: str, *args: object, **kwargs: object) -> str | None:
+        if command in resolved_binaries:
+            return None
+        return real_which(command, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(
+        process_runtime_module,
+        "_resolve_postgres_binary",
+        lambda binary_name: resolved_binaries.get(binary_name, binary_name),
+    )
+    _allow_modules(monkeypatch, {"psycopg"})
+
+    assert shutil.which("postgres") is None
+    assert shutil.which("initdb") is None
+
+    exit_code = main(["doctor", "--path", str(project_dir)])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert payload["status"] == "passed"
+    assert payload["signals"] == ["postgres"]
+    assert payload["gaps"] == []
 
 
 def test_doctor_path_passes_on_empty_dir_and_ignores_optional_postgres_dep(
