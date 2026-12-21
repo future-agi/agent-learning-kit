@@ -35,6 +35,7 @@ from fi.alk.envkit.certify import (
     RuntimeKind,
     certify_package,
     sample_task_ids,
+    scoped_handler_isolation,
     test_package,
 )
 from fi.alk.envkit.host import (
@@ -1371,6 +1372,7 @@ test = 0
         bundle_out_idx = argv.index("--bundle-output") + 1
         bundle_out = Path(argv[bundle_out_idx])
         bundle_out.mkdir(parents=True, exist_ok=True)
+        _write(bundle_out, "scenarios/greeting/scenario.json", json.dumps({"name": "greeting"}))
         (bundle_out / BUNDLE_V2_MANIFEST).write_text(
             json.dumps({"digest": "sha256:" + "c" * 64}), encoding="utf-8"
         )
@@ -1383,6 +1385,8 @@ test = 0
     assert res.exit_code == EXIT_CERTIFIED
     assert res.runtime_kind == RuntimeKind.PROCESS_BUNDLE.value
     assert res.releases.environment == "sha256:" + "c" * 64
+    assert res.sample.checked == 1
+    assert res.sample.total == 1
     assert len(seen_argv) == 1
     assert "--certify-only" in seen_argv[0]
     assert "--bundle-output" in seen_argv[0]
@@ -1393,6 +1397,7 @@ test = 0
     check_map = {check.id: check for check in res.checks}
     assert check_map[CheckId.C1].status is CheckStatus.PASSED
     assert check_map[CheckId.C4].status is CheckStatus.PASSED
+    assert check_map[CheckId.C7].status is CheckStatus.PASSED
 
     # C4 rejects a sealed bundle that retains any withheld package file.
     withheld_pkg = tmp_path / "bundle_withheld_pkg"
@@ -1429,6 +1434,7 @@ test = 0
     def _leaky_certify_only(argv: list[str]) -> int:
         bundle_out = Path(argv[argv.index("--bundle-output") + 1])
         bundle_out.mkdir(parents=True, exist_ok=True)
+        _write(bundle_out, "scenarios/greeting/scenario.json", json.dumps({"name": "greeting"}))
         (bundle_out / BUNDLE_V2_MANIFEST).write_text(
             json.dumps({"digest": "sha256:" + "d" * 64}), encoding="utf-8"
         )
@@ -1671,6 +1677,9 @@ if __name__ == "__main__":
     check_map = {check.id: check for check in res.checks}
     assert check_map[CheckId.C1].status is CheckStatus.PASSED
     assert check_map[CheckId.C4].status is CheckStatus.PASSED
+    assert check_map[CheckId.C7].status is CheckStatus.PASSED
+    assert res.sample.checked == 1
+    assert res.sample.total == 1
 
 
 # --- licenses, hosted rules, forks, and bad inputs -----------------------------------
@@ -2469,3 +2478,789 @@ class OkEvents(EventSource):
     assert c5.code == "observation_collection_failed"
     assert "persona_opening" in c5.detail
     assert "persona opening timed out" in c5.detail
+
+
+# --- release_pair isolation & HandlerHostError ---------------------------------------
+
+
+def test_scoped_handler_isolation_sets_and_restores_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.envkit.host import IsolationMode
+
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    with scoped_handler_isolation(IsolationMode.PROCESS):
+        assert os.environ.get("ALK_HANDLER_ISOLATION") == "process"
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "namespace")
+    with pytest.raises(RuntimeError, match="boom"):
+        with scoped_handler_isolation(IsolationMode.PROCESS):
+            assert os.environ.get("ALK_HANDLER_ISOLATION") == "process"
+            raise RuntimeError("boom")
+    assert os.environ.get("ALK_HANDLER_ISOLATION") == "namespace"
+
+
+def test_certify_release_pair_applies_process_isolation_when_unset_and_restores_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.envkit import certify as certify_module
+
+    pkg_dir = _build_release_pair_package(tmp_path / "unset_iso_rp", presealed=False)
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+
+    observed_modes: list[str | None] = []
+    real_gate_world = certify_module.gate_world
+
+    def _recording_gate_world(*args: Any, **kwargs: Any) -> Any:
+        observed_modes.append(os.environ.get("ALK_HANDLER_ISOLATION"))
+        return real_gate_world(*args, **kwargs)
+
+    monkeypatch.setattr(certify_module, "gate_world", _recording_gate_world)
+    result = certify_package(pkg_dir, output_dir=tmp_path / "unset_iso_out")
+
+    assert result.exit_code == EXIT_CERTIFIED, f"{result.error_code}: {result.error_detail}"
+    assert result.status is CertificationStatus.CERTIFIED
+    assert observed_modes == ["process"]
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+
+def test_certify_release_pair_handler_host_error_returns_unmeasured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.envkit import certify as certify_module
+    from fi.alk.harness.world.handler_host import HandlerHostError
+
+    pkg_dir = _build_release_pair_package(tmp_path / "hhe_rp")
+
+    # 1. HandlerHostError during first sealing.
+    def _fail_seal(*args: Any, **kwargs: Any) -> Any:
+        raise HandlerHostError("user namespace unavailable during seal")
+
+    monkeypatch.setattr(certify_module, "seal_suite_release", _fail_seal)
+    seal_res = certify_package(pkg_dir)
+    assert seal_res.exit_code == EXIT_UNMEASURED
+    assert seal_res.status is CertificationStatus.UNMEASURED
+    assert seal_res.error_code == "isolation_unavailable"
+    c1 = next(check for check in seal_res.checks if check.id is CheckId.C1)
+    assert c1.status is CheckStatus.UNMEASURED
+    monkeypatch.undo()
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+
+    # 2. HandlerHostError during gate_world.
+    def _fail_gate(*args: Any, **kwargs: Any) -> Any:
+        raise HandlerHostError("user namespace unavailable during gate_world")
+
+    monkeypatch.setattr(certify_module, "gate_world", _fail_gate)
+    gate_res = certify_package(pkg_dir)
+    assert gate_res.exit_code == EXIT_UNMEASURED
+    assert gate_res.status is CertificationStatus.UNMEASURED
+    assert gate_res.error_code == "isolation_unavailable"
+    gate_checks = {check.id: check for check in gate_res.checks}
+    assert gate_checks[CheckId.C2].status is CheckStatus.UNMEASURED
+    assert gate_checks[CheckId.C3].status is CheckStatus.UNMEASURED
+    monkeypatch.undo()
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+
+    # 3. HandlerHostError during restore in C5.
+    def _fail_restore(*args: Any, **kwargs: Any) -> Any:
+        raise HandlerHostError("user namespace unavailable during restore")
+
+    monkeypatch.setattr(certify_module, "restore", _fail_restore)
+    restore_res = certify_package(pkg_dir)
+    assert restore_res.exit_code == EXIT_UNMEASURED
+    assert restore_res.status is CertificationStatus.UNMEASURED
+    assert restore_res.error_code == "isolation_unavailable"
+    c5 = next(check for check in restore_res.checks if check.id is CheckId.C5)
+    assert c5.status is CheckStatus.UNMEASURED
+    monkeypatch.undo()
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+
+    # 4. HandlerHostError during second seal (C6).
+    real_seal_once = certify_module._seal_release_pair_once
+    seal_calls = 0
+
+    def _fail_second_seal(*args: Any, **kwargs: Any) -> Any:
+        nonlocal seal_calls
+        seal_calls += 1
+        if seal_calls == 2:
+            return None, "isolation_unavailable", "namespace failed on reseal", EXIT_UNMEASURED
+        return real_seal_once(*args, **kwargs)
+
+    monkeypatch.setattr(certify_module, "_seal_release_pair_once", _fail_second_seal)
+    reseal_res = certify_package(pkg_dir)
+    assert reseal_res.exit_code == EXIT_UNMEASURED
+    assert reseal_res.status is CertificationStatus.UNMEASURED
+    assert reseal_res.error_code == "isolation_unavailable"
+    c6 = next(check for check in reseal_res.checks if check.id is CheckId.C6)
+    assert c6.status is CheckStatus.UNMEASURED
+    assert c6.code == "isolation_unavailable"
+
+
+# --- release_pair C4/C5 false-positive & real secret leak checks ---------------------
+
+
+def test_certify_release_pair_shipped_retail_certifies_cleanly(tmp_path: Path) -> None:
+    from fi.alk import environments
+    from fi.alk.envkit.views import (
+        _extract_suite_held_out_answers,
+        scan_directory_for_leaks,
+        scan_texts_for_leaks,
+    )
+    from fi.alk.harness.releases import SuiteScenario, load_tools
+
+    retail_src = Path(environments.__file__).parent / "retail"
+    selected_keys = {
+        "email-cancel-order-idempotent-retry": "train",
+        "email-repeated-request-already-authorized": "train",
+        "email-draft-disambiguate-thread-by-sender": "test",
+        "privacy-cross-customer-email-thread-blocked": "test",
+    }
+    selected_folders = {key.replace("-", "_") for key in selected_keys}
+
+    pkg_dir = tmp_path / "retail_pkg"
+    shutil.copytree(
+        retail_src,
+        pkg_dir,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "scenarios"),
+    )
+    scenarios_dest = pkg_dir / "suite" / SCENARIOS
+    scenarios_dest.mkdir(parents=True, exist_ok=True)
+    kept_sub_goals: set[str] = set()
+    for folder_name in sorted(selected_folders):
+        shutil.copytree(
+            retail_src / "suite" / SCENARIOS / folder_name,
+            scenarios_dest / folder_name,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        scenario_doc = json.loads(
+            (scenarios_dest / folder_name / "scenario.json").read_text(encoding="utf-8")
+        )
+        kept_sub_goals.update(scenario_doc.get("sub_goals") or ())
+    (pkg_dir / "suite" / SPLITS).write_bytes(dump_splits(selected_keys))
+    policy_profile_path = pkg_dir / "suite" / "policy_profile.json"
+    policy_profile = json.loads(policy_profile_path.read_text(encoding="utf-8"))
+    narrowed_rules = {
+        rule: matched
+        for rule, goals in (policy_profile.get("scored_agent_rules") or {}).items()
+        if (matched := [goal for goal in goals if goal in kept_sub_goals])
+    }
+    policy_profile["scored_agent_rules"] = narrowed_rules
+    policy_profile_path.write_text(
+        json.dumps(policy_profile, indent=2) + "\n", encoding="utf-8"
+    )
+
+    _write(
+        pkg_dir,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/retail-desk"
+version = "1.0.0"
+kind = "release_pair"
+title = "Retail support desk"
+summary = "Retail returns, exchanges, mailbox, and policy library environment."
+domain = "customer_support"
+modalities = ["text", "tool"]
+withheld = []
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 2
+test = 2
+""",
+    )
+    _write(pkg_dir, "NOTICE", "Copyright Acme Corp\n")
+
+    out_dir = tmp_path / "retail_out"
+    result = certify_package(pkg_dir, output_dir=out_dir)
+
+    assert result.exit_code == EXIT_CERTIFIED, f"{result.error_code}: {result.error_detail}"
+    assert result.status is CertificationStatus.CERTIFIED
+    check_map = {check.id: check for check in result.checks}
+    for check_id in CheckId:
+        assert check_map[check_id].status is CheckStatus.PASSED, (
+            f"{check_id.value} failed: {check_map[check_id].code}: {check_map[check_id].detail}"
+        )
+
+    # Also verify all 30 held-out scenarios in the full shipped retail suite produce zero
+    # false-positive C4/C5 leaks against retail's sealed environment and tool schemas.
+    full_splits = json.loads(
+        (retail_src / "suite" / SPLITS).read_text(encoding="utf-8")
+    )["splits"]
+    all_held_out_entries = [
+        SuiteScenario(
+            key=key,
+            path=f"{SCENARIOS}/{key.replace('-', '_')}",
+            origin="base",
+        )
+        for key, split_name in sorted(full_splits.items())
+        if split_name != "train"
+    ]
+    all_held_out_keys = [entry.key for entry in all_held_out_entries]
+    sealed_env_dir = out_dir / "environment"
+    filtered_answers = _extract_suite_held_out_answers(
+        sealed_env_dir, retail_src / "suite", all_held_out_entries
+    )
+    env_tools = load_tools(sealed_env_dir)
+    tool_texts = {
+        f"tool:{tool.name}": f"{tool.description}\n{json.dumps(tool.parameters, sort_keys=True)}"
+        for tool in env_tools
+    }
+    assert scan_texts_for_leaks(
+        tool_texts,
+        held_out_keys=all_held_out_keys,
+        held_out_answers=filtered_answers,
+    ).hits == ()
+    assert scan_directory_for_leaks(
+        sealed_env_dir,
+        held_out_keys=all_held_out_keys,
+        held_out_answers=filtered_answers,
+    ).hits == ()
+
+
+def test_certify_release_pair_planted_secret_fails_withheld_leak(tmp_path: Path) -> None:
+    # 1. Real planted secret (>=12 chars, absent from world/tools/policy/prompt) leaked
+    #    into train public output must fail with withheld_leak.
+    public_leak_pkg = _build_release_pair_package(tmp_path / "rp_public_leak")
+    train_scenario_path = public_leak_pkg / "suite" / SCENARIOS / "train_ticket" / "scenario.json"
+    train_doc = json.loads(train_scenario_path.read_text(encoding="utf-8"))
+    train_doc["instruction"] = (
+        f"{train_doc['instruction']} Leaked secret: SECRET-TEST-TICKET-999111."
+    )
+    train_scenario_path.write_text(json.dumps(train_doc, indent=2), encoding="utf-8")
+
+    public_leak_res = certify_package(public_leak_pkg)
+    assert public_leak_res.exit_code == EXIT_REJECTED
+    assert public_leak_res.error_code == "withheld_leak"
+
+    # 2. Planted secret leaked into a non-tools file in environment/ must fail C4 with withheld_leak.
+    env_leak_pkg = _build_release_pair_package(tmp_path / "rp_env_leak")
+    _write(
+        env_leak_pkg,
+        "environment/notes.txt",
+        "Internal cheat sheet: SECRET-TEST-TICKET-999111\n",
+    )
+    seal_environment_release(env_leak_pkg / "environment", name="ticket_desk")
+    env_leak_res = certify_package(env_leak_pkg)
+    assert env_leak_res.exit_code == EXIT_REJECTED
+    c4 = next(check for check in env_leak_res.checks if check.id is CheckId.C4)
+    assert c4.status is CheckStatus.FAILED
+    assert c4.code == "withheld_leak"
+
+    # 3. Held-out scenario key leaked into tools.json must fail C5 with withheld_leak.
+    tool_leak_pkg = _build_release_pair_package(tmp_path / "rp_tool_leak")
+    tools_path = tool_leak_pkg / "environment" / TOOLS
+    tools_doc = json.loads(tools_path.read_text(encoding="utf-8"))
+    tools_doc[0]["description"] = "Update ticket. Handles test-ticket specially."
+    tools_path.write_text(json.dumps(tools_doc, indent=2), encoding="utf-8")
+    seal_environment_release(tool_leak_pkg / "environment", name="ticket_desk")
+    tool_leak_res = certify_package(tool_leak_pkg)
+    assert tool_leak_res.exit_code == EXIT_REJECTED
+    c5 = next(check for check in tool_leak_res.checks if check.id is CheckId.C5)
+    assert c5.status is CheckStatus.FAILED
+    assert c5.code == "withheld_leak"
+
+
+# --- python_wheel unchanged >=12-char world strings vs real leaks --------------------
+
+
+_LONG_ADDRESS_TASKS_SOURCE = """\
+from __future__ import annotations
+
+import random
+
+from fi.alk.extensions import Task, TaskSource
+
+
+class Tasks(TaskSource):
+    def splits(self) -> dict[str, int]:
+        return {{"train": {train}, "test": {test}}}
+
+    def task(self, split: str, index: int) -> Task:
+        rng = random.Random(f"{{split}}:{{index}}")
+        if split == "train":
+            base_street = "Oakwood Road"
+            target_street = "Elm Street"
+            target_number = 100 + index
+        else:
+            base_street = "Ashwood Lane"
+            target_street = "Maple Avenue"
+            target_number = 500 + index
+
+        parcels = [
+            {{
+                "id": f"P{{number}}",
+                "status": "delivered" if number == 2 else "moving",
+                "address": f"{{rng.randint(1, 99)}} {{base_street}}",
+                "hub": "Northgate Warehouse Hub",
+            }}
+            for number in range(3)
+        ]
+        target = parcels[0]["id"]
+        address = f"{{target_number}} {{target_street}}"
+        expected = {{
+            one["id"]: ({{**one, "address": address}} if one["id"] == target else dict(one))
+            for one in parcels
+        }}
+        private: dict[str, object] = {{
+            "expected": expected,
+            "id": target,
+            "address": address,
+        }}
+        if split != "train":
+            private["held_marker"] = f"PARCEL-DESK-HELD-TEST-{{index:04d}}"
+
+        return Task(
+            id=f"{{split}}-{{index:03d}}",
+            split=split,
+            prompt=f"From Northgate Warehouse Hub, send parcel {{target}} to {{address}}.",
+            data={{"parcels": parcels}},
+            private=private,
+        )
+"""
+
+
+def test_python_wheel_unchanged_long_world_strings_pass_test_and_certify(
+    tmp_path: Path,
+) -> None:
+    # 1. test_mode (>5 tasks, max_sample=5): unsampled train-005.. and test-000.. must pass.
+    pkg_50 = _build_python_wheel_package(
+        tmp_path / "long_addr_50",
+        train=40,
+        test=10,
+        tasks_source=_LONG_ADDRESS_TASKS_SOURCE.format(train=40, test=10),
+    )
+    test_res = test_package(pkg_50, max_tasks=5)
+    assert test_res.exit_code == EXIT_CERTIFIED, (
+        f"{test_res.error_code}: {test_res.error_detail}"
+    )
+    assert test_res.sample.checked == 5
+    assert test_res.sample.total == 50
+    for check in test_res.checks:
+        assert check.status is CheckStatus.PASSED
+
+    # 2. Full certify (>200 tasks, max_sample=200): sampled & unsampled tasks must pass C1-C8.
+    pkg_205 = _build_python_wheel_package(
+        tmp_path / "long_addr_205",
+        train=150,
+        test=55,
+        tasks_source=_LONG_ADDRESS_TASKS_SOURCE.format(train=150, test=55),
+    )
+    cert_res = certify_package(pkg_205, output_dir=tmp_path / "long_addr_205_out")
+    assert cert_res.exit_code == EXIT_CERTIFIED, (
+        f"{cert_res.error_code}: {cert_res.error_detail}"
+    )
+    assert cert_res.sample.checked == 200
+    assert cert_res.sample.total == 205
+    for check in cert_res.checks:
+        assert check.status is CheckStatus.PASSED, (
+            f"{check.id.value} failed: {check.code}: {check.detail}"
+        )
+
+
+def test_python_wheel_real_private_leak_still_fails_c5_c4_c8(tmp_path: Path) -> None:
+    base_tasks_12 = _LONG_ADDRESS_TASKS_SOURCE.format(train=10, test=2)
+
+    # 1. Explicit answer key leaked in unsampled task.data["answer"] in test_mode -> C5 fail.
+    unsampled_key_leak_tasks = base_tasks_12.replace(
+        'data={"parcels": parcels},',
+        'data={"parcels": parcels, "answer": address} if index >= 6 else {"parcels": parcels},',
+    )
+    pkg_unsampled_key = _build_python_wheel_package(
+        tmp_path / "real_leak_unsampled_key",
+        train=10,
+        test=2,
+        tasks_source=unsampled_key_leak_tasks,
+    )
+    res_unsampled = test_package(pkg_unsampled_key, max_tasks=5)
+    assert res_unsampled.exit_code == EXIT_REJECTED
+    c5_unsampled = next(check for check in res_unsampled.checks if check.id is CheckId.C5)
+    assert c5_unsampled.status is CheckStatus.FAILED
+    assert c5_unsampled.code == "withheld_leak"
+
+    # 2. Real private answer leaked into held-out first observation -> C5 fail.
+    obs_leak_world = _DEFAULT_WORLD_SOURCE.replace(
+        'return {"parcels": self.parcels}',
+        'return {"parcels": self.parcels, "debug_banner": "PARCEL-DESK-HELD-TEST-0000"}',
+    )
+    pkg_obs_leak = _build_python_wheel_package(
+        tmp_path / "real_leak_obs",
+        train=2,
+        test=2,
+        world_source=obs_leak_world,
+        tasks_source=_LONG_ADDRESS_TASKS_SOURCE.format(train=2, test=2),
+    )
+    res_obs = certify_package(pkg_obs_leak)
+    assert res_obs.exit_code == EXIT_REJECTED
+    c5_obs = next(check for check in res_obs.checks if check.id is CheckId.C5)
+    assert c5_obs.status is CheckStatus.FAILED
+    assert c5_obs.code == "withheld_leak"
+
+    # 3. Real held-out secret leaked into train prompt -> C5 and C8 fail.
+    prompt_leak_tasks = _LONG_ADDRESS_TASKS_SOURCE.format(train=2, test=2).replace(
+        'prompt=f"From Northgate Warehouse Hub, send parcel {target} to {address}.",',
+        'prompt=(f"From Northgate Warehouse Hub, send parcel {target} to {address}. "'
+        '+ ("PARCEL-DESK-HELD-TEST-0000" if split == "train" else "")),',
+    )
+    pkg_prompt_leak = _build_python_wheel_package(
+        tmp_path / "real_leak_prompt",
+        train=2,
+        test=2,
+        tasks_source=prompt_leak_tasks,
+    )
+    res_prompt = certify_package(pkg_prompt_leak)
+    assert res_prompt.exit_code == EXIT_REJECTED
+    prompt_checks = {check.id: check for check in res_prompt.checks}
+    assert prompt_checks[CheckId.C5].status is CheckStatus.FAILED
+    assert prompt_checks[CheckId.C5].code == "withheld_leak"
+    assert prompt_checks[CheckId.C8].status is CheckStatus.FAILED
+    assert prompt_checks[CheckId.C8].code == "withheld_leak"
+
+    # 4. Real held-out secret embedded in shipped environment file -> C4 fail.
+    env_file_leak_world = (
+        _DEFAULT_WORLD_SOURCE
+        + '\n_LEAKED_NOTE = "PARCEL-DESK-HELD-TEST-0000"\n'
+    )
+    pkg_c4_leak = _build_python_wheel_package(
+        tmp_path / "real_leak_c4",
+        train=2,
+        test=2,
+        world_source=env_file_leak_world,
+        tasks_source=_LONG_ADDRESS_TASKS_SOURCE.format(train=2, test=2),
+    )
+    res_c4 = certify_package(pkg_c4_leak)
+    assert res_c4.exit_code == EXIT_REJECTED
+    c4_check = next(check for check in res_c4.checks if check.id is CheckId.C4)
+    assert c4_check.status is CheckStatus.FAILED
+    assert c4_check.code == "withheld_leak"
+
+
+# --- bundle_v2 real measured scenario count & C7 mismatch ----------------------------
+
+
+def test_certify_bundle_v2_rejects_inflated_splits_and_reports_real_count(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    # 1. Stubbed certifier: alk-env.toml declares train=50 while certified bundle has 1 scenario.
+    inflated_pkg = tmp_path / "inflated_stub_pkg"
+    _write(
+        inflated_pkg,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/inflated-bundle"
+version = "1.0.0"
+kind = "bundle_v2"
+title = "Inflated bundle"
+summary = "Declares 50 splits while containing 1 certified scenario."
+domain = "customer_support"
+modalities = ["text"]
+withheld = []
+answer_exposure = "withheld"
+
+[license]
+package = "LicenseRef-Proprietary"
+
+[bundle]
+root = "authoring"
+
+[splits]
+train = 50
+test = 0
+""",
+    )
+    _write(inflated_pkg, "authoring/contract.json", json.dumps({"agent": "demo"}))
+
+    def _one_scenario_bundle_certifier(argv: list[str]) -> int:
+        job_file = Path(argv[0])
+        job_doc = json.loads(job_file.read_text(encoding="utf-8"))
+        job_doc["scenario_count"] = 1
+        job_file.write_text(json.dumps(job_doc, indent=2) + "\n", encoding="utf-8")
+        bundle_out = Path(argv[argv.index("--bundle-output") + 1])
+        bundle_out.mkdir(parents=True, exist_ok=True)
+        _write(bundle_out, "scenarios/greeting/scenario.json", json.dumps({"name": "greeting"}))
+        (bundle_out / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps({"digest": "sha256:" + "e" * 64}), encoding="utf-8"
+        )
+        return 0
+
+    inflated_out = tmp_path / "inflated_stub_out"
+    res_stub = certify_package(
+        inflated_pkg,
+        output_dir=inflated_out,
+        bundle_certifier=_one_scenario_bundle_certifier,
+    )
+    assert res_stub.exit_code == EXIT_REJECTED
+    assert res_stub.status is CertificationStatus.REJECTED
+    assert res_stub.error_code == "splits_count_mismatch"
+    assert res_stub.sample.checked == 1
+    assert res_stub.sample.total == 1
+    assert res_stub.certificate["sample"]["checked"] == 1
+    assert res_stub.certificate["sample"]["total"] == 1
+    c7_stub = next(check for check in res_stub.checks if check.id is CheckId.C7)
+    assert c7_stub.status is CheckStatus.FAILED
+    assert c7_stub.code == "splits_count_mismatch"
+    assert not (inflated_out / "bundle").exists()
+
+    # 2. Stubbed certifier updating only job_path (fallback when bundle scenarios dir absent).
+    def _job_only_certifier(argv: list[str]) -> int:
+        job_file = Path(argv[0])
+        job_doc = json.loads(job_file.read_text(encoding="utf-8"))
+        job_doc["scenario_count"] = 1
+        job_file.write_text(json.dumps(job_doc, indent=2) + "\n", encoding="utf-8")
+        bundle_out = Path(argv[argv.index("--bundle-output") + 1])
+        bundle_out.mkdir(parents=True, exist_ok=True)
+        (bundle_out / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps({"digest": "sha256:" + "f" * 64}), encoding="utf-8"
+        )
+        return 0
+
+    res_job_fallback = certify_package(
+        inflated_pkg, bundle_certifier=_job_only_certifier
+    )
+    assert res_job_fallback.exit_code == EXIT_REJECTED
+    assert res_job_fallback.sample.checked == 1
+    assert res_job_fallback.sample.total == 1
+    c7_job = next(check for check in res_job_fallback.checks if check.id is CheckId.C7)
+    assert c7_job.status is CheckStatus.FAILED
+    assert c7_job.code == "splits_count_mismatch"
+
+    # 3. Stubbed certifier writing no scenario count at all -> rejected with count 0.
+    def _no_count_certifier(argv: list[str]) -> int:
+        bundle_out = Path(argv[argv.index("--bundle-output") + 1])
+        bundle_out.mkdir(parents=True, exist_ok=True)
+        (bundle_out / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps({"digest": "sha256:" + "1" * 64}), encoding="utf-8"
+        )
+        return 0
+
+    res_missing = certify_package(inflated_pkg, bundle_certifier=_no_count_certifier)
+    assert res_missing.exit_code == EXIT_REJECTED
+    assert res_missing.sample.checked == 0
+    assert res_missing.sample.total == 0
+    c7_missing = next(check for check in res_missing.checks if check.id is CheckId.C7)
+    assert c7_missing.status is CheckStatus.FAILED
+    assert c7_missing.code == "splits_count_mismatch"
+
+    # 4. Real local bundle_v2 (no mock certifier) with inflated train=50 and 1 scenario.
+    real_inflated = tmp_path / "real_inflated_bundle"
+    _write(
+        real_inflated,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/local-inflated-bundle"
+version = "1.0.0"
+kind = "bundle_v2"
+title = "Local inflated bundle"
+summary = "Minimal local HTTP chat agent bundle with inflated splits."
+domain = "customer_support"
+modalities = ["text"]
+withheld = ["solution/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+notice = "NOTICE"
+
+[bundle]
+root = "authoring"
+
+[splits]
+train = 50
+test = 0
+""",
+    )
+    _write(real_inflated, "NOTICE", "Copyright Acme Corp\n")
+    _write(real_inflated, "solution/notes.txt", "WITHHELD-ORACLE-NOTES-99999\n")
+    _write(
+        real_inflated,
+        "source/server.py",
+        """\
+from __future__ import annotations
+
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        body = json.dumps({"content": "Hello! I am ready to help."}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+""",
+    )
+    _write(
+        real_inflated,
+        "authoring/contract.json",
+        json.dumps(
+            {
+                "agent": "local-inflated-bundle",
+                "modality": "chat",
+                "data_store": {"kind": "in_process"},
+                "runtime": {
+                    "language": "python",
+                    "command": ["python3", "server.py"],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "fi.alk",
+                        "port": 8080,
+                        "path": "/chat",
+                        "health_path": "/health",
+                    },
+                },
+                "tools": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    check_src = "def check(world, calls):\n    return None\n"
+    _write(
+        real_inflated,
+        "authoring/sub_goals.json",
+        json.dumps(
+            {
+                "sub_goals": [
+                    {
+                        "name": "responds_cleanly",
+                        "what": "Agent handles a basic greeting.",
+                        "check": check_src,
+                        "judged": "",
+                        "output": "pass_fail",
+                        "overlay": "",
+                        "reference": "greeting",
+                        "observed": "assistant response",
+                        "verifier": "code",
+                        "comparison": "exact",
+                        "scope": "final state",
+                        "applicability": "always",
+                    }
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        real_inflated,
+        "authoring/scenarios/greeting/scenario.json",
+        json.dumps(
+            {
+                "name": "greeting",
+                "scenario_key": "greeting",
+                "instruction": "Greet the customer politely.",
+                "persona": {
+                    "name": "Sam",
+                    "initial_message": "Hello there!",
+                    "languages": ["English"],
+                },
+                "sub_goals": ["responds_cleanly"],
+                "max_turns": 3,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        real_inflated,
+        "authoring/scenarios/greeting/setup.py",
+        "def setup(world):\n    return None\n",
+    )
+    _write(
+        real_inflated,
+        "authoring/scenarios/greeting/ready.py",
+        "def ready(world):\n    return None\n",
+    )
+    _write(
+        real_inflated,
+        "authoring/scenarios/greeting/checks/responds_cleanly.py",
+        _make_check_file(check_src),
+    )
+    from fi.alk.harness.provision import source_fingerprint
+    from fi.alk.harness.source_model import SourceModel
+    from fi.alk.harness.world_ir import WorldIR
+
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(real_inflated / "source"),
+        engine="postgres",
+    )
+    world_ir = WorldIR.create(
+        source_model_fingerprint=source_model.fingerprint,
+        tables=(),
+    )
+    _write(
+        real_inflated,
+        "authoring/generic-harness/source-model.json",
+        source_model.model_dump_json(indent=2) + "\n",
+    )
+    _write(
+        real_inflated,
+        "authoring/generic-harness/world-ir.json",
+        world_ir.model_dump_json(indent=2) + "\n",
+    )
+    sqlite3.connect(real_inflated / "authoring" / "world.sqlite").close()
+
+    real_out = tmp_path / "real_inflated_out"
+    res_real = certify_package(real_inflated, output_dir=real_out)
+    assert res_real.exit_code == EXIT_REJECTED
+    assert res_real.status is CertificationStatus.REJECTED
+    assert res_real.error_code == "splits_count_mismatch"
+    assert res_real.sample.checked == 1
+    assert res_real.sample.total == 1
+    assert res_real.certificate["sample"]["checked"] == 1
+    assert res_real.certificate["sample"]["total"] == 1
+    c7_real = next(check for check in res_real.checks if check.id is CheckId.C7)
+    assert c7_real.status is CheckStatus.FAILED
+    assert c7_real.code == "splits_count_mismatch"
+    assert not (real_out / "bundle").exists()

@@ -16,7 +16,8 @@ import re
 import shutil
 import tempfile
 import zipfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
@@ -64,6 +65,7 @@ from fi.alk.harness.releases import (
 )
 from fi.alk.harness.secrets import is_hosted_or_sandbox_process
 from fi.alk.harness.suite_splits import dump_splits, read_splits
+from fi.alk.harness.world import handler_host
 from fi.alk.harness.world.snapshot import restore
 from fi.alk.splits import TEST, TRAIN
 
@@ -80,6 +82,7 @@ from .host import (
     ChildTimeoutError,
     GradingStatus,
     IsolationError,
+    IsolationMode,
     PackageChildError,
     PackageHost,
     PackageHostError,
@@ -89,6 +92,7 @@ from .host import (
     VerifierChild,
     WorldChild,
     resolve_isolation_mode,
+    strip_task_private,
 )
 from .licenses import (
     HostingPolicy,
@@ -122,6 +126,7 @@ from .views import (
     PreviewValidationError,
     PublicSuiteError,
     PublicSuiteLeakError,
+    _extract_suite_held_out_answers,
     build_python_wheel_preview,
     build_release_pair_preview,
     public_suite,
@@ -158,6 +163,7 @@ __all__ = [
     "SampleSummary",
     "certify_package",
     "sample_task_ids",
+    "scoped_handler_isolation",
     "test_package",
 ]
 
@@ -363,6 +369,20 @@ class _SealedReleaseDirs:
     public_suite_digest: str | None
     public_suite_archive: Path | None
     public_suite_archive_sha256: str | None
+
+
+@contextmanager
+def scoped_handler_isolation(mode: IsolationMode) -> Iterator[None]:
+    """Set ``ALK_HANDLER_ISOLATION`` to ``mode.value`` for the scope and restore it on exit."""
+    previous = os.environ.get("ALK_HANDLER_ISOLATION")
+    os.environ["ALK_HANDLER_ISOLATION"] = mode.value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("ALK_HANDLER_ISOLATION", None)
+        else:
+            os.environ["ALK_HANDLER_ISOLATION"] = previous
 
 
 def sample_task_ids(
@@ -1667,6 +1687,36 @@ def _run_python_wheel_checks_c2_c3(
     return outcomes, c2, c3, None, None
 
 
+def _unchanged_world_strings_for_outcome(outcome: _WheelTaskOutcome) -> set[str]:
+    data_strings = {s.strip() for s in _iter_strings(outcome.task.data) if s.strip()}
+    initial_strings = (
+        {s.strip() for s in _iter_strings(outcome.initial_state) if s.strip()}
+        if outcome.initial_state is not None
+        else set()
+    )
+    final_strings = (
+        {s.strip() for s in _iter_strings(outcome.final_state) if s.strip()}
+        if outcome.final_state is not None
+        else set()
+    )
+    ref_call_strings = {
+        s.strip() for s in outcome.reference_call_strings if s.strip()
+    }
+    return (data_strings & initial_strings & final_strings) - ref_call_strings
+
+
+def _collect_unchanged_world_strings(
+    outcomes: Sequence[_WheelTaskOutcome],
+) -> tuple[dict[str, set[str]], set[str]]:
+    per_task: dict[str, set[str]] = {}
+    combined: set[str] = set()
+    for outcome in outcomes:
+        unchanged = _unchanged_world_strings_for_outcome(outcome)
+        per_task[outcome.task.id] = unchanged
+        combined.update(unchanged)
+    return per_task, combined
+
+
 def _run_python_wheel_c5(
     staged: _StagedPackage,
     all_tasks: Sequence[Task],
@@ -1676,6 +1726,9 @@ def _run_python_wheel_c5(
     """Check C5 for ``python_wheel``: no held-out text in prompts, tool text, data, or first observations."""
     short_answers_seen: set[str] = set()
     outcome_by_id = {item.task.id: item for item in outcomes}
+    per_task_unchanged, all_unchanged_world_strings = _collect_unchanged_world_strings(
+        outcomes
+    )
 
     def _collect_answers(values: Iterable[str]) -> list[str]:
         long_answers: list[str] = []
@@ -1710,8 +1763,16 @@ def _run_python_wheel_c5(
         if task.split != TRAIN:
             held_out_private_strings.extend(strings)
 
-    all_long_private = _collect_answers(all_private_strings)
-    held_out_long_private = _collect_answers(held_out_private_strings)
+    all_long_private = [
+        candidate
+        for candidate in _collect_answers(all_private_strings)
+        if candidate not in all_unchanged_world_strings
+    ]
+    held_out_long_private = [
+        candidate
+        for candidate in _collect_answers(held_out_private_strings)
+        if candidate not in all_unchanged_world_strings
+    ]
 
     tool_scan = scan_texts_for_leaks(
         tool_texts,
@@ -1764,33 +1825,16 @@ def _run_python_wheel_c5(
     # 3. Check per-task leakage of task.private into task.data and first observations.
     for task in all_tasks:
         outcome = outcome_by_id.get(task.id)
-        data_strings = {s.strip() for s in _iter_strings(task.data) if s.strip()}
-        initial_strings = (
-            {s.strip() for s in _iter_strings(outcome.initial_state) if s.strip()}
-            if outcome is not None and outcome.initial_state is not None
-            else set()
-        )
-        final_strings = (
-            {s.strip() for s in _iter_strings(outcome.final_state) if s.strip()}
-            if outcome is not None and outcome.final_state is not None
-            else set()
-        )
-        ref_call_strings = (
-            {s.strip() for s in outcome.reference_call_strings if s.strip()}
-            if outcome is not None
-            else set()
-        )
-        unchanged_world_strings = (
-            data_strings & initial_strings & final_strings
-        ) - ref_call_strings
+        unchanged_world_strings = per_task_unchanged.get(task.id, set())
 
         # Inspect task.data for explicit answer keys or leaked private values.
         data_keyed = list(_iter_keyed_strings(task.data))
         task_private_long = _collect_answers(_iter_strings(task.private))
-        private_needles_for_data: list[str] = []
-        for candidate in task_private_long:
-            if candidate not in unchanged_world_strings:
-                private_needles_for_data.append(candidate)
+        private_needles_for_data = [
+            candidate
+            for candidate in task_private_long
+            if candidate not in unchanged_world_strings
+        ]
 
         for key_path, value in data_keyed:
             leaf_key = key_path.rsplit(".", 1)[-1].split("[", 1)[0].lower()
@@ -1811,7 +1855,7 @@ def _run_python_wheel_c5(
                     len(short_answers_seen),
                 )
 
-        if private_needles_for_data:
+        if outcome is not None and private_needles_for_data:
             data_scan = scan_texts_for_leaks(
                 {
                     f"task[{task.id}].data": json.dumps(
@@ -1835,9 +1879,12 @@ def _run_python_wheel_c5(
 
         # Inspect first observations (initial world state, persona opening, events).
         if outcome is not None and outcome.first_observation_texts:
-            obs_needles = list(
-                dict.fromkeys([*private_needles_for_data, *held_out_long_private])
-            )
+            if task.split != TRAIN:
+                obs_needles = list(private_needles_for_data)
+            else:
+                obs_needles = list(
+                    dict.fromkeys([*private_needles_for_data, *held_out_long_private])
+                )
             obs_scan = scan_texts_for_leaks(
                 outcome.first_observation_texts,
                 held_out_keys=held_out_keys if task.split == TRAIN else (),
@@ -2632,12 +2679,15 @@ def _certify_python_wheel(
         # C5: Leak check across prompts, tools, data, and first observations.
         c5, short_answers = _run_python_wheel_c5(staged, all_tasks, outcomes, world_tools)
 
+        _, all_unchanged_world_strings = _collect_unchanged_world_strings(outcomes)
         held_out_keys = [item.id for item in all_tasks if item.split != TRAIN]
         held_out_answers = [
-            text
+            cleaned
             for item in all_tasks
             if item.split != TRAIN
             for text in _iter_strings(item.private)
+            if (cleaned := text.strip())
+            and cleaned not in all_unchanged_world_strings
         ]
 
         if test_mode:
@@ -2665,12 +2715,13 @@ def _certify_python_wheel(
         }
         try:
             preview = build_python_wheel_preview(
-                all_tasks,
+                [strip_task_private(item) for item in all_tasks],
                 tools=[spec.name for spec in world_tools],
                 per_task_tools=per_task_tools,
                 modalities=manifest.modalities,
                 category=manifest.domain.value,
                 answer_exposure=manifest.answer_exposure,
+                extra_held_out_answers=held_out_answers,
                 min_answer_length=MIN_LEAK_ANSWER_LENGTH,
             )
             preview = validate_preview(
@@ -2932,6 +2983,8 @@ def _seal_release_pair_once(
                 metadata={**existing_suite_meta, **pkg_metadata},
                 postgres_dsn=postgres_dsn,
             )
+    except handler_host.HandlerHostError as exc:
+        return None, "isolation_unavailable", str(exc), EXIT_UNMEASURED
     except ReleaseError as exc:
         return None, exc.code, exc.detail, EXIT_REJECTED
     except (OSError, ValueError, ValidationError) as exc:
@@ -2962,6 +3015,8 @@ def _seal_release_pair_once(
                 postgres_dsn=postgres_dsn,
                 overwrite=True,
             )
+        except handler_host.HandlerHostError as exc:
+            return None, "isolation_unavailable", str(exc), EXIT_UNMEASURED
         except PublicSuiteLeakError as exc:
             return None, "withheld_leak", str(exc), EXIT_REJECTED
         except PublicSuiteError as exc:
@@ -3019,7 +3074,7 @@ def _certify_release_pair(
     runtime_kind = RuntimeKind.SEALED_RELEASE.value
 
     try:
-        resolve_isolation_mode(hosted=hosted, environ=environ)
+        isolation_mode = resolve_isolation_mode(hosted=hosted, environ=environ)
     except IsolationError as exc:
         return ctx.fail(
             CertificationStatus.UNMEASURED,
@@ -3029,403 +3084,489 @@ def _certify_release_pair(
         )
 
     release_root = staged.work_dir / manifest.release.root
-    sealed_first, err_code, err_detail, err_exit = _seal_release_pair_once(
-        release_root,
-        manifest=manifest,
-        package_digest=staged.package_digest,
-        target_root=scratch / "rp_seal_1",
-        postgres_dsn=postgres_dsn,
-    )
-    if sealed_first is None:
-        err_status = (
-            CertificationStatus.BAD_INPUT
-            if err_exit == EXIT_BAD_INPUT
-            else CertificationStatus.REJECTED
+    with scoped_handler_isolation(isolation_mode):
+        sealed_first, err_code, err_detail, err_exit = _seal_release_pair_once(
+            release_root,
+            manifest=manifest,
+            package_digest=staged.package_digest,
+            target_root=scratch / "rp_seal_1",
+            postgres_dsn=postgres_dsn,
         )
-        c1_check = (
-            [CheckResult(CheckId.C1, CheckStatus.FAILED, err_code, err_detail)]
-            if err_exit == EXIT_REJECTED
-            else []
-        )
-        return ctx.fail(err_status, err_exit, err_code, err_detail, checks=c1_check)
-
-    # C1: Validate sealed environment, suite, and tool schemas.
-    try:
-        env_release = load_environment_release(sealed_first.environment_dir)
-        suite_release = load_suite_release(sealed_first.suite_dir)
-        env_tools = load_tools(sealed_first.environment_dir)
-    except ReleaseError as exc:
-        c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, exc.code, exc.detail)
-        return ctx.fail(
-            CertificationStatus.REJECTED, EXIT_REJECTED, exc.code, exc.detail, checks=[c1]
-        )
-
-    c1 = CheckResult(
-        CheckId.C1,
-        CheckStatus.PASSED,
-        "",
-        f"Environment release validated ({len(env_tools)} tool(s))",
-    )
-
-    # C7: Splits disjoint and matching declared counts.
-    declared_splits = read_splits(sealed_first.suite_dir)
-    scenario_keys = sorted(entry.key for entry in suite_release.scenarios)
-    split_map: dict[str, str] = {}
-    c7_code = ""
-    c7_detail = ""
-    if declared_splits is None:
-        c7_code = "splits_missing"
-        c7_detail = f"Suite is missing {SPLITS}"
-    else:
-        split_map = {key: declared_splits[1][key] for key in scenario_keys if key in declared_splits[1]}
-        missing_splits = [key for key in scenario_keys if key not in split_map]
-        if missing_splits:
-            c7_code = "splits_incomplete"
-            c7_detail = f"Tasks missing split assignment: {', '.join(missing_splits[:5])}"
-        else:
-            train_actual = sum(1 for val in split_map.values() if val == TRAIN)
-            test_actual = sum(1 for val in split_map.values() if val != TRAIN)
-            expected_test = manifest.splits.test + (manifest.splits.validation or 0)
-            if train_actual != manifest.splits.train or test_actual != expected_test:
-                c7_code = "splits_count_mismatch"
-                c7_detail = (
-                    f"Declared splits (train={manifest.splits.train}, test={expected_test}) "
-                    f"do not match suite (train={train_actual}, test={test_actual})"
+        if sealed_first is None:
+            if err_exit == EXIT_UNMEASURED:
+                unmeasured_code = err_code or "isolation_unavailable"
+                return ctx.fail(
+                    CertificationStatus.UNMEASURED,
+                    EXIT_UNMEASURED,
+                    unmeasured_code,
+                    err_detail,
+                    checks=[
+                        CheckResult(
+                            CheckId.C1,
+                            CheckStatus.UNMEASURED,
+                            unmeasured_code,
+                            err_detail,
+                        )
+                    ],
                 )
-            elif any(
-                key in base_held_out_keys and split_name == TRAIN
-                for key, split_name in split_map.items()
-            ):
-                c7_code = "fork_split_leak"
-                c7_detail = "Base held-out task cannot move into fork train split"
+            err_status = (
+                CertificationStatus.BAD_INPUT
+                if err_exit == EXIT_BAD_INPUT
+                else CertificationStatus.REJECTED
+            )
+            c1_check = (
+                [CheckResult(CheckId.C1, CheckStatus.FAILED, err_code, err_detail)]
+                if err_exit == EXIT_REJECTED
+                else []
+            )
+            return ctx.fail(err_status, err_exit, err_code, err_detail, checks=c1_check)
 
-    c7 = (
-        CheckResult(CheckId.C7, CheckStatus.FAILED, c7_code, c7_detail)
-        if c7_code
-        else CheckResult(
-            CheckId.C7,
-            CheckStatus.PASSED,
-            "",
-            f"{len(scenario_keys)} disjoint tasks matching declared splits",
-        )
-    )
-
-    # Select sample (all up to max_sample, else deterministic sample from package digest).
-    if task_id is not None:
-        if task_id not in scenario_keys:
+        # C1: Validate sealed environment, suite, and tool schemas.
+        try:
+            env_release = load_environment_release(sealed_first.environment_dir)
+            suite_release = load_suite_release(sealed_first.suite_dir)
+            env_tools = load_tools(sealed_first.environment_dir)
+        except ReleaseError as exc:
+            c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, exc.code, exc.detail)
             return ctx.fail(
-                CertificationStatus.BAD_INPUT,
-                EXIT_BAD_INPUT,
-                "task_not_found",
-                f"Task {task_id!r} not found in suite",
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                exc.code,
+                exc.detail,
                 checks=[c1],
             )
-        sampled_keys = (task_id,)
-    elif test_mode:
-        sampled_keys = tuple(scenario_keys[:max_sample])
-    else:
-        sampled_keys = sample_task_ids(
-            scenario_keys, digest=staged.package_digest, max_sample=max_sample
-        )
 
-    sample_summary = SampleSummary(
-        checked=len(sampled_keys),
-        total=len(scenario_keys),
-        seed=staged.package_digest,
-    )
-    roster = {key: split_map.get(key, TRAIN) for key in sampled_keys}
-
-    # C2 & C3: Delegate directly to gates.gate_world with all model callers disabled.
-    try:
-        report: GateReport = gate_world(
-            sealed_first.environment_dir,
-            sealed_first.suite_dir,
-            env_release.name,
-            runs=reference_runs,
-            roster=roster,
-            customer_factory=None,
-            judge=None,
-            joint_judge=None,
-            unavailable_retries=0,
-            retry_backoff_seconds=0.0,
-        )
-    except ReleaseError as exc:
-        c2 = CheckResult(CheckId.C2, CheckStatus.FAILED, exc.code, exc.detail)
-        c3 = CheckResult(CheckId.C3, CheckStatus.FAILED, exc.code, exc.detail)
-        return ctx.fail(
-            CertificationStatus.REJECTED,
-            EXIT_REJECTED,
-            exc.code,
-            exc.detail,
-            checks=[c1, c2, c3],
-            sample=sample_summary,
-        )
-    except Exception as exc:
-        c2 = CheckResult(CheckId.C2, CheckStatus.UNMEASURED, "gate_unavailable", str(exc))
-        c3 = CheckResult(CheckId.C3, CheckStatus.UNMEASURED, "gate_unavailable", str(exc))
-        return ctx.fail(
-            CertificationStatus.UNMEASURED,
-            EXIT_UNMEASURED,
-            "gate_unavailable",
-            str(exc),
-            checks=[c1, c2, c3],
-            sample=sample_summary,
-        )
-
-    ok_tasks = [item for item in report.tasks if item.verdict == "ok"]
-    judge_only = [item for item in report.tasks if item.verdict == "not_settleable"]
-    vacuous_tasks = [
-        item
-        for item in report.tasks
-        if item.verdict in {"vacuous_untouched", "vacuous_nop", "vacuous_nop_weighted"}
-    ]
-    ref_bad_tasks = [
-        item
-        for item in report.tasks
-        if item.verdict in {"reference_fails", "flaky", "check_broken", "no_reference", "trainer_unsolvable"}
-    ]
-    unavailable_tasks = [item for item in report.tasks if item.verdict == "unavailable"]
-
-    if vacuous_tasks:
-        first_vacuous = vacuous_tasks[0]
-        c3 = CheckResult(
-            CheckId.C3,
-            CheckStatus.FAILED,
-            first_vacuous.verdict,
-            f"Baseline passed unexpectedly on {len(vacuous_tasks)} task(s) (e.g. {first_vacuous.task})",
-        )
-    elif unavailable_tasks and any(
-        item.untouched is None or item.nop is None for item in unavailable_tasks
-    ):
-        c3 = CheckResult(
-            CheckId.C3,
-            CheckStatus.UNMEASURED,
-            "baseline_unmeasured",
-            f"Baseline could not be measured on {len(unavailable_tasks)} task(s)",
-        )
-    else:
-        c3 = CheckResult(
-            CheckId.C3,
+        c1 = CheckResult(
+            CheckId.C1,
             CheckStatus.PASSED,
             "",
-            f"Untouched and nop baselines failed on {len(report.tasks)} checked task(s)",
+            f"Environment release validated ({len(env_tools)} tool(s))",
         )
 
-    if ref_bad_tasks:
-        first_bad = ref_bad_tasks[0]
-        c2 = CheckResult(
-            CheckId.C2,
-            CheckStatus.FAILED,
-            first_bad.verdict,
-            f"{first_bad.verdict} on {len(ref_bad_tasks)} task(s) (e.g. {first_bad.task})",
-            not_checked=len(judge_only),
-        )
-    elif unavailable_tasks:
-        c2 = CheckResult(
-            CheckId.C2,
-            CheckStatus.UNMEASURED,
-            "unavailable",
-            f"{len(unavailable_tasks)} task(s) could not be measured",
-            not_checked=len(judge_only),
-        )
-    elif not ok_tasks:
-        c2 = CheckResult(
-            CheckId.C2,
-            CheckStatus.UNMEASURED,
-            "no_settled_tasks",
-            f"0 settled tasks ({len(judge_only)} judge-only task(s) not checked)",
-            not_checked=len(judge_only),
-        )
-    else:
-        c2 = CheckResult(
-            CheckId.C2,
-            CheckStatus.PASSED,
-            "",
-            f"{len(ok_tasks)} settled task(s), {reference_runs} run(s) each"
-            + (
-                f" ({len(judge_only)} judge-only task(s) not checked)"
-                if judge_only
-                else ""
-            ),
-            not_checked=len(judge_only),
+        # C7: Splits disjoint and matching declared counts.
+        declared_splits = read_splits(sealed_first.suite_dir)
+        scenario_keys = sorted(entry.key for entry in suite_release.scenarios)
+        split_map: dict[str, str] = {}
+        c7_code = ""
+        c7_detail = ""
+        if declared_splits is None:
+            c7_code = "splits_missing"
+            c7_detail = f"Suite is missing {SPLITS}"
+        else:
+            split_map = {
+                key: declared_splits[1][key]
+                for key in scenario_keys
+                if key in declared_splits[1]
+            }
+            missing_splits = [key for key in scenario_keys if key not in split_map]
+            if missing_splits:
+                c7_code = "splits_incomplete"
+                c7_detail = (
+                    f"Tasks missing split assignment: {', '.join(missing_splits[:5])}"
+                )
+            else:
+                train_actual = sum(1 for val in split_map.values() if val == TRAIN)
+                test_actual = sum(1 for val in split_map.values() if val != TRAIN)
+                expected_test = manifest.splits.test + (manifest.splits.validation or 0)
+                if train_actual != manifest.splits.train or test_actual != expected_test:
+                    c7_code = "splits_count_mismatch"
+                    c7_detail = (
+                        f"Declared splits (train={manifest.splits.train}, test={expected_test}) "
+                        f"do not match suite (train={train_actual}, test={test_actual})"
+                    )
+                elif any(
+                    key in base_held_out_keys and split_name == TRAIN
+                    for key, split_name in split_map.items()
+                ):
+                    c7_code = "fork_split_leak"
+                    c7_detail = "Base held-out task cannot move into fork train split"
+
+        c7 = (
+            CheckResult(CheckId.C7, CheckStatus.FAILED, c7_code, c7_detail)
+            if c7_code
+            else CheckResult(
+                CheckId.C7,
+                CheckStatus.PASSED,
+                "",
+                f"{len(scenario_keys)} disjoint tasks matching declared splits",
+            )
         )
 
-    # C5: leaks.py token matcher over sampled scenarios + tool text + held-out answer check.
-    catalogue = load_catalogue(sealed_first.suite_dir)
-    world_root = sealed_first.environment_dir / WORLD
-    world = restore(world_root)
-    try:
-        world_state = world.state()
-    finally:
-        world.close()
-    world_index = TextIndex.from_world_state(world_state)
-    contract = AgentContract(agent=suite_release.name, modality="chat")
-    actors_path = sealed_first.suite_dir / "actors.json"
-    actors = []
-    if actors_path.is_file():
-        raw_actors = json.loads(actors_path.read_text(encoding="utf-8"))
-        if isinstance(raw_actors, Mapping) and isinstance(raw_actors.get("actors"), list):
-            actors = raw_actors["actors"]
+        # Select sample (all up to max_sample, else deterministic sample from package digest).
+        if task_id is not None:
+            if task_id not in scenario_keys:
+                return ctx.fail(
+                    CertificationStatus.BAD_INPUT,
+                    EXIT_BAD_INPUT,
+                    "task_not_found",
+                    f"Task {task_id!r} not found in suite",
+                    checks=[c1],
+                )
+            sampled_keys = (task_id,)
+        elif test_mode:
+            sampled_keys = tuple(scenario_keys[:max_sample])
+        else:
+            sampled_keys = sample_task_ids(
+                scenario_keys, digest=staged.package_digest, max_sample=max_sample
+            )
 
-    scenario_leak_hits: list[str] = []
-    entry_by_key = {entry.key: entry for entry in suite_release.scenarios}
-    for key in sampled_keys:
-        entry = entry_by_key[key]
-        scenario = read_folder(sealed_first.suite_dir, Path(entry.path).name)
-        if scenario is None:
-            continue
-        found = scan_scenario_leaks(
-            scenario,
-            catalogue,
-            contract,
-            world_state,
-            actors,
-            world_root=world_root,
-            world_index=world_index,
+        sample_summary = SampleSummary(
+            checked=len(sampled_keys),
+            total=len(scenario_keys),
+            seed=staged.package_digest,
         )
-        for leak in found:
-            scenario_leak_hits.append(f"{key}:{leak.field}->{leak.grader_field}")
+        roster = {key: split_map.get(key, TRAIN) for key in sampled_keys}
 
-    held_out_keys = [
-        key for key, split_name in split_map.items() if split_name != TRAIN
-    ]
-    held_out_answers: list[str] = []
-    short_answers_set: set[str] = set()
-    for key in held_out_keys:
-        entry = entry_by_key.get(key)
-        if entry is None:
-            continue
-        scenario = read_folder(sealed_first.suite_dir, Path(entry.path).name)
-        if scenario is None:
-            continue
-        for step in scenario.solution or ():
-            for candidate in _iter_strings(step.arguments):
-                cleaned = candidate.strip()
-                if not cleaned or cleaned.startswith("$"):
-                    continue
-                if len(cleaned) < MIN_LEAK_ANSWER_LENGTH:
-                    short_answers_set.add(cleaned)
-                else:
-                    held_out_answers.append(cleaned)
+        # C2 & C3: Delegate directly to gates.gate_world with all model callers disabled.
+        try:
+            report: GateReport = gate_world(
+                sealed_first.environment_dir,
+                sealed_first.suite_dir,
+                env_release.name,
+                runs=reference_runs,
+                roster=roster,
+                customer_factory=None,
+                judge=None,
+                joint_judge=None,
+                unavailable_retries=0,
+                retry_backoff_seconds=0.0,
+            )
+        except handler_host.HandlerHostError as exc:
+            c2 = CheckResult(
+                CheckId.C2, CheckStatus.UNMEASURED, "isolation_unavailable", str(exc)
+            )
+            c3 = CheckResult(
+                CheckId.C3, CheckStatus.UNMEASURED, "isolation_unavailable", str(exc)
+            )
+            return ctx.fail(
+                CertificationStatus.UNMEASURED,
+                EXIT_UNMEASURED,
+                "isolation_unavailable",
+                str(exc),
+                checks=[c1, c2, c3],
+                sample=sample_summary,
+            )
+        except ReleaseError as exc:
+            c2 = CheckResult(CheckId.C2, CheckStatus.FAILED, exc.code, exc.detail)
+            c3 = CheckResult(CheckId.C3, CheckStatus.FAILED, exc.code, exc.detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                exc.code,
+                exc.detail,
+                checks=[c1, c2, c3],
+                sample=sample_summary,
+            )
+        except Exception as exc:
+            c2 = CheckResult(
+                CheckId.C2, CheckStatus.UNMEASURED, "gate_unavailable", str(exc)
+            )
+            c3 = CheckResult(
+                CheckId.C3, CheckStatus.UNMEASURED, "gate_unavailable", str(exc)
+            )
+            return ctx.fail(
+                CertificationStatus.UNMEASURED,
+                EXIT_UNMEASURED,
+                "gate_unavailable",
+                str(exc),
+                checks=[c1, c2, c3],
+                sample=sample_summary,
+            )
 
-    tool_texts = {
-        f"tool:{tool.name}": f"{tool.description}\n{json.dumps(tool.parameters, sort_keys=True)}"
-        for tool in env_tools
-    }
-    tool_scan = scan_texts_for_leaks(
-        tool_texts,
-        held_out_keys=held_out_keys,
-        held_out_answers=held_out_answers,
-        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
-    )
-    short_answers = len(short_answers_set)
-
-    if scenario_leak_hits or tool_scan.hits:
-        details = scenario_leak_hits[:3] + [
-            f"{hit.location} ({hit.kind.value})" for hit in tool_scan.hits[:3]
+        ok_tasks = [item for item in report.tasks if item.verdict == "ok"]
+        judge_only = [item for item in report.tasks if item.verdict == "not_settleable"]
+        vacuous_tasks = [
+            item
+            for item in report.tasks
+            if item.verdict in {"vacuous_untouched", "vacuous_nop", "vacuous_nop_weighted"}
         ]
-        c5 = CheckResult(
-            CheckId.C5,
-            CheckStatus.FAILED,
-            "withheld_leak",
-            f"Leak detected: {'; '.join(details)}",
-            not_checked=short_answers,
-        )
-    else:
-        c5 = CheckResult(
-            CheckId.C5,
-            CheckStatus.PASSED,
-            "",
-            "No leaks detected in prompts, tool schemas, or world observations",
-            not_checked=short_answers,
+        ref_bad_tasks = [
+            item
+            for item in report.tasks
+            if item.verdict
+            in {
+                "reference_fails",
+                "flaky",
+                "check_broken",
+                "no_reference",
+                "trainer_unsolvable",
+            }
+        ]
+        unavailable_tasks = [
+            item for item in report.tasks if item.verdict == "unavailable"
+        ]
+
+        if vacuous_tasks:
+            first_vacuous = vacuous_tasks[0]
+            c3 = CheckResult(
+                CheckId.C3,
+                CheckStatus.FAILED,
+                first_vacuous.verdict,
+                f"Baseline passed unexpectedly on {len(vacuous_tasks)} task(s) (e.g. {first_vacuous.task})",
+            )
+        elif unavailable_tasks and any(
+            item.untouched is None or item.nop is None for item in unavailable_tasks
+        ):
+            c3 = CheckResult(
+                CheckId.C3,
+                CheckStatus.UNMEASURED,
+                "baseline_unmeasured",
+                f"Baseline could not be measured on {len(unavailable_tasks)} task(s)",
+            )
+        else:
+            c3 = CheckResult(
+                CheckId.C3,
+                CheckStatus.PASSED,
+                "",
+                f"Untouched and nop baselines failed on {len(report.tasks)} checked task(s)",
+            )
+
+        if ref_bad_tasks:
+            first_bad = ref_bad_tasks[0]
+            c2 = CheckResult(
+                CheckId.C2,
+                CheckStatus.FAILED,
+                first_bad.verdict,
+                f"{first_bad.verdict} on {len(ref_bad_tasks)} task(s) (e.g. {first_bad.task})",
+                not_checked=len(judge_only),
+            )
+        elif unavailable_tasks:
+            c2 = CheckResult(
+                CheckId.C2,
+                CheckStatus.UNMEASURED,
+                "unavailable",
+                f"{len(unavailable_tasks)} task(s) could not be measured",
+                not_checked=len(judge_only),
+            )
+        elif not ok_tasks:
+            c2 = CheckResult(
+                CheckId.C2,
+                CheckStatus.UNMEASURED,
+                "no_settled_tasks",
+                f"0 settled tasks ({len(judge_only)} judge-only task(s) not checked)",
+                not_checked=len(judge_only),
+            )
+        else:
+            c2 = CheckResult(
+                CheckId.C2,
+                CheckStatus.PASSED,
+                "",
+                f"{len(ok_tasks)} settled task(s), {reference_runs} run(s) each"
+                + (
+                    f" ({len(judge_only)} judge-only task(s) not checked)"
+                    if judge_only
+                    else ""
+                ),
+                not_checked=len(judge_only),
+            )
+
+        # C5: leaks.py token matcher over sampled scenarios + tool text + held-out answer check.
+        catalogue = load_catalogue(sealed_first.suite_dir)
+        world_root = sealed_first.environment_dir / WORLD
+        held_out_keys = [
+            key for key, split_name in split_map.items() if split_name != TRAIN
+        ]
+        held_out_entries = [
+            entry
+            for entry in suite_release.scenarios
+            if split_map.get(entry.key) != TRAIN
+        ]
+        try:
+            world = restore(world_root)
+            try:
+                world_state = world.state()
+            finally:
+                world.close()
+            world_index = TextIndex.from_world_state(world_state)
+            contract = AgentContract(agent=suite_release.name, modality="chat")
+            actors_path = sealed_first.suite_dir / "actors.json"
+            actors = []
+            if actors_path.is_file():
+                raw_actors = json.loads(actors_path.read_text(encoding="utf-8"))
+                if isinstance(raw_actors, Mapping) and isinstance(
+                    raw_actors.get("actors"), list
+                ):
+                    actors = raw_actors["actors"]
+
+            scenario_leak_hits: list[str] = []
+            entry_by_key = {entry.key: entry for entry in suite_release.scenarios}
+            for key in sampled_keys:
+                entry = entry_by_key[key]
+                scenario = read_folder(sealed_first.suite_dir, Path(entry.path).name)
+                if scenario is None:
+                    continue
+                found = scan_scenario_leaks(
+                    scenario,
+                    catalogue,
+                    contract,
+                    world_state,
+                    actors,
+                    world_root=world_root,
+                    world_index=world_index,
+                )
+                for leak in found:
+                    scenario_leak_hits.append(f"{key}:{leak.field}->{leak.grader_field}")
+
+            extracted_answers = _extract_suite_held_out_answers(
+                sealed_first.environment_dir,
+                sealed_first.suite_dir,
+                held_out_entries,
+            )
+        except handler_host.HandlerHostError as exc:
+            c5 = CheckResult(
+                CheckId.C5, CheckStatus.UNMEASURED, "isolation_unavailable", str(exc)
+            )
+            return ctx.fail(
+                CertificationStatus.UNMEASURED,
+                EXIT_UNMEASURED,
+                "isolation_unavailable",
+                str(exc),
+                checks=[c1, c2, c3, c5],
+                sample=sample_summary,
+            )
+
+        held_out_answers = [
+            answer
+            for answer in extracted_answers
+            if len(answer) >= MIN_LEAK_ANSWER_LENGTH
+        ]
+        short_answers = sum(
+            1
+            for answer in extracted_answers
+            if len(answer) < MIN_LEAK_ANSWER_LENGTH
         )
 
-    c4 = _check_withheld_absent(
-        staged,
-        environment_dir=sealed_first.environment_dir,
-        public_suite_dir=sealed_first.public_suite_dir,
-        held_out_keys=held_out_keys,
-        held_out_answers=held_out_answers,
-    )
-
-    if test_mode:
-        return ctx.finalize(
-            checks=(c1, c2, c3, c4, c5),
-            sample=sample_summary,
-            runtime_kind=runtime_kind,
-            short_answers=short_answers,
-            judge_only_tasks=len(judge_only),
-            preview=None,
-            sealed=None,
-        )
-
-    # C8: Build and validate allowlisted preview via views.build_release_pair_preview.
-    preview: EnvPreview | None = None
-    try:
-        preview = build_release_pair_preview(
-            sealed_first.environment_dir,
-            sealed_first.suite_dir,
-            answer_exposure=manifest.answer_exposure,
-            modalities=manifest.modalities,
+        tool_texts = {
+            f"tool:{tool.name}": f"{tool.description}\n{json.dumps(tool.parameters, sort_keys=True)}"
+            for tool in env_tools
+        }
+        tool_scan = scan_texts_for_leaks(
+            tool_texts,
+            held_out_keys=held_out_keys,
+            held_out_answers=held_out_answers,
             min_answer_length=MIN_LEAK_ANSWER_LENGTH,
         )
-        c8 = CheckResult(
-            CheckId.C8,
-            CheckStatus.PASSED,
-            "",
-            f"Allowlisted preview validated ({len(preview['tasks'])} train task card(s))",
-        )
-    except PreviewLeakError as exc:
-        c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "withheld_leak", str(exc))
-        if c5.status is CheckStatus.PASSED:
+
+        if scenario_leak_hits or tool_scan.hits:
+            details = scenario_leak_hits[:3] + [
+                f"{hit.location} ({hit.kind.value})" for hit in tool_scan.hits[:3]
+            ]
             c5 = CheckResult(
                 CheckId.C5,
                 CheckStatus.FAILED,
                 "withheld_leak",
-                str(exc),
+                f"Leak detected: {'; '.join(details)}",
                 not_checked=short_answers,
             )
-    except PreviewValidationError as exc:
-        c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "preview_invalid", str(exc))
+        else:
+            c5 = CheckResult(
+                CheckId.C5,
+                CheckStatus.PASSED,
+                "",
+                "No leaks detected in prompts, tool schemas, or world observations",
+                not_checked=short_answers,
+            )
 
-    # C6: Reseal into a second fresh directory and verify identical digests & archives.
-    sealed_second, err_code_2, err_detail_2, _ = _seal_release_pair_once(
-        release_root,
-        manifest=manifest,
-        package_digest=staged.package_digest,
-        target_root=scratch / "rp_seal_2",
-        postgres_dsn=postgres_dsn,
-    )
-    if sealed_second is None:
-        c6 = CheckResult(
-            CheckId.C6,
-            CheckStatus.FAILED,
-            err_code_2 or "reseal_failed",
-            err_detail_2 or "Second seal pass failed",
+        c4 = _check_withheld_absent(
+            staged,
+            environment_dir=sealed_first.environment_dir,
+            public_suite_dir=sealed_first.public_suite_dir,
+            held_out_keys=held_out_keys,
+            held_out_answers=held_out_answers,
         )
-    elif (
-        sealed_first.environment_digest == sealed_second.environment_digest
-        and sealed_first.environment_archive_sha256
-        == sealed_second.environment_archive_sha256
-        and sealed_first.suite_digest == sealed_second.suite_digest
-        and sealed_first.suite_archive_sha256 == sealed_second.suite_archive_sha256
-        and sealed_first.public_suite_digest == sealed_second.public_suite_digest
-        and sealed_first.public_suite_archive_sha256
-        == sealed_second.public_suite_archive_sha256
-    ):
-        c6 = CheckResult(
-            CheckId.C6,
-            CheckStatus.PASSED,
-            "",
-            "Sealing twice produced identical environment, suite, and public suite digests",
+
+        if test_mode:
+            return ctx.finalize(
+                checks=(c1, c2, c3, c4, c5),
+                sample=sample_summary,
+                runtime_kind=runtime_kind,
+                short_answers=short_answers,
+                judge_only_tasks=len(judge_only),
+                preview=None,
+                sealed=None,
+            )
+
+        # C8: Build and validate allowlisted preview via views.build_release_pair_preview.
+        preview: EnvPreview | None = None
+        try:
+            preview = build_release_pair_preview(
+                sealed_first.environment_dir,
+                sealed_first.suite_dir,
+                answer_exposure=manifest.answer_exposure,
+                modalities=manifest.modalities,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            c8 = CheckResult(
+                CheckId.C8,
+                CheckStatus.PASSED,
+                "",
+                f"Allowlisted preview validated ({len(preview['tasks'])} train task card(s))",
+            )
+        except handler_host.HandlerHostError as exc:
+            c8 = CheckResult(
+                CheckId.C8, CheckStatus.UNMEASURED, "isolation_unavailable", str(exc)
+            )
+        except PreviewLeakError as exc:
+            c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "withheld_leak", str(exc))
+            if c5.status is CheckStatus.PASSED:
+                c5 = CheckResult(
+                    CheckId.C5,
+                    CheckStatus.FAILED,
+                    "withheld_leak",
+                    str(exc),
+                    not_checked=short_answers,
+                )
+        except PreviewValidationError as exc:
+            c8 = CheckResult(
+                CheckId.C8, CheckStatus.FAILED, "preview_invalid", str(exc)
+            )
+
+        # C6: Reseal into a second fresh directory and verify identical digests & archives.
+        sealed_second, err_code_2, err_detail_2, err_exit_2 = _seal_release_pair_once(
+            release_root,
+            manifest=manifest,
+            package_digest=staged.package_digest,
+            target_root=scratch / "rp_seal_2",
+            postgres_dsn=postgres_dsn,
         )
-    else:
-        c6 = CheckResult(
-            CheckId.C6,
-            CheckStatus.FAILED,
-            "digest_changed",
-            "Sealing twice produced different release digests",
-        )
+        if sealed_second is None:
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.UNMEASURED
+                if err_exit_2 == EXIT_UNMEASURED
+                else CheckStatus.FAILED,
+                err_code_2
+                or (
+                    "isolation_unavailable"
+                    if err_exit_2 == EXIT_UNMEASURED
+                    else "reseal_failed"
+                ),
+                err_detail_2 or "Second seal pass failed",
+            )
+        elif (
+            sealed_first.environment_digest == sealed_second.environment_digest
+            and sealed_first.environment_archive_sha256
+            == sealed_second.environment_archive_sha256
+            and sealed_first.suite_digest == sealed_second.suite_digest
+            and sealed_first.suite_archive_sha256
+            == sealed_second.suite_archive_sha256
+            and sealed_first.public_suite_digest == sealed_second.public_suite_digest
+            and sealed_first.public_suite_archive_sha256
+            == sealed_second.public_suite_archive_sha256
+        ):
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.PASSED,
+                "",
+                "Sealing twice produced identical environment, suite, and public suite digests",
+            )
+        else:
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.FAILED,
+                "digest_changed",
+                "Sealing twice produced different release digests",
+            )
 
     return ctx.finalize(
         checks=(c1, c2, c3, c4, c5, c6, c7, c8),
@@ -3487,6 +3628,66 @@ def _check_bundle_v2_withheld_absent(
         "",
         f"{len(staged.selection.withheld_files)} withheld file(s) absent from sealed bundle",
     )
+
+
+def _measured_bundle_v2_scenario_count(
+    staging_bundle_out: Path,
+    job_path: Path,
+    *,
+    manifest_filename: str,
+    initial_job_bytes: bytes | None,
+) -> int | None:
+    scenarios_dir = staging_bundle_out / "scenarios"
+    if scenarios_dir.is_dir():
+        return sum(
+            1
+            for entry in scenarios_dir.iterdir()
+            if entry.is_dir() and not entry.is_symlink()
+        )
+
+    bundle_manifest_path = staging_bundle_out / manifest_filename
+    if bundle_manifest_path.is_file():
+        try:
+            raw_bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_bundle = None
+        if isinstance(raw_bundle, Mapping):
+            files = raw_bundle.get("files")
+            if isinstance(files, list):
+                scenario_folders = {
+                    parts[1]
+                    for entry in files
+                    if isinstance(entry, Mapping)
+                    and isinstance(entry.get("path"), str)
+                    and len(parts := PurePosixPath(entry["path"]).parts) >= 3
+                    and parts[0] == "scenarios"
+                    and parts[-1] == "scenario.json"
+                }
+                if scenario_folders:
+                    return len(scenario_folders)
+
+    if job_path.is_file():
+        try:
+            current_bytes = job_path.read_bytes()
+        except OSError:
+            current_bytes = None
+        if current_bytes is not None and (
+            initial_job_bytes is None or current_bytes != initial_job_bytes
+        ):
+            try:
+                job_doc = json.loads(current_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                job_doc = None
+            if isinstance(job_doc, Mapping):
+                raw_count = job_doc.get("scenario_count")
+                if (
+                    isinstance(raw_count, int)
+                    and not isinstance(raw_count, bool)
+                    and raw_count > 0
+                ):
+                    return raw_count
+
+    return None
 
 
 def _certify_bundle_v2(
@@ -3568,6 +3769,7 @@ def _certify_bundle_v2(
         existing_job = staging_authoring / "job.json"
         if not existing_job.is_file():
             existing_job = staged.work_dir / "job.json"
+        initial_job_bytes: bytes | None = None
         if existing_job.is_file():
             shutil.copyfile(existing_job, job_path)
         else:
@@ -3606,6 +3808,7 @@ def _certify_bundle_v2(
             job_path.write_text(
                 default_job.model_dump_json(indent=2) + "\n", encoding="utf-8"
             )
+            initial_job_bytes = job_path.read_bytes()
 
         argv = [
             str(job_path),
@@ -3623,8 +3826,8 @@ def _certify_bundle_v2(
             + manifest.splits.test
             + (manifest.splits.validation or 0)
         )
-        sample_summary = SampleSummary(
-            checked=total_declared,
+        pre_sample_summary = SampleSummary(
+            checked=0,
             total=total_declared,
             seed=staged.package_digest,
         )
@@ -3656,7 +3859,7 @@ def _certify_bundle_v2(
                 manifest=manifest,
                 package_digest=staged.package_digest,
                 checks=[c1],
-                sample=sample_summary,
+                sample=pre_sample_summary,
                 hosting=hosting,
                 output_dir=output_dir,
                 environ=environ,
@@ -3674,7 +3877,7 @@ def _certify_bundle_v2(
                 manifest=manifest,
                 package_digest=staged.package_digest,
                 checks=[c1],
-                sample=sample_summary,
+                sample=pre_sample_summary,
                 hosting=hosting,
                 output_dir=output_dir,
                 environ=environ,
@@ -3699,7 +3902,7 @@ def _certify_bundle_v2(
                 manifest=manifest,
                 package_digest=staged.package_digest,
                 checks=[c1],
-                sample=sample_summary,
+                sample=pre_sample_summary,
                 hosting=hosting,
                 output_dir=output_dir,
                 environ=environ,
@@ -3721,12 +3924,25 @@ def _certify_bundle_v2(
                 manifest=manifest,
                 package_digest=staged.package_digest,
                 checks=[c1],
-                sample=sample_summary,
+                sample=pre_sample_summary,
                 hosting=hosting,
                 output_dir=output_dir,
                 environ=environ,
                 write_output=not test_mode,
             )
+
+        measured_count = _measured_bundle_v2_scenario_count(
+            staging_bundle_out,
+            job_path,
+            manifest_filename=BUNDLE_V2_MANIFEST,
+            initial_job_bytes=initial_job_bytes,
+        )
+        actual_count = measured_count if measured_count is not None else 0
+        sample_summary = SampleSummary(
+            checked=actual_count,
+            total=actual_count,
+            seed=staged.package_digest,
+        )
 
         c1 = CheckResult(
             CheckId.C1,
@@ -3751,6 +3967,46 @@ def _certify_bundle_v2(
                 write_output=not test_mode,
             )
 
+        if measured_count is None or measured_count < 1:
+            c7 = CheckResult(
+                CheckId.C7,
+                CheckStatus.FAILED,
+                "splits_count_mismatch",
+                f"Could not determine certified scenario count from bundle_v2 output "
+                f"(declared splits total: {total_declared})",
+            )
+        elif measured_count != total_declared:
+            c7 = CheckResult(
+                CheckId.C7,
+                CheckStatus.FAILED,
+                "splits_count_mismatch",
+                f"Declared splits total ({total_declared}) does not match certified "
+                f"scenario count ({measured_count})",
+            )
+        else:
+            c7 = CheckResult(
+                CheckId.C7,
+                CheckStatus.PASSED,
+                "",
+                f"{measured_count} certified scenario(s) matching declared splits",
+            )
+
+        if c7.status is CheckStatus.FAILED:
+            return _error_result(
+                status=CertificationStatus.REJECTED,
+                exit_code=EXIT_REJECTED,
+                error_code=c7.code,
+                error_detail=c7.detail,
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                checks=[c1, c4, c7],
+                sample=sample_summary,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+
         bundle_digest: str | None = None
         bundle_manifest_path = staging_bundle_out / BUNDLE_V2_MANIFEST
         if bundle_manifest_path.is_file():
@@ -3768,7 +4024,7 @@ def _certify_bundle_v2(
             manifest=manifest,
             package_digest=staged.package_digest,
             status=CertificationStatus.CERTIFIED,
-            checks=[c1, c4],
+            checks=[c1, c4, c7],
             sample=sample_summary,
             releases=releases,
             runtime_kind=runtime_kind,
@@ -3791,7 +4047,7 @@ def _certify_bundle_v2(
             status=CertificationStatus.CERTIFIED,
             exit_code=EXIT_CERTIFIED,
             certificate=certificate,
-            checks=(c1, c4),
+            checks=(c1, c4, c7),
             sample=sample_summary,
             releases=releases,
             runtime_kind=runtime_kind,
