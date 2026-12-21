@@ -1075,10 +1075,48 @@ def _read_bounded_regular_file(path: Path, root_resolved: Path) -> str | None:
     return raw.decode("utf-8", errors="ignore")
 
 
-def _strip_js_comment_lines(text: str) -> str:
-    return "\n".join(
-        line for line in text.splitlines() if not line.lstrip().startswith("//")
-    )
+def _strip_js_comments(text: str) -> str:
+    """Strip ``//`` line comments and ``/* ... */`` block comments outside string literals."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    in_quote: str | None = None
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                i = i + 2 if i + 1 < n else n
+                out.append(" ")
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _scan_env_file_code_project(
@@ -1110,6 +1148,7 @@ def _detect_code_project(
     deeper: Sequence[str] = (),
     *,
     clock: Callable[[], float] = time.monotonic,
+    budget_seconds: float | None = None,
 ) -> str | None:
     """Detect an existing ``FI_PROJECT_NAME`` or ``register(project_name=...)`` value."""
     try:
@@ -1128,7 +1167,10 @@ def _detect_code_project(
         return None
 
     deeper_prefixes = tuple(f"{d.strip('/')}/" for d in deeper if d and d.strip("/"))
-    deadline = clock() + _CODE_PROJECT_DEADLINE_SECONDS
+    budget = _CODE_PROJECT_DEADLINE_SECONDS
+    if budget_seconds is not None:
+        budget = min(budget, max(0.0, budget_seconds))
+    deadline = clock() + budget
     register_hit: str | None = None
     env_default_hit: str | None = None
     scanned = 0
@@ -1182,7 +1224,7 @@ def _detect_code_project(
                 if env_p and env_default_hit is None:
                     env_default_hit = env_p
             else:
-                js_text = _strip_js_comment_lines(text)
+                js_text = _strip_js_comments(text)
                 if register_hit is None:
                     m = _JS_REGISTER_PROJECT_RE.search(js_text)
                     if m:
@@ -1483,20 +1525,25 @@ def _enrich_rows_static(
         )
         row_code_project = row.code_project
         if not row_code_project:
-            try:
-                row_code_project = _detect_code_project(
-                    scan.source,
-                    candidate.subfolder,
-                    _deeper_subfolders(
-                        candidate.subfolder, candidate.entry, all_subfolders
-                    ),
-                    clock=clock,
-                )
-            except Exception:
-                logger.warning(
-                    "agent scan: code_project detection failed", exc_info=True
-                )
-                row_code_project = None
+            remaining_code_project_budget = min(
+                row_budget, max(0.0, enrich_deadline - clock())
+            )
+            if remaining_code_project_budget > 0.0:
+                try:
+                    row_code_project = _detect_code_project(
+                        scan.source,
+                        candidate.subfolder,
+                        _deeper_subfolders(
+                            candidate.subfolder, candidate.entry, all_subfolders
+                        ),
+                        clock=clock,
+                        budget_seconds=remaining_code_project_budget,
+                    )
+                except Exception:
+                    logger.warning(
+                        "agent scan: code_project detection failed", exc_info=True
+                    )
+                    row_code_project = None
         enriched.append(
             replace(
                 row,

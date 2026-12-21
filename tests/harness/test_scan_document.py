@@ -1291,20 +1291,89 @@ def test_nested_non_root_subfolder_excludes_deeper_agent_project(
     assert _detect_code_project(tmp_path, "agents", deeper) is None
 
 
-def test_js_code_project_rejects_template_concat_and_comments(tmp_path: Path) -> None:
-    (tmp_path / "ignored.ts").write_text(
-        '// register({ projectName: "commented-out" });\n'
-        "register({ projectName: `billing-${env}` });\n"
-        'register({ projectName: "billing-" + env });\n',
-        encoding="utf-8",
-    )
-    assert _detect_code_project(tmp_path, "") is None
+@pytest.mark.parametrize(
+    ("label", "source"),
+    [
+        (
+            "template_mid_interp",
+            "register({ projectName: `support-${process.env.STAGE}-agent` });\n",
+        ),
+        (
+            "string_concat",
+            'register({ projectName: "billing-" + env });\n',
+        ),
+        (
+            "trailing_line_comment",
+            'const ok = 1; // register({ projectName: "trailing-comment" });\n',
+        ),
+        (
+            "block_and_jsdoc_comment",
+            '/**\n * register({ projectName: "jsdoc-example" })\n */\n'
+            '/* register({ projectName: "block-comment" }); */\n',
+        ),
+    ],
+)
+def test_js_code_project_rejects_template_concat_and_comments(
+    tmp_path: Path, label: str, source: str
+) -> None:
+    case_dir = tmp_path / label
+    case_dir.mkdir()
+    (case_dir / "ignored.ts").write_text(source, encoding="utf-8")
+    assert _detect_code_project(case_dir, "") is None
 
+
+def test_js_code_project_env_fallback_and_url_string_preserved(tmp_path: Path) -> None:
     (tmp_path / "fallback.js").write_text(
+        'const url = "https://example.com"; // comment\n'
         'const p = process.env.FI_PROJECT_NAME ?? "js-env-fallback";\n',
         encoding="utf-8",
     )
     assert _detect_code_project(tmp_path, "") == "js-env-fallback"
+
+
+def test_code_project_guards_value_error_enrichment_exception_and_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import agent_scan
+
+    # 1. ast.parse ValueError is caught cleanly.
+    def _raise_value_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("source code string cannot contain null bytes")
+
+    monkeypatch.setattr(agent_scan.ast, "parse", _raise_value_error)
+    assert agent_scan._scan_python_code_project("x = 1\n") == (None, None)
+    monkeypatch.undo()
+
+    # 2. Deadline clamping stops scanning before reading later files.
+    repo = tmp_path / "deadline_repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "b.py").write_text(
+        'register(project_name="after-deadline")\n', encoding="utf-8"
+    )
+    ticks = iter([0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0])
+    assert (
+        _detect_code_project(
+            repo, "", clock=lambda: next(ticks, 2.0), budget_seconds=1.0
+        )
+        is None
+    )
+
+    # 3. Unexpected exception inside _detect_code_project does not abort _enrich_rows_static.
+    def _raise_runtime(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("detector boom")
+
+    monkeypatch.setattr(agent_scan, "_detect_code_project", _raise_runtime)
+    scan = agent_scan._Scan(upload=False, source=repo, deadline=100.0)
+    enriched = _enrich_rows_static(
+        scan,
+        [_make_code_project_row(None)],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+    assert len(enriched) == 1
+    assert enriched[0].code_project is None
 
 
 def test_code_project_skips_symlinks_and_handles_null_byte_python(
