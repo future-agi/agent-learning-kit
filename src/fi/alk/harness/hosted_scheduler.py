@@ -637,6 +637,7 @@ class CallAborted(RuntimeError):
         partial: CallOutcome | None = None,
         marker: str | None = None,
         code: str = "call_failed",
+        cause: FailureCause | None = None,
         blocked_hosts: tuple[str, ...] = (),
         blocked_egress_notes: tuple[str, ...] = (),
     ) -> None:
@@ -644,6 +645,7 @@ class CallAborted(RuntimeError):
         self.partial = partial
         self.marker = marker
         self.code = code
+        self.cause = cause
         self.blocked_hosts = tuple(blocked_hosts)
         self.blocked_egress_notes = tuple(blocked_egress_notes)
 
@@ -872,6 +874,11 @@ class ResultReceipt:
                     "stage": self.failure.stage,
                     "code": self.failure.code,
                     "message": self.failure.message,
+                    **(
+                        {"cause": self.failure.cause.value}
+                        if self.failure.cause is not None
+                        else {}
+                    ),
                 }
                 if self.failure is not None
                 else None
@@ -4107,11 +4114,14 @@ class HostedScheduler:
                 # Ack-exhaustion -> `voice_dispatch_unacknowledged` (infrastructure, retried once on a
                 # fresh world like `call_failed`); everything else stays the byte-unchanged
                 # `call_failed`.
+                failure = _failure(code, str(exc), details=details)
+                if exc.cause is not None:
+                    failure = replace(failure, cause=exc.cause)
                 return self._fault(
                     scenario,
                     world_index,
                     attempt,
-                    _failure(code, str(exc), details=details),
+                    failure,
                     sub_goals=_unjudged(scenario.sub_goals),
                     call=call,
                     retry=False if code in _NOT_RUN_AGAIN else None,

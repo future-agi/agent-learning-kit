@@ -152,7 +152,7 @@ from .call_actor import (
 )
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
+from .job import ExecutionMode, FailureCause, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
 from .isolated_process import run_json_worker
 from . import user_files
 from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
@@ -293,6 +293,23 @@ _GRADEABLE_AFTER_TIMEOUT_TURNS = 4
 _SILENT_AGENT_FAILURE_CODES = frozenset(
     {"no_conversation", "conversation_silence_timeout"}
 )
+
+
+def _voice_failure_cause(
+    case: Any,
+    *,
+    turns: int,
+    marker: str | None,
+) -> FailureCause | None:
+    """Closed FailureCause when a started voice agent never answered or never spoke."""
+    code = case.failure.code if case.failure is not None else None
+    if marker == _VOICE_DISPATCH_UNACKNOWLEDGED or code == _VOICE_DISPATCH_UNACKNOWLEDGED:
+        return FailureCause.VOICE_AGENT_NEVER_ANSWERED
+    if code == "text_rehearsal_no_reply":
+        return FailureCause.VOICE_AGENT_NEVER_SPOKE
+    if turns == 0 and code in _SILENT_AGENT_FAILURE_CODES:
+        return FailureCause.VOICE_AGENT_NEVER_SPOKE
+    return None
 _CONVERSATION_STALL_FAILURE_CODES = frozenset(
     {"conversation_silence_timeout", "conversation_stalled"}
 )
@@ -7831,6 +7848,7 @@ class CallRunnerImpl:
                     _with_egress_note(case.failure.message),
                     partial=None if refused else base,
                     code=case.failure.code,
+                    cause=_voice_failure_cause(case, turns=turns, marker=marker),
                     blocked_egress_notes=detection.note_hosts,
                 )
             await record_voice_usage(
@@ -7843,6 +7861,7 @@ class CallRunnerImpl:
                 ),
                 partial=base,
                 marker=marker,
+                cause=_voice_failure_cause(case, turns=turns, marker=marker),
                 blocked_egress_notes=detection.note_hosts,
             )
 
