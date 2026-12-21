@@ -1,0 +1,874 @@
+{
+  "api_version": "1",
+  "entry_point_groups": [
+    "fi.alk.environments",
+    "fi.alk.worlds",
+    "fi.alk.verifiers",
+    "fi.alk.tools"
+  ],
+  "extension_points": [
+    "environment",
+    "loss",
+    "optimizer",
+    "generator",
+    "world",
+    "tools",
+    "tasks",
+    "events",
+    "persona",
+    "verifier"
+  ],
+  "exports": [
+    "API_VERSION",
+    "ENTRY_POINT_GROUPS",
+    "EXTENSION_POINTS",
+    "JSON",
+    "MANIFEST_FILENAME",
+    "DiscoveredExtension",
+    "Event",
+    "EventSource",
+    "Evidence",
+    "EvidenceVerifier",
+    "ExtensionError",
+    "FinishedRun",
+    "Persona",
+    "Reference",
+    "Task",
+    "TaskSource",
+    "ToolCall",
+    "ToolPack",
+    "World",
+    "discover_environments",
+    "discover_extensions",
+    "extension_admission",
+    "read_manifest_metadata",
+    "register_environment",
+    "register_events",
+    "register_extension",
+    "register_generator",
+    "register_objective",
+    "register_optimizer",
+    "register_persona",
+    "register_role",
+    "register_tasks",
+    "register_tools",
+    "register_verifier",
+    "register_world",
+    "registered",
+    "resolve",
+    "tool"
+  ],
+  "dataclasses": {
+    "DiscoveredExtension": {
+      "frozen": true,
+      "fields": [
+        {
+          "name": "group",
+          "type": "str",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "name",
+          "type": "str",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "value",
+          "type": "str",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "distribution",
+          "type": "str | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "version",
+          "type": "str | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "manifest_path",
+          "type": "Path | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "manifest",
+          "type": "Mapping[str, Any] | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        }
+      ]
+    },
+    "Event": {
+      "frozen": true,
+      "fields": [
+        {
+          "name": "after_call",
+          "type": "int",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "text",
+          "type": "str",
+          "has_default": true,
+          "default": "",
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "fault",
+          "type": "str | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "tool",
+          "type": "str | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        }
+      ]
+    },
+    "Evidence": {
+      "frozen": true,
+      "fields": [
+        {
+          "name": "passed",
+          "type": "bool | None",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "world_state",
+          "type": "Mapping[str, JSON]",
+          "has_default": false,
+          "default": null,
+          "default_factory": "dict",
+          "repr": true
+        },
+        {
+          "name": "components",
+          "type": "Mapping[str, float]",
+          "has_default": false,
+          "default": null,
+          "default_factory": "dict",
+          "repr": true
+        },
+        {
+          "name": "reason",
+          "type": "str",
+          "has_default": true,
+          "default": "",
+          "default_factory": null,
+          "repr": true
+        }
+      ]
+    },
+    "FinishedRun": {
+      "frozen": true,
+      "fields": [
+        {
+          "name": "task",
+          "type": "Task",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "state",
+          "type": "JSON",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "calls",
+          "type": "Sequence[ToolCall]",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "messages",
+          "type": "Sequence[Mapping[str, str]]",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        }
+      ]
+    },
+    "Task": {
+      "frozen": true,
+      "fields": [
+        {
+          "name": "id",
+          "type": "str",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "split",
+          "type": "Literal['train', 'validation', 'test']",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "prompt",
+          "type": "str",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "data",
+          "type": "Mapping[str, JSON]",
+          "has_default": false,
+          "default": null,
+          "default_factory": "dict",
+          "repr": true
+        },
+        {
+          "name": "private",
+          "type": "Mapping[str, JSON]",
+          "has_default": false,
+          "default": null,
+          "default_factory": "dict",
+          "repr": false
+        },
+        {
+          "name": "max_turns",
+          "type": "int",
+          "has_default": true,
+          "default": 20,
+          "default_factory": null,
+          "repr": true
+        }
+      ]
+    },
+    "ToolCall": {
+      "frozen": true,
+      "fields": [
+        {
+          "name": "name",
+          "type": "str",
+          "has_default": false,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "arguments",
+          "type": "Mapping[str, JSON]",
+          "has_default": false,
+          "default": null,
+          "default_factory": "dict",
+          "repr": true
+        },
+        {
+          "name": "result",
+          "type": "JSON",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        },
+        {
+          "name": "error",
+          "type": "str | None",
+          "has_default": true,
+          "default": null,
+          "default_factory": null,
+          "repr": true
+        }
+      ]
+    }
+  },
+  "classes": {
+    "EventSource": {
+      "methods": {
+        "events": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "task",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "Task",
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "seed",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "int",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "Sequence[Event]"
+        }
+      }
+    },
+    "EvidenceVerifier": {
+      "methods": {
+        "verify": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "run",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "FinishedRun",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "Evidence"
+        }
+      }
+    },
+    "ExtensionError": {
+      "methods": {}
+    },
+    "Persona": {
+      "methods": {
+        "close": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "None"
+        },
+        "opening": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "str"
+        },
+        "reply": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "agent_text",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "str",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "str"
+        }
+      }
+    },
+    "Reference": {
+      "methods": {
+        "solve": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "task",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "Task",
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "call",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "Callable[..., JSON]",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "None"
+        }
+      }
+    },
+    "TaskSource": {
+      "methods": {
+        "splits": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "Mapping[str, int]"
+        },
+        "task": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "split",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "str",
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "index",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "int",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "Task"
+        }
+      }
+    },
+    "ToolPack": {
+      "methods": {
+        "__init__": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "world",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "World",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "None"
+        }
+      }
+    },
+    "World": {
+      "methods": {
+        "close": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "None"
+        },
+        "reset": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "task",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "Task",
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "seed",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "int",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "None"
+        },
+        "state": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "JSON"
+        },
+        "tools": {
+          "parameters": [
+            {
+              "name": "self",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": null,
+              "has_default": false,
+              "default": null
+            },
+            {
+              "name": "task",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "annotation": "Task",
+              "has_default": false,
+              "default": null
+            }
+          ],
+          "return_annotation": "Sequence[str] | None"
+        }
+      }
+    }
+  },
+  "functions": {
+    "discover_environments": {
+      "parameters": [],
+      "return_annotation": "tuple[DiscoveredExtension, ...]"
+    },
+    "discover_extensions": {
+      "parameters": [
+        {
+          "name": "groups",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Iterable[str]",
+          "has_default": true,
+          "default": [
+            "fi.alk.environments",
+            "fi.alk.worlds",
+            "fi.alk.verifiers",
+            "fi.alk.tools"
+          ]
+        }
+      ],
+      "return_annotation": "tuple[DiscoveredExtension, ...]"
+    },
+    "extension_admission": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        },
+        {
+          "name": "context",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "read_manifest_metadata": {
+      "parameters": [
+        {
+          "name": "distribution",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Distribution",
+          "has_default": false,
+          "default": null
+        },
+        {
+          "name": "module_path",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "str | None",
+          "has_default": true,
+          "default": null
+        }
+      ],
+      "return_annotation": "tuple[Path | None, dict[str, Any] | None]"
+    },
+    "register_environment": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_events": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_extension": {
+      "parameters": [
+        {
+          "name": "point",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "str",
+          "has_default": false,
+          "default": null
+        },
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_generator": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_objective": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_optimizer": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_persona": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_role": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_tasks": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_tools": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_verifier": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "register_world": {
+      "parameters": [
+        {
+          "name": "record",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "Mapping[str, Any]",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "dict"
+    },
+    "registered": {
+      "parameters": [
+        {
+          "name": "point",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "str",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "tuple[str, ...]"
+    },
+    "resolve": {
+      "parameters": [
+        {
+          "name": "point",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "str",
+          "has_default": false,
+          "default": null
+        },
+        {
+          "name": "token",
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "annotation": "str",
+          "has_default": false,
+          "default": null
+        }
+      ],
+      "return_annotation": "Optional[dict]"
+    },
+    "tool": {
+      "parameters": [
+        {
+          "name": "func",
+          "kind": "POSITIONAL_ONLY",
+          "annotation": "Callable[..., Any] | None",
+          "has_default": true,
+          "default": null
+        },
+        {
+          "name": "writes",
+          "kind": "KEYWORD_ONLY",
+          "annotation": "bool",
+          "has_default": true,
+          "default": false
+        },
+        {
+          "name": "name",
+          "kind": "KEYWORD_ONLY",
+          "annotation": "str | None",
+          "has_default": true,
+          "default": null
+        },
+        {
+          "name": "description",
+          "kind": "KEYWORD_ONLY",
+          "annotation": "str | None",
+          "has_default": true,
+          "default": null
+        }
+      ],
+      "return_annotation": "Callable[..., Any]"
+    }
+  }
+}
