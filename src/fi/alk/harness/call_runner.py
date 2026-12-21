@@ -4551,11 +4551,7 @@ def _observed_by_crewai(written: list[Call]) -> bool:
 
 
 def _lends_beside_observer(span: Call) -> bool:
-    return (
-        span.trace_mark == CREWAI_SCOPE
-        and type(span.trace_mark) is not _Nested
-        and not span.handoff
-    )
+    return span.trace_mark == CREWAI_SCOPE and not span.handoff
 
 
 def _unlisted(calls: list[Call], written: list[Call]) -> list[Call]:

@@ -5139,13 +5139,12 @@ def test_what_ran_in_a_crewai_span_that_is_no_line_sits_in_the_line_of_the_call(
     assert ask["scope"] == "traceai_crewai" and opened["delegated_to"] == ask["delegated_to"] == "Billing"
 
 
-def test_a_call_of_another_framework_s_agent_with_a_crewai_tool_inside_it_is_kept(tmp_path: Path) -> None:
+def test_a_call_of_another_framework_s_agent_with_a_crewai_tool_inside_it_reads_as_before(tmp_path: Path) -> None:
     spans = _IN_ANOTHER + 'with outer():\n    with tool("look_up", "x", order_id="A-1"): pass\n'
     runtime = _beside(tmp_path, spans, [_observed("check", "ok", {"n": 1})])
 
-    # A nested CrewAI tool span inside another framework's span of the same tool with no observer
-    # line pairing is retained rather than dropped.
-    assert sorted(call.name for call in _graded(runtime)) == ["check", "look_up"]
+    # As before this change: beside the observer CrewAI's line of that call lends and adds nothing.
+    assert sorted(call.name for call in _graded(runtime)) == ["check"]
 
 
 def _add(runtime: EnvironmentRuntime, *lines: dict) -> EnvironmentRuntime:
