@@ -1300,6 +1300,7 @@ class _Owned:
     fallback_tools: tuple[str, ...] = ()
     js_paths: tuple[str, ...] = ()
     soft_keys: dict[str, tuple[str, int]] = field(default_factory=dict)
+    has_clients: bool = False
     env_names_truncated: bool = False
 
 
@@ -6937,6 +6938,7 @@ class _Walk:
         js_paths = list(owned.js_paths)
         keys = dict(owned.keys)
         soft = dict(owned.soft_keys)
+        has_clients = owned.has_clients
         reads = dict(owned.reads)
         facts = self.facts.get(agent.entry)
         shadowed_openai = facts is not None and self._shadows_openai(agent.entry, facts)
@@ -6963,6 +6965,8 @@ class _Walk:
                 has_explicit_tools = True
             for key in _file_keys(facts, shadowed_openai=shadowed_openai):
                 keys.setdefault(key, (agent.entry, facts.key_line))
+            if facts.clients:
+                has_clients = True
             for key in _framework_default_keys(facts, shadowed_openai=shadowed_openai):
                 soft.setdefault(key, (agent.entry, facts.key_line))
         config_deps: list[str] = []
@@ -6988,6 +6992,8 @@ class _Walk:
                     dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
                 ):
                     keys.setdefault(key, (dep, dep_facts.key_line))
+                if dep_facts.clients:
+                    has_clients = True
                 for key in _framework_default_keys(
                     dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
                 ):
@@ -7049,7 +7055,13 @@ class _Walk:
             partial=False,
             env_names=env_names,
             env_names_truncated=env_truncated,
-            env_reads=_row_env_reads(env_names, reads, keys, templates, soft),
+            env_reads=_row_env_reads(
+                env_names,
+                reads,
+                keys if has_clients else {**soft, **keys},
+                templates,
+                soft if has_clients else None,
+            ),
             providers=tuple(sorted(provider_set)),
             tools=tools,
             prompt_files=_prompt_count(self.prompt_paths, subfolder),
@@ -7116,6 +7128,7 @@ class _Walk:
         js_paths: list[str] = []
         keys: dict[str, tuple[str, int]] = {}
         soft: dict[str, tuple[str, int]] = {}
+        has_clients = False
         reads: dict[str, tuple[EnvKind, str, int]] = {}
         at = start
         checked = 0
@@ -7147,6 +7160,8 @@ class _Walk:
                         facts, shadowed_openai=self._shadows_openai(path, facts)
                     ):
                         keys.setdefault(key, (path, facts.key_line))
+                    if facts.clients:
+                        has_clients = True
                     for key in _framework_default_keys(
                         facts, shadowed_openai=self._shadows_openai(path, facts)
                     ):
@@ -7162,6 +7177,7 @@ class _Walk:
             js_paths=tuple(js_paths),
             env_names_truncated=env_truncated,
             soft_keys=soft,
+            has_clients=has_clients,
         )
         self._owned_by[cache_key] = owned
         return owned
@@ -8184,6 +8200,7 @@ def describe_entry(
     reads: dict[str, tuple[EnvKind, str, int]] = {}
     keys: dict[str, tuple[str, int]] = {}
     soft: dict[str, tuple[str, int]] = {}
+    has_clients = False
     js_paths: list[str] = []
     explicit_tools: set[str] = set()
     fallback_tools: set[str] = set()
@@ -8206,6 +8223,8 @@ def describe_entry(
         shadowed = reading.shadows_openai(path, found)
         for key in _file_keys(found, shadowed_openai=shadowed):
             keys.setdefault(key, (path, found.key_line))
+        if found.clients:
+            has_clients = True
         for key in _framework_default_keys(found, shadowed_openai=shadowed):
             soft.setdefault(key, (path, found.key_line))
 
@@ -8271,7 +8290,13 @@ def describe_entry(
         partial=partial,
         env_names=env_names,
         env_names_truncated=env_truncated,
-        env_reads=_row_env_reads(env_names, reads, keys, reading.templates, soft),
+        env_reads=_row_env_reads(
+            env_names,
+            reads,
+            keys if has_clients else {**soft, **keys},
+            reading.templates,
+            soft if has_clients else None,
+        ),
         tools=tools,
         prompt_files=reading.prompt_files,
         evidence=_evidence(
