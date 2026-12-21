@@ -3048,43 +3048,128 @@ def test_workspace_pack_enforces_archive_size_cap(tmp_path, monkeypatch):
         _pack_to_file(tmp_path)
 
 
-def test_checkpoint_streams_from_spooled_file_on_requests_transport(tmp_path):
-    """RequestsTransport receives a chunk iterator and explicit Content-Length rather than
-    materializing an extra full-archive bytes copy."""
-    from collections.abc import Iterator
+@pytest.mark.parametrize(
+    ("spool_limit", "expect_rolled"),
+    [(8 * 1024 * 1024, False), (32, True)],
+    ids=["in-memory", "rolled-to-disk"],
+)
+def test_checkpoint_streams_from_spooled_file_on_requests_transport(
+    tmp_path, monkeypatch, spool_limit, expect_rolled
+):
+    """RequestsTransport streams the seeked SpooledTemporaryFile through real requests preparation,
+    emitting a fixed Content-Length and NEVER Transfer-Encoding: chunked (RFC 9112 §6.1), avoiding
+    spurious disk rollover for in-memory spools, and rewinding cleanly across retry attempts."""
+    import hashlib
+    import io
 
+    import requests
+    from requests.adapters import BaseAdapter
+
+    from fi.alk.harness import hosted_conversation
     from fi.alk.harness.outbound import RequestsTransport
 
-    (tmp_path / "contract.json").write_text('{"ok": true}', encoding="utf-8")
+    monkeypatch.setattr(hosted_conversation, "_CHECKPOINT_SPOOL_BYTES", spool_limit)
+    (tmp_path / "contract.json").write_text('{"ok": true, "pad": "' + ("x" * 256) + '"}', encoding="utf-8")
     seen: list[dict[str, object]] = []
 
-    class FakeSession:
-        def request(self, method, url, *, headers=None, json=None, data=None, timeout=None):
-            assert isinstance(data, Iterator) and not isinstance(data, (bytes, bytearray))
-            chunks = list(data)
-            body = b"".join(chunks)
-            seen.append({"method": method, "headers": dict(headers or {}), "body": body})
+    class CaptureAdapter(BaseAdapter):
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            assert hasattr(request.body, "read") and hasattr(request.body, "seek")
+            assert not isinstance(request.body, (bytes, bytearray))
+            assert request.body._stream._rolled is expect_rolled
+            body = request.body.read()
+            seen.append(
+                {
+                    "method": request.method,
+                    "headers": {k.lower(): v for k, v in request.headers.items()},
+                    "body": body,
+                }
+            )
+            resp = requests.Response()
+            resp.url = request.url or ""
+            resp.request = request
+            if len(seen) == 1:
+                resp.status_code = 503
+                resp.raw = io.BytesIO(b'{"error": "retry"}')
+            else:
+                resp.status_code = 200
+                resp.raw = io.BytesIO(b'{"stored": true}')
+            return resp
 
-            class Resp:
-                status_code = 200
-                content = b'{"stored": true}'
-                headers = {}
+        def close(self):
+            pass
 
-                def json(self):
-                    return {"stored": True}
-
-            return Resp()
-
-    transport = RequestsTransport(session=FakeSession())  # type: ignore[arg-type]
+    session = requests.Session()
+    session.mount("https://", CaptureAdapter())
+    transport = RequestsTransport(session=session)
     client = ConversationClient(_capabilities(), transport=transport)
+    # Avoid real backoff sleep on the simulated 503 retry.
+    monkeypatch.setattr(hosted_conversation, "_INITIAL_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setattr(hosted_conversation, "_MAX_BACKOFF_SECONDS", 0.0)
+
     result = asyncio.run(client.checkpoint(tmp_path))
 
     assert result == {"stored": True}
-    assert len(seen) == 1
-    assert seen[0]["method"] == "PUT"
-    headers = seen[0]["headers"]
-    assert headers["Content-Length"] == headers["X-Workspace-Size"]
-    assert int(headers["Content-Length"]) == len(seen[0]["body"])
+    assert len(seen) == 2
+    for attempt in seen:
+        assert attempt["method"] == "PUT"
+        headers = attempt["headers"]
+        body = attempt["body"]
+        assert "transfer-encoding" not in headers
+        assert headers["content-length"] == headers["x-workspace-size"]
+        assert int(headers["content-length"]) == len(body)
+        assert headers["x-workspace-digest"] == "sha256:" + hashlib.sha256(body).hexdigest()
+    assert seen[0]["body"] == seen[1]["body"]
+
+
+def test_requests_transport_strips_content_length_for_streaming_iterable_body():
+    """Defense-in-depth: RequestsTransport never emits both Content-Length and Transfer-Encoding
+    when given a generator or custom non-file-like iterable body."""
+    import io
+
+    import requests
+    from requests.adapters import BaseAdapter
+
+    from fi.alk.harness.outbound import RequestsTransport
+
+    captured: list[dict[str, str]] = []
+
+    class CaptureAdapter(BaseAdapter):
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            captured.append({k.lower(): v for k, v in request.headers.items()})
+            if request.body is not None:
+                list(request.body)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp.raw = io.BytesIO(b'{"ok": true}')
+            return resp
+
+        def close(self):
+            pass
+
+    def chunks():
+        yield b"abc"
+        yield b"def"
+
+    class IterableChunks:
+        def __iter__(self):
+            return iter((b"abc", b"def"))
+
+    session = requests.Session()
+    session.mount("https://", CaptureAdapter())
+    transport = RequestsTransport(session=session)
+    for body in (chunks(), IterableChunks()):
+        res = transport.request(
+            "PUT",
+            "https://example.test/upload/",
+            headers={"Content-Length": "6", "Content-Type": "application/octet-stream"},
+            data=body,
+        )
+        assert res.status_code == 200
+    assert len(captured) == 2
+    for hdrs in captured:
+        assert hdrs.get("transfer-encoding") == "chunked"
+        assert "content-length" not in hdrs
 
 
 def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path, monkeypatch):
