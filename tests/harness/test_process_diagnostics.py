@@ -1340,3 +1340,113 @@ def test_a_long_chain_of_tracebacks_is_split_in_linear_work():
 
     assert len(_records(lines)) == 1
     assert calls < 5 * len(lines)
+
+
+def test_large_committed_claude_skills_docs_and_symlinks_do_not_withhold_evidence(
+    tmp_path: Path,
+) -> None:
+    """Committed `.claude/skills/` docs (including symlinked `.agents/skills/` trees) are public
+    repo docs and must not trip the secret-mask byte cap, while real secrets remain masked."""
+    source = _source(
+        tmp_path,
+        {
+            ".env": "API_KEY=canary-claude-skills-0301\n",
+            "examples/demo/.claude/skills/reskin/templates.md": "# Template\n" + ("x" * 95_000),
+            "examples/demo/.claude/docs/architecture.md": "# Arch\n" + ("y" * 70_000),
+            ".agents/skills/ui-ux/data/styles.csv": "name,value\n" + ("row,val\n" * 15_000),
+        },
+    )
+    (source / ".claude" / "skills").mkdir(parents=True)
+    os.symlink(
+        source / ".agents" / "skills" / "ui-ux",
+        source / ".claude" / "skills" / "ui-ux",
+    )
+
+    masks = source_secret_masks(source)
+    assert "canary-claude-skills-0301" in masks
+
+
+def test_claude_settings_and_secret_files_inside_claude_skills_still_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """`.claude/settings.json`, secret-named files inside `.claude/skills/`, and symlinks from
+    `.claude/skills/` to secret paths must still be masked and fail closed when oversized."""
+    for name in ("case1", "case2", "case3", "case4"):
+        (tmp_path / name).mkdir()
+    s1 = _source(
+        tmp_path / "case1",
+        {
+            ".claude/settings.json": '{"token": "canary-claude-settings-0302"}',
+            ".claude/skills/demo/.env": "SECRET_KEY=canary-claude-nested-env-0303\n",
+        },
+    )
+    masks = source_secret_masks(s1)
+    assert "canary-claude-settings-0302" in masks
+    assert "canary-claude-nested-env-0303" in masks
+
+    s2 = _source(
+        tmp_path / "case2",
+        {".claude/settings.json": '{"pad": "' + ("z" * 70_000) + '"}'},
+    )
+    with pytest.raises(OSError):
+        source_secret_masks(s2)
+
+    s3 = _source(
+        tmp_path / "case3",
+        {".claude/skills/demo/.env": "SECRET_KEY=" + ("a" * 70_000) + "\n"},
+    )
+    with pytest.raises(OSError):
+        source_secret_masks(s3)
+
+    s4 = _source(
+        tmp_path / "case4",
+        {".aws/credentials": "aws_secret_access_key=canary-aws-link-0304\n"},
+    )
+    (s4 / ".claude" / "skills").mkdir(parents=True)
+    os.symlink(s4 / ".aws" / "credentials", s4 / ".claude" / "skills" / "readme.md")
+    assert "canary-aws-link-0304" in source_secret_masks(s4)
+
+    # Secrets embedded inside a large `.claude/skills/` doc are still extracted and masked.
+    (tmp_path / "case5").mkdir()
+    s5 = _source(
+        tmp_path / "case5",
+        {
+            ".claude/skills/README.md": (
+                "# Docs\n"
+                + ("plain documentation line\n" * 4000)
+                + "API_TOKEN=canary-doc-secret-0305\n"
+                + "- API_KEY=canary-md-list-secret-0308\n"
+                + "> - API_KEY=canary-nested-md-0309\n"
+                + "- API_KEY: `canary-backtick-0310`\n"
+                + "- API_KEY: `canary-comment-secret-0312` # production key\n"
+                + '{"API_KEY": "canary-json-doc-secret-0313"}\n'
+                + '{"API_KEY": "canary\'s-quote-secret-0314"}\n'
+                + '{"API_KEY": "canary\\"escaped-secret-0315"}\n'
+                + "Authorization: Bearer canary-bearer-token-0306\n"
+                + "Webhook: https://hooks.slack.com/services/T12345678/B12345678/SecretHook0307\n"
+            )
+        },
+    )
+    s5_masks = source_secret_masks(s5)
+    assert "canary-doc-secret-0305" in s5_masks
+    assert "canary-md-list-secret-0308" in s5_masks
+    assert "canary-nested-md-0309" in s5_masks
+    assert "canary-backtick-0310" in s5_masks
+    assert "canary-comment-secret-0312" in s5_masks
+    assert "canary-json-doc-secret-0313" in s5_masks
+    assert "canary's-quote-secret-0314" in s5_masks
+    assert 'canary"escaped-secret-0315' in s5_masks
+    assert "canary-bearer-token-0306" in s5_masks
+    assert "services/T12345678/B12345678/SecretHook0307" in s5_masks
+
+    # A large `.claude/skills/` file containing a PEM private key still fails closed.
+    (tmp_path / "case6").mkdir()
+    s6 = _source(
+        tmp_path / "case6",
+        {
+            ".claude/skills/leak.md": ("x" * 70_000)
+            + "\n-----BEGIN PRIVATE KEY-----\nCANARY\n-----END PRIVATE KEY-----\n"
+        },
+    )
+    with pytest.raises(OSError):
+        source_secret_masks(s6)
