@@ -138,3 +138,16 @@ def test_an_answer_with_no_choices_fails_at_once(
 
     assert judge.judge_reachable(timeout=1) == "failed"
     assert len(_asked(sent)) == 1
+
+
+def test_default_reachability_check_uses_60s_timeout_for_three_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert judge._REACHABLE_TIMEOUT_SECONDS == 60
+    assert judge._REACHABLE_ATTEMPTS == 3
+
+    sent = _gateway(monkeypatch, [requests.ReadTimeout("slow")] * 3)
+
+    assert judge.judge_reachable() == "failed"
+    assert _asked(sent) == [60, 60, 60]
+    assert len(_pauses(sent)) == 2
