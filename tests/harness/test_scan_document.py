@@ -1323,12 +1323,95 @@ def test_js_code_project_rejects_template_concat_and_comments(
 
 
 def test_js_code_project_env_fallback_and_url_string_preserved(tmp_path: Path) -> None:
-    (tmp_path / "fallback.js").write_text(
+    env_dir = tmp_path / "env_fallback"
+    env_dir.mkdir()
+    (env_dir / "fallback.js").write_text(
         'const url = "https://example.com"; // comment\n'
         'const p = process.env.FI_PROJECT_NAME ?? "js-env-fallback";\n',
         encoding="utf-8",
     )
-    assert _detect_code_project(tmp_path, "") == "js-env-fallback"
+    assert _detect_code_project(env_dir, "") == "js-env-fallback"
+
+    # // and /* inside string literals on the same line BEFORE projectName must stay intact.
+    dq_dir = tmp_path / "dq_url_block_marker"
+    dq_dir.mkdir()
+    (dq_dir / "agent.ts").write_text(
+        'register({ endpoint: "https://x/*", projectName: "p" });\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(dq_dir, "") == "p"
+
+    sq_dir = tmp_path / "sq_url_line_marker"
+    sq_dir.mkdir()
+    (sq_dir / "agent.ts").write_text(
+        "register({ endpoint: 'https://x//y', projectName: 'p2' });\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(sq_dir, "") == "p2"
+
+
+def test_enrich_rows_static_clamps_and_skips_code_project_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import agent_scan, static_tools_prompts
+
+    # 1. Advancing clock inside row enrichment clamps budget_seconds to
+    #    min(row_budget, enrich_deadline - clock()).
+    now = [0.0]
+    recorded: list[float | None] = []
+
+    def _advancing_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        now[0] += 2.2
+        return ([], [])
+
+    def _stub_detect(*_args: Any, **kwargs: Any) -> str | None:
+        recorded.append(kwargs.get("budget_seconds"))
+        return "clamped-proj"
+
+    monkeypatch.setattr(
+        static_tools_prompts, "extract_tools_and_prompts", _advancing_extract
+    )
+    monkeypatch.setattr(agent_scan, "_detect_code_project", _stub_detect)
+
+    # remaining = 5.0 - 0.0 = 5.0 -> total_budget = 3.0 -> enrich_deadline = 3.0.
+    # With 2 rows, row_budget = 1.5; after now advances to 2.2, remaining = 0.8 <= row_budget.
+    scan = agent_scan._Scan(upload=False, source=tmp_path, deadline=5.0)
+    row1 = _make_code_project_row(None)
+    row2 = replace(row1, candidate=replace(row1.candidate, entry="agent2.py"))
+    enriched = _enrich_rows_static(
+        scan,
+        [row1, row2],
+        orig_subfolders={"agent.py": "", "agent2.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: now[0],
+    )
+    assert len(recorded) == 1
+    assert recorded[0] is not None
+    assert recorded[0] <= 1.5
+    assert recorded[0] == pytest.approx(0.8)
+    assert enriched[0].code_project == "clamped-proj"
+
+    # 2. When enrichment budget is already exhausted (remaining <= 0.0),
+    #    _detect_code_project is not called at all.
+    now[0] = 0.0
+    recorded.clear()
+
+    def _exhausting_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        now[0] += 3.5
+        return ([], [])
+
+    monkeypatch.setattr(
+        static_tools_prompts, "extract_tools_and_prompts", _exhausting_extract
+    )
+    enriched_exhausted = _enrich_rows_static(
+        scan,
+        [_make_code_project_row(None)],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: now[0],
+    )
+    assert recorded == []
+    assert enriched_exhausted[0].code_project is None
 
 
 def test_code_project_guards_value_error_enrichment_exception_and_deadline(

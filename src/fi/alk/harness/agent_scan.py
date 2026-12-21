@@ -1089,7 +1089,7 @@ def _strip_js_comments(text: str) -> str:
                 out.append(text[i + 1])
                 i += 2
                 continue
-            if ch == in_quote:
+            if ch == in_quote or (ch == "\n" and in_quote in ("'", '"')):
                 in_quote = None
             i += 1
             continue
@@ -1223,7 +1223,7 @@ def _detect_code_project(
                     register_hit = reg_p
                 if env_p and env_default_hit is None:
                     env_default_hit = env_p
-            else:
+            elif "projectName" in text or "FI_PROJECT_NAME" in text:
                 js_text = _strip_js_comments(text)
                 if register_hit is None:
                     m = _JS_REGISTER_PROJECT_RE.search(js_text)
@@ -1539,6 +1539,8 @@ def _enrich_rows_static(
                         clock=clock,
                         budget_seconds=remaining_code_project_budget,
                     )
+                except MemoryError:
+                    raise
                 except Exception:
                     logger.warning(
                         "agent scan: code_project detection failed", exc_info=True
