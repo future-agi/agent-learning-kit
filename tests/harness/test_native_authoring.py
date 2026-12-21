@@ -499,8 +499,11 @@ def test_mountable_source_ignores_vcs_and_caches_per_proof_world(
             assert len(calls) == 1
             staged, _ = calls[0]
             assert staged is not None
-            for ignored in (".git", "node_modules", ".venv", "__pycache__"):
+            for ignored in (".git", "node_modules", ".venv"):
                 assert not (staged / ignored).exists()
+            # Python creates staged/__pycache__ when importing agent_tools during world.call;
+            # confirm the source tree's __pycache__/skip.txt was not copied.
+            assert not (staged / "__pycache__" / "skip.txt").exists()
         finally:
             world.close()
     assert not staged.exists()
