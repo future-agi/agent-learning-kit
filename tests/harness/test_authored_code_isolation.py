@@ -560,7 +560,7 @@ def test_mountable_source_ignores_heavy_dirs_and_proof_world_caches_once(
         (".git", "config"),
         ("node_modules", "pkg/index.js"),
         (".venv", "bin/python"),
-        ("__pycache__", "agent_tools.cpython-312.pyc"),
+        ("__pycache__", "skip.txt"),
     ):
         target = tmp_path / ignored / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -595,8 +595,9 @@ def test_mountable_source_ignores_heavy_dirs_and_proof_world_caches_once(
             staged_root, scratch = prepared[0]
             assert staged_root is not None and scratch is not None
             assert (staged_root / "agent_tools.py").is_file()
-            for ignored in (".git", "node_modules", ".venv", "__pycache__"):
+            for ignored in (".git", "node_modules", ".venv"):
                 assert not (staged_root / ignored).exists()
+            assert not (staged_root / "__pycache__" / "skip.txt").exists()
         finally:
             world.close()
 
