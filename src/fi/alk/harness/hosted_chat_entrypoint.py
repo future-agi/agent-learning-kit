@@ -276,6 +276,7 @@ _JOURNAL = ".futureagi-conversation.json"
 # checkpoint, so a restart after a failed delivery replays the same ending.
 _TURN_ENDINGS = ".futureagi-turn-endings.json"
 _TURN_SPEND = ".futureagi-turn-spend.json"
+_PENDING_CONTINUATION = ".futureagi-pending-continuation.json"
 _ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
@@ -3093,6 +3094,7 @@ class HostedChatRuntime:
         activity_task = asyncio.create_task(self._pump_authoring_activity())
         poll_backoff = _CommandPollBackoff()
         try:
+            await self._replay_pending_continuation()
             while not self.stopping.is_set():
                 commands = await self.client.commands()
                 pending = [
@@ -3169,12 +3171,70 @@ class HostedChatRuntime:
             "The build's conversation lease expired, so it could no longer report to the platform",
         )
 
+    def _read_pending_continuation(self) -> str | None:
+        path = self.workspace / _PENDING_CONTINUATION
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        message_id = data.get("message_id")
+        return message_id if isinstance(message_id, str) and message_id else None
+
+    def _clear_pending_continuation(self) -> bool:
+        path = self.workspace / _PENDING_CONTINUATION
+        if not path.is_file():
+            return False
+        path.unlink(missing_ok=True)
+        return True
+
+    async def _replay_pending_continuation(self) -> bool:
+        """Replay a stored ending from an automatic continuation whose completion event was lost."""
+        message_id = self._read_pending_continuation()
+        if not message_id:
+            return False
+        journal = self._read_journal()
+        state = str(journal.get(message_id) or "")
+        ending = self._read_turn_endings().get(message_id)
+        if state in {"completed", "ended"} or ending is not None:
+            await self._handle(
+                {
+                    "sequence": self.client.command_watermark,
+                    "message_id": message_id,
+                    "kind": "continue",
+                    "payload": {"content": ""},
+                }
+            )
+            self._clear_pending_continuation()
+            await self._checkpoint()
+            return True
+        self._clear_pending_continuation()
+        return False
+
+    async def _run_continuation(self, said: str) -> None:
+        message_id = str(uuid.uuid4())
+        self._write_dotfile(_PENDING_CONTINUATION, {"message_id": message_id})
+        await self._handle(
+            {
+                "sequence": self.client.command_watermark,
+                "message_id": message_id,
+                "kind": "continue",
+                "payload": {"content": said},
+            }
+        )
+        self._clear_pending_continuation()
+
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
         finish_build: when it has saved something that opens more tools, it is reopened with
         them and resumes; otherwise it is told the build is not finished. Waits on the person
         while a question is open, backs off on failed turns, and stops with a build failure
         if turns keep failing or three turns make no progress."""
+        if await self._replay_pending_continuation():
+            return True
         if self._build_is_over():
             return False
         if self._adapting():
@@ -3301,14 +3361,7 @@ class HostedChatRuntime:
                     if asked
                     else "[The build is not finished. Carry on, and call finish_build when it is.]"
                 )
-        await self._handle(
-            {
-                "sequence": self.client.command_watermark,
-                "message_id": str(uuid.uuid4()),
-                "kind": "continue",
-                "payload": {"content": said},
-            }
-        )
+        await self._run_continuation(said)
         return True
 
     async def _fail_on_seal_timeout(
@@ -3385,14 +3438,7 @@ class HostedChatRuntime:
             if tools.reopen:
                 await self.conversation.close()
                 said += " You were reopened with the tools for the current stage. Carry on."
-        await self._handle(
-            {
-                "sequence": self.client.command_watermark,
-                "message_id": str(uuid.uuid4()),
-                "kind": "continue",
-                "payload": {"content": said},
-            }
-        )
+        await self._run_continuation(said)
         return True
 
     async def _resume_question(self) -> str:
@@ -4139,6 +4185,8 @@ class HostedChatRuntime:
         await queue.put(None)
         await pump
         if interrupted_by is not None:
+            ending = self._end_turn(message_id, "interrupted")
+            self._journal_unsuccessful(journal, message_id)
             if emitted_text:
                 await self.client.emit(
                     "assistant_message",
@@ -4163,8 +4211,6 @@ class HostedChatRuntime:
                     ),
                 },
             )
-            ending = self._end_turn(message_id, "interrupted")
-            self._journal_unsuccessful(journal, message_id)
             checkpoint = await self._checkpoint()
             await self.client.emit(
                 "checkpoint_committed",
@@ -4337,6 +4383,8 @@ class HostedChatRuntime:
             from .adaptation.errors import turn_failure_code
 
             self.workbench.fail(turn_failure_code(error, text), text)
+        ending = self._end_turn(message_id, "failed", error=error, message=text)
+        self._journal_unsuccessful(journal, message_id)
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
@@ -4344,8 +4392,6 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload={"text": text, "error": error},
         )
-        ending = self._end_turn(message_id, "failed", error=error, message=text)
-        self._journal_unsuccessful(journal, message_id)
         await self._checkpoint()
         await self.client.emit(
             "turn_completed",
@@ -5098,6 +5144,9 @@ class HostedChatRuntime:
                 turn_spend = self._read_turn_spend()
                 if turn_spend:
                     files[_TURN_SPEND] = turn_spend
+                pending_continuation = self._read_pending_continuation()
+                if pending_continuation:
+                    files[_PENDING_CONTINUATION] = {"message_id": pending_continuation}
                 await self.client.append_session(
                     self._coordinator_state_key(),
                     [
@@ -5204,7 +5253,7 @@ class HostedChatRuntime:
             }
             if terminal:
                 files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
-        for name in (_JOURNAL, _PENDING_QUESTION, _TURN_SPEND):
+        for name in (_JOURNAL, _PENDING_QUESTION, _TURN_SPEND, _PENDING_CONTINUATION):
             path = self.workspace / name
             if name in files:
                 temporary = path.with_suffix(".tmp")

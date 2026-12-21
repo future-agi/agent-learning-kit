@@ -9405,3 +9405,164 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
     assert hce._TURN_SPEND not in saved_sessions[-1][0]["files"]
     asyncio.run(rt_over._restore_coordinator_state())
     assert rt_over._read_turn_spend() == {}
+
+
+def test_failed_turn_persists_ending_before_assistant_message_emit(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+
+    class FlakyFailureClient(BuilderClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed_once = False
+
+        async def emit(self, kind, **kwargs):
+            if kind == "assistant_message" and not self.failed_once:
+                self.failed_once = True
+                raise ConversationTransportError("assistant delivery failed")
+            return await super().emit(kind, **kwargs)
+
+    class FailingSpendConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            spend.record(
+                "builder", 0.02, turns=1, models={"m2"}, tokens_in=40, tokens_out=6
+            )
+            raise RuntimeError("provider failure")
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError("redelivered failed turn must replay instead of rerun")
+
+    client = FlakyFailureClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = FailingSpendConversation(tmp_path, writes=False)
+
+    with pytest.raises(ConversationTransportError, match="assistant delivery failed"):
+        _turn(runtime, {"content": "hello"})
+
+    saved_endings = json.loads(
+        (tmp_path / hce._TURN_ENDINGS).read_text(encoding="utf-8")
+    )
+    assert saved_endings["m-1"]["outcome"] == "failed"
+    assert saved_endings["m-1"]["usage"]["usd"] == 0.02
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    restarted.conversation = MustNotRunConversation(tmp_path, writes=False)
+    _turn(restarted, {"content": "hello"})
+
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["outcome"] == "failed"
+    assert completed[0]["replayed"] is True
+    assert completed[0]["usage"]["usd"] == 0.02
+
+
+def test_interrupted_turn_persists_ending_before_turn_interrupted_emit(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+
+    class FlakyInterruptClient(BuilderClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed_once = False
+
+        async def emit(self, kind, **kwargs):
+            if kind == "turn_interrupted" and not self.failed_once:
+                self.failed_once = True
+                raise ConversationTransportError("interrupt delivery failed")
+            return await super().emit(kind, **kwargs)
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError(
+                "redelivered interrupted turn must replay instead of rerun"
+            )
+
+    client = FlakyInterruptClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+
+    async def fake_turn_until_interrupted(turn, *, command_sequence):
+        await turn
+        return {"kind": "interrupt", "message_id": "int-1"}
+
+    monkeypatch.setattr(runtime, "_turn_until_interrupted", fake_turn_until_interrupted)
+
+    with pytest.raises(ConversationTransportError, match="interrupt delivery failed"):
+        _turn(runtime, {"content": "hello"})
+
+    saved_endings = json.loads(
+        (tmp_path / hce._TURN_ENDINGS).read_text(encoding="utf-8")
+    )
+    assert saved_endings["m-1"]["outcome"] == "interrupted"
+    assert saved_endings["m-1"]["usage"]["usd"] == 0.02
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(tmp_path, client, monkeypatch)
+    restarted.conversation = MustNotRunConversation(tmp_path, writes=False)
+    _turn(restarted, {"content": "hello"})
+
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["outcome"] == "interrupted"
+    assert completed[0]["replayed"] is True
+    assert completed[0]["usage"]["usd"] == 0.02
+
+
+def test_lost_automatic_continuation_ending_is_replayed_after_restart(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as hce
+    from fi.alk.harness import spend
+
+    monkeypatch.setattr(spend, "_stages", {})
+
+    class MustNotRunConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            raise AssertionError(
+                "replayed continuation ending must not start a new model turn"
+            )
+
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = SpendingConversation(tmp_path, writes=False)
+
+    with pytest.raises(ConversationTransportError):
+        asyncio.run(runtime._run_continuation("carry on"))
+
+    pending_id = runtime._read_pending_continuation()
+    assert pending_id
+    assert (tmp_path / hce._PENDING_CONTINUATION).is_file()
+
+    # Fresh sandbox restores coordinator state and replays the lost ending even if the build ended.
+    fresh = tmp_path / "restarted"
+    fresh.mkdir()
+    monkeypatch.setattr(spend, "_stages", {})
+    client.events.clear()
+    restarted = _runtime(fresh, client, monkeypatch)
+    asyncio.run(restarted._restore_coordinator_state())
+    assert restarted._read_pending_continuation() == pending_id
+    restarted.conversation = MustNotRunConversation(fresh, writes=False)
+    monkeypatch.setattr(restarted, "_build_is_over", lambda: True)
+
+    assert asyncio.run(restarted._carry_on()) is True
+
+    completed = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["command_message_id"] == pending_id
+    assert completed[0]["outcome"] == "success"
+    assert completed[0]["replayed"] is True
+    assert completed[0]["usage"]["usd"] == 0.02
+    assert not (fresh / hce._PENDING_CONTINUATION).exists()
+    assert asyncio.run(restarted._replay_pending_continuation()) is False
