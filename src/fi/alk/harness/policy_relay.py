@@ -469,7 +469,9 @@ def stream_upstream_response(
         for key, value in answer.getheaders():
             kl = key.lower()
             if kl not in _DROPPED_RESPONSE and kl != "content-encoding":
-                handler.send_header(key, scrub_fn(value))
+                safe_key = key.replace("\r", "").replace("\n", "")
+                safe_val = scrub_fn(value).replace("\r", "").replace("\n", "")
+                handler.send_header(safe_key, safe_val)
         handler.send_header("content-length", str(len(scrubbed)))
         handler.send_header("connection", "close")
         handler.end_headers()
@@ -480,7 +482,9 @@ def stream_upstream_response(
     handler.send_response(answer.status, answer.reason)
     for key, value in answer.getheaders():
         if key.lower() not in _DROPPED_RESPONSE:
-            handler.send_header(key, value)
+            safe_key = key.replace("\r", "").replace("\n", "")
+            safe_val = value.replace("\r", "").replace("\n", "")
+            handler.send_header(safe_key, safe_val)
     handler.send_header("connection", "close")
     handler.end_headers()
     while piece := answer.read1(piece_size):

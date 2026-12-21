@@ -966,7 +966,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     self.send_response(resp_status, resp_reason)
                     for key, value in resp_headers:
                         if key.lower() not in _DROPPED_RESPONSE_HEADERS:
-                            self.send_header(key, value)
+                            safe_key = key.replace("\r", "").replace("\n", "")
+                            safe_val = value.replace("\r", "").replace("\n", "")
+                            self.send_header(safe_key, safe_val)
                     self.send_header("content-length", str(len(resp_bytes)))
                     self.send_header("connection", "close")
                     self.end_headers()
@@ -983,7 +985,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     self.send_response(resp_status, resp_reason)
                     for key, value in resp_headers:
                         if key.lower() not in _DROPPED_RESPONSE_HEADERS:
-                            self.send_header(key, value)
+                            safe_key = key.replace("\r", "").replace("\n", "")
+                            safe_val = value.replace("\r", "").replace("\n", "")
+                            self.send_header(safe_key, safe_val)
                     self.send_header("connection", "close")
                     self.end_headers()
                     try:

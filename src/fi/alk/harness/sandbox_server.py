@@ -315,13 +315,30 @@ _CANCEL_WAIT_SECONDS = 170
 _CANCEL_RESPONSE_SECONDS = 20
 
 
+_ALLOWED_WORKER_MODULES: dict[str, str] = {
+    "fi.alk.harness.cli": "fi.alk.harness.cli",
+    "fi.alk.harness.sandbox_worker": "fi.alk.harness.sandbox_worker",
+}
+
+
 def _start_worker(
     command: list[str], *, log_handle: Any, env: dict[str, str]
 ) -> subprocess.Popen:
     """Start a worker in its own session. Synchronous, so a loop shutting down can't cancel it
     halfway: asyncio's own start can wait for good when the loop closes mid-start."""
+    if (
+        len(command) < 3
+        or command[0] != sys.executable
+        or command[1] != "-m"
+        or command[2] not in _ALLOWED_WORKER_MODULES
+    ):
+        raise ValueError(f"disallowed worker command: {command[:3]!r}")
+    module = _ALLOWED_WORKER_MODULES[command[2]]
+    worker_args = [str(arg) for arg in command[3:]]
     return subprocess.Popen(
-        command,
+        [sys.executable, "-m", module, *worker_args],
+        executable=sys.executable,
+        shell=False,
         stdout=log_handle,
         stderr=subprocess.STDOUT,
         start_new_session=True,
