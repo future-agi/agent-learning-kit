@@ -446,12 +446,45 @@ async def _converse(
             await _drain_authoring_commands(stage)
 
 
+def _incomplete_turn_reason(stage: Any) -> str:
+    """Return a non-empty reason if the stage's last model turn failed or stopped incomplete."""
+    history = getattr(stage, "history", None) or []
+    if not history:
+        return ""
+    last = history[-1]
+    outcome = str(getattr(last, "outcome", "") or "").strip()
+    stop_reason = str(getattr(last, "stop_reason", "") or "").strip()
+    if not stop_reason:
+        for event in reversed(getattr(last, "events", None) or []):
+            detail = getattr(event, "detail", None)
+            if isinstance(detail, dict) and detail.get("stop_reason"):
+                stop_reason = str(detail["stop_reason"]).strip()
+                break
+    error = str(getattr(last, "error", "") or "").strip()
+    if (
+        outcome in {"failed", "tool_use"}
+        or outcome.startswith("error")
+        or stop_reason == "tool_use"
+        or bool(error)
+    ):
+        parts = []
+        if stop_reason:
+            parts.append(f"stop_reason={stop_reason}")
+        elif outcome:
+            parts.append(f"outcome={outcome}")
+        if error and error not in parts:
+            parts.append(error)
+        return "; ".join(parts) or "model turn failed"
+    return ""
+
+
 async def _build(args: argparse.Namespace) -> int:
     destination = Path(args.out) if args.out else artifact_dir(args.name)
     contract = load(destination)
     if contract is None:
         print(f"No contract at {destination}. Run `understand` first.", file=sys.stderr)
         return 1
+    initial_tools = tuple(contract.tool_names())
 
     print(f"agent: {contract.agent}  ({len(contract.tools)} tools)")
     print(f"model: {chosen_model()}")
@@ -520,8 +553,25 @@ async def _build(args: argparse.Namespace) -> int:
         ),
     )
 
+    if incomplete := _incomplete_turn_reason(stage):
+        print(
+            f"\nBuild incomplete: model turn failed ({incomplete}).",
+            file=sys.stderr,
+        )
+        return 1
     if not world_saved(destination):
         print("\nNo world was saved.", file=sys.stderr)
+        return 1
+    current_contract = load(destination) or contract
+    removed_tools = [
+        name for name in initial_tools if name not in current_contract.tool_names()
+    ]
+    if removed_tools:
+        for name in removed_tools:
+            print(
+                f"tool {name} could not be reached: removed from contract during build",
+                file=sys.stderr,
+            )
         return 1
     from .world.tools import unseeded_database
 
@@ -712,6 +762,12 @@ async def _scenarios(args: argparse.Namespace) -> int:
         ),
     )
 
+    if incomplete := _incomplete_turn_reason(stage):
+        print(
+            f"\nScenarios incomplete: model turn failed ({incomplete}).",
+            file=sys.stderr,
+        )
+        return 1
     written = load_written(destination)
     if not written:
         print("\nNo scenarios were saved.", file=sys.stderr)
