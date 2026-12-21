@@ -3368,7 +3368,9 @@ def _code_agent_process(
     return control, capabilities, readiness
 
 
-_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+_BENCHMARK_PROOF_ENGINES = frozenset(
+    {"benchmark_grader", "benchmark_grader_parity", "env_package_contrast"}
+)
 
 
 @dataclass(frozen=True)
