@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
+from fi.alk.harness.world.stores import StoreError
 from fi.alk.harness.world.stores.postgres import _psycopg
-from fi.alk.harness.world.stores.store import StoreError
 
 
 def test_missing_psycopg_error_gives_pip_install_hint(monkeypatch):
