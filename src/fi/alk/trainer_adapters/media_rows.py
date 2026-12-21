@@ -20,7 +20,7 @@ import inspect
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Any, Self
+from typing import Any
 
 import numpy as np
 
@@ -649,7 +649,7 @@ class MediaForward:
                 merged[key] = value
         return args, merged
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> MediaForward:
         register = getattr(self._model, "register_forward_pre_hook", None)
         if callable(register):
             try:

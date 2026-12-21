@@ -281,6 +281,7 @@ SECTION_2F_DOMAIN: dict[str, FailureDomain] = {
     "resource_capacity_unknown": FailureDomain.INFRASTRUCTURE,
     "resource_capacity_unavailable": FailureDomain.INFRASTRUCTURE,
     "policy_unsupported_sdk": FailureDomain.AGENT,
+    "policy_endpoint_missing": FailureDomain.ENVIRONMENT,
 }
 
 

@@ -30,7 +30,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 from urllib.parse import urlparse
 
 import httpcore
@@ -935,7 +935,7 @@ class RowGroupLease:
             self._closed = True
             self._cache._release(self._key)
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> RowGroupLease:
         return self
 
     def __exit__(self, *_exc: object) -> None:
