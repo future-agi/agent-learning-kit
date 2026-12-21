@@ -4686,6 +4686,27 @@ def _extract_ts_env_ast(
                                 primary=primary,
                             )
 
+        if ntype == "new_expression":
+            ctor_node = node.child_by_field_name("constructor")
+            args_node = node.child_by_field_name("arguments")
+            if ctor_node is not None and args_node is not None:
+                fnt = _ts_text(ctor_node, src).strip()
+                leaf = fnt.split(".")[-1]
+                if leaf in ("Agent", "Mastra"):
+                    line = node.start_point[0] + 1
+                    arg_txt = _ts_text(args_node, src)
+                    for pref, mkey in MODEL_PREFIX_TO_KEY.items():
+                        if f'"{pref}' in arg_txt or f"'{pref}" in arg_txt:
+                            collector.cloud_llm_signals = True
+                            in_cond = _in_provider_branch(node) or is_provider_file
+                            collector.record(
+                                mkey,
+                                f"{rel}:{line}:ts_model:{pref}",
+                                sdk_implicit=not in_cond,
+                                sdk_conditional=in_cond,
+                                primary=primary,
+                            )
+
         if ntype == "object":
             pairs: dict[str, str] = {}
             for ch in node.named_children:
