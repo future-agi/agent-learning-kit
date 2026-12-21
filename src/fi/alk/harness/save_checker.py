@@ -346,13 +346,13 @@ class SaveChecker:
         """``seen``: ``failures_seen()`` when the caller's call began (default: now)."""
         loop = asyncio.get_running_loop()
         if self._in_thread(loop):
-            return await self._thread_scan()
+            return await self._thread_scan(deadline=deadline)
         self.start()
         seen = self.failures_seen() if seen is None else seen
         answer = await self._until(lambda: self._scan_ready(seen), deadline, session=True)
         if isinstance(answer, _Thread):
             self._note_closed()
-            return await self._thread_scan()
+            return await self._thread_scan(deadline=deadline)
         if answer is None:
             logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
             return NotInTime(_late(_SCAN_LATE))
@@ -374,7 +374,7 @@ class SaveChecker:
         loop = asyncio.get_running_loop()
         if self._in_thread(loop):
             return await self._thread_check(
-                payload, require_setup_contract, provider_owned_tools, asked, held
+                payload, require_setup_contract, provider_owned_tools, asked, held, deadline=deadline
             )
         self.start()
         seen = self.failures_seen() if seen is None else seen
@@ -382,7 +382,7 @@ class SaveChecker:
         if isinstance(parts, _Thread):
             self._note_closed()
             return await self._thread_check(
-                payload, require_setup_contract, provider_owned_tools, asked, held
+                payload, require_setup_contract, provider_owned_tools, asked, held, deadline=deadline
             )
         if parts is None:
             logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
@@ -412,7 +412,7 @@ class SaveChecker:
         if isinstance(result, _Thread):
             self._note_closed()
             return await self._thread_check(
-                payload, require_setup_contract, provider_owned_tools, asked, held
+                payload, require_setup_contract, provider_owned_tools, asked, held, deadline=deadline
             )
         return result
 
@@ -493,7 +493,7 @@ class SaveChecker:
 
     # -- thread mode -----------------------------------------------------------------------
 
-    async def _thread_scan(self) -> ScanAnswer:
+    async def _thread_scan(self, *, deadline: float) -> ScanAnswer | NotInTime:
         with self._cache_lock:
             cached = self._scan
         if cached is not None:
@@ -516,7 +516,11 @@ class SaveChecker:
             )
             self._thread_task = scan
         # Shielded: one call cancelled mustn't cancel the scan the others wait on.
-        found, cut = await asyncio.shield(scan)
+        try:
+            found, cut = await _by(asyncio.shield(scan), deadline)
+        except asyncio.TimeoutError:
+            logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
+            return NotInTime(_late(_SCAN_LATE))
         self._scanned_here = True
         return ScanAnswer(found, cut)
 
@@ -527,7 +531,9 @@ class SaveChecker:
         provider_owned_tools: bool,
         asked: set[str],
         held: dict[str, str],
-    ) -> Saved | Refused:
+        *,
+        deadline: float,
+    ) -> Saved | Refused | NotInTime:
         from . import tools  # tools imports this module
 
         with self._cache_lock:
@@ -535,21 +541,30 @@ class SaveChecker:
         extra: dict[str, Any] = {}
         if instrumentation is not None:
             extra["instrumentation"] = instrumentation
-        checked = await asyncio.to_thread(
-            tools._checked_contract,
-            payload,
-            source_root=self._source_root,
-            require_setup_contract=require_setup_contract,
-            provider_owned_tools=provider_owned_tools,
-            subfolder=self._subfolder,
-            # Only a reach this process walked is whole; a cached scan's reach stayed in the child.
-            reached=self._reach
-            if self._scan_root == self._source_root and self._scanned_here
-            else None,
-            asked=asked,
-            held=held,
-            **extra,
-        )
+        try:
+            checked = await _by(
+                asyncio.to_thread(
+                    tools._checked_contract,
+                    payload,
+                    source_root=self._source_root,
+                    require_setup_contract=require_setup_contract,
+                    provider_owned_tools=provider_owned_tools,
+                    subfolder=self._subfolder,
+                    # Only a reach this process walked is whole; a cached scan's reach stayed in the child.
+                    reached=self._reach
+                    if self._scan_root == self._source_root and self._scanned_here
+                    else None,
+                    asked=asked,
+                    held=held,
+                    **extra,
+                ),
+                deadline,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "save checker: the save's deadline passed in %s; nothing saved", ", ".join(STAGES)
+            )
+            return NotInTime(_late(_SAVE_LATE))
         if isinstance(checked, dict):
             return Refused(checked)
         return Saved(checked)
