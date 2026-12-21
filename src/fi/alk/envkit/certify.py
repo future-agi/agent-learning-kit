@@ -182,6 +182,22 @@ ENVIRONMENT_RELEASE_ARCHIVE: Final[str] = "environment_release.tar.gz"
 SUITE_RELEASE_ARCHIVE: Final[str] = "suite_release.tar.gz"
 PUBLIC_SUITE_RELEASE_ARCHIVE: Final[str] = "public_suite_release.tar.gz"
 
+_CERTIFIER_OUTPUT_FILES: Final[frozenset[str]] = frozenset(
+    {
+        CERTIFICATE_FILENAME,
+        PREVIEW_FILENAME,
+        ENVIRONMENT_RELEASE_ARCHIVE,
+        SUITE_RELEASE_ARCHIVE,
+        PUBLIC_SUITE_RELEASE_ARCHIVE,
+    }
+)
+_CERTIFIER_OUTPUT_DIRS: Final[frozenset[str]] = frozenset(
+    {"environment", "suite", "public_suite", "bundle"}
+)
+_CERTIFIER_OUTPUT_ENTRIES: Final[frozenset[str]] = (
+    _CERTIFIER_OUTPUT_FILES | _CERTIFIER_OUTPUT_DIRS
+)
+
 _LICENSE_NOTE: Final[str] = "licence declared by the author"
 _NATIVE_EXT_SUFFIXES: Final[tuple[str, ...]] = (".so", ".pyd", ".dylib", ".dll")
 _SDIST_SUFFIXES: Final[tuple[str, ...]] = (".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
@@ -329,6 +345,7 @@ class _WheelTaskOutcome:
     reference_call_strings: frozenset[str]
     active_tools: tuple[str, ...]
     first_observation_texts: Mapping[str, str]
+    observation_errors: tuple[str, ...] = ()
     detail: str = ""
 
 
@@ -498,31 +515,156 @@ def _build_certificate(
     return cert
 
 
+def _paths_overlap(path_a: Path, path_b: Path) -> bool:
+    return (
+        path_a == path_b
+        or path_a.is_relative_to(path_b)
+        or path_b.is_relative_to(path_a)
+    )
+
+
+def _validate_output_dir(
+    output_dir: Path | None,
+    *,
+    package_path: Path,
+    base_path: Path | None,
+) -> tuple[str, str]:
+    """Validate destination type, input overlap, and ownership before writing or cleanup."""
+    if output_dir is None:
+        return "", ""
+
+    try:
+        if output_dir.is_symlink():
+            return (
+                "output_dir_invalid",
+                f"Output directory must not be a symlink: {output_dir}",
+            )
+        if output_dir.exists():
+            if not output_dir.is_dir():
+                return (
+                    "output_dir_invalid",
+                    f"Output path exists and is not a directory: {output_dir}",
+                )
+        else:
+            for ancestor in output_dir.parents:
+                if ancestor.exists():
+                    if not ancestor.is_dir():
+                        return (
+                            "output_dir_invalid",
+                            f"Output directory parent is not a directory: {ancestor}",
+                        )
+                    break
+
+        resolved_out = output_dir.resolve()
+        abs_out = Path(os.path.abspath(output_dir))
+    except OSError as exc:
+        return "output_dir_invalid", f"Invalid output directory {output_dir}: {exc}"
+
+    inputs: list[tuple[str, Path]] = [("package", package_path)]
+    if base_path is not None:
+        inputs.append(("base", base_path))
+    for label, input_path in inputs:
+        try:
+            resolved_input = input_path.resolve()
+            abs_input = Path(os.path.abspath(input_path))
+        except OSError as exc:
+            return (
+                "output_dir_invalid",
+                f"Could not resolve {label} path {input_path}: {exc}",
+            )
+        if _paths_overlap(resolved_out, resolved_input) or _paths_overlap(
+            abs_out, abs_input
+        ):
+            return (
+                "output_dir_overlap",
+                f"Output directory {output_dir} overlaps {label} input path {input_path}",
+            )
+
+    if not resolved_out.exists():
+        return "", ""
+
+    try:
+        entries = list(resolved_out.iterdir())
+    except OSError as exc:
+        return (
+            "output_dir_invalid",
+            f"Could not inspect output directory {output_dir}: {exc}",
+        )
+    if not entries:
+        return "", ""
+
+    for entry in entries:
+        if entry.is_symlink():
+            return (
+                "output_dir_not_owned",
+                f"Output directory contains symlink {entry.name!r} and cannot be overwritten",
+            )
+        if entry.name not in _CERTIFIER_OUTPUT_ENTRIES:
+            return (
+                "output_dir_not_owned",
+                f"Output directory is non-empty and contains unrelated entry {entry.name!r}",
+            )
+        if entry.name in _CERTIFIER_OUTPUT_FILES and not entry.is_file():
+            return (
+                "output_dir_not_owned",
+                f"Output directory entry {entry.name!r} is not a regular file",
+            )
+        if entry.name in _CERTIFIER_OUTPUT_DIRS and not entry.is_dir():
+            return (
+                "output_dir_not_owned",
+                f"Output directory entry {entry.name!r} is not a directory",
+            )
+
+    cert_path = resolved_out / CERTIFICATE_FILENAME
+    if not cert_path.is_file() or cert_path.is_symlink():
+        return (
+            "output_dir_not_owned",
+            f"Non-empty output directory is missing {CERTIFICATE_FILENAME} "
+            f"with schema {CERTIFICATION_SCHEMA_VERSION!r}",
+        )
+    try:
+        existing_cert = json.loads(cert_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return (
+            "output_dir_not_owned",
+            f"Non-empty output directory {CERTIFICATE_FILENAME} is not valid JSON",
+        )
+    if (
+        not isinstance(existing_cert, Mapping)
+        or existing_cert.get("schema_version") != CERTIFICATION_SCHEMA_VERSION
+    ):
+        return (
+            "output_dir_not_owned",
+            f"Non-empty output directory {CERTIFICATE_FILENAME} does not match "
+            f"schema {CERTIFICATION_SCHEMA_VERSION!r}",
+        )
+    return "", ""
+
+
 def _write_certificate_only(
     output_dir: Path | None,
     certificate: Mapping[str, Any],
 ) -> Path | None:
-    if output_dir is None:
+    if output_dir is None or output_dir.is_symlink():
         return None
     resolved = output_dir.resolve()
+    if resolved.exists():
+        if not resolved.is_dir() or any(resolved.iterdir()):
+            return None
     resolved.mkdir(parents=True, exist_ok=True)
-    # Remove any stale release artifacts when a subsequent certification run fails.
-    for stale_name in (
-        ENVIRONMENT_RELEASE_ARCHIVE,
-        SUITE_RELEASE_ARCHIVE,
-        PUBLIC_SUITE_RELEASE_ARCHIVE,
-        PREVIEW_FILENAME,
-    ):
-        (resolved / stale_name).unlink(missing_ok=True)
-    for stale_dir in ("environment", "suite", "public_suite", "bundle"):
-        target = resolved / stale_dir
-        if target.is_dir():
-            shutil.rmtree(target)
     cert_path = resolved / CERTIFICATE_FILENAME
-    cert_path.write_text(
-        json.dumps(certificate, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{CERTIFICATE_FILENAME}.", dir=resolved)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(certificate, indent=2, sort_keys=True, ensure_ascii=False)
+                + "\n"
+            )
+        tmp_path.replace(cert_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return cert_path
 
 
@@ -537,7 +679,7 @@ def _commit_certified_outputs(
     if output_dir is None:
         return None, None, None, None, None
     resolved = output_dir.resolve()
-    resolved.mkdir(parents=True, exist_ok=True)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
 
     cert_path = resolved / CERTIFICATE_FILENAME
     preview_path: Path | None = None
@@ -545,44 +687,90 @@ def _commit_certified_outputs(
     suite_archive_path: Path | None = None
     public_suite_archive_path: Path | None = None
 
-    for stale_name in (
-        ENVIRONMENT_RELEASE_ARCHIVE,
-        SUITE_RELEASE_ARCHIVE,
-        PUBLIC_SUITE_RELEASE_ARCHIVE,
-        PREVIEW_FILENAME,
-    ):
-        (resolved / stale_name).unlink(missing_ok=True)
-    for stale_dir in ("environment", "suite", "public_suite", "bundle"):
-        target = resolved / stale_dir
-        if target.is_dir():
-            shutil.rmtree(target)
+    stage_dir = Path(
+        tempfile.mkdtemp(prefix=f".{resolved.name}.stage-", dir=resolved.parent)
+    )
+    backup_dir: Path | None = None
+    try:
+        if sealed is not None:
+            shutil.copytree(sealed.environment_dir, stage_dir / "environment")
+            shutil.copytree(sealed.suite_dir, stage_dir / "suite")
+            env_archive_path = resolved / ENVIRONMENT_RELEASE_ARCHIVE
+            suite_archive_path = resolved / SUITE_RELEASE_ARCHIVE
+            shutil.copyfile(
+                sealed.environment_archive, stage_dir / ENVIRONMENT_RELEASE_ARCHIVE
+            )
+            shutil.copyfile(sealed.suite_archive, stage_dir / SUITE_RELEASE_ARCHIVE)
+            if (
+                sealed.public_suite_dir is not None
+                and sealed.public_suite_archive is not None
+            ):
+                shutil.copytree(sealed.public_suite_dir, stage_dir / "public_suite")
+                public_suite_archive_path = resolved / PUBLIC_SUITE_RELEASE_ARCHIVE
+                shutil.copyfile(
+                    sealed.public_suite_archive,
+                    stage_dir / PUBLIC_SUITE_RELEASE_ARCHIVE,
+                )
 
-    if sealed is not None:
-        shutil.copytree(sealed.environment_dir, resolved / "environment")
-        shutil.copytree(sealed.suite_dir, resolved / "suite")
-        env_archive_path = resolved / ENVIRONMENT_RELEASE_ARCHIVE
-        suite_archive_path = resolved / SUITE_RELEASE_ARCHIVE
-        shutil.copyfile(sealed.environment_archive, env_archive_path)
-        shutil.copyfile(sealed.suite_archive, suite_archive_path)
-        if sealed.public_suite_dir is not None and sealed.public_suite_archive is not None:
-            shutil.copytree(sealed.public_suite_dir, resolved / "public_suite")
-            public_suite_archive_path = resolved / PUBLIC_SUITE_RELEASE_ARCHIVE
-            shutil.copyfile(sealed.public_suite_archive, public_suite_archive_path)
+        if bundle_dir is not None and bundle_dir.is_dir():
+            shutil.copytree(bundle_dir, stage_dir / "bundle")
 
-    if bundle_dir is not None and bundle_dir.is_dir():
-        shutil.copytree(bundle_dir, resolved / "bundle")
+        if preview is not None:
+            preview_path = resolved / PREVIEW_FILENAME
+            (stage_dir / PREVIEW_FILENAME).write_text(
+                json.dumps(preview, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
 
-    if preview is not None:
-        preview_path = resolved / PREVIEW_FILENAME
-        preview_path.write_text(
-            json.dumps(preview, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        (stage_dir / CERTIFICATE_FILENAME).write_text(
+            json.dumps(certificate, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
 
-    cert_path.write_text(
-        json.dumps(certificate, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+        if not resolved.exists():
+            os.rename(stage_dir, resolved)
+        else:
+            backup_dir = Path(
+                tempfile.mkdtemp(prefix=f".{resolved.name}.backup-", dir=resolved.parent)
+            )
+            backed_up: list[str] = []
+            installed: list[str] = []
+            try:
+                for existing in sorted(resolved.iterdir(), key=lambda entry: entry.name):
+                    if (
+                        existing.is_symlink()
+                        or existing.name not in _CERTIFIER_OUTPUT_ENTRIES
+                    ):
+                        raise OSError(
+                            f"Refusing to overwrite unowned entry {existing.name!r} in {resolved}"
+                        )
+                    os.rename(existing, backup_dir / existing.name)
+                    backed_up.append(existing.name)
+                for staged_entry in sorted(
+                    stage_dir.iterdir(), key=lambda entry: entry.name
+                ):
+                    os.rename(staged_entry, resolved / staged_entry.name)
+                    installed.append(staged_entry.name)
+            except BaseException:
+                for name in reversed(installed):
+                    target = resolved / name
+                    if target.exists() or target.is_symlink():
+                        os.rename(target, stage_dir / name)
+                for name in reversed(backed_up):
+                    previous = backup_dir / name
+                    if previous.exists() or previous.is_symlink():
+                        os.rename(previous, resolved / name)
+                raise
+            shutil.rmtree(backup_dir)
+            backup_dir = None
+            shutil.rmtree(stage_dir)
+    except BaseException:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
     return (
         cert_path,
         preview_path,
@@ -1151,6 +1339,7 @@ def _run_python_wheel_checks_c2_c3(
     initial_states: list[Any] = [None] * task_count
     active_tools_list: list[tuple[str, ...]] = [()] * task_count
     first_obs_list: list[dict[str, str]] = [{} for _ in range(task_count)]
+    obs_errors_list: list[list[str]] = [[] for _ in range(task_count)]
     task_errors: list[str] = [""] * task_count
 
     def _infra_error(code: str, detail: str) -> tuple[
@@ -1183,17 +1372,32 @@ def _run_python_wheel_checks_c2_c3(
                 if has_persona:
                     try:
                         obs[f"task[{task.id}].persona_opening"] = world.persona_opening()
-                    except PackageChildError:
-                        pass
+                    except (ChildTimeoutError, PackageChildError) as exc:
+                        obs_errors_list[idx].append(
+                            f"persona_opening failed for task {task.id!r}: {exc}"
+                        )
+                        if world is not None and not world.is_alive:
+                            world.close()
+                            world = None
                 if has_events:
                     try:
+                        if world is None or not world.is_alive:
+                            if world is not None:
+                                world.close()
+                            world = host.open_world()
+                            world.reset(task, seed=0)
                         events = world.events(task, seed=0)
                         if events:
                             obs[f"task[{task.id}].events"] = "\n".join(
                                 event.text for event in events if event.text
                             )
-                    except PackageChildError:
-                        pass
+                    except (ChildTimeoutError, PackageChildError) as exc:
+                        obs_errors_list[idx].append(
+                            f"events failed for task {task.id!r}: {exc}"
+                        )
+                        if world is not None and not world.is_alive:
+                            world.close()
+                            world = None
                 initial_states[idx] = initial_state
                 active_tools_list[idx] = tuple(spec.name for spec in active_specs)
                 first_obs_list[idx] = obs
@@ -1386,6 +1590,7 @@ def _run_python_wheel_checks_c2_c3(
                 reference_call_strings=frozenset(ref_call_strings_by_task[idx]),
                 active_tools=active_tools_list[idx],
                 first_observation_texts=first_obs_list[idx],
+                observation_errors=tuple(obs_errors_list[idx]),
                 detail=ref_detail,
             )
         )
@@ -1692,6 +1897,24 @@ def _run_python_wheel_c5(
                 CheckStatus.FAILED,
                 "withheld_leak",
                 shingle_hit,
+                not_checked=len(short_answers_seen),
+            ),
+            len(short_answers_seen),
+        )
+
+    observation_errors = [
+        error for outcome in outcomes for error in outcome.observation_errors
+    ]
+    if observation_errors:
+        summary = "; ".join(observation_errors[:5])
+        if len(observation_errors) > 5:
+            summary = f"{summary}; ... ({len(observation_errors)} total)"
+        return (
+            CheckResult(
+                CheckId.C5,
+                CheckStatus.UNMEASURED,
+                "observation_collection_failed",
+                f"Failed to collect first observations for leak check: {summary}",
                 not_checked=len(short_answers_seen),
             ),
             len(short_answers_seen),
@@ -3215,6 +3438,57 @@ def _certify_release_pair(
     )
 
 
+def _check_bundle_v2_withheld_absent(
+    staged: _StagedPackage,
+    bundle_out: Path,
+) -> CheckResult:
+    """Check C4 for ``bundle_v2``: no withheld package file survives into the sealed bundle."""
+    manifest = staged.manifest
+    assert manifest.bundle is not None
+    bundle_root_rel = manifest.bundle.root.strip("/")
+    withheld_candidates: set[str] = set()
+    for decision in staged.selection.withheld_files:
+        if decision.environment_archive or decision.public_suite or decision.preview:
+            return CheckResult(
+                CheckId.C4,
+                CheckStatus.FAILED,
+                "withheld_file_present",
+                f"Withheld file {decision.path!r} selected for public output",
+            )
+        withheld_candidates.add(decision.path)
+        if bundle_root_rel and bundle_root_rel != ".":
+            prefix = f"{bundle_root_rel}/"
+            if decision.path.startswith(prefix):
+                trimmed = decision.path.removeprefix(prefix)
+                if trimmed:
+                    withheld_candidates.add(trimmed)
+        if decision.path.startswith("source/"):
+            trimmed_source = decision.path.removeprefix("source/")
+            if trimmed_source:
+                withheld_candidates.add(trimmed_source)
+
+    if withheld_candidates and bundle_out.is_dir():
+        for file_path in sorted(bundle_out.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(bundle_out).as_posix()
+            stripped_source = rel.removeprefix("source/")
+            if rel in withheld_candidates or stripped_source in withheld_candidates:
+                return CheckResult(
+                    CheckId.C4,
+                    CheckStatus.FAILED,
+                    "withheld_file_present",
+                    f"Withheld file {rel!r} present in sealed bundle",
+                )
+
+    return CheckResult(
+        CheckId.C4,
+        CheckStatus.PASSED,
+        "",
+        f"{len(staged.selection.withheld_files)} withheld file(s) absent from sealed bundle",
+    )
+
+
 def _certify_bundle_v2(
     staged: _StagedPackage,
     *,
@@ -3227,8 +3501,9 @@ def _certify_bundle_v2(
     bundle_certifier: Callable[[list[str]], int] | None,
 ) -> CertificationResult:
     """Delegate ``bundle_v2`` certification directly to the existing certify-only path."""
-    from fi.alk.harness import authoring_entrypoint
+    from fi.alk.harness import authoring_entrypoint, authoring_runtime_validation, outbound
     from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, load_bundle_v2
     from fi.alk.harness.input_requests import AwaitingInput, EXIT_AWAITING_INPUT
     from fi.alk.harness.job import (
         AgentConnection,
@@ -3237,6 +3512,7 @@ def _certify_bundle_v2(
         RepositorySource,
         SourceKind,
     )
+    from fi.alk.harness.local_certified_runtime import local_runtime_requirements
 
     manifest = staged.manifest
     assert manifest.bundle is not None
@@ -3259,27 +3535,61 @@ def _certify_bundle_v2(
             write_output=not test_mode,
         )
 
-    staging_authoring = scratch / "bundle_authoring"
-    staging_bundle_out = scratch / "bundle_out"
-    shutil.copytree(bundle_root, staging_authoring)
+    hosted_secrets_path = Path("/run/futureagi/secrets.json")
+    hosted_capabilities_path = Path(outbound.CAPABILITIES_PATH)
+    use_local_runtime = (
+        bundle_certifier is None
+        and not hosted
+        and not (hosted_secrets_path.is_file() and hosted_capabilities_path.is_file())
+    )
 
-    source_dir = staged.work_dir / "source"
-    if not source_dir.is_dir():
-        source_dir = bundle_root / "source"
-    if not source_dir.is_dir():
-        source_dir = staging_authoring
+    with tempfile.TemporaryDirectory(prefix="alk-bundle-v2-") as bundle_work_str:
+        bundle_work = Path(bundle_work_str)
+        if use_local_runtime:
+            # Local ProcessRuntimeProvider child processes drop to svc-* users and need
+            # search permission on the workspace parent; local secrets stay mode 0600 inside scratch.
+            bundle_work.chmod(0o755)
+        staging_authoring = bundle_work / "bundle_authoring"
+        staging_bundle_out = bundle_work / "bundle_out"
+        shutil.copytree(bundle_root, staging_authoring)
 
-    job_path = staging_authoring / "job.json"
-    if not job_path.is_file():
-        root_job = staged.work_dir / "job.json"
-        if root_job.is_file():
-            job_path = root_job
+        raw_source_dir = staged.work_dir / "source"
+        if not raw_source_dir.is_dir():
+            raw_source_dir = bundle_root / "source"
+        if not raw_source_dir.is_dir():
+            source_dir = staging_authoring
+        elif use_local_runtime:
+            source_dir = bundle_work / "source"
+            shutil.copytree(raw_source_dir, source_dir)
+        else:
+            source_dir = raw_source_dir
+
+        job_path = bundle_work / "certify_job.json"
+        existing_job = staging_authoring / "job.json"
+        if not existing_job.is_file():
+            existing_job = staged.work_dir / "job.json"
+        if existing_job.is_file():
+            shutil.copyfile(existing_job, job_path)
         else:
             total_tasks = (
                 manifest.splits.train
                 + manifest.splits.test
                 + (manifest.splits.validation or 0)
             )
+            job_metadata: dict[str, Any] = {
+                "generic_harness_v1": True,
+                "source": ENV_PACKAGE_SOURCE,
+            }
+            provided_bundle_dir = staging_authoring / "environment-bundle"
+            if provided_bundle_dir.is_dir():
+                job_metadata["provided_bundle"] = True
+                if (provided_bundle_dir / BUNDLE_V2_MANIFEST).is_file():
+                    try:
+                        provided_manifest = load_bundle_v2(provided_bundle_dir)
+                    except Exception:
+                        provided_manifest = None
+                    if provided_manifest is not None:
+                        job_metadata["bundle_digest"] = provided_manifest.digest
             default_job = HarnessJob(
                 job_id=f"env-certify-{staged.package_digest[7:19]}",
                 run_id=f"env-certify-{staged.package_digest[7:19]}",
@@ -3288,177 +3598,212 @@ def _certify_bundle_v2(
                     kind=SourceKind.LOCAL_REPOSITORY,
                     local_path=str(source_dir),
                 ),
-                agent=AgentConnection(connector="mcp_client"),
+                agent=AgentConnection(connector="auto"),
                 scenario_count=max(1, total_tasks),
-                metadata={
-                    "generic_harness_v1": True,
-                    "provided_bundle": True,
-                    "source": ENV_PACKAGE_SOURCE,
-                },
+                runtime=local_runtime_requirements(),
+                metadata=job_metadata,
             )
-            job_path = scratch / "certify_job.json"
             job_path.write_text(
                 default_job.model_dump_json(indent=2) + "\n", encoding="utf-8"
             )
 
-    argv = [
-        str(job_path),
-        "--source",
-        str(source_dir),
-        "--output",
-        str(staging_authoring),
-        "--certify-only",
-        "--bundle-output",
-        str(staging_bundle_out),
-    ]
-    runner = authoring_entrypoint.main if bundle_certifier is None else bundle_certifier
-    total_declared = (
-        manifest.splits.train
-        + manifest.splits.test
-        + (manifest.splits.validation or 0)
-    )
-    sample_summary = SampleSummary(
-        checked=total_declared,
-        total=total_declared,
-        seed=staged.package_digest,
-    )
-
-    try:
-        delegated_exit = runner(argv)
-    except AwaitingInput as exc:
-        c1 = CheckResult(
-            CheckId.C1, CheckStatus.UNMEASURED, "awaiting_input", str(exc)
+        argv = [
+            str(job_path),
+            "--source",
+            str(source_dir),
+            "--output",
+            str(staging_authoring),
+            "--certify-only",
+            "--bundle-output",
+            str(staging_bundle_out),
+        ]
+        runner = authoring_entrypoint.main if bundle_certifier is None else bundle_certifier
+        total_declared = (
+            manifest.splits.train
+            + manifest.splits.test
+            + (manifest.splits.validation or 0)
         )
-        return _error_result(
-            status=CertificationStatus.UNMEASURED,
-            exit_code=EXIT_UNMEASURED,
-            error_code="awaiting_input",
-            error_detail=str(exc),
-            manifest=manifest,
-            package_digest=staged.package_digest,
-            checks=[c1],
-            sample=sample_summary,
-            hosting=hosting,
-            output_dir=output_dir,
-            environ=environ,
-            write_output=not test_mode,
-        )
-    except RuntimeValidationError as exc:
-        c1 = CheckResult(
-            CheckId.C1, CheckStatus.FAILED, "bundle_certify_failed", str(exc)
-        )
-        return _error_result(
-            status=CertificationStatus.REJECTED,
-            exit_code=EXIT_REJECTED,
-            error_code="bundle_certify_failed",
-            error_detail=str(exc),
-            manifest=manifest,
-            package_digest=staged.package_digest,
-            checks=[c1],
-            sample=sample_summary,
-            hosting=hosting,
-            output_dir=output_dir,
-            environ=environ,
-            write_output=not test_mode,
+        sample_summary = SampleSummary(
+            checked=total_declared,
+            total=total_declared,
+            seed=staged.package_digest,
         )
 
-    if delegated_exit == EXIT_AWAITING_INPUT:
-        c1 = CheckResult(
-            CheckId.C1,
-            CheckStatus.UNMEASURED,
-            "awaiting_input",
-            "Certify-only requires additional input",
-        )
-        return _error_result(
-            status=CertificationStatus.UNMEASURED,
-            exit_code=EXIT_UNMEASURED,
-            error_code="awaiting_input",
-            error_detail=c1.detail,
-            manifest=manifest,
-            package_digest=staged.package_digest,
-            checks=[c1],
-            sample=sample_summary,
-            hosting=hosting,
-            output_dir=output_dir,
-            environ=environ,
-            write_output=not test_mode,
-        )
+        original_validate_once = authoring_runtime_validation.validate_once
+        if use_local_runtime:
+            local_secrets = scratch / "bundle_local_secrets.json"
+            local_secrets.write_text("{}\n", encoding="utf-8")
+            local_secrets.chmod(0o600)
 
-    if delegated_exit != 0:
-        c1 = CheckResult(
-            CheckId.C1,
-            CheckStatus.FAILED,
-            "bundle_certify_failed",
-            f"Certify-only exited with status {delegated_exit}",
-        )
-        return _error_result(
-            status=CertificationStatus.REJECTED,
-            exit_code=EXIT_REJECTED,
-            error_code="bundle_certify_failed",
-            error_detail=c1.detail,
-            manifest=manifest,
-            package_digest=staged.package_digest,
-            checks=[c1],
-            sample=sample_summary,
-            hosting=hosting,
-            output_dir=output_dir,
-            environ=environ,
-            write_output=not test_mode,
-        )
+            async def _local_validate_once(*args: Any, **kwargs: Any) -> Any:
+                kwargs.setdefault("local_runtime", True)
+                kwargs.setdefault("secrets_path", local_secrets)
+                return await original_validate_once(*args, **kwargs)
 
-    bundle_digest: str | None = None
-    bundle_manifest_path = staging_bundle_out / "bundle.json"
-    if bundle_manifest_path.is_file():
+            authoring_runtime_validation.validate_once = _local_validate_once
+
         try:
-            raw_bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
-            if isinstance(raw_bundle, Mapping) and isinstance(raw_bundle.get("digest"), str):
-                bundle_digest = raw_bundle["digest"]
-        except (OSError, ValueError):
-            bundle_digest = None
+            delegated_exit = runner(argv)
+        except AwaitingInput as exc:
+            c1 = CheckResult(
+                CheckId.C1, CheckStatus.UNMEASURED, "awaiting_input", str(exc)
+            )
+            return _error_result(
+                status=CertificationStatus.UNMEASURED,
+                exit_code=EXIT_UNMEASURED,
+                error_code="awaiting_input",
+                error_detail=str(exc),
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                checks=[c1],
+                sample=sample_summary,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+        except RuntimeValidationError as exc:
+            c1 = CheckResult(
+                CheckId.C1, CheckStatus.FAILED, "bundle_certify_failed", str(exc)
+            )
+            return _error_result(
+                status=CertificationStatus.REJECTED,
+                exit_code=EXIT_REJECTED,
+                error_code="bundle_certify_failed",
+                error_detail=str(exc),
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                checks=[c1],
+                sample=sample_summary,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+        finally:
+            if use_local_runtime:
+                authoring_runtime_validation.validate_once = original_validate_once
 
-    c1 = CheckResult(
-        CheckId.C1,
-        CheckStatus.PASSED,
-        "",
-        "Bundle V2 certified through authoring_entrypoint --certify-only",
-    )
-    releases = ReleaseDigests(environment=bundle_digest)
-    certificate = _build_certificate(
-        manifest=manifest,
-        package_digest=staged.package_digest,
-        status=CertificationStatus.CERTIFIED,
-        checks=[c1],
-        sample=sample_summary,
-        releases=releases,
-        runtime_kind=runtime_kind,
-        hosting=hosting,
-        answer_exposure=answer_exposure,
-        short_answers=0,
-        judge_only_tasks=0,
-        environ=environ,
-    )
-    cert_path: Path | None = None
-    if not test_mode:
-        cert_path, *_ = _commit_certified_outputs(
-            output_dir,
-            certificate=certificate,
-            preview=None,
-            sealed=None,
-            bundle_dir=staging_bundle_out if staging_bundle_out.is_dir() else None,
+        if delegated_exit == EXIT_AWAITING_INPUT:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.UNMEASURED,
+                "awaiting_input",
+                "Certify-only requires additional input",
+            )
+            return _error_result(
+                status=CertificationStatus.UNMEASURED,
+                exit_code=EXIT_UNMEASURED,
+                error_code="awaiting_input",
+                error_detail=c1.detail,
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                checks=[c1],
+                sample=sample_summary,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+
+        if delegated_exit != 0:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                "bundle_certify_failed",
+                f"Certify-only exited with status {delegated_exit}",
+            )
+            return _error_result(
+                status=CertificationStatus.REJECTED,
+                exit_code=EXIT_REJECTED,
+                error_code="bundle_certify_failed",
+                error_detail=c1.detail,
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                checks=[c1],
+                sample=sample_summary,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+
+        c1 = CheckResult(
+            CheckId.C1,
+            CheckStatus.PASSED,
+            "",
+            "Bundle V2 certified through authoring_entrypoint --certify-only",
         )
-    return CertificationResult(
-        status=CertificationStatus.CERTIFIED,
-        exit_code=EXIT_CERTIFIED,
-        certificate=certificate,
-        checks=(c1,),
-        sample=sample_summary,
-        releases=releases,
-        runtime_kind=runtime_kind,
-        hosting=hosting,
-        answer_exposure=answer_exposure,
-        output_dir=output_dir.resolve() if output_dir is not None and not test_mode else None,
-        certificate_path=cert_path,
-    )
+        c4 = _check_bundle_v2_withheld_absent(staged, staging_bundle_out)
+        if c4.status is CheckStatus.FAILED:
+            return _error_result(
+                status=CertificationStatus.REJECTED,
+                exit_code=EXIT_REJECTED,
+                error_code=c4.code,
+                error_detail=c4.detail,
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                checks=[c1, c4],
+                sample=sample_summary,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+
+        bundle_digest: str | None = None
+        bundle_manifest_path = staging_bundle_out / BUNDLE_V2_MANIFEST
+        if bundle_manifest_path.is_file():
+            try:
+                raw_bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
+                if isinstance(raw_bundle, Mapping) and isinstance(
+                    raw_bundle.get("digest"), str
+                ):
+                    bundle_digest = raw_bundle["digest"]
+            except (OSError, ValueError):
+                bundle_digest = None
+
+        releases = ReleaseDigests(environment=bundle_digest)
+        certificate = _build_certificate(
+            manifest=manifest,
+            package_digest=staged.package_digest,
+            status=CertificationStatus.CERTIFIED,
+            checks=[c1, c4],
+            sample=sample_summary,
+            releases=releases,
+            runtime_kind=runtime_kind,
+            hosting=hosting,
+            answer_exposure=answer_exposure,
+            short_answers=0,
+            judge_only_tasks=0,
+            environ=environ,
+        )
+        cert_path: Path | None = None
+        if not test_mode:
+            cert_path, *_ = _commit_certified_outputs(
+                output_dir,
+                certificate=certificate,
+                preview=None,
+                sealed=None,
+                bundle_dir=staging_bundle_out if staging_bundle_out.is_dir() else None,
+            )
+        return CertificationResult(
+            status=CertificationStatus.CERTIFIED,
+            exit_code=EXIT_CERTIFIED,
+            certificate=certificate,
+            checks=(c1, c4),
+            sample=sample_summary,
+            releases=releases,
+            runtime_kind=runtime_kind,
+            hosting=hosting,
+            answer_exposure=answer_exposure,
+            output_dir=(
+                output_dir.resolve()
+                if output_dir is not None and not test_mode
+                else None
+            ),
+            certificate_path=cert_path,
+        )
 
 
 def _certify_harbor(
@@ -3549,37 +3894,78 @@ def _run_certification(
     out_path = None if output_dir is None or test_mode else Path(output_dir)
     base_path = None if base is None else Path(base)
 
-    if max_sample < 1:
+    out_err_code, out_err_detail = _validate_output_dir(
+        out_path,
+        package_path=package_path,
+        base_path=base_path,
+    )
+    if out_err_code:
+        return _error_result(
+            status=CertificationStatus.BAD_INPUT,
+            exit_code=EXIT_BAD_INPUT,
+            error_code=out_err_code,
+            error_detail=out_err_detail,
+            output_dir=None,
+            environ=environ,
+            write_output=False,
+        )
+
+    if not test_mode and task_id is not None:
+        return _error_result(
+            status=CertificationStatus.BAD_INPUT,
+            exit_code=EXIT_BAD_INPUT,
+            error_code="invalid_task_id",
+            error_detail="Single-task runs are reserved for test mode (use test_package)",
+            output_dir=out_path,
+            environ=environ,
+            write_output=not test_mode,
+        )
+    if isinstance(max_sample, bool) or max_sample < 1 or (
+        not test_mode and max_sample != MAX_SAMPLE_TASKS
+    ):
+        detail = (
+            f"max_sample must be >= 1, got {max_sample}"
+            if test_mode or isinstance(max_sample, bool) or max_sample < 1
+            else (
+                f"Certification requires max_sample == {MAX_SAMPLE_TASKS}, got {max_sample} "
+                "(reduced sampling is reserved for test mode)"
+            )
+        )
         return _error_result(
             status=CertificationStatus.BAD_INPUT,
             exit_code=EXIT_BAD_INPUT,
             error_code="invalid_max_sample",
-            error_detail=f"max_sample must be >= 1, got {max_sample}",
+            error_detail=detail,
             output_dir=out_path,
             environ=environ,
             write_output=not test_mode,
         )
-    if reference_runs < 1:
+    if isinstance(reference_runs, bool) or reference_runs < 1 or (
+        not test_mode and reference_runs < DEFAULT_REFERENCE_RUNS
+    ):
+        detail = (
+            f"reference_runs must be >= 1, got {reference_runs}"
+            if test_mode or isinstance(reference_runs, bool) or reference_runs < 1
+            else (
+                f"Certification requires reference_runs >= {DEFAULT_REFERENCE_RUNS}, "
+                f"got {reference_runs} (reduced reference runs are reserved for test mode)"
+            )
+        )
         return _error_result(
             status=CertificationStatus.BAD_INPUT,
             exit_code=EXIT_BAD_INPUT,
             error_code="invalid_reference_runs",
-            error_detail=f"reference_runs must be >= 1, got {reference_runs}",
+            error_detail=detail,
             output_dir=out_path,
             environ=environ,
             write_output=not test_mode,
         )
-
-    exclude_paths: list[Path] = []
-    if out_path is not None:
-        exclude_paths.append(out_path)
 
     with tempfile.TemporaryDirectory(prefix="alk-env-certify-") as scratch_str:
         scratch = Path(scratch_str)
         staged, stage_code, stage_detail = _stage_package_source(
             package_path,
             scratch,
-            exclude_paths=exclude_paths,
             expected_digest=expected_digest,
         )
         if staged is None:

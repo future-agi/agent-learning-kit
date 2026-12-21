@@ -67,13 +67,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-sample",
         type=int,
         default=MAX_SAMPLE_TASKS,
-        help=f"Maximum tasks sampled per certification (default: {MAX_SAMPLE_TASKS}).",
+        help=(
+            f"Maximum tasks sampled per certification "
+            f"(enforced policy: must be {MAX_SAMPLE_TASKS})."
+        ),
     )
     parser.add_argument(
         "--runs",
         type=int,
         default=DEFAULT_REFERENCE_RUNS,
-        help=f"Reference runs per sampled task (default: {DEFAULT_REFERENCE_RUNS}).",
+        help=(
+            f"Reference runs per sampled task "
+            f"(enforced policy: minimum {DEFAULT_REFERENCE_RUNS})."
+        ),
     )
     return parser
 

@@ -31,20 +31,24 @@ from fi.alk.envkit.certify import (
     CertificationStatus,
     CheckId,
     CheckStatus,
+    ReleaseDigests,
     RuntimeKind,
     certify_package,
     sample_task_ids,
     test_package,
 )
 from fi.alk.envkit.host import (
+    ChildTimeoutError,
     GradingStatus,
     VerificationOutcome,
     VerifierChild,
+    WorldChild,
 )
 from fi.alk.envkit.package import pack
 from fi.alk.envkit.views import validate_preview
 from fi.alk.extensions import Evidence, FinishedRun
 from fi.alk.harness import env_certify
+from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST
 from fi.alk.harness.releases import (
     _BENCHMARK_PROOF_ENGINES,
     ENVIRONMENT_MANIFEST,
@@ -219,9 +223,16 @@ def _build_python_wheel_package(
     extra_files: Mapping[str, str] | None = None,
     base_section: str = "",
     answer_exposure: str = "withheld",
+    persona_entrypoint: str | None = None,
+    events_entrypoint: str | None = None,
 ) -> Path:
     withheld_list = ["src/parcel_desk/held/**"] if withheld is None else withheld
     withheld_toml = json.dumps(withheld_list)
+    optional_entrypoints = ""
+    if persona_entrypoint is not None:
+        optional_entrypoints += f'persona = "{persona_entrypoint}"\n'
+    if events_entrypoint is not None:
+        optional_entrypoints += f'events = "{events_entrypoint}"\n'
     data_blocks = ""
     for entry in data_licenses or ():
         data_blocks += (
@@ -255,7 +266,7 @@ world = "parcel_desk.world:ParcelDesk"
 tasks = "parcel_desk.held.tasks:Tasks"
 verifier = "parcel_desk.held.verify:Held"
 reference = "parcel_desk.held.verify:Solve"
-
+{optional_entrypoints}
 [splits]
 train = {train}
 test = {test}
@@ -834,15 +845,17 @@ def test_certify_python_wheel_from_packed_archive_and_deterministic_reseal(
 
 
 def test_certify_python_wheel_sampling_reports_checked_and_total(tmp_path: Path) -> None:
-    pkg_dir = _build_python_wheel_package(tmp_path / "pkg", train=5, test=3)
-    result = certify_package(pkg_dir, max_sample=4)
+    pkg_dir = _build_python_wheel_package(tmp_path / "pkg", train=200, test=5)
+    result = certify_package(pkg_dir)
 
     assert result.exit_code == EXIT_CERTIFIED
-    assert result.sample.checked == 4
-    assert result.sample.total == 8
-    assert result.certificate["sample"]["checked"] == 4
-    assert result.certificate["sample"]["total"] == 8
+    assert result.sample.checked == 200
+    assert result.sample.total == 205
+    assert result.certificate["sample"]["checked"] == 200
+    assert result.certificate["sample"]["total"] == 205
     assert result.certificate["sample"]["seed"] == result.certificate["package"]["digest"]
+    c2 = next(check for check in result.checks if check.id is CheckId.C2)
+    assert "3 run(s) each" in c2.detail
 
 
 def test_certify_python_wheel_test_only_omits_public_suite(tmp_path: Path) -> None:
@@ -1350,13 +1363,15 @@ test = 0
     _write(pkg_dir, "authoring/contract.json", json.dumps({"agent": "demo"}))
 
     seen_argv: list[list[str]] = []
+    seen_jobs: list[dict[str, Any]] = []
 
     def _fake_certify_only(argv: list[str]) -> int:
         seen_argv.append(list(argv))
+        seen_jobs.append(json.loads(Path(argv[0]).read_text(encoding="utf-8")))
         bundle_out_idx = argv.index("--bundle-output") + 1
         bundle_out = Path(argv[bundle_out_idx])
         bundle_out.mkdir(parents=True, exist_ok=True)
-        (bundle_out / "bundle.json").write_text(
+        (bundle_out / BUNDLE_V2_MANIFEST).write_text(
             json.dumps({"digest": "sha256:" + "c" * 64}), encoding="utf-8"
         )
         return 0
@@ -1367,10 +1382,68 @@ test = 0
     )
     assert res.exit_code == EXIT_CERTIFIED
     assert res.runtime_kind == RuntimeKind.PROCESS_BUNDLE.value
+    assert res.releases.environment == "sha256:" + "c" * 64
     assert len(seen_argv) == 1
     assert "--certify-only" in seen_argv[0]
     assert "--bundle-output" in seen_argv[0]
+    assert "provided_bundle" not in seen_jobs[0]["metadata"]
+    assert seen_jobs[0]["runtime"]["cpu_units"] >= 2
+    assert seen_jobs[0]["runtime"]["memory_mb"] >= 2048
     assert (out_dir / CERTIFICATE_FILENAME).is_file()
+    check_map = {check.id: check for check in res.checks}
+    assert check_map[CheckId.C1].status is CheckStatus.PASSED
+    assert check_map[CheckId.C4].status is CheckStatus.PASSED
+
+    # C4 rejects a sealed bundle that retains any withheld package file.
+    withheld_pkg = tmp_path / "bundle_withheld_pkg"
+    _write(
+        withheld_pkg,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/agent-bundle-withheld"
+version = "1.0.0"
+kind = "bundle_v2"
+title = "Agent bundle"
+summary = "Wrapped private agent bundle."
+domain = "customer_support"
+modalities = ["text", "tool"]
+withheld = ["authoring/held/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "LicenseRef-Proprietary"
+
+[bundle]
+root = "authoring"
+
+[splits]
+train = 1
+test = 0
+""",
+    )
+    _write(withheld_pkg, "authoring/contract.json", json.dumps({"agent": "demo"}))
+    _write(withheld_pkg, "authoring/held/rubric.txt", "WITHHELD-RUBRIC-123456\n")
+
+    def _leaky_certify_only(argv: list[str]) -> int:
+        bundle_out = Path(argv[argv.index("--bundle-output") + 1])
+        bundle_out.mkdir(parents=True, exist_ok=True)
+        (bundle_out / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps({"digest": "sha256:" + "d" * 64}), encoding="utf-8"
+        )
+        _write(bundle_out, "held/rubric.txt", "WITHHELD-RUBRIC-123456\n")
+        return 0
+
+    leak_out = tmp_path / "bundle_leak_out"
+    leak_res = certify_package(
+        withheld_pkg, output_dir=leak_out, bundle_certifier=_leaky_certify_only
+    )
+    assert leak_res.exit_code == EXIT_REJECTED
+    c4_leak = next(check for check in leak_res.checks if check.id is CheckId.C4)
+    assert c4_leak.status is CheckStatus.FAILED
+    assert c4_leak.code == "withheld_file_present"
+    assert not (leak_out / "bundle").exists()
 
     def _failing_certify_only(argv: list[str]) -> int:
         return 1
@@ -1386,6 +1459,218 @@ test = 0
     await_res = certify_package(pkg_dir, bundle_certifier=_awaiting_certify_only)
     assert await_res.exit_code == EXIT_UNMEASURED
     assert await_res.status is CertificationStatus.UNMEASURED
+
+
+def test_certify_bundle_v2_real_local_without_mock_certifier(tmp_path: Path) -> None:
+    import sqlite3
+
+    pkg_dir = tmp_path / "real_bundle_pkg"
+    _write(
+        pkg_dir,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/local-agent-bundle"
+version = "1.0.0"
+kind = "bundle_v2"
+title = "Local agent bundle"
+summary = "Minimal local HTTP chat agent bundle."
+domain = "customer_support"
+modalities = ["text"]
+withheld = ["solution/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+holder = "Acme Corp"
+notice = "NOTICE"
+
+[bundle]
+root = "authoring"
+
+[splits]
+train = 1
+test = 0
+""",
+    )
+    _write(pkg_dir, "NOTICE", "Copyright Acme Corp\n")
+    _write(pkg_dir, "solution/notes.txt", "WITHHELD-ORACLE-NOTES-99999\n")
+    _write(
+        pkg_dir,
+        "source/server.py",
+        """\
+from __future__ import annotations
+
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        body = json.dumps({"content": "Hello! I am ready to help."}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "8080"))
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+""",
+    )
+    _write(
+        pkg_dir,
+        "authoring/contract.json",
+        json.dumps(
+            {
+                "agent": "local-agent-bundle",
+                "modality": "chat",
+                "data_store": {"kind": "in_process"},
+                "runtime": {
+                    "language": "python",
+                    "command": ["python3", "server.py"],
+                    "interface": {
+                        "kind": "http",
+                        "protocol": "fi.alk",
+                        "port": 8080,
+                        "path": "/chat",
+                        "health_path": "/health",
+                    },
+                },
+                "tools": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    check_src = "def check(world, calls):\n    return None\n"
+    _write(
+        pkg_dir,
+        "authoring/sub_goals.json",
+        json.dumps(
+            {
+                "sub_goals": [
+                    {
+                        "name": "responds_cleanly",
+                        "what": "Agent handles a basic greeting.",
+                        "check": check_src,
+                        "judged": "",
+                        "output": "pass_fail",
+                        "overlay": "",
+                        "reference": "greeting",
+                        "observed": "assistant response",
+                        "verifier": "code",
+                        "comparison": "exact",
+                        "scope": "final state",
+                        "applicability": "always",
+                    }
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        pkg_dir,
+        "authoring/scenarios/greeting/scenario.json",
+        json.dumps(
+            {
+                "name": "greeting",
+                "scenario_key": "greeting",
+                "instruction": "Greet the customer politely.",
+                "persona": {
+                    "name": "Sam",
+                    "initial_message": "Hello there!",
+                    "languages": ["English"],
+                },
+                "sub_goals": ["responds_cleanly"],
+                "max_turns": 3,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        pkg_dir,
+        "authoring/scenarios/greeting/setup.py",
+        "def setup(world):\n    return None\n",
+    )
+    _write(
+        pkg_dir,
+        "authoring/scenarios/greeting/ready.py",
+        "def ready(world):\n    return None\n",
+    )
+    _write(
+        pkg_dir,
+        "authoring/scenarios/greeting/checks/responds_cleanly.py",
+        _make_check_file(check_src),
+    )
+    from fi.alk.harness.provision import source_fingerprint
+    from fi.alk.harness.source_model import SourceModel
+    from fi.alk.harness.world_ir import WorldIR
+
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(pkg_dir / "source"),
+        engine="postgres",
+    )
+    world_ir = WorldIR.create(
+        source_model_fingerprint=source_model.fingerprint,
+        tables=(),
+    )
+    _write(
+        pkg_dir,
+        "authoring/generic-harness/source-model.json",
+        source_model.model_dump_json(indent=2) + "\n",
+    )
+    _write(
+        pkg_dir,
+        "authoring/generic-harness/world-ir.json",
+        world_ir.model_dump_json(indent=2) + "\n",
+    )
+    sqlite3.connect(pkg_dir / "authoring" / "world.sqlite").close()
+
+    out_dir = tmp_path / "real_bundle_out"
+    res = certify_package(pkg_dir, output_dir=out_dir)
+
+    assert res.exit_code == EXIT_CERTIFIED, f"{res.error_code}: {res.error_detail}"
+    assert res.status is CertificationStatus.CERTIFIED
+    assert res.runtime_kind == RuntimeKind.PROCESS_BUNDLE.value
+    assert res.releases.environment is not None
+    assert res.releases.environment.startswith("sha256:")
+    assert (out_dir / CERTIFICATE_FILENAME).is_file()
+    assert (out_dir / "bundle" / BUNDLE_V2_MANIFEST).is_file()
+    assert not (out_dir / "bundle" / "solution").exists()
+    check_map = {check.id: check for check in res.checks}
+    assert check_map[CheckId.C1].status is CheckStatus.PASSED
+    assert check_map[CheckId.C4].status is CheckStatus.PASSED
 
 
 # --- licenses, hosted rules, forks, and bad inputs -----------------------------------
@@ -1677,3 +1962,510 @@ class Solve(Reference):
     )
     assert code_fork == EXIT_CERTIFIED
     assert (out_fork / CERTIFICATE_FILENAME).is_file()
+
+
+# --- output directory safety, ownership, overlap, and staged replacement -------------
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, bytes | str]]:
+    """Capture every file, directory, and symlink beneath ``root`` for preservation checks."""
+    entries: dict[str, tuple[str, bytes | str]] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            entries[rel] = ("symlink", os.readlink(path))
+        elif path.is_dir():
+            entries[rel] = ("dir", "")
+        else:
+            entries[rel] = ("file", path.read_bytes())
+    return entries
+
+
+def test_certify_refuses_output_dir_overlapping_inputs_and_preserves_files(
+    tmp_path: Path,
+) -> None:
+    # 1. Existing release_pair package directory used directly as --output.
+    rp_pkg = _build_release_pair_package(tmp_path / "rp_pkg")
+    rp_before = _snapshot_tree(rp_pkg)
+
+    res_same = certify_package(rp_pkg, output_dir=rp_pkg)
+    assert res_same.exit_code == EXIT_BAD_INPUT
+    assert res_same.status is CertificationStatus.BAD_INPUT
+    assert res_same.error_code == "output_dir_overlap"
+    assert res_same.certificate_path is None
+    assert _snapshot_tree(rp_pkg) == rp_before
+
+    cli_same = env_certify.main(["--package", str(rp_pkg), "--output", str(rp_pkg)])
+    assert cli_same == EXIT_BAD_INPUT
+    assert _snapshot_tree(rp_pkg) == rp_before
+
+    # 2. Output dir nested inside input package directory.
+    wheel_pkg = _build_python_wheel_package(tmp_path / "wheel_pkg", train=1, test=1)
+    wheel_before = _snapshot_tree(wheel_pkg)
+    nested_out = wheel_pkg / "nested_out"
+    res_inside = certify_package(wheel_pkg, output_dir=nested_out)
+    assert res_inside.exit_code == EXIT_BAD_INPUT
+    assert res_inside.error_code == "output_dir_overlap"
+    assert not nested_out.exists()
+    assert _snapshot_tree(wheel_pkg) == wheel_before
+
+    # 3. Output dir is an ancestor of directory input or archive input.
+    parent_dir = tmp_path / "parent_holder"
+    child_pkg = _build_python_wheel_package(parent_dir / "pkg", train=1, test=1)
+    parent_before = _snapshot_tree(parent_dir)
+    res_ancestor = certify_package(child_pkg, output_dir=parent_dir)
+    assert res_ancestor.exit_code == EXIT_BAD_INPUT
+    assert res_ancestor.error_code == "output_dir_overlap"
+    assert _snapshot_tree(parent_dir) == parent_before
+
+    packed_holder = tmp_path / "packed_holder"
+    packed = pack(wheel_pkg, packed_holder)
+    packed_before = _snapshot_tree(packed_holder)
+    res_archive_parent = certify_package(packed.archive_path, output_dir=packed_holder)
+    assert res_archive_parent.exit_code == EXIT_BAD_INPUT
+    assert res_archive_parent.error_code == "output_dir_overlap"
+    assert _snapshot_tree(packed_holder) == packed_before
+
+    # 4. Output dir overlaps --base input directory.
+    base_dir = _build_python_wheel_package(
+        tmp_path / "base_overlap", name="@acme/base-overlap", train=1, test=1
+    )
+    packed_base = pack(base_dir, tmp_path / "base_overlap_packed")
+    fork_dir = _build_python_wheel_package(
+        tmp_path / "fork_overlap",
+        name="@acme/fork-overlap",
+        train=1,
+        test=0,
+        base_section=(
+            "\n[base]\n"
+            'ref = "@acme/base-overlap@1.0.0"\n'
+            f'digest = "{packed_base.package_digest}"\n'
+            'override = ["tasks"]\n'
+        ),
+    )
+    base_before = _snapshot_tree(base_dir)
+    res_base_overlap = certify_package(fork_dir, base=base_dir, output_dir=base_dir)
+    assert res_base_overlap.exit_code == EXIT_BAD_INPUT
+    assert res_base_overlap.error_code == "output_dir_overlap"
+    assert _snapshot_tree(base_dir) == base_before
+
+
+def test_certify_refuses_unowned_nonempty_or_invalid_output_dir_and_preserves_files(
+    tmp_path: Path,
+) -> None:
+    pkg = _build_python_wheel_package(tmp_path / "pkg", train=1, test=1)
+
+    # 1. Existing regular file as output_dir.
+    regular_file = tmp_path / "not_a_dir"
+    regular_file.write_text("precious file\n", encoding="utf-8")
+    res_file = certify_package(pkg, output_dir=regular_file)
+    assert res_file.exit_code == EXIT_BAD_INPUT
+    assert res_file.error_code == "output_dir_invalid"
+    assert regular_file.read_text(encoding="utf-8") == "precious file\n"
+
+    # 2. Symlink (pointing to an empty dir and dangling) as output_dir.
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    symlink_out = tmp_path / "symlink_out"
+    symlink_out.symlink_to(real_target)
+    res_sym = certify_package(pkg, output_dir=symlink_out)
+    assert res_sym.exit_code == EXIT_BAD_INPUT
+    assert res_sym.error_code == "output_dir_invalid"
+    assert symlink_out.is_symlink()
+    assert list(real_target.iterdir()) == []
+
+    dangling_out = tmp_path / "dangling_out"
+    dangling_out.symlink_to(tmp_path / "does_not_exist_target")
+    res_dangling = certify_package(pkg, output_dir=dangling_out)
+    assert res_dangling.exit_code == EXIT_BAD_INPUT
+    assert res_dangling.error_code == "output_dir_invalid"
+    assert dangling_out.is_symlink()
+
+    # 3. Unrelated existing release directory (has environment/ & suite/, no certificate.json).
+    other_release = tmp_path / "other_release"
+    _write(other_release, "environment/release.json", '{"name": "keep"}\n')
+    _write(other_release, "suite/suite.json", '{"name": "keep_suite"}\n')
+    release_before = _snapshot_tree(other_release)
+    res_unowned_release = certify_package(pkg, output_dir=other_release)
+    assert res_unowned_release.exit_code == EXIT_BAD_INPUT
+    assert res_unowned_release.error_code == "output_dir_not_owned"
+    assert _snapshot_tree(other_release) == release_before
+
+    # 4. Non-empty directory with valid certificate.json PLUS an unrelated file.
+    mixed_dir = tmp_path / "mixed_dir"
+    _write(
+        mixed_dir,
+        CERTIFICATE_FILENAME,
+        json.dumps({"schema_version": CERTIFICATION_SCHEMA_VERSION, "status": "certified"}),
+    )
+    _write(mixed_dir, "notes.txt", "do not touch\n")
+    mixed_before = _snapshot_tree(mixed_dir)
+    res_mixed = certify_package(pkg, output_dir=mixed_dir)
+    assert res_mixed.exit_code == EXIT_BAD_INPUT
+    assert res_mixed.error_code == "output_dir_not_owned"
+    assert _snapshot_tree(mixed_dir) == mixed_before
+
+    # 5. Directory with certificate.json having wrong schema_version.
+    wrong_schema_dir = tmp_path / "wrong_schema_dir"
+    _write(
+        wrong_schema_dir,
+        CERTIFICATE_FILENAME,
+        json.dumps({"schema_version": "other.schema.v1"}),
+    )
+    wrong_before = _snapshot_tree(wrong_schema_dir)
+    res_wrong = certify_package(pkg, output_dir=wrong_schema_dir)
+    assert res_wrong.exit_code == EXIT_BAD_INPUT
+    assert res_wrong.error_code == "output_dir_not_owned"
+    assert _snapshot_tree(wrong_schema_dir) == wrong_before
+
+    # 6. Directory with valid certificate.json PLUS a symlink named environment.
+    symlink_entry_dir = tmp_path / "symlink_entry_dir"
+    _write(
+        symlink_entry_dir,
+        CERTIFICATE_FILENAME,
+        json.dumps({"schema_version": CERTIFICATION_SCHEMA_VERSION, "status": "certified"}),
+    )
+    external_env = tmp_path / "external_env"
+    _write(external_env, "data.txt", "keep external\n")
+    (symlink_entry_dir / "environment").symlink_to(external_env)
+    sym_dir_before = _snapshot_tree(symlink_entry_dir)
+    res_sym_entry = certify_package(pkg, output_dir=symlink_entry_dir)
+    assert res_sym_entry.exit_code == EXIT_BAD_INPUT
+    assert res_sym_entry.error_code == "output_dir_not_owned"
+    assert _snapshot_tree(symlink_entry_dir) == sym_dir_before
+    assert (external_env / "data.txt").read_text(encoding="utf-8") == "keep external\n"
+
+
+def test_failed_certification_preserves_existing_owned_outputs(tmp_path: Path) -> None:
+    good_pkg = _build_python_wheel_package(tmp_path / "good_pkg", train=1, test=1)
+    out_dir = tmp_path / "owned_out"
+    first = certify_package(good_pkg, output_dir=out_dir)
+    assert first.exit_code == EXIT_CERTIFIED
+    before = _snapshot_tree(out_dir)
+    assert (out_dir / ENVIRONMENT_RELEASE_ARCHIVE).is_file()
+    assert (out_dir / "environment").is_dir()
+
+    # BAD_INPUT (missing package and reduced policy) preserves every existing file.
+    bad_missing = certify_package(tmp_path / "does_not_exist", output_dir=out_dir)
+    assert bad_missing.exit_code == EXIT_BAD_INPUT
+    assert _snapshot_tree(out_dir) == before
+
+    bad_policy = certify_package(good_pkg, output_dir=out_dir, max_sample=1)
+    assert bad_policy.exit_code == EXIT_BAD_INPUT
+    assert _snapshot_tree(out_dir) == before
+
+    # REJECTED preserves every existing file.
+    vacuous_verify = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Evidence, EvidenceVerifier, FinishedRun, Reference, Task
+
+
+class Held(EvidenceVerifier):
+    def verify(self, run: FinishedRun) -> Evidence:
+        return Evidence(passed=True, world_state=run.state)
+
+
+class Solve(Reference):
+    def solve(self, task: Task, call) -> None:
+        call("reroute", parcel_id=task.private["id"], address=task.private["address"])
+"""
+    rejected_pkg = _build_python_wheel_package(
+        tmp_path / "rejected_pkg", train=1, test=1, verify_source=vacuous_verify
+    )
+    rejected = certify_package(rejected_pkg, output_dir=out_dir)
+    assert rejected.exit_code == EXIT_REJECTED
+    assert _snapshot_tree(out_dir) == before
+
+    # UNMEASURED preserves every existing file.
+    unmeasured_verify = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Evidence, EvidenceVerifier, FinishedRun, Reference, Task
+
+
+class Held(EvidenceVerifier):
+    def verify(self, run: FinishedRun) -> Evidence:
+        return Evidence(passed=None, reason="cannot measure")
+
+
+class Solve(Reference):
+    def solve(self, task: Task, call) -> None:
+        call("reroute", parcel_id=task.private["id"], address=task.private["address"])
+"""
+    unmeasured_pkg = _build_python_wheel_package(
+        tmp_path / "unmeasured_pkg", train=1, test=1, verify_source=unmeasured_verify
+    )
+    unmeasured = certify_package(unmeasured_pkg, output_dir=out_dir)
+    assert unmeasured.exit_code == EXIT_UNMEASURED
+    assert _snapshot_tree(out_dir) == before
+
+
+def test_recertifying_owned_output_dir_stages_and_restores_on_swap_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.envkit import certify as certify_module
+
+    pkg_v1 = _build_python_wheel_package(
+        tmp_path / "pkg_v1", version="1.0.0", train=2, test=1
+    )
+    pkg_v2 = _build_python_wheel_package(
+        tmp_path / "pkg_v2", version="2.0.0", train=0, test=2
+    )
+    out_dir = tmp_path / "owned_stage_out"
+
+    first = certify_package(pkg_v1, output_dir=out_dir)
+    assert first.exit_code == EXIT_CERTIFIED
+    assert (out_dir / PUBLIC_SUITE_RELEASE_ARCHIVE).is_file()
+    assert (out_dir / "public_suite").is_dir()
+    v1_snapshot = _snapshot_tree(out_dir)
+
+    # Simulate a failure partway through installing staged replacements into out_dir.
+    real_rename = certify_module.os.rename
+    install_moves = 0
+
+    def _failing_swap_rename(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        nonlocal install_moves
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if dst_path.parent == out_dir.resolve() and ".stage-" in src_path.parent.name:
+            install_moves += 1
+            if install_moves == 2:
+                raise OSError("simulated swap failure")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(certify_module.os, "rename", _failing_swap_rename)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        certify_package(pkg_v2, output_dir=out_dir)
+
+    # Previous v1 outputs must be completely restored with no temp staging/backup leftovers.
+    assert _snapshot_tree(out_dir) == v1_snapshot
+    leftovers = [
+        entry.name
+        for entry in out_dir.parent.iterdir()
+        if entry.name.startswith(f".{out_dir.name}.")
+    ]
+    assert leftovers == []
+
+    # Clean re-certification replaces v1 with v2 and removes stale public_suite artifacts.
+    monkeypatch.setattr(certify_module.os, "rename", real_rename)
+    second = certify_package(pkg_v2, output_dir=out_dir)
+    assert second.exit_code == EXIT_CERTIFIED
+    assert second.releases.environment != first.releases.environment
+    cert_v2 = json.loads((out_dir / CERTIFICATE_FILENAME).read_text(encoding="utf-8"))
+    assert cert_v2["package"]["version"] == "2.0.0"
+    assert not (out_dir / PUBLIC_SUITE_RELEASE_ARCHIVE).exists()
+    assert not (out_dir / "public_suite").exists()
+    leftovers_after = [
+        entry.name
+        for entry in out_dir.parent.iterdir()
+        if entry.name.startswith(f".{out_dir.name}.")
+    ]
+    assert leftovers_after == []
+
+
+# --- certification policy enforcement (200 sample, 3 runs) ---------------------------
+
+
+def test_certification_enforces_full_policy_and_rejects_reduced_coverage(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pkg = _build_python_wheel_package(tmp_path / "policy_pkg", train=3, test=2)
+
+    for bad_sample in (0, 1, 4, 199, 201):
+        res = certify_package(pkg, max_sample=bad_sample)
+        assert res.exit_code == EXIT_BAD_INPUT
+        assert res.status is CertificationStatus.BAD_INPUT
+        assert res.error_code == "invalid_max_sample"
+        assert res.releases == ReleaseDigests()
+        assert res.preview is None
+
+    for bad_runs in (0, 1, 2):
+        res = certify_package(pkg, reference_runs=bad_runs)
+        assert res.exit_code == EXIT_BAD_INPUT
+        assert res.status is CertificationStatus.BAD_INPUT
+        assert res.error_code == "invalid_reference_runs"
+        assert res.releases == ReleaseDigests()
+        assert res.preview is None
+
+    # env_certify CLI rejects --max-sample 1 and --runs 1 and never issues a certified result.
+    out_both = tmp_path / "cli_reduced_both"
+    code_both = env_certify.main(
+        [
+            "--package",
+            str(pkg),
+            "--output",
+            str(out_both),
+            "--max-sample",
+            "1",
+            "--runs",
+            "1",
+        ]
+    )
+    payload_both = json.loads(capsys.readouterr().out)
+    assert code_both == EXIT_BAD_INPUT
+    assert payload_both["status"] == "bad_input"
+    assert payload_both["error"]["code"] == "invalid_max_sample"
+    assert not (out_both / ENVIRONMENT_RELEASE_ARCHIVE).exists()
+
+    out_runs = tmp_path / "cli_reduced_runs"
+    code_runs = env_certify.main(
+        [
+            "--package",
+            str(pkg),
+            "--output",
+            str(out_runs),
+            "--runs",
+            "1",
+        ]
+    )
+    payload_runs = json.loads(capsys.readouterr().out)
+    assert code_runs == EXIT_BAD_INPUT
+    assert payload_runs["status"] == "bad_input"
+    assert payload_runs["error"]["code"] == "invalid_reference_runs"
+    assert not (out_runs / ENVIRONMENT_RELEASE_ARCHIVE).exists()
+
+    # Reduced coverage works only in test mode (test_package) and never emits a full certificate.
+    reduced = test_package(pkg, max_tasks=2, reference_runs=1)
+    assert reduced.exit_code == EXIT_CERTIFIED
+    assert reduced.sample.checked == 2
+    assert reduced.sample.total == 5
+    assert [check.id for check in reduced.checks] == [
+        CheckId.C1,
+        CheckId.C2,
+        CheckId.C3,
+        CheckId.C4,
+        CheckId.C5,
+    ]
+    assert reduced.output_dir is None
+    assert reduced.certificate_path is None
+    assert reduced.preview is None
+    assert reduced.releases == ReleaseDigests()
+
+
+# --- C5 observation collection errors (persona opening & event source) ---------------
+
+
+def test_c5_marks_unmeasured_when_persona_opening_fails(tmp_path: Path) -> None:
+    broken_persona = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Persona
+
+
+class BrokenPersona(Persona):
+    def opening(self) -> str:
+        raise RuntimeError("persona opening crashed")
+
+    def reply(self, agent_text: str) -> str:
+        return "ok"
+"""
+    pkg = _build_python_wheel_package(
+        tmp_path / "broken_persona_pkg",
+        train=1,
+        test=1,
+        persona_entrypoint="parcel_desk.persona:BrokenPersona",
+        extra_files={"src/parcel_desk/persona.py": broken_persona},
+    )
+    out_dir = tmp_path / "broken_persona_out"
+    result = certify_package(pkg, output_dir=out_dir)
+
+    assert result.exit_code == EXIT_UNMEASURED
+    assert result.status is CertificationStatus.UNMEASURED
+    c5 = next(check for check in result.checks if check.id is CheckId.C5)
+    assert c5.status is CheckStatus.UNMEASURED
+    assert c5.code == "observation_collection_failed"
+    assert "persona_opening" in c5.detail
+    assert "persona opening crashed" in c5.detail
+    assert result.releases == ReleaseDigests()
+    assert not (out_dir / ENVIRONMENT_RELEASE_ARCHIVE).exists()
+
+
+def test_c5_marks_unmeasured_when_event_source_fails(tmp_path: Path) -> None:
+    broken_events = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Event, EventSource, Task
+
+
+class BrokenEvents(EventSource):
+    def events(self, task: Task, seed: int) -> list[Event]:
+        raise RuntimeError("event stream failed")
+"""
+    pkg = _build_python_wheel_package(
+        tmp_path / "broken_events_pkg",
+        train=1,
+        test=1,
+        events_entrypoint="parcel_desk.events:BrokenEvents",
+        extra_files={"src/parcel_desk/events.py": broken_events},
+    )
+    out_dir = tmp_path / "broken_events_out"
+    result = certify_package(pkg, output_dir=out_dir)
+
+    assert result.exit_code == EXIT_UNMEASURED
+    assert result.status is CertificationStatus.UNMEASURED
+    c5 = next(check for check in result.checks if check.id is CheckId.C5)
+    assert c5.status is CheckStatus.UNMEASURED
+    assert c5.code == "observation_collection_failed"
+    assert "events" in c5.detail
+    assert "event stream failed" in c5.detail
+    assert result.releases == ReleaseDigests()
+    assert not (out_dir / ENVIRONMENT_RELEASE_ARCHIVE).exists()
+
+
+def test_c5_marks_unmeasured_when_persona_opening_times_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ok_persona = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Persona
+
+
+class OkPersona(Persona):
+    def opening(self) -> str:
+        return "Hello from customer"
+
+    def reply(self, agent_text: str) -> str:
+        return "thanks"
+"""
+    ok_events = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Event, EventSource, Task
+
+
+class OkEvents(EventSource):
+    def events(self, task: Task, seed: int) -> list[Event]:
+        return [Event(after_call=0, text="normal event notice")]
+"""
+    pkg = _build_python_wheel_package(
+        tmp_path / "timeout_persona_pkg",
+        train=1,
+        test=1,
+        persona_entrypoint="parcel_desk.persona:OkPersona",
+        events_entrypoint="parcel_desk.events:OkEvents",
+        extra_files={
+            "src/parcel_desk/persona.py": ok_persona,
+            "src/parcel_desk/events.py": ok_events,
+        },
+    )
+
+    def _timeout_opening(self: WorldChild, *, timeout: float | None = None) -> str:
+        del timeout
+        self.close()
+        raise ChildTimeoutError("persona opening timed out")
+
+    monkeypatch.setattr(WorldChild, "persona_opening", _timeout_opening)
+    result = certify_package(pkg)
+
+    assert result.exit_code == EXIT_UNMEASURED
+    assert result.status is CertificationStatus.UNMEASURED
+    c5 = next(check for check in result.checks if check.id is CheckId.C5)
+    assert c5.status is CheckStatus.UNMEASURED
+    assert c5.code == "observation_collection_failed"
+    assert "persona_opening" in c5.detail
+    assert "persona opening timed out" in c5.detail
