@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tarfile
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -18,6 +19,39 @@ from fi.alk.envkit import refs as envkit_refs
 AGENT_LEARNING_RELEASE_REGISTRY_KIND = "agent-learning.release-registry.v1"
 
 ALLOWED_VISIBILITIES = ("private", "team", "org", "public")
+
+_STORED_VERSION_RE = re.compile(
+    r"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?\Z",
+    re.ASCII,
+)
+
+
+def _stored_version_sort_key(
+    version: str,
+) -> tuple[int, int, int, int, int, tuple[tuple[int, int, str], ...], str]:
+    normalized_version = version.strip()
+    match = _STORED_VERSION_RE.match(normalized_version)
+    if match is None:
+        return (0, 0, 0, 0, 0, (), normalized_version)
+    major_text, minor_text, patch_text, prerelease_text = match.groups()
+    is_release = 1 if prerelease_text is None else 0
+    prerelease_parts = (
+        ()
+        if prerelease_text is None
+        else tuple(
+            (0, int(identifier), "") if identifier.isdigit() else (1, 0, identifier)
+            for identifier in prerelease_text.split(".")
+        )
+    )
+    return (
+        1,
+        int(major_text),
+        int(minor_text),
+        int(patch_text),
+        is_release,
+        prerelease_parts,
+        normalized_version,
+    )
 
 
 def _now_iso() -> str:
@@ -222,7 +256,7 @@ def list_environment_versions(
         ):
             versions.append(manifest)
     versions.sort(
-        key=lambda entry: envkit_refs.parse_semver(str(entry["version"])),
+        key=lambda entry: _stored_version_sort_key(str(entry.get("version") or "")),
         reverse=True,
     )
     return versions
@@ -300,9 +334,9 @@ def list_installed_environments(install_root: str | Path) -> list[dict[str, Any]
     installs = list((lock_data.get("installs") or {}).values())
     installs.sort(
         key=lambda record: (
-            record.get("owner", ""),
-            record.get("name", ""),
-            envkit_refs.parse_semver(str(record.get("version", "0.0.0"))),
+            str(record.get("owner") or ""),
+            str(record.get("name") or ""),
+            _stored_version_sort_key(str(record.get("version") or "")),
         )
     )
     return installs

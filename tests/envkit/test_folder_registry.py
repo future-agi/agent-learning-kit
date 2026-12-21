@@ -929,3 +929,310 @@ def test_publish_invalid_manifest_stops_cleanly_without_registry_artifacts(
             registry_dir=unmatched_entrypoint_registry,
         )
     assert not unmatched_entrypoint_registry.exists()
+
+
+def _write_legacy_release_manifest(
+    registry_dir: Path,
+    *,
+    owner: str,
+    name: str,
+    version: str,
+    visibility: str = "public",
+) -> Path:
+    version_dir = registry_dir / owner / name / version
+    version_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = version_dir / "release.tar.gz"
+    archive_path.write_bytes(b"legacy-archive")
+    manifest = {
+        "kind": release_registry.AGENT_LEARNING_RELEASE_REGISTRY_KIND,
+        "ref": f"{owner}/{name}@{version}",
+        "owner": owner,
+        "name": name,
+        "version": version,
+        "visibility": visibility,
+        "org": owner,
+        "team": None,
+        "sha256": "0" * 64,
+        "file_count": 1,
+        "archive": str(archive_path),
+        "published_at": "2026-01-01T00:00:00Z",
+        "metadata": {},
+    }
+    manifest_path = version_dir / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
+def _legacy_install_record(
+    install_dir: Path,
+    *,
+    owner: str,
+    name: str,
+    version: str,
+) -> dict[str, object]:
+    return {
+        "ref": f"{owner}/{name}@{version}",
+        "owner": owner,
+        "name": name,
+        "version": version,
+        "visibility": "public",
+        "sha256": "0" * 64,
+        "install_path": str(install_dir / owner / name / version),
+        "file_count": 1,
+        "installed_at": "2026-01-01T00:00:00Z",
+    }
+
+
+def test_list_environment_versions_tolerates_legacy_prereleases_and_keeps_strict_writes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_dir = tmp_path / "source"
+    registry_dir = tmp_path / "registry"
+    install_dir = tmp_path / "installed"
+    _write_text(source_dir, "environment.json", '{"name": "parcel-desk"}\n')
+
+    release_registry.publish_environment_release(
+        source_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry_dir,
+        visibility="public",
+    )
+    release_registry.publish_environment_release(
+        source_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.1.0",
+        registry_dir=registry_dir,
+        visibility="public",
+    )
+    for legacy_version in (
+        "1.0.0-rc.1",
+        "1.0.0-beta.1",
+        "1.0.0-rc.10",
+        "1.0.0-rc.2",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha",
+        "1.0.0-1",
+    ):
+        _write_legacy_release_manifest(
+            registry_dir,
+            owner="acme",
+            name="parcel-desk",
+            version=legacy_version,
+        )
+
+    expected_order = [
+        "1.1.0",
+        "1.0.0",
+        "1.0.0-rc.10",
+        "1.0.0-rc.2",
+        "1.0.0-rc.1",
+        "1.0.0-beta.1",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha",
+        "1.0.0-1",
+    ]
+    listed_versions = release_registry.list_environment_versions(
+        "acme",
+        "parcel-desk",
+        registry_dir=registry_dir,
+    )
+    assert [entry["version"] for entry in listed_versions] == expected_order
+
+    exit_code = cli_main(
+        [
+            "release",
+            "versions",
+            "acme/parcel-desk",
+            "--registry",
+            str(registry_dir),
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert [entry["version"] for entry in payload["versions"]] == expected_order
+    assert "alk env" in captured.err
+
+    with pytest.raises(RefError):
+        release_registry.parse_versioned_ref("acme/parcel-desk@1.0.0-rc.1")
+    with pytest.raises(RefError):
+        release_registry.publish_environment_release(
+            source_dir,
+            owner="acme",
+            name="parcel-desk",
+            version="1.0.0-rc.1",
+            registry_dir=registry_dir,
+        )
+    with pytest.raises(RefError):
+        release_registry.install_environment_version(
+            "acme/parcel-desk@1.0.0-rc.1",
+            registry_dir=registry_dir,
+            install_root=install_dir,
+            viewer_owner="acme",
+        )
+
+
+def test_list_installed_environments_tolerates_legacy_prerelease_records(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_dir = tmp_path / "source"
+    registry_dir = tmp_path / "registry"
+    install_dir = tmp_path / "installed"
+    _write_text(source_dir, "environment.json", '{"name": "parcel-desk"}\n')
+
+    for valid_version in ("1.0.0", "1.1.0"):
+        release_registry.publish_environment_release(
+            source_dir,
+            owner="acme",
+            name="parcel-desk",
+            version=valid_version,
+            registry_dir=registry_dir,
+            visibility="public",
+        )
+        release_registry.install_environment_version(
+            f"acme/parcel-desk@{valid_version}",
+            registry_dir=registry_dir,
+            install_root=install_dir,
+            viewer_owner="acme",
+        )
+
+    lock_path = install_dir / "installed.json"
+    lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+    for legacy_version in ("1.0.0-rc.10", "1.0.0-beta.1", "1.0.0-rc.1", "1.0.0-rc.2"):
+        record = _legacy_install_record(
+            install_dir,
+            owner="acme",
+            name="parcel-desk",
+            version=legacy_version,
+        )
+        lock_data["installs"][record["ref"]] = record
+    lock_path.write_text(
+        json.dumps(lock_data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    expected_order = [
+        "1.0.0-beta.1",
+        "1.0.0-rc.1",
+        "1.0.0-rc.2",
+        "1.0.0-rc.10",
+        "1.0.0",
+        "1.1.0",
+    ]
+    installed_records = release_registry.list_installed_environments(install_dir)
+    assert [record["version"] for record in installed_records] == expected_order
+
+    exit_code = cli_main(
+        [
+            "release",
+            "installed",
+            "--install-dir",
+            str(install_dir),
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert [record["version"] for record in payload["installed"]] == expected_order
+    assert "alk env" in captured.err
+
+
+def test_listings_tolerate_unparseable_legacy_version_strings(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_dir = tmp_path / "source"
+    registry_dir = tmp_path / "registry"
+    install_dir = tmp_path / "installed"
+    _write_text(source_dir, "environment.json", '{"name": "parcel-desk"}\n')
+
+    release_registry.publish_environment_release(
+        source_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry_dir,
+        visibility="public",
+    )
+    _write_legacy_release_manifest(
+        registry_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0-rc.1",
+    )
+    _write_legacy_release_manifest(
+        registry_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="legacy-snapshot",
+    )
+
+    expected_versions = ["1.0.0", "1.0.0-rc.1", "legacy-snapshot"]
+    listed_versions = release_registry.list_environment_versions(
+        "acme",
+        "parcel-desk",
+        registry_dir=registry_dir,
+    )
+    assert [entry["version"] for entry in listed_versions] == expected_versions
+
+    assert (
+        cli_main(
+            [
+                "release",
+                "versions",
+                "acme/parcel-desk",
+                "--registry",
+                str(registry_dir),
+            ]
+        )
+        == 0
+    )
+    versions_output = json.loads(capsys.readouterr().out)
+    assert [entry["version"] for entry in versions_output["versions"]] == expected_versions
+
+    release_registry.install_environment_version(
+        "acme/parcel-desk@1.0.0",
+        registry_dir=registry_dir,
+        install_root=install_dir,
+        viewer_owner="acme",
+    )
+    lock_path = install_dir / "installed.json"
+    lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+    for legacy_version in ("1.0.0-rc.1", "legacy-snapshot"):
+        record = _legacy_install_record(
+            install_dir,
+            owner="acme",
+            name="parcel-desk",
+            version=legacy_version,
+        )
+        lock_data["installs"][record["ref"]] = record
+    lock_path.write_text(
+        json.dumps(lock_data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    expected_installed = ["legacy-snapshot", "1.0.0-rc.1", "1.0.0"]
+    installed_records = release_registry.list_installed_environments(install_dir)
+    assert [record["version"] for record in installed_records] == expected_installed
+
+    assert (
+        cli_main(
+            [
+                "release",
+                "installed",
+                "--install-dir",
+                str(install_dir),
+            ]
+        )
+        == 0
+    )
+    installed_output = json.loads(capsys.readouterr().out)
+    assert [record["version"] for record in installed_output["installed"]] == expected_installed
