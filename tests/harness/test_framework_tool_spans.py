@@ -4292,22 +4292,21 @@ def test_a_job_s_repeat_in_the_list_is_the_observer_s_line_of_that_call(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("sent", "back", "at"),
+    ("sent", "back", "at", "expected"),
     [
         # It ran at another time than the observer's call of that tool, and nothing the two recorded is the same.
-        ({"kwargs": {"o": "A2"}}, "", 5.0),
-        ({"kwargs": {"o": "A2"}}, "failed", 5.0),
-        # At the same time, or with something the same.
-        ({"kwargs": {"o": "A2"}}, "", 1.2),
-        ({"o": "A1"}, "", 5.0),
-        ({"kwargs": {"o": "A2"}}, "Order 1", 5.0),
+        ({"kwargs": {"o": "A2"}}, "", 5.0, 2),
+        ({"kwargs": {"o": "A2"}}, "failed", 5.0, 2),
+        # At the same time with no contradicting args or result: folded with CrewAI's span of the same call.
+        ({"kwargs": {"o": "A2"}}, "", 1.2, 1),
+        # At another time, even with matching args or result: a separate call.
+        ({"o": "A1"}, "", 5.0, 2),
+        ({"kwargs": {"o": "A2"}}, "Order 1", 5.0, 2),
     ],
 )
 def test_another_tracer_s_span_of_the_observer_s_tool_is_read_as_before(
-    tmp_path: Path, sent: dict, back: str, at: float
+    tmp_path: Path, sent: dict, back: str, at: float, expected: int
 ) -> None:
-    # A reply beside the observer with another tracer's span is read as before this change: that span is a call of
-    # its own, whenever it ran and whatever it recorded.
     runtime = _beside(tmp_path, "pass", [_observed("look", "Order 1", {"o": "A1"})])
     _add(runtime,
          {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "traceai_crewai",
@@ -4315,13 +4314,11 @@ def test_another_tracer_s_span_of_the_observer_s_tool_is_read_as_before(
          {"name": "look", "arguments": json.dumps(sent), "output": back, "source": "otel", "scope": "other",
           "is_error": back == "failed", "at": at, "ended_at": at + 0.5, "event_id": "o1"})
 
-    assert len(_graded(runtime)) == 2
+    assert len(_graded(runtime)) == expected
 
 
 @pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
 def test_the_order_of_the_lines_changes_nothing_beside_the_observer(tmp_path: Path, listed: bool) -> None:
-    # Beside the reply's list it is read as before this change, and before it which of the other tracer's spans is
-    # joined with the listed call depends on the file's order: two readings.
     runtime = _beside(tmp_path, "pass", [])
     lines = [_observed("look", "done", {"o": f"A{at}"}, at=1.0 + at / 10) for at in (1, 2)]
     lines += [{"name": "look", "arguments": sent, "output": back, "source": "otel", "scope": scope, "event_id": f"{scope}{at}",
@@ -4335,7 +4332,7 @@ def test_the_order_of_the_lines_changes_nothing_beside_the_observer(tmp_path: Pa
         calls = _graded(runtime, [Call(name=name, arguments=dict(sent), result=back, at=1.0) for name, sent, back in told])
         read.add(str([(call.arguments, call.at, call.ended_at, call.runtime_ids.get("event_id")) for call in calls]))
 
-    assert len(read) == (2 if listed else 1)
+    assert len(read) == 1
 
 
 @pytest.mark.parametrize(
@@ -4457,8 +4454,8 @@ for at in range(%d):
 
 @pytest.mark.parametrize("calls", [1, 3])
 @pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
-def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_read_as_before(tmp_path: Path, calls: int, listed: bool) -> None:
-    # A reply with a span of the app's own tracer is read as before this change: the call is read once from each.
+def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_counted_once(tmp_path: Path, calls: int, listed: bool) -> None:
+    # A call recorded by CrewAI's observer, CrewAI's tracer, and the app's own tracer counts once.
     runtime = _beside(
         tmp_path,
         _listened(calls),
@@ -4467,7 +4464,7 @@ def test_a_call_that_a_tracer_of_the_app_s_own_saw_too_is_read_as_before(tmp_pat
     _noting(runtime, ("crewai", "on"))
     told = [Call(name="look", arguments={"order_id": f"A-{at}"}, result=f"Order {at}", at=1.0) for at in range(calls)]
 
-    assert len(_graded(runtime, told if listed else ())) == calls * 2
+    assert len(_graded(runtime, told if listed else ())) == calls
     notices = call_runner.tool_span_notices(runtime, _graded(runtime))
     assert call_runner.TOOL_SPANS_LEFT_OUT not in {one["code"] for one in notices}
 
@@ -5142,12 +5139,13 @@ def test_what_ran_in_a_crewai_span_that_is_no_line_sits_in_the_line_of_the_call(
     assert ask["scope"] == "traceai_crewai" and opened["delegated_to"] == ask["delegated_to"] == "Billing"
 
 
-def test_a_call_of_another_framework_s_agent_with_a_crewai_tool_inside_it_reads_as_before(tmp_path: Path) -> None:
+def test_a_call_of_another_framework_s_agent_with_a_crewai_tool_inside_it_is_kept(tmp_path: Path) -> None:
     spans = _IN_ANOTHER + 'with outer():\n    with tool("look_up", "x", order_id="A-1"): pass\n'
     runtime = _beside(tmp_path, spans, [_observed("check", "ok", {"n": 1})])
 
-    # As before this change: beside the observer CrewAI's line of that call lends and adds nothing.
-    assert sorted(call.name for call in _graded(runtime)) == ["check"]
+    # A nested CrewAI tool span inside another framework's span of the same tool with no observer
+    # line pairing is retained rather than dropped.
+    assert sorted(call.name for call in _graded(runtime)) == ["check", "look_up"]
 
 
 def _add(runtime: EnvironmentRuntime, *lines: dict) -> EnvironmentRuntime:
