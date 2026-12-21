@@ -1042,6 +1042,8 @@ def test_ts_create_openai_and_options_variable_patterns(
         "if (process.env.K) {\n  cfg.apiKey = process.env.K;\n}\n": True,
         "process.env.K && (cfg.apiKey = process.env.K);\n": True,
         "// cfg.apiKey = process.env.K;\n": True,
+        "function setKey() {\n  cfg.apiKey = process.env.K;\n}\n": True,
+        "onReady(() => {\n  cfg.apiKey = process.env.K;\n});\n": True,
     }
     for idx, (assign, needs_default_key) in enumerate(prop_assign_cases.items()):
         prop_assign = tmp_path / f"prop_assign_{idx}"
@@ -1304,6 +1306,50 @@ _MASTRA_DEPS = {
             id="aliased-default-import-beside-module-keyed-binding",
         ),
         pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "const { generateText } = require('ai');\n"
+            "const { openai: def, createOpenAI } = require('@ai-sdk/openai');\n"
+            "const a = () => {\n"
+            "  const openai = createOpenAI({ apiKey: process.env.K });\n"
+            "  return openai('gpt-4o');\n"
+            "};\n"
+            "module.exports = () => generateText({ model: def('gpt-4o'), prompt: 'hi' });\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="commonjs-aliased-default-beside-local-keyed-binding",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "import { openai } from './providers';\n"
+            "export function a() {\n"
+            "  const openai = createOpenAI({ apiKey: process.env.K });\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'a' });\n"
+            "}\n"
+            "export function b() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'b' });\n"
+            "}\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="local-keyed-binding-beside-imported-name",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "const openai = createOpenAI({ apiKey: process.env.K });\n"
+            "export const a = () => generateText({ model: openai('gpt-4o'), prompt: 'a' });\n"
+            "export const run = (openai: any) =>\n"
+            "  generateText({ model: openai('gpt-4o'), prompt: 'b' });\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="module-keyed-binding-beside-parameter",
+        ),
+        pytest.param(
             _MASTRA_DEPS,
             "mastra",
             "import OpenAI from 'openai';\n"
@@ -1411,6 +1457,108 @@ def test_ts_keyed_factory_skip_applies_only_to_keyed_calls(
     req = set(res["env_vars"]["required"])
     assert required <= req
     assert not (not_required & req)
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("helpers", "needs_default_key"),
+    [
+        pytest.param(
+            "export function a() {\n"
+            "  const opts = { apiKey: process.env.K };\n"
+            "  return new OpenAI(opts);\n"
+            "}\n"
+            "export function b(opts: any) {\n"
+            "  return new OpenAI(opts);\n"
+            "}\n",
+            True,
+            id="keyed-local-beside-untyped-parameter",
+        ),
+        pytest.param(
+            "export function a() {\n"
+            "  const cfg: any = {};\n"
+            "  cfg.apiKey = process.env.K;\n"
+            "  return new OpenAI(cfg);\n"
+            "}\n"
+            "export function b(cfg: any) {\n"
+            "  return new OpenAI(cfg);\n"
+            "}\n",
+            True,
+            id="property-keyed-local-beside-parameter",
+        ),
+        pytest.param(
+            "export function a(o: { apiKey: string }) {\n"
+            "  return new OpenAI(o);\n"
+            "}\n"
+            "export function b(o: any) {\n"
+            "  return new OpenAI(o);\n"
+            "}\n",
+            True,
+            id="typed-parameter-beside-untyped-parameter",
+        ),
+        pytest.param(
+            "const defaults = { apiKey: process.env.K };\n"
+            "export function b(defaults: any) {\n"
+            "  return new OpenAI({ ...defaults });\n"
+            "}\n",
+            True,
+            id="module-keyed-beside-spread-parameter",
+        ),
+        pytest.param(
+            "// const opts = { apiKey: process.env.K };\n"
+            "export const doc = 'const opts = { apiKey: process.env.K }';\n"
+            "export function b(opts: any) {\n"
+            "  return new OpenAI(opts);\n"
+            "}\n",
+            True,
+            id="keyed-options-only-in-comment-or-string",
+        ),
+        pytest.param(
+            "export function mk(o: { creds: { apiKey: string } }) {\n"
+            "  return new OpenAI(o);\n"
+            "}\n",
+            True,
+            id="nested-api-key-in-parameter-type",
+        ),
+        pytest.param(
+            "export function build(cfg: any): OpenAI {\n"
+            "  cfg.apiKey = process.env.K;\n"
+            "  return new OpenAI(cfg);\n"
+            "}\n",
+            False,
+            id="property-keyed-parameter-in-own-body",
+        ),
+        pytest.param(
+            "const opts = { apiKey: process.env.K };\n"
+            "export function build() {\n"
+            "  return new OpenAI(opts);\n"
+            "}\n",
+            False,
+            id="module-keyed-options-used-in-function",
+        ),
+    ],
+)
+def test_ts_option_variable_counts_as_keyed_only_when_every_binding_is_keyed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_fallback: bool,
+    helpers: str,
+    needs_default_key: bool,
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr(ser, "_get_ts_parser", lambda _suffix: None)
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {"name": "option-bindings", "dependencies": {"openai": "^4.0.0"}}
+            ),
+            "src/agent.ts": "import OpenAI from 'openai';\n" + helpers,
+        },
+    )
+    res = analyze_env_and_runtime(tmp_path, ["src/agent.ts"], "custom_loop")
+    required = res["env_vars"]["required"]
+    assert ("OPENAI_API_KEY" in required) is needs_default_key
 
 
 def test_ts_text_openai_explicit_key_scan_is_bounded(

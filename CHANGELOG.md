@@ -977,11 +977,15 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   `createOpenAI({ apiKey })` binding, an options variable, a spread or a typed `{ apiKey: string }` parameter no
   longer makes `OPENAI_API_KEY` required. The default provider still requires it: a binding counts as keyed only
   when every value assigned to it is a keyed `createOpenAI(...)` call, bindings written in comments or strings are
-  ignored, a file that imports the default `openai` from `@ai-sdk/openai` (under any name) keeps the key, an
-  `options.apiKey = ...` assignment keys the options only when it runs unconditionally, and Mastra
-  `new Agent({ model: 'openai/...' })` model strings require it on both the tree-sitter and the fallback scan.
-  Out of scope, unchanged from before: a factory imported under another name (`createOpenAI as mk`) is not
-  tracked, and `apiKey: undefined` still counts as an explicit key.
+  ignored, a file that imports the default `openai` from `@ai-sdk/openai` (under any name, ES or CommonJS) keeps
+  the key, an `options.apiKey = ...` assignment keys the options only when it runs unconditionally in the
+  options' own scope, a name counts as keyed only when every binding of it in its scope (declarations,
+  parameters, destructuring, imports, `catch` and `for...of` bindings) is keyed, an `apiKey: string` counts only
+  at the top level of a parameter's type, and Mastra `new Agent({ model: 'openai/...' })` model strings require it
+  on both the tree-sitter and the fallback scan. Out of scope: `apiKey: undefined` and a ternary that can be
+  `undefined` still count as an explicit key, `openai.chat(...)` beside a keyed client is not counted (ES modules
+  and CommonJS), a factory imported under another name (`createOpenAI as mk`) is not tracked, and a nested
+  `opts.openai` options member is not followed.
 
 ## v1.0.0-rc.1 — 2026-06-10
 
