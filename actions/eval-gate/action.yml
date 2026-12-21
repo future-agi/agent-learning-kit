@@ -1,0 +1,160 @@
+name: Future AGI eval gate
+description: >-
+  Submit evaluation data for a version to Future AGI, wait for the verdict on its gates and fail
+  the job when a gate fails. Optionally posts the result table on the pull request.
+author: Future AGI
+
+inputs:
+  api-key:
+    description: Future AGI API key (FI_API_KEY). Pass it from a secret.
+    required: true
+  secret-key:
+    description: Future AGI secret key (FI_SECRET_KEY). Pass it from a secret.
+    required: true
+  base-url:
+    description: Platform URL.
+    required: false
+    default: https://api.futureagi.com
+  project:
+    description: Project name on Future AGI.
+    required: true
+  version:
+    description: >-
+      Candidate version. Default: the short SHA of the pull request's head commit, or of the
+      pushed commit on other events.
+    required: false
+    default: ""
+  baseline-version:
+    description: Version to compare against. Needed by gates that set max_drop.
+    required: false
+    default: ""
+  data:
+    description: >-
+      Path to a JSONL file of eval data, one {eval_template, inputs, model_name?, config?} object
+      per line. Leave empty to only fetch the verdict for a version submitted earlier.
+    required: false
+    default: ""
+  gates:
+    description: >-
+      Gates as a path to a YAML or JSON file, or inline YAML or JSON:
+      a list of {eval_template, min?, max_drop?}.
+    required: true
+  timeout-minutes:
+    description: Minutes to wait for the verdict before failing with exit code 7.
+    required: false
+    default: "15"
+  inconclusive:
+    description: >-
+      How an inconclusive verdict ends the job: fail (the gate exits 2 and the job fails) or pass
+      (the gate exits 3, which this action reports as a warning and the job passes).
+    required: false
+    default: fail
+  comment:
+    description: >-
+      On pull request events, create or update one comment with the result table. Needs
+      `pull-requests: write` in the workflow's permissions.
+    required: false
+    default: "true"
+  kit-version:
+    description: The agent-learning-kit version to install from PyPI.
+    required: false
+    default: "0.3.8"
+
+outputs:
+  verdict:
+    description: pass, fail or inconclusive; empty when no verdict was reached.
+    value: ${{ steps.gate.outputs.verdict }}
+  report:
+    description: Path to the JSON report.
+    value: ${{ steps.gate.outputs.report }}
+  exit-code:
+    description: The gate's exit code.
+    value: ${{ steps.gate.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: "3.12"
+
+    - name: Install agent-learning-kit
+      shell: bash
+      env:
+        KIT_VERSION: ${{ inputs.kit-version }}
+      run: python -m pip install --disable-pip-version-check "agent-learning-kit==${KIT_VERSION}"
+
+    - name: Run the eval gate
+      id: gate
+      shell: bash
+      env:
+        FI_API_KEY: ${{ inputs.api-key }}
+        FI_SECRET_KEY: ${{ inputs.secret-key }}
+        FI_BASE_URL: ${{ inputs.base-url }}
+        GATE_PROJECT: ${{ inputs.project }}
+        GATE_VERSION: ${{ inputs.version }}
+        GATE_BASELINE: ${{ inputs.baseline-version }}
+        GATE_DATA: ${{ inputs.data }}
+        GATE_GATES: ${{ inputs.gates }}
+        GATE_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        GATE_INCONCLUSIVE: ${{ inputs.inconclusive }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        out_dir="${RUNNER_TEMP:-/tmp}/eval-gate"
+        mkdir -p "$out_dir"
+        report="$out_dir/report.json"
+        summary="$out_dir/summary.md"
+        version="${GATE_VERSION:-${HEAD_SHA:0:7}}"
+        if ! [[ "$GATE_TIMEOUT_MINUTES" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+          echo "::error::timeout-minutes must be a number of minutes, got '$GATE_TIMEOUT_MINUTES'."
+          exit 4
+        fi
+        timeout_seconds=$(python -c "import sys; print(float(sys.argv[1]) * 60)" "$GATE_TIMEOUT_MINUTES")
+        args=(ci gate --project "$GATE_PROJECT" --version "$version" --gates "$GATE_GATES"
+              --timeout "$timeout_seconds" --inconclusive "$GATE_INCONCLUSIVE"
+              --report "$report" --summary "$summary")
+        if [ -n "$GATE_BASELINE" ]; then args+=(--baseline-version "$GATE_BASELINE"); fi
+        if [ -n "$GATE_DATA" ]; then args+=(--data "$GATE_DATA"); else args+=(--no-submit); fi
+        set +e
+        agent-learn eval-cli "${args[@]}"
+        code=$?
+        set -e
+        verdict=""
+        if [ -f "$report" ]; then
+          verdict=$(python -c "import json, sys; print(json.load(open(sys.argv[1])).get('verdict') or '')" "$report")
+        fi
+        {
+          echo "exit-code=$code"
+          echo "verdict=$verdict"
+          echo "report=$report"
+          echo "summary=$summary"
+        } >> "$GITHUB_OUTPUT"
+        if [ -f "$summary" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Comment on the pull request
+      if: >-
+        always() && inputs.comment == 'true' && steps.gate.outputs.summary != '' &&
+        (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        SUMMARY_PATH: ${{ steps.gate.outputs.summary }}
+        COMMENT_MARKER: "<!-- fi-eval-gate:${{ inputs.project }} -->"
+      run: python "$GITHUB_ACTION_PATH/comment.py"
+
+    - name: Fail the job with the gate's exit code
+      if: always() && steps.gate.outputs.exit-code != ''
+      shell: bash
+      env:
+        GATE_EXIT_CODE: ${{ steps.gate.outputs.exit-code }}
+        GATE_INCONCLUSIVE: ${{ inputs.inconclusive }}
+      run: |
+        if [ "$GATE_EXIT_CODE" = "3" ] && [ "$GATE_INCONCLUSIVE" = "pass" ]; then
+          echo "::warning::The eval gate was inconclusive; passing because inconclusive is 'pass'."
+          exit 0
+        fi
+        exit "$GATE_EXIT_CODE"

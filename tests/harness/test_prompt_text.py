@@ -3,14 +3,23 @@ plain literals, and as written otherwise. Nothing in the customer's file is run.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 
-from fi.alk.harness.contract import AgentContract, PromptSource
+from fi.alk.harness import prompt_text as prompt_text_mod
+from fi.alk.harness.contract import (
+    AgentContract,
+    DeclaredWorker,
+    PromptSource,
+    RuleSource,
+)
+from fi.alk.harness.prompt_text import StaticBinding
 from fi.alk.harness.tools import _copy_prompt, contract_tools
 from fi.alk.providers.agent import build_authored_agent
 
@@ -459,7 +468,10 @@ def test_a_file_is_walked_once_for_all_the_parts_it_holds(
     walks: list[object] = []
     real = prompt_text._plain_strings
     monkeypatch.setattr(
-        prompt_text, "_plain_strings", lambda tree: walks.append(tree) or real(tree)
+        prompt_text,
+        "_plain_strings",
+        lambda tree, *args, **kwargs: walks.append(tree)
+        or real(tree, *args, **kwargs),
     )
     (tmp_path / "persona.py").write_text(
         "".join(f'P{number} = "Part {number}."\n' for number in range(50)),
@@ -838,3 +850,642 @@ def test_text_that_is_sliced_or_chosen_then_changed_stays_as_written(
 
     assert as_text == []
     assert excerpt == as_written(source, start, end)
+
+
+def test_fstring_prompt_and_rules_resolve_env_default_placeholders(tmp_path) -> None:
+    source = (
+        "import os\n"
+        'TEAM_SLUG = os.environ.get("DEFAULT_TEAM_SLUG", "ENG")\n'
+        'SYSTEM = f"Find the team with list_teams (use the {TEAM_SLUG} team)."\n'
+    )
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    raw_rule = (
+        "Find the team with list_teams (use the {TEAM_SLUG} team unless told otherwise)."
+    )
+    resolved_rule = (
+        "Find the team with list_teams (use the ENG team unless told otherwise)."
+    )
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
+        hard_constraints=[raw_rule],
+        rule_sources=[
+            RuleSource(rule=raw_rule, file="graph.py", quote="use the {TEAM_SLUG} team")
+        ],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == ["Find the team with list_teams (use the ENG team)."]
+    assert contract.hard_constraints == [resolved_rule]
+    matched = contract.rule_source(resolved_rule)
+    assert matched is not None
+    assert matched.file == "graph.py"
+
+
+def test_env_values_override_code_default_including_empty_string(tmp_path) -> None:
+    source = (
+        "import os\n"
+        'TEAM_SLUG = os.getenv("DEFAULT_TEAM_SLUG", default="ENG")\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team."\n'
+    )
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    for env_val, expected in [("CORE", "Use the CORE team."), ("", "Use the  team.")]:
+        contract = AgentContract(
+            agent="ticket_writer",
+            system_prompt_excerpt="quoted",
+            system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
+            hard_constraints=["Use the {TEAM_SLUG} team."],
+        )
+        as_text: list[str] = []
+        assert (
+            _copy_prompt(
+                contract,
+                tmp_path,
+                as_text=as_text,
+                env_values={"DEFAULT_TEAM_SLUG": env_val},
+            )
+            == []
+        )
+        assert as_text == [expected]
+        assert contract.hard_constraints == [expected]
+
+    or_source = (
+        "import os\n"
+        'TEAM_SLUG = os.getenv("DEFAULT_TEAM_SLUG") or "ENG"\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team."\n'
+    )
+    (tmp_path / "or_graph.py").write_text(or_source, encoding="utf-8", newline="")
+    or_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="or_graph.py", start_line=3, end_line=3)],
+        hard_constraints=["Use the {TEAM_SLUG} team."],
+    )
+    or_text: list[str] = []
+    assert (
+        _copy_prompt(
+            or_contract,
+            tmp_path,
+            as_text=or_text,
+            env_values={"DEFAULT_TEAM_SLUG": ""},
+        )
+        == []
+    )
+    assert or_text == ["Use the ENG team."]
+    assert or_contract.hard_constraints == ["Use the ENG team."]
+
+
+def test_unset_env_without_default_rewrites_rule_placeholder_to_env_name(
+    tmp_path,
+) -> None:
+    source = (
+        "import os\n"
+        'TEAM_SLUG = os.environ.get("DEFAULT_TEAM_SLUG")\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team."\n'
+    )
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
+        hard_constraints=["Use the {TEAM_SLUG} team."],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == []
+    assert contract.hard_constraints == ["Use the value set by DEFAULT_TEAM_SLUG team."]
+
+
+@pytest.mark.parametrize(
+    ("binding_line", "expected"),
+    [
+        pytest.param('TEAM_SLUG = "OPS"', "Use OPS.", id="static-constant"),
+        pytest.param(
+            'TEAM_SLUG = os.getenv("DEFAULT_TEAM_SLUG") or "ENG"',
+            "Use ENG.",
+            id="or-fallback",
+        ),
+    ],
+)
+def test_static_constant_and_or_fallback_resolve_placeholders(
+    tmp_path, binding_line: str, expected: str
+) -> None:
+    source = f'import os\n{binding_line}\nSYSTEM = f"Use {{TEAM_SLUG}}."\n'
+    assert copied(tmp_path, source, 3, 3, name="graph.py")[1] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("source", "start", "end"),
+    [
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nif flag:\n    TEAM_SLUG = "OPS"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            4,
+            4,
+            id="conditional-reassign",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nTEAM_SLUG += "2"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            3,
+            3,
+            id="augmented-assign",
+        ),
+        pytest.param(
+            'TEAM_SLUG, OTHER = "ENG", "OPS"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            2,
+            2,
+            id="tuple-unpack",
+        ),
+        pytest.param(
+            'try:\n    TEAM_SLUG = "ENG"\nexcept Exception:\n    pass\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            5,
+            5,
+            id="try-block-binding",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\ndef build(TEAM_SLUG):\n    PROMPT = f"Use {TEAM_SLUG}."\n',
+            3,
+            3,
+            id="param-shadow",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nSYSTEM = f"Use {TEAM_SLUG}."\nTEAM_SLUG = "OPS"\n',
+            2,
+            2,
+            id="later-reassign",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nTEAM_SLUG = compute_team()\nSYSTEM = f"Use {TEAM_SLUG} and {OTHER}."\n',
+            3,
+            3,
+            id="dynamic-reassign",
+        ),
+        pytest.param(
+            'from config import *\nTEAM_SLUG = "ENG"\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            3,
+            3,
+            id="star-import",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nmatch x:\n    case TEAM_SLUG:\n        pass\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            5,
+            5,
+            id="match-capture",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\n_ = [TEAM_SLUG := "OPS" for _ in range(1)]\nSYSTEM = f"Use {TEAM_SLUG}."\n',
+            3,
+            3,
+            id="comprehension-walrus",
+        ),
+        pytest.param(
+            'TEAM_SLUG = "ENG"\nfn = lambda: (\n    (TEAM_SLUG := "OPS"),\n    f"Use {TEAM_SLUG}.",\n)\n',
+            4,
+            4,
+            id="lambda-walrus",
+        ),
+    ],
+)
+def test_non_single_or_shadowed_bindings_stay_unresolved(
+    tmp_path, source: str, start: int, end: int
+) -> None:
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    raw_rule = "Use {TEAM_SLUG}."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="graph.py", start_line=start, end_line=end)
+        ],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="graph.py", quote=raw_rule)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == []
+    assert contract.system_prompt_excerpt == as_written(source, start, end)
+    assert contract.hard_constraints == [raw_rule]
+    assert contract.rule_sources[0].rule == raw_rule
+
+
+def test_rule_placeholders_ignore_unreferenced_module_constants(tmp_path) -> None:
+    source = 'TEAM_SLUG = "ENG"\nSYSTEM = "Use {TEAM_SLUG}."\n'
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    raw_rule = "Use {TEAM_SLUG}."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=2, end_line=2)],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="graph.py", quote=raw_rule)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == ["Use {TEAM_SLUG}."]
+    assert contract.hard_constraints == [raw_rule]
+    assert contract.rule_sources[0].rule == raw_rule
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            'import os\nAPI_KEY = os.environ.get("API_KEY", "demo-key")\n'
+            'SYSTEM = f"Key {API_KEY}."\n',
+            id="credential-named-default",
+        ),
+        pytest.param(
+            'import os\nENDPOINT = os.environ.get("API_ENDPOINT", "https://user:pass@api.example.com")\n'
+            'SYSTEM = f"Call {ENDPOINT}."\n',
+            id="url-with-credentials-default",
+        ),
+    ],
+)
+def test_credential_named_and_redactable_url_defaults_are_not_resolved(
+    tmp_path, source: str
+) -> None:
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=3, end_line=3)],
+        hard_constraints=["Never leak {API_KEY} or {ENDPOINT}."],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == []
+    assert contract.hard_constraints == ["Never leak {API_KEY} or {ENDPOINT}."]
+
+
+def test_placeholder_expansion_cap_blocks_amplified_prompt(
+    tmp_path, monkeypatch
+) -> None:
+    big = "x" * 10000
+    placeholders = "{BIG}" * 120
+    source = f'BIG = "{big}"\nSYSTEM = f"{placeholders}"\n'
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="graph.py", start_line=2, end_line=2)],
+    )
+    as_text: list[str] = []
+    assert _copy_prompt(contract, tmp_path, as_text=as_text) == []
+    assert as_text == []
+
+    # A `+` chain of under-cap f-strings must stop at the running cap before joining.
+    # Call prompt_text.plain_strings directly so tools.py cannot mask a missing chain cap,
+    # and assert the 3rd operand is never evaluated.
+    sixty = "{BIG}" * 60
+    operand = f'f"{sixty}"'
+    chain_source = f'BIG = "{big}"\nSYSTEM = {operand} + {operand} + {operand}\n'
+    chain_lines = chain_source.split("\n")
+    chain_tree = prompt_text_mod.python_tree(chain_lines)
+    assert chain_tree is not None
+    evaluated_fstrings: list[ast.JoinedStr] = []
+    real_literal_value = prompt_text_mod._literal_value_with_flag
+
+    def spy_literal_value(
+        node: ast.expr,
+        bindings=None,
+        shadowed=frozenset(),
+        *,
+        max_bytes: int = prompt_text_mod._MAX_RESOLVED_STRING_BYTES,
+    ):
+        if isinstance(node, ast.JoinedStr):
+            evaluated_fstrings.append(node)
+        return real_literal_value(node, bindings, shadowed, max_bytes=max_bytes)
+
+    monkeypatch.setattr(prompt_text_mod, "_literal_value_with_flag", spy_literal_value)
+    strings = prompt_text_mod.plain_strings(chain_tree)
+    assert prompt_text_mod.prompt_text(chain_lines, 2, 2, strings) is None
+    assert len(evaluated_fstrings) == 2
+
+    # Resolved expansion across parts exceeding 1 MiB falls back to lines as written
+    # without failing the save when raw excerpts stay within 1 MiB.
+    ninety = "{BIG}" * 90
+    part_source = f'BIG = "{big}"\nSYSTEM = f"{ninety}"\n'
+    (tmp_path / "part.py").write_text(part_source, encoding="utf-8", newline="")
+    (tmp_path / "extra.txt").write_text("y" * 200000, encoding="utf-8", newline="")
+    multi_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="part.py", start_line=2, end_line=2),
+            PromptSource(path="extra.txt", start_line=1, end_line=1),
+        ],
+    )
+    multi_text: list[str] = []
+    assert _copy_prompt(multi_contract, tmp_path, as_text=multi_text) == []
+    assert multi_text == []
+
+
+def test_resolve_placeholders_stops_early_when_cap_exceeded() -> None:
+    class CountingBindings(Mapping[str, StaticBinding]):
+        def __init__(self, data: dict[str, StaticBinding]) -> None:
+            self._data = data
+            self.lookups = 0
+
+        def __getitem__(self, key: str) -> StaticBinding:
+            self.lookups += 1
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    big = "x" * 100_000
+    amplified = "{BIG}" * 2000
+    bindings = CountingBindings({"BIG": StaticBinding(big, None)})
+    assert prompt_text_mod.resolve_placeholders([amplified], bindings) == [amplified]
+    assert bindings.lookups == 11
+
+    ten = "{BIG}" * 10
+    total_bindings = CountingBindings({"BIG": StaticBinding(big, None)})
+    assert prompt_text_mod.resolve_placeholders([ten, amplified], total_bindings) == [
+        big * 10,
+        amplified,
+    ]
+    assert total_bindings.lookups == 11
+
+
+def test_cross_file_rule_scope_excludes_runtime_and_non_python_placeholders(
+    tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "a.py").write_text(
+        'TEAM_SLUG = "ENG"\nA = f"Use {TEAM_SLUG}."\nA2 = f"Confirm {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "b.py").write_text(
+        'TEAM_SLUG = compute()\nB = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "c.py").write_text(
+        'OTHER = "OPS"\nTEAM_SLUG = compute()\nC = f"Use {OTHER} and {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "notes.md").write_text(
+        "Escalate to {TEAM_SLUG}.\nBe concise.\n",
+        encoding="utf-8",
+        newline="",
+    )
+
+    # 1. Runtime-only binding in a second .py file with no static bindings excludes the name.
+    raw_rule = "Escalate to {TEAM_SLUG}."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="b.py", start_line=2, end_line=2),
+        ],
+        hard_constraints=[raw_rule],
+        rule_sources=[RuleSource(rule=raw_rule, file="b.py", quote=raw_rule)],
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    assert contract.hard_constraints == [raw_rule]
+    assert contract.rule_sources[0].rule == raw_rule
+
+    # 2. A file with other static bindings still excludes its own unresolved f-string name.
+    mixed_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="c.py", start_line=3, end_line=3),
+        ],
+        hard_constraints=["Use {OTHER} and {TEAM_SLUG}."],
+    )
+    assert _copy_prompt(mixed_contract, tmp_path, as_text=[]) == []
+    assert mixed_contract.hard_constraints == ["Use OPS and {TEAM_SLUG}."]
+
+    # 3. A cited non-.py part excludes placeholder names it contains, but not unrelated ones.
+    md_conflict = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="notes.md", start_line=1, end_line=1),
+        ],
+        hard_constraints=[raw_rule],
+    )
+    assert _copy_prompt(md_conflict, tmp_path, as_text=[]) == []
+    assert md_conflict.hard_constraints == [raw_rule]
+
+    md_unrelated = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="notes.md", start_line=2, end_line=2),
+        ],
+        hard_constraints=["Use {TEAM_SLUG}."],
+    )
+    assert _copy_prompt(md_unrelated, tmp_path, as_text=[]) == []
+    assert md_unrelated.hard_constraints == ["Use ENG."]
+
+    # 4. Conservative exclusion branches in cited .py files: .format templates,
+    #    {NAME!r} conversions, format specs / expressions, and unparseable .py files.
+    conservative_files = {
+        "fmt.py": (
+            'TEAM_SLUG = "ENG"\nT = "Escalate to {TEAM_SLUG}.".format(TEAM_SLUG=compute())\n',
+            2,
+        ),
+        "conv.py": ('TEAM_SLUG = "ENG"\nR = f"Escalate to {TEAM_SLUG!r}."\n', 2),
+        "spec.py": ('TEAM_SLUG = "ENG"\nS = f"Escalate to {TEAM_SLUG:>5}."\n', 2),
+        "expr.py": ('TEAM_SLUG = "ENG"\nE = f"Escalate to {TEAM_SLUG.lower()}."\n', 2),
+        "broken.py": ('def (:\n    "Escalate to {TEAM_SLUG}."\n', 2),
+    }
+    for filename, (content, line_no) in conservative_files.items():
+        (tmp_path / filename).write_text(content, encoding="utf-8", newline="")
+        branch_contract = AgentContract(
+            agent="ticket_writer",
+            system_prompt_excerpt="quoted",
+            system_prompt_from=[
+                PromptSource(path="a.py", start_line=2, end_line=2),
+                PromptSource(path=filename, start_line=line_no, end_line=line_no),
+            ],
+            hard_constraints=[raw_rule],
+        )
+        assert _copy_prompt(branch_contract, tmp_path, as_text=[]) == []
+        assert branch_contract.hard_constraints == [raw_rule], filename
+
+    # 5. Multiple cited parts in one .py file walk the file AST only once.
+    calls = 0
+    real_cited = prompt_text_mod.cited_fstring_names
+
+    def spy_cited(tree, ranges, bindings):
+        nonlocal calls
+        calls += 1
+        return real_cited(tree, ranges, bindings)
+
+    monkeypatch.setattr(prompt_text_mod, "cited_fstring_names", spy_cited)
+    multi_part_same_file = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[
+            PromptSource(path="a.py", start_line=2, end_line=2),
+            PromptSource(path="a.py", start_line=3, end_line=3),
+        ],
+        hard_constraints=["Use {TEAM_SLUG}."],
+    )
+    assert _copy_prompt(multi_part_same_file, tmp_path, as_text=[]) == []
+    assert multi_part_same_file.hard_constraints == ["Use ENG."]
+    assert calls == 1
+
+
+def test_rule_source_outside_cited_python_parts_stays_unresolved(tmp_path) -> None:
+    (tmp_path / "a.py").write_text(
+        'TEAM_SLUG = "ENG"\nA = f"Use {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "b.py").write_text(
+        'TEAM_SLUG = compute()\nRULE = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "policy.md").write_text(
+        "Escalate to {TEAM_SLUG}.\n",
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "worker_static.py").write_text(
+        'WORKER_TEAM = "OPS"\nW = f"Route to {WORKER_TEAM}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    (tmp_path / "worker_runtime.py").write_text(
+        'TEAM_SLUG = compute()\nW = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+
+    # Non-cited b.py and policy.md rule_sources must not borrow a.py's TEAM_SLUG,
+    # while a rule sourced from cited a.py resolves normally.
+    from_a = "Use {TEAM_SLUG}."
+    from_b = "Escalate to {TEAM_SLUG}."
+    from_md = "Follow {TEAM_SLUG} policy."
+    contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="a.py", start_line=2, end_line=2)],
+        hard_constraints=[from_a, from_b, from_md],
+        rule_sources=[
+            RuleSource(rule=from_a, file="a.py", quote=from_a),
+            RuleSource(rule=from_b, file="b.py", quote=from_b),
+            RuleSource(rule=from_md, file="policy.md", quote=from_b),
+        ],
+    )
+    assert _copy_prompt(contract, tmp_path, as_text=[]) == []
+    assert contract.hard_constraints == ["Use ENG.", from_b, from_md]
+    assert [src.rule for src in contract.rule_sources] == ["Use ENG.", from_b, from_md]
+
+    # Worker prompt_from files resolve only their own unshadowed bindings and
+    # still exclude runtime bindings across unattributed rules.
+    worker_rule = "Route to {WORKER_TEAM}."
+    worker_cross = "Use {TEAM_SLUG} in worker."
+    worker_contract = AgentContract(
+        agent="ticket_writer",
+        system_prompt_excerpt="quoted",
+        system_prompt_from=[PromptSource(path="a.py", start_line=2, end_line=2)],
+        workers=[
+            DeclaredWorker(
+                id="router",
+                prompt_from=[
+                    PromptSource(path="worker_static.py", start_line=2, end_line=2)
+                ],
+            ),
+            DeclaredWorker(
+                id="escalator",
+                prompt_from=[
+                    PromptSource(path="worker_runtime.py", start_line=2, end_line=2)
+                ],
+            ),
+        ],
+        hard_constraints=[worker_rule, worker_cross, from_b, "Unattributed {TEAM_SLUG}."],
+        rule_sources=[
+            RuleSource(rule=worker_rule, file="worker_static.py", quote=worker_rule),
+            RuleSource(rule=worker_cross, file="worker_static.py", quote=worker_cross),
+            RuleSource(rule=from_b, file="worker_runtime.py", quote=from_b),
+        ],
+    )
+    assert _copy_prompt(worker_contract, tmp_path, as_text=[]) == []
+    assert worker_contract.hard_constraints == [
+        "Route to OPS.",
+        worker_cross,
+        from_b,
+        "Unattributed {TEAM_SLUG}.",
+    ]
+    assert [src.rule for src in worker_contract.rule_sources] == [
+        "Route to OPS.",
+        worker_cross,
+        from_b,
+    ]
+
+
+def test_submit_contract_saves_resolved_prompt_and_rules_for_env_default(
+    tmp_path,
+) -> None:
+    source = (
+        "import os\n"
+        'TEAM_SLUG = os.environ.get("DEFAULT_TEAM_SLUG", "ENG")\n'
+        'SYSTEM = f"Use the {TEAM_SLUG} team unless told otherwise."\n'
+    )
+    (tmp_path / "graph.py").write_text(source, encoding="utf-8", newline="")
+    (tmp_path / "other.py").write_text(
+        'TEAM_SLUG = compute()\nRULE = f"Escalate to {TEAM_SLUG}."\n',
+        encoding="utf-8",
+        newline="",
+    )
+    destination = tmp_path / "out"
+    server = contract_tools(destination, source_root=tmp_path)
+    submit = next(tool for tool in server.tools if tool.name == "submit_contract")
+
+    result = asyncio.run(
+        submit.handler(
+            {
+                "agent": "ticket_writer",
+                "modality": "chat",
+                "real_use_cases": ["create a ticket"],
+                "tools": [{"name": "list_teams", "args": []}],
+                "system_prompt_excerpt": "Use the {TEAM_SLUG} team unless told otherwise.",
+                "system_prompt_from": [
+                    {"path": "graph.py", "start_line": 3, "end_line": 3}
+                ],
+                "hard_constraints": [
+                    "Use the {TEAM_SLUG} team unless told otherwise.",
+                    "Escalate to {TEAM_SLUG}.",
+                ],
+                "rule_sources": [
+                    {
+                        "rule": "Use the {TEAM_SLUG} team unless told otherwise.",
+                        "file": "graph.py",
+                        "quote": "Use the {TEAM_SLUG} team unless told otherwise.",
+                    },
+                    {
+                        "rule": "Escalate to {TEAM_SLUG}.",
+                        "file": "other.py",
+                        "quote": "Escalate to {TEAM_SLUG}.",
+                    },
+                ],
+            }
+        )
+    )
+
+    assert not result.get("is_error"), result
+    saved = json.loads((destination / "contract.json").read_text(encoding="utf-8"))
+    assert saved["system_prompt_excerpt"] == "Use the ENG team unless told otherwise."
+    assert saved["hard_constraints"] == [
+        "Use the ENG team unless told otherwise.",
+        "Escalate to {TEAM_SLUG}.",
+    ]
+    assert [src["rule"] for src in saved["rule_sources"]] == [
+        "Use the ENG team unless told otherwise.",
+        "Escalate to {TEAM_SLUG}.",
+    ]

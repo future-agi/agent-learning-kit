@@ -1241,6 +1241,7 @@ FAILURE_CODE_DOMAIN: dict[str, FailureDomain] = {
     "target_agent_tool_failed": FailureDomain.AGENT,
     "egress_blocked": FailureDomain.AGENT,
     "target_auth_failed": FailureDomain.AGENT,
+    "target_billing_refused": FailureDomain.AGENT,
     "target_timeout": FailureDomain.AGENT,
     "target_protocol_error": FailureDomain.AGENT,
     "policy_protocol_error": FailureDomain.AGENT,
@@ -1271,6 +1272,8 @@ class FailureCause(str, Enum):
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
     EGRESS_BLOCKED = "egress_blocked"
+    # A source process tried to change the world database schema at start-up.
+    SERVICE_SCHEMA_CHANGE_REFUSED = "service_schema_change_refused"
     TOOL_NOT_BOUND = "tool_not_bound"
 
 

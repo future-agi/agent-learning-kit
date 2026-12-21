@@ -3484,3 +3484,216 @@ def test_a_start_that_succeeds_keeps_its_trace_volume(
     assert _trace_volumes(calls, "rm") == set()
     kept = provisioning.ProvisionedEnvironment.load(tmp_path).runtime_trace_volume
     assert kept in created
+
+
+def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_auth(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.public_material import is_public_npm_config
+
+    safe = tmp_path / ".npmrc"
+    safe.write_text(
+        "# public registry and install policy — UTF-8 comment allowed\n"
+        "; semicolon comment without settings\n"
+        "legacy-peer-deps=true\n"
+        "engine-strict=false\n"
+        "registry=HTTPS://REGISTRY.NPMJS.ORG/\n"
+        "@acme:registry=https://npm.pkg.github.com/\n"
+        "@yarn:registry=https://registry.yarnpkg.com/\n"
+        "min-release-age=7\n",
+        encoding="utf-8",
+    )
+    assert is_public_npm_config(safe) is True
+
+    for bad_content in (
+        "//registry.npmjs.org/:_authToken=secret-token\n",
+        "_auth=dXNlcjpwYXNz\n",
+        "_password=secret\n",
+        "always-auth=true\n",
+        "registry=https://registry.npmjs.org/\n"
+        "# //registry.npmjs.org/:_authToken=commented-token\n",
+        "registry=https://registry.npmjs.org/\n; _password=commented-secret\n",
+        "registry=https://registry.npmjs.org/\n"
+        "# npm_1234567890abcdefghij123456\n",
+        "@acme:registry=https://npm.acme.example/registry/\n",
+        "@acme:registry=https://npm.pkg.github.com/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
+        "@acme:registry=https://user:pass@registry.npmjs.org/\n",
+        "@acme:registry=http://registry.npmjs.org/\n",
+        "@acme:registry=https://registry.npmjs.org/${NPM_TOKEN}\n",
+        "@acme:registry=https://registry.npmjs.org/;param=1\n",
+        "@acme:registry=https://registry.npmjs.org/?token=abc\n",
+        "@acme:registry=https://registry.npmjs.org/#frag\n",
+        "@acme:registry=https://127.0.0.1/\n",
+        "@acme:registry=https://127.1/\n",
+        "@acme:registry=https://0x7f.0.0.1/\n",
+        "@acme:registry=https://[::1]/\n",
+        "@acme:registry=https://localhost/\n",
+        "@acme:registry=https://intranet/\n",
+        "@acme:registry=https://npm.svc/\n",
+        "@acme:registry=https://npm.cluster.local/\n",
+        "@acme:registry=https://npm.lan/\n",
+        "@acme:registry=https://npm.corp/\n",
+        "@acme:registry=https://npm.home.arpa/\n",
+        "@acme:registry=https://registry.npmjs.org:8443/\n",
+        "@acme:registry=https://registry.npmjs.org:99999/\n",
+        "@acme:registry=https://other.example\\[registry.npmjs.org]/\n",
+        "@acme:registry=https://registry.npmjs.org/?\n",
+        "@acme:registry=https://registry.npmjs.org/#\n",
+        "@acme:registry=https://registry.npmjs.org../\n",
+        "# comment\u0085//registry.npmjs.org/:_authToken=secret\n",
+        "# comment\u2028//registry.npmjs.org/:_authToken=secret\n",
+        "# comment\u2029//registry.npmjs.org/:_authToken=secret\n",
+        (
+            "registry=https://registry.npmjs.org"
+            "\u0085min-release-age-exclude[]=@a.example/x\n"
+        ),
+        (
+            "registry=https://registry.npmjs.org"
+            "\u2028min-release-age-exclude[]=@a.example/x\n"
+        ),
+        (
+            "registry=https://registry.npmjs.org"
+            "\u2029min-release-age-exclude[]=@a.example/x\n"
+        ),
+        "legacy-peer-deps=TRUE\n",
+        "legacy-peer-deps=yes\n",
+        "unknown-setting=true\n",
+    ):
+        safe.write_text(bad_content, encoding="utf-8")
+        assert is_public_npm_config(safe) is False, bad_content
+
+
+def test_select_python_requirements_allows_clean_https_index_url_and_refuses_unsafe(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        select_python_requirements,
+    )
+
+    req = tmp_path / "requirements-extra.txt"
+    req.write_text(
+        "--extra-index-url HTTPS://DOWNLOAD.PYTORCH.ORG/whl/cpu\n"
+        "--index-url=https://pypi.org/simple\n"
+        "-i https://pypi.org/simple/\n"
+        "torch==2.5.1+cpu\n",
+        encoding="utf-8",
+    )
+    assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
+        "requirements-extra.txt",
+    )
+
+    for bad_line in (
+        "--extra-index-url http://pypi.org/simple\n",
+        "-i http://pypi.org/simple\n",
+        "--index-url=https://pypi.acme.example/simple\n",
+        "--extra-index-url https://registry.npmjs.org/\n",
+        "--extra-index-url https://user:secret@pypi.org/simple\n",
+        "--index-url https://pypi.org/${PIP_TOKEN}\n",
+        "--extra-index-url https://pypi.org/simple;foo=bar\n",
+        "--extra-index-url https://pypi.org/simple?token=abc\n",
+        "--extra-index-url https://pypi.org/simple#frag\n",
+        "--extra-index-url https://pypi.org/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
+        "--extra-index-url https://download.pytorch.org/whl/Ab3dEf7hIj9k/\n",
+        "--extra-index-url https://127.0.0.1/simple\n",
+        "--extra-index-url https://127.1/simple\n",
+        "--extra-index-url https://0x7f.0.0.1/simple\n",
+        "--extra-index-url https://localhost/simple\n",
+        "--extra-index-url https://pypi.svc/simple\n",
+        "--extra-index-url https://pypi.cluster.local/simple\n",
+        "--extra-index-url https://pypi.lan/simple\n",
+        "--extra-index-url https://pypi.corp/simple\n",
+        "--extra-index-url https://pypi.home.arpa/simple\n",
+        "--extra-index-url https://pypi.org:99999/simple\n",
+        "--extra-index-url https://files.pythonhosted.org/simple/\n",
+        "--extra-index-url https://other.example\\[pypi.org]/simple\n",
+        "--extra-index-url https://pypi.org/simple?\n",
+        "--extra-index-url https://pypi.org/simple#\n",
+        "--index-url https://py\\\npi.org/simple\n",
+        "requests #\\\n--index-url https://other.example/simple\n",
+        "pkg @ https://example.com/pkg-1.0.tar.gz\n",
+    ):
+        req.write_text(bad_line, encoding="utf-8")
+        with pytest.raises(GeneratedRuntimeError):
+            select_python_requirements(tmp_path, ["requirements-extra.txt"])
+
+
+def test_select_python_requirements_rejects_divergent_include_paths_and_separates_pip(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        python_requirements_root,
+        select_python_requirements,
+    )
+
+    # Valid single-line includes with conservative relative paths still pass.
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "sub" / "constraints.txt").write_text(
+        "requests<3.0\n", encoding="utf-8"
+    )
+    req = tmp_path / "requirements-extra.txt"
+    req.write_bytes(
+        b"-r sub/x.txt\r\n"
+        b"-c sub/constraints.txt # inline comment\r\n"
+        b"--requirement=sub/x.txt\n"
+        b"--constraint sub/constraints.txt\n"
+    )
+    assert select_python_requirements(tmp_path, ["requirements-extra.txt"]) == (
+        "requirements-extra.txt",
+    )
+
+    # Plant local decoy files a permissive parser would walk instead of uv's target.
+    (tmp_path / "a#b.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "https:" / "other.example").mkdir(parents=True)
+    (tmp_path / "https:" / "other.example" / "r.txt").write_text(
+        "requests>=2.0\n", encoding="utf-8"
+    )
+    (tmp_path / "${PYTHONUNBUFFERED}.txt").write_text(
+        "requests>=2.0\n", encoding="utf-8"
+    )
+    (tmp_path / "a.txt").write_text("requests>=2.0\n", encoding="utf-8")
+    (tmp_path / "a").write_text("requests>=2.0\n", encoding="utf-8")
+
+    for bad_include in (
+        # (a) backslash unquoting vs path normalization
+        "-r sub\\x.txt\n",
+        # (b) inline '#' comment truncation
+        "-r a#b.txt\n",
+        # (c) URL scheme with local double-slash decoy
+        "-r https://other.example/r.txt\n",
+        # (d) environment variable expansion with literal decoy
+        "-r ${PYTHONUNBUFFERED}.txt\n",
+        # (e) trailing backslash at EOF and line continuations on includes
+        "-r a.txt \\",
+        "-r a.txt \\\n",
+        "-r \\\na.txt\n",
+        "-r a\\\n.txt\n",
+        # (f) control-character whitespace/comment divergence
+        "-r a\x1f#b\n",
+        "-r a.txt\x1f\n",
+        "-r a.txt\r# comment\n",
+        "-r a.txt\x0b\n",
+        "-r a.txt\u00a0\n",
+        # bare carriage-return line breaks after inline comments
+        "# note\r--index-url https://other.example/simple\n",
+        "requests # note\rpkg @ https://other.example/p.whl\n",
+        "-r sub/x.txt # note\r-r other.txt\n",
+        # quotes, spaces, double-slash, and constraint variants
+        '-r "a.txt"\n',
+        "-c sub\\x.txt\n",
+        "--requirement=https://other.example/r.txt\n",
+        "--constraint=${PYTHONUNBUFFERED}.txt\n",
+        "-r sub//x.txt\n",
+    ):
+        req.write_bytes(bad_include.encode("utf-8"))
+        with pytest.raises(GeneratedRuntimeError):
+            select_python_requirements(tmp_path, ["requirements-extra.txt"])
+
+    # python_requirements_root uses the pip line reader (no separator on continuations).
+    repo = tmp_path / "repo"
+    sub = repo / "examples" / "app"
+    sub.mkdir(parents=True)
+    (sub / "requirements.txt").write_text("-e ..\\\n/..\n", encoding="utf-8")
+    assert python_requirements_root(repo, sub) == repo.resolve()

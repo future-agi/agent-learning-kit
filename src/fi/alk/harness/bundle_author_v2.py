@@ -70,6 +70,7 @@ from .bundle_v2 import (
     SecretPurpose,
     Seed,
     Sentinel,
+    SCENARIO_INVARIANT_FAILURES,
     SourceProcess,
     StartedCheck,
     StoreBaseline,
@@ -1733,6 +1734,192 @@ def _poetry_root_is_installable(root: Path) -> bool:
     )
 
 
+_PYTHON_MANIFEST_NAMES: tuple[str, ...] = (
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
+    "Pipfile.lock",
+    "poetry.lock",
+    "uv.lock",
+)
+_PYTHON_LAUNCHERS: frozenset[str] = frozenset(
+    {
+        "python",
+        "python3",
+        "uv",
+        "poetry",
+        "pipenv",
+        "uvicorn",
+        "gunicorn",
+        "fastapi",
+        "flask",
+        "celery",
+        "pytest",
+    }
+)
+_UNSUPPORTED_PROCESS_LAUNCHERS: dict[str, str] = {
+    "java": "Java",
+    "javac": "Java",
+    "mvn": "Java",
+    "mvnw": "Java",
+    "gradle": "Java",
+    "gradlew": "Java",
+    "go": "Go",
+    "cargo": "Rust",
+    "rustc": "Rust",
+    "ruby": "Ruby",
+    "bundle": "Ruby",
+    "rails": "Ruby",
+    "php": "PHP",
+    "composer": "PHP",
+    "dotnet": "C#",
+    "swift": "Swift",
+    "kotlinc": "Kotlin",
+    "elixir": "Elixir",
+    "mix": "Elixir",
+    "scala": "Scala",
+    "sbt": "Scala",
+    "dart": "Dart",
+    "zig": "Zig",
+}
+_UNSUPPORTED_MANIFEST_FILES: tuple[tuple[str, str], ...] = (
+    ("go.mod", "Go"),
+    ("pom.xml", "Java"),
+    ("build.gradle", "Java"),
+    ("build.gradle.kts", "Java"),
+    ("Cargo.toml", "Rust"),
+    ("Gemfile", "Ruby"),
+    ("composer.json", "PHP"),
+    ("Package.swift", "Swift"),
+    ("mix.exs", "Elixir"),
+    ("build.sbt", "Scala"),
+    ("pubspec.yaml", "Dart"),
+    ("build.zig", "Zig"),
+)
+_UNSUPPORTED_DOCKER_IMAGES: tuple[tuple[str, str], ...] = (
+    ("golang", "Go"),
+    ("openjdk", "Java"),
+    ("eclipse-temurin", "Java"),
+    ("temurin", "Java"),
+    ("amazoncorretto", "Java"),
+    ("maven", "Java"),
+    ("gradle", "Java"),
+    ("zulu-openjdk", "Java"),
+    ("sapmachine", "Java"),
+    ("rust", "Rust"),
+    ("ruby", "Ruby"),
+    ("php", "PHP"),
+    ("composer", "PHP"),
+    ("dotnet", "C#"),
+    ("aspnet", "C#"),
+    ("swift", "Swift"),
+    ("elixir", "Elixir"),
+    ("dart", "Dart"),
+)
+
+
+def _command_executable(argv: Sequence[str] | None) -> str:
+    if not argv:
+        return ""
+    idx = 0
+    first = Path(argv[0]).name.lower()
+    if first == "env":
+        idx = 1
+        while idx < len(argv):
+            token = argv[idx]
+            if token.startswith("-") or "=" in token:
+                idx += 1
+                continue
+            return Path(token).name.lower()
+        return ""
+    return first
+
+
+def _unsupported_non_python_language(
+    root: Path,
+    run_override: Sequence[str] | None,
+    *,
+    excluded_names: set[str],
+    language: str = "",
+    requirements_files: Sequence[str] | None = None,
+    entry: str | None = None,
+    run_folder: Path | None = None,
+) -> str | None:
+    """Identify an unsupported non-Python/Node/Bun runtime on a service routed to ``_plan_python``."""
+    if language.strip().lower() in {"python", "py"}:
+        return None
+    exe = _command_executable(run_override)
+    if exe in _UNSUPPORTED_PROCESS_LAUNCHERS:
+        return _UNSUPPORTED_PROCESS_LAUNCHERS[exe]
+    if (
+        exe in _PYTHON_LAUNCHERS
+        or exe in {"node", "npm", "pnpm", "yarn", "bun", "deno"}
+        or exe.startswith("python3.")
+    ):
+        return None
+
+    has_python_manifest = any(
+        (root / manifest).is_file() and manifest not in excluded_names
+        for manifest in _PYTHON_MANIFEST_NAMES
+    )
+    has_requirements_files = bool(
+        requirements_files and any(str(req).strip() for req in requirements_files)
+    )
+    has_python_entry = bool(
+        entry
+        and entry.endswith(".py")
+        and ((run_folder or root) / entry).is_file()
+    )
+    if has_python_manifest or has_requirements_files or has_python_entry:
+        return None
+
+    dockerfile = root / "Dockerfile"
+    if dockerfile.is_file() and "Dockerfile" not in excluded_names:
+        try:
+            text = dockerfile.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        from_images = re.findall(
+            r"(?mi)^FROM\s+(?:--platform=\S+\s+)?([^\s]+)", text
+        )
+        normalized_repos: list[tuple[str, str]] = []
+        for raw_img in from_images:
+            no_digest = raw_img.split("@", 1)[0]
+            no_tag = no_digest.split(":", 1)[0].lower()
+            repo_name = no_tag.rsplit("/", 1)[-1]
+            if repo_name.startswith("python") or repo_name in {
+                "uv",
+                "node",
+                "bun",
+                "deno",
+            }:
+                return None
+            normalized_repos.append((no_tag, repo_name))
+        for full_path, repo_name in reversed(normalized_repos):
+            for prefix, canonical in _UNSUPPORTED_DOCKER_IMAGES:
+                if (
+                    repo_name == prefix
+                    or repo_name.startswith(f"{prefix}-")
+                    or f"/{prefix}/" in full_path
+                ):
+                    return canonical
+
+    for manifest, canonical in _UNSUPPORTED_MANIFEST_FILES:
+        if manifest not in excluded_names and (root / manifest).is_file():
+            return canonical
+    try:
+        if any(
+            p.is_file() and p.name not in excluded_names
+            for p in root.glob("*.csproj")
+        ):
+            return "C#"
+    except OSError:
+        pass
+    return None
+
+
 def _plan_python(
     source: Path,
     *,
@@ -1754,8 +1941,27 @@ def _plan_python(
     run_folder: Path | None = None,
     python_version_override: str | None = None,
     python_extras_override: Sequence[str] | None = None,
+    language: str = "",
 ) -> SourceProcess:
     excluded_names = {Path(p).name for p in context_excludes}
+    unsupported_lang = _unsupported_non_python_language(
+        root,
+        run_override,
+        excluded_names=excluded_names,
+        language=language,
+        requirements_files=requirements_files,
+        entry=entry,
+        run_folder=run_folder,
+    )
+    if unsupported_lang is not None:
+        raise BundleAuthorError(
+            f"runtime_language_unsupported: {name} uses unsupported runtime language ({unsupported_lang})",
+            reason=FailureReason(
+                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                owner=RepairOwner.UNSUPPORTED,
+                candidates=(unsupported_lang,),
+            ),
+        )
     if (
         run_override
         and Path(run_override[0]).name in {"node", "npm", "pnpm", "yarn", "bun", "deno"}
@@ -1840,7 +2046,10 @@ def _plan_python(
             component, install, effective_extras, context_excludes=context_excludes
         )
         selection = select_python_extras(
-            root, effective_extras, context_excludes=workspace_excludes
+            root,
+            effective_extras,
+            target=component,
+            context_excludes=workspace_excludes,
         )
         requirements = select_python_requirements(
             component, requirements_files or [], context_excludes=context_excludes
@@ -3494,7 +3703,7 @@ def _plan_source_process(
     )
     if not is_bun:
         python_kwargs = {k: v for k, v in kwargs.items() if k != "node_lockfile"}
-        return _plan_python(source, **python_kwargs)
+        return _plan_python(source, language=language, **python_kwargs)
     if not command or command[0] != "bun":
         raise BundleAuthorError("runtime_bun_command_required: expected bun argv")
     if (
@@ -8764,6 +8973,34 @@ def _binds_source_tools(processes: Sequence[Any]) -> bool:
     )
 
 
+def _python_required_command_tokens(
+    selected_runtime: Any | None, process: Any
+) -> list[str]:
+    """Command tokens whose script paths must not be excluded by context_excludes."""
+    if selected_runtime and selected_runtime.command:
+        required = list(selected_runtime.command)
+    elif "ALK_STREAMLIT_COMMAND" in process.environment:
+        required = list(json.loads(process.environment["ALK_STREAMLIT_COMMAND"]))
+    elif "ALK_SUBPROCESS_COMMAND" in process.environment:
+        required = list(json.loads(process.environment["ALK_SUBPROCESS_COMMAND"]))
+    elif "ALK_MCP_COMMAND" in process.environment:
+        required = list(json.loads(process.environment["ALK_MCP_COMMAND"]))
+    else:
+        required = list(process.run_command)
+    if required[:2] == ["sh", "-c"] and len(required) == 3:
+        try:
+            required = shlex.split(required[2])
+        except ValueError:
+            required = required[2].split()
+    if "ALK_STREAMLIT_COMMAND" in process.environment:
+        for token in json.loads(process.environment["ALK_STREAMLIT_COMMAND"]):
+            if token not in required:
+                required.append(token)
+    if selected_runtime is not None:
+        required.extend(selected_runtime.requirements_files)
+    return required
+
+
 def _package_process_sources(
     source: Path,
     staging: Path,
@@ -8872,26 +9109,7 @@ def _package_process_sources(
                 if prefixed not in root_required:
                     root_required.append(prefixed)
         else:
-            if selected_runtime:
-                required = list(selected_runtime.command)
-            elif "ALK_STREAMLIT_COMMAND" in process.environment:
-                required = list(
-                    json.loads(process.environment["ALK_STREAMLIT_COMMAND"])
-                )
-            elif "ALK_SUBPROCESS_COMMAND" in process.environment:
-                required = list(
-                    json.loads(process.environment["ALK_SUBPROCESS_COMMAND"])
-                )
-            elif "ALK_MCP_COMMAND" in process.environment:
-                required = list(json.loads(process.environment["ALK_MCP_COMMAND"]))
-            else:
-                required = list(process.run_command)
-            if "ALK_STREAMLIT_COMMAND" in process.environment:
-                for token in json.loads(process.environment["ALK_STREAMLIT_COMMAND"]):
-                    if token not in required:
-                        required.append(token)
-            if selected_runtime is not None:
-                required.extend(selected_runtime.requirements_files)
+            required = _python_required_command_tokens(selected_runtime, process)
         exclusion_runtime = selected_runtime or Runtime()
         runtime_excludes = tuple(exclusion_runtime.context_excludes)
 
@@ -10321,7 +10539,8 @@ def reseal_scenarios(
             metadata = {
                 key: value
                 for key, value in metadata.items()
-                if key not in {"sealed_from", "contract_compiled"}
+                # Runtime holds describe the prior setup, seed and checks, not this reseal.
+                if key not in {"sealed_from", "contract_compiled", SCENARIO_INVARIANT_FAILURES}
             }
             if reviewed_source_pin is not None:
                 metadata["reviewed_source"] = reviewed_source_pin

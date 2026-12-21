@@ -649,7 +649,12 @@ def _call_ending_facts(case: Any) -> list[str]:
         stalled = _stall_attribution(case.result.messages if case.result is not None else [])
         facts.append(f"the conversation had also stalled ({stalled[0]}: {stalled[1]})" if stalled else
                      "the conversation had also stalled")
-    if metadata.get("cleanup_status") == "failed":
+    failed_before_start = (
+        case.failure is not None
+        and getattr(getattr(case.failure, "stage", None), "value", None) == "preparing"
+        and not (case.result.messages if case.result is not None else ())
+    )
+    if metadata.get("cleanup_status") == "failed" and not failed_before_start:
         steps = [str(one) for one in metadata.get("cleanup_errors") or [] if one]
         facts.append("call teardown failed at " + (", ".join(steps[:5]) if steps else "an unrecorded step"))
     return facts
@@ -1733,6 +1738,7 @@ async def _upload_tool_trace(
             "error": call.error,
             "refused": call.refused,
             "at": call.at,
+            **({"truncated": True} if bool(getattr(call, "truncated", False)) else {}),
         }
         if row_call_id:
             payload["call_execution_id"] = row_call_id
@@ -4773,10 +4779,12 @@ def _read_file_tool_calls(
             arguments = {}
         output = record.get("output")
         # The proxy's failure answer the agent's tool handed back as its value is a failed call, never a result.
-        failed = door_failure(_structured(output))
+        # The tracer already bounded this value. A second cut would remove its cut note.
+        value = _structured(output, already_bounded=record.get("truncated") is True)
+        failed = door_failure(value)
         is_error = bool(record.get("is_error", False)) or failed is not None
         raw_at = record.get("at")
-        result = None if is_error else _structured(output)
+        result = None if is_error else value
         if record.get("source") == _SPAN_SOURCE:
             if _langchain_arguments(arguments):
                 result = _unwrapped_result(result)
@@ -6016,7 +6024,7 @@ def _is_other_text(message: Call, other: Call) -> bool:
     )
 
 
-def _structured(value: Any) -> Any:
+def _structured(value: Any, *, already_bounded: bool = False) -> Any:
     """A tool result that arrives as the text of a dict or list is read back into one, so checks see one shape."""
     if not isinstance(value, str):
         return value
@@ -6029,7 +6037,7 @@ def _structured(value: Any) -> Any:
                 continue
             if isinstance(parsed, (dict, list)):
                 return parsed
-    return _truncate(value)
+    return value if already_bounded else _truncate(value)
 
 
 def _truncate(value: str, *, limit: int = _RESULT_TRUNCATE_CHARS) -> str:
@@ -7785,6 +7793,16 @@ class CallRunnerImpl:
                     _with_egress_note(reason),
                     partial=base,
                     code=code,
+                    blocked_egress_notes=detection.note_hosts,
+                )
+            if (
+                case.failure is not None
+                and case.failure.code in {"target_billing_refused", "target_auth_failed"}
+            ):
+                raise CallAborted(
+                    _with_egress_note(reason),
+                    partial=None,
+                    code=case.failure.code,
                     blocked_egress_notes=detection.note_hosts,
                 )
             if (

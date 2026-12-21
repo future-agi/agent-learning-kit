@@ -50,13 +50,14 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import observability
+from .check_evidence import check_calls
 from .agent_skills import skill_usage
 from .egress_failure import (
     EGRESS_BLOCKED,
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FAILURE_CODE_DOMAIN, FailureDomain, HarnessStage, JobSkill
+from .job import FAILURE_CODE_DOMAIN, FailureCause, FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
 from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
@@ -849,6 +850,7 @@ class ReceiptFailure:
     code: str
     message: str
     details: dict[str, Any] | None = None
+    cause: FailureCause | None = None
 
 
 @dataclass(frozen=True)
@@ -989,8 +991,11 @@ _NOT_RUN_AGAIN = frozenset(
         "text_rehearsal_unsupported_transport",
         "text_rehearsal_call_actors_unsupported",
         "vapi_target_id_unavailable",
+        "target_billing_refused",
+        "target_auth_failed",
     }
 )
+_ABORT_RUN_FAILURE_CODES = frozenset({"target_billing_refused"})
 # `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
 # fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
@@ -1276,10 +1281,10 @@ async def _invoke(
     # executor was saturated; the world itself never touched anything).
     started_flag = threading.Event()
 
-    def _run() -> object:
+    def _run(phase_args: tuple[object, ...]) -> object:
         started_flag.set()
         try:
-            return fn(*args)
+            return fn(*phase_args)
         except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
             if sys.is_finalizing():
                 raise
@@ -1345,6 +1350,11 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("evidence_unavailable"):
+                    # Never include a worker exception's text: it can contain private evidence.
+                    raise EvidenceUnavailable(
+                        f"{phase} could not read complete evidence"
+                    )
                 if result.get("world_error") == EvidenceUnavailable.__name__:
                     raise EvidenceUnavailable(
                         "the world's action log could not be read"
@@ -1376,23 +1386,28 @@ async def _invoke(
         # the event loop afterward, where real suspension/cancellation actually works — this is
         # the kept "awaitable" branch.
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(executor, _run)
-        if inspect.isawaitable(result):
-            from .world.handler_child import (
-                should_propagate_authored_exception,
-                track_interrupt,
-            )
+        with contextlib.ExitStack() as stack:
+            phase_args = args
+            if phase == "check" and len(args) > 1 and isinstance(args[1], Sequence):
+                calls = stack.enter_context(check_calls(args[1]))
+                phase_args = (args[0], calls, *args[2:])
+            result = await loop.run_in_executor(executor, _run, phase_args)
+            if inspect.isawaitable(result):
+                from .world.handler_child import (
+                    should_propagate_authored_exception,
+                    track_interrupt,
+                )
 
-            with track_interrupt() as interrupted:
-                try:
-                    result = await result
-                except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
-                    if should_propagate_authored_exception(
-                        exc, interrupted=interrupted()
-                    ):
-                        raise
-                    raise _PhaseCrashed(phase, exc) from exc
-        return result
+                with track_interrupt() as interrupted:
+                    try:
+                        result = await result
+                    except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                        if should_propagate_authored_exception(
+                            exc, interrupted=interrupted()
+                        ):
+                            raise
+                        raise _PhaseCrashed(phase, exc) from exc
+            return result
 
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -1500,7 +1515,8 @@ async def _run_phase(
     except _PhaseWorldGone as exc:
         return _PhaseResult(None, _failure("world_unavailable", str(exc.cause)))
     except _PhaseMisuse as exc:
-        return _PhaseResult(None, _failure("world_usage", str(exc.cause)))
+        code = getattr(exc.cause, "code", None) or "world_usage"
+        return _PhaseResult(None, _failure(str(code), str(exc.cause)))
     except _PhaseStateTooLarge as exc:
         return _PhaseResult(None, _failure("state_too_large", str(exc.cause)))
     except _PhaseCrashed as exc:
@@ -1546,11 +1562,13 @@ class NoWorldsAvailable(RuntimeError):
         message: str,
         *,
         reason: str = "exhausted",
+        cause: FailureCause | None = None,
         code: str | None = None,
         domain: FailureDomain | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.cause = cause
         self.code = code
         self.domain = domain
 
@@ -1642,6 +1660,18 @@ class WorldPool:
         # The shared provider-target cleanup `destroy_provider_targets()` starts; shared and
         # shielded for the same reason as `_teardown_task`.
         self._provider_cleanup_task: asyncio.Task[list[str]] | None = None
+
+    def invariant_failures(self, scenario_key: str) -> list[str]:
+        """Invariant names recorded for this scenario on the sealed runtime."""
+        from .bundle_v2 import SCENARIO_INVARIANT_FAILURES
+
+        metadata = getattr(self._bundle, "metadata", None)
+        if not isinstance(metadata, Mapping):
+            return []
+        failures = metadata.get(SCENARIO_INVARIANT_FAILURES)
+        if not isinstance(failures, Mapping):
+            return []
+        return list(failures.get(scenario_key) or ())
 
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
@@ -1920,11 +1950,18 @@ class WorldPool:
                                 only_code, only_domain = only
                                 if only_domain in _SECTION_2F_NEVER_RETRIED:
                                     code, domain = only_code, only_domain
+                        causes = {
+                            getattr(self._runtimes[index], "unhealthy_cause", None)
+                            if index not in self._down_codes
+                            else None
+                            for index in self._down
+                        }
                         raise NoWorldsAvailable(
                             f"{len(self._down)}/{len(self._runtimes)} worlds unhealthy, "
                             f"none available outside {sorted(exclude)}",
                             code=code,
                             domain=domain,
+                            cause=causes.pop() if len(causes) == 1 else None,
                         )
                     if not wait:
                         raise NoWorldsAvailable(
@@ -2548,8 +2585,18 @@ def _abort_from_no_worlds(exc: NoWorldsAvailable) -> ReceiptFailure:
             stage=HarnessStage.RUNNING.value,
             code=exc.code,
             message=_truncate(str(exc)),
+            cause=exc.cause,
         )
-    return _failure("world_pool_exhausted", str(exc))
+    if exc.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED:
+        return ReceiptFailure(
+            domain=FailureDomain.ENVIRONMENT.value,
+            stage=HarnessStage.RUNNING.value,
+            code="spawn_failed",
+            message=_truncate(str(exc)),
+            cause=exc.cause,
+        )
+    failure = _failure("world_pool_exhausted", str(exc))
+    return replace(failure, cause=exc.cause)
 
 
 @dataclass
@@ -3807,6 +3854,12 @@ class HostedScheduler:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("visual artifact upload failed: %s", exc)
             await self._emit(self._outbound.receipt(outcome), what="receipt")
+            if (
+                outcome.failure is not None
+                and outcome.failure.code in _ABORT_RUN_FAILURE_CODES
+                and abort_holder[0] is None
+            ):
+                abort_holder[0] = outcome.failure
             return outcome
         finally:
             try:
@@ -3851,6 +3904,19 @@ class HostedScheduler:
             "world_index": world_index,
             "scenario_attempt": attempt,
         }
+        source_key = getattr(scenario, "source_scenario_key", None) or scenario.scenario_key
+        invariant_reader = getattr(self._pool, "invariant_failures", None)
+        if broken := (invariant_reader(source_key) if callable(invariant_reader) else ()):
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    "ready_not_ready",
+                    "Source data invariants failed: " + ", ".join(broken),
+                ),
+                sub_goals=_unjudged(scenario.sub_goals),
+            )
         reset_ms_reader = getattr(self._pool, "last_reset_ms", None)
         reset_ms = reset_ms_reader(world_index) if callable(reset_ms_reader) else None
         before_setup = getattr(self._call_runner, "before_setup", None)
@@ -5477,7 +5543,11 @@ class HostedScheduler:
         retry: bool | None = None,
         reason: str | None = None,
     ) -> "ResultReceipt | _Retry":
-        should_retry = _is_retryable(failure.code) if retry is None else retry
+        should_retry = (
+            False
+            if failure.cause is FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+            else (_is_retryable(failure.code) if retry is None else retry)
+        )
         if should_retry:
             return _Retry(
                 failure,

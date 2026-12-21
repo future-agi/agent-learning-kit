@@ -374,6 +374,7 @@ def _call_record(value: Any) -> dict[str, Any]:
         "task_id": str(getattr(value, "task_id", "") or ""),
         "task_label": str(getattr(value, "task_label", "") or ""),
         "delegated_to": str(getattr(value, "delegated_to", "") or ""),
+        "truncated": bool(getattr(value, "truncated", False)),
     }
 
 
@@ -510,6 +511,7 @@ def run_authored(
                     ok=bool(outcome.get("ok")),
                     said=str(outcome.get("said") or ""),
                     broken=bool(outcome.get("broken")),
+                    unmeasured=str(outcome.get("unmeasured") or ""),
                 )
             else:
                 raise HandlerHostError(

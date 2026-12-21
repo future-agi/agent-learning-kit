@@ -1637,3 +1637,318 @@ def test_detect_script_instrumentation_returns_unknown_when_file_cap_leaves_code
         },
     )
     assert instrumentation_evidence.detect_script_instrumentation(repo) == "unknown"
+
+
+def _sample_authored_contract(
+    subfolder: str,
+    instrumentation: str = "none",
+    *,
+    compose_file: str | None = None,
+) -> str:
+    runtime: dict[str, object] = {"source_subfolder": subfolder}
+    if compose_file is not None:
+        runtime["compose_file"] = compose_file
+        runtime["compose_service"] = "agent"
+    return json.dumps(
+        {
+            "agent": "demo-agent",
+            "modality": "chat",
+            "purpose": "Answer questions.",
+            "instrumentation": instrumentation,
+            "runtime": runtime,
+            "tools": [],
+        }
+    )
+
+
+def test_authored_agent_document_rederives_subfolder_instrumentation_from_none(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "__init__.py").write_text("", encoding="utf-8")
+    (shared / "telemetry.py").write_text("import traceai_openai\n", encoding="utf-8")
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("import shared.telemetry\n", encoding="utf-8")
+
+    doc = authored_agent_document(
+        _sample_authored_contract("agents/a", instrumentation="none"),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "traceai"
+    assert "instrumentation_walk_cut" not in (
+        doc["agent"]["extension"].get("source") or {}
+    )
+
+
+def test_authored_agent_document_marks_instrumentation_walk_cut_when_wider_walk_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fi.alk.harness.agent_type_check as atc
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        atc, "code_the_agent_reaches_wide", lambda _root, _sub: ([], True)
+    )
+
+    doc = authored_agent_document(
+        _sample_authored_contract("agents/a", instrumentation="none"),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "none"
+    assert doc["agent"]["extension"]["source"]["instrumentation_walk_cut"] is True
+
+
+def test_authored_agent_document_skips_walk_cut_note_for_compose_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fi.alk.harness.agent_type_check as atc
+    from fi.alk.harness.scenario_source import authored_agent_document
+
+    agent_dir = tmp_path / "agents" / "a"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  agent:\n    build: .\n", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        atc, "code_the_agent_reaches_wide", lambda _root, _sub: ([], True)
+    )
+
+    doc = authored_agent_document(
+        _sample_authored_contract(
+            "agents/a", instrumentation="none", compose_file="docker-compose.yml"
+        ),
+        subfolder="agents/a",
+        framework=None,
+        source=tmp_path,
+    )
+    assert doc["agent"]["instrumentation"] == "none"
+    assert "instrumentation_walk_cut" not in (
+        doc["agent"]["extension"].get("source") or {}
+    )
+
+
+def test_node_instrumentation_counts_workspace_root_only_when_in_build_context(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path, files)
+
+    # Native / full-repository build context includes workspace root -> hoisted package counts.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="."
+        )
+        == "traceai"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context=repo
+        )
+        == "traceai"
+    )
+
+    # Component-scoped generated build context excludes workspace root -> hoisted package does not count.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+
+    # Outside build_context (including ancestors that contain repo and symlinks escaping repo)
+    # skips workspace-root hoisting rather than hoisting from repo root.
+    escape_link = repo / "escape_ctx"
+    escape_link.symlink_to(repo.parent)
+    for outside_ctx in ("..", repo.parent, "../outside", "escape_ctx"):
+        assert (
+            instrumentation_evidence.detect_node_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "none"
+        )
+        assert (
+            instrumentation_evidence.detect_script_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "none"
+        )
+
+
+def test_outside_build_context_still_reads_packages_own_manifest(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+            }
+        ),
+        "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    repo = _repository(tmp_path / "repo", files)
+    generated_ctx = tmp_path / "generated-runtime-ctx"
+    generated_ctx.mkdir()
+
+    for outside_ctx in (generated_ctx, "..", repo.parent):
+        assert (
+            instrumentation_evidence.detect_node_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "traceai"
+        )
+        assert (
+            instrumentation_evidence.detect_script_instrumentation(
+                repo, "packages/agent", build_context=outside_ctx
+            )
+            == "traceai"
+        )
+
+
+def test_saved_instrumentation_and_scan_folders_scope_workspace_hoisting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness.scan_folders import _answer
+
+    files = {
+        "package.json": json.dumps(
+            {
+                "name": "repo",
+                "private": True,
+                "workspaces": ["packages/*"],
+                "dependencies": {"@traceai/fi-core": "^1.4.1"},
+            }
+        ),
+        "packages/agent/package.json": _package({}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    native_runtime = {
+        **_NODE_RUNTIME,
+        "execution": "native",
+        "dockerfile": "",
+        "compose_file": "",
+        "workdir": "packages/agent",
+    }
+    auto_runtime = {
+        **_NODE_RUNTIME,
+        "execution": "auto",
+        "dockerfile": "",
+        "compose_file": "",
+        "workdir": "packages/agent",
+    }
+
+    profile = tmp_path / "hosted-compose.json"
+    profile.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(_HOSTED_COMPOSE_PROFILE, profile)
+
+    # Lane 1: simulation bundle/process lane (execution="auto", empty required_environment)
+    # installs from the workspace root -> hoisted workspace-root dep counts.
+    auto_empty_env_cfg = {
+        **auto_runtime,
+        "service": "",
+        "required_environment": {},
+    }
+    saved_auto_empty = _saved_instrumentation(
+        tmp_path / "auto_empty_env", files, auto_empty_env_cfg
+    )
+    assert saved_auto_empty == "traceai"
+
+    # Lane 2: execution="auto" with required_environment declared builds identically ->
+    # saved_instrumentation does not flip based on how required_environment is written.
+    auto_with_env_cfg = {
+        **auto_runtime,
+        "service": "",
+        "required_environment": {"agent": ["OPENAI_API_KEY"]},
+    }
+    saved_auto_with_env = _saved_instrumentation(
+        tmp_path / "auto_with_env", files, auto_with_env_cfg
+    )
+    assert saved_auto_with_env == saved_auto_empty == "traceai"
+
+    # Lane 3: native execution runs against the full repository even when managed Compose is active.
+    assert _saved_instrumentation(tmp_path / "native", files, native_runtime) == "traceai"
+
+    # Lane 4: explicit runtime.dockerfile builds with build_context=source_root -> hoisted dep counts.
+    explicit_df_files = {
+        **files,
+        "packages/agent/Dockerfile": "FROM node:20-alpine\nCMD [\"node\", \"index.js\"]\n",
+    }
+    explicit_df_runtime = {
+        **auto_empty_env_cfg,
+        "dockerfile": "packages/agent/Dockerfile",
+    }
+    assert _saved_instrumentation(tmp_path / "explicit_df", explicit_df_files, explicit_df_runtime) == "traceai"
+
+    # Lane 5: root Dockerfile builds with build_context=source_root -> hoisted dep counts.
+    root_df_files = {
+        **files,
+        "Dockerfile": "FROM node:20-alpine\nCMD [\"node\", \"packages/agent/index.js\"]\n",
+    }
+    assert _saved_instrumentation(tmp_path / "root_df", root_df_files, auto_empty_env_cfg) == "traceai"
+
+    # Subfolder scan agrees with saved_instrumentation on the same workspace files.
+    repo = _repository(tmp_path / "scan", files)
+    scan_result = _answer(repo, "packages/agent")
+    assert scan_result.get("node_instrumentation", "none") == saved_auto_empty == "traceai"
+
+    # Explicit component-scoped build_context still excludes hoisted root deps while
+    # recognizing the package's own manifest.
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(
+            repo, "packages/agent", build_context="packages/agent"
+        )
+        == "none"
+    )
+    own_files = {
+        "package.json": json.dumps({"name": "repo", "private": True, "workspaces": ["packages/*"]}),
+        "packages/agent/package.json": _package({"@traceai/fi-core": "^1.4.1"}),
+        "packages/agent/index.js": "require('http');\n",
+    }
+    own_repo = _repository(tmp_path / "component_own", own_files)
+    assert (
+        instrumentation_evidence.detect_node_instrumentation(
+            own_repo, "packages/agent", build_context="packages/agent"
+        )
+        == "traceai"
+    )

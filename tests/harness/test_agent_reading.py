@@ -2887,6 +2887,7 @@ class _Opened(Exception):
                 "require_setup_contract": True,
                 "provider_owned_tools": False,
                 "max_turns": 140,
+                "declared_modality": None,
             },
         ),
         (
@@ -2897,6 +2898,7 @@ class _Opened(Exception):
                 "require_setup_contract": False,
                 "provider_owned_tools": False,
                 "max_turns": 70,
+                "declared_modality": None,
             },
         ),
         (
@@ -2907,6 +2909,7 @@ class _Opened(Exception):
                 "require_setup_contract": False,
                 "provider_owned_tools": False,
                 "max_turns": 70,
+                "declared_modality": None,
             },
         ),
         (
@@ -2918,6 +2921,7 @@ class _Opened(Exception):
                 "require_setup_contract": False,
                 "provider_owned_tools": False,
                 "max_turns": 70,
+                "declared_modality": None,
             },
         ),
     ],
@@ -2950,6 +2954,48 @@ def test_the_build_opens_its_reading_as_it_always_has(
         asyncio.run(cli._understand(args))
 
     assert {key: seen[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("agent", "declared"),
+    [
+        ({"connector": "http", "mode": "connect_only", "config": {}}, "chat"),
+        ({"connector": "chat_endpoint", "mode": "connect_only", "config": {}}, "chat"),
+        ({"connector": "HTTP", "mode": "connect_only", "config": {}}, "chat"),
+        (
+            {
+                "connector": "livekit",
+                "mode": "connect_only",
+                "config": {"agent_name": "desk", "target_system_prompt": "Help."},
+            },
+            None,
+        ),
+        (
+            {
+                "connector": "vapi",
+                "mode": "connect_only",
+                "config": {"assistant_id": "asst-1"},
+            },
+            None,
+        ),
+    ],
+    ids=["http", "chat_endpoint", "upper_case", "livekit", "vapi"],
+)
+def test_a_connect_only_chat_endpoint_is_read_as_a_chat_agent(agent, declared):
+    job = HarnessJob.model_validate(
+        {
+            **_job(source={"kind": "provider", "visibility": "public"}),
+            "agent": agent,
+        }
+    )
+
+    assert reading_settings(job)["declared_modality"] == declared
+
+
+def test_a_repository_http_agent_keeps_the_modality_its_reading_finds():
+    job = HarnessJob.model_validate({**_job(), "agent": {"connector": "http"}})
+
+    assert reading_settings(job)["declared_modality"] is None
 
 
 @pytest.mark.parametrize(("generic", "turns"), [(False, 70), (True, 140)])
@@ -3747,3 +3793,28 @@ export function createTools(backend: unknown, state: unknown) {
         contract_text, subfolder=None, framework=None, source=None
     )
     assert "tool_binding" not in without_source["agent"]["extension"]
+
+
+def test_reading_call_limit_lifts_max_turns_above_default_cap(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
+    monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "500")
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == 500
+    assert fake.created[0].max_turns >= 500
+
+
+def test_reading_without_call_limit_env_preserves_explicit_lower_max_turns(
+    tmp_path, model, monkeypatch
+) -> None:
+    _repo(tmp_path)
+    fake = model(_submits(CHAT))
+    monkeypatch.delenv(agent_reading.CALL_LIMIT_ENV, raising=False)
+    _few_turns(monkeypatch, 6)
+    assert _run(tmp_path, _job(subfolder=SUPPORT)) == 0
+    assert len(fake.created) == 1
+    assert fake.created[0].call_budget == agent_reading.DEFAULT_CALL_LIMIT
+    assert fake.created[0].max_turns == 6

@@ -8333,6 +8333,46 @@ def test_a_certified_bundle_is_reused_only_while_it_seeds_world_sqlite(
             ]
 
 
+@pytest.mark.parametrize("previously_held", [False, True])
+def test_scenario_edit_with_invariant_checks_reseals_without_stale_holds(
+    tmp_path: Path, previously_held: bool
+) -> None:
+    from fi.alk.harness.bundle_v2 import SCENARIO_INVARIANT_FAILURES, seal_bundle_v2
+    from fi.alk.harness.source_data_invariants import ARTIFACT
+
+    _, authoring, _, bundle, manifest = _places(tmp_path, ir_seed=True)
+    if previously_held:
+        manifest = manifest.model_copy(
+            update={
+                "metadata": {
+                    **manifest.metadata,
+                    SCENARIO_INVARIANT_FAILURES: {"one": ["no_overlap"]},
+                }
+            }
+        )
+        manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
+        (bundle / "manifest.json").write_text(
+            manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+    (authoring / ARTIFACT).write_text(json.dumps({"checks": [{"name": "no_overlap"}]}))
+    (authoring / "scenarios" / "one" / "scenario.json").write_text(
+        json.dumps({"name": "one", "instruction": "Changed", "sub_goals": ["works"]}),
+        encoding="utf-8",
+    )
+
+    digest = reseal_scenarios(authoring)
+    assert digest != manifest.digest
+    resealed = load_bundle_v2(bundle)
+    assert resealed.digest == digest
+    assert resealed.metadata.get(SCENARIO_INVARIANT_FAILURES, {}) == {}
+    assert (
+        json.loads((bundle / "scenarios" / "one" / "scenario.json").read_text())[
+            "instruction"
+        ]
+        == "Changed"
+    )
+
+
 def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
     assert reseal_scenarios(_authoring(tmp_path)) is None
 
@@ -17120,3 +17160,270 @@ def test_author_bundle_v2_releases_default_model_provider_key_when_dspy_model_ov
             authoring=authoring,
             output=tmp_path / "bundle-repo-default",
         )
+
+
+def test_context_excludes_protects_inferred_python_start_script(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import _python_required_command_tokens
+    from fi.alk.harness.generated_runtime import (
+        GeneratedRuntimeError,
+        _context_excludes,
+    )
+
+    (tmp_path / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("httpx\n", encoding="utf-8")
+    selected_runtime = SimpleNamespace(
+        command=[],
+        requirements_files=[],
+        context_excludes=["app.py"],
+    )
+    process = SimpleNamespace(
+        environment={},
+        run_command=["sh", "-c", "python app.py --port 8080"],
+    )
+    required = _python_required_command_tokens(selected_runtime, process)
+    assert "app.py" in required
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_context_exclude_required"
+    ):
+        _context_excludes(tmp_path, selected_runtime, "requirements.txt", required)
+
+
+def test_python_required_command_tokens_handles_unclosed_quote_in_sh_c() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.bundle_author_v2 import _python_required_command_tokens
+
+    selected_runtime = SimpleNamespace(command=[], requirements_files=[])
+    process = SimpleNamespace(
+        environment={},
+        run_command=["sh", "-c", "python app.py --label 'unterminated"],
+    )
+    required = _python_required_command_tokens(selected_runtime, process)
+    assert "app.py" in required
+
+
+def test_compose_service_with_java_cmd_or_manifest_refuses_at_plan_time_despite_stray_scripts(
+    tmp_path,
+):
+    """An undeclared Java Compose service refuses with RUNTIME_LANGUAGE_UNSUPPORTED even with stray .py/.js files."""
+    from fi.alk.harness.failure_reasons import ReasonCode
+
+    source = _repo(
+        tmp_path,
+        {
+            "pom.xml": "<project><artifactId>agent</artifactId></project>\n",
+            "src/main/resources/static/app.js": "console.log('static');\n",
+            "scripts/seed.py": "print('seed')\n",
+            "Dockerfile": 'FROM eclipse-temurin:21-jre\nCMD ["java", "-jar", "app.jar"]\n',
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    ports: ['8080:8080']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "interface": {"kind": "http", "port": 8080, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as exc_info:
+        author_bundle_v2(
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
+        )
+    assert exc_info.value.reason is not None
+    assert exc_info.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+    assert exc_info.value.reason.candidates == ("Java",)
+
+
+def test_compose_service_with_go_dockerfile_and_stray_python_script_refuses_at_plan_time(
+    tmp_path,
+):
+    """An undeclared Go Compose service refuses with RUNTIME_LANGUAGE_UNSUPPORTED even when a helper .py file exists."""
+    from fi.alk.harness.failure_reasons import ReasonCode
+
+    source = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/agent\n\ngo 1.22\n",
+            "scripts/gen.py": "print('helper')\n",
+            "Dockerfile": (
+                "FROM golang:1.22 AS builder\n"
+                "FROM alpine:3.20\n"
+                'CMD ["./server"]\n'
+            ),
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    ports: ['8080:8080']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "interface": {"kind": "http", "port": 8080, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as exc_info:
+        author_bundle_v2(
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
+        )
+    assert exc_info.value.reason is not None
+    assert exc_info.value.reason.code is ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED
+    assert exc_info.value.reason.candidates == ("Go",)
+
+
+def test_python_compose_service_with_requirements_and_python_cmd_is_not_refused_by_auxiliary_manifest(
+    tmp_path,
+):
+    """A Python Compose service with requirements.txt and a python command still plans cleanly."""
+    source = _repo(
+        tmp_path,
+        {
+            "agent.py": "print('agent')\n",
+            "requirements.txt": "\n",
+            "go.mod": "module example.com/aux\n",
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    command: [python, agent.py]\n"
+                "    ports: ['9000:9000']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "interface": {"kind": "http", "port": 9000, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
+    )
+    assert any(process.name == "agent" for process in manifest.processes)
+
+
+def test_unsupported_non_python_language_exempts_node_bun_launchers_and_docker_images(
+    tmp_path,
+):
+    """Supported Node/Bun/Deno launchers and Dockerfile FROM images are never misclassified as Go/Java."""
+    from fi.alk.harness.bundle_author_v2 import _unsupported_non_python_language
+
+    repo = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/aux\n",
+            "Dockerfile": "FROM golang:1.22 AS builder\nFROM node:20-slim\n",
+        },
+    )
+    assert (
+        _unsupported_non_python_language(
+            repo, ["node", "server.js"], excluded_names=set()
+        )
+        is None
+    )
+    assert (
+        _unsupported_non_python_language(
+            repo, ["bun", "run", "start"], excluded_names=set()
+        )
+        is None
+    )
+    assert (
+        _unsupported_non_python_language(
+            repo, ["deno", "run", "server.ts"], excluded_names=set()
+        )
+        is None
+    )
+    assert _unsupported_non_python_language(repo, None, excluded_names=set()) is None
+
+
+def test_declared_python_with_requirements_files_and_root_go_mod_is_not_refused(
+    tmp_path,
+):
+    """A declared Python service with nested requirements_files and root go.mod plans cleanly."""
+    source = _repo(
+        tmp_path,
+        {
+            "go.mod": "module example.com/aux\n",
+            "agent.py": "print('agent')\n",
+            "requirements/base.txt": "\n",
+            "compose.yml": (
+                "services:\n"
+                "  agent:\n"
+                "    build: .\n"
+                "    command: [sh, -c, 'python agent.py']\n"
+                "    ports: ['9000:9000']\n"
+            ),
+        },
+    )
+    authoring = _authoring(tmp_path)
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "runtime": {
+                    "language": "python",
+                    "execution": "compose",
+                    "compose_file": "compose.yml",
+                    "service": "agent",
+                    "requirements_files": ["requirements/base.txt"],
+                    "interface": {"kind": "http", "port": 9000, "path": "/chat"},
+                },
+                "data_store": {"kind": "none"},
+                "tools": [{"name": "lookup_order", "args": ["order_id"]}],
+            }
+        )
+    )
+    manifest = author_bundle_v2(
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
+    )
+    assert any(process.name == "agent" for process in manifest.processes)

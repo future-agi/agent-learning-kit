@@ -96,6 +96,8 @@ class BundleProvenance(BaseModel):
     generator_version: str = "1"
     adopted_files: list[str] = Field(default_factory=list)
     generated_files: list[str] = Field(default_factory=list)
+    import_walk_fallback: bool = False
+    unparsed_python_files: list[str] = Field(default_factory=list)
 
 
 class BundleFile(BaseModel):
@@ -368,11 +370,358 @@ def _portable_managed_compose(
     return document
 
 
+def _resolve_bundle_subfolder(
+    source: Path,
+    session: Path,
+    subfolder: str | Path | None,
+) -> tuple[Path | None, str]:
+    from .source_folder import SubfolderNotFound, agent_folder
+
+    raw: str | Path | None = subfolder
+    if raw is None:
+        job_path = session / "job.json"
+        if job_path.is_file():
+            try:
+                saved_job = json.loads(job_path.read_text(encoding="utf-8"))
+                saved_source = saved_job.get("source") or {}
+                raw = saved_source.get("subfolder")
+            except (OSError, json.JSONDecodeError, AttributeError):
+                raw = None
+    if raw is None:
+        return None, ""
+    text = str(raw).strip()
+    if not text or text == ".":
+        return None, ""
+    resolved_source = source.resolve()
+    try:
+        folder = agent_folder(resolved_source, text)
+    except SubfolderNotFound as exc:
+        raise BundleError(f"bundle_subfolder_invalid: {text}") from exc
+    return folder, text
+
+
+def _compose_referenced_paths(
+    compose: Path,
+    *,
+    source: Path,
+    session: Path,
+    project_dir: Path | None = None,
+    service_filter: str | None = None,
+    widen_to_source: list[bool] | None = None,
+    _visited: set[tuple[Path, str | None]] | None = None,
+) -> list[Path]:
+    import yaml
+
+    from .compose_security import _build_paths, _env_file_paths, _host_path
+    from .provision import _TagLoader
+
+    compose_resolved = compose.resolve()
+    visited = _visited if _visited is not None else set()
+    visit_key = (compose_resolved, service_filter)
+    if visit_key in visited:
+        return []
+    visited.add(visit_key)
+
+    try:
+        documents = list(
+            yaml.load_all(
+                compose_resolved.read_text(encoding="utf-8"), Loader=_TagLoader
+            )
+        )
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise BundleError(
+            f"bundle_compose_unreadable: {compose_resolved.name}"
+        ) from exc
+
+    file_dir = compose_resolved.parent
+    base_dir = project_dir.resolve() if project_dir is not None else file_dir
+    refs: list[Path] = []
+
+    def _add_path(
+        raw_value: str, *, anchor: Path, allow_var_widen: bool = True
+    ) -> Path | None:
+        val = raw_value.strip()
+        if not val:
+            return None
+        if val.startswith("~"):
+            raise BundleError(f"bundle_compose_path_outside_source: {val}")
+        if "$" in val:
+            if allow_var_widen:
+                if widen_to_source is not None:
+                    widen_to_source[0] = True
+                return None
+            raise BundleError(f"bundle_compose_path_outside_source: {val}")
+        cand = Path(val)
+        resolved = cand.resolve() if cand.is_absolute() else (anchor / cand).resolve()
+        if resolved.is_relative_to(session):
+            return None
+        if not resolved.is_relative_to(source):
+            raise BundleError(f"bundle_compose_path_outside_source: {val}")
+        if resolved.exists():
+            refs.append(resolved)
+            return resolved
+        return None
+
+    for document in documents:
+        if document is None:
+            continue
+        if not isinstance(document, dict):
+            raise BundleError(f"bundle_compose_unreadable: {compose_resolved.name}")
+
+        if service_filter is None:
+            # Top-level include entries (Compose Specification), recursed with cycle guard.
+            includes = document.get("include")
+            if isinstance(includes, list):
+                for entry in includes:
+                    if isinstance(entry, str):
+                        target = _add_path(entry, anchor=file_dir)
+                        if target is not None and target.is_file():
+                            refs.extend(
+                                _compose_referenced_paths(
+                                    target,
+                                    source=source,
+                                    session=session,
+                                    widen_to_source=widen_to_source,
+                                    _visited=visited,
+                                )
+                            )
+                    elif isinstance(entry, dict):
+                        proj_dir = entry.get("project_directory")
+                        resolved_proj: Path | None = None
+                        if isinstance(proj_dir, str):
+                            resolved_proj = _add_path(proj_dir, anchor=file_dir)
+                        inc_targets: list[Path] = []
+                        inc_paths = entry.get("path")
+                        if isinstance(inc_paths, str):
+                            target = _add_path(inc_paths, anchor=file_dir)
+                            if target is not None and target.is_file():
+                                inc_targets.append(target)
+                        elif isinstance(inc_paths, list):
+                            for item in inc_paths:
+                                if isinstance(item, str):
+                                    target = _add_path(item, anchor=file_dir)
+                                    if target is not None and target.is_file():
+                                        inc_targets.append(target)
+                        env_anchor = resolved_proj or base_dir
+                        for env_path in _env_file_paths(entry.get("env_file")):
+                            _add_path(
+                                env_path, anchor=env_anchor, allow_var_widen=False
+                            )
+                        for target in inc_targets:
+                            refs.extend(
+                                _compose_referenced_paths(
+                                    target,
+                                    source=source,
+                                    session=session,
+                                    project_dir=resolved_proj,
+                                    widen_to_source=widen_to_source,
+                                    _visited=visited,
+                                )
+                            )
+
+            # Top-level secrets and configs file references.
+            for key in ("secrets", "configs"):
+                specs = document.get(key)
+                if isinstance(specs, dict):
+                    for spec in specs.values():
+                        if isinstance(spec, dict) and spec.get("file"):
+                            _add_path(str(spec["file"]), anchor=base_dir)
+
+        services = document.get("services")
+        if not isinstance(services, dict):
+            continue
+
+        selected_services = (
+            [services[service_filter]]
+            if service_filter is not None and service_filter in services
+            else ([] if service_filter is not None else list(services.values()))
+        )
+
+        for service in selected_services:
+            if not isinstance(service, dict):
+                continue
+            for build_path in _build_paths(service.get("build")):
+                _add_path(build_path, anchor=base_dir)
+            for env_path in _env_file_paths(service.get("env_file")):
+                _add_path(env_path, anchor=base_dir, allow_var_widen=False)
+            for label_path in _env_file_paths(service.get("label_file")):
+                _add_path(label_path, anchor=base_dir)
+            extends = service.get("extends")
+            if isinstance(extends, str):
+                ext_service = extends.strip() or None
+                if ext_service is not None:
+                    refs.extend(
+                        _compose_referenced_paths(
+                            compose_resolved,
+                            source=source,
+                            session=session,
+                            project_dir=project_dir,
+                            service_filter=ext_service,
+                            widen_to_source=widen_to_source,
+                            _visited=visited,
+                        )
+                    )
+            elif isinstance(extends, dict):
+                ext_service = str(extends.get("service") or "").strip() or None
+                if extends.get("file"):
+                    ext_target = _add_path(str(extends["file"]), anchor=file_dir)
+                    if ext_target is not None and ext_target.is_file():
+                        refs.extend(
+                            _compose_referenced_paths(
+                                ext_target,
+                                source=source,
+                                session=session,
+                                service_filter=ext_service,
+                                widen_to_source=widen_to_source,
+                                _visited=visited,
+                            )
+                        )
+                elif ext_service is not None:
+                    refs.extend(
+                        _compose_referenced_paths(
+                            compose_resolved,
+                            source=source,
+                            session=session,
+                            project_dir=project_dir,
+                            service_filter=ext_service,
+                            widen_to_source=widen_to_source,
+                            _visited=visited,
+                        )
+                    )
+            volumes = service.get("volumes")
+            if isinstance(volumes, list):
+                for vol in volumes:
+                    if isinstance(vol, str):
+                        short_host, sep, _ = vol.partition(":")
+                        if sep and "$" in short_host:
+                            if widen_to_source is not None:
+                                widen_to_source[0] = True
+                            continue
+                    elif (
+                        isinstance(vol, dict)
+                        and str(vol.get("type") or "bind") == "bind"
+                    ):
+                        raw_src = str(vol.get("source") or "").strip()
+                        if "$" in raw_src:
+                            if widen_to_source is not None:
+                                widen_to_source[0] = True
+                            continue
+                    host_src = _host_path(vol)
+                    if host_src is None or host_src == "/dev/null":
+                        continue
+                    _add_path(host_src, anchor=base_dir)
+    return refs
+
+
+def _unparsed_python_files(source: Path, folder: Path) -> list[str]:
+    import ast
+
+    unparsed: list[str] = []
+    if not folder.is_dir():
+        return unparsed
+    for path in sorted(folder.rglob("*.py")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            rel = path.relative_to(source)
+        except ValueError:
+            continue
+        if any(part in _COPY_IGNORED for part in rel.parts):
+            continue
+        try:
+            ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(rel))
+        except (SyntaxError, ValueError, OSError):
+            unparsed.append(rel.as_posix())
+    return unparsed
+
+
+def _bundle_source_roots(
+    source: Path,
+    session: Path,
+    subfolder_path: Path | None,
+    subfolder_text: str,
+    compose: Path | None,
+) -> tuple[list[Path], bool, list[str]]:
+    if subfolder_path is None:
+        return [source], False, []
+    from .credentials import imported_by_agent
+
+    roots: list[Path] = [subfolder_path]
+    # Include files directly in each parent folder between source and subfolder_path.
+    for parent in subfolder_path.parents:
+        if not parent.is_relative_to(source):
+            break
+        try:
+            for entry in sorted(parent.iterdir()):
+                if entry.is_file() or entry.is_symlink():
+                    roots.append(entry)
+        except OSError:
+            pass
+        if parent == source:
+            break
+    # Include source files imported by the agent from elsewhere in the repository.
+    import_walk_fallback = False
+    unparsed_py: list[str] = []
+    if subfolder_text:
+        import_stopped = [False]
+        import_limit_cut = [False]
+        for reached in imported_by_agent(
+            source,
+            subfolder_text,
+            stopped=import_stopped,
+            limit_cut=import_limit_cut,
+        ):
+            resolved = reached.resolve()
+            if resolved.is_relative_to(source) and resolved.exists():
+                roots.append(resolved)
+        if import_limit_cut[0]:
+            import_walk_fallback = True
+        if import_stopped[0] or import_limit_cut[0]:
+            unparsed_py = _unparsed_python_files(source, subfolder_path)
+    # Include the selected compose file and its referenced build contexts/Dockerfiles/bind mounts.
+    compose_widen = [False]
+    if compose is not None:
+        resolved_compose = compose.resolve()
+        if resolved_compose.is_relative_to(source) and resolved_compose.exists():
+            roots.append(resolved_compose)
+        if resolved_compose.is_file():
+            roots.extend(
+                _compose_referenced_paths(
+                    resolved_compose,
+                    source=source,
+                    session=session,
+                    widen_to_source=compose_widen,
+                )
+            )
+    if import_walk_fallback or compose_widen[0]:
+        return [source], import_walk_fallback, unparsed_py
+    return roots, import_walk_fallback, unparsed_py
+
+
+def _iter_source_paths(source: Path, roots: list[Path]) -> list[Path]:
+    seen: set[Path] = set()
+    collected: list[Path] = []
+    for root in roots:
+        if root == source:
+            candidates = list(source.rglob("*"))
+        elif root.is_symlink() or root.is_file():
+            candidates = [root]
+        else:
+            candidates = [root, *root.rglob("*")]
+        for path in candidates:
+            if path not in seen:
+                seen.add(path)
+                collected.append(path)
+    collected.sort()
+    return collected
+
+
 def export_session_bundle(
     source: str | Path,
     session: str | Path,
     *,
     name: str,
+    subfolder: str | Path | None = None,
 ) -> tuple[Path, EnvironmentBundle]:
     """Export the environment discovered/generated for a harness session.
 
@@ -410,7 +759,21 @@ def export_session_bundle(
     adopted: list[str] = []
     generated: list[str] = []
     try:
-        for path in sorted(source.rglob("*")):
+        subfolder_path, subfolder_text = _resolve_bundle_subfolder(
+            source, session, subfolder
+        )
+        provisioned = ProvisionedEnvironment.load(session)
+        compose: Path | None = None
+        if provisioned and provisioned.compose_file:
+            compose = Path(provisioned.compose_file)
+        if compose is None:
+            compose = compose_file(subfolder_path or source)
+        if compose is None and subfolder_path is not None:
+            compose = compose_file(source)
+        source_roots, import_walk_fallback, unparsed_py = _bundle_source_roots(
+            source, session, subfolder_path, subfolder_text, compose
+        )
+        for path in _iter_source_paths(source, source_roots):
             if session.is_relative_to(source) and path.is_relative_to(session):
                 continue
             relative = path.relative_to(source)
@@ -448,7 +811,6 @@ def export_session_bundle(
             shutil.copy2(origin, target)
             generated.append(artifact)
 
-        provisioned = ProvisionedEnvironment.load(session)
         generated_context = (
             _copy_generated_runtime_context(session, staging, generated)
             if provisioned and provisioned.generated_runtime_plan
@@ -482,9 +844,6 @@ def export_session_bundle(
                         "path": str(endpoint.get("readiness_path") or "") or None,
                     }
                 )
-        compose = compose_file(source)
-        if compose is None and provisioned and provisioned.compose_file:
-            compose = Path(provisioned.compose_file)
         if compose is None:
             runtime = BundleRuntime(kind=RuntimeKind.EXTERNAL)
         else:
@@ -535,9 +894,15 @@ def export_session_bundle(
                 "source_kind": "repository",
                 "repository": repository,
                 "commit": commit,
-                "source_digest": source_fingerprint(source, exclude=session),
+                "source_digest": (
+                    source_fingerprint(staged_source)
+                    if subfolder_path is not None and staged_source.is_dir()
+                    else source_fingerprint(source, exclude=session)
+                ),
                 "adopted_files": adopted,
                 "generated_files": generated,
+                "import_walk_fallback": import_walk_fallback,
+                "unparsed_python_files": unparsed_py,
             },
         }
         # Freeze the provisioning decision inside the sealed payload. This plan excludes

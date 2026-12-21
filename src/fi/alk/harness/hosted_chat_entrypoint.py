@@ -275,6 +275,7 @@ _JOURNAL = ".futureagi-conversation.json"
 # Each turn's ending as it was reported, usage included: kept before the turn's final
 # checkpoint, so a restart after a failed delivery replays the same ending.
 _TURN_ENDINGS = ".futureagi-turn-endings.json"
+_TURN_SPEND = ".futureagi-turn-spend.json"
 _ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
@@ -1109,6 +1110,65 @@ def _turn_exception_reason(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {_redact(str(exc))[:400]}"
 
 
+def _is_valid_turn_spend_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if "usd" in entry:
+        usd = entry["usd"]
+        if (
+            usd is not None
+            and (
+                isinstance(usd, bool)
+                or not isinstance(usd, (int, float))
+                or not math.isfinite(float(usd))
+            )
+        ):
+            return False
+    if "models" in entry:
+        models = entry["models"]
+        if models is not None and (
+            not isinstance(models, list)
+            or not all(isinstance(m, str) for m in models)
+        ):
+            return False
+    for key, val in entry.items():
+        if key in {"usd", "models"} or val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, int):
+            return False
+    return True
+
+
+def _merge_usage(
+    prior: dict[str, Any] | None, current: dict[str, Any]
+) -> dict[str, Any]:
+    """Combine prior-attempt usage with current-attempt usage for a retried turn."""
+    if not isinstance(prior, dict) or not prior:
+        return current
+    merged: dict[str, Any] = dict(current)
+    for key, val in prior.items():
+        if key == "usd":
+            merged["usd"] = round(
+                max(0.0, float(val or 0.0))
+                + max(0.0, float(current.get("usd") or 0.0)),
+                6,
+            )
+        elif key == "models":
+            prior_models = val if isinstance(val, list) else []
+            cur_models = current.get("models")
+            cur_list = cur_models if isinstance(cur_models, list) else []
+            merged["models"] = sorted({*prior_models, *cur_list})
+        elif isinstance(val, int) and not isinstance(val, bool):
+            cur_val = current.get(key)
+            cur_int = (
+                cur_val
+                if isinstance(cur_val, int) and not isinstance(cur_val, bool)
+                else 0
+            )
+            merged[key] = max(0, val) + max(0, cur_int)
+    return merged
+
+
 class HostedChatRuntime:
     reviewed: ReviewedBuild | None = None
     # Whether this process's first opening has decided on the seed, and what it decided.
@@ -1182,6 +1242,7 @@ class HostedChatRuntime:
         # The spend when the running turn began: every turn reports what it spent with its
         # ending, so the platform can meter a turn no build ledger covers.
         self._turn_spent: dict[str, Any] = {}
+        self._turn_prior_usage: dict[str, Any] | None = None
         # The last report_update's arguments, and whether a write came after it.
         self._nudge_reported: dict[str, Any] = {}
         self._nudge_dirty = False
@@ -3545,12 +3606,56 @@ class HostedChatRuntime:
         from . import spend
         from .nudge import usage_delta
 
-        return {"usage": usage_delta(self._turn_spent, spend.snapshot())}
+        current = usage_delta(self._turn_spent, spend.snapshot())
+        return {"usage": _merge_usage(self._turn_prior_usage, current)}
+
+    def _read_turn_spend(self) -> dict[str, dict[str, Any]]:
+        path = self.workspace / _TURN_SPEND
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        valid: dict[str, dict[str, Any]] = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not _is_valid_turn_spend_entry(v):
+                logger.warning("ignoring malformed turn spend entry for %r", k)
+                continue
+            valid[k] = v
+        return valid
+
+    def _record_turn_spend(self) -> None:
+        msg_id = getattr(self, "_turn_message_id", None)
+        if not msg_id:
+            return
+        if self._read_journal().get(msg_id) not in {"started", "retried"}:
+            return
+        usage = self._turn_usage().get("usage")
+        if not isinstance(usage, dict):
+            return
+        spend_map = self._read_turn_spend()
+        spend_map[msg_id] = usage
+        self._write_dotfile(_TURN_SPEND, spend_map)
+
+    def _clear_turn_spend(self, message_id: str) -> bool:
+        spend_map = self._read_turn_spend()
+        if message_id not in spend_map:
+            return False
+        del spend_map[message_id]
+        if spend_map:
+            self._write_dotfile(_TURN_SPEND, spend_map)
+        else:
+            (self.workspace / _TURN_SPEND).unlink(missing_ok=True)
+        return True
 
     def _end_turn(self, message_id: str, outcome: str, **detail: Any) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
         delivery fails, the restart replays this same ending."""
         ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage(), **detail}
+        self._clear_turn_spend(message_id)
         endings = self._read_turn_endings()
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
@@ -3815,9 +3920,39 @@ class HostedChatRuntime:
                 repair_marker = True
         if state in {"completed", "ended"}:
             if state == "completed":
-                replay = {**self._turn_ending(message_id), "replayed": True}
+                stored_ending = self._turn_ending(message_id)
+                replay_text = stored_ending.get("final_text")
+                replay_msg_id = stored_ending.get("assistant_message_id")
+                if isinstance(replay_text, str) and replay_text:
+                    await self.client.emit(
+                        "assistant_message",
+                        message_id=str(replay_msg_id) if replay_msg_id else None,
+                        stage=self.conversation.stage_name,
+                        payload={"text": replay_text},
+                    )
+                    cleaned_ending = {
+                        k: v
+                        for k, v in stored_ending.items()
+                        if k not in {"final_text", "assistant_message_id"}
+                    }
+                    endings = self._read_turn_endings()
+                    endings[message_id] = cleaned_ending
+                    self._write_dotfile(_TURN_ENDINGS, endings)
+                    stored_ending = cleaned_ending
+                replay = {
+                    **{
+                        k: v
+                        for k, v in stored_ending.items()
+                        if k not in {"final_text", "assistant_message_id"}
+                    },
+                    "replayed": True,
+                }
             else:
-                replay = self._turn_ending(message_id, outcome="failed")
+                replay = {
+                    k: v
+                    for k, v in self._turn_ending(message_id, outcome="failed").items()
+                    if k not in {"final_text", "assistant_message_id"}
+                }
             if state == "completed" and self._nudge is not None:
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
@@ -3837,6 +3972,7 @@ class HostedChatRuntime:
             return
         # A restart can redeliver the build command to a fresh sandbox after its job has ended.
         if self._from_platform and self._build_is_over():
+            cleared_spend = self._clear_turn_spend(message_id)
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
@@ -3847,6 +3983,8 @@ class HostedChatRuntime:
                 acknowledge_through=sequence,
             )
             self._journal_unsuccessful(journal, message_id)
+            if cleared_spend:
+                await self._checkpoint()
             return
         if state == "started":
             # The turn is never resumed: the session database a new sandbox holds is the cleaned
@@ -3856,6 +3994,12 @@ class HostedChatRuntime:
             self._write_journal(journal)
             await self._checkpoint()
         if state == "retried":
+            from . import spend
+
+            self._turn_message_id = message_id
+            self._turn_prior_usage = self._read_turn_spend().get(message_id)
+            self._turn_spent = spend.snapshot()
+            ending = self._end_turn(message_id, "interrupted", interrupted=True)
             await self.client.emit(
                 "turn_interrupted",
                 stage=self.conversation.stage_name,
@@ -3869,7 +4013,7 @@ class HostedChatRuntime:
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
-                payload={"command_message_id": message_id, "interrupted": True},
+                payload=ending,
                 acknowledge_through=sequence,
             )
             return
@@ -3895,6 +4039,9 @@ class HostedChatRuntime:
         self._turn_message_id = message_id
         from . import spend
 
+        self._turn_prior_usage = (
+            self._read_turn_spend().get(message_id) if state == "started" else None
+        )
         self._turn_spent = spend.snapshot()
         await self.client.emit(
             "turn_started",
@@ -4083,6 +4230,15 @@ class HostedChatRuntime:
             truth = ""
         if truth:
             final_text = f"{final_text}\n\n{truth}".strip()
+        ending_detail: dict[str, Any] = {}
+        if final_text:
+            ending_detail["assistant_message_id"] = assistant_message_id
+            ending_detail["final_text"] = final_text
+        ending = self._end_turn(message_id, "success", **ending_detail)
+        self._failed_turns = self._partial_turns = 0
+        self._last_failure_error = ""
+        journal[message_id] = "completed"
+        self._write_journal(journal)
         if final_text:
             await self.client.emit(
                 "assistant_message",
@@ -4091,11 +4247,7 @@ class HostedChatRuntime:
                 invocation_id=invocation_id,
                 payload={"text": final_text},
             )
-        ending = self._end_turn(message_id, "success")
-        self._failed_turns = self._partial_turns = 0
-        self._last_failure_error = ""
-        journal[message_id] = "completed"
-        self._write_journal(journal)
+            ending = self._end_turn(message_id, "success")
         checkpoint = await self._checkpoint()
         await self.client.emit(
             "checkpoint_committed",
@@ -4103,11 +4255,16 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload=checkpoint,
         )
+        turn_payload = {
+            k: v
+            for k, v in ending.items()
+            if k not in {"final_text", "assistant_message_id"}
+        }
         await self.client.emit(
             "turn_completed",
             stage=self.conversation.stage_name,
             invocation_id=invocation_id,
-            payload=ending,
+            payload=turn_payload,
             acknowledge_through=self._turn_acknowledged_through,
         )
 
@@ -4284,20 +4441,41 @@ class HostedChatRuntime:
         )
         delta_stage, delta_invocation_id = visible_stage, fallback_invocation_id
 
-        async def _emit_delta(item: tuple[str, str, str, str, bool]) -> None:
+        def _delta_spec(item: tuple[str, str, str, str, bool]) -> dict[str, Any]:
             msg_id, d_stage, d_inv, d_text, d_partial = item
-            await self.client.emit(
-                "assistant_delta",
-                message_id=msg_id,
-                stage=d_stage,
-                invocation_id=d_inv,
-                payload={"text": d_text, "partial": d_partial},
-            )
+            return {
+                "kind": "assistant_delta",
+                "message_id": msg_id,
+                "stage": d_stage,
+                "invocation_id": d_inv,
+                "payload": {"text": d_text, "partial": d_partial},
+            }
+
+        def _take_pending_delta_specs() -> list[dict[str, Any]]:
+            flushed = coalescer.flush()
+            return [_delta_spec(flushed)] if flushed is not None else []
+
+        async def _emit_events(batch: list[dict[str, Any]]) -> None:
+            if not batch:
+                return
+            emit_batch = getattr(self.client, "emit_batch", None)
+            if len(batch) > 1 and callable(emit_batch):
+                await emit_batch(batch)
+                return
+            for spec in batch:
+                await self.client.emit(
+                    str(spec["kind"]),
+                    payload=spec.get("payload"),
+                    message_id=spec.get("message_id"),
+                    stage=str(spec.get("stage") or ""),
+                    invocation_id=spec.get("invocation_id"),
+                    function_call_id=spec.get("function_call_id"),
+                )
 
         async def _flush_pending_deltas() -> None:
-            flushed = coalescer.flush()
-            if flushed is not None:
-                await _emit_delta(flushed)
+            pending = _take_pending_delta_specs()
+            if pending:
+                await _emit_events(pending)
 
         while True:
             timeout = coalescer.time_until_flush()
@@ -4317,27 +4495,27 @@ class HostedChatRuntime:
             try:
                 if event is None:
                     # The message ends here, before its assistant_message: what is held goes out.
+                    final_batch: list[dict[str, Any]] = []
                     rest = deltas.flush()
                     if rest:
-                        for item in coalescer.append(
-                            rest,
-                            message_id=assistant_message_id,
-                            stage=delta_stage,
-                            invocation_id=delta_invocation_id,
-                            partial=True,
-                        ):
-                            try:
-                                await _emit_delta(item)
-                            except ConversationLeaseEnded:
-                                pass  # The client has said so once; nothing more can reach the platform.
-                            except Exception:  # noqa: BLE001 - the pump still ends.
-                                traceback.print_exc()
-                    try:
-                        await _flush_pending_deltas()
-                    except ConversationLeaseEnded:
-                        pass  # The client has said so once; nothing more can reach the platform.
-                    except Exception:  # noqa: BLE001 - the pump still ends.
-                        traceback.print_exc()
+                        final_batch.extend(
+                            _delta_spec(item)
+                            for item in coalescer.append(
+                                rest,
+                                message_id=assistant_message_id,
+                                stage=delta_stage,
+                                invocation_id=delta_invocation_id,
+                                partial=True,
+                            )
+                        )
+                    final_batch.extend(_take_pending_delta_specs())
+                    if final_batch:
+                        try:
+                            await _emit_events(final_batch)
+                        except ConversationLeaseEnded:
+                            pass  # The client has said so once; nothing more can reach the platform.
+                        except Exception:  # noqa: BLE001 - the pump still ends.
+                            traceback.print_exc()
                     return
                 if event.kind == DONE:
                     await _flush_pending_deltas()
@@ -4357,27 +4535,34 @@ class HostedChatRuntime:
                 if event.detail.get("invocation_id"):
                     self.client.turn_context["active_invocation_id"] = invocation_id
                 if stage != visible_stage:
-                    await _flush_pending_deltas()
-                    await self.client.emit(
-                        "stage_changed",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        payload={"from": visible_stage, "to": stage},
+                    stage_batch = _take_pending_delta_specs()
+                    stage_batch.append(
+                        {
+                            "kind": "stage_changed",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "payload": {"from": visible_stage, "to": stage},
+                        }
                     )
+                    await _emit_events(stage_batch)
                     visible_stage = stage
                 if event.kind == TEXT and event.text:
                     emitted_text.append(event.text)
                     shown = deltas.feed(event.text)
                     delta_stage, delta_invocation_id = stage, invocation_id
                     if shown:
-                        for item in coalescer.append(
-                            shown,
-                            message_id=assistant_message_id,
-                            stage=stage,
-                            invocation_id=invocation_id,
-                            partial=bool(event.detail.get("partial")),
-                        ):
-                            await _emit_delta(item)
+                        ready_deltas = [
+                            _delta_spec(item)
+                            for item in coalescer.append(
+                                shown,
+                                message_id=assistant_message_id,
+                                stage=stage,
+                                invocation_id=invocation_id,
+                                partial=bool(event.detail.get("partial")),
+                            )
+                        ]
+                        if ready_deltas:
+                            await _emit_events(ready_deltas)
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
                     offered = self._offered_tools()
@@ -4386,7 +4571,7 @@ class HostedChatRuntime:
                         self._unoffered_calls.add(call_id)
                         print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
                         continue
-                    await _flush_pending_deltas()
+                    tool_batch = _take_pending_delta_specs()
                     tool = event.tool.rsplit("__", 1)[-1]
                     self._tool_names[call_id] = tool
                     if self._nudge is not None:
@@ -4396,13 +4581,16 @@ class HostedChatRuntime:
                             self._nudge_dirty = False
                         elif tool not in READ_ONLY_TOOLS:
                             self._nudge_dirty = True
-                    await self.client.emit(
-                        "tool_started",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        function_call_id=call_id or None,
-                        payload={"tool": tool, "label": event.detail.get("label")},
+                    tool_batch.append(
+                        {
+                            "kind": "tool_started",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "function_call_id": call_id or None,
+                            "payload": {"tool": tool, "label": event.detail.get("label")},
+                        }
                     )
+                    await _emit_events(tool_batch)
                     if (
                         tool in _WRITING_TOOLS
                         or not isinstance(self.conversation, BuilderConversation)
@@ -4424,31 +4612,37 @@ class HostedChatRuntime:
                         self._unoffered_calls.discard(call_id)
                         print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
                         continue
-                    await _flush_pending_deltas()
+                    result_batch = _take_pending_delta_specs()
                     tool = self._tool_names.get(call_id, "")
                     if tool == "check_health":
                         self._last_health = str(event.text or "")
                     failed = bool(event.detail.get("is_error"))
-                    await self.client.emit(
-                        "tool_result",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        function_call_id=call_id or None,
-                        payload={
-                            "tool": tool,
-                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
-                            "is_error": failed,
-                        },
+                    result_batch.append(
+                        {
+                            "kind": "tool_result",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            "function_call_id": call_id or None,
+                            "payload": {
+                                "tool": tool,
+                                "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
+                                "is_error": failed,
+                            },
+                        }
                     )
+                    await _emit_events(result_batch)
                 elif event.kind == ARTIFACT:
-                    await _flush_pending_deltas()
-                    await self.client.emit(
-                        "tool_result",
-                        stage=stage,
-                        invocation_id=invocation_id,
-                        # Taken from the tool's own words, so it could be a URL.
-                        payload={"artifact": _redact(event.detail.get("path"))},
+                    artifact_batch = _take_pending_delta_specs()
+                    artifact_batch.append(
+                        {
+                            "kind": "tool_result",
+                            "stage": stage,
+                            "invocation_id": invocation_id,
+                            # Taken from the tool's own words, so it could be a URL.
+                            "payload": {"artifact": _redact(event.detail.get("path"))},
+                        }
                     )
+                    await _emit_events(artifact_batch)
             except ConversationLeaseEnded:
                 # Refused locally once the lease has ended; the client has already said so once,
                 # so each event still queued is dropped quietly rather than with a traceback.
@@ -4878,6 +5072,7 @@ class HostedChatRuntime:
                 pass
         if self._control_only():
             async with self._checkpoint_lock:
+                self._record_turn_spend()
                 files: dict[str, Any] = {}
                 current_journal = self._read_journal()
                 journal_delta: dict[str, str | None] = {
@@ -4900,6 +5095,9 @@ class HostedChatRuntime:
                 new_endings = self._pending_endings.copy()
                 if new_endings:
                     files[_TURN_ENDINGS] = new_endings
+                turn_spend = self._read_turn_spend()
+                if turn_spend:
+                    files[_TURN_SPEND] = turn_spend
                 await self.client.append_session(
                     self._coordinator_state_key(),
                     [
@@ -4924,6 +5122,7 @@ class HostedChatRuntime:
                     < self._tool_checkpoint_debounce_seconds
                 ):
                     return None
+            self._record_turn_spend()
             self._consolidate_ending_shards()
             previous_digest = getattr(self.client, "_last_checkpoint_digest", None)
             if not force and isinstance(self.client, ConversationClient):
@@ -5005,7 +5204,7 @@ class HostedChatRuntime:
             }
             if terminal:
                 files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
-        for name in (_JOURNAL, _PENDING_QUESTION):
+        for name in (_JOURNAL, _PENDING_QUESTION, _TURN_SPEND):
             path = self.workspace / name
             if name in files:
                 temporary = path.with_suffix(".tmp")

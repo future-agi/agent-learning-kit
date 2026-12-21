@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from .backends import DELEGATE_TOOL, WorkerSpec, tool_server
 from .config import artifact_dir, load_skill, read_only_session
@@ -152,7 +152,24 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
         "require_setup_contract": generic,
         "provider_owned_tools": job is not None and provider_owns_tool_execution(job),
         "max_turns": 140 if generic else 70,
+        "declared_modality": job_declared_modality(job),
     }
+
+
+def job_declared_modality(job: Any) -> Literal["chat"] | None:
+    from .adaptation.profile import HTTP_CHAT_CONNECTORS
+    from .job import ProviderExecutionMode, SourceKind
+
+    agent = getattr(job, "agent", None) if job is not None else None
+    source = getattr(job, "source", None) if job is not None else None
+    if (
+        getattr(source, "kind", None) is SourceKind.PROVIDER
+        and getattr(agent, "mode", None) is ProviderExecutionMode.CONNECT_ONLY
+        and str(getattr(agent, "connector", "") or "").strip().lower()
+        in HTTP_CHAT_CONNECTORS
+    ):
+        return "chat"
+    return None
 
 
 def job_requires_tool_entrypoints(
@@ -203,6 +220,7 @@ def open_stage(
     available_evals: list[dict[str, Any]] | None = None,
     require_setup_contract: bool = False,
     provider_owned_tools: bool = False,
+    declared_modality: Literal["chat"] | None = None,
 ) -> tuple[Stage, Path]:
     """A live understand-the-agent stage, and where it will write."""
     from .compose_integration import runtime_capability_briefing
@@ -235,6 +253,7 @@ def open_stage(
                 declared_surface=(
                     source.surface if isinstance(source, RemoteCuaSource) else None
                 ),
+                declared_modality=declared_modality,
             ),
         },
         extra_builtins=source.builtin_tools(),

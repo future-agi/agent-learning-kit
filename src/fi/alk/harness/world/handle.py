@@ -864,7 +864,16 @@ class HostedWorld(HttpObservationHandle):
             desktop=desktop_state,
         )
 
-    def revert(self, checkpoint: Any) -> None:
+    def _workspace_checkpoint(self):
+        if self._workspace_channel is not None:
+            return self._workspace_channel.request("checkpoint")["digest"]
+        return self._workspace_snapshot() if self._workspace_roots else None
+
+    def _paired_checkpoint(self, workspaces):
+        database = self._store.freeze()
+        return database if workspaces is None else (database, workspaces)
+
+    def revert(self, checkpoint: Any, *, expected_workspace=None) -> None:
         """Restore a checkpoint captured by ``checkpoint()`` (including surface state when present)."""
 
         if isinstance(checkpoint, WorldCheckpoint):
@@ -872,13 +881,22 @@ class HostedWorld(HttpObservationHandle):
                 checkpoint.workspace_mode == "channel"
                 and self._workspace_channel is not None
             ):
-                self._workspace_channel.request("revert", digest=checkpoint.workspaces)
+                fields = (
+                    {}
+                    if expected_workspace is None
+                    else {"expected": expected_workspace}
+                )
+                self._workspace_channel.request(
+                    "revert", digest=checkpoint.workspaces, **fields
+                )
             elif (
                 checkpoint.workspace_mode == "local"
                 and self._workspace_roots
                 and checkpoint.workspaces
             ):
-                self._workspace_restore(checkpoint.workspaces)
+                self._workspace_restore(
+                    checkpoint.workspaces, expected=expected_workspace
+                )
             self._store.restore(checkpoint.database)
             desktop_browser = (
                 getattr(self._desktop, "browser", None)
@@ -911,14 +929,17 @@ class HostedWorld(HttpObservationHandle):
 
         if self._workspace_channel is not None:
             database, digest = checkpoint
-            self._workspace_channel.request("revert", digest=digest)
+            fields = (
+                {} if expected_workspace is None else {"expected": expected_workspace}
+            )
+            self._workspace_channel.request("revert", digest=digest, **fields)
             self._store.restore(database)
             return
         if not self._workspace_roots:
             self._store.restore(checkpoint)
             return
         database, workspaces = checkpoint
-        self._workspace_restore(workspaces)
+        self._workspace_restore(workspaces, expected=expected_workspace)
         self._store.restore(database)
 
     def fork(
@@ -936,9 +957,17 @@ class HostedWorld(HttpObservationHandle):
         target.revert(snap)
         return target
 
-    def _workspace_restore(self, workspaces) -> None:
+    def _workspace_restore(self, workspaces, *, expected=None) -> None:
+        # Resolve and check every root before touching the first one. A later
+        # root can refuse its snapshot (e.g. on size) just as the first can.
+        current = self._workspace_snapshot()
+        if current.keys() != workspaces.keys():
+            raise WorldUsageError("checkpoint does not cover this world's workspaces")
+        if expected is not None and current != expected:
+            raise WorldReadOnly("workspace changed after the observation")
         for name, saved in workspaces.items():
-            files.restore(self._workspace(name), saved)
+            if saved != current[name]:
+                files.restore(self._workspace(name), saved, current=current[name])
 
     # -- internal -----------------------------------------------------------------------------
 
@@ -1069,9 +1098,16 @@ class ReadOnlyWorld(HttpObservationHandle):
         try:
             result = operation(*args, **kwargs)
         finally:
-            changed = self.__world.checkpoint() != checkpoint
+            # Keep the observed workspace even if the database is too large to freeze.
+            # If the workspace itself cannot be captured, neither side may be restored.
+            observed = self.__world._workspace_checkpoint()
+            try:
+                changed = self.__world._paired_checkpoint(observed) != checkpoint
+            except WorldStateTooLarge:
+                self.__world.revert(checkpoint, expected_workspace=observed)
+                raise
             if changed:
-                self.__world.revert(checkpoint)
+                self.__world.revert(checkpoint, expected_workspace=observed)
         if changed:
             raise WorldReadOnly("observation changed the world")
         return result

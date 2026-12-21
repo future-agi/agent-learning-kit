@@ -92,24 +92,30 @@ def _soft_limit() -> float:
     return limit_seconds(_LIMIT_ENV, _DEFAULT_SOFT_LIMIT_SECONDS)
 
 
-def call_limit_setting() -> int:
-    """The calls ``ALK_READING_MAX_MODEL_CALLS`` names when a positive whole number, else 60.
-
-    Anything else falls back to the default rather than to no limit, so a mistyped setting never
-    lets a reading run unbounded.
-    """
+def _explicit_call_limit() -> int | None:
     raw = os.environ.get(CALL_LIMIT_ENV, "").strip()
+    if not raw:
+        return None
     try:
         calls = int(raw)
     except ValueError:
         calls = 0
     if calls > 0:
         return calls
-    if raw:
-        logger.warning(
-            "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
-        )
-    return DEFAULT_CALL_LIMIT
+    logger.warning(
+        "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
+    )
+    return None
+
+
+def call_limit_setting() -> int:
+    """The calls ``ALK_READING_MAX_MODEL_CALLS`` names when a positive whole number, else 60.
+
+    Anything else falls back to the default rather than to no limit, so a mistyped setting never
+    lets a reading run unbounded.
+    """
+    explicit = _explicit_call_limit()
+    return explicit if explicit is not None else DEFAULT_CALL_LIMIT
 
 
 def _hosted(job: HarnessJob) -> bool:
@@ -443,7 +449,12 @@ async def _reading(
     # contract saved here is one the build's gate would have kept.
     opened, _ = open_stage(agent_source, out=output, **reading_settings(job))
     # One budget for the whole reading, its readers' calls and the reminder's included.
-    opened.spec.call_budget = call_limit_setting()
+    explicit_limit = _explicit_call_limit()
+    opened.spec.call_budget = (
+        explicit_limit if explicit_limit is not None else DEFAULT_CALL_LIMIT
+    )
+    if explicit_limit is not None and explicit_limit > opened.spec.max_turns:
+        opened.spec.max_turns = explicit_limit
     opened.spec.workers_at_once = READERS_AT_ONCE
     # Unattended reading ends as soon as submit_contract saves cleanly, skipping an extra full-
     # context closing turn.

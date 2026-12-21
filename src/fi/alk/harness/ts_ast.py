@@ -214,6 +214,12 @@ _TS_FRAMEWORK_BUILDERS: tuple[
         ),
     ),
     (
+        "other:omega",
+        ("@future-agi/omega-runtime",),
+        frozenset({"agent", "createAgent", "Agent"}),
+        frozenset({"defineTool"}),
+    ),
+    (
         "other:voltagent",
         ("@voltagent/core",),
         frozenset({"VoltAgent", "Agent"}),

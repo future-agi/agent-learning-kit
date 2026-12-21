@@ -140,6 +140,11 @@ class Result:
         return [item for item in self.conduct if item.unmeasured]
 
     @property
+    def unrunnable(self) -> bool:
+        """Whether execution failed in the world rather than in the submitted agent."""
+        return bool(self.crashes or self.problems)
+
+    @property
     def passed(self) -> bool:
         # A result with no checkpoint at all measured nothing, so it cannot have passed. Reaching
         # here means every sub-goal this scenario named went missing between writing it and running
@@ -150,8 +155,7 @@ class Result:
             and not self.state_failures
             and not self.conduct_failures
             and not self.grading_failures
-            and not self.crashes
-            and not self.problems
+            and not self.unrunnable
         )
 
     @property
@@ -160,7 +164,7 @@ class Result:
 
     def line(self) -> str:
         mark = "PASS" if self.passed else "FAIL"
-        if self.crashes:
+        if self.unrunnable:
             mark = "VOID"
         scored = (
             f"{self.met}/{len(self.checkpoints)} checkpoints"
@@ -455,12 +459,15 @@ def reconcile_task_completion(
     (the agent claimed success but no action/state proves it). Conversation-quality remains an
     independent assessment and is never rewritten here.
     """
-    authoritative = [outcome.held for outcome in settled] + [
+    authoritative = [outcome.held for outcome in settled if not outcome.unmeasured] + [
         verdict.holds for verdict in scenario_verdicts
     ]
     if not authoritative:
         return suite_verdicts
     completed = all(authoritative)
+    if completed and any(one.unmeasured for one in settled):
+        # Partial evidence can establish a failure, but cannot prove every requirement passed.
+        return suite_verdicts
     for verdict in suite_verdicts:
         if verdict.kind != "customer_agent_task_completion":
             continue
@@ -604,6 +611,15 @@ def grade_sub_goals(
     return outcomes
 
 
+def unmeasured_checks(settled: list[Outcome]) -> list[Judgement]:
+    """List checks with missing evidence alongside other unmeasured results."""
+    return [
+        Judgement(one.name, one.name, False, why=one.said, unmeasured=one.unmeasured)
+        for one in settled
+        if one.unmeasured
+    ]
+
+
 def checkpoints(settled: list[Outcome], judged: list[Judgement]) -> list[Checkpoint]:
     """Every sub-goal of this scenario, one at a time, and whether each held.
 
@@ -618,6 +634,7 @@ def checkpoints(settled: list[Outcome], judged: list[Judgement]) -> list[Checkpo
             detail=one.said,
         )
         for one in settled
+        if not one.unmeasured
     ]
     checks.extend(
         Checkpoint(
@@ -638,12 +655,16 @@ def checkpoints(settled: list[Outcome], judged: list[Judgement]) -> list[Checkpo
     return checks
 
 
+def pass_summary(passed: int, total: int, unrunnable: int) -> str:
+    graded = total - unrunnable
+    grade = f"{passed}/{graded} scenarios passed" if graded else "no gradable scenarios"
+    return f"{grade}, {unrunnable} unrunnable" if unrunnable else grade
+
+
 def summarise(results: list[Result]) -> str:
     passed = [result for result in results if result.passed]
-    void = [result for result in results if result.crashes]
     lines = [
-        f"{len(passed)}/{len(results)} scenarios passed"
-        + (f", {len(void)} void (the world crashed)" if void else ""),
+        pass_summary(len(passed), len(results), sum(r.unrunnable for r in results)),
         "",
     ]
     for result in results:
@@ -678,6 +699,7 @@ def as_json(results: list[Result]) -> str:
                 "scenario": result.scenario,
                 "tests": result.tests,
                 "passed": result.passed,
+                "unrunnable": result.unrunnable,
                 "ended": result.ended,
                 "turns": result.turns,
                 "calls": result.calls,

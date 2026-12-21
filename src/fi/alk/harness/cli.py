@@ -829,6 +829,7 @@ async def _run(args: argparse.Namespace) -> int:
 async def _simulate(args: argparse.Namespace) -> int:
     """Run the suite through the modality/runtime inferred from the saved contract."""
     from . import platform
+    from .run.grade import pass_summary
     from .run.simulation import simulate
     from .world.snapshot import require_source_implementation
 
@@ -910,10 +911,10 @@ async def _simulate(args: argparse.Namespace) -> int:
         on_case_start=show_started,
         on_case_done=show,
     )
-    print(
-        f"\n{summary['passed']}/{summary['scenarios']} scenarios passed "
-        f"in {summary['seconds']}s"
+    grades = pass_summary(
+        summary["passed"], summary["scenarios"], summary.get("unrunnable", 0)
     )
+    print(f"\n{grades} in {summary['seconds']}s")
     print(f"run: {destination / 'runs' / summary['run_id']}")
     if reported is not None:
         for problem in reported.problems:
@@ -1227,6 +1228,15 @@ async def _auto(args: argparse.Namespace) -> int:
     order, nudging a model, or repairing an artifact between stages.
     """
     from .job import SourceKind
+    from .runtime import RuntimeProviderError, resolve_runtime_provider
+
+    if not getattr(args, "_runtime_provider_resolved", False):
+        selected_runtime_provider = getattr(args, "runtime_provider", None)
+        try:
+            resolve_runtime_provider(selected_runtime_provider)
+        except RuntimeProviderError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     existing_job = getattr(args, "job", None)
     is_website_job = (
@@ -1340,7 +1350,9 @@ async def _auto(args: argparse.Namespace) -> int:
             security=SandboxSecurityPolicy(allowed_egress_domains=egress_hosts),
             metadata=metadata,
         )
-        result = await HarnessExecutor().run(
+        result = await HarnessExecutor(
+            runtime_provider=selected_runtime_provider
+        ).run(
             certified_job,
             source=source,
             output=destination,
@@ -2544,6 +2556,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--certified",
         action="store_true",
         help="run the certified Bundle V2 local runtime and record all visual/CUA artifacts",
+    )
+    auto.add_argument(
+        "--runtime-provider",
+        default=None,
+        help="runtime provider name for environment execution (default: ALK_RUNTIME_PROVIDER or 'local')",
     )
     auto.add_argument(
         "--parallelism",

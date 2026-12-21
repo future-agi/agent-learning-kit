@@ -344,8 +344,16 @@ class RunLedger:
     def write_cursor(self, run_id: str, channel: str) -> dict[str, Any]:
         with self._write_lock():
             cursor = self.read_cursor()
-            cursor["synced"][str(run_id)] = str(channel)
-            cursor["cursor"] = str(run_id)  # high-water: last confirmed address
+            key = str(run_id)
+            new_channel = str(channel)
+            existing = cursor["synced"].get(key)
+            # Never downgrade a row-sent state back to "trace" (e.g. an auto-mode
+            # trace emit finishing after a concurrent `runs sync` sent the row).
+            if not (
+                existing in ("metadata", "metadata+content") and new_channel == "trace"
+            ):
+                cursor["synced"][key] = new_channel
+            cursor["cursor"] = key  # high-water: last confirmed address
             try:
                 _atomic_write_text(
                     self.cursor_path, json.dumps(cursor, sort_keys=True) + "\n"

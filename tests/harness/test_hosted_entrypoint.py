@@ -46,6 +46,7 @@ from fi.alk.harness.job import (
     AgentConnection,
     ArtifactLevel,
     ExecutionMode,
+    FailureCause,
     FailureDomain,
     HarnessArtifactPolicy,
     HarnessJob,
@@ -2073,6 +2074,108 @@ def test_world_pool_exhaustion_reaches_a_failed_terminal_world_pool_exhausted() 
         # emitted, so the evidence manifest is complete even though the outcome failed.
         assert harness.transport.manifests[-1]["complete"] is True
         assert harness.provisioner.closed is True
+
+    asyncio.run(scenario())
+
+
+def test_pool_exhaustion_forwards_readiness_timeout_to_terminal_event() -> None:
+    scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+    harness = _build_harness(scenarios=scenarios, instances=1, always_unhealthy=True)
+    runtime = harness.provisioner._runtimes[0]
+    runtime.state = RuntimeState.UNHEALTHY
+    runtime.unhealthy_cause = FailureCause.AGENT_NOT_READY_IN_TIME
+    assert (
+        asyncio.run(
+            he.run_job(
+                harness.job_path, harness.source, harness.output, deps=harness.deps
+            )
+        )
+        == he.EXIT_OK
+    )
+    [terminal] = harness.transport.terminal_events()
+    failure = terminal["payload"]["failure"]
+    assert failure["code"] == "world_pool_exhausted"
+    assert failure["cause"] == "agent_not_ready_in_time"
+
+
+def test_pool_exhaustion_schema_change_cause_is_environment_and_non_retryable() -> None:
+    scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+    harness = _build_harness(scenarios=scenarios, instances=1, always_unhealthy=True)
+    runtime = harness.provisioner._runtimes[0]
+    runtime.state = RuntimeState.UNHEALTHY
+    runtime.unhealthy_cause = FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED
+    assert (
+        asyncio.run(
+            he.run_job(
+                harness.job_path, harness.source, harness.output, deps=harness.deps
+            )
+        )
+        == he.EXIT_OK
+    )
+    [terminal] = harness.transport.terminal_events()
+    failure = terminal["payload"]["failure"]
+    assert failure["domain"] == "environment"
+    assert failure["code"] == "spawn_failed"
+    assert failure["cause"] == "service_schema_change_refused"
+    assert failure["retryable"] is False
+
+
+def test_provision_schema_change_error_sets_non_retryable_environment_failure() -> None:
+    scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+    harness = _build_harness(scenarios=scenarios, instances=1)
+
+    async def _raise_schema_change(*args: Any, **kwargs: Any) -> Any:
+        raise ProcessRuntimeError(
+            "depends_on",
+            "spawn_failed",
+            "tools-api: permission denied for schema public",
+            process="tools-api",
+            domain=FailureDomain.ENVIRONMENT,
+            cause=FailureCause.SERVICE_SCHEMA_CHANGE_REFUSED,
+        )
+
+    harness.provisioner.provision = _raise_schema_change  # type: ignore[method-assign]
+    assert (
+        asyncio.run(
+            he.run_job(
+                harness.job_path, harness.source, harness.output, deps=harness.deps
+            )
+        )
+        == he.EXIT_OK
+    )
+    [terminal] = harness.transport.terminal_events()
+    failure = terminal["payload"]["failure"]
+    assert failure["domain"] == "environment"
+    assert failure["code"] == "spawn_failed"
+    assert failure["cause"] == "service_schema_change_refused"
+    assert failure["retryable"] is False
+
+
+def test_pool_exhaustion_omits_cause_when_world_causes_disagree() -> None:
+    from fi.alk.harness.hosted_scheduler import NoWorldsAvailable, WorldPool
+
+    provisioner = FakeProvisioner(instances=2, always_unhealthy=True)
+    provisioner._runtimes[0].state = RuntimeState.UNHEALTHY
+    provisioner._runtimes[0].unhealthy_cause = FailureCause.AGENT_NOT_READY_IN_TIME
+    provisioner._runtimes[1].state = RuntimeState.UNHEALTHY
+    provisioner._runtimes[1].unhealthy_cause = FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+
+    async def scenario() -> None:
+        pool = WorldPool(
+            provisioner,
+            bundle=None,
+            source=Path("/tmp"),
+            bundle_dir=Path("/tmp"),
+            work_directory=Path("/tmp"),
+            instances=2,
+        )
+        await pool.start()
+        try:
+            with pytest.raises(NoWorldsAvailable) as excinfo:
+                await pool.lease()
+            assert excinfo.value.cause is None
+        finally:
+            await pool.close()
 
     asyncio.run(scenario())
 

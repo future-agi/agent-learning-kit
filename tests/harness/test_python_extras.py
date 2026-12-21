@@ -269,3 +269,69 @@ def test_a_dependency_group_named_as_an_extra_is_refused_with_what_it_is(tmp_pat
     # A name that is neither keeps the message it had.
     with pytest.raises(GeneratedRuntimeError, match=r"^generated_runtime_extra_unknown: gpu$"):
         select_python_extras(project, ["gpu"])
+
+
+def _make_member_uv_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "ws-root"\nversion = "0.1.0"\n'
+        '[tool.uv.workspace]\nmembers = ["agents/a", "agents/b"]\n',
+        encoding="utf-8",
+    )
+    agent_a = tmp_path / "agents" / "a"
+    agent_a.mkdir(parents=True)
+    (agent_a / "pyproject.toml").write_text(
+        '[project]\nname = "agent-a"\nversion = "0.1.0"\n'
+        '[project.optional-dependencies]\nvoice = ["httpx"]\n',
+        encoding="utf-8",
+    )
+    agent_b = tmp_path / "agents" / "b"
+    agent_b.mkdir(parents=True)
+    (agent_b / "pyproject.toml").write_text(
+        '[project]\nname = "agent-b"\nversion = "0.1.0"\n'
+        '[project.optional-dependencies]\nsearch = ["httpx"]\n',
+        encoding="utf-8",
+    )
+    return tmp_path, agent_a, agent_b
+
+
+def test_select_python_extras_target_member_does_not_enable_all_packages(
+    tmp_path: Path,
+) -> None:
+    root, agent_a, _agent_b = _make_member_uv_workspace(tmp_path)
+    selection = select_python_extras(root, ["voice"], target=agent_a)
+    assert selection.names == ("voice",)
+    assert selection.all_packages is False
+    assert "--all-packages" not in selection.uv_arguments
+
+
+def test_select_python_extras_sibling_member_keeps_all_packages(tmp_path: Path) -> None:
+    root, agent_a, _agent_b = _make_member_uv_workspace(tmp_path)
+    selection = select_python_extras(root, ["search"], target=agent_a)
+    assert selection.names == ("search",)
+    assert selection.all_packages is True
+    assert "--all-packages" in selection.uv_arguments
+
+
+def test_plan_python_uses_package_flag_for_member_owned_extra(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_python
+
+    root, agent_a, _agent_b = _make_member_uv_workspace(tmp_path)
+    (agent_a / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    plan = _plan_python(
+        root,
+        name="agent",
+        root=agent_a,
+        entry="main.py",
+        control=True,
+        needs_secrets=False,
+        port=8080,
+        environment={},
+        depends_on=[],
+        extras=["voice"],
+    )
+    sync_cmd = plan.build_commands[0]
+    assert "--package" in sync_cmd
+    assert "agent-a" in sync_cmd
+    assert "--extra" in sync_cmd
+    assert "voice" in sync_cmd
+    assert "--all-packages" not in sync_cmd

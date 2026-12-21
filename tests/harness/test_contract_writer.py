@@ -2188,12 +2188,17 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the invariants file)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
+        "_probe_runtime_readiness",
+    ): (1, _READS + " (the readiness record when no case has a valid setup)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "validate_once.check_chat",
         "probe_chat_ingress",
     ): (1, _READS + " (the ingress probe record)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "probe_chat_workflow",
     ): (1, _READS + " (the workflow probe record)"),
     # Added by dev's actors (2aed5a4d): pre_run.refresh_stale rewrites a scenario's pre_run session
@@ -2245,12 +2250,12 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ): (1, _READS + " (the live proofs file)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "record_tool_routing",
     ): (1, _READS + " (the tool routing observations)"),
     (
         "fi.alk.harness.authoring_runtime_validation",
-        "validate_once",
+        "validate_once.check_chat",
         "request_uncovered_tools",
     ): (1, _READS + " (the tool requests ledger and the routing observations)"),
     ("fi.alk.harness.authoring_runtime_validation", "_validate_and_repair", "record"): (
@@ -2262,8 +2267,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         _READS + " (the agent reading's document, agent.json)",
     ),
     ("fi.alk.harness.authoring_runtime_validation", "validate_once", "write_text"): (
-        1,
-        _READS + " (validation records)",
+        2,
+        _READS + " (generic-harness/setup-checks-passed.json and the bundle's manifest.json)",
     ),
     ("fi.alk.harness.bundle_author_v2", "_reuse_certified_bundle", "Path.rename"): (
         3,

@@ -258,6 +258,8 @@ class Call:
     # the agent wrote it.
     trace_mark: str = field(default="", compare=False)
     call_execution_id: str = field(default="", compare=False)
+    # The tool tracer bounded this record. Its cut values are not complete evidence.
+    truncated: bool = False
 
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -276,6 +278,7 @@ def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
         **{
             key: record.get(field) is True
             for key, field in (
+                ("truncated", "truncated"),
                 ("transferred", "transfer"),
                 ("input_omitted", "input_omitted"),
                 ("output_omitted", "output_omitted"),
@@ -403,7 +406,7 @@ def trace_row(
         **({"refusal_code": call.refusal_code} if call.refusal_code else {}),
         **{
             key: True
-            for key in ("input_omitted", "output_omitted", "answer_lost")
+            for key in ("input_omitted", "output_omitted", "answer_lost", "truncated")
             if getattr(call, key)
         },
         **_worker_event(call),
@@ -642,7 +645,7 @@ class GeneratedWorld(EnvironmentAdapter):
         return EnvironmentSnapshot(tools=list(self.tools), state=self.state())
 
     def handle_tool_call(
-        self, tool_call: Mapping[str, Any], **_context: Any
+        self, tool_call: Mapping[str, Any], *, raise_on_crash: bool = False, **_context: Any
     ) -> ToolExecutionResult | None:
         name = str(
             tool_call.get("name") or (tool_call.get("function") or {}).get("name") or ""
@@ -653,6 +656,8 @@ class GeneratedWorld(EnvironmentAdapter):
             arguments = {}
 
         call = self.call(name, arguments)
+        if raise_on_crash and call.ok is False and call.refused is False:
+            raise RuntimeError(call.error)
         content = (
             json.dumps(call.result, default=str)
             if not isinstance(call.result, str)
