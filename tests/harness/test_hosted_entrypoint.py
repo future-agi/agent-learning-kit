@@ -9075,8 +9075,8 @@ def test_scheduler_forwards_voice_failure_causes_to_wire_receipt() -> None:
             return CallOutcome(
                 calls=(),
                 turns=0,
-                started_at="2026-12-20T00:00:00Z",
-                ended_at="2026-12-20T00:00:05Z",
+                started_at="2026-12-20T00:00:00.000Z",
+                ended_at="2026-12-20T00:00:05.000Z",
                 duration_ms=5000,
                 evidence_collected=False,
                 failure_cause=FailureCause.VOICE_AGENT_NEVER_SPOKE,
