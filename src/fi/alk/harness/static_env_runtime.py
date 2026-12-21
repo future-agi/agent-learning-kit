@@ -3095,6 +3095,10 @@ _TS_CREATE_OPENAI_BIND_RE = re.compile(
 _TS_OBJ_VAR_ASSIGN_RE = re.compile(
     r"(?:\b(?:const|let|var)[ \t]+|(?:^|[;\n])[ \t]*)([A-Za-z_$][A-Za-z0-9_$]*)(?:[ \t]*:[^=\n]{0,80})?[ \t]*=[ \t]*\{"
 )
+_TS_DECL_KEYWORD_RE = re.compile(r"\b(let|var|const)\s")
+_TS_EXPR_ARROW_RE = re.compile(r"=>(?![ \t\n]*\{)")
+_TS_ARROW_BLOCK_RE = re.compile(r"=>[ \t\n]*\{")
+_TS_CONTINUE_CHARS = frozenset(".?:+-*/%&|^=<>,!")
 _TS_PROP_API_KEY_ASSIGN_RE = re.compile(
     r"\b([A-Za-z_$][A-Za-z0-9_$]*)\.(?:apiKey|openAIApiKey|api_key)[ \t]*=(?!=)"
 )
@@ -3494,11 +3498,13 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
 
     late_ready: dict[tuple[int, str], int] = {}
 
-    def keyed_at(pos: int) -> set[tuple[int, str]]:
+    def keyed_at(pos: int, s_chain: tuple[int, ...]) -> set[tuple[int, str]]:
         if not late_ready:
             return scoped_vars_with_key
         return scoped_vars_with_key | {
-            key for key, ready in late_ready.items() if ready <= pos
+            key
+            for key, ready in late_ready.items()
+            if ready <= pos and key[0] == s_chain[-1]
         }
 
     def _mark_late(key: tuple[int, str], ready: int) -> None:
@@ -3538,7 +3544,11 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
                 continue
             if not all(
                 _ts_object_has_api_key_prop(
-                    obj_n, src, s_chain, keyed_at(obj_n.start_byte), declared_in_scope
+                    obj_n,
+                    src,
+                    s_chain,
+                    keyed_at(obj_n.start_byte, s_chain),
+                    declared_in_scope,
                 )
                 for obj_n, s_chain, _ in values
             ):
@@ -3566,7 +3576,7 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
         args_n = rhs.child_by_field_name("arguments")
         return args_n is not None and any(
             _ts_arg_passes_api_key(
-                arg, src, s_chain, keyed_at(rhs.start_byte), declared_in_scope
+                arg, src, s_chain, keyed_at(rhs.start_byte, s_chain), declared_in_scope
             )
             for arg in args_n.named_children
         )
@@ -3600,7 +3610,9 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
     def _is_keyed_factory_ref(name: str, s_chain: tuple[int, ...], pos: int) -> bool:
         for sid in reversed(s_chain):
             if (sid, name) in factory_ready:
-                return factory_ready[(sid, name)] <= pos
+                return factory_ready[(sid, name)] <= pos and (
+                    (sid, name) not in uninit_keys or sid == s_chain[-1]
+                )
             if (sid, name) in declared_in_scope:
                 return False
         return False
@@ -3635,7 +3647,7 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
         ):
             continue
         found += 1
-        call_keyed = keyed_at(call_pos)
+        call_keyed = keyed_at(call_pos, s_chain)
         has_key = args_node is not None and any(
             _ts_arg_passes_api_key(arg, src, s_chain, call_keyed, declared_in_scope)
             for arg in args_node.named_children
@@ -3770,10 +3782,73 @@ class _TsTextLayout:
     brace_pos: list[int]
     brace_top: list[int]
     pattern_tokens: dict[str, dict[int, int | None]]
+    func_bodies: set[int] = field(default_factory=set)
+    arrow_starts: list[int] = field(default_factory=list)
+    arrow_ends: list[int] = field(default_factory=list)
+    decl_heads: list[int] = field(default_factory=list)
+    _fscope_cache: dict[int, int] = field(default_factory=dict)
 
     def block_of(self, pos: int) -> int:
         i = bisect_left(self.brace_pos, pos)
         return self.brace_top[i - 1] if i else -1
+
+    def function_scope_of_block(self, block: int) -> int:
+        path: list[int] = []
+        cur = block
+        while cur >= 0 and cur not in self.func_bodies:
+            cached = self._fscope_cache.get(cur)
+            if cached is not None:
+                cur = cached
+                break
+            path.append(cur)
+            cur = self.block_of(cur)
+        for seen in path:
+            self._fscope_cache[seen] = cur
+        return cur
+
+    def call_scope_of(self, pos: int) -> int:
+        i = bisect_right(self.arrow_starts, pos) - 1
+        if i >= 0 and pos < self.arrow_ends[i]:
+            return -2
+        return self.function_scope_of_block(self.block_of(pos))
+
+    def effective_block(self, block: int) -> int:
+        cur = block
+        for _ in range(64):
+            if cur < 0:
+                return cur
+            j, _ = _ts_text_prev_token(self.masked, cur)
+            if j < 0 or self.masked[j] in ";{}":
+                cur = self.block_of(cur)
+                continue
+            wm = _TS_TRAILING_WORD_RE.search(self.masked, max(0, j - 8), j + 1)
+            if wm is None or wm.group(1) != "static":
+                return cur
+            class_body = self.block_of(cur)
+            cur = self.block_of(class_body) if class_body >= 0 else class_body
+        return cur
+
+
+@dataclass
+class _TsTextKeyed:
+    layout: _TsTextLayout | None = None
+    ready: dict[str, int] = field(default_factory=dict)
+    scopes: dict[str, frozenset[int]] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.ready)
+
+    def at(self, name: str, pos: int) -> bool:
+        ready = self.ready.get(name)
+        if ready is None or ready >= pos:
+            return False
+        scopes = self.scopes.get(name)
+        if scopes is None:
+            return True
+        return self.layout is not None and self.layout.call_scope_of(pos) in scopes
+
+    def names_at(self, pos: int) -> set[str]:
+        return {name for name in self.ready if self.at(name, pos)}
 
 
 def _ts_text_arrow_body(masked: str, pos: int) -> int | None:
@@ -3809,6 +3884,96 @@ def _ts_text_param_body(
     return False
 
 
+def _ts_text_expr_arrow_end(masked: str, start: int) -> int:
+    limit = min(len(masked), start + 4096)
+    depth = 0
+    last = ""
+    k = start
+    while k < limit:
+        ch = masked[k]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return k
+            depth -= 1
+        elif depth == 0 and ch in ",;":
+            return k
+        elif depth == 0 and ch == "\n" and last and last not in _TS_CONTINUE_CHARS:
+            nxt = k + 1
+            while nxt < limit and masked[nxt].isspace():
+                nxt += 1
+            if nxt >= limit or masked[nxt] not in _TS_CONTINUE_CHARS:
+                return k
+        if not ch.isspace():
+            last = ch
+        k += 1
+    return limit
+
+
+def _ts_text_declarator(layout: _TsTextLayout, pos: int) -> str | None:
+    masked = layout.masked
+    j, _ = _ts_text_prev_token(masked, pos)
+    if j < 0:
+        return None
+    if masked[j] != ",":
+        wm = _TS_TRAILING_WORD_RE.search(masked, max(0, j - 8), j + 1)
+        if wm is not None and wm.group(1) in ("let", "var", "const"):
+            return wm.group(1)
+        return None
+    hi = bisect_left(layout.decl_heads, j)
+    for idx in range(hi - 1, max(-1, hi - 9), -1):
+        head = _TS_DECL_KEYWORD_RE.match(masked, layout.decl_heads[idx])
+        if head is None or head.start() < j - 2048:
+            break
+        depth = 0
+        ok = True
+        for ch in masked[head.end() : j]:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth < 0:
+                    ok = False
+                    break
+            elif ch == ";" and depth == 0:
+                ok = False
+                break
+        if ok and depth == 0:
+            return head.group(1)
+    return None
+
+
+def _ts_text_declarator_has_init(masked: str, end: int) -> bool:
+    n = len(masked)
+    k = end
+    while k < n and masked[k] in " \t":
+        k += 1
+    if k >= n or masked[k] != ":":
+        return masked.startswith("=", k) and not masked.startswith(("==", "=>"), k)
+    depth = 0
+    for i in range(k + 1, min(n, k + 400)):
+        ch = masked[i]
+        if ch in "([{<":
+            depth += 1
+        elif ch == ">" and masked[i - 1] == "=":
+            continue
+        elif ch in ")]}>":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif depth == 0:
+            if ch == "=":
+                return masked[i + 1 : i + 2] not in ("=", ">")
+            if ch in ",;":
+                return False
+            if ch == "\n":
+                rest = masked[i + 1 : i + 80].lstrip()
+                if not rest or rest[0] not in "|&=":
+                    return False
+    return False
+
+
 def _ts_text_layout(masked: str) -> _TsTextLayout:
     brace_pos: list[int] = []
     brace_top: list[int] = []
@@ -3837,17 +4002,46 @@ def _ts_text_layout(masked: str) -> _TsTextLayout:
         for t in _TS_IDENT_TOKEN_RE.finditer(masked, start, end):
             pattern_tokens.setdefault(t.group(1), {})[t.start()] = block
 
+    func_bodies: set[int] = set()
     for open_idx, close_idx in paren_pairs:
         body = _ts_text_param_body(masked, open_idx, close_idx)
         if body is not False:
             _add_tokens(open_idx + 1, close_idx, body)
+        if body is not False and body is not None:
+            wm = _TS_TRAILING_WORD_RE.search(masked, max(0, open_idx - 40), open_idx)
+            if wm is None or wm.group(1) != "catch":
+                func_bodies.add(body)
+    for m in _TS_ARROW_BLOCK_RE.finditer(masked):
+        func_bodies.add(m.end() - 1)
+    arrow_starts: list[int] = []
+    arrow_ends: list[int] = []
+    for m in _TS_EXPR_ARROW_RE.finditer(masked):
+        start = m.end()
+        if arrow_ends and start < arrow_ends[-1]:
+            continue
+        end = _ts_text_expr_arrow_end(masked, start)
+        if arrow_ends and start == arrow_ends[-1]:
+            arrow_ends[-1] = end
+        else:
+            arrow_starts.append(start)
+            arrow_ends.append(end)
+    decl_heads = [m.start() for m in _TS_DECL_KEYWORD_RE.finditer(masked)]
     for m in _TS_IMPORT_STMT_RE.finditer(masked):
         _add_tokens(m.start(), m.end(), None)
     for m in _TS_DESTRUCTURE_DECL_RE.finditer(masked):
         close_idx = close_of.get(m.start(1))
         if close_idx is not None:
             _add_tokens(m.start(1) + 1, close_idx, None)
-    return _TsTextLayout(masked, brace_pos, brace_top, pattern_tokens)
+    return _TsTextLayout(
+        masked,
+        brace_pos,
+        brace_top,
+        pattern_tokens,
+        func_bodies,
+        arrow_starts,
+        arrow_ends,
+        decl_heads,
+    )
 
 
 def _ts_text_binding_sites(
@@ -3864,14 +4058,25 @@ def _ts_text_binding_sites(
         rf"|\b(?:const|let|var)\s+(?P<loop>{esc})\s+(?:of|in)\b"
         rf"|\b(?:function\s*\*?|class)\s+(?P<decl>{esc})(?![\w$])"
         rf"|(?P<arrow>(?<![\w$.]){esc})\s*=>"
-        rf"|\b(?:let|var)\s+(?P<uninit>{esc})(?![\w$])"
-        rf"(?![ \t]*(?::[^=;\n]{{0,80}})?[ \t]*=)"
+        rf"|(?:\b(?:let|var|const)\s+|,\s*)(?P<listed>{esc})(?![\w$])"
     )
+    assign_re = re.compile(rf"{esc}(?:[ \t]*:[^=;\n(){{}}]{{0,80}})?[ \t]*=(?![=>])")
     for m in site_re.finditer(masked):
         kind = m.lastgroup or "decl"
         pos = m.start(kind)
-        if kind in ("assign", "uninit"):
-            sites[pos] = (kind, layout.block_of(pos))
+        if kind in ("assign", "listed"):
+            declarator = _ts_text_declarator(layout, pos)
+            if declarator is not None and not _ts_text_declarator_has_init(
+                masked, m.end(kind)
+            ):
+                if declarator != "const":
+                    sites[pos] = ("uninit", layout.block_of(pos))
+            elif (
+                kind == "assign"
+                or declarator is not None
+                or assign_re.match(masked, pos)
+            ):
+                sites[pos] = ("assign", layout.block_of(pos))
         elif kind == "arrow":
             body = _ts_text_arrow_body(masked, m.end())
             sites[pos] = ("body" if body is not None else "other", body)
@@ -3886,20 +4091,42 @@ def _ts_text_group_by_block(
     groups: dict[int, list[int]] = {}
     for p in sorted(positions):
         if not _ts_text_is_branch_body(layout.masked, p):
-            groups.setdefault(layout.block_of(p), []).append(p)
+            block = layout.effective_block(layout.block_of(p))
+            groups.setdefault(block, []).append(p)
     return groups
 
 
 def _ts_text_first_in_block(
-    groups: dict[int, list[int]], after: int, block: int | None
+    layout: _TsTextLayout,
+    groups: dict[int, list[int]],
+    after: int,
+    block: int | None,
 ) -> int | None:
-    found = groups.get(block, []) if block is not None else []
+    if block is None:
+        return None
+    found = groups.get(layout.effective_block(block), [])
     i = bisect_right(found, after)
     return found[i] if i < len(found) else None
 
 
-def _ts_text_names_ready(names: dict[str, int], pos: int) -> set[str]:
-    return {name for name, ready in names.items() if ready < pos}
+def _ts_text_keyed_names(
+    layout: _TsTextLayout,
+    sites_by_name: dict[str, dict[int, tuple[str, int | None]]],
+    site_ready: dict[int, int],
+) -> _TsTextKeyed:
+    keyed = _TsTextKeyed(layout)
+    for name, sites in sites_by_name.items():
+        if not sites or not all(site in site_ready for site in sites):
+            continue
+        keyed.ready[name] = max(site_ready[site] for site in sites)
+        late = {
+            layout.function_scope_of_block(block if block is not None else -1)
+            for site, (_, block) in sites.items()
+            if site_ready[site] >= 0
+        }
+        if late:
+            keyed.scopes[name] = frozenset(late)
+    return keyed
 
 
 def _ts_text_top_level(body: str) -> str:
@@ -3917,7 +4144,7 @@ def _ts_text_top_level(body: str) -> str:
     return "".join(out)
 
 
-def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> dict[str, int]:
+def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> _TsTextKeyed:
     masked = layout.masked
     scan_budget = _TS_TEXT_SCAN_BUDGET
     obj_sites: list[tuple[str, int, str]] = []
@@ -3971,17 +4198,19 @@ def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> dict[str,
         groups = _ts_text_group_by_block(layout, positions)
         for site, (kind, block) in sites_by_name.get(name, {}).items():
             if kind in ("assign", "body") and site not in base_ready:
-                ready = _ts_text_first_in_block(groups, site, block)
+                ready = _ts_text_first_in_block(layout, groups, site, block)
                 if ready is not None:
                     base_ready[site] = ready
 
-    keyed: dict[str, int] = {}
+    keyed = _TsTextKeyed(layout)
     for _ in range(4):
         site_ready = dict(base_ready)
         keyed_obj: dict[str, list[int]] = {}
         for name, pos, body in obj_sites:
+            if sites_by_name.get(name, {}).get(pos, ("",))[0] == "uninit":
+                continue
             if pos not in site_ready and _ts_text_arg_passes_api_key(
-                body, _ts_text_names_ready(keyed, pos)
+                body, keyed.names_at(pos)
             ):
                 site_ready[pos] = -1
                 keyed_obj.setdefault(name, []).append(pos)
@@ -3989,28 +4218,25 @@ def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> dict[str,
             groups = _ts_text_group_by_block(layout, keyed_obj.get(name, []))
             for site, (kind, block) in sites.items():
                 if kind == "uninit":
-                    ready = _ts_text_first_in_block(groups, site, block)
+                    ready = _ts_text_first_in_block(layout, groups, site, block)
                     if ready is not None:
                         site_ready[site] = ready
-        names = {
-            name: max(site_ready[site] for site in sites)
-            for name, sites in sites_by_name.items()
-            if sites and all(site in site_ready for site in sites)
-        }
-        if names == keyed:
+        names = _ts_text_keyed_names(layout, sites_by_name, site_ready)
+        if (names.ready, names.scopes) == (keyed.ready, keyed.scopes):
             break
         keyed = names
     return keyed
 
 
 def _ts_text_keyed_factory_bindings(
-    content: str, layout: _TsTextLayout, vars_with_key: dict[str, int]
-) -> dict[str, int]:
+    content: str, layout: _TsTextLayout, vars_with_key: _TsTextKeyed
+) -> _TsTextKeyed:
     if "createOpenAI" not in content:
-        return {}
+        return _TsTextKeyed(layout)
     masked = layout.masked
     names = {m.group(1) for m in _TS_CREATE_OPENAI_BIND_RE.finditer(masked)}
-    keyed: dict[str, int] = {}
+    sites_by_name: dict[str, dict[int, tuple[str, int | None]]] = {}
+    site_ready: dict[int, int] = {}
     for name in names:
         assign_re = re.compile(
             rf"{re.escape(name)}(?:[ \t]*:[^=;\n(){{}}]{{0,80}})?[ \t]*=(?![=>])"
@@ -4023,37 +4249,30 @@ def _ts_text_keyed_factory_bindings(
                 return False
             end = _ts_scan_balanced(content, fm.end(), "(", ")")
             return end is not None and _ts_text_arg_passes_api_key(
-                content[fm.end() : end - 1], _ts_text_names_ready(vars_with_key, pos)
+                content[fm.end() : end - 1], vars_with_key.names_at(pos)
             )
 
         sites = _ts_text_binding_sites(layout, name)
         assigns = [pos for pos, (kind, _) in sites.items() if kind == "assign"]
         if not all(_is_keyed_factory_site(pos) for pos in assigns):
             continue
+        sites_by_name[name] = sites
         groups = _ts_text_group_by_block(layout, assigns)
-        ready = -1
         for site, (kind, block) in sites.items():
             if kind == "assign":
-                continue
-            first = (
-                _ts_text_first_in_block(groups, site, block)
-                if kind == "uninit"
-                else None
-            )
-            if first is None:
-                break
-            ready = max(ready, first)
-        else:
-            if sites:
-                keyed[name] = ready
-    return keyed
+                site_ready[site] = -1
+            elif kind == "uninit":
+                first = _ts_text_first_in_block(layout, groups, site, block)
+                if first is not None:
+                    site_ready[site] = first
+    return _ts_text_keyed_names(layout, sites_by_name, site_ready)
 
 
-def _ts_text_openai_key_scan(content: str) -> tuple[bool, dict[str, int]]:
+def _ts_text_openai_key_scan(content: str) -> tuple[bool, _TsTextKeyed]:
     if not any(k in content for k in _TS_API_KEY_PROPS):
-        return False, {}
+        return False, _TsTextKeyed()
     if _TS_OPENAI_CALL_RE.search(content) is None:
-        return False, {}
+        return False, _TsTextKeyed()
     layout = _ts_text_layout(_ts_mask_comments_and_strings(content))
     masked = layout.masked
     vars_with_key = _ts_text_keyed_option_vars(content, layout)
@@ -4077,7 +4296,7 @@ def _ts_text_openai_key_scan(content: str) -> tuple[bool, dict[str, int]]:
             continue
         if (
             callee == "openai"
-            and keyed_factory_bindings.get("openai", m.start()) < m.start()
+            and keyed_factory_bindings.at("openai", m.start())
             and not re.search(r"\bnew\s+$", prefix)
             and not prefix.rstrip().endswith(".")
         ):
@@ -4087,22 +4306,20 @@ def _ts_text_openai_key_scan(content: str) -> tuple[bool, dict[str, int]]:
             return False, keyed_factory_bindings
         found += 1
         arg_text = content[m.end() : end - 1]
-        if not _ts_text_arg_passes_api_key(
-            arg_text, _ts_text_names_ready(vars_with_key, m.start())
-        ):
+        if not _ts_text_arg_passes_api_key(arg_text, vars_with_key.names_at(m.start())):
             return False, keyed_factory_bindings
     return found > 0, keyed_factory_bindings
 
 
 def _ts_text_model_str_outside_keyed_factory(
-    content: str, start: int, end: int, pref: str, keyed_bindings: dict[str, int]
+    content: str, start: int, end: int, pref: str, keyed_bindings: _TsTextKeyed
 ) -> bool:
     for quote in ("'", '"'):
         needle = quote + pref
         i = content.find(needle, start, end)
         while i != -1:
             tail = _TS_CALL_OPEN_TAIL_RE.search(content, max(0, i - 120), i)
-            if tail is None or keyed_bindings.get(tail.group(1), i) >= i:
+            if tail is None or not keyed_bindings.at(tail.group(1), i):
                 return True
             i = content.find(needle, i + 1, end)
     return False
