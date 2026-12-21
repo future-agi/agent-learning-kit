@@ -9,7 +9,7 @@ import shlex
 import threading
 import time
 import warnings
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -3375,8 +3375,9 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
 
     scoped_vars_with_key: set[tuple[int, str]] = set()
     declared_in_scope: set[tuple[int, str]] = set()
-    obj_var_nodes: list[tuple[str, Any, tuple[int, ...]]] = []
-    bind_values: list[tuple[str, Any, tuple[int, ...], bool]] = []
+    obj_var_nodes: list[tuple[str, Any, tuple[int, ...], Any]] = []
+    bind_values: list[tuple[str, Any, tuple[int, ...], bool, Any]] = []
+    uninit_keys: set[tuple[int, str]] = set()
     prop_key_assigns: list[tuple[str, Any, tuple[int, ...]]] = []
     openai_calls: list[tuple[str, str, bool, Any, tuple[int, ...]]] = []
     bare_calls: list[tuple[str, Any, tuple[int, ...]]] = []
@@ -3399,10 +3400,12 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
             if lhs is not None and lhs.type == "identifier":
                 vname = _ts_text(lhs, src).strip()
                 declared_in_scope.add((cur_scope, vname))
-                if rhs is not None:
-                    bind_values.append((vname, rhs, scope_chain, True))
+                if rhs is None:
+                    uninit_keys.add((cur_scope, vname))
+                else:
+                    bind_values.append((vname, rhs, scope_chain, True, node))
                     if rhs.type == "object":
-                        obj_var_nodes.append((vname, rhs, scope_chain))
+                        obj_var_nodes.append((vname, rhs, scope_chain, node))
             elif (
                 lhs is not None
                 and lhs.type == "object_pattern"
@@ -3428,9 +3431,9 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
             if lhs is not None and rhs is not None:
                 if lhs.type == "identifier":
                     vname = _ts_text(lhs, src).strip()
-                    bind_values.append((vname, rhs, scope_chain, False))
+                    bind_values.append((vname, rhs, scope_chain, False, node))
                     if rhs.type == "object":
-                        obj_var_nodes.append((vname, rhs, scope_chain))
+                        obj_var_nodes.append((vname, rhs, scope_chain, node))
                 elif lhs.type == "member_expression":
                     obj_n = lhs.child_by_field_name("object")
                     prop_n = lhs.child_by_field_name("property")
@@ -3489,9 +3492,22 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
     if not openai_calls:
         return False, frozenset()
 
+    late_ready: dict[tuple[int, str], int] = {}
+
+    def keyed_at(pos: int) -> set[tuple[int, str]]:
+        if not late_ready:
+            return scoped_vars_with_key
+        return scoped_vars_with_key | {
+            key for key, ready in late_ready.items() if ready <= pos
+        }
+
+    def _mark_late(key: tuple[int, str], ready: int) -> None:
+        if key not in late_ready or ready < late_ready[key]:
+            late_ready[key] = ready
+
     reassigned: set[tuple[int, str]] = set()
     nonobject_assigned: set[tuple[int, str]] = set()
-    for vname, rhs, s_chain, is_decl in bind_values:
+    for vname, rhs, s_chain, is_decl, _ in bind_values:
         key = (_ts_decl_scope(vname, s_chain, declared_in_scope), vname)
         if not is_decl:
             reassigned.add(key)
@@ -3500,30 +3516,44 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
 
     for obj_name, assign_node, s_chain in prop_key_assigns:
         decl_scope = _ts_decl_scope(obj_name, s_chain, declared_in_scope)
+        key = (decl_scope, obj_name)
         if (
-            decl_scope,
-            obj_name,
-        ) not in reassigned and _ts_runs_unconditionally_in(
-            assign_node, decl_scope, src
+            key not in reassigned
+            and key not in uninit_keys
+            and key not in unkeyed_bindings
+            and _ts_runs_unconditionally_in(assign_node, decl_scope, src)
         ):
-            scoped_vars_with_key.add((decl_scope, obj_name))
+            _mark_late(key, assign_node.end_byte)
     scoped_vars_with_key -= unkeyed_bindings
 
-    obj_values: dict[tuple[int, str], list[tuple[Any, tuple[int, ...]]]] = {}
-    for vname, obj_n, s_chain in obj_var_nodes:
+    obj_values: dict[tuple[int, str], list[tuple[Any, tuple[int, ...], Any]]] = {}
+    for vname, obj_n, s_chain, stmt in obj_var_nodes:
         key = (_ts_decl_scope(vname, s_chain, declared_in_scope), vname)
         if key not in nonobject_assigned and key not in unkeyed_bindings:
-            obj_values.setdefault(key, []).append((obj_n, s_chain))
+            obj_values.setdefault(key, []).append((obj_n, s_chain, stmt))
     for _ in range(3):
         added = False
         for key, values in obj_values.items():
-            if key not in scoped_vars_with_key and all(
+            if key in scoped_vars_with_key or key in late_ready:
+                continue
+            if not all(
                 _ts_object_has_api_key_prop(
-                    obj_n, src, s_chain, scoped_vars_with_key, declared_in_scope
+                    obj_n, src, s_chain, keyed_at(obj_n.start_byte), declared_in_scope
                 )
-                for obj_n, s_chain in values
+                for obj_n, s_chain, _ in values
             ):
+                continue
+            if key not in uninit_keys:
                 scoped_vars_with_key.add(key)
+                added = True
+                continue
+            ready = [
+                stmt.end_byte
+                for _, _, stmt in values
+                if _ts_runs_unconditionally_in(stmt, key[0], src)
+            ]
+            if ready:
+                _mark_late(key, min(ready))
                 added = True
         if not added:
             break
@@ -3536,30 +3566,49 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
         args_n = rhs.child_by_field_name("arguments")
         return args_n is not None and any(
             _ts_arg_passes_api_key(
-                arg, src, s_chain, scoped_vars_with_key, declared_in_scope
+                arg, src, s_chain, keyed_at(rhs.start_byte), declared_in_scope
             )
             for arg in args_n.named_children
         )
 
-    binding_keyed: dict[tuple[int, str], bool] = {}
-    for vname, rhs, s_chain, is_decl in bind_values:
+    factory_values: dict[tuple[int, str], list[tuple[bool, Any]]] = {}
+    for vname, rhs, s_chain, is_decl, stmt in bind_values:
         key = (
             s_chain[-1]
             if is_decl
             else _ts_decl_scope(vname, s_chain, declared_in_scope),
             vname,
         )
-        binding_keyed[key] = binding_keyed.get(key, True) and _is_keyed_factory_call(
-            rhs, s_chain
+        factory_values.setdefault(key, []).append(
+            (_is_keyed_factory_call(rhs, s_chain), stmt)
         )
-    keyed_factory_bindings = {
-        key for key, keyed in binding_keyed.items() if keyed
-    } - unkeyed_bindings
+    factory_ready: dict[tuple[int, str], int] = {}
+    for key, values in factory_values.items():
+        if key in unkeyed_bindings or not all(keyed for keyed, _ in values):
+            continue
+        if key not in uninit_keys:
+            factory_ready[key] = 0
+            continue
+        ready = [
+            stmt.end_byte
+            for _, stmt in values
+            if _ts_runs_unconditionally_in(stmt, key[0], src)
+        ]
+        if ready:
+            factory_ready[key] = min(ready)
+
+    def _is_keyed_factory_ref(name: str, s_chain: tuple[int, ...], pos: int) -> bool:
+        for sid in reversed(s_chain):
+            if (sid, name) in factory_ready:
+                return factory_ready[(sid, name)] <= pos
+            if (sid, name) in declared_in_scope:
+                return False
+        return False
 
     keyed_model_arg_starts = frozenset(
         arg.start_byte
         for name, args_node, s_chain in bare_calls
-        if _ts_ident_in_scope(name, s_chain, keyed_factory_bindings, declared_in_scope)
+        if _is_keyed_factory_ref(name, s_chain, args_node.start_byte)
         for arg in args_node.named_children
         if arg.type in ("string", "template_string")
     )
@@ -3577,20 +3626,18 @@ def _ts_ast_openai_key_scan(root: Any, src: bytes) -> tuple[bool, frozenset[int]
 
     found = 0
     for ntype, name, is_bare, args_node, s_chain in openai_calls:
+        call_pos = args_node.start_byte if args_node is not None else 0
         if (
             ntype == "call_expression"
             and is_bare
             and name == "openai"
-            and _ts_ident_in_scope(
-                "openai", s_chain, keyed_factory_bindings, declared_in_scope
-            )
+            and _is_keyed_factory_ref("openai", s_chain, call_pos)
         ):
             continue
         found += 1
+        call_keyed = keyed_at(call_pos)
         has_key = args_node is not None and any(
-            _ts_arg_passes_api_key(
-                arg, src, s_chain, scoped_vars_with_key, declared_in_scope
-            )
+            _ts_arg_passes_api_key(arg, src, s_chain, call_keyed, declared_in_scope)
             for arg in args_node.named_children
         )
         if not has_key:
@@ -3803,26 +3850,56 @@ def _ts_text_layout(masked: str) -> _TsTextLayout:
     return _TsTextLayout(masked, brace_pos, brace_top, pattern_tokens)
 
 
-def _ts_text_binding_sites(layout: _TsTextLayout, name: str) -> dict[int, int | None]:
+def _ts_text_binding_sites(
+    layout: _TsTextLayout, name: str
+) -> dict[int, tuple[str, int | None]]:
     masked = layout.masked
     esc = re.escape(name)
-    sites: dict[int, int | None] = dict(layout.pattern_tokens.get(name, {}))
+    sites: dict[int, tuple[str, int | None]] = {
+        pos: ("body" if block is not None else "other", block)
+        for pos, block in layout.pattern_tokens.get(name, {}).items()
+    }
     site_re = re.compile(
         rf"(?P<assign>(?<![\w$.]){esc})(?:[ \t]*:[^=;\n(){{}}]{{0,80}})?[ \t]*=(?![=>])"
         rf"|\b(?:const|let|var)\s+(?P<loop>{esc})\s+(?:of|in)\b"
         rf"|\b(?:function\s*\*?|class)\s+(?P<decl>{esc})(?![\w$])"
         rf"|(?P<arrow>(?<![\w$.]){esc})\s*=>"
+        rf"|\b(?:let|var)\s+(?P<uninit>{esc})(?![\w$])"
+        rf"(?![ \t]*(?::[^=;\n]{{0,80}})?[ \t]*=)"
     )
     for m in site_re.finditer(masked):
-        kind = m.lastgroup
+        kind = m.lastgroup or "decl"
         pos = m.start(kind)
-        if kind == "assign":
-            sites[pos] = layout.block_of(pos)
+        if kind in ("assign", "uninit"):
+            sites[pos] = (kind, layout.block_of(pos))
         elif kind == "arrow":
-            sites[pos] = _ts_text_arrow_body(masked, m.end())
+            body = _ts_text_arrow_body(masked, m.end())
+            sites[pos] = ("body" if body is not None else "other", body)
         else:
-            sites[pos] = None
+            sites[pos] = ("other", None)
     return sites
+
+
+def _ts_text_group_by_block(
+    layout: _TsTextLayout, positions: list[int]
+) -> dict[int, list[int]]:
+    groups: dict[int, list[int]] = {}
+    for p in sorted(positions):
+        if not _ts_text_is_branch_body(layout.masked, p):
+            groups.setdefault(layout.block_of(p), []).append(p)
+    return groups
+
+
+def _ts_text_first_in_block(
+    groups: dict[int, list[int]], after: int, block: int | None
+) -> int | None:
+    found = groups.get(block, []) if block is not None else []
+    i = bisect_right(found, after)
+    return found[i] if i < len(found) else None
+
+
+def _ts_text_names_ready(names: dict[str, int], pos: int) -> set[str]:
+    return {name for name, ready in names.items() if ready < pos}
 
 
 def _ts_text_top_level(body: str) -> str:
@@ -3840,7 +3917,7 @@ def _ts_text_top_level(body: str) -> str:
     return "".join(out)
 
 
-def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> set[str]:
+def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> dict[str, int]:
     masked = layout.masked
     scan_budget = _TS_TEXT_SCAN_BUDGET
     obj_sites: list[tuple[str, int, str]] = []
@@ -3865,8 +3942,7 @@ def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> set[str]:
             typed_keyed[vm.start(1)] = vm.group(1)
     prop_assigns: dict[str, list[int]] = {}
     for m in _TS_PROP_API_KEY_ASSIGN_RE.finditer(masked):
-        if not _ts_text_is_branch_body(masked, m.start()):
-            prop_assigns.setdefault(m.group(1), []).append(m.start())
+        prop_assigns.setdefault(m.group(1), []).append(m.start())
 
     candidates = sorted(
         {name for name, _, _ in obj_sites}
@@ -3874,44 +3950,67 @@ def _ts_text_keyed_option_vars(content: str, layout: _TsTextLayout) -> set[str]:
         | set(prop_assigns)
     )[:32]
     sites_by_name = {name: _ts_text_binding_sites(layout, name) for name in candidates}
-    prop_keyed: set[int] = set()
-    for name, positions in prop_assigns.items():
-        for site, block in sites_by_name.get(name, {}).items():
-            if block is not None and any(
-                p > site and layout.block_of(p) == block for p in positions
-            ):
-                prop_keyed.add(site)
-
-    keyed_names: set[str] = set()
-    for _ in range(4):
-        keyed_pos = (
-            set(typed_keyed)
-            | prop_keyed
-            | {
-                pos
-                for _, pos, body in obj_sites
-                if _ts_text_arg_passes_api_key(body, keyed_names)
-            }
+    obj_positions = {pos for _, pos, _ in obj_sites}
+    for name, sites in sites_by_name.items():
+        obj_assign_re = re.compile(
+            rf"{re.escape(name)}(?:[ \t]*:[^=;\n(){{}}]{{0,80}})?[ \t]*=[ \t]*\{{"
         )
+        for site, (kind, _) in sites.items():
+            if kind != "assign" or site in obj_positions or scan_budget <= 0:
+                continue
+            am = obj_assign_re.match(masked, site)
+            if am is None:
+                continue
+            span = min(4096, scan_budget)
+            end = _ts_scan_balanced(masked, am.end(), "{", "}", max_len=span)
+            scan_budget -= (end - am.end()) if end is not None else span
+            if end is not None:
+                obj_sites.append((name, site, content[am.end() - 1 : end]))
+    base_ready: dict[int, int] = dict.fromkeys(typed_keyed, -1)
+    for name, positions in prop_assigns.items():
+        groups = _ts_text_group_by_block(layout, positions)
+        for site, (kind, block) in sites_by_name.get(name, {}).items():
+            if kind in ("assign", "body") and site not in base_ready:
+                ready = _ts_text_first_in_block(groups, site, block)
+                if ready is not None:
+                    base_ready[site] = ready
+
+    keyed: dict[str, int] = {}
+    for _ in range(4):
+        site_ready = dict(base_ready)
+        keyed_obj: dict[str, list[int]] = {}
+        for name, pos, body in obj_sites:
+            if pos not in site_ready and _ts_text_arg_passes_api_key(
+                body, _ts_text_names_ready(keyed, pos)
+            ):
+                site_ready[pos] = -1
+                keyed_obj.setdefault(name, []).append(pos)
+        for name, sites in sites_by_name.items():
+            groups = _ts_text_group_by_block(layout, keyed_obj.get(name, []))
+            for site, (kind, block) in sites.items():
+                if kind == "uninit":
+                    ready = _ts_text_first_in_block(groups, site, block)
+                    if ready is not None:
+                        site_ready[site] = ready
         names = {
-            name
+            name: max(site_ready[site] for site in sites)
             for name, sites in sites_by_name.items()
-            if sites and set(sites) <= keyed_pos
+            if sites and all(site in site_ready for site in sites)
         }
-        if names == keyed_names:
+        if names == keyed:
             break
-        keyed_names = names
-    return keyed_names
+        keyed = names
+    return keyed
 
 
 def _ts_text_keyed_factory_bindings(
-    content: str, layout: _TsTextLayout, vars_with_key: set[str]
-) -> frozenset[str]:
+    content: str, layout: _TsTextLayout, vars_with_key: dict[str, int]
+) -> dict[str, int]:
     if "createOpenAI" not in content:
-        return frozenset()
+        return {}
     masked = layout.masked
     names = {m.group(1) for m in _TS_CREATE_OPENAI_BIND_RE.finditer(masked)}
-    keyed: set[str] = set()
+    keyed: dict[str, int] = {}
     for name in names:
         assign_re = re.compile(
             rf"{re.escape(name)}(?:[ \t]*:[^=;\n(){{}}]{{0,80}})?[ \t]*=(?![=>])"
@@ -3924,20 +4023,37 @@ def _ts_text_keyed_factory_bindings(
                 return False
             end = _ts_scan_balanced(content, fm.end(), "(", ")")
             return end is not None and _ts_text_arg_passes_api_key(
-                content[fm.end() : end - 1], vars_with_key
+                content[fm.end() : end - 1], _ts_text_names_ready(vars_with_key, pos)
             )
 
         sites = _ts_text_binding_sites(layout, name)
-        if sites and all(_is_keyed_factory_site(pos) for pos in sites):
-            keyed.add(name)
-    return frozenset(keyed)
+        assigns = [pos for pos, (kind, _) in sites.items() if kind == "assign"]
+        if not all(_is_keyed_factory_site(pos) for pos in assigns):
+            continue
+        groups = _ts_text_group_by_block(layout, assigns)
+        ready = -1
+        for site, (kind, block) in sites.items():
+            if kind == "assign":
+                continue
+            first = (
+                _ts_text_first_in_block(groups, site, block)
+                if kind == "uninit"
+                else None
+            )
+            if first is None:
+                break
+            ready = max(ready, first)
+        else:
+            if sites:
+                keyed[name] = ready
+    return keyed
 
 
-def _ts_text_openai_key_scan(content: str) -> tuple[bool, frozenset[str]]:
+def _ts_text_openai_key_scan(content: str) -> tuple[bool, dict[str, int]]:
     if not any(k in content for k in _TS_API_KEY_PROPS):
-        return False, frozenset()
+        return False, {}
     if _TS_OPENAI_CALL_RE.search(content) is None:
-        return False, frozenset()
+        return False, {}
     layout = _ts_text_layout(_ts_mask_comments_and_strings(content))
     masked = layout.masked
     vars_with_key = _ts_text_keyed_option_vars(content, layout)
@@ -3961,7 +4077,7 @@ def _ts_text_openai_key_scan(content: str) -> tuple[bool, frozenset[str]]:
             continue
         if (
             callee == "openai"
-            and "openai" in keyed_factory_bindings
+            and keyed_factory_bindings.get("openai", m.start()) < m.start()
             and not re.search(r"\bnew\s+$", prefix)
             and not prefix.rstrip().endswith(".")
         ):
@@ -3971,20 +4087,22 @@ def _ts_text_openai_key_scan(content: str) -> tuple[bool, frozenset[str]]:
             return False, keyed_factory_bindings
         found += 1
         arg_text = content[m.end() : end - 1]
-        if not _ts_text_arg_passes_api_key(arg_text, vars_with_key):
+        if not _ts_text_arg_passes_api_key(
+            arg_text, _ts_text_names_ready(vars_with_key, m.start())
+        ):
             return False, keyed_factory_bindings
     return found > 0, keyed_factory_bindings
 
 
 def _ts_text_model_str_outside_keyed_factory(
-    content: str, start: int, end: int, pref: str, keyed_bindings: frozenset[str]
+    content: str, start: int, end: int, pref: str, keyed_bindings: dict[str, int]
 ) -> bool:
     for quote in ("'", '"'):
         needle = quote + pref
         i = content.find(needle, start, end)
         while i != -1:
             tail = _TS_CALL_OPEN_TAIL_RE.search(content, max(0, i - 120), i)
-            if tail is None or tail.group(1) not in keyed_bindings:
+            if tail is None or keyed_bindings.get(tail.group(1), i) >= i:
                 return True
             i = content.find(needle, i + 1, end)
     return False

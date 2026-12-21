@@ -1432,6 +1432,49 @@ _MASTRA_DEPS = {
             {"OPENAI_API_KEY"},
             id="every-assignment-keyed",
         ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "let openai: any;\n"
+            "if (process.env.GW) openai = createOpenAI({ apiKey: process.env.GW });\n"
+            "export async function run() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="uninitialized-binding-conditional-assignment",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "let openai: any;\n"
+            "openai = createOpenAI({ apiKey: process.env.GW });\n"
+            "export async function run() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"GW"},
+            {"OPENAI_API_KEY"},
+            id="uninitialized-binding-unconditional-assignment",
+        ),
+        pytest.param(
+            {"@langchain/openai": "^0.5.0"},
+            "langchain",
+            "import { ChatOpenAI } from '@langchain/openai';\n"
+            "export function build(flag: boolean) {\n"
+            "  let opts: any;\n"
+            "  if (flag) {\n"
+            "    opts = { apiKey: process.env.K };\n"
+            "  }\n"
+            "  return new ChatOpenAI(opts);\n"
+            "}\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="chat-uninitialized-options-conditional-assignment",
+        ),
     ],
 )
 def test_ts_keyed_factory_skip_applies_only_to_keyed_calls(
@@ -1536,6 +1579,70 @@ def test_ts_keyed_factory_skip_applies_only_to_keyed_calls(
             False,
             id="module-keyed-options-used-in-function",
         ),
+        pytest.param(
+            "let opts: any;\n"
+            "if (flag) { opts = { apiKey: process.env.K }; }\n"
+            "export const c = new OpenAI(opts);\n",
+            True,
+            id="uninitialized-options-conditional-assignment",
+        ),
+        pytest.param(
+            "export function build(flag: boolean) {\n"
+            "  let opts: any;\n"
+            "  if (flag) opts = { apiKey: process.env.K };\n"
+            "  return new OpenAI(opts);\n"
+            "}\n",
+            True,
+            id="uninitialized-options-conditional-assignment-in-function",
+        ),
+        pytest.param(
+            "let opts: any;\n"
+            "opts = { apiKey: process.env.K };\n"
+            "export const c = new OpenAI(opts);\n",
+            False,
+            id="uninitialized-options-unconditional-assignment",
+        ),
+        pytest.param(
+            "let opts: any;\n"
+            "export const c = new OpenAI(opts);\n"
+            "opts = { apiKey: process.env.K };\n",
+            True,
+            id="uninitialized-options-assigned-after-construction",
+        ),
+        pytest.param(
+            "const cfg: any = {};\n"
+            "export const c = new OpenAI(cfg);\n"
+            "cfg.apiKey = process.env.K;\n",
+            True,
+            id="property-assigned-after-construction",
+        ),
+        pytest.param(
+            "export function build() {\n"
+            "  const cfg: any = {};\n"
+            "  const c = new OpenAI(cfg);\n"
+            "  cfg.apiKey = process.env.K;\n"
+            "  return c;\n"
+            "}\n",
+            True,
+            id="property-assigned-after-construction-in-function",
+        ),
+        pytest.param(
+            "export function build(flag: boolean) {\n"
+            "  const cfg: any = {};\n"
+            "  if (flag) return new OpenAI(cfg);\n"
+            "  cfg.apiKey = process.env.K;\n"
+            "  return new OpenAI(cfg);\n"
+            "}\n",
+            True,
+            id="property-assigned-after-early-return",
+        ),
+        pytest.param(
+            "const cfg: any = {};\n"
+            "cfg.apiKey = process.env.K;\n"
+            "export const c = new OpenAI(cfg);\n",
+            False,
+            id="property-assigned-before-construction",
+        ),
     ],
 )
 def test_ts_option_variable_counts_as_keyed_only_when_every_binding_is_keyed(
@@ -1578,7 +1685,7 @@ def test_ts_text_openai_explicit_key_scan_is_bounded(
     monkeypatch.setattr(ser, "_ts_scan_balanced", _counting_scan)
 
     no_openai = "const cfg = { a: 1, b: { c: 2 } };\n" * 5_000
-    assert ser._ts_text_openai_key_scan(no_openai) == (False, frozenset())
+    assert ser._ts_text_openai_key_scan(no_openai) == (False, {})
     assert scanned == []
 
     adversarial = "x: {\n" * 200_000 + "const k = { apiKey: 'v' }; new OpenAI(x)\n"
