@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from io import BytesIO
 
 import pytest
@@ -123,3 +124,20 @@ class TestScreenshotHelpers:
         assert regions[0]["width"] == 40
         assert regions[0]["height"] == 20
         assert regions[0]["image"].size == (40, 20)
+
+    def test_load_screenshot_from_realistic_raw_base64_and_path(self, tmp_path):
+        Image = pytest.importorskip("PIL.Image")
+        img = Image.new("RGB", (1280, 800), color=(12, 34, 56))
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+        raw_b64 = base64.b64encode(raw).decode("ascii")
+        assert len(raw_b64) > 1024
+
+        assert screenshot_dimensions(load_screenshot(raw_b64)) == (1280, 800)
+        assert crop_bbox(raw_b64, (10, 20, 110, 220)).size == (100, 200)
+        assert screenshot_dimensions(f"data:image/png;base64,{raw_b64}") == (1280, 800)
+
+        shot_path = tmp_path / "shot.png"
+        shot_path.write_bytes(raw)
+        assert screenshot_dimensions(str(shot_path)) == (1280, 800)

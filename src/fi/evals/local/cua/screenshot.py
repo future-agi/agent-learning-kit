@@ -34,9 +34,12 @@ def load_screenshot(source: Any) -> Any:
         if source.startswith("data:image/"):
             _, _, encoded = source.partition(",")
             return Image.open(BytesIO(base64.b64decode(encoded)))
-        candidate = Path(source)
-        if candidate.exists():
-            return Image.open(candidate)
+        try:
+            candidate = Path(source)
+            if candidate.exists():
+                return Image.open(candidate)
+        except (OSError, ValueError):
+            pass
         return Image.open(BytesIO(base64.b64decode(source)))
     raise TypeError(f"Unsupported screenshot source type: {type(source).__name__}")
 
