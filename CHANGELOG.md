@@ -973,6 +973,12 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   `fi.alk.harness.source_tool_evidence.adk_agent_tool_names` / `exposes_adk_agent_tool`: unshadowed
   `google.adk` imports, a literal sub-agent `name=`, unique exposure across agent modules, no `def <tool>(`,
   no `tables_read`/`tables_changed`, and no local `google/adk` package shipped in the submitted source.
+- TypeScript env scan (`fi.alk.harness.static_env_runtime`): an OpenAI client that gets its key from a
+  `createOpenAI({ apiKey })` binding, an options variable, a spread or a typed `{ apiKey: string }` parameter no
+  longer makes `OPENAI_API_KEY` required. The default provider still requires it: a binding counts as keyed only
+  when every value assigned to it is a keyed `createOpenAI(...)` call, bindings written in comments or strings are
+  ignored, a file that imports the default `openai` from `@ai-sdk/openai` keeps the key, and Mastra
+  `new Agent({ model: 'openai/...' })` model strings require it on both the tree-sitter and the fallback scan.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

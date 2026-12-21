@@ -1194,13 +1194,192 @@ def test_ts_create_openai_and_options_variable_patterns(
     assert "OPENAI_API_KEY" in res_scoped["env_vars"]["required"]
 
 
-def test_ts_text_openai_explicit_key_scan_is_fast_and_bounded() -> None:
+_AI_SDK_DEPS = {"ai": "^4.0.0", "@ai-sdk/openai": "^1.0.0"}
+_MASTRA_DEPS = {
+    "@mastra/core": "^0.10.0",
+    "openai": "^4.0.0",
+    "@ai-sdk/openai": "^1.0.0",
+}
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("deps", "framework", "source", "required", "not_required"),
+    [
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "// const openai = createOpenAI({ apiKey: process.env.X })\n"
+            "import { openai } from '@ai-sdk/openai';\n"
+            "export async function run() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="commented-out-binding",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { openai } from '@ai-sdk/openai';\n"
+            "export const example = `\n"
+            "const openai = createOpenAI({ apiKey: process.env.X })\n"
+            "`;\n"
+            "export async function run() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="binding-inside-template-string",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { openai, createOpenAI } from '@ai-sdk/openai';\n"
+            "export async function viaGateway() {\n"
+            "  const openai = createOpenAI({ apiKey: process.env.GW_KEY });\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n"
+            "export async function viaDefault() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"OPENAI_API_KEY", "GW_KEY"},
+            set(),
+            id="local-keyed-binding-plus-default-import",
+        ),
+        pytest.param(
+            _MASTRA_DEPS,
+            "mastra",
+            "import OpenAI from 'openai';\n"
+            "import { Agent } from '@mastra/core/agent';\n"
+            "export const embedder = new OpenAI({ apiKey: process.env.EMBED_KEY });\n"
+            "export const agent = new Agent({\n"
+            "  name: 'support',\n"
+            "  instructions: 'help',\n"
+            "  model: 'openai/gpt-4o',\n"
+            "});\n",
+            {"EMBED_KEY", "OPENAI_API_KEY"},
+            set(),
+            id="keyed-client-plus-agent-model-string",
+        ),
+        pytest.param(
+            _MASTRA_DEPS,
+            "mastra",
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "import { Agent } from '@mastra/core/agent';\n"
+            "const gw = createOpenAI({ apiKey: process.env.GW });\n"
+            "export const gatewayAgent = new Agent({\n"
+            "  name: 'gw',\n"
+            "  instructions: 'help',\n"
+            "  model: gw('gpt-4o'),\n"
+            "});\n"
+            "export const defaultAgent = new Agent({\n"
+            "  name: 'default',\n"
+            "  instructions: 'help',\n"
+            "  model: 'openai/gpt-4o-mini',\n"
+            "});\n",
+            {"GW", "OPENAI_API_KEY"},
+            set(),
+            id="keyed-factory-agent-plus-model-string-agent",
+        ),
+        pytest.param(
+            _MASTRA_DEPS,
+            "mastra",
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "import { Agent } from '@mastra/core/agent';\n"
+            "const gw = createOpenAI({ apiKey: process.env.GW });\n"
+            "export const gatewayAgent = new Agent({\n"
+            "  name: 'gw',\n"
+            "  instructions: 'help',\n"
+            "  model: gw('gpt-4o'),\n"
+            "});\n",
+            {"GW"},
+            {"OPENAI_API_KEY"},
+            id="keyed-factory-agent-only",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "import { base } from './providers';\n"
+            "let openai = base;\n"
+            "if (process.env.GW) {\n"
+            "  openai = createOpenAI({ apiKey: process.env.GW });\n"
+            "}\n"
+            "export async function run() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"OPENAI_API_KEY"},
+            set(),
+            id="conditional-reassignment",
+        ),
+        pytest.param(
+            _AI_SDK_DEPS,
+            "vercel_ai",
+            "import { generateText } from 'ai';\n"
+            "import { createOpenAI } from '@ai-sdk/openai';\n"
+            "let openai = createOpenAI({ apiKey: process.env.A_KEY });\n"
+            "if (process.env.B_KEY) {\n"
+            "  openai = createOpenAI({ apiKey: process.env.B_KEY });\n"
+            "}\n"
+            "export async function run() {\n"
+            "  return generateText({ model: openai('gpt-4o'), prompt: 'hi' });\n"
+            "}\n",
+            {"A_KEY"},
+            {"OPENAI_API_KEY"},
+            id="every-assignment-keyed",
+        ),
+    ],
+)
+def test_ts_keyed_factory_skip_applies_only_to_keyed_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_fallback: bool,
+    deps: dict[str, str],
+    framework: str,
+    source: str,
+    required: set[str],
+    not_required: set[str],
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr(ser, "_get_ts_parser", lambda _suffix: None)
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps({"name": "keyed-factory", "dependencies": deps}),
+            "src/agent.ts": source,
+        },
+    )
+    res = analyze_env_and_runtime(tmp_path, ["src/agent.ts"], framework)
+    req = set(res["env_vars"]["required"])
+    assert required <= req
+    assert not (not_required & req)
+
+
+def test_ts_text_openai_explicit_key_scan_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_scan = ser._ts_scan_balanced
+    scanned: list[int] = []
+
+    def _counting_scan(
+        content: str, start: int, open_ch: str, close_ch: str, max_len: int = 4096
+    ) -> int | None:
+        end = real_scan(content, start, open_ch, close_ch, max_len)
+        stop = end if end is not None else min(len(content), start + max_len)
+        scanned.append(stop - start)
+        return end
+
+    monkeypatch.setattr(ser, "_ts_scan_balanced", _counting_scan)
+
     no_openai = "const cfg = { a: 1, b: { c: 2 } };\n" * 5_000
-    t0 = time.monotonic()
-    assert ser._ts_text_openai_calls_all_pass_api_key(no_openai) is False
-    assert time.monotonic() - t0 < 0.25
+    assert ser._ts_text_openai_key_scan(no_openai) == (False, frozenset())
+    assert scanned == []
 
     adversarial = "x: {\n" * 200_000 + "const k = { apiKey: 'v' }; new OpenAI(x)\n"
-    t1 = time.monotonic()
-    assert ser._ts_text_openai_calls_all_pass_api_key(adversarial) is False
-    assert time.monotonic() - t1 < 0.5
+    assert ser._ts_text_openai_key_scan(adversarial)[0] is False
+    assert sum(scanned) <= ser._TS_TEXT_SCAN_BUDGET + 4096
