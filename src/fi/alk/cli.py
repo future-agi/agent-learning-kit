@@ -3291,12 +3291,20 @@ def _suite_schedule(args: Sequence[str]) -> int:
 
 def _release_registry(args: Sequence[str]) -> int:
     from fi.alk import release_registry
+    from fi.alk.envkit import refs as envkit_refs
+
+    env_pointers = {
+        "publish": "alk env push --registry DIR",
+        "versions": "alk env list --registry DIR",
+        "install": "alk env pull --registry DIR",
+        "installed": "alk env list",
+    }
 
     parser = argparse.ArgumentParser(
         prog="agent-learn release",
         description=(
             "Publish immutable private/team/org/public environment releases and "
-            "install exact versions side by side (owner/name@version)."
+            "install exact versions side by side ([@]owner/name@version)."
         ),
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -3317,14 +3325,14 @@ def _release_registry(args: Sequence[str]) -> int:
     pub.add_argument("--registry", required=True, help="Path to release registry root directory.")
 
     ver = sub.add_parser("versions", help="List all published versions visible to the caller.")
-    ver.add_argument("target", help="Environment target in 'owner/name' format.")
+    ver.add_argument("target", help="Environment target in '[@]owner/name' format.")
     ver.add_argument("--registry", required=True, help="Path to release registry root directory.")
     ver.add_argument("--viewer-owner", default=None, help="Caller owner slug.")
     ver.add_argument("--org", default=None, help="Caller organization slug.")
     ver.add_argument("--team", default=None, help="Caller team slug.")
 
-    inst = sub.add_parser("install", help="Install a specific 'owner/name@version' side by side.")
-    inst.add_argument("spec", help="Versioned release reference 'owner/name@version'.")
+    inst = sub.add_parser("install", help="Install a specific '[@]owner/name@version' side by side.")
+    inst.add_argument("spec", help="Versioned release reference '[@]owner/name@version'.")
     inst.add_argument("--registry", required=True, help="Path to release registry root directory.")
     inst.add_argument("--install-dir", required=True, help="Root directory for side-by-side version installs.")
     inst.add_argument("--viewer-owner", default=None, help="Caller owner slug.")
@@ -3335,6 +3343,12 @@ def _release_registry(args: Sequence[str]) -> int:
     ls_inst.add_argument("--install-dir", required=True, help="Root directory for version installs.")
 
     parsed = parser.parse_args(list(args))
+    pointer = env_pointers.get(parsed.subcommand)
+    if pointer:
+        print(
+            f"Note: 'alk release {parsed.subcommand}' is deprecated; use '{pointer}' instead.",
+            file=sys.stderr,
+        )
     try:
         if parsed.subcommand == "publish":
             payload: Any = release_registry.publish_environment_release(
@@ -3348,14 +3362,16 @@ def _release_registry(args: Sequence[str]) -> int:
                 team=parsed.team,
             )
         elif parsed.subcommand == "versions":
-            if "/" not in parsed.target:
-                raise ValueError("target must be in 'owner/name' format.")
-            owner, name = parsed.target.split("/", 1)
+            target_ref = envkit_refs.parse_ref(parsed.target)
+            if target_ref.version is not None:
+                raise ValueError(
+                    f"Expected unversioned target '[@]owner/name', got {parsed.target!r}."
+                )
             payload = {
-                "target": f"{owner}/{name}",
+                "target": target_ref.bare,
                 "versions": release_registry.list_environment_versions(
-                    owner,
-                    name,
+                    target_ref.handle,
+                    target_ref.name,
                     registry_dir=parsed.registry,
                     viewer_owner=parsed.viewer_owner,
                     viewer_org=parsed.org,
