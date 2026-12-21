@@ -36,6 +36,7 @@ def test_claude_backend_always_sets_disable_nonessential_traffic(monkeypatch):
 
 
 def test_claude_backend_creates_and_cleans_up_isolated_config_dir(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr("fi.alk.harness.config.provider_env", lambda model: {})
     session = ClaudeBackend().create(_make_spec())
     config_dir = session._options.env.get("CLAUDE_CONFIG_DIR")
@@ -57,3 +58,15 @@ def test_claude_backend_preserves_caller_config_dir_on_stop(tmp_path, monkeypatc
 
     asyncio.run(session.stop())
     assert caller_dir.is_dir()
+
+
+def test_claude_backend_preserves_env_config_dir_on_stop(tmp_path, monkeypatch):
+    env_dir = tmp_path / "env-claude-config"
+    env_dir.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(env_dir))
+    monkeypatch.setattr("fi.alk.harness.config.provider_env", lambda model: {})
+    session = ClaudeBackend().create(_make_spec())
+    assert "CLAUDE_CONFIG_DIR" not in session._options.env
+
+    asyncio.run(session.stop())
+    assert env_dir.is_dir()

@@ -922,7 +922,10 @@ class ClaudeBackend:
         context = spec.conversation
         options = self._options(spec)
         owned_config_dir: str | None = None
-        if not options.env.get("CLAUDE_CONFIG_DIR"):
+        if not (
+            options.env.get("CLAUDE_CONFIG_DIR")
+            or os.environ.get("CLAUDE_CONFIG_DIR")
+        ):
             owned_config_dir = tempfile.mkdtemp(prefix="alk-claude-config-")
             options.env["CLAUDE_CONFIG_DIR"] = owned_config_dir
         calls = _CallCount(spec.call_budget)
