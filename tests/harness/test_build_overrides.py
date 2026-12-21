@@ -533,3 +533,168 @@ def test_non_secret_build_inputs_route_to_runtime_configuration_not_controller_e
         runtime_configuration_value("APP_REGION", environment=child_env)
         == "secret-wins"
     )
+
+
+def _make_node_repo(
+    tmp_path: Path,
+    name: str,
+    *,
+    engines_node: str | None = None,
+    nvmrc: str | None = None,
+) -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    pkg: dict[str, object] = {
+        "name": name,
+        "version": "1.0.0",
+        "scripts": {"start": "node server.js"},
+    }
+    if engines_node is not None:
+        pkg["engines"] = {"node": engines_node}
+    (repo / "package.json").write_text(json.dumps(pkg), encoding="utf-8")
+    (repo / "package-lock.json").write_text(
+        json.dumps({"name": name, "lockfileVersion": 3}), encoding="utf-8"
+    )
+    (repo / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    if nvmrc is not None:
+        (repo / ".nvmrc").write_text(nvmrc, encoding="utf-8")
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("engines_node", "expected"),
+    [
+        ("20", "20"),
+        ("20.x", "20"),
+        ("^20.11.0", "20"),
+        (">=20 <22", "20"),
+        ("20.0.0 - 20.19.0", "20"),
+        ("22", "22"),
+        (">=20", "22"),
+        (">=18", "22"),
+        ("20.x || 22.x", "22"),
+    ],
+)
+def test_node_process_selects_shipped_major_from_engines_node(
+    tmp_path: Path, engines_node: str, expected: str
+) -> None:
+    repo = _make_node_repo(tmp_path, "engines_repo", engines_node=engines_node)
+    proc = bundle_author_v2._plan_node_process(
+        repo,
+        name="agent",
+        root=repo,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "server.js"],
+    )
+    assert proc.node_version == expected
+    assert proc.model_dump(mode="json")["node_version"] == expected
+
+
+@pytest.mark.parametrize(
+    ("nvmrc", "expected"),
+    [
+        ("20\n", "20"),
+        ("v20.18.0\n", "20"),
+        ("# pin lts\nlts/iron\n", "20"),
+        ("lts/jod\n", "22"),
+    ],
+)
+def test_node_process_selects_shipped_major_from_nvmrc_and_prefers_engines(
+    tmp_path: Path, nvmrc: str, expected: str
+) -> None:
+    repo = _make_node_repo(tmp_path, "nvmrc_repo", nvmrc=nvmrc)
+    proc = bundle_author_v2._plan_node_process(
+        repo,
+        name="agent",
+        root=repo,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "server.js"],
+    )
+    assert proc.node_version == expected
+
+    # engines.node takes precedence over .nvmrc when both are declared.
+    both_repo = _make_node_repo(
+        tmp_path, "both_repo", engines_node="20.x", nvmrc="22\n"
+    )
+    both_proc = bundle_author_v2._plan_node_process(
+        both_repo,
+        name="agent",
+        root=both_repo,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "server.js"],
+    )
+    assert both_proc.node_version == "20"
+
+
+@pytest.mark.parametrize("spec", ["18", "^18.17.0", ">=24", "<20", "lts/hydrogen"])
+def test_node_process_rejects_unsatisfiable_node_version_range(
+    tmp_path: Path, spec: str
+) -> None:
+    repo = _make_node_repo(tmp_path, "bad_engine_repo", engines_node=spec)
+    with pytest.raises(
+        bundle_author_v2.BundleAuthorError, match="runtime_node_version_unsupported"
+    ) as exc_info:
+        bundle_author_v2._plan_node_process(
+            repo,
+            name="agent",
+            root=repo,
+            control=True,
+            needs_secrets=False,
+            run_override=["node", "server.js"],
+        )
+    assert exc_info.value.reason == "runtime_unsupported"
+
+
+def test_node_process_omits_node_version_when_undeclared_and_rejects_symlink_nvmrc(
+    tmp_path: Path,
+) -> None:
+    repo = _make_node_repo(tmp_path, "plain_node_repo")
+    proc = bundle_author_v2._plan_node_process(
+        repo,
+        name="agent",
+        root=repo,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "server.js"],
+    )
+    assert proc.node_version is None
+    assert "node_version" not in proc.model_dump(mode="json")
+
+    outside = tmp_path / "outside_nvmrc"
+    outside.write_text("20\n", encoding="utf-8")
+    (repo / ".nvmrc").symlink_to(outside)
+    with pytest.raises(
+        bundle_author_v2.BundleAuthorError, match="runtime_node_manifest_unsafe"
+    ):
+        bundle_author_v2._plan_node_process(
+            repo,
+            name="agent",
+            root=repo,
+            control=True,
+            needs_secrets=False,
+            run_override=["node", "server.js"],
+        )
+
+
+def test_base_process_env_prepends_selected_node_major_bin_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node20_bin = tmp_path / "node20" / "bin"
+    node22_bin = tmp_path / "node22" / "bin"
+    node20_bin.mkdir(parents=True)
+    node22_bin.mkdir(parents=True)
+    monkeypatch.setattr(process_runtime, "_NODE_RUNTIME_OPT_ROOT", tmp_path)
+
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    env = process_runtime._base_process_env(
+        build_dir,
+        base={"PATH": f"{node22_bin}:/usr/bin"},
+        node_version="20",
+    )
+    path_parts = env["PATH"].split(":")
+    assert str(node20_bin) in path_parts
+    assert path_parts.index(str(node20_bin)) < path_parts.index(str(node22_bin))
