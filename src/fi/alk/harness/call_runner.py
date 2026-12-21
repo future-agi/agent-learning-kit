@@ -4170,9 +4170,7 @@ def _spans_into_an_empty_list(runtime: EnvironmentRuntime) -> bool:
     return (getattr(runtime, "metadata", None) or {}).get("tool_spans_join") == SPANS_INTO_AN_EMPTY_LIST
 
 
-def _fold_spans(
-    from_spans: list[Call], *, absorbed: set[int] | None = None
-) -> tuple[list[Call], dict[tuple[str, str], int], int]:
+def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str], int], int]:
     """The spans with each call two tracers recorded kept once, how many calls each two tracers both recorded, and how
     many lines were too many at once to compare. A line that names no tracer is never folded, nor two lines of one
     tracer. A line is only folded where all a check reads on it stays (`_stays_on`); where one cannot be, nothing linked
@@ -4265,11 +4263,11 @@ def _fold_spans(
         unfolded.update(id(span) for span in _linked(lost, links))
     marks = {id(kept): kept.delegated_to for kept, _group in folded}
     for kept, group in folded:
-        if absorbed is not None and any(
+        if _lends_beside_observer(kept) and any(
             span is not kept and not _lends_beside_observer(span)
             for span in group.values()
         ):
-            absorbed.add(id(kept))
+            kept.trace_mark = _mark_absorbed(kept.trace_mark)
         for span in group.values():
             if span is kept:
                 continue
@@ -4493,18 +4491,13 @@ def _merge_beside_observer(
 ) -> tuple[Call, ...]:
     """The calls joined with the spans. Where the kit's own CrewAI observer recorded a graded call it says what the
     model called, and CrewAI's spans describe those calls: they lend, and add none but a call the observer recorded
-    that a list from elsewhere leaves out. A reply with a span of another tracer is read as before this change."""
+    that a list from elsewhere leaves out. When spans from another tracer are also present, overlapping spans of the
+    same call are folded first so a call seen by both CrewAI and another tracer is counted once."""
     if _observed_by_crewai(written):
-        absorbed: set[int] = set()
         if any(span.trace_mark and span.trace_mark != CREWAI_SCOPE for span in from_spans):
-            from_spans, _folds, _not_compared = _fold_spans(from_spans, absorbed=absorbed)
-        lends_only = (
-            (lambda span: _lends_beside_observer(span) and id(span) not in absorbed)
-            if absorbed
-            else _lends_beside_observer
-        )
+            from_spans, _folds, _not_compared = _fold_spans(from_spans)
         if _as_before(from_spans):
-            return _lend_only(calls, from_spans, lends_only, worker_names=worker_names)
+            return _lend_only(calls, from_spans, _lends_beside_observer, worker_names=worker_names)
         # As each ended, so that what a span is joined with does not depend on the file's order.
         from_spans = sorted(from_spans, key=_when_ended)
         calls = sorted(calls, key=_when_ended) if calls is written else calls
@@ -4514,7 +4507,7 @@ def _merge_beside_observer(
             call for call in graded_calls(written) if call.trace_mark == _CREWAI_OBSERVER and id(call) not in left_out
         ]
         return _lend_only(
-            calls, from_spans, lends_only, unlisted, listed, worker_names=worker_names
+            calls, from_spans, _lends_beside_observer, unlisted, listed, worker_names=worker_names
         )
     return _merge_span_calls(calls, from_spans, worker_names)
 
@@ -4525,6 +4518,28 @@ class _Nested(str):
 
 class _Older(_Nested):
     """The name of CrewAI's tracer, on a line an older recorder wrote, which does not say whether it is nested."""
+
+
+class _Absorbed(str):
+    """The name of CrewAI's tracer, on a span that folded a non-lending-only span from another tracer."""
+
+
+class _AbsorbedNested(_Absorbed, _Nested):
+    """A nested CrewAI span's trace_mark after folding a non-lending-only span from another tracer."""
+
+
+class _AbsorbedOlder(_Absorbed, _Older):
+    """An older CrewAI span's trace_mark after folding a non-lending-only span from another tracer."""
+
+
+def _mark_absorbed(mark: str) -> str:
+    if isinstance(mark, _Absorbed):
+        return mark
+    if isinstance(mark, _Older):
+        return _AbsorbedOlder(mark)
+    if isinstance(mark, _Nested):
+        return _AbsorbedNested(mark)
+    return _Absorbed(mark)
 
 
 def _as_before(from_spans: list[Call]) -> bool:
@@ -4551,7 +4566,11 @@ def _observed_by_crewai(written: list[Call]) -> bool:
 
 
 def _lends_beside_observer(span: Call) -> bool:
-    return span.trace_mark == CREWAI_SCOPE and not span.handoff
+    return (
+        span.trace_mark == CREWAI_SCOPE
+        and not isinstance(span.trace_mark, _Absorbed)
+        and not span.handoff
+    )
 
 
 def _unlisted(calls: list[Call], written: list[Call]) -> list[Call]:
@@ -5190,13 +5209,10 @@ def _left_out(calls: Sequence[Call], written: list[Call], from_spans: list[Call]
             [dataclasses.replace(call, runtime_ids=dict(call.runtime_ids)) for call in some]
             for some in (of, sorted(from_spans, key=_when_ended))
         )
-        absorbed: set[int] = set()
         if any(span.trace_mark and span.trace_mark != CREWAI_SCOPE for span in spans):
-            spans, _folds, _not_compared = _fold_spans(spans, absorbed=absorbed)
+            spans, _folds, _not_compared = _fold_spans(spans)
         merged = _merged(ours, spans)
-        return sum(
-            _lends_beside_observer(call) and id(call) not in absorbed for call in merged
-        )
+        return sum(_lends_beside_observer(call) for call in merged)
 
     # The spans of a line that a list from elsewhere may name match a call CrewAI reported, though no call is theirs.
     count = left(sorted(written, key=_when_ended))

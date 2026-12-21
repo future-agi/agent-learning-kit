@@ -4304,7 +4304,7 @@ def test_a_job_s_repeat_in_the_list_is_the_observer_s_line_of_that_call(tmp_path
         ({"kwargs": {"o": "A2"}}, "Order 1", 5.0, 2),
     ],
 )
-def test_another_tracer_s_span_of_the_observer_s_tool_is_read_as_before(
+def test_another_tracer_s_span_of_the_observer_s_tool_folds_when_overlapping(
     tmp_path: Path, sent: dict, back: str, at: float, expected: int
 ) -> None:
     runtime = _beside(tmp_path, "pass", [_observed("look", "Order 1", {"o": "A1"})])
@@ -4315,6 +4315,43 @@ def test_another_tracer_s_span_of_the_observer_s_tool_is_read_as_before(
           "is_error": back == "failed", "at": at, "ended_at": at + 0.5, "event_id": "o1"})
 
     assert len(_graded(runtime)) == expected
+
+
+def test_observer_missed_call_folded_across_tracers_is_kept_once_and_not_left_out(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, "pass", [_observed("check", "ok", {"n": 1}, at=1.0)])
+    _add(
+        runtime,
+        {"name": "look", "arguments": '{"o": "B1"}', "output": "Order B", "source": "otel", "scope": "traceai_crewai",
+         "nested": False, "at": 2.0, "ended_at": 2.5, "event_id": "c_b"},
+        {"name": "look", "arguments": '{"o": "B1"}', "output": "Order B", "source": "otel", "scope": "other",
+         "at": 2.1, "ended_at": 2.4, "event_id": "o_b"},
+        {"name": "extra", "arguments": '{"x": 1}', "output": "v", "source": "otel", "scope": "traceai_crewai",
+         "nested": False, "at": 3.0, "ended_at": 3.5, "event_id": "c_extra"},
+    )
+
+    calls = call_runner.collect_seam_calls(runtime, None, ())
+    assert sorted(call.name for call in call_runner.graded_calls(calls)) == ["check", "look"]
+    # Only the CrewAI-only unrecorded span `extra` is left out; folded `look` is kept once and not counted as left out.
+    assert _left_out(runtime, calls).startswith("1 CrewAI tool run(s)")
+
+
+def test_same_arg_calls_folded_across_tracers_survive_unowned_copy(tmp_path: Path) -> None:
+    runtime = _beside(tmp_path, "pass", [_observed("look", "Order 1", {"o": "A1"}, at=1.0)])
+    _add(
+        runtime,
+        {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "traceai_crewai",
+         "nested": False, "at": 1.0, "ended_at": 1.5, "event_id": "c1"},
+        {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "other",
+         "at": 1.1, "ended_at": 1.4, "event_id": "o1"},
+        {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "traceai_crewai",
+         "nested": False, "at": 5.0, "ended_at": 5.5, "event_id": "c2"},
+        {"name": "look", "arguments": '{"o": "A1"}', "output": "Order 1", "source": "otel", "scope": "other",
+         "at": 5.1, "ended_at": 5.4, "event_id": "o2"},
+    )
+
+    calls = call_runner.collect_seam_calls(runtime, None, ())
+    assert len(call_runner.graded_calls(calls)) == 2
+    assert _left_out(runtime, calls) == ""
 
 
 @pytest.mark.parametrize("listed", [False, True], ids=["own file", "reply list"])
