@@ -667,7 +667,9 @@ class LaneReleases(Served):
             root / BUNDLE if (root / BUNDLE / "scenarios").is_dir() else root
         )
         try:
-            loaded_compiled = load_compiled_scenarios(scenario_root)
+            loaded_compiled = load_compiled_scenarios(
+                scenario_root, defer_execution=True
+            )
         except (ScenarioDocumentInvalid, OSError, ValueError) as exc:
             raise ReleaseError(
                 "bundle_unreadable", f"{type(exc).__name__}: {exc}"[:500]

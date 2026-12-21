@@ -88,19 +88,12 @@ def _evaluate(
     calls: Sequence[Any] = (),
     reference: Sequence[Any] = (),
 ) -> Any:
-    if getattr(world, "isolated", False):
-        from .world.handler_host import isolation_mode, run_authored
+    from .world.handler_host import execution_mode, run_authored
 
-        if mode := isolation_mode():
-            return run_authored(
-                source,
-                world,
-                kind=kind,
-                name=name,
-                calls=calls,
-                reference=reference,
-                mode=mode,
-            )
+    if mode := execution_mode(world):
+        return run_authored(
+            source, world, kind=kind, name=name, calls=calls, reference=reference, mode=mode
+        )
     return evaluate_authored(
         source,
         world,

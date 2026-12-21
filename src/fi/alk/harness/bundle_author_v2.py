@@ -10441,7 +10441,7 @@ def scenario_seal_problems(authoring: str | Path) -> dict[str, str]:
                 folder,
                 settled_in_code=settled_in_code,
                 declared_tools=declared_tools,
-                defer_execution=False,
+                defer_execution=True,
             )
         except Exception as exc:  # noqa: BLE001 - every reason a run would refuse this folder
             problems[_folder_key(folder)] = (

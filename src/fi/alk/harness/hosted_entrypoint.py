@@ -816,11 +816,6 @@ class ProcessWorldFactory:
         self._work_directory = work_directory
         self._surface_lookup = surface_lookup
         self._observations = load_observations(bundle_dir)
-        # A release's scenario code is authored with its environment, so it runs isolated; a
-        # submitted agent's runs as it always did.
-        self._from_release = bundle_dir is not None and _composed_from_release(
-            bundle_dir
-        )
 
     async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> World:
         from .world.observation import http_endpoints
@@ -849,7 +844,6 @@ class ProcessWorldFactory:
             workspace_roots=workspace_roots,
             endpoints=http_endpoints(runtime),
             observations=self._observations,
-            isolated=self._from_release,
             browser=browser,
             desktop=desktop,
         )
