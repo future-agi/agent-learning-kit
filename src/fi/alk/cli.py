@@ -5706,11 +5706,24 @@ def inspect_path_requirements(
     for doctor_signal, kind, need, targets, hint in _DOCTOR_REQUIREMENTS:
         if doctor_signal not in signals:
             continue
-        missing = (
-            [module_name for module_name in targets if not _doctor_module_available(module_name)]
-            if kind is _DoctorRequirementKind.EXTRA
-            else [binary_name for binary_name in targets if shutil.which(binary_name) is None]
-        )
+        if kind is _DoctorRequirementKind.EXTRA:
+            missing = [
+                module_name
+                for module_name in targets
+                if not _doctor_module_available(module_name)
+            ]
+        elif doctor_signal is _DoctorSignal.POSTGRES:
+            from fi.alk.harness import process_runtime
+
+            missing = [
+                binary_name
+                for binary_name in targets
+                if shutil.which(process_runtime._resolve_postgres_binary(binary_name)) is None
+            ]
+        else:
+            missing = [
+                binary_name for binary_name in targets if shutil.which(binary_name) is None
+            ]
         if missing:
             gaps.append({
                 "signal": doctor_signal.value,
