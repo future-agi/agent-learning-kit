@@ -5588,7 +5588,19 @@ def _check_docker_bind_mount(agent_path: Path | None) -> dict[str, Any]:
     }
 
 
-def _check_stray_containers(*, cleanup: bool = False) -> dict[str, Any]:
+def _check_stray_containers(
+    *, probe: bool = False, cleanup: bool = False
+) -> dict[str, Any]:
+    if not probe and not cleanup:
+        return {
+            "status": "skipped",
+            "running": [],
+            "removed": [],
+            "reason": (
+                "pass --strict-local, --agent-path, or --cleanup-strays to "
+                "inspect stray alk-store-* containers"
+            ),
+        }
     if shutil.which("docker") is None:
         return {"status": "skipped", "running": [], "removed": []}
     from fi.alk.harness.world.stores import container as store_containers
@@ -5623,11 +5635,17 @@ def _check_stray_containers(*, cleanup: bool = False) -> dict[str, Any]:
 
 
 def _local_runtime_checks(
-    *, agent_path: Path | None = None, cleanup_strays: bool = False
+    *,
+    agent_path: Path | None = None,
+    cleanup_strays: bool = False,
+    probe_strays: bool = False,
 ) -> dict[str, Any]:
     host_binaries = _check_host_store_binaries()
     docker_bind = _check_docker_bind_mount(agent_path)
-    stray_info = _check_stray_containers(cleanup=cleanup_strays)
+    stray_info = _check_stray_containers(
+        probe=probe_strays or agent_path is not None,
+        cleanup=cleanup_strays,
+    )
     missing_binaries = [
         name for name, info in host_binaries.items() if not info["available"]
     ]
@@ -5683,6 +5701,7 @@ def _doctor(args: Sequence[str] = ()) -> int:
     local_runtime = _local_runtime_checks(
         agent_path=Path(parsed.agent_path) if parsed.agent_path else None,
         cleanup_strays=bool(parsed.cleanup_strays),
+        probe_strays=bool(parsed.strict_local),
     )
     payload["local_runtime"] = local_runtime
     if parsed.output:

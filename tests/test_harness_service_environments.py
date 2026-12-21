@@ -4738,7 +4738,7 @@ def test_doctor_reports_host_binaries_strays_and_cleanup(
         lambda names=None: cleaned.append(list(names or [])) or list(names or []),
     )
 
-    # Default doctor stays exit 0 even when local host binaries or strays warn.
+    # Default doctor stays exit 0 offline and skips docker stray probing.
     rc = alk_cli.main(["doctor"])
     payload = json.loads(capsys.readouterr().out)
     assert rc == 0
@@ -4746,7 +4746,16 @@ def test_doctor_reports_host_binaries_strays_and_cleanup(
     assert local["host_binaries"]["postgres"]["available"] is True
     assert local["host_binaries"]["initdb"]["available"] is False
     assert local["host_binaries"]["redis-server"]["available"] is False
-    assert local["stray_containers"]["running"] == ["alk-store-abc123"]
+    assert local["stray_containers"]["status"] == "skipped"
+    assert cleaned == []
+
+    # --strict-local inspects strays via container.strays() without removing them.
+    rc_strict = alk_cli.main(["doctor", "--strict-local"])
+    payload_strict = json.loads(capsys.readouterr().out)
+    assert rc_strict == 1
+    assert payload_strict["local_runtime"]["stray_containers"]["running"] == [
+        "alk-store-abc123"
+    ]
     assert cleaned == []
 
     # --cleanup-strays invokes cleanup_strays and reports removed containers.
