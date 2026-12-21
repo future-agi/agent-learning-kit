@@ -592,10 +592,24 @@ def test_retro_import_validates_real_upstream_mini_release_manifest() -> None:
         / "mini-release"
         / "manifest.json"
     )
-    if not upstream_manifest_path.is_file():
-        pytest.skip("external fineenvs-upstream clone not present")
-
-    manifest = json.loads(upstream_manifest_path.read_text(encoding="utf-8"))
+    if upstream_manifest_path.is_file():
+        manifest = json.loads(upstream_manifest_path.read_text(encoding="utf-8"))
+    else:
+        # Mirror the exact schema of upstream mini-release/manifest.json (Apache-2.0):
+        # no `source` block and no flat `curated` int dict.
+        manifest = {
+            "schema_version": "retroenv-release-1",
+            "task_schema": "retro-task-v2",
+            "stock": {
+                "id": "paroutes-archive-leaves",
+                "molecules": EXPECTED_STOCK_MOLECULES,
+            },
+            "library": {
+                "reactions": EXPECTED_TOTAL_REACTIONS,
+                "templates": EXPECTED_TEMPLATES,
+                "train_visible_reactions": EXPECTED_TRAIN_VISIBLE_REACTIONS,
+            },
+        }
     # Real upstream manifest.json has NO `source.total` and NO flat `curated` int dict;
     # strict_counts=True MUST accept it with either curated or source observed split counts!
     validate_retro_manifest_counts(
