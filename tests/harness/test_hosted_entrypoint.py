@@ -8973,3 +8973,145 @@ def test_remote_cua_requires_chat_ingress_and_passes_certification_when_passed(
         chat_ingress_required=True,
     )
     assert verified.checks.chat_ingress is CheckStatus.PASSED
+
+
+def test_receipt_failure_cause_reaches_wire_and_omits_when_none() -> None:
+    from fi.alk.harness.job import FailureCause
+
+    async def scenario() -> None:
+        capabilities = _capabilities()
+        transport = FakeTransport()
+        channel_state = ob.ChannelState()
+        retry_policy = ob.RetryPolicy()
+        tmp = Path(tempfile.mkdtemp(prefix="p10-receipt-cause-"))
+        events_spool = ob.OutboundSpool(tmp / "spool", "events", sequenced=True)
+        events_client = ob.EventsClient(
+            capabilities,
+            events_spool,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        results_client = ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        artifacts_client = ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        adapter = he.OutboundAdapter(
+            capabilities,
+            events_spool=events_spool,
+            events_client=events_client,
+            results_client=results_client,
+            artifacts_client=artifacts_client,
+            channel_state=channel_state,
+        )
+
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s-cause",
+                scenario_id="platform-s-cause",
+                scenario_attempt=1,
+                world_index=0,
+                status="errored",
+                sub_goals=(),
+                evaluations=(),
+                call=None,
+                failure=ReceiptFailure(
+                    domain="infrastructure",
+                    stage="running",
+                    code="voice_dispatch_unacknowledged",
+                    message="voice agent never acknowledged",
+                    cause=FailureCause.VOICE_AGENT_NEVER_ANSWERED,
+                ),
+            )
+        )
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s-no-cause",
+                scenario_id="platform-s-no-cause",
+                scenario_attempt=1,
+                world_index=0,
+                status="errored",
+                sub_goals=(),
+                evaluations=(),
+                call=None,
+                failure=ReceiptFailure(
+                    domain="agent",
+                    stage="running",
+                    code="call_failed",
+                    message="generic call failure",
+                ),
+            )
+        )
+        with_cause = transport.receipts[("job-1", "s-cause")]
+        without_cause = transport.receipts[("job-1", "s-no-cause")]
+        assert with_cause["failure"]["cause"] == "voice_agent_never_answered"
+        assert "cause" not in without_cause["failure"]
+
+    asyncio.run(scenario())
+
+
+def test_scheduler_forwards_voice_failure_causes_to_wire_receipt() -> None:
+    from fi.alk.harness.hosted_scheduler import CallOutcome
+    from fi.alk.harness.job import FailureCause
+
+    class _NeverAnsweredRunner:
+        async def run(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise CallAborted(
+                "voice agent never acknowledged room dispatch",
+                marker="voice_dispatch_unacknowledged",
+                cause=FailureCause.VOICE_AGENT_NEVER_ANSWERED,
+            )
+
+    class _SilentSpokenRunner:
+        async def run(self, *_args: Any, **_kwargs: Any) -> Any:
+            return CallOutcome(
+                calls=(),
+                turns=0,
+                started_at="2026-12-20T00:00:00Z",
+                ended_at="2026-12-20T00:00:05Z",
+                duration_ms=5000,
+                evidence_collected=False,
+                failure_cause=FailureCause.VOICE_AGENT_NEVER_SPOKE,
+            )
+
+    answered_harness = _build_harness(scenarios=[FakeScenario("s-ans", "id-ans", [])])
+    answered_deps = replace(
+        answered_harness.deps,
+        build_call_runner=lambda *_a, **_kw: _NeverAnsweredRunner(),
+    )
+    asyncio.run(
+        he.run_job(
+            answered_harness.job_path,
+            answered_harness.source,
+            answered_harness.output,
+            deps=answered_deps,
+        )
+    )
+    answered_wire = answered_harness.transport.receipts[("job-1", "s-ans")]
+    assert answered_wire["failure"]["code"] == "voice_dispatch_unacknowledged"
+    assert answered_wire["failure"]["cause"] == "voice_agent_never_answered"
+
+    silent_harness = _build_harness(scenarios=[FakeScenario("s-sil", "id-sil", [])])
+    silent_deps = replace(
+        silent_harness.deps,
+        build_call_runner=lambda *_a, **_kw: _SilentSpokenRunner(),
+    )
+    asyncio.run(
+        he.run_job(
+            silent_harness.job_path,
+            silent_harness.source,
+            silent_harness.output,
+            deps=silent_deps,
+        )
+    )
+    silent_wire = silent_harness.transport.receipts[("job-1", "s-sil")]
+    assert silent_wire["failure"]["code"] == "evidence_missing"
+    assert silent_wire["failure"]["cause"] == "voice_agent_never_spoke"

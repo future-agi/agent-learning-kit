@@ -1971,6 +1971,11 @@ class OutboundAdapter:
                     "code": receipt.failure.code,
                     "message": receipt.failure.message,
                     **(
+                        {"cause": receipt.failure.cause.value}
+                        if receipt.failure.cause is not None
+                        else {}
+                    ),
+                    **(
                         {"details": receipt.failure.details}
                         if receipt.failure.details is not None
                         else {}

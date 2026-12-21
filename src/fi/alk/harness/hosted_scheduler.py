@@ -619,6 +619,8 @@ class CallOutcome:
     blocked_egress_notes: tuple[str, ...] = ()
     # (artifact_id_or_none, local_path) for uploaded/attempted media files safe to release after judging.
     uploaded_files: tuple[tuple[str | None, str], ...] = ()
+    # Closed FailureCause when a non-aborted outcome (e.g. a silent spoken call) maps to a failure receipt.
+    failure_cause: FailureCause | None = None
 
 
 class CallAborted(RuntimeError):
@@ -4263,6 +4265,8 @@ class HostedScheduler:
                 evidence_message,
                 details=evidence_details,
             )
+            if call_outcome.failure_cause is not None:
+                failure = replace(failure, cause=call_outcome.failure_cause)
             return _Retry(
                 failure,
                 sub_goals=_unjudged(scenario.sub_goals),
