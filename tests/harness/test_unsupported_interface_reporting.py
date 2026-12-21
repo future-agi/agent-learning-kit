@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.harness.contract import AgentContract, RuntimeConfig, RuntimeInterface
+from fi.alk.harness.contract import AgentContract, Runtime, RuntimeInterface
 from fi.alk.harness.run import run_suite
-from fi.alk.harness.run.grade import as_json, summary
+from fi.alk.harness.run.grade import as_json, summarise
 from fi.alk.harness.run.targets import RepositoryChatTarget, UnsupportedInterfaceError
 from fi.alk.harness.scenario import Scenario
 
@@ -20,7 +20,7 @@ def _contract_with_interface(kind: str) -> AgentContract:
         agent="callback-agent",
         one_liner="Handles requests via callback.",
         real_use_cases=["Answer a user request"],
-        runtime=RuntimeConfig(
+        runtime=Runtime(
             interface=RuntimeInterface(kind=kind),
         ),
     )
@@ -65,7 +65,7 @@ def test_run_suite_reports_unsupported_interface_separately_from_crashes(
     assert result.crashes == []
     assert any("not supported:" in problem for problem in result.problems)
 
-    rendered = summary(results)
+    rendered = summarise(results)
     assert "not supported:" in rendered
     assert "the world crashed" not in rendered
     assert "hosted" not in rendered.lower()
