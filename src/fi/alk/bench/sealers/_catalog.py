@@ -684,7 +684,8 @@ def _detect_alk_commit() -> str:
 
 def _repo_root() -> Path | None:
     here = Path(__file__).resolve()
-    for parent in here.parents:
+    cwd = Path.cwd().resolve()
+    for parent in (*here.parents, cwd, *cwd.parents):
         if (parent / "pyproject.toml").is_file() and (parent / "src" / "fi" / "alk").is_dir():
             return parent
     return None

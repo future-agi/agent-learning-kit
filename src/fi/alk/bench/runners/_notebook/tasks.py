@@ -31,10 +31,20 @@ JUPYTER_TEST_COUNT = 10
 
 def default_notebook_answers_path() -> Path:
     """Return the repo-root ``scripts/notebook_task_answers.json`` seal-time path."""
+    rel = Path("scripts") / "notebook_task_answers.json"
     here = Path(__file__).resolve()
+    cwd = Path.cwd().resolve()
+    candidates: list[Path] = []
     if len(here.parents) > 6:
-        return here.parents[6] / "scripts" / "notebook_task_answers.json"
-    return Path("scripts") / "notebook_task_answers.json"
+        candidates.append(here.parents[6])
+    candidates.extend([cwd, *cwd.parents])
+    for base in candidates:
+        candidate = base / rel
+        if candidate.is_file():
+            return candidate
+    if len(here.parents) > 6:
+        return here.parents[6] / rel
+    return rel
 
 
 def load_notebook_task_answers(
