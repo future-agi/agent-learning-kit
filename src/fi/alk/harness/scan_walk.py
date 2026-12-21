@@ -27,7 +27,7 @@ import tokenize
 import warnings
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -436,6 +436,7 @@ _FRAMEWORK_KEYS = {
     "claude_agent_sdk": ("ANTHROPIC_API_KEY",),
     "livekit": _CONNECTOR_REQUIREMENTS["livekit"],
 }
+_DEFAULT_MODEL_FRAMEWORKS = frozenset({"openai_agents", "claude_agent_sdk"})
 EnvKind = Literal["required", "optional", "unclear"]
 _KIND_RANK: dict[str, int] = {"optional": 0, "unclear": 1, "required": 2}
 _SIMPLE_STATEMENTS = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)
@@ -1298,6 +1299,7 @@ class _Owned:
     has_explicit_tools: bool = False
     fallback_tools: tuple[str, ...] = ()
     js_paths: tuple[str, ...] = ()
+    soft_keys: dict[str, tuple[str, int]] = field(default_factory=dict)
     env_names_truncated: bool = False
 
 
@@ -4736,7 +4738,16 @@ def _effective_builds(
 def _file_keys(facts: _Facts, *, shadowed_openai: bool) -> tuple[str, ...]:
     keys = set(facts.keys)
     for name, _ in _effective_builds(facts, shadowed_openai=shadowed_openai):
-        keys.update(_FRAMEWORK_KEYS.get(name, ()))
+        if name not in _DEFAULT_MODEL_FRAMEWORKS:
+            keys.update(_FRAMEWORK_KEYS.get(name, ()))
+    return tuple(sorted(keys))
+
+
+def _framework_default_keys(facts: _Facts, *, shadowed_openai: bool) -> tuple[str, ...]:
+    keys: set[str] = set()
+    for name, _ in _effective_builds(facts, shadowed_openai=shadowed_openai):
+        if name in _DEFAULT_MODEL_FRAMEWORKS:
+            keys.update(_FRAMEWORK_KEYS.get(name, ()))
     return tuple(sorted(keys))
 
 
@@ -6925,6 +6936,7 @@ class _Walk:
         fallback_tools = set(owned.fallback_tools)
         js_paths = list(owned.js_paths)
         keys = dict(owned.keys)
+        soft = dict(owned.soft_keys)
         reads = dict(owned.reads)
         facts = self.facts.get(agent.entry)
         shadowed_openai = facts is not None and self._shadows_openai(agent.entry, facts)
@@ -6951,6 +6963,8 @@ class _Walk:
                 has_explicit_tools = True
             for key in _file_keys(facts, shadowed_openai=shadowed_openai):
                 keys.setdefault(key, (agent.entry, facts.key_line))
+            for key in _framework_default_keys(facts, shadowed_openai=shadowed_openai):
+                soft.setdefault(key, (agent.entry, facts.key_line))
         config_deps: list[str] = []
         if subfolder and agent.entry in self.facts:
             config_deps = self._config_modules(agent.entry, subfolder)
@@ -6974,6 +6988,10 @@ class _Walk:
                     dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
                 ):
                     keys.setdefault(key, (dep, dep_facts.key_line))
+                for key in _framework_default_keys(
+                    dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
+                ):
+                    soft.setdefault(key, (dep, dep_facts.key_line))
         templates: dict[str, str] = {}
         for folder in dict.fromkeys((subfolder, "")):
             for name in sorted(self.templates.get(folder, ())):
@@ -6992,7 +7010,7 @@ class _Walk:
             )
             env_truncated = env_truncated or js_truncated
         env_names, final_truncated = _env_names_with_overflow(
-            names, set(templates), keys, reads
+            names, set(templates), {**soft, **keys}, reads
         )
         env_truncated = env_truncated or final_truncated
         project_file = self._projects_for(agent.entry).file_in(subfolder)
@@ -7031,7 +7049,7 @@ class _Walk:
             partial=False,
             env_names=env_names,
             env_names_truncated=env_truncated,
-            env_reads=_row_env_reads(env_names, reads, keys, templates),
+            env_reads=_row_env_reads(env_names, reads, keys, templates, soft),
             providers=tuple(sorted(provider_set)),
             tools=tools,
             prompt_files=_prompt_count(self.prompt_paths, subfolder),
@@ -7097,6 +7115,7 @@ class _Walk:
         fallback_tools: set[str] = set()
         js_paths: list[str] = []
         keys: dict[str, tuple[str, int]] = {}
+        soft: dict[str, tuple[str, int]] = {}
         reads: dict[str, tuple[EnvKind, str, int]] = {}
         at = start
         checked = 0
@@ -7128,6 +7147,10 @@ class _Walk:
                         facts, shadowed_openai=self._shadows_openai(path, facts)
                     ):
                         keys.setdefault(key, (path, facts.key_line))
+                    for key in _framework_default_keys(
+                        facts, shadowed_openai=self._shadows_openai(path, facts)
+                    ):
+                        soft.setdefault(key, (path, facts.key_line))
             at = max(at, skip_end)
         owned = _Owned(
             names,
@@ -7138,6 +7161,7 @@ class _Walk:
             fallback_tools=tuple(sorted(fallback_tools))[:_TOOLS_COUNTED],
             js_paths=tuple(js_paths),
             env_names_truncated=env_truncated,
+            soft_keys=soft,
         )
         self._owned_by[cache_key] = owned
         return owned
@@ -7761,13 +7785,21 @@ def _row_env_reads(
     reads: dict[str, tuple[EnvKind, str, int]],
     implied: dict[str, tuple[str, int]],
     templates: dict[str, str],
+    framework_default: dict[str, tuple[str, int]] | None = None,
 ) -> tuple[tuple[str, EnvKind, str, int], ...]:
-    """Each of a row's names with its read kind and where that was decided. A key a client or
-    framework reads for itself, when the code passes none, is required; a name only a template
-    lists is optional."""
+    """Each of a row's names with its read kind and where that was decided. A key a client
+    reads for itself, when the code passes none, is required. A key only the framework's default
+    model would read is optional, since the code may hand every model its own client; so is a
+    name only a template lists."""
     names = list(env_names)
+    soft = {
+        name: where
+        for name, where in (framework_default or {}).items()
+        if name not in implied
+    }
+    implied = {**soft, **implied}
     keys = _implied_keys(names, set(templates), implied)
-    required = _required_keys(keys)
+    required = _required_keys(keys) - set(soft)
     rows: list[tuple[str, EnvKind, str, int]] = []
     for name in names:
         read = reads.get(name)
@@ -8151,6 +8183,7 @@ def describe_entry(
     facts = reading.facts.get(entry)
     reads: dict[str, tuple[EnvKind, str, int]] = {}
     keys: dict[str, tuple[str, int]] = {}
+    soft: dict[str, tuple[str, int]] = {}
     js_paths: list[str] = []
     explicit_tools: set[str] = set()
     fallback_tools: set[str] = set()
@@ -8173,6 +8206,8 @@ def describe_entry(
         shadowed = reading.shadows_openai(path, found)
         for key in _file_keys(found, shadowed_openai=shadowed):
             keys.setdefault(key, (path, found.key_line))
+        for key in _framework_default_keys(found, shadowed_openai=shadowed):
+            soft.setdefault(key, (path, found.key_line))
 
     js_edge_cache: dict[str, tuple[str, ...]] = {}
 
@@ -8210,7 +8245,7 @@ def describe_entry(
         code = code_names
         tools = min(len(explicit_tools), _TOOLS_COUNTED)
     env_names, final_truncated = _env_names_with_overflow(
-        code, set(reading.templates), keys, reads
+        code, set(reading.templates), {**soft, **keys}, reads
     )
     env_truncated = env_truncated or final_truncated
     entry_shadowed = facts is not None and reading.shadows_openai(entry, facts)
@@ -8236,7 +8271,7 @@ def describe_entry(
         partial=partial,
         env_names=env_names,
         env_names_truncated=env_truncated,
-        env_reads=_row_env_reads(env_names, reads, keys, reading.templates),
+        env_reads=_row_env_reads(env_names, reads, keys, reading.templates, soft),
         tools=tools,
         prompt_files=reading.prompt_files,
         evidence=_evidence(
