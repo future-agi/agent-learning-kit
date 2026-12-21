@@ -3368,7 +3368,9 @@ def _code_agent_process(
     return control, capabilities, readiness
 
 
-_BENCHMARK_PROOF_ENGINES = frozenset({"benchmark_grader", "benchmark_grader_parity"})
+_BENCHMARK_PROOF_ENGINES = frozenset(
+    {"benchmark_grader", "benchmark_grader_parity", "bench_oracle_nop_contrast"}
+)
 
 
 @dataclass(frozen=True)
@@ -4514,17 +4516,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"digest": sealed.digest}))  # type: ignore[attr-defined]
         elif args.command == "verify":
             root = Path(args.root)
-            if (root / ENVIRONMENT_MANIFEST).is_file():
+            if (root / "environment_release.tar.gz").is_file() or _is_benchmark_release_dir(root):
+                from ..bench._errors import BenchError
+                from ..bench.tau_world_sealing import (
+                    _resolve_unpacked_release_dirs,
+                    _verify_sealed_release_integrity,
+                )
+
+                try:
+                    env_root, _, temp_dir = _resolve_unpacked_release_dirs(
+                        root,
+                        suite_archive=None,
+                        suite_path=None,
+                        unpack_suite=False,
+                        auto_discover_suite=False,
+                    )
+                    try:
+                        _verify_sealed_release_integrity(env_root)
+                        rel_path = env_root / ENVIRONMENT_MANIFEST
+                        if rel_path.is_file():
+                            rel_raw = _read_json(rel_path, "environment_release_invalid")
+                            if isinstance(rel_raw, Mapping) and "digest" in rel_raw and "files" in rel_raw:
+                                expected_digest = str(rel_raw.get("digest") or "")
+                                computed = _benchmark_release_digest(rel_raw)
+                                if expected_digest != computed:
+                                    raise ReleaseError(
+                                        "environment_release_digest_mismatch",
+                                        f"benchmark release digest mismatch: expected {expected_digest}, got {computed}",
+                                    )
+                                bench_digest = computed
+                            else:
+                                bench_digest = _benchmark_release_digest(rel_raw) if isinstance(rel_raw, Mapping) else ""
+                        else:
+                            bench_digest = ""
+                        if not bench_digest and (root / "environment_release.tar.gz").is_file():
+                            bench_digest = "sha256:" + hashlib.sha256(
+                                (root / "environment_release.tar.gz").read_bytes()
+                            ).hexdigest()
+                    finally:
+                        if temp_dir is not None:
+                            temp_dir.cleanup()
+                except BenchError as exc:
+                    raise ReleaseError("benchmark_release_invalid", str(exc)) from exc
+                print(json.dumps({"verified": bench_digest}))
+            elif (root / ENVIRONMENT_MANIFEST).is_file():
                 verified: BaseModel = load_environment_release(
                     root, parent_root=args.parent_root
                 )
+                print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
             elif (root / SUITE_MANIFEST).is_file():
                 verified = load_suite_release(root)
+                print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
             else:
                 raise ReleaseError(
                     "release_unknown", f"no {ENVIRONMENT_MANIFEST} or {SUITE_MANIFEST}"
                 )
-            print(json.dumps({"verified": verified.digest}))  # type: ignore[attr-defined]
         elif args.command == "compose":
             bundle = compose_bundle(
                 args.releases,

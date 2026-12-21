@@ -1952,6 +1952,9 @@ class OutboundAdapter:
             mode = getattr(receipt.call, "mode", None)
             if mode:
                 call["mode"] = mode
+            cli_harness = getattr(receipt.call, "cli_harness", None)
+            if cli_harness is not None:
+                call["cli_harness"] = dict(cli_harness)
         elif receipt.call is not None:
             # `hosted_scheduler.CallSummary.started_at` is `str | None`, but
             # `outbound.CallSummary.started_at` requires a real timestamp -- per the contract a
@@ -3663,8 +3666,33 @@ async def run_job(
             is_benchmark_world_release,
         )
 
+        from .cli_harness import CliHarnessDriver
+        from .job import CliHarnessPlan, HarnessJobMetadata
+
+        cli_harness_plan: CliHarnessPlan | None = None
+        policy_served_model: str | None = None
+        if isinstance(getattr(job, "metadata", None), dict) and job.metadata.get(
+            "cli_harness"
+        ) is not None:
+            try:
+                parsed_meta = HarnessJobMetadata.model_validate(job.metadata)
+            except ValidationError as exc:
+                return await _fail(
+                    domain=FailureDomain.AGENT,
+                    fail_stage=HarnessStage.RUNNING,
+                    code="cli_harness_plan_invalid",
+                    message=f"invalid metadata.cli_harness: {exc}",
+                )
+            cli_harness_plan = parsed_meta.cli_harness
+            if parsed_meta.policy_endpoint is not None:
+                policy_served_model = parsed_meta.policy_endpoint.model
+
         try:
-            call_runner = deps.build_call_runner(adapter, call_runner_context)
+            call_runner = (
+                NotWiredCallRunner()
+                if cli_harness_plan is not None
+                else deps.build_call_runner(adapter, call_runner_context)
+            )
         except CallAborted as exc:
             return await _fail(
                 domain=_domain_for(exc.code),
@@ -3718,14 +3746,23 @@ async def run_job(
                     benchmark_expected_suite_digest = computed_suite_digest
             elif pinned_suite_digest is not None:
                 benchmark_expected_suite_digest = str(pinned_suite_digest)
-            benchmark_agent_driver = build_hosted_benchmark_agent_driver(
-                call_runner,
-                scenarios=scenarios,
-                agent_instructions=_agent_instructions(job, bundle_dir),
-            )
-            benchmark_user_simulator_driver = build_hosted_tau2_user_simulator_driver(
-                call_runner
-            )
+            if cli_harness_plan is not None:
+                benchmark_agent_driver = CliHarnessDriver(
+                    cli_harness_plan,
+                    open_relay=pool.open_policy_relay,
+                    work_directory=work_directory,
+                    parallelism=resolve_parallelism(job),
+                    served_model=policy_served_model,
+                )
+            else:
+                benchmark_agent_driver = build_hosted_benchmark_agent_driver(
+                    call_runner,
+                    scenarios=scenarios,
+                    agent_instructions=_agent_instructions(job, bundle_dir),
+                )
+                benchmark_user_simulator_driver = build_hosted_tau2_user_simulator_driver(
+                    call_runner
+                )
         rl_attempt: int | None = None
         if isinstance(getattr(job, "metadata", None), dict):
             raw_pe = job.metadata.get("policy_endpoint")

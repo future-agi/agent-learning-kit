@@ -55,8 +55,8 @@ _SUBUID = Path("/etc/subuid")
 _SUBGID = Path("/etc/subgid")
 _HIDDEN = ("/work", "/run", "/home", "/tmp")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
-# The child's one kit module, handed in as source because the namespace hides the checkout.
-# shortcut: an argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN); send it over stdin past ~110 KiB.
+# The child's one kit module, sent over stdin during bootstrap (rather than argv, which caps at
+# 128 KiB on Linux MAX_ARG_STRLEN) because the namespace hides the checkout.
 _WORLD_DOOR = (Path(__file__).parent.parent / "world_door.py").read_text(
     encoding="utf-8"
 )
@@ -180,7 +180,7 @@ def _subordinate_id(ranges: Path) -> int:
 
 
 def _command(mode: str) -> list[str]:
-    python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
+    python = [sys.executable, "-I", "-c", _CHILD]
     if mode == "process":
         return python
     hide = "; ".join(
@@ -231,6 +231,11 @@ class _Child:
         self.stderr = b""
         self.drain = threading.Thread(target=self._drain_stderr, daemon=True)
         self.drain.start()
+        try:
+            self.send({"world_door": _WORLD_DOOR})
+        except Exception:
+            self.close()
+            raise
 
     def _drain_stderr(self) -> None:
         stream = self.process.stderr

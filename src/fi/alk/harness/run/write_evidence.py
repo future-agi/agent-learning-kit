@@ -32,6 +32,9 @@ TRUSTED_UI_ACTIONS = frozenset(
         "input.dispatchmouseevent",
         "dispatchmouseevent",
         "browser_click",
+        "browser_drag",
+        "drag",
+        "left_click_drag",
     }
 )
 
@@ -47,6 +50,7 @@ _KEY_TRIGGER_ACTIONS = frozenset(
         "keypress",
         "hotkey",
         "browser_key",
+        "browser_press_key",
     }
 )
 

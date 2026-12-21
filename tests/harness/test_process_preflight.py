@@ -1367,6 +1367,7 @@ _SECTION_2F_CODES = frozenset(
         # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
         "host_engine_binary_missing",
         "policy_unsupported_sdk",
+        "policy_endpoint_missing",
     }
 )
 # `ProcessRuntimeError` also raises codes that are deliberately INTERNAL-only — each marks a

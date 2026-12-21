@@ -5,6 +5,7 @@ Pure rules: does not import `.judge`, `bundle_releases`, `ors_adapter`, or `term
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -132,7 +133,7 @@ def weighted_reward(
     elif anchor_total > 0 and anchor_met <= 0:
         value, reason = 0.0, "anchor_unmet"
     else:
-        value, reason = round(PARTIAL_CAP * credited / total, 6), "partial"
+        value, reason = min(round(PARTIAL_CAP * credited / total, 6), 0.499999), "partial"
     return {
         "definition": WEIGHTED_REWARD_DEFINITION,
         "value": value,
@@ -155,7 +156,7 @@ def weighted_reward(
 
 
 def _finite_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def validate_score_inputs(

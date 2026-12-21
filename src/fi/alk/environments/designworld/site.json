@@ -1,0 +1,12 @@
+{
+  "host": "editor.designworld.test",
+  "name": "DesignWorld",
+  "kind": "Design editor replica",
+  "version": "1.0",
+  "pages": [
+    "/"
+  ],
+  "seed_label": "DesignWorld synthetic fixtures",
+  "reset_method": "Snapshot of the seed",
+  "changes": "Self-contained local design editor replica with six distinct editor interaction models and OFL-1.1 font manifest"
+}

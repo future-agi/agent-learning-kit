@@ -1,0 +1,366 @@
+# syntax=docker/dockerfile:1.7
+# Sibling E2B template Dockerfile for Lean 4 + Mathlib + Comparator (openai/math Harbor suite).
+# Mirrors fineenvs-upstream/08-math-environments/openai-math/envs/openai_math/harbor/image/
+# (Apache-2.0):
+#   - Base: ubuntu:24.04
+#   - Lean toolchain: leanprover/lean4:v4.34.1
+#   - Mathlib: d13f23b723b8a846827a245b89c10fc7d3f11612 (Mathlib only; NO lean/OAI library)
+#   - Comparator: d03acab154d269c06e60e4de7e4cc85deebff94b (built with LEAN_NUM_THREADS envPass)
+#   - landrun: 811cfff51ceaf3d9843708aa6d22e9b84ccac8b4 (built with Go 1.24.7)
+#   - Sparse checkout of ONLY lean/ComparatorChallenges/ from openai/math
+#     adc7f1241b42e322a6451854ab7e4b4c146bf78a — reference proofs under lean/OAI are NEVER installed.
+#
+# Built once as a sibling template (`alk-lean4-mathlib-<sha>`); never merged into Dockerfile.hosted.
+
+FROM ubuntu:24.04
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV ELAN_HOME=/opt/elan \
+    PATH=/opt/elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8 \
+    DEBIAN_FRONTEND=noninteractive
+
+ARG LEAN_TOOLCHAIN=leanprover/lean4:v4.34.1
+ARG MATHLIB_REV=d13f23b723b8a846827a245b89c10fc7d3f11612
+ARG OPENAI_MATH_REV=adc7f1241b42e322a6451854ab7e4b4c146bf78a
+ARG COMPARATOR_REV=d03acab154d269c06e60e4de7e4cc85deebff94b
+ARG LANDRUN_REV=811cfff51ceaf3d9843708aa6d22e9b84ccac8b4
+ARG GO_VERSION=1.24.7
+ARG ALK_TEMPLATE_NAME=alk-lean4-mathlib
+ENV ALK_HOSTED_TEMPLATE_NAME=${ALK_TEMPLATE_NAME}
+
+RUN mkdir -p /opt/build
+
+COPY <<'EOF' /opt/build/lakefile.lean
+import Lake
+open Lake DSL
+
+-- Mathlib at the commit openai/math pins. Agents write `Submission.lean` and `Submission/**.lean`.
+package openai_math where
+  leanOptions := #[⟨`autoImplicit, false⟩]
+
+require mathlib from git
+  "https://github.com/leanprover-community/mathlib4.git" @ "d13f23b723b8a846827a245b89c10fc7d3f11612"
+
+-- `Submission` and every `Submission.*` module it imports.
+lean_lib Submission
+EOF
+
+COPY <<'EOF' /opt/build/lake-manifest.json
+{
+ "version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages": [
+  {
+   "url": "https://github.com/leanprover-community/mathlib4.git",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "d13f23b723b8a846827a245b89c10fc7d3f11612",
+   "name": "mathlib",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "d13f23b723b8a846827a245b89c10fc7d3f11612",
+   "inherited": false,
+   "configFile": "lakefile.lean"
+  },
+  {
+   "url": "https://github.com/leanprover-community/plausible",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "118aa17ee84656b8bd727fef7c458ee8c833385c",
+   "name": "plausible",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "main",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/leanprover-community/LeanSearchClient",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "ddf04cf3949fa556442341e87d47f9f6e6074707",
+   "name": "LeanSearchClient",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "main",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/leanprover-community/import-graph",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "e928b72544873815af278d38681b31c0293588e3",
+   "name": "importGraph",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "main",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/leanprover-community/ProofWidgets4",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "106ff4fafc74ef4ac99d81dbf3ab399118f497a5",
+   "name": "proofwidgets",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "main",
+   "inherited": true,
+   "configFile": "lakefile.lean"
+  },
+  {
+   "url": "https://github.com/leanprover-community/aesop",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "355695d523e41d0554926416cba2a2b3544fbbc9",
+   "name": "aesop",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "master",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/leanprover-community/quote4",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "6a489d9af5d0c47e5b259e2e8bcdfc1811b5a259",
+   "name": "Qq",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "master",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/leanprover-community/batteries",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover-community",
+   "rev": "f2effa3d803fda822b1f97b806c47cf2adfbcbc2",
+   "name": "batteries",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "main",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  },
+  {
+   "url": "https://github.com/leanprover/lean4-cli",
+   "type": "git",
+   "subDir": null,
+   "scope": "leanprover",
+   "rev": "e92c9f15fdfacc8536f31cfb3b7ad26c3c8cd204",
+   "name": "Cli",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "v4.34.0",
+   "inherited": true,
+   "configFile": "lakefile.toml"
+  }
+ ],
+ "name": "openai_math",
+ "lakeDir": ".lake"
+}
+EOF
+
+COPY <<'EOF' /opt/build/fetch_mathlib.sh
+#!/usr/bin/env bash
+# Unpack Mathlib's prebuilt cache in batches and truncate generated C and .ilean files
+# (keeping .hash files so Lake sees every module as built).
+set -euo pipefail
+cd /opt/lean-env
+trim() {
+  find .lake/packages -path '*/.lake/build/*' \( -name '*.c' -o -name '*.ilean' \) -size +0 -exec truncate -s 0 {} +
+  rm -rf "${HOME:-/root}/.cache/mathlib"
+}
+for dir in .lake/packages/mathlib/Mathlib/*/; do
+  name=$(basename "$dir")
+  echo "== Mathlib/$name"
+  lake exe cache get ".lake/packages/mathlib/Mathlib/$name" >/dev/null
+  trim
+  df -h / | tail -1
+done
+lake exe cache get
+trim
+EOF
+
+COPY <<'EOF' /opt/build/pack_submission.py
+#!/usr/bin/env python3
+"""Pack the agent's Lean proof (Submission.lean and Submission/**.lean) into a plain tar."""
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import tarfile
+from pathlib import Path
+
+WORKSPACE = Path("/workspace")
+OUT_DIR = Path("/logs/artifacts")
+MAX_TOTAL_BYTES = 768 << 20
+
+
+def clear(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for entry in directory.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
+def regular(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def main() -> None:
+    clear(OUT_DIR)
+    tmp = OUT_DIR / "submission.tar.part"
+    total = 0
+    with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tar:
+        root = WORKSPACE / "Submission.lean"
+        if regular(root):
+            total += root.lstat().st_size
+            if total > MAX_TOTAL_BYTES:
+                raise SystemExit("submission exceeds the size limit")
+            tar.add(root, arcname="Submission.lean", recursive=False)
+        tree = WORKSPACE / "Submission"
+        if tree.is_dir() and not tree.is_symlink():
+            for dirpath, dirnames, filenames in os.walk(tree, followlinks=False):
+                dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+                for name in sorted(filenames):
+                    path = Path(dirpath) / name
+                    if not name.endswith(".lean") or not regular(path):
+                        continue
+                    total += path.lstat().st_size
+                    if total > MAX_TOTAL_BYTES:
+                        raise SystemExit("submission exceeds the size limit")
+                    tar.add(path, arcname=str(path.relative_to(WORKSPACE)), recursive=False)
+    tmp.rename(OUT_DIR / "submission.tar")
+    print(f"packed {total} bytes")
+
+
+if __name__ == "__main__":
+    main()
+EOF
+
+RUN <<'EOF'
+set -euxo pipefail
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+  git curl ca-certificates build-essential xz-utils \
+  zstd python3 procps iproute2 iptables tmux >/dev/null
+rm -rf /var/lib/apt/lists/*
+git config --system --add safe.directory '*'
+
+# --- Lean 4 toolchain (elan) ---
+curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain "${LEAN_TOOLCHAIN}" --no-modify-path
+
+# --- Verifier tools: landrun (Go 1.24.7) + Comparator + lean4export ---
+curl -sSfL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" | tar -C /tmp -xz
+GOBIN=/usr/local/bin GOPATH=/tmp/gopath GOCACHE=/tmp/gocache \
+  /tmp/go/bin/go install "github.com/zouuup/landrun/cmd/landrun@${LANDRUN_REV}"
+rm -rf /tmp/go /tmp/gopath /tmp/gocache
+
+git clone -q https://github.com/leanprover/comparator.git /tmp/comparator
+(
+  cd /tmp/comparator
+  git checkout -q "${COMPARATOR_REV}"
+  sed -i 's/envPass := #\["PATH", "HOME", "LEAN_ABORT_ON_PANIC"\]/envPass := #["PATH", "HOME", "LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"]/; s/envPass := #\["PATH", "HOME", "LEAN_PATH", "LEAN_ABORT_ON_PANIC"\]/envPass := #["PATH", "HOME", "LEAN_PATH", "LEAN_ABORT_ON_PANIC", "LEAN_NUM_THREADS"]/' Main.lean
+  test "$(grep -c '"LEAN_NUM_THREADS"' Main.lean)" -eq 2
+  echo "${LEAN_TOOLCHAIN}" > lean-toolchain
+  lake build lean4export comparator
+  install -m 0755 .lake/build/bin/comparator /usr/local/bin/comparator
+  install -m 0755 .lake/packages/lean4export/.lake/build/bin/lean4export /usr/local/bin/lean4export
+)
+rm -rf /tmp/comparator
+
+# --- Lean project with pinned Mathlib ---
+mkdir -p /opt/lean-env/.lake/packages
+cd /opt/lean-env
+echo "${LEAN_TOOLCHAIN}" > lean-toolchain
+cp /opt/build/lakefile.lean /opt/build/lake-manifest.json .
+python3 - <<'PY'
+import json
+import subprocess
+
+with open("lake-manifest.json", encoding="utf-8") as fh:
+    packages = json.load(fh)["packages"]
+
+for pkg in packages:
+    pkg_dir = f".lake/packages/{pkg['name']}"
+    subprocess.run(["git", "init", "-q", pkg_dir], check=True)
+    subprocess.run(["git", "-C", pkg_dir, "remote", "add", "origin", pkg["url"]], check=True)
+    subprocess.run(["git", "-C", pkg_dir, "fetch", "-q", "--depth", "1", "origin", pkg["rev"]], check=True)
+    subprocess.run(["git", "-C", pkg_dir, "checkout", "-q", "FETCH_HEAD"], check=True)
+PY
+test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = "${MATHLIB_REV}"
+lake exe cache --help >/dev/null 2>&1 || true
+find /opt/elan/toolchains/*/lib -name '*.a' -delete
+rm -f /opt/elan/toolchains/*/lib/libLLVM* /opt/elan/toolchains/*/lib/libclang-cpp*
+apt-get purge -y -qq $(dpkg-query -W -f '${binary:Package}\n' build-essential 'gcc-13*' 'g++-13*' \
+  'cpp-13*' 'libstdc++-13-dev*' 'libgcc-13-dev*' 2>/dev/null) >/dev/null || true
+apt-get autoremove -y -qq >/dev/null || true
+bash /opt/build/fetch_mathlib.sh
+rm -f /opt/lean-env/.lake/packages/mathlib/.lake/build/bin/cache
+
+# --- Challenge statements ONLY (sparse checkout of lean/ComparatorChallenges/; NEVER lean/OAI) ---
+git init -q /tmp/oai && cd /tmp/oai
+git remote add origin https://github.com/openai/math.git
+git config core.sparseCheckout true
+echo "lean/ComparatorChallenges/" > .git/info/sparse-checkout
+git fetch -q --depth 1 --filter=blob:none origin "${OPENAI_MATH_REV}"
+git checkout -q FETCH_HEAD
+test ! -e lean/OAI
+mkdir -p /opt/openai-math/challenges
+cp lean/ComparatorChallenges/*.lean /opt/openai-math/challenges/
+cd / && rm -rf /tmp/oai
+test ! -e /opt/openai-math/OAI
+install -m 0755 /opt/build/pack_submission.py /opt/openai-math/pack_submission.py
+
+# --- Agent workspace and unprivileged grader user ---
+mkdir -p /workspace/.lake
+cp /opt/lean-env/lakefile.lean /opt/lean-env/lake-manifest.json /opt/lean-env/lean-toolchain /workspace/
+ln -s /opt/lean-env/.lake/packages /workspace/.lake/packages
+useradd --uid 2000 --create-home --shell /usr/sbin/nologin grader
+mkdir -p /var/lib/oai-grade && chmod 0711 /var/lib/oai-grade
+
+# --- Smoke tests (root + unprivileged grader) ---
+cd /workspace
+printf 'import Mathlib\n\nexample : (2 : ℕ) + 2 = 4 := by norm_num\n' > Submission.lean
+lake build Submission 2>&1 | grep -E 'Built|error' | grep -v 'Built Submission' | head -20 || true
+echo '-- second build' >> Submission.lean
+lake build Submission 2>&1 | tee /tmp/smoke.log
+if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission'; then
+  echo "prebuilt Mathlib is incomplete" >&2
+  exit 1
+fi
+rm -rf Submission.lean .lake/build /tmp/smoke.log
+chmod -R a+rX /opt/elan /opt/lean-env /opt/openai-math
+smoke=$(mktemp -d /var/lib/oai-grade/smoke.XXXX)
+cp /opt/lean-env/lakefile.lean /opt/lean-env/lake-manifest.json /opt/lean-env/lean-toolchain "$smoke/"
+mkdir "$smoke/.lake" && ln -s /opt/lean-env/.lake/packages "$smoke/.lake/packages"
+printf 'import Mathlib\n\nexample : (2 : ℕ) + 2 = 4 := by norm_num\n' > "$smoke/Submission.lean"
+chmod 0755 "$smoke" && chown grader "$smoke/.lake"
+(cd "$smoke" && runuser -u grader -- env -i PATH="$(echo /opt/elan/toolchains/*/bin):/usr/bin:/bin" HOME="$smoke" \
+  lake build Submission) 2>&1 | tee /tmp/smoke.log
+if grep 'Built' /tmp/smoke.log | grep -qv 'Built Submission' || ! grep -q 'Build completed successfully' /tmp/smoke.log; then
+  echo "grader user cannot build against prebuilt Mathlib" >&2
+  exit 1
+fi
+# --- Running template identity marker (P2-A) ---
+install -d -o root -g root -m 0755 /opt/alk
+printf '%s\n' "${ALK_TEMPLATE_NAME}" > /opt/alk/template-name
+chmod 0444 /opt/alk/template-name
+chmod 0555 /opt/alk
+
+rm -rf "$smoke" /tmp/smoke.log /opt/build /root/.cache
+EOF
+
+WORKDIR /workspace
