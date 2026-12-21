@@ -60,6 +60,15 @@ DEFAULT_SERVE_PORT: Final[int] = 8788
 
 _INIT_SKIP_DIRS: Final[frozenset[str]] = frozenset({"__pycache__"})
 _INIT_SKIP_SUFFIXES: Final[tuple[str, ...]] = (".pyc", ".pyo")
+_ARCHIVE_SUFFIXES: Final[tuple[str, ...]] = (
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar",
+    ".zip",
+)
+_DEFAULT_CERTIFY_SUFFIX: Final[str] = ".certified"
 
 
 class EnvCommand(str, Enum):
@@ -520,6 +529,15 @@ def _certify_failure_message(
         "manifest_invalid": (
             f"fix alk-env.toml and run 'alk env doctor {target_label}'."
         ),
+        "output_dir_not_owned": (
+            f"choose an empty or new output directory with 'alk env certify {target_label} --out DIR'."
+        ),
+        "output_dir_overlap": (
+            f"choose an output directory outside the package and base paths with 'alk env certify {target_label} --out DIR'."
+        ),
+        "output_dir_invalid": (
+            f"pass a valid directory path with 'alk env certify {target_label} --out DIR'."
+        ),
     }
     next_step = next_steps.get(
         code,
@@ -816,6 +834,94 @@ def _cmd_test(parsed: argparse.Namespace) -> int:
     return EXIT_CERTIFIED
 
 
+def _paths_overlap(path_a: Path, path_b: Path) -> bool:
+    return (
+        path_a == path_b
+        or path_a.is_relative_to(path_b)
+        or path_b.is_relative_to(path_a)
+    )
+
+
+def _normalize_path_pair(path: Path) -> tuple[Path, Path]:
+    expanded = path.expanduser()
+    absolute_path = Path(os.path.abspath(expanded))
+    try:
+        resolved_path = expanded.resolve()
+    except (OSError, RuntimeError):
+        resolved_path = absolute_path
+    return resolved_path, absolute_path
+
+
+def _candidate_path_pair(path: Path) -> tuple[Path, Path]:
+    absolute_path = Path(os.path.abspath(path))
+    try:
+        resolved_parent = path.parent.resolve()
+        resolved_path = resolved_parent / path.name if path.name else resolved_parent
+    except (OSError, RuntimeError):
+        resolved_path = absolute_path
+    return resolved_path, absolute_path
+
+
+def _certify_output_stem(path: Path) -> str:
+    name = path.name
+    if not path.is_dir():
+        lower_name = name.lower()
+        for suffix in _ARCHIVE_SUFFIXES:
+            if lower_name.endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+    return name or "alk-env"
+
+
+def default_certify_output_dir(
+    target_path: str | Path,
+    *,
+    base_path: str | Path | None = None,
+) -> Path:
+    """Compute a safe default artifact directory outside ``target_path`` and ``base_path``."""
+    resolved_target, absolute_target = _normalize_path_pair(Path(target_path))
+    stem = _certify_output_stem(resolved_target)
+
+    if resolved_target == resolved_target.parent or not resolved_target.name:
+        parent_dir = Path(tempfile.gettempdir()).resolve()
+    else:
+        parent_dir = resolved_target.parent
+
+    candidate = parent_dir / f"{stem}{_DEFAULT_CERTIFY_SUFFIX}"
+
+    protected_paths: list[tuple[Path, Path]] = [(resolved_target, absolute_target)]
+    resolved_base: Path | None = None
+    if base_path is not None:
+        resolved_base, absolute_base = _normalize_path_pair(Path(base_path))
+        protected_paths.append((resolved_base, absolute_base))
+
+    def _overlaps_protected(path: Path) -> bool:
+        resolved_candidate, absolute_candidate = _candidate_path_pair(path)
+        return any(
+            _paths_overlap(resolved_candidate, protected_resolved)
+            or _paths_overlap(absolute_candidate, protected_absolute)
+            for protected_resolved, protected_absolute in protected_paths
+        )
+
+    if not _overlaps_protected(candidate):
+        return candidate
+
+    if resolved_base is not None and resolved_base != resolved_base.parent:
+        base_sibling = resolved_base.parent / f"{stem}{_DEFAULT_CERTIFY_SUFFIX}"
+        if not _overlaps_protected(base_sibling):
+            return base_sibling
+        fallback_parent = resolved_base.parent
+    else:
+        fallback_parent = parent_dir
+
+    for index in range(1, 100):
+        numbered = fallback_parent / f"{stem}{_DEFAULT_CERTIFY_SUFFIX}-{index}"
+        if not _overlaps_protected(numbered):
+            return numbered
+
+    return candidate
+
+
 def _cmd_certify(parsed: argparse.Namespace) -> int:
     target_path = Path(parsed.dir).expanduser()
     if not target_path.exists():
@@ -824,10 +930,17 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
             "check the path or run 'alk env init <dir>' to create an environment package.",
         )
 
+    base_path = Path(parsed.base).expanduser() if parsed.base is not None else None
+    output_dir = (
+        Path(parsed.out).expanduser()
+        if parsed.out is not None
+        else default_certify_output_dir(target_path, base_path=base_path)
+    )
+
     result = certify_package(
         target_path,
-        output_dir=parsed.out,
-        base=parsed.base,
+        output_dir=output_dir,
+        base=base_path,
     )
     print(json.dumps(result.certificate, indent=2, sort_keys=True))
 
@@ -836,18 +949,14 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
         _emit_error("alk env certify", what, next_step)
         return result.exit_code
 
-    if result.output_dir is not None:
-        print(
-            f"alk env certify: certified ({result.sample.checked}/{result.sample.total} tasks). "
-            f"Outputs written to {result.output_dir}.",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            f"alk env certify: certified ({result.sample.checked}/{result.sample.total} tasks). "
-            f"Pass '--out DIR' to write sealed archives, preview, and certificate.",
-            file=sys.stderr,
-        )
+    artifact_dir = (
+        result.output_dir if result.output_dir is not None else output_dir.resolve()
+    )
+    print(
+        f"alk env certify: certified ({result.sample.checked}/{result.sample.total} tasks). "
+        f"Outputs written to {artifact_dir}.",
+        file=sys.stderr,
+    )
     return EXIT_CERTIFIED
 
 
@@ -1030,7 +1139,7 @@ def _build_env_parser() -> _EnvArgumentParser:
 
     p_certify = sub.add_parser(
         EnvCommand.CERTIFY.value,
-        help="Run full certification checks C1-C8 and optionally write sealed outputs.",
+        help="Run full certification checks C1-C8 and write sealed outputs, preview, and certificate.",
     )
     _add_local_only(p_certify, is_subparser=True)
     p_certify.add_argument(
@@ -1042,7 +1151,7 @@ def _build_env_parser() -> _EnvArgumentParser:
     p_certify.add_argument(
         "--out",
         default=None,
-        help="Write environment archive, suite archives, preview, and certificate here.",
+        help="Artifact output directory for sealed archives, preview, and certificate (default: sibling '<name>.certified' directory).",
     )
     p_certify.add_argument(
         "--base",

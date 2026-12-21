@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import shutil
 import sys
 import tarfile
 from collections.abc import Iterator, Mapping
@@ -29,6 +30,7 @@ from fi.alk.envkit.certify import (
     PUBLIC_SUITE_RELEASE_ARCHIVE,
     SUITE_RELEASE_ARCHIVE,
 )
+from fi.alk.envkit.package import pack
 from fi.alk.extensions.discovery import DiscoveredExtension
 from fi.alk.harness.releases import (
     POLICY,
@@ -196,6 +198,7 @@ def _build_python_wheel_package(
     name: str = "@acme/parcel-desk",
     license_package: str = "Apache-2.0",
     verify_source: str = _PARCEL_VERIFY_SOURCE,
+    base_section: str = "",
 ) -> Path:
     manifest_text = f"""\
 schema = "futureagi.env-package.v1"
@@ -230,7 +233,7 @@ test = 1
 max_turns = 10
 call_timeout_seconds = 10
 memory_mb = 512
-"""
+{base_section}"""
     _write(root, "alk-env.toml", manifest_text)
     _write(root, "NOTICE", "Copyright Acme Corp\n")
     _write(root, "src/parcel_desk/__init__.py", "")
@@ -944,14 +947,35 @@ def test_env_test_reports_rejection_and_missing_path_errors(
 # ---------------------------------------------------------------------------
 
 
+_REQUIRED_CERTIFY_ARTIFACTS: tuple[str, ...] = (
+    CERTIFICATE_FILENAME,
+    PREVIEW_FILENAME,
+    ENVIRONMENT_RELEASE_ARCHIVE,
+    SUITE_RELEASE_ARCHIVE,
+    PUBLIC_SUITE_RELEASE_ARCHIVE,
+)
+
+
+def _relative_file_list(root: Path) -> list[str]:
+    return sorted(
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+    )
+
+
 def test_env_certify_exit_codes_outputs_and_keeps_source_clean(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Certified without --out leaves source directory clean for subsequent test runs.
     pkg = _build_python_wheel_package(tmp_path / "pkg")
+    source_before = _relative_file_list(pkg)
+    default_out = envkit_cli.default_certify_output_dir(pkg)
+    assert default_out == pkg.resolve().parent / "pkg.certified"
+
+    # Plain certify without --out writes all artifacts to the default sibling dir
+    # while keeping stdout pure JSON and leaving the source directory clean.
     assert cli_main(["env", "certify", str(pkg)]) == EXIT_CERTIFIED
-    cert_no_out = json.loads(capsys.readouterr().out)
+    io_no_out = capsys.readouterr()
+    cert_no_out = json.loads(io_no_out.out)
     assert cert_no_out["schema_version"] == CERTIFICATION_SCHEMA_VERSION
     assert cert_no_out["status"] == "certified"
     assert [check["id"] for check in cert_no_out["checks"]] == [
@@ -964,21 +988,32 @@ def test_env_certify_exit_codes_outputs_and_keeps_source_clean(
         "C7",
         "C8",
     ]
+    assert f"Outputs written to {default_out}." in io_no_out.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (default_out / filename).is_file()
+    with tarfile.open(default_out / ENVIRONMENT_RELEASE_ARCHIVE, "r:gz") as env_tar:
+        assert not any("held" in name for name in env_tar.getnames())
+    assert _relative_file_list(pkg) == source_before
+
+    # Source remains clean for subsequent test and second certify (replacing owned default dir).
     assert cli_main(["env", "test", str(pkg)]) == EXIT_CERTIFIED
     capsys.readouterr()
+    assert cli_main(["env", "certify", str(pkg)]) == EXIT_CERTIFIED
+    io_rerun = capsys.readouterr()
+    assert json.loads(io_rerun.out)["status"] == "certified"
+    assert f"Outputs written to {default_out}." in io_rerun.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (default_out / filename).is_file()
+    assert _relative_file_list(pkg) == source_before
 
-    # Certified with --out writes archives, preview, and certificate.
+    # Certified with explicit --out writes archives, preview, and certificate.
     out_dir = tmp_path / "out"
     assert cli_main(["env", "certify", str(pkg), "--out", str(out_dir)]) == EXIT_CERTIFIED
-    cert_with_out = json.loads(capsys.readouterr().out)
+    io_with_out = capsys.readouterr()
+    cert_with_out = json.loads(io_with_out.out)
     assert cert_with_out["status"] == "certified"
-    for filename in (
-        CERTIFICATE_FILENAME,
-        PREVIEW_FILENAME,
-        ENVIRONMENT_RELEASE_ARCHIVE,
-        SUITE_RELEASE_ARCHIVE,
-        PUBLIC_SUITE_RELEASE_ARCHIVE,
-    ):
+    assert f"Outputs written to {out_dir.resolve()}." in io_with_out.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
         assert (out_dir / filename).is_file()
     with tarfile.open(out_dir / ENVIRONMENT_RELEASE_ARCHIVE, "r:gz") as env_tar:
         names = env_tar.getnames()
@@ -1003,6 +1038,140 @@ def test_env_certify_exit_codes_outputs_and_keeps_source_clean(
     io_out = capsys.readouterr()
     assert json.loads(io_out.out)["status"] == "unmeasured"
     _assert_actionable_error(io_out.err)
+
+
+def test_env_certify_default_out_refuses_unowned_dir_and_explicit_out_leaves_default_untouched(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    occupied_pkg = _build_python_wheel_package(tmp_path / "occupied_pkg")
+    occupied_default = envkit_cli.default_certify_output_dir(occupied_pkg)
+    occupied_default.mkdir(parents=True)
+    user_file = occupied_default / "notes.txt"
+    user_file.write_text("precious user notes\n", encoding="utf-8")
+
+    assert cli_main(["env", "certify", str(occupied_pkg)]) == EXIT_BAD_INPUT
+    io_unowned = capsys.readouterr()
+    payload = json.loads(io_unowned.out)
+    assert payload["status"] == "bad_input"
+    assert payload["error"]["code"] == "output_dir_not_owned"
+    _assert_actionable_error(io_unowned.err)
+    assert "--out DIR" in io_unowned.err
+    assert user_file.read_text(encoding="utf-8") == "precious user notes\n"
+    assert [entry.name for entry in occupied_default.iterdir()] == ["notes.txt"]
+
+    explicit_pkg = _build_python_wheel_package(tmp_path / "explicit_pkg")
+    explicit_default = envkit_cli.default_certify_output_dir(explicit_pkg)
+    custom_out = tmp_path / "custom_out"
+    assert (
+        cli_main(["env", "certify", str(explicit_pkg), "--out", str(custom_out)])
+        == EXIT_CERTIFIED
+    )
+    io_explicit = capsys.readouterr()
+    assert json.loads(io_explicit.out)["status"] == "certified"
+    assert f"Outputs written to {custom_out.resolve()}." in io_explicit.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (custom_out / filename).is_file()
+    assert not explicit_default.exists()
+
+
+def test_env_certify_archive_input_omitted_out_writes_safe_default_artifacts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_pkg = _build_python_wheel_package(tmp_path / "wheel_src")
+    packed_holder = tmp_path / "packed_holder"
+    packed = pack(source_pkg, packed_holder)
+
+    tar_gz_default = envkit_cli.default_certify_output_dir(packed.archive_path)
+    assert tar_gz_default == packed_holder.resolve() / "package.certified"
+    assert cli_main(["env", "certify", str(packed.archive_path)]) == EXIT_CERTIFIED
+    io_tar_gz = capsys.readouterr()
+    assert json.loads(io_tar_gz.out)["status"] == "certified"
+    assert f"Outputs written to {tar_gz_default}." in io_tar_gz.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (tar_gz_default / filename).is_file()
+
+    tgz_archive = packed_holder / "parcel_bundle.tgz"
+    shutil.copyfile(packed.archive_path, tgz_archive)
+    tgz_default = envkit_cli.default_certify_output_dir(tgz_archive)
+    assert tgz_default == packed_holder.resolve() / "parcel_bundle.certified"
+    assert cli_main(["env", "certify", str(tgz_archive)]) == EXIT_CERTIFIED
+    io_tgz = capsys.readouterr()
+    assert json.loads(io_tgz.out)["status"] == "certified"
+    assert f"Outputs written to {tgz_default}." in io_tgz.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (tgz_default / filename).is_file()
+
+
+def test_env_certify_default_output_dir_edges_base_collision_and_help(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root_default = envkit_cli.default_certify_output_dir(Path("/"))
+    assert root_default.name == "alk-env.certified"
+    assert root_default.parent != Path("/")
+
+    missing_parent_target = tmp_path / "does_not_exist_parent" / "new_env"
+    missing_default = envkit_cli.default_certify_output_dir(missing_parent_target)
+    assert missing_default == (
+        tmp_path.resolve() / "does_not_exist_parent" / "new_env.certified"
+    )
+
+    # Omitting both DIR and --out certifies '.' into sibling '<cwd_name>.certified' without touching '.'.
+    cwd_pkg = _build_python_wheel_package(tmp_path / "cwd_pkg")
+    cwd_before = _relative_file_list(cwd_pkg)
+    cwd_default = tmp_path.resolve() / "cwd_pkg.certified"
+    monkeypatch.chdir(cwd_pkg)
+    assert cli_main(["env", "certify"]) == EXIT_CERTIFIED
+    io_cwd = capsys.readouterr()
+    assert json.loads(io_cwd.out)["status"] == "certified"
+    assert f"Outputs written to {cwd_default}." in io_cwd.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (cwd_default / filename).is_file()
+    assert _relative_file_list(cwd_pkg) == cwd_before
+
+    # When --base sits directly at the sibling '<pkg>.certified' path, default output avoids overlapping --base.
+    base_dir = _build_python_wheel_package(
+        tmp_path / "fork_pkg.certified",
+        name="@acme/parcel-base",
+    )
+    base_before = _relative_file_list(base_dir)
+    packed_base = pack(base_dir, tmp_path / "base_packed")
+    fork_pkg = _build_python_wheel_package(
+        tmp_path / "fork_pkg",
+        name="@acme/parcel-fork",
+        base_section=(
+            "\n[base]\n"
+            'ref = "@acme/parcel-base@1.0.0"\n'
+            f'digest = "{packed_base.package_digest}"\n'
+            'override = ["tasks"]\n'
+        ),
+    )
+
+    chosen_out = envkit_cli.default_certify_output_dir(fork_pkg, base_path=base_dir)
+    assert chosen_out != base_dir.resolve()
+    assert not chosen_out.is_relative_to(base_dir.resolve())
+    assert not base_dir.resolve().is_relative_to(chosen_out)
+
+    assert (
+        cli_main(["env", "certify", str(fork_pkg), "--base", str(base_dir)])
+        == EXIT_CERTIFIED
+    )
+    io_fork = capsys.readouterr()
+    assert json.loads(io_fork.out)["status"] == "certified"
+    assert f"Outputs written to {chosen_out}." in io_fork.err
+    for filename in _REQUIRED_CERTIFY_ARTIFACTS:
+        assert (chosen_out / filename).is_file()
+    assert _relative_file_list(base_dir) == base_before
+
+    with pytest.raises(SystemExit) as caught:
+        cli_main(["env", "certify", "--help"])
+    assert caught.value.code == 0
+    help_text = capsys.readouterr().out
+    assert ".certified" in help_text
+    assert "optionally write" not in help_text
 
 
 # ---------------------------------------------------------------------------
