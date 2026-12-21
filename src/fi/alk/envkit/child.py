@@ -7,29 +7,21 @@ Imports strictly Python standard library modules only and stays well under 100 K
 from __future__ import annotations
 
 import base64
-import dataclasses
-import enum
 import importlib
 import inspect
 import json
 import math
 import os
-import re
 import shutil
 import sys
 import tempfile
 import types
-import typing
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any, Final, Literal, TextIO
+from typing import Any, Final, TextIO
 
-API_VERSION: Final[str] = "1"
 HARD_MAX_UNPACKED_BYTES: Final[int] = 64 * 1024 * 1024
-_TOOL_NAME_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$", re.ASCII
-)
 _NATIVE_EXT_SUFFIXES: Final[tuple[str, ...]] = (".so", ".pyd", ".dylib", ".dll")
 _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"})
 _UNTRUSTED_ERRORS: Final[tuple[type[BaseException], ...]] = (
@@ -44,122 +36,24 @@ _ROLE_REFERENCE: Final[str] = "reference"
 _VALID_ROLES: Final[frozenset[str]] = frozenset(
     {_ROLE_WORLD, _ROLE_VERIFIER, _ROLE_REFERENCE}
 )
-
-
-# --- Stdlib-only v1 extension contracts (injected into sys.modules in child) --------
-
-
-@dataclasses.dataclass(frozen=True)
-class ToolSpec:
-    name: str
-    description: str
-    parameters: dict[str, Any]
-    mutates_state: bool = False
-    returns: dict[str, Any] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.parameters,
-            "mutates_state": self.mutates_state,
-            "returns": self.returns,
-        }
-
-
-@dataclasses.dataclass(frozen=True)
-class Task:
-    id: str
-    split: Literal["train", "validation", "test"]
-    prompt: str
-    data: Mapping[str, Any] = dataclasses.field(default_factory=dict)
-    private: Mapping[str, Any] = dataclasses.field(default_factory=dict, repr=False)
-    max_turns: int = 20
-
-
-@dataclasses.dataclass(frozen=True)
-class ToolCall:
-    name: str
-    arguments: Mapping[str, Any] = dataclasses.field(default_factory=dict)
-    result: Any = None
-    error: str | None = None
-
-
-class World:
-    def reset(self, task: Task, seed: int) -> None:
-        raise NotImplementedError
-
-    def tools(self, task: Task) -> Sequence[str] | None:
-        return None
-
-    def state(self) -> Any:
-        raise NotImplementedError
-
-    def close(self) -> None:
-        return None
-
-
-class ToolPack:
-    def __init__(self, world: World) -> None:
-        self.world = world
-
-
-class TaskSource:
-    def splits(self) -> Mapping[str, int]:
-        raise NotImplementedError
-
-    def task(self, split: str, index: int) -> Task:
-        raise NotImplementedError
-
-
-@dataclasses.dataclass(frozen=True)
-class Event:
-    after_call: int
-    text: str = ""
-    fault: str | None = None
-    tool: str | None = None
-
-
-class EventSource:
-    def events(self, task: Task, seed: int) -> Sequence[Event]:
-        raise NotImplementedError
-
-
-class Persona:
-    def opening(self) -> str:
-        raise NotImplementedError
-
-    def reply(self, agent_text: str) -> str:
-        raise NotImplementedError
-
-    def close(self) -> None:
-        return None
-
-
-@dataclasses.dataclass(frozen=True)
-class FinishedRun:
-    task: Task
-    state: Any
-    calls: Sequence[ToolCall]
-    messages: Sequence[Mapping[str, str]]
-
-
-@dataclasses.dataclass(frozen=True)
-class Evidence:
-    passed: bool | None
-    world_state: Mapping[str, Any] = dataclasses.field(default_factory=dict)
-    components: Mapping[str, float] = dataclasses.field(default_factory=dict)
-    reason: str = ""
-
-
-class EvidenceVerifier:
-    def verify(self, run: FinishedRun) -> Evidence:
-        raise NotImplementedError
-
-
-class Reference:
-    def solve(self, task: Task, call: Callable[..., Any]) -> None:
-        raise NotImplementedError
+_CONTRACT_EXPORTS: Final[tuple[str, ...]] = (
+    "API_VERSION",
+    "JSON",
+    "Event",
+    "EventSource",
+    "Evidence",
+    "EvidenceVerifier",
+    "FinishedRun",
+    "Persona",
+    "Reference",
+    "Task",
+    "TaskSource",
+    "ToolCall",
+    "ToolPack",
+    "ToolSpec",
+    "World",
+    "tool",
+)
 
 
 def _is_plain_json(value: Any) -> bool:
@@ -186,192 +80,8 @@ def _is_plain_json(value: Any) -> bool:
     return True
 
 
-def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
-    if annotation is Any or annotation is object or annotation is inspect.Parameter.empty:
-        return {}
-    if annotation is None or annotation is type(None):
-        return {"type": "null"}
-    if annotation is bool:
-        return {"type": "boolean"}
-    if annotation is int:
-        return {"type": "integer"}
-    if annotation is float:
-        return {"type": "number"}
-    if annotation is str:
-        return {"type": "string"}
-    if annotation in (dict, Mapping):
-        return {"type": "object"}
-    if annotation in (list, Sequence, tuple, set, frozenset):
-        return {"type": "array"}
-
-    origin = typing.get_origin(annotation)
-    args = typing.get_args(annotation)
-
-    if origin is typing.Annotated and args:
-        return _annotation_to_json_schema(args[0])
-    if origin is Literal:
-        return {"enum": list(args)}
-    if origin is typing.Union or origin is types.UnionType:
-        return {"anyOf": [_annotation_to_json_schema(item) for item in args]}
-    if origin in (list, Sequence, set, frozenset):
-        if args:
-            return {"type": "array", "items": _annotation_to_json_schema(args[0])}
-        return {"type": "array"}
-    if origin is tuple:
-        if not args:
-            return {"type": "array"}
-        if len(args) == 2 and args[1] is Ellipsis:
-            return {"type": "array", "items": _annotation_to_json_schema(args[0])}
-        return {
-            "type": "array",
-            "prefixItems": [_annotation_to_json_schema(item) for item in args],
-            "minItems": len(args),
-            "maxItems": len(args),
-        }
-    if origin in (dict, Mapping):
-        schema: dict[str, Any] = {"type": "object"}
-        if len(args) == 2:
-            value_schema = _annotation_to_json_schema(args[1])
-            if value_schema:
-                schema["additionalProperties"] = value_schema
-        return schema
-
-    if isinstance(annotation, type):
-        if issubclass(annotation, enum.Enum):
-            return {"enum": [member.value for member in annotation]}
-        model_json_schema = getattr(annotation, "model_json_schema", None)
-        if callable(model_json_schema):
-            return dict(model_json_schema())
-        if dataclasses.is_dataclass(annotation):
-            hints = typing.get_type_hints(annotation, include_extras=True)
-            props: dict[str, Any] = {}
-            req: list[str] = []
-            for field_obj in dataclasses.fields(annotation):
-                props[field_obj.name] = _annotation_to_json_schema(
-                    hints.get(field_obj.name, Any)
-                )
-                if (
-                    field_obj.default is dataclasses.MISSING
-                    and field_obj.default_factory is dataclasses.MISSING
-                ):
-                    req.append(field_obj.name)
-            result: dict[str, Any] = {
-                "type": "object",
-                "properties": props,
-                "additionalProperties": False,
-            }
-            if req:
-                result["required"] = req
-            return result
-        if getattr(annotation, "__annotations__", None) and hasattr(
-            annotation, "__required_keys__"
-        ):
-            hints = typing.get_type_hints(annotation, include_extras=True)
-            props = {
-                key: _annotation_to_json_schema(hint) for key, hint in hints.items()
-            }
-            req = sorted(getattr(annotation, "__required_keys__", ()))
-            result = {"type": "object", "properties": props}
-            if req:
-                result["required"] = req
-            return result
-    return {}
-
-
-def _build_tool_spec(
-    func: Callable[..., Any],
-    *,
-    writes: bool,
-    name: str | None,
-    description: str | None,
-) -> ToolSpec:
-    tool_name = func.__name__ if name is None else name
-    if not isinstance(tool_name, str) or _TOOL_NAME_RE.fullmatch(tool_name) is None:
-        raise ValueError(f"invalid tool name: {tool_name!r}")
-    raw_description = func.__doc__ if description is None else description
-    tool_description = inspect.cleandoc(raw_description or "").strip()
-    if not tool_description:
-        raise ValueError(f"tool {tool_name!r} description must be non-empty")
-
-    signature = inspect.signature(func)
-    try:
-        type_hints = typing.get_type_hints(func, include_extras=True)
-    except Exception:
-        type_hints = {}
-
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    for index, parameter in enumerate(signature.parameters.values()):
-        if (
-            index == 0
-            and parameter.name in ("self", "cls")
-            and parameter.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            )
-        ):
-            continue
-        if parameter.kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        ):
-            raise ValueError(f"tool {tool_name!r} cannot declare *args or **kwargs")
-        annotation = type_hints.get(parameter.name, Any)
-        prop_schema = _annotation_to_json_schema(annotation)
-        if parameter.default is inspect.Parameter.empty:
-            required.append(parameter.name)
-        elif _is_plain_json(parameter.default):
-            prop_schema = {**prop_schema, "default": parameter.default}
-        properties[parameter.name] = prop_schema
-
-    parameters_schema: dict[str, Any] = {
-        "type": "object",
-        "title": f"{tool_name}_parameters",
-        "properties": properties,
-        "additionalProperties": False,
-    }
-    if required:
-        parameters_schema["required"] = required
-
-    returns_schema: dict[str, Any] | None = None
-    if "return" in type_hints:
-        returns_schema = _annotation_to_json_schema(type_hints["return"])
-
-    return ToolSpec(
-        name=tool_name,
-        description=tool_description,
-        parameters=parameters_schema,
-        mutates_state=bool(writes),
-        returns=returns_schema,
-    )
-
-
-def tool(
-    func: Callable[..., Any] | None = None,
-    /,
-    *,
-    writes: bool = False,
-    name: str | None = None,
-    description: str | None = None,
-) -> Callable[..., Any]:
-    def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        spec = _build_tool_spec(
-            target,
-            writes=writes,
-            name=name,
-            description=description,
-        )
-        setattr(target, "__alk_tool__", spec)
-        return target
-
-    if func is not None:
-        return decorate(func)
-    return decorate
-
-
-def _install_extensions_shim() -> None:
-    """Expose only `fi.alk.extensions` v1 contracts and block host `fi.alk.*` imports."""
+def _install_extensions_shim(contracts_source: str) -> types.ModuleType:
+    """Expose authoritative `fi.alk.extensions` contracts and block all other `fi.*` imports."""
     fi_pkg = types.ModuleType("fi")
     fi_pkg.__path__ = []
     alk_pkg = types.ModuleType("fi.alk")
@@ -379,28 +89,8 @@ def _install_extensions_shim() -> None:
     ext_pkg = types.ModuleType("fi.alk.extensions")
     ext_pkg.__path__ = []
     contracts_mod = types.ModuleType("fi.alk.extensions.contracts")
-
-    exports: dict[str, Any] = {
-        "API_VERSION": API_VERSION,
-        "JSON": Any,
-        "Event": Event,
-        "EventSource": EventSource,
-        "Evidence": Evidence,
-        "EvidenceVerifier": EvidenceVerifier,
-        "FinishedRun": FinishedRun,
-        "Persona": Persona,
-        "Reference": Reference,
-        "Task": Task,
-        "TaskSource": TaskSource,
-        "ToolCall": ToolCall,
-        "ToolPack": ToolPack,
-        "ToolSpec": ToolSpec,
-        "World": World,
-        "tool": tool,
-    }
-    for attr_name, attr_value in exports.items():
-        setattr(contracts_mod, attr_name, attr_value)
-        setattr(ext_pkg, attr_name, attr_value)
+    contracts_mod.__package__ = "fi.alk.extensions"
+    contracts_mod.__file__ = "fi/alk/extensions/contracts.py"
 
     ext_pkg.contracts = contracts_mod  # type: ignore[attr-defined]
     alk_pkg.extensions = ext_pkg  # type: ignore[attr-defined]
@@ -413,6 +103,16 @@ def _install_extensions_shim() -> None:
     sys.modules["fi.alk"] = alk_pkg
     sys.modules["fi.alk.extensions"] = ext_pkg
     sys.modules["fi.alk.extensions.contracts"] = contracts_mod
+
+    exec(  # noqa: S102 - authoritative fi.alk.extensions.contracts source from host
+        compile(contracts_source, "fi/alk/extensions/contracts.py", "exec"),
+        contracts_mod.__dict__,
+    )
+
+    for attr_name in _CONTRACT_EXPORTS:
+        setattr(ext_pkg, attr_name, getattr(contracts_mod, attr_name))
+    ext_pkg.__all__ = list(_CONTRACT_EXPORTS)  # type: ignore[attr-defined]
+    return contracts_mod
 
 
 # --- Package unpacking & validation --------------------------------------------------
@@ -486,8 +186,11 @@ def _instantiate(entrypoint: Any, expected_type: type[Any], *args: Any) -> Any:
     return instance
 
 
-def _collect_tools(instance: Any) -> list[tuple[ToolSpec, Callable[..., Any]]]:
-    found: list[tuple[ToolSpec, Callable[..., Any]]] = []
+def _collect_tools(
+    instance: Any,
+    tool_spec_type: type[Any],
+) -> list[tuple[Any, Callable[..., Any]]]:
+    found: list[tuple[Any, Callable[..., Any]]] = []
     seen_attrs: set[str] = set()
     for cls in type(instance).__mro__:
         for attr_name, raw_value in cls.__dict__.items():
@@ -495,12 +198,12 @@ def _collect_tools(instance: Any) -> list[tuple[ToolSpec, Callable[..., Any]]]:
                 continue
             seen_attrs.add(attr_name)
             spec = getattr(raw_value, "__alk_tool__", None)
-            if isinstance(spec, ToolSpec):
+            if isinstance(spec, tool_spec_type):
                 found.append((spec, getattr(instance, attr_name)))
     return found
 
 
-def _decode_task(raw: Any, *, strip_private: bool) -> Task:
+def _decode_task(raw: Any, *, task_type: type[Any], strip_private: bool) -> Any:
     if not isinstance(raw, dict):
         raise ValueError("task payload must be an object")
     split = raw.get("split")
@@ -521,7 +224,7 @@ def _decode_task(raw: Any, *, strip_private: bool) -> Task:
         raise ValueError("task.private must be a plain JSON object")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
         raise ValueError("task.max_turns must be a positive integer")
-    return Task(
+    return task_type(
         id=task_id,
         split=split,
         prompt=prompt,
@@ -531,8 +234,8 @@ def _decode_task(raw: Any, *, strip_private: bool) -> Task:
     )
 
 
-def _encode_task(task: Any) -> dict[str, Any]:
-    if not isinstance(task, Task):
+def _encode_task(task: Any, *, task_type: type[Any]) -> dict[str, Any]:
+    if not isinstance(task, task_type):
         raise TypeError(f"TaskSource returned {type(task).__name__} instead of Task")
     if not isinstance(task.id, str) or not task.id:
         raise ValueError("Task.id must be a non-empty string")
@@ -558,17 +261,17 @@ def _encode_task(task: Any) -> dict[str, Any]:
     }
 
 
-def _decode_finished_run(raw: Any) -> FinishedRun:
+def _decode_finished_run(raw: Any, *, contracts: types.ModuleType) -> Any:
     if not isinstance(raw, dict):
         raise ValueError("run payload must be an object")
-    task = _decode_task(raw.get("task"), strip_private=False)
+    task = _decode_task(raw.get("task"), task_type=contracts.Task, strip_private=False)
     state = raw.get("state")
     if not _is_plain_json(state):
         raise ValueError("run.state must be plain JSON")
     raw_calls = raw.get("calls", [])
     if not isinstance(raw_calls, list):
         raise ValueError("run.calls must be a list")
-    calls: list[ToolCall] = []
+    calls: list[Any] = []
     for item in raw_calls:
         if not isinstance(item, dict):
             raise ValueError("each ToolCall must be an object")
@@ -581,7 +284,7 @@ def _decode_finished_run(raw: Any) -> FinishedRun:
         if not _is_plain_json(arguments) or not _is_plain_json(result):
             raise ValueError("ToolCall arguments and result must be plain JSON")
         calls.append(
-            ToolCall(
+            contracts.ToolCall(
                 name=name,
                 arguments=dict(arguments),
                 result=result,
@@ -596,15 +299,19 @@ def _decode_finished_run(raw: Any) -> FinishedRun:
         if not isinstance(msg, dict):
             raise ValueError("each message must be an object")
         messages.append({str(key): str(val) for key, val in msg.items()})
-    return FinishedRun(
+    return contracts.FinishedRun(
         task=task, state=state, calls=tuple(calls), messages=tuple(messages)
     )
 
 
-def _encode_evidence(raw_evidence: Any) -> tuple[str | None, dict[str, Any] | None]:
+def _encode_evidence(
+    raw_evidence: Any,
+    *,
+    evidence_type: type[Any],
+) -> tuple[str | None, dict[str, Any] | None]:
     if raw_evidence is None:
         return "verifier returned None instead of Evidence", None
-    if not isinstance(raw_evidence, Evidence):
+    if not isinstance(raw_evidence, evidence_type):
         return (
             f"verifier returned {type(raw_evidence).__name__} instead of Evidence",
             None,
@@ -672,6 +379,7 @@ class _ChildSession:
         self.package_root = package_root.resolve()
         self.proto_in = proto_in
         self.proto_out = proto_out
+        self.contracts: types.ModuleType | None = None
         self.role: str | None = None
         self.entrypoints: dict[str, Any] = {}
         self.max_unpacked_bytes: int = HARD_MAX_UNPACKED_BYTES
@@ -680,21 +388,21 @@ class _ChildSession:
         self.closed: bool = False
 
         # World role state
-        self.world: World | None = None
-        self.tool_specs: dict[str, ToolSpec] = {}
+        self.world: Any = None
+        self.tool_specs: dict[str, Any] = {}
         self.tool_callables: dict[str, Callable[..., Any]] = {}
         self.tool_order: list[str] = []
         self.active_tool_names: list[str] = []
-        self.event_source: EventSource | None = None
+        self.event_source: Any = None
         self.persona_factory: Any = None
-        self.persona: Persona | None = None
+        self.persona: Any = None
 
         # Verifier role state
-        self.verifier: EvidenceVerifier | None = None
-        self.task_source: TaskSource | None = None
+        self.verifier: Any = None
+        self.task_source: Any = None
 
         # Reference role state
-        self.reference: Reference | None = None
+        self.reference: Any = None
 
     def send(self, message: dict[str, Any]) -> None:
         self.proto_out.write(json.dumps(message, allow_nan=False) + "\n")
@@ -732,6 +440,17 @@ class _ChildSession:
         entrypoints = msg.get("entrypoints")
         if not isinstance(entrypoints, dict):
             return _err("protocol_error", "entrypoints must be an object")
+        contracts_source = msg.get("contracts_source")
+        if not isinstance(contracts_source, str) or not contracts_source.strip():
+            return _err("protocol_error", "contracts_source must be a non-empty string")
+        try:
+            self.contracts = _install_extensions_shim(contracts_source)
+        except Exception as exc:
+            return _err(
+                "protocol_error",
+                f"failed to load extension contracts: {type(exc).__name__}: {exc}",
+                exception_type=type(exc).__name__,
+            )
         self.role = role
         self.max_unpacked_bytes = min(raw_limit, HARD_MAX_UNPACKED_BYTES)
         self.entrypoints = dict(entrypoints)
@@ -826,16 +545,22 @@ class _ChildSession:
             )
 
     def _init_world_role(self) -> dict[str, Any]:
+        assert self.contracts is not None
+        contracts = self.contracts
         world_spec = self.entrypoints.get("world")
         if not world_spec:
             return _err("load_error", "missing entrypoints.world")
-        world_obj = _instantiate(_load_entrypoint(world_spec), World)
+        world_obj = _instantiate(_load_entrypoint(world_spec), contracts.World)
         self.world = world_obj
 
-        discovered: list[tuple[ToolSpec, Callable[..., Any]]] = _collect_tools(world_obj)
+        discovered: list[tuple[Any, Callable[..., Any]]] = _collect_tools(
+            world_obj, contracts.ToolSpec
+        )
         for pack_spec in self.entrypoints.get("tools") or ():
-            pack_obj = _instantiate(_load_entrypoint(pack_spec), ToolPack, world_obj)
-            discovered.extend(_collect_tools(pack_obj))
+            pack_obj = _instantiate(
+                _load_entrypoint(pack_spec), contracts.ToolPack, world_obj
+            )
+            discovered.extend(_collect_tools(pack_obj, contracts.ToolSpec))
 
         for spec, bound_method in discovered:
             if spec.name in self.tool_specs:
@@ -847,7 +572,9 @@ class _ChildSession:
 
         events_spec = self.entrypoints.get("events")
         if events_spec:
-            self.event_source = _instantiate(_load_entrypoint(events_spec), EventSource)
+            self.event_source = _instantiate(
+                _load_entrypoint(events_spec), contracts.EventSource
+            )
 
         persona_spec = self.entrypoints.get("persona")
         if persona_spec:
@@ -858,30 +585,40 @@ class _ChildSession:
 
         self.initialized = True
         return _ok(
-            tools=[self.tool_specs[name].to_dict() for name in self.tool_order]
+            tools=[
+                self.tool_specs[name].model_dump(mode="json")
+                for name in self.tool_order
+            ]
         )
 
     def _init_verifier_role(self) -> dict[str, Any]:
+        assert self.contracts is not None
+        contracts = self.contracts
         verifier_spec = self.entrypoints.get("verifier")
         if verifier_spec:
             self.verifier = _instantiate(
-                _load_entrypoint(verifier_spec), EvidenceVerifier
+                _load_entrypoint(verifier_spec), contracts.EvidenceVerifier
             )
         tasks_spec = self.entrypoints.get("tasks")
         if tasks_spec:
-            self.task_source = _instantiate(_load_entrypoint(tasks_spec), TaskSource)
+            self.task_source = _instantiate(
+                _load_entrypoint(tasks_spec), contracts.TaskSource
+            )
         self.initialized = True
         return _ok()
 
     def _init_reference_role(self) -> dict[str, Any]:
+        assert self.contracts is not None
         reference_spec = self.entrypoints.get("reference")
         if not reference_spec:
             return _err("load_error", "missing entrypoints.reference")
-        self.reference = _instantiate(_load_entrypoint(reference_spec), Reference)
+        self.reference = _instantiate(
+            _load_entrypoint(reference_spec), self.contracts.Reference
+        )
         self.initialized = True
         return _ok()
 
-    def _resolve_active_tools(self, task: Task | None) -> list[dict[str, Any]]:
+    def _resolve_active_tools(self, task: Any) -> list[dict[str, Any]]:
         assert self.world is not None
         if task is None:
             names = list(self.tool_order)
@@ -898,24 +635,34 @@ class _ChildSession:
                         raise ValueError(f"World.tools(task) returned unknown tool {item!r}")
                     if item not in names:
                         names.append(item)
-        return [self.tool_specs[name].to_dict() for name in names]
+        return [self.tool_specs[name].model_dump(mode="json") for name in names]
 
     def _handle_world_op(self, op: str, msg: dict[str, Any]) -> dict[str, Any]:
         assert self.world is not None
+        assert self.contracts is not None
+        contracts = self.contracts
         if op == "list_tools":
             raw_task = msg.get("task")
-            task = None if raw_task is None else _decode_task(raw_task, strip_private=True)
+            task = (
+                None
+                if raw_task is None
+                else _decode_task(
+                    raw_task, task_type=contracts.Task, strip_private=True
+                )
+            )
             return _ok(tools=self._resolve_active_tools(task))
 
         if op == "reset":
-            task = _decode_task(msg.get("task"), strip_private=True)
+            task = _decode_task(
+                msg.get("task"), task_type=contracts.Task, strip_private=True
+            )
             seed = msg.get("seed", 0)
             if isinstance(seed, bool) or not isinstance(seed, int):
                 return _err("protocol_error", "seed must be an integer")
             self._close_persona()
             self.world.reset(task, seed)
             if self.persona_factory is not None:
-                self.persona = _instantiate(self.persona_factory, Persona)
+                self.persona = _instantiate(self.persona_factory, contracts.Persona)
             active_specs = self._resolve_active_tools(task)
             self.active_tool_names = [spec["name"] for spec in active_specs]
             return _ok(tools=active_specs)
@@ -959,14 +706,16 @@ class _ChildSession:
         if op == "events":
             if self.event_source is None:
                 return _ok(events=[])
-            task = _decode_task(msg.get("task"), strip_private=True)
+            task = _decode_task(
+                msg.get("task"), task_type=contracts.Task, strip_private=True
+            )
             seed = msg.get("seed", 0)
             if isinstance(seed, bool) or not isinstance(seed, int):
                 return _err("protocol_error", "seed must be an integer")
             raw_events = self.event_source.events(task, seed)
             encoded_events: list[dict[str, Any]] = []
             for item in raw_events:
-                if not isinstance(item, Event):
+                if not isinstance(item, contracts.Event):
                     return _err(
                         "invalid_event",
                         f"EventSource returned {type(item).__name__} instead of Event",
@@ -993,7 +742,7 @@ class _ChildSession:
             if self.persona is None:
                 if self.persona_factory is None:
                     return _err("no_persona", "package defines no Persona entrypoint")
-                self.persona = _instantiate(self.persona_factory, Persona)
+                self.persona = _instantiate(self.persona_factory, contracts.Persona)
             text = self.persona.opening()
             if not isinstance(text, str):
                 return _err("invalid_persona", "Persona.opening() must return str")
@@ -1003,7 +752,7 @@ class _ChildSession:
             if self.persona is None:
                 if self.persona_factory is None:
                     return _err("no_persona", "package defines no Persona entrypoint")
-                self.persona = _instantiate(self.persona_factory, Persona)
+                self.persona = _instantiate(self.persona_factory, contracts.Persona)
             agent_text = msg.get("agent_text")
             if not isinstance(agent_text, str):
                 return _err("protocol_error", "agent_text must be a string")
@@ -1015,6 +764,8 @@ class _ChildSession:
         return _err("unknown_op", f"unsupported world op: {op!r}")
 
     def _handle_verifier_op(self, op: str, msg: dict[str, Any]) -> dict[str, Any]:
+        assert self.contracts is not None
+        contracts = self.contracts
         if op == "splits":
             if self.task_source is None:
                 return _err("missing_entrypoint", "package defines no TaskSource")
@@ -1040,14 +791,16 @@ class _ChildSession:
             if isinstance(index, bool) or not isinstance(index, int) or index < 0:
                 return _err("protocol_error", "index must be a non-negative integer")
             task = self.task_source.task(split, index)
-            return _ok(task=_encode_task(task))
+            return _ok(task=_encode_task(task, task_type=contracts.Task))
 
         if op == "verify":
             if self.verifier is None:
                 return _err("missing_entrypoint", "package defines no EvidenceVerifier")
-            finished_run = _decode_finished_run(msg.get("run"))
+            finished_run = _decode_finished_run(msg.get("run"), contracts=contracts)
             raw_evidence = self.verifier.verify(finished_run)
-            error_msg, encoded = _encode_evidence(raw_evidence)
+            error_msg, encoded = _encode_evidence(
+                raw_evidence, evidence_type=contracts.Evidence
+            )
             if error_msg is not None or encoded is None:
                 code = (
                     "verifier_returned_none"
@@ -1060,11 +813,14 @@ class _ChildSession:
         return _err("unknown_op", f"unsupported verifier op: {op!r}")
 
     def _handle_reference_op(self, op: str, msg: dict[str, Any]) -> dict[str, Any]:
+        assert self.contracts is not None
         if op != "solve":
             return _err("unknown_op", f"unsupported reference op: {op!r}")
         if self.reference is None:
             return _err("missing_entrypoint", "package defines no Reference")
-        task = _decode_task(msg.get("task"), strip_private=False)
+        task = _decode_task(
+            msg.get("task"), task_type=self.contracts.Task, strip_private=False
+        )
 
         def call_tool(tool_name: str, /, **kwargs: Any) -> Any:
             if not isinstance(tool_name, str) or not tool_name:
@@ -1165,7 +921,6 @@ def main() -> None:
     sys.stdin = open(os.devnull, "r", encoding="utf-8")
     sys.stdout = sys.stderr
 
-    _install_extensions_shim()
     package_root = Path(tempfile.mkdtemp(prefix="alk_pkg_", dir="/tmp"))
     session = _ChildSession(
         package_root=package_root,

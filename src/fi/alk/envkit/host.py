@@ -30,6 +30,7 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 
+from fi.alk.extensions import contracts as extension_contracts
 from fi.alk.extensions.contracts import (
     Event,
     Evidence,
@@ -78,6 +79,7 @@ __all__ = [
     "VerifierChild",
     "WorldChild",
     "child_program_source",
+    "contracts_module_source",
     "resolve_isolation_mode",
     "strip_task_private",
 ]
@@ -254,6 +256,15 @@ def child_program_source() -> str:
             f"envkit/child.py is {size} bytes; must stay under {MAX_CHILD_SOURCE_BYTES} bytes"
         )
     return source
+
+
+@functools.lru_cache(maxsize=1)
+def contracts_module_source() -> str:
+    """Return the authoritative source of ``fi.alk.extensions.contracts``."""
+    contracts_file = extension_contracts.__file__
+    if not contracts_file:
+        raise PackageHostError("fi.alk.extensions.contracts has no source file")
+    return Path(contracts_file).read_text(encoding="utf-8")
 
 
 def resolve_isolation_mode(
@@ -831,6 +842,7 @@ class _ManagedChild:
                 "role": self.role.value,
                 "max_unpacked_bytes": max_unpacked_bytes,
                 "entrypoints": dict(entrypoints),
+                "contracts_source": contracts_module_source(),
             }
         )
         begin_reply = self._receive_raw(deadline)

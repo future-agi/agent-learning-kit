@@ -13,9 +13,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import Field
 
 from fi.alk.envkit import child as child_module
 from fi.alk.envkit.host import (
@@ -32,12 +33,13 @@ from fi.alk.envkit.host import (
     ToolInvocationError,
     VerificationOutcome,
     child_program_source,
+    contracts_module_source,
     resolve_isolation_mode,
     strip_task_private,
 )
 from fi.alk.envkit.manifest import load_manifest
 from fi.alk.envkit.package import PackageSizeError, pack
-from fi.alk.extensions import Evidence, FinishedRun, Task, ToolCall
+from fi.alk.extensions import Evidence, FinishedRun, Task, ToolCall, World, tool
 from fi.alk.harness.releases import ToolDefinition
 from fi.alk.harness.world import handler_host
 
@@ -348,6 +350,44 @@ def test_child_py_is_stdlib_only_no_pickle_and_under_100_kib() -> None:
     assert _collect_imported_root_modules(host_path).isdisjoint(forbidden_serializers)
 
 
+def test_child_py_does_not_reimplement_extension_contracts_or_schema_builder() -> None:
+    child_path = Path(child_module.__file__).resolve()
+    tree = ast.parse(child_path.read_text(encoding="utf-8"), filename=str(child_path))
+
+    defined_classes = {
+        node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+    }
+    defined_functions = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    duplicate_contract_classes = {
+        "ToolSpec",
+        "Task",
+        "ToolCall",
+        "World",
+        "ToolPack",
+        "TaskSource",
+        "Event",
+        "EventSource",
+        "Persona",
+        "FinishedRun",
+        "Evidence",
+        "EvidenceVerifier",
+        "Reference",
+    }
+    duplicate_schema_functions = {
+        "_annotation_to_json_schema",
+        "_build_tool_spec",
+        "tool",
+    }
+
+    assert sorted(defined_classes & duplicate_contract_classes) == []
+    assert sorted(defined_functions & duplicate_schema_functions) == []
+
+
 # --- Isolation mode & hosted enforcement --------------------------------------------
 
 
@@ -544,6 +584,113 @@ def test_world_per_task_tool_masking_and_withheld_import_failure(
     with PackageHost.from_directory(bad_world_dir, hosted=False) as bad_host:
         with pytest.raises(PackageChildError):
             bad_host.open_world()
+
+
+def test_isolated_child_tool_schema_matches_public_decorator_with_numeric_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+
+    class _PublicBoundedWorld(World):
+        def reset(self, task: Task, seed: int) -> None:
+            return None
+
+        def state(self) -> dict[str, Any]:
+            return {}
+
+        @tool(writes=True)
+        def set_quota(
+            self,
+            count: Annotated[int, Field(ge=1, le=100)],
+            weight: Annotated[float, Field(gt=0.0, lt=50.0, multiple_of=0.5)] = 2.5,
+        ) -> dict[str, int | float]:
+            """Update quota bounds for a parcel route."""
+            return {"count": count, "weight": weight}
+
+    expected_spec = _PublicBoundedWorld.set_quota.__alk_tool__
+
+    bounded_world_source = """\
+from __future__ import annotations
+
+import importlib
+from typing import Annotated
+
+from pydantic import Field
+
+from fi.alk.extensions import Task, World, tool
+
+
+class ParcelDesk(World):
+    def reset(self, task: Task, seed: int) -> None:
+        self.quota = {}
+
+    @tool(writes=True)
+    def set_quota(
+        self,
+        count: Annotated[int, Field(ge=1, le=100)],
+        weight: Annotated[float, Field(gt=0.0, lt=50.0, multiple_of=0.5)] = 2.5,
+    ) -> dict[str, int | float]:
+        \"\"\"Update quota bounds for a parcel route.\"\"\"
+        self.quota = {"count": count, "weight": weight}
+        return self.quota
+
+    @tool
+    def check_blocked_imports(self) -> dict[str, str | None]:
+        \"\"\"Verify non-extension fi.* imports stay blocked inside the child.\"\"\"
+        blocked = {}
+        for mod_name in ("fi.alk.harness.world.handler_host", "fi.alk.envkit.host"):
+            try:
+                importlib.import_module(mod_name)
+                blocked[mod_name] = None
+            except Exception as exc:
+                blocked[mod_name] = type(exc).__name__
+        return blocked
+
+    def state(self) -> dict:
+        return {"quota": self.quota}
+"""
+    pkg_dir = _build_parcel_package(
+        tmp_path / "bounded_pkg",
+        world_source=bounded_world_source,
+    )
+    task = Task(id="train-000", split="train", prompt="Set quota.", data={}, private={})
+
+    with PackageHost.from_directory(pkg_dir, hosted=False) as host:
+        with host.open_world() as world:
+            init_specs = {spec.name: spec for spec in world.tools}
+            reset_specs = {spec.name: spec for spec in world.reset(task, seed=0)}
+
+            for specs in (init_specs, reset_specs):
+                child_spec = specs["set_quota"]
+                assert child_spec == expected_spec
+                assert child_spec.model_dump(mode="json") == expected_spec.model_dump(
+                    mode="json"
+                )
+                assert child_spec.parameters == expected_spec.parameters
+                assert child_spec.returns == expected_spec.returns
+
+                count_schema = child_spec.parameters["properties"]["count"]
+                assert count_schema["type"] == "integer"
+                assert count_schema["minimum"] == 1
+                assert count_schema["maximum"] == 100
+
+                weight_schema = child_spec.parameters["properties"]["weight"]
+                assert weight_schema["type"] == "number"
+                assert weight_schema["exclusiveMinimum"] == 0.0
+                assert weight_schema["exclusiveMaximum"] == 50.0
+                assert weight_schema["multipleOf"] == 0.5
+                assert weight_schema["default"] == 2.5
+
+            assert world.call_tool("set_quota", {"count": 42, "weight": 3.5}) == {
+                "count": 42,
+                "weight": 3.5,
+            }
+            blocked = world.call_tool("check_blocked_imports", {})
+            assert blocked == {
+                "fi.alk.harness.world.handler_host": "ModuleNotFoundError",
+                "fi.alk.envkit.host": "ModuleNotFoundError",
+            }
 
 
 # --- Lifecycle ordering: verifier starts strictly after world child is dead ----------
@@ -823,6 +970,19 @@ def test_child_enforces_64_mib_unpacked_limit_and_path_safety_directly() -> None
         ready = raw_child.receive(deadline)
         assert ready.get("ready") is True
 
+        # Missing contracts_source must be rejected without wedging the session.
+        raw_child.send(
+            {
+                "op": "init_begin",
+                "role": ChildRole.WORLD.value,
+                "max_unpacked_bytes": MAX_UNPACKED_PACKAGE_BYTES,
+                "entrypoints": {"world": "parcel_desk.world:ParcelDesk"},
+            }
+        )
+        missing_contracts_reply = raw_child.receive(deadline)
+        assert missing_contracts_reply["ok"] is False
+        assert missing_contracts_reply["code"] == "protocol_error"
+
         # Even if a caller asks for > 64 MiB, child.py caps at its 64 MiB hard limit.
         raw_child.send(
             {
@@ -830,6 +990,7 @@ def test_child_enforces_64_mib_unpacked_limit_and_path_safety_directly() -> None
                 "role": ChildRole.WORLD.value,
                 "max_unpacked_bytes": MAX_UNPACKED_PACKAGE_BYTES * 2,
                 "entrypoints": {"world": "parcel_desk.world:ParcelDesk"},
+                "contracts_source": contracts_module_source(),
             }
         )
         assert raw_child.receive(deadline)["ok"] is True
@@ -923,7 +1084,16 @@ def _run_direct_namespace_test(
 
     ns_world_source = _WORLD_SOURCE + f"""
 
+from typing import Annotated as _Annotated
+from pydantic import Field as _Field
+
+
 class NsProbeWorld(ParcelDesk):
+    @tool
+    def bounded_probe(self, count: _Annotated[int, _Field(ge=1, le=100)]) -> dict:
+        \"\"\"Bounded numeric parameter schema check in Linux namespace mode.\"\"\"
+        return {{"count": count}}
+
     @tool
     def probe_namespace(self) -> dict:
         \"\"\"Probe Linux user, mount, and network namespace confinement.\"\"\"
@@ -985,7 +1155,10 @@ class NsProbeWorld(ParcelDesk):
             task = host.load_task("train", 0)
 
             world = host.open_world()
-            world.reset(task, seed=9)
+            ns_tools = {spec.name: spec for spec in world.reset(task, seed=9)}
+            bounded_props = ns_tools["bounded_probe"].parameters["properties"]["count"]
+            assert bounded_props["minimum"] == 1
+            assert bounded_props["maximum"] == 100
             probe = world.call_tool("probe_namespace", {})
             assert probe["seen_private"] == {}
             assert probe["held_import_error"] == "ModuleNotFoundError"
