@@ -1509,6 +1509,36 @@ def _wait_for_environment_endpoints(
     _wait_for_endpoints(environment.service_endpoints, timeout, stability_seconds)
 
 
+_DEFAULT_SCHEME_PORTS: dict[str, int] = {
+    "http": 80,
+    "https": 443,
+    "postgres": 5432,
+    "postgresql": 5432,
+    "mysql": 3306,
+    "redis": 6379,
+    "rediss": 6379,
+    "amqp": 5672,
+    "amqps": 5672,
+    "nats": 4222,
+    "mongodb": 27017,
+}
+
+
+def _postgres_endpoint_address(
+    config: dict[str, Any], service_name: str, host: str, port: int
+) -> str:
+    """Build a Postgres DSN carrying the Compose service's declared credentials and database."""
+    service = (config.get("services") or {}).get(service_name) or {}
+    values = _environment_values(service)
+    user = values.get("POSTGRES_USER") or "postgres"
+    password = values.get("POSTGRES_PASSWORD") or ""
+    database = values.get("POSTGRES_DB") or user
+    userinfo = quote(user, safe="")
+    if password:
+        userinfo += ":" + quote(password, safe="")
+    return f"postgresql://{userinfo}@{host}:{port}/{quote(database, safe='')}"
+
+
 def _overrides(
     environment: ProvisionedEnvironment, config: dict[str, Any]
 ) -> dict[str, str]:
@@ -1521,7 +1551,9 @@ def _overrides(
     for variable, default in _url_settings(Path(environment.source)):
         parsed = urlsplit(default)
         try:
-            default_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            default_port = parsed.port or _DEFAULT_SCHEME_PORTS.get(
+                parsed.scheme.lower(), 80
+            )
         except ValueError:
             # Cluster DSNs are commonly comma-separated URL lists. They require a topology-aware
             # adapter; one malformed/specialized declaration must not abort environment creation.
@@ -1561,6 +1593,13 @@ def _overrides(
                 value = str(endpoint["host_port"])
             elif variable.endswith("BOOTSTRAP_SERVERS"):
                 value = f"{_published_host()}:{endpoint['host_port']}"
+            elif str(endpoint.get("kind") or "") == "postgres":
+                value = _postgres_endpoint_address(
+                    config,
+                    str(endpoint["service"]),
+                    _published_host(),
+                    int(endpoint["host_port"]),
+                )
             else:
                 value = str(endpoint["external_address"])
             answers[variable] = value
@@ -1577,7 +1616,9 @@ def _internal_overrides(
     for variable, default in _url_settings(Path(environment.source)):
         parsed = urlsplit(default)
         try:
-            default_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            default_port = parsed.port or _DEFAULT_SCHEME_PORTS.get(
+                parsed.scheme.lower(), 80
+            )
         except ValueError:
             continue
         expected_target = declared.get(default_port)
@@ -1617,6 +1658,13 @@ def _internal_overrides(
             value = str(endpoint["container_port"])
         elif variable.endswith("BOOTSTRAP_SERVERS"):
             value = f"{endpoint['service']}:{endpoint['container_port']}"
+        elif str(endpoint.get("kind") or "") == "postgres":
+            value = _postgres_endpoint_address(
+                config,
+                str(endpoint["service"]),
+                str(endpoint["service"]),
+                int(endpoint["container_port"]),
+            )
         else:
             value = str(endpoint["internal_address"])
         answers[variable] = value
