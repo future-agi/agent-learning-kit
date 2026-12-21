@@ -1335,10 +1335,9 @@ def test_end_to_end_scan_emits_code_project_in_agents_json(tmp_path: Path) -> No
         all_subfolders=frozenset(),
         clock=lambda: 0.0,
     )
-    document, _, dropped = _finish(enriched)
+    _, body, dropped = _finish(enriched)
     assert dropped is False
-    out_file = tmp_path / "agents.json"
-    write_agents_json(out_file, document)
+    out_file = write_agents_json(tmp_path / "out", body)
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["agents"][0]["code_project"] == "e2e-proj"
     assert wire_problems(written) == []
