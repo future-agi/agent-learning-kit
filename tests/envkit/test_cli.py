@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tarfile
@@ -29,6 +30,13 @@ from fi.alk.envkit.certify import (
     PREVIEW_FILENAME,
     PUBLIC_SUITE_RELEASE_ARCHIVE,
     SUITE_RELEASE_ARCHIVE,
+    CertificationResult,
+    CertificationStatus,
+    CheckId,
+    CheckResult,
+    CheckStatus,
+    ReleaseDigests,
+    SampleSummary,
 )
 from fi.alk.envkit.package import pack
 from fi.alk.extensions.discovery import DiscoveredExtension
@@ -45,6 +53,7 @@ from fi.alk.harness.releases import (
     world_tool_specs,
 )
 from fi.alk.harness.suite_splits import dump_splits
+from fi.alk.harness.world import handler_host
 from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.snapshot import save as save_world
 
@@ -1340,14 +1349,7 @@ def test_env_serve_missing_env_extra_reports_install_hint(
     _assert_actionable_error(err)
 
 
-def test_env_serve_supports_designed_release_pair_and_refuses_unsupported_kind(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    fastapi_testclient = pytest.importorskip("fastapi.testclient")
-
-    # Designed-source release_pair (environment.json + suite/, not presealed).
-    designed_pkg = tmp_path / "designed_rp"
+def _build_designed_release_pair_package(designed_pkg: Path) -> Path:
     _write(
         designed_pkg,
         "alk-env.toml",
@@ -1518,6 +1520,16 @@ test = 0
         "suite/scenarios/case_1/checks/ticket_done.py",
         _make_check_file(train_check),
     )
+    return designed_pkg
+
+
+def test_env_serve_supports_designed_release_pair_and_refuses_unsupported_kind(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+
+    designed_pkg = _build_designed_release_pair_package(tmp_path / "designed_rp")
 
     handle = envkit_cli.build_serve_app(designed_pkg)
     try:
@@ -1560,6 +1572,278 @@ test = 0
     )
     assert cli_main(["env", "serve", str(harbor_pkg)]) == 2
     _assert_actionable_error(capsys.readouterr().err)
+
+
+def test_certify_failure_message_maps_isolation_unavailable_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    result = CertificationResult(
+        status=CertificationStatus.UNMEASURED,
+        exit_code=EXIT_UNMEASURED,
+        certificate={},
+        checks=(
+            CheckResult(
+                id=CheckId.C1,
+                status=CheckStatus.UNMEASURED,
+                code="isolation_unavailable",
+                detail="user 1000 has no range in /etc/subuid",
+            ),
+        ),
+        sample=SampleSummary(checked=0, total=0, seed=""),
+        releases=ReleaseDigests(),
+        runtime_kind="sealed_release",
+        hosting="hosted",
+        answer_exposure="withheld",
+        error_code="isolation_unavailable",
+        error_detail="user 1000 has no range in /etc/subuid",
+    )
+
+    for is_test in (False, True):
+        what, next_step = envkit_cli._certify_failure_message(
+            result, "my_env", is_test=is_test
+        )
+        assert "isolation_unavailable" in what
+        assert "ALK_HANDLER_ISOLATION=process" in next_step
+        assert "alk env doctor my_env" in next_step
+
+    check_only_result = CertificationResult(
+        status=CertificationStatus.UNMEASURED,
+        exit_code=EXIT_UNMEASURED,
+        certificate={},
+        checks=(
+            CheckResult(
+                id=CheckId.C2,
+                status=CheckStatus.UNMEASURED,
+                code="isolation_unavailable",
+                detail="namespace creation failed",
+            ),
+        ),
+        sample=SampleSummary(checked=0, total=0, seed=""),
+        releases=ReleaseDigests(),
+        runtime_kind="sealed_release",
+        hosting="hosted",
+        answer_exposure="withheld",
+    )
+    what_check, next_check = envkit_cli._certify_failure_message(
+        check_only_result, "pkg_dir", is_test=False
+    )
+    assert "isolation_unavailable" in what_check
+    assert "ALK_HANDLER_ISOLATION=process" in next_check
+    assert "alk env doctor pkg_dir" in next_check
+
+    pkg = _build_python_wheel_package(tmp_path / "pkg")
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+    assert cli_main(["env", "certify", str(pkg)]) == EXIT_UNMEASURED
+    io_out = capsys.readouterr()
+    assert json.loads(io_out.out)["error"]["code"] == "isolation_unavailable"
+    _assert_actionable_error(io_out.err)
+    assert "ALK_HANDLER_ISOLATION=process" in io_out.err
+    assert f"alk env doctor {pkg}" in io_out.err
+
+
+def test_env_serve_designed_release_pair_applies_resolved_isolation_and_restores_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    designed_pkg = _build_designed_release_pair_package(tmp_path / "designed_unset")
+
+    from fi.alk.harness import bundle_releases as bundle_releases_module
+
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    observed_sealing_modes: dict[str, str | None] = {}
+
+    real_build_env = envkit_cli.designed.build_environment
+    real_seal_env = envkit_cli.seal_environment_release
+    real_seal_suite = envkit_cli.seal_suite_release
+    real_bundle_releases = bundle_releases_module.BundleReleases
+
+    def _spy_build_env(*args: Any, **kwargs: Any) -> Any:
+        observed_sealing_modes["build_environment"] = os.environ.get(
+            "ALK_HANDLER_ISOLATION"
+        )
+        return real_build_env(*args, **kwargs)
+
+    def _spy_seal_env(*args: Any, **kwargs: Any) -> Any:
+        observed_sealing_modes["seal_environment_release"] = os.environ.get(
+            "ALK_HANDLER_ISOLATION"
+        )
+        return real_seal_env(*args, **kwargs)
+
+    def _spy_seal_suite(*args: Any, **kwargs: Any) -> Any:
+        observed_sealing_modes["seal_suite_release"] = os.environ.get(
+            "ALK_HANDLER_ISOLATION"
+        )
+        return real_seal_suite(*args, **kwargs)
+
+    def _spy_bundle_releases(*args: Any, **kwargs: Any) -> Any:
+        observed_sealing_modes["bundle_releases"] = os.environ.get(
+            "ALK_HANDLER_ISOLATION"
+        )
+        return real_bundle_releases(*args, **kwargs)
+
+    monkeypatch.setattr(envkit_cli.designed, "build_environment", _spy_build_env)
+    monkeypatch.setattr(envkit_cli, "seal_environment_release", _spy_seal_env)
+    monkeypatch.setattr(envkit_cli, "seal_suite_release", _spy_seal_suite)
+    monkeypatch.setattr(
+        bundle_releases_module, "BundleReleases", _spy_bundle_releases
+    )
+
+    handle = envkit_cli.build_serve_app(designed_pkg)
+    try:
+        assert "ALK_HANDLER_ISOLATION" not in os.environ
+        assert observed_sealing_modes == {
+            "build_environment": "process",
+            "seal_environment_release": "process",
+            "seal_suite_release": "process",
+            "bundle_releases": "process",
+        }
+        with fastapi_testclient.TestClient(handle.app) as client:
+            assert os.environ.get("ALK_HANDLER_ISOLATION") == "process"
+            transport = _TestClientTransport(client)
+            with trainer.episode(
+                "designed_desk",
+                split="train",
+                index=0,
+                base_url="http://127.0.0.1:8788",
+                api_key=handle.api_key,
+                secret_key=handle.secret_key,
+                transport=transport,
+            ) as episode:
+                call_result = episode.call(
+                    "update_ticket",
+                    ticket_id="T-100",
+                    note="done",
+                )
+                assert call_result.ok
+                result = episode.finish()
+            assert result.graded is True
+            assert result.reward == 1.0
+        assert "ALK_HANDLER_ISOLATION" not in os.environ
+    finally:
+        handle.close()
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    cli_observed: dict[str, Any] = {}
+
+    def _drive_cli_serve(serve_handle: envkit_cli.ServeHandle) -> None:
+        assert "ALK_HANDLER_ISOLATION" not in os.environ
+        with fastapi_testclient.TestClient(serve_handle.app) as client:
+            cli_observed["lifespan_mode"] = os.environ.get("ALK_HANDLER_ISOLATION")
+            transport = _TestClientTransport(client)
+            with trainer.episode(
+                "designed_desk",
+                split="train",
+                index=0,
+                base_url="http://127.0.0.1:8788",
+                api_key=serve_handle.api_key,
+                secret_key=serve_handle.secret_key,
+                transport=transport,
+            ) as episode:
+                assert episode.call(
+                    "update_ticket", ticket_id="T-100", note="done"
+                ).ok
+                finished = episode.finish()
+            cli_observed["graded"] = finished.graded
+            cli_observed["reward"] = finished.reward
+
+    monkeypatch.setattr(envkit_cli, "_run_serve_server", _drive_cli_serve)
+    assert cli_main(["env", "serve", str(designed_pkg), "--port", "8788"]) == 0
+    capsys.readouterr()
+    assert cli_observed == {
+        "lifespan_mode": "process",
+        "graded": True,
+        "reward": 1.0,
+    }
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+
+def test_env_cli_handler_host_error_exits_unmeasured_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    designed_pkg = _build_designed_release_pair_package(tmp_path / "designed_err")
+    presealed_pkg = _build_release_pair_package(tmp_path / "presealed_err")
+    wheel_pkg = _build_python_wheel_package(tmp_path / "wheel_err")
+
+    def _raise_seal_host_error(*args: Any, **kwargs: Any) -> Any:
+        raise handler_host.HandlerHostError("user 1000 has no range in /etc/subuid")
+
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setattr(envkit_cli, "seal_suite_release", _raise_seal_host_error)
+
+    with pytest.raises(envkit_cli.EnvCliError) as build_err:
+        envkit_cli.build_serve_app(designed_pkg)
+    assert build_err.value.exit_code == EXIT_UNMEASURED
+    assert "ALK_HANDLER_ISOLATION=process" in build_err.value.next_step
+    assert f"alk env doctor {designed_pkg}" in build_err.value.next_step
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    assert cli_main(["env", "serve", str(designed_pkg)]) == EXIT_UNMEASURED
+    serve_seal_err = capsys.readouterr().err
+    _assert_actionable_error(serve_seal_err)
+    assert "ALK_HANDLER_ISOLATION=process" in serve_seal_err
+    assert f"alk env doctor {designed_pkg}" in serve_seal_err
+    assert "Traceback" not in serve_seal_err
+    assert "ALK_HANDLER_ISOLATION" not in os.environ
+
+    monkeypatch.undo()
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
+    presealed_manifest = envkit_cli.load_manifest(
+        presealed_pkg / envkit_cli.MANIFEST_FILENAME
+    )
+    with pytest.raises(envkit_cli.EnvCliError) as direct_iso_err:
+        envkit_cli._load_release_pair_releases(presealed_pkg, presealed_manifest)
+    assert direct_iso_err.value.exit_code == EXIT_UNMEASURED
+    assert "ALK_HANDLER_ISOLATION=process" in direct_iso_err.value.next_step
+    assert f"alk env doctor {presealed_pkg}" in direct_iso_err.value.next_step
+
+    assert cli_main(["env", "serve", str(presealed_pkg)]) == EXIT_UNMEASURED
+    serve_iso_err = capsys.readouterr().err
+    _assert_actionable_error(serve_iso_err)
+    assert "ALK_HANDLER_ISOLATION=process" in serve_iso_err
+    assert f"alk env doctor {presealed_pkg}" in serve_iso_err
+    assert "Traceback" not in serve_iso_err
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+
+    def _raise_runtime_host_error(handle: envkit_cli.ServeHandle) -> None:
+        del handle
+        raise handler_host.HandlerHostError("isolated handler child exited unexpectedly")
+
+    monkeypatch.setattr(envkit_cli, "_run_serve_server", _raise_runtime_host_error)
+    assert cli_main(["env", "serve", str(presealed_pkg)]) == EXIT_UNMEASURED
+    serve_run_err = capsys.readouterr().err
+    _assert_actionable_error(serve_run_err)
+    assert "ALK_HANDLER_ISOLATION=process" in serve_run_err
+    assert f"alk env doctor {presealed_pkg}" in serve_run_err
+    assert "Traceback" not in serve_run_err
+
+    def _raise_test_host_error(*args: Any, **kwargs: Any) -> Any:
+        raise handler_host.HandlerHostError("namespace creation blocked")
+
+    monkeypatch.setattr(envkit_cli, "test_package", _raise_test_host_error)
+    assert cli_main(["env", "test", str(wheel_pkg)]) == EXIT_UNMEASURED
+    test_err = capsys.readouterr().err
+    _assert_actionable_error(test_err)
+    assert "ALK_HANDLER_ISOLATION=process" in test_err
+    assert f"alk env doctor {wheel_pkg}" in test_err
+    assert "Traceback" not in test_err
+
+    def _raise_list_host_error() -> Any:
+        raise handler_host.HandlerHostError("handler host fault")
+
+    monkeypatch.setattr(envkit_cli, "discover_environments", _raise_list_host_error)
+    assert cli_main(["env", "list"]) == EXIT_UNMEASURED
+    list_err = capsys.readouterr().err
+    _assert_actionable_error(list_err)
+    assert "ALK_HANDLER_ISOLATION=process" in list_err
+    assert "'alk env doctor'" in list_err
+    assert "Traceback" not in list_err
 
 
 # ---------------------------------------------------------------------------

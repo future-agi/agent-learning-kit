@@ -29,16 +29,19 @@ from fi.alk.harness.releases import (
     seal_environment_release,
     seal_suite_release,
 )
+from fi.alk.harness.world import handler_host
 
 from .certify import (
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
+    EXIT_UNMEASURED,
     CertificationResult,
     CheckStatus,
     certify_package,
+    scoped_handler_isolation,
     test_package,
 )
-from .host import IsolationError, resolve_isolation_mode
+from .host import IsolationError, IsolationMode, resolve_isolation_mode
 from .licenses import HostingPolicy, evaluate_licenses
 from .manifest import (
     MANIFEST_FILENAME,
@@ -138,6 +141,14 @@ def _emit_error(prefix: str, what: str, next_step: str) -> None:
     print(f"Next: {next_step}", file=sys.stderr)
 
 
+def _isolation_next_step(target_label: str | None = None) -> str:
+    doctor_command = f"alk env doctor {target_label}" if target_label else "alk env doctor"
+    return (
+        "set ALK_HANDLER_ISOLATION=process (or namespace on Linux) "
+        f"and run '{doctor_command}'."
+    )
+
+
 def generate_throwaway_key_pair() -> tuple[str, str]:
     """Generate two distinct throwaway keys matching trainer._headers."""
     api_key = f"alk_local_key_{secrets.token_urlsafe(18)}"
@@ -184,6 +195,8 @@ def _safe_extract_archive(archive_path: Path, destination: Path) -> None:
 def _load_release_pair_releases(
     package_dir: Path,
     manifest: EnvPackageManifest,
+    *,
+    isolation_mode: IsolationMode | None = None,
 ) -> tuple[Any, Callable[[], None]]:
     from fi.alk.harness.bundle_releases import BundleReleases
 
@@ -211,52 +224,66 @@ def _load_release_pair_releases(
 
     scratch_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
-        if is_presealed:
-            env_dir = release_root / "environment"
-            suite_dir = release_root / "suite"
-        elif is_designed:
-            scratch_dir = tempfile.TemporaryDirectory(prefix="alk-env-serve-")
-            scratch_root = Path(scratch_dir.name)
-            env_dir = scratch_root / "environment"
-            suite_dir = scratch_root / "suite"
-            designed.build_environment(release_root, env_dir)
-            built_env = load_environment_release(env_dir)
-            seal_environment_release(
-                env_dir,
-                name=built_env.name,
-                derived_from=built_env.provenance.derived_from,
-                metadata=built_env.metadata,
-            )
-            suite_src = release_root / designed.SUITE
-            shutil.copytree(
-                suite_src,
-                suite_dir,
-                ignore=shutil.ignore_patterns(designed.POLICY_PROFILE, "__pycache__"),
-            )
-            profile_path = suite_src / designed.POLICY_PROFILE
-            policy_profile = (
-                json.loads(profile_path.read_text(encoding="utf-8"))
-                if profile_path.is_file()
-                else {}
-            )
-            seal_suite_release(
-                suite_dir,
-                name=f"{built_env.name}_base",
-                environment_root=env_dir,
-                policy_profile=policy_profile,
-            )
-        else:
-            raise EnvCliError(
-                f"release_pair directory {release_root} has neither presealed environment/suite "
-                f"releases nor designed source ({designed.SPEC} and {designed.SUITE}/).",
-                f"run 'alk env certify {package_dir}' or 'alk env doctor {package_dir}' to verify the release layout.",
-            )
+        resolved_mode = (
+            resolve_isolation_mode(hosted=False)
+            if isolation_mode is None
+            else isolation_mode
+        )
+        with scoped_handler_isolation(resolved_mode):
+            if is_presealed:
+                env_dir = release_root / "environment"
+                suite_dir = release_root / "suite"
+            elif is_designed:
+                scratch_dir = tempfile.TemporaryDirectory(prefix="alk-env-serve-")
+                scratch_root = Path(scratch_dir.name)
+                env_dir = scratch_root / "environment"
+                suite_dir = scratch_root / "suite"
+                designed.build_environment(release_root, env_dir)
+                built_env = load_environment_release(env_dir)
+                seal_environment_release(
+                    env_dir,
+                    name=built_env.name,
+                    derived_from=built_env.provenance.derived_from,
+                    metadata=built_env.metadata,
+                )
+                suite_src = release_root / designed.SUITE
+                shutil.copytree(
+                    suite_src,
+                    suite_dir,
+                    ignore=shutil.ignore_patterns(designed.POLICY_PROFILE, "__pycache__"),
+                )
+                profile_path = suite_src / designed.POLICY_PROFILE
+                policy_profile = (
+                    json.loads(profile_path.read_text(encoding="utf-8"))
+                    if profile_path.is_file()
+                    else {}
+                )
+                seal_suite_release(
+                    suite_dir,
+                    name=f"{built_env.name}_base",
+                    environment_root=env_dir,
+                    policy_profile=policy_profile,
+                )
+            else:
+                raise EnvCliError(
+                    f"release_pair directory {release_root} has neither presealed environment/suite "
+                    f"releases nor designed source ({designed.SPEC} and {designed.SUITE}/).",
+                    f"run 'alk env certify {package_dir}' or 'alk env doctor {package_dir}' to verify the release layout.",
+                )
 
-        releases = BundleReleases([(env_dir, suite_dir)])
+            releases = BundleReleases([(env_dir, suite_dir)])
     except EnvCliError:
         if scratch_dir is not None:
             scratch_dir.cleanup()
         raise
+    except (IsolationError, handler_host.HandlerHostError) as exc:
+        if scratch_dir is not None:
+            scratch_dir.cleanup()
+        raise EnvCliError(
+            f"isolation_unavailable: failed to load release_pair from {release_root}: {exc}",
+            _isolation_next_step(str(package_dir)),
+            exit_code=EXIT_UNMEASURED,
+        ) from exc
     except (ReleaseError, OSError, ValueError) as exc:
         if scratch_dir is not None:
             scratch_dir.cleanup()
@@ -399,8 +426,21 @@ def build_serve_app(
             "run \"pip install 'agent-learning-kit[env]'\" and try again.",
         ) from exc
 
+    try:
+        isolation_mode = resolve_isolation_mode(hosted=False)
+    except IsolationError as exc:
+        raise EnvCliError(
+            f"isolation_unavailable: {exc}",
+            _isolation_next_step(str(package_dir)),
+            exit_code=EXIT_UNMEASURED,
+        ) from exc
+
     if manifest.kind is PackageKind.RELEASE_PAIR:
-        releases, cleanup = _load_release_pair_releases(target_dir, manifest)
+        releases, cleanup = _load_release_pair_releases(
+            target_dir,
+            manifest,
+            isolation_mode=isolation_mode,
+        )
     else:
         releases, cleanup = _load_python_wheel_releases(target_dir)
 
@@ -424,10 +464,11 @@ def build_serve_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Any):
-        try:
-            yield
-        finally:
-            sessions.reap()
+        with scoped_handler_isolation(isolation_mode):
+            try:
+                yield
+            finally:
+                sessions.reap()
 
     app = fastapi.FastAPI(title=f"ALK Local Env ({manifest.name})", lifespan=_lifespan)
     app.state.rl_sessions = sessions
@@ -505,9 +546,7 @@ def _certify_failure_message(
         "license_byo_only": (
             f"use a hosted-compatible licence or certify locally with 'alk env certify {target_label}'."
         ),
-        "isolation_error": (
-            f"set ALK_HANDLER_ISOLATION=process (or namespace on Linux) and run 'alk env doctor {target_label}'."
-        ),
+        "isolation_unavailable": _isolation_next_step(target_label),
         "task_not_found": (
             f"verify the task id and re-run 'alk env test {target_label}' without --task."
         ),
@@ -1252,6 +1291,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except EnvCliError as exc:
         _emit_error(f"alk env {subcommand.value}", exc.what, exc.next_step)
         return exc.exit_code
+    except (IsolationError, handler_host.HandlerHostError) as exc:
+        target_label = getattr(parsed, "dir", None)
+        _emit_error(
+            f"alk env {subcommand.value}",
+            f"isolation_unavailable: {exc}",
+            _isolation_next_step(target_label),
+        )
+        return EXIT_UNMEASURED
 
 
 def release_registry_cli(args: Sequence[str]) -> int:
