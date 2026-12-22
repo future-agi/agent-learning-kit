@@ -176,28 +176,74 @@ def test_single_package_refuses_unsafe_or_unsupported_build_script(
         _plan(tmp_path, ["node", "dist/index.js"])
 
 
-def test_single_package_refuses_tsconfig_compiler_plugins(tmp_path: Path) -> None:
+def test_workspace_package_with_editor_tsconfig_plugins_still_plans_tsc(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "package-lock.json").write_text("{}\n", encoding="utf-8")
     _write_json(
         tmp_path / "package.json",
         {
-            "name": "plugin-agent",
-            "version": "1.0.0",
-            "scripts": {"build": "tsc", "start": "node dist/index.js"},
+            "name": "mono-root",
+            "private": True,
+            "workspaces": ["packages/*"],
+            "devDependencies": {"typescript": "^5.6.0"},
         },
     )
     _write_json(
-        tmp_path / "tsconfig.json",
+        tmp_path / "tsconfig.base.json",
         {
             "compilerOptions": {
-                "outDir": "dist",
-                "plugins": [{"name": "evil-ts-plugin"}],
+                "plugins": [{"name": "@effect/language-service"}],
             }
         },
     )
+    shared = tmp_path / "packages" / "shared"
+    (shared / "src").mkdir(parents=True)
+    _write_json(
+        shared / "package.json",
+        {
+            "name": "@mono/shared",
+            "version": "1.0.0",
+            "main": "dist/index.js",
+            "scripts": {"build": "tsc"},
+        },
+    )
+    _write_json(
+        shared / "tsconfig.json",
+        {
+            "extends": "../../tsconfig.base.json",
+            "compilerOptions": {"outDir": "dist", "rootDir": "src"},
+        },
+    )
+    (shared / "src" / "index.ts").write_text("export const ok = true;\n", encoding="utf-8")
 
-    with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
-        _plan(tmp_path, ["node", "dist/index.js"])
+    member = tmp_path / "packages" / "agent"
+    member.mkdir(parents=True)
+    _write_json(
+        member / "package.json",
+        {
+            "name": "@mono/agent",
+            "version": "1.0.0",
+            "dependencies": {"@mono/shared": "*"},
+            "scripts": {"start": "node index.js"},
+        },
+    )
+    (member / "index.js").write_text("console.log('ok');\n", encoding="utf-8")
+
+    process = _plan_node_process(
+        tmp_path,
+        name="agent",
+        root=member,
+        control=True,
+        needs_secrets=False,
+        run_override=["node", "index.js"],
+    )
+
+    assert any(
+        "packages/shared" in cmd and cmd[-1] == "tsc"
+        for cmd in process.build_commands
+    )
+    assert "tsconfig.base.json" in process.workspace_required_files
 
 
 @pytest.mark.parametrize(
