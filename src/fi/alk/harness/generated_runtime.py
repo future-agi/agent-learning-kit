@@ -185,7 +185,9 @@ def planned_component(
         )
     if len(nested) > 1:
         nested_choices = [path.relative_to(root).as_posix() for path in nested[:12]]
-        chosen = input_policy.entrypoint_choice() if input_policy is not None else None
+        chosen = (
+            input_policy.entrypoint_choice() if input_policy is not None else None
+        )
         if chosen and chosen in nested_choices:
             return planned_component(
                 root,
@@ -837,9 +839,7 @@ def _toml_document_py310(path: Path) -> Any:
     except (OSError, ValueError):
         return None
     if tomllib is None:
-        raise GeneratedRuntimeError(
-            "Install tomli on Python 3.10 to read pyproject.toml"
-        )
+        raise GeneratedRuntimeError("Install tomli on Python 3.10 to read pyproject.toml")
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1380,9 +1380,7 @@ def select_python_extras(
         groups = {
             canonicalize_name(group)
             for project in (root, *python_workspace_members(root))
-            for group in _dependency_groups(
-                _pyproject_document(project / "pyproject.toml")
-            )
+            for group in _dependency_groups(_pyproject_document(project / "pyproject.toml"))
         }
         named = [name for name in unknown if name in groups]
         raise GeneratedRuntimeError(
@@ -1458,10 +1456,7 @@ def installed_frameworks(source: Path | None = None) -> dict[str, str]:
     paths = (
         [
             str(path)
-            for pattern in (
-                ".venv/lib/python*/site-packages",
-                "*/.venv/lib/python*/site-packages",
-            )
+            for pattern in (".venv/lib/python*/site-packages", "*/.venv/lib/python*/site-packages")
             for path in sorted(source.glob(pattern))
         ]
         if source is not None and source.is_dir()
@@ -1500,13 +1495,7 @@ def installed_frameworks(source: Path | None = None) -> dict[str, str]:
     return dict(sorted(found.items()))
 
 
-_DEPENDENCY_FILES = (
-    "requirements*.txt",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "Pipfile",
-)
+_DEPENDENCY_FILES = ("requirements*.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile")
 
 
 def _declared(source: Path | None, wanted: set[str]) -> set[str]:
@@ -1517,15 +1506,10 @@ def _declared(source: Path | None, wanted: set[str]) -> set[str]:
     for pattern in _DEPENDENCY_FILES:
         for path in sorted(source.glob(pattern)):
             try:
-                text += (
-                    path.read_text(encoding="utf-8", errors="replace")[:200_000].lower()
-                    + "\n"
-                )
+                text += path.read_text(encoding="utf-8", errors="replace")[:200_000].lower() + "\n"
             except OSError:
                 continue
-    named = {
-        canonicalize_name(token) for token in re.findall(r"[a-z0-9][a-z0-9._-]*", text)
-    }
+    named = {canonicalize_name(token) for token in re.findall(r"[a-z0-9][a-z0-9._-]*", text)}
     return wanted & named
 
 
@@ -1897,7 +1881,9 @@ def _python_extras(
     )
 
 
-def _python_command(root: Path, *, input_policy: Any | None = None) -> list[str]:
+def _python_command(
+    root: Path, *, input_policy: Any | None = None
+) -> list[str]:
     from .input_requests import active_input_policy
 
     input_policy = active_input_policy(input_policy)
@@ -2187,14 +2173,8 @@ def _context_excludes(
                 f"generated_runtime_context_exclude_invalid: {raw}"
             )
         normalized = relative.as_posix().removeprefix("./")
-        matched = (
-            list(component.glob(normalized))
-            if "*" in normalized
-            else [component / normalized]
-        )
-        matched = [
-            target for target in matched if target.exists() or target.is_symlink()
-        ]
+        matched = list(component.glob(normalized)) if "*" in normalized else [component / normalized]
+        matched = [target for target in matched if target.exists() or target.is_symlink()]
         if not matched:
             # Generated/local state files are commonly listed even before the
             # first run creates them. A missing exclusion is already excluded
@@ -2222,7 +2202,8 @@ def _context_path_excluded(relative: Path, exclusions: tuple[str, ...]) -> bool:
         if value.startswith("**/"):
             rest = value.removeprefix("**/")
             return any(
-                matches(Path(*path.parts[idx:]), rest) for idx in range(len(path.parts))
+                matches(Path(*path.parts[idx:]), rest)
+                for idx in range(len(path.parts))
             )
         if "/**/" in value:
             head, _, tail = value.partition("/**/")
