@@ -20,7 +20,8 @@ import sys
 import tarfile
 import tempfile
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
@@ -28,6 +29,11 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 import httpx
 from pydantic import ValidationError
@@ -41,9 +47,13 @@ from fi.alk.harness.backends.files import secret_text
 from fi.alk.harness.public_material import SECRET_CONTENT_PATTERNS
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
+    ENVIRONMENT_RELEASE_SCHEMA,
     SUITE_MANIFEST,
+    SUITE_RELEASE_SCHEMA,
+    BundleFileV2,
     ReleaseError,
     _benchmark_release_digest,
+    _verify_files,
     load_environment_release,
     load_suite_release,
 )
@@ -98,10 +108,11 @@ from .package import (
     PackedPackage,
     _read_bounded_member,
     _validate_safe_member_path,
+    build_lock,
     pack,
-    parse_lock,
     read_package,
     serialize_lock,
+    verify_lock,
 )
 from .refs import EnvRef, RefError, parse_ref, parse_semver
 
@@ -127,10 +138,12 @@ __all__ = [
     "add_trust_argument",
     "dispatch_cli_subcommand",
     "inspect_wheel_license",
+    "list_pulled_packages",
     "lookup_pulled_package",
     "parse_requirements_lock",
     "pull_package",
     "push_package",
+    "record_pulled_package",
     "register_cli_subcommands",
     "validate_pure_python_wheel",
     "verify_execution_trust",
@@ -304,9 +317,11 @@ class PulledPackageRecord:
     environment_digest: str = ""
     suite_digest: str = ""
     public_suite_digest: str = ""
+    locked: bool = False
+    tree_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ref": self.ref,
             "handle": self.handle,
             "name": self.name,
@@ -319,7 +334,11 @@ class PulledPackageRecord:
             "environment_digest": self.environment_digest,
             "suite_digest": self.suite_digest,
             "public_suite_digest": self.public_suite_digest,
+            "locked": self.locked,
         }
+        if self.tree_digest:
+            payload["tree_digest"] = self.tree_digest
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> PulledPackageRecord:
@@ -330,14 +349,26 @@ class PulledPackageRecord:
         name = str(raw["name"])
         version = str(raw["version"])
         package_digest = str(raw["package_digest"])
-        archive_sha256 = str(raw["archive_sha256"])
+        archive_sha256 = str(raw.get("archive_sha256") or "")
         destination = str(raw["destination"])
         source = PullSource(str(raw["source"]))
         pulled_at = str(raw["pulled_at"])
+        environment_digest = str(raw.get("environment_digest") or "")
+        suite_digest = str(raw.get("suite_digest") or "")
+        public_suite_digest = str(raw.get("public_suite_digest") or "")
+        tree_digest = str(raw.get("tree_digest") or "")
+        locked = bool(raw.get("locked", False))
         if not _is_valid_digest(package_digest):
             raise ValueError(f"invalid package_digest in trust ledger: {package_digest!r}")
-        if archive_sha256 and not _is_valid_digest(archive_sha256):
-            raise ValueError(f"invalid archive_sha256 in trust ledger: {archive_sha256!r}")
+        for field_name, field_value in (
+            ("archive_sha256", archive_sha256),
+            ("environment_digest", environment_digest),
+            ("suite_digest", suite_digest),
+            ("public_suite_digest", public_suite_digest),
+            ("tree_digest", tree_digest),
+        ):
+            if field_value and not _is_valid_digest(field_value):
+                raise ValueError(f"invalid {field_name} in trust ledger: {field_value!r}")
         parse_ref(ref, require_version=True)
         return cls(
             ref=ref,
@@ -349,9 +380,11 @@ class PulledPackageRecord:
             destination=destination,
             source=source,
             pulled_at=pulled_at,
-            environment_digest=str(raw.get("environment_digest") or ""),
-            suite_digest=str(raw.get("suite_digest") or ""),
-            public_suite_digest=str(raw.get("public_suite_digest") or ""),
+            environment_digest=environment_digest,
+            suite_digest=suite_digest,
+            public_suite_digest=public_suite_digest,
+            locked=locked,
+            tree_digest=tree_digest,
         )
 
 
@@ -371,6 +404,9 @@ class PullResult:
     environment_digest: str = ""
     suite_digest: str = ""
     public_suite_digest: str = ""
+    license_package: str = ""
+    license_data: tuple[str, ...] = ()
+    license_notice: str = ""
     warnings: tuple[str, ...] = ()
     yanked: bool = False
     yanked_reason: str = ""
@@ -391,6 +427,9 @@ class PullResult:
             "environment_digest": self.environment_digest,
             "suite_digest": self.suite_digest,
             "public_suite_digest": self.public_suite_digest,
+            "license_package": self.license_package,
+            "license_data": list(self.license_data),
+            "license_notice": self.license_notice,
             "warnings": list(self.warnings),
             "yanked": self.yanked,
         }
@@ -883,6 +922,392 @@ def _extract_error_from_response(response: httpx.Response) -> _HubHttpError:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _VerifiedRelease:
+    digest: str
+    raw_manifest: Mapping[str, Any]
+    environment_ref_digest: str = ""
+
+
+@dataclass(frozen=True)
+class _TargetInspection:
+    exists: bool
+    resolved_path: Path
+    package_digest: str = ""
+    environment_digest: str = ""
+    public_suite_digest: str = ""
+    archive_sha256: str = ""
+    tree_digest: str = ""
+    has_lockfile: bool = False
+    is_release_pair: bool = False
+    unverified_digests: frozenset[str] = frozenset()
+    tamper_error: str = ""
+
+
+def _is_ci_env(environ: Mapping[str, str]) -> bool:
+    return environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _verify_sealed_release_dir(
+    release_dir: Path,
+    manifest_filename: str,
+    *,
+    expected_schema: str,
+    is_suite: bool,
+    exit_code: int = EXIT_REJECTED,
+) -> _VerifiedRelease:
+    """Verify a sealed environment or suite release (GeneratedWorld, env_package_world, or public_benchmark)."""
+    manifest_path = release_dir / manifest_filename
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise HubError(
+            f"missing required {manifest_filename} in {release_dir}.",
+            "re-run 'alk env pull' or verify the published release.",
+            exit_code=exit_code,
+            code="package_integrity_error",
+        )
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HubError(
+            f"could not read {manifest_filename}: {exc}",
+            "re-run 'alk env pull' or verify the published release.",
+            exit_code=exit_code,
+            code="package_integrity_error",
+        ) from exc
+    if not isinstance(raw, Mapping) or raw.get("schema_version") != expected_schema:
+        raise HubError(
+            f"invalid {manifest_filename}: schema_version must be {expected_schema!r}.",
+            "verify server compatibility and re-run 'alk env pull'.",
+            exit_code=exit_code,
+            code="package_integrity_error",
+        )
+
+    is_runtime_or_benchmark = bool(raw.get("world_runtime")) or raw.get("source") in {
+        "env_package",
+        "public_benchmark",
+    }
+    if is_runtime_or_benchmark:
+        raw_files = raw.get("files")
+        if not isinstance(raw_files, list):
+            raise HubError(
+                f"invalid {manifest_filename}: files must be a list.",
+                "re-run 'alk env pull' or verify the published release.",
+                exit_code=exit_code,
+                code="package_integrity_error",
+            )
+        try:
+            validated_files = [BundleFileV2.model_validate(item) for item in raw_files]
+            _verify_files(release_dir, manifest_filename, validated_files)
+        except (ValidationError, ReleaseError) as exc:
+            raise HubError(
+                f"pulled release file verification failed ({manifest_filename}): {exc}",
+                "re-run 'alk env pull' or verify the published version on the Hub.",
+                exit_code=exit_code,
+                code="package_digest_mismatch",
+            ) from exc
+
+        declared_digest = raw.get("digest")
+        if not _is_valid_digest(declared_digest):
+            raise HubError(
+                f"invalid digest in {manifest_filename}: {declared_digest!r}.",
+                "re-run 'alk env pull' or verify the published release.",
+                exit_code=exit_code,
+                code="package_digest_mismatch",
+            )
+        computed_digest = _benchmark_release_digest(raw)
+        if not secrets.compare_digest(computed_digest, declared_digest):
+            raise HubError(
+                f"{manifest_filename} digest mismatch: declared {declared_digest}, computed {computed_digest}.",
+                "refusing corrupted or substituted release.",
+                exit_code=exit_code,
+                code="package_digest_mismatch",
+            )
+
+        env_ref_digest = ""
+        if is_suite:
+            env_ref = raw.get("environment")
+            if not isinstance(env_ref, Mapping) or not _is_valid_digest(env_ref.get("digest")):
+                raise HubError(
+                    f"invalid environment digest reference in {manifest_filename}.",
+                    "re-run 'alk env pull' or verify the published release.",
+                    exit_code=exit_code,
+                    code="package_integrity_error",
+                )
+            env_ref_digest = str(env_ref["digest"])
+
+        return _VerifiedRelease(
+            digest=computed_digest,
+            raw_manifest=raw,
+            environment_ref_digest=env_ref_digest,
+        )
+
+    try:
+        if is_suite:
+            loaded_suite = load_suite_release(release_dir)
+            return _VerifiedRelease(
+                digest=loaded_suite.digest,
+                raw_manifest=raw,
+                environment_ref_digest=loaded_suite.environment.digest,
+            )
+        loaded_env = load_environment_release(release_dir)
+        return _VerifiedRelease(
+            digest=loaded_env.digest,
+            raw_manifest=raw,
+        )
+    except ReleaseError as exc:
+        raise HubError(
+            f"pulled release verification failed ({manifest_filename}): {exc}",
+            "re-run 'alk env pull' or verify the published version on the Hub.",
+            exit_code=exit_code,
+            code="package_digest_mismatch",
+        ) from exc
+
+
+def _extract_manifest_package_digest(
+    env_manifest: Mapping[str, Any],
+    pub_manifest: Mapping[str, Any] | None,
+    *,
+    exit_code: int = EXIT_REJECTED,
+) -> str:
+    env_meta = env_manifest.get("metadata")
+    pub_meta = pub_manifest.get("metadata") if pub_manifest is not None else None
+    env_pkg = (
+        _validate_digest_field(
+            env_meta.get("package_digest"),
+            label="environment.metadata.package_digest",
+            required=False,
+        )
+        if isinstance(env_meta, Mapping)
+        else ""
+    )
+    pub_pkg = (
+        _validate_digest_field(
+            pub_meta.get("package_digest"),
+            label="public_suite.metadata.package_digest",
+            required=False,
+        )
+        if isinstance(pub_meta, Mapping)
+        else ""
+    )
+    if env_pkg and pub_pkg and not secrets.compare_digest(env_pkg, pub_pkg):
+        raise HubError(
+            "environment and public_suite manifests disagree on metadata.package_digest.",
+            "refusing inconsistent release pair.",
+            exit_code=exit_code,
+            code="package_digest_mismatch",
+        )
+    return env_pkg or pub_pkg
+
+
+def _compute_directory_tree_digest(root: Path) -> str:
+    """Deterministic SHA-256 digest over all regular files beneath ``root`` (refusing symlinks)."""
+    records: list[dict[str, Any]] = []
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise HubError(
+                f"symlink not allowed in pulled package directory: {rel!r}.",
+                "remove symlinks and re-pull the package cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
+        if path.is_dir():
+            continue
+        if path.is_file():
+            records.append(
+                {
+                    "path": rel,
+                    "sha256": release_registry._sha256_file(path),
+                    "size": path.stat().st_size,
+                }
+            )
+    return _benchmark_release_digest({"files": records})
+
+
+def _read_unverified_json_digests(path: Path) -> set[str]:
+    found: set[str] = set()
+    if path.is_symlink() or not path.is_file():
+        return found
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return found
+    if not isinstance(raw, Mapping):
+        return found
+    for candidate in (raw.get("digest"),):
+        if _is_valid_digest(candidate):
+            found.add(str(candidate))
+    metadata = raw.get("metadata")
+    if isinstance(metadata, Mapping) and _is_valid_digest(metadata.get("package_digest")):
+        found.add(str(metadata["package_digest"]))
+    return found
+
+
+def _inspect_single_release_dir(
+    resolved: Path,
+    manifest_filename: str,
+    *,
+    expected_schema: str,
+    is_suite: bool,
+) -> _TargetInspection:
+    unverified = _read_unverified_json_digests(resolved / manifest_filename)
+    try:
+        verified = _verify_sealed_release_dir(
+            resolved,
+            manifest_filename,
+            expected_schema=expected_schema,
+            is_suite=is_suite,
+            exit_code=EXIT_BAD_INPUT,
+        )
+    except HubError as exc:
+        return _TargetInspection(
+            exists=True,
+            resolved_path=resolved,
+            is_release_pair=True,
+            unverified_digests=frozenset(unverified),
+            tamper_error=exc.what,
+        )
+    manifest_pkg = _extract_manifest_package_digest(
+        verified.raw_manifest, None, exit_code=EXIT_BAD_INPUT
+    )
+    return _TargetInspection(
+        exists=True,
+        resolved_path=resolved,
+        package_digest=manifest_pkg or verified.digest,
+        environment_digest="" if is_suite else verified.digest,
+        public_suite_digest=verified.digest if is_suite else "",
+        is_release_pair=True,
+    )
+
+
+def _inspect_target_for_trust(target_path: Path) -> _TargetInspection:
+    expanded = target_path.expanduser()
+    if not expanded.exists():
+        return _TargetInspection(exists=False, resolved_path=expanded.resolve())
+
+    resolved = expanded.resolve()
+
+    if resolved.is_file():
+        archive_sha = f"sha256:{release_registry._sha256_file(resolved)}"
+        if not resolved.name.lower().endswith((".tar.gz", ".tgz")):
+            return _TargetInspection(exists=True, resolved_path=resolved, archive_sha256=archive_sha)
+        try:
+            has_lock = _archive_has_package_lock(resolved, max_archive_bytes=MAX_UPLOAD_ARCHIVE_BYTES)
+        except HubError as exc:
+            return _TargetInspection(exists=True, resolved_path=resolved, archive_sha256=archive_sha, tamper_error=exc.what)
+        if not has_lock:
+            return _TargetInspection(exists=True, resolved_path=resolved, archive_sha256=archive_sha)
+        unverified: set[str] = set()
+        try:
+            entries = _read_tar_entries(
+                resolved,
+                max_archive_bytes=MAX_UPLOAD_ARCHIVE_BYTES,
+                max_unpacked_bytes=MAX_UPLOAD_ARCHIVE_BYTES,
+                label=resolved.name,
+                require_gzip=True,
+                exit_code=EXIT_BAD_INPUT,
+                invalid_code="trust_digest_mismatch",
+            )
+            lock_raw = entries.get(LOCK_FILENAME)
+            if lock_raw is not None:
+                try:
+                    lock_doc = json.loads(lock_raw.decode("utf-8"))
+                    if isinstance(lock_doc, Mapping) and _is_valid_digest(lock_doc.get("digest")):
+                        unverified.add(str(lock_doc["digest"]))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+            loaded = read_package(resolved)
+        except (HubError, PackageError, SecretFileError, OSError) as exc:
+            return _TargetInspection(
+                exists=True,
+                resolved_path=resolved,
+                archive_sha256=archive_sha,
+                has_lockfile=True,
+                unverified_digests=frozenset(unverified),
+                tamper_error=str(exc),
+            )
+        return _TargetInspection(
+            exists=True,
+            resolved_path=resolved,
+            package_digest=loaded.package_digest,
+            archive_sha256=archive_sha,
+            has_lockfile=True,
+        )
+
+    if not resolved.is_dir():
+        return _TargetInspection(exists=True, resolved_path=resolved)
+
+    manifest_file = resolved / MANIFEST_FILENAME
+    lock_file = resolved / LOCK_FILENAME
+    if manifest_file.exists() or manifest_file.is_symlink():
+        if manifest_file.is_symlink() or not manifest_file.is_file():
+            return _TargetInspection(exists=True, resolved_path=resolved, tamper_error=f"{MANIFEST_FILENAME} is not a regular file")
+        if lock_file.is_symlink():
+            return _TargetInspection(exists=True, resolved_path=resolved, tamper_error=f"{LOCK_FILENAME} is a symlink")
+        if lock_file.is_file():
+            unverified = _read_unverified_json_digests(lock_file)
+            try:
+                lock = verify_lock(resolved)
+            except (PackageError, FileSelectionError, ManifestError, ValidationError, OSError) as exc:
+                return _TargetInspection(
+                    exists=True,
+                    resolved_path=resolved,
+                    has_lockfile=True,
+                    unverified_digests=frozenset(unverified),
+                    tamper_error=str(exc),
+                )
+            return _TargetInspection(exists=True, resolved_path=resolved, package_digest=lock.digest, has_lockfile=True)
+
+        try:
+            manifest = load_manifest(manifest_file)
+            lock = build_lock(select(resolved, manifest), manifest)
+        except (UnmatchedWithheldPatternError, UnmatchedEntrypointError):
+            try:
+                return _TargetInspection(exists=True, resolved_path=resolved, tree_digest=_compute_directory_tree_digest(resolved))
+            except HubError as exc:
+                return _TargetInspection(exists=True, resolved_path=resolved, tamper_error=exc.what)
+        except (FileSelectionError, ManifestError, ValidationError, OSError) as exc:
+            return _TargetInspection(exists=True, resolved_path=resolved, tamper_error=str(exc))
+        return _TargetInspection(exists=True, resolved_path=resolved, package_digest=lock.digest)
+
+    env_dir = resolved / "environment"
+    suite_dir = resolved / "suite"
+    if env_dir.is_dir() and suite_dir.is_dir():
+        unverified = _read_unverified_json_digests(env_dir / ENVIRONMENT_MANIFEST) | _read_unverified_json_digests(suite_dir / SUITE_MANIFEST)
+        try:
+            verified_env = _verify_sealed_release_dir(
+                env_dir, ENVIRONMENT_MANIFEST, expected_schema=ENVIRONMENT_RELEASE_SCHEMA, is_suite=False, exit_code=EXIT_BAD_INPUT
+            )
+            verified_suite = _verify_sealed_release_dir(
+                suite_dir, SUITE_MANIFEST, expected_schema=SUITE_RELEASE_SCHEMA, is_suite=True, exit_code=EXIT_BAD_INPUT
+            )
+            if not secrets.compare_digest(verified_suite.environment_ref_digest, verified_env.digest):
+                raise HubError("suite.json environment digest does not match environment/release.json.", "re-pull the release pair cleanly.", exit_code=EXIT_BAD_INPUT, code="trust_digest_mismatch")
+            manifest_pkg_digest = _extract_manifest_package_digest(verified_env.raw_manifest, verified_suite.raw_manifest, exit_code=EXIT_BAD_INPUT)
+            pkg_digest = manifest_pkg_digest or _benchmark_release_digest(
+                {"environment_digest": verified_env.digest, "public_suite_digest": verified_suite.digest}
+            )
+        except HubError as exc:
+            return _TargetInspection(exists=True, resolved_path=resolved, is_release_pair=True, unverified_digests=frozenset(unverified), tamper_error=exc.what)
+        return _TargetInspection(
+            exists=True,
+            resolved_path=resolved,
+            package_digest=pkg_digest,
+            environment_digest=verified_env.digest,
+            public_suite_digest=verified_suite.digest,
+            is_release_pair=True,
+        )
+
+    for fname, schema, is_suite in (
+        (ENVIRONMENT_MANIFEST, ENVIRONMENT_RELEASE_SCHEMA, False),
+        (SUITE_MANIFEST, SUITE_RELEASE_SCHEMA, True),
+    ):
+        if (resolved / fname).exists() or (resolved / fname).is_symlink():
+            return _inspect_single_release_dir(resolved, fname, expected_schema=schema, is_suite=is_suite)
+
+    return _TargetInspection(exists=True, resolved_path=resolved)
+
+
 def _resolve_trust_ledger_path(
     ledger_path: str | Path | None,
     environ: Mapping[str, str],
@@ -898,7 +1323,33 @@ def _resolve_trust_ledger_path(
     return Path.home() / ".local" / "state" / "alk" / "pulled_packages.json"
 
 
-def _load_trust_ledger(ledger_file: Path) -> dict[str, PulledPackageRecord]:
+@contextmanager
+def _file_lock(lock_file: Path, *, exclusive: bool) -> Iterator[None]:
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with lock_file.open("a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, prefix: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_trust_ledger_unlocked(ledger_file: Path) -> dict[str, PulledPackageRecord]:
     if not ledger_file.exists():
         return {}
     if ledger_file.is_symlink() or not ledger_file.is_file():
@@ -952,7 +1403,14 @@ def _load_trust_ledger(ledger_file: Path) -> dict[str, PulledPackageRecord]:
     return records
 
 
-def _record_pulled_package(
+def _load_trust_ledger(ledger_file: Path) -> dict[str, PulledPackageRecord]:
+    if not ledger_file.exists() and not ledger_file.is_symlink():
+        return {}
+    with _file_lock(ledger_file.parent / ".pulled_packages.lock", exclusive=False):
+        return _load_trust_ledger_unlocked(ledger_file)
+
+
+def _write_trust_ledger_record(
     record: PulledPackageRecord,
     *,
     ledger_path: str | Path | None = None,
@@ -960,31 +1418,153 @@ def _record_pulled_package(
 ) -> Path:
     active_env = os.environ if environ is None else environ
     ledger_file = _resolve_trust_ledger_path(ledger_path, active_env)
-    existing = _load_trust_ledger(ledger_file)
     normalized_dest = str(Path(record.destination).expanduser().resolve())
-    existing[normalized_dest] = record
-
-    payload = {
-        "schema_version": TRUST_LEDGER_SCHEMA_VERSION,
-        "packages": {
-            key: existing[key].to_dict() for key in sorted(existing)
-        },
-    }
-    ledger_file.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".pulled-packages-",
-        suffix=".tmp",
-        dir=ledger_file.parent,
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        os.replace(tmp_path, ledger_file)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    with _file_lock(ledger_file.parent / ".pulled_packages.lock", exclusive=True):
+        existing = _load_trust_ledger_unlocked(ledger_file)
+        existing[normalized_dest] = record
+        payload = {
+            "schema_version": TRUST_LEDGER_SCHEMA_VERSION,
+            "packages": {key: existing[key].to_dict() for key in sorted(existing)},
+        }
+        _write_json_atomic(ledger_file, payload, prefix=".pulled-packages-")
     return ledger_file
+
+
+def _record_pulled_package(
+    record: PulledPackageRecord,
+    *,
+    ledger_path: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    return _write_trust_ledger_record(
+        record,
+        ledger_path=ledger_path,
+        environ=environ,
+    )
+
+
+def record_pulled_package(
+    destination: Path | str,
+    *,
+    ref: str,
+    handle: str,
+    name: str,
+    version: str,
+    package_digest: str,
+    archive_sha256: str = "",
+    source: str | PullSource = "hub",
+    environment_digest: str = "",
+    public_suite_digest: str = "",
+    suite_digest: str = "",
+    locked: bool | None = None,
+    tree_digest: str = "",
+    ledger_path: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> PulledPackageRecord:
+    """Record a pulled or installed package in the execution trust ledger."""
+    parse_ref(ref, require_version=True)
+    if not _is_valid_digest(package_digest):
+        raise ValueError(f"invalid package_digest: {package_digest!r}")
+    for field_name, field_value in (
+        ("archive_sha256", archive_sha256),
+        ("environment_digest", environment_digest),
+        ("suite_digest", suite_digest),
+        ("public_suite_digest", public_suite_digest),
+        ("tree_digest", tree_digest),
+    ):
+        if field_value and not _is_valid_digest(field_value):
+            raise ValueError(f"invalid {field_name}: {field_value!r}")
+
+    resolved_dest = Path(destination).expanduser().resolve()
+    pull_source = source if isinstance(source, PullSource) else PullSource(str(source))
+    lock_file = resolved_dest / LOCK_FILENAME
+    effective_locked = (
+        bool(locked)
+        if locked is not None
+        else (resolved_dest.is_dir() and lock_file.is_file() and not lock_file.is_symlink())
+    )
+    effective_tree_digest = tree_digest
+    if (
+        not effective_tree_digest
+        and resolved_dest.is_dir()
+        and not effective_locked
+        and not (resolved_dest / "environment" / ENVIRONMENT_MANIFEST).is_file()
+    ):
+        effective_tree_digest = _compute_directory_tree_digest(resolved_dest)
+
+    record = PulledPackageRecord(
+        ref=ref,
+        handle=handle,
+        name=name,
+        version=version,
+        package_digest=package_digest,
+        archive_sha256=archive_sha256,
+        destination=str(resolved_dest),
+        source=pull_source,
+        pulled_at=release_registry._now_iso(),
+        environment_digest=environment_digest,
+        suite_digest=suite_digest,
+        public_suite_digest=public_suite_digest,
+        locked=effective_locked,
+        tree_digest=effective_tree_digest,
+    )
+    _write_trust_ledger_record(record, ledger_path=ledger_path, environ=environ)
+    return record
+
+
+def list_pulled_packages(
+    *,
+    ledger_path: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[PulledPackageRecord, ...]:
+    """Return all pulled-package records stored in the execution trust ledger."""
+    active_env = os.environ if environ is None else environ
+    ledger_file = _resolve_trust_ledger_path(ledger_path, active_env)
+    records = _load_trust_ledger(ledger_file)
+    return tuple(records[key] for key in sorted(records))
+
+
+def _match_ledger_record(
+    records: Mapping[str, PulledPackageRecord],
+    inspection: _TargetInspection,
+) -> PulledPackageRecord | None:
+    if not records:
+        return None
+
+    exact = records.get(str(inspection.resolved_path))
+    if exact is not None:
+        return exact
+
+    candidate_digests: set[str] = set(inspection.unverified_digests)
+    for digest in (
+        inspection.package_digest,
+        inspection.environment_digest,
+        inspection.public_suite_digest,
+        inspection.archive_sha256,
+        inspection.tree_digest,
+    ):
+        if digest:
+            candidate_digests.add(digest)
+
+    if not candidate_digests:
+        return None
+
+    for key in sorted(records):
+        record = records[key]
+        record_digests = {
+            value
+            for value in (
+                record.package_digest,
+                record.environment_digest,
+                record.public_suite_digest,
+                record.archive_sha256,
+                record.tree_digest,
+            )
+            if value
+        }
+        if candidate_digests & record_digests:
+            return record
+    return None
 
 
 def lookup_pulled_package(
@@ -993,24 +1573,14 @@ def lookup_pulled_package(
     ledger_path: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> PulledPackageRecord | None:
-    """Return the most specific pulled-package ledger record covering ``target_path``."""
+    """Return the pulled-package ledger record matching ``target_path`` by exact path or digest."""
     active_env = os.environ if environ is None else environ
     ledger_file = _resolve_trust_ledger_path(ledger_path, active_env)
     records = _load_trust_ledger(ledger_file)
     if not records:
         return None
-
-    resolved_target = Path(target_path).expanduser().resolve()
-    best_match: PulledPackageRecord | None = None
-    best_depth = -1
-    for dest_key, record in records.items():
-        dest_path = Path(dest_key)
-        if resolved_target == dest_path or resolved_target.is_relative_to(dest_path):
-            depth = len(dest_path.parts)
-            if depth > best_depth:
-                best_depth = depth
-                best_match = record
-    return best_match
+    inspection = _inspect_target_for_trust(Path(target_path))
+    return _match_ledger_record(records, inspection)
 
 
 def add_trust_argument(parser: argparse.ArgumentParser) -> None:
@@ -1032,40 +1602,143 @@ def verify_execution_trust(
     ledger_path: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Validate ``--trust`` syntax and enforce the execution trust gate on pulled packages."""
-    if trust is not None:
-        if not _is_valid_digest(trust):
-            raise HubError(
-                f"invalid --trust digest {trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
-                "pass the exact package digest as '--trust sha256:<hex>' or omit '--trust'.",
-                exit_code=EXIT_BAD_INPUT,
-                code="invalid_trust_digest",
-            )
+    """Validate ``--trust`` against on-disk package bytes and enforce the execution trust gate."""
+    if trust is not None and not _is_valid_digest(trust):
+        raise HubError(
+            f"invalid --trust digest {trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
+            "pass the exact package digest as '--trust sha256:<hex>' or omit '--trust'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="invalid_trust_digest",
+        )
 
-    record = lookup_pulled_package(
-        target_path,
-        ledger_path=ledger_path,
-        environ=environ,
-    )
+    active_env = os.environ if environ is None else environ
+    ledger_file = _resolve_trust_ledger_path(ledger_path, active_env)
+    records = _load_trust_ledger(ledger_file)
+
+    if not records and trust is None:
+        return None
+
+    inspection = _inspect_target_for_trust(Path(target_path))
+    record = _match_ledger_record(records, inspection)
+
     if record is None:
+        if trust is None:
+            return None
+        if not inspection.exists:
+            raise HubError(
+                f"package path not found: {target_path}",
+                "verify the package path and try again.",
+                exit_code=EXIT_BAD_INPUT,
+                code="package_not_found",
+            )
+        if inspection.tamper_error:
+            raise HubError(
+                f"cannot verify --trust {trust} for {target_path}: {inspection.tamper_error}",
+                "repair or re-pull the package and re-run with its verified digest.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
+        actual_digest = inspection.package_digest or inspection.archive_sha256
+        if not actual_digest or not secrets.compare_digest(trust, actual_digest):
+            raise HubError(
+                f"--trust digest {trust} does not match on-disk package at {target_path} "
+                f"(computed {actual_digest or 'none'}).",
+                f"inspect the package and re-run with '--trust {actual_digest}'."
+                if actual_digest
+                else "pass a valid package directory, sealed release pair, or packed archive.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
         return trust
 
-    if trust is not None:
-        if secrets.compare_digest(trust, record.package_digest):
-            return trust
+    # Matched a pulled-package record: verify on-disk integrity before trusting or prompting.
+    if inspection.tamper_error:
         raise HubError(
-            f"--trust digest {trust} does not match pulled package {record.ref} "
-            f"(expected {record.package_digest}).",
-            f"inspect the pulled package and re-run with '--trust {record.package_digest}'.",
+            f"pulled package {record.ref} failed on-disk integrity verification: {inspection.tamper_error}",
+            f"the pulled package may have been modified on disk; re-pull {record.ref} cleanly.",
+            exit_code=EXIT_BAD_INPUT,
+            code="trust_digest_mismatch",
+        )
+    if record.locked and not inspection.has_lockfile:
+        raise HubError(
+            f"pulled package {record.ref} is missing required {LOCK_FILENAME}.",
+            f"re-pull {record.ref} cleanly instead of executing a modified copy.",
+            exit_code=EXIT_BAD_INPUT,
+            code="trust_digest_mismatch",
+        )
+    if inspection.package_digest:
+        if not secrets.compare_digest(inspection.package_digest, record.package_digest):
+            raise HubError(
+                f"on-disk digest of pulled package {record.ref} ({inspection.package_digest}) "
+                f"does not match recorded digest {record.package_digest}.",
+                f"the pulled package was modified on disk; re-pull {record.ref} cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
+    elif record.tree_digest:
+        actual_tree = inspection.tree_digest or _compute_directory_tree_digest(
+            inspection.resolved_path
+        )
+        if not secrets.compare_digest(actual_tree, record.tree_digest):
+            raise HubError(
+                f"pulled package {record.ref} was modified on disk after pull.",
+                f"re-pull {record.ref} cleanly before executing.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
+    else:
+        raise HubError(
+            f"could not verify on-disk integrity of pulled package {record.ref}.",
+            f"re-pull {record.ref} cleanly before executing.",
             exit_code=EXIT_BAD_INPUT,
             code="trust_digest_mismatch",
         )
 
-    is_interactive = sys.stdin.isatty() if interactive is None else interactive
+    if (
+        record.environment_digest
+        and inspection.environment_digest
+        and not secrets.compare_digest(inspection.environment_digest, record.environment_digest)
+    ):
+        raise HubError(
+            f"on-disk environment digest of pulled package {record.ref} does not match recorded digest.",
+            f"re-pull {record.ref} cleanly before executing.",
+            exit_code=EXIT_BAD_INPUT,
+            code="trust_digest_mismatch",
+        )
+    if (
+        record.public_suite_digest
+        and inspection.public_suite_digest
+        and not secrets.compare_digest(inspection.public_suite_digest, record.public_suite_digest)
+    ):
+        raise HubError(
+            f"on-disk public suite digest of pulled package {record.ref} does not match recorded digest.",
+            f"re-pull {record.ref} cleanly before executing.",
+            exit_code=EXIT_BAD_INPUT,
+            code="trust_digest_mismatch",
+        )
+
+    verified_digest = inspection.package_digest or record.package_digest
+    if trust is not None:
+        if secrets.compare_digest(trust, verified_digest):
+            return trust
+        raise HubError(
+            f"--trust digest {trust} does not match pulled package {record.ref} "
+            f"(expected {verified_digest}).",
+            f"inspect the pulled package and re-run with '--trust {verified_digest}'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="trust_digest_mismatch",
+        )
+
+    ci_active = _is_ci_env(active_env)
+    is_interactive = (
+        (not ci_active) and sys.stdin.isatty()
+        if interactive is None
+        else (bool(interactive) and not ci_active)
+    )
     if not is_interactive:
         raise HubError(
             f"refusing to run pulled package {record.ref} without --trust in non-interactive mode.",
-            f"inspect the pulled package and re-run with '--trust {record.package_digest}'.",
+            f"inspect the pulled package and re-run with '--trust {verified_digest}'.",
             exit_code=EXIT_BAD_INPUT,
             code="trust_required",
         )
@@ -1082,11 +1755,11 @@ def verify_execution_trust(
     if answer not in {"y", "yes"}:
         raise HubError(
             f"execution of pulled package {record.ref} cancelled.",
-            f"inspect the pulled package and re-run with '--trust {record.package_digest}' or answer 'y'.",
+            f"inspect the pulled package and re-run with '--trust {verified_digest}' or answer 'y'.",
             exit_code=EXIT_BAD_INPUT,
             code="trust_declined",
         )
-    return record.package_digest
+    return verified_digest
 
 
 # ---------------------------------------------------------------------------
@@ -2066,6 +2739,56 @@ def _archive_has_package_lock(
     return False
 
 
+def _read_verified_package(
+    archive_path: Path,
+    *,
+    expected_digest: str | None = None,
+    expected_archive_sha256: str | None = None,
+    max_unpacked_bytes: int | None = None,
+    max_archive_bytes: int = MAX_UPLOAD_ARCHIVE_BYTES,
+    exit_code: int = EXIT_REJECTED,
+    invalid_code: str = "package_integrity_error",
+) -> Any:
+    try:
+        return read_package(
+            archive_path,
+            expected_digest=expected_digest,
+            expected_archive_sha256=expected_archive_sha256,
+            max_unpacked_bytes=max_unpacked_bytes,
+            max_archive_bytes=max_archive_bytes,
+        )
+    except PackageSizeError as exc:
+        raise HubError(
+            str(exc),
+            "reduce or verify package size below limits and try again.",
+            exit_code=exit_code,
+            code="package_too_large",
+        ) from exc
+    except SecretFileError as exc:
+        raise HubError(
+            str(exc),
+            "refusing package archive containing secret material.",
+            exit_code=exit_code,
+            code="package_contains_secret",
+        ) from exc
+    except PackageIntegrityError as exc:
+        if exit_code == EXIT_REJECTED:
+            raise _map_package_integrity_error(exc) from exc
+        raise HubError(
+            str(exc),
+            "fix package integrity issues and re-pack before pushing.",
+            exit_code=exit_code,
+            code=invalid_code,
+        ) from exc
+    except PackageError as exc:
+        raise HubError(
+            f"package archive verification failed: {exc}",
+            "re-pack, re-pull, or verify the published version.",
+            exit_code=exit_code,
+            code=invalid_code,
+        ) from exc
+
+
 def _materialize_input_source(
     source_path: Path,
     scratch: Path,
@@ -2102,22 +2825,12 @@ def _materialize_input_source(
         )
 
     if _archive_has_package_lock(source_path, max_archive_bytes=max_archive_bytes):
-        try:
-            loaded = read_package(source_path, max_archive_bytes=max_archive_bytes)
-        except PackageSizeError as exc:
-            raise HubError(
-                str(exc),
-                "reduce package size below limits and try again.",
-                exit_code=EXIT_BAD_INPUT,
-                code="package_too_large",
-            ) from exc
-        except (PackageIntegrityError, PackageError, SecretFileError) as exc:
-            raise HubError(
-                str(exc),
-                "fix package integrity issues and re-pack before pushing.",
-                exit_code=EXIT_BAD_INPUT,
-                code="package_invalid",
-            ) from exc
+        loaded = _read_verified_package(
+            source_path,
+            max_archive_bytes=max_archive_bytes,
+            exit_code=EXIT_BAD_INPUT,
+            invalid_code="package_invalid",
+        )
         unpacked_dir = scratch / "packed_input"
         unpacked_dir.mkdir(parents=True, exist_ok=True)
         for rel_path, content in loaded.files.items():
@@ -2821,60 +3534,23 @@ def push_package(
             code="invalid_trust_digest",
         )
 
+    trust_kwargs: dict[str, Any] = {
+        "interactive": interactive,
+        "prompt_fn": prompt_fn,
+        "ledger_path": ledger_path,
+        "environ": active_env,
+    }
     if base_path is None:
-        verify_execution_trust(
-            source_path,
-            trust=trust,
-            interactive=interactive,
-            prompt_fn=prompt_fn,
-            ledger_path=ledger_path,
-            environ=active_env,
-        )
+        verify_execution_trust(source_path, trust=trust, **trust_kwargs)
     else:
-        source_pulled = lookup_pulled_package(
-            source_path,
-            ledger_path=ledger_path,
-            environ=active_env,
-        )
-        base_pulled = lookup_pulled_package(
-            base_path,
-            ledger_path=ledger_path,
-            environ=active_env,
-        )
+        source_pulled = lookup_pulled_package(source_path, ledger_path=ledger_path, environ=active_env)
+        base_pulled = lookup_pulled_package(base_path, ledger_path=ledger_path, environ=active_env)
         if source_pulled is None and base_pulled is not None:
-            verify_execution_trust(
-                source_path,
-                trust=None,
-                interactive=interactive,
-                prompt_fn=prompt_fn,
-                ledger_path=ledger_path,
-                environ=active_env,
-            )
-            verify_execution_trust(
-                base_path,
-                trust=trust,
-                interactive=interactive,
-                prompt_fn=prompt_fn,
-                ledger_path=ledger_path,
-                environ=active_env,
-            )
+            verify_execution_trust(source_path, trust=None, **trust_kwargs)
+            verify_execution_trust(base_path, trust=trust, **trust_kwargs)
         else:
-            verify_execution_trust(
-                source_path,
-                trust=trust,
-                interactive=interactive,
-                prompt_fn=prompt_fn,
-                ledger_path=ledger_path,
-                environ=active_env,
-            )
-            verify_execution_trust(
-                base_path,
-                trust=None,
-                interactive=interactive,
-                prompt_fn=prompt_fn,
-                ledger_path=ledger_path,
-                environ=active_env,
-            )
+            verify_execution_trust(source_path, trust=trust, **trust_kwargs)
+            verify_execution_trust(base_path, trust=None, **trust_kwargs)
 
     with tempfile.TemporaryDirectory(prefix="alk-env-push-") as push_tmp:
         scratch = Path(push_tmp)
@@ -3122,7 +3798,11 @@ def _sanitize_url_for_error(raw_url: str) -> str:
         parts = urlsplit(raw_url)
     except ValueError:
         return "<invalid-url>"
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def _validate_download_url(raw_url: Any, *, label: str) -> str:
@@ -3170,23 +3850,37 @@ def _validate_digest_field(
     return raw_value
 
 
-def _validate_destination_ready(destination: Path, *, overwrite: bool) -> None:
-    if not destination.exists():
-        return
-    if destination.is_symlink() or not destination.is_dir():
+def _resolve_non_symlink_destination(destination: Path) -> Path:
+    expanded = destination.expanduser()
+    if expanded.is_symlink():
+        raise HubError(
+            f"pull destination is a symlink: {destination}.",
+            "choose a non-symlink directory path and re-run 'alk env pull'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="destination_invalid",
+        )
+    return expanded.resolve()
+
+
+def _validate_destination_ready(destination: Path, *, overwrite: bool) -> Path:
+    resolved = _resolve_non_symlink_destination(destination)
+    if not resolved.exists():
+        return resolved
+    if not resolved.is_dir():
         raise HubError(
             f"pull destination exists and is not a directory: {destination}.",
             "choose a new directory path and re-run 'alk env pull'.",
             exit_code=EXIT_BAD_INPUT,
             code="destination_invalid",
         )
-    if any(destination.iterdir()) and not overwrite:
+    if any(resolved.iterdir()) and not overwrite:
         raise HubError(
             f"pull destination directory is not empty: {destination}.",
             "choose a new directory or pass '--overwrite' to replace it.",
             exit_code=EXIT_BAD_INPUT,
             code="destination_not_empty",
         )
+    return resolved
 
 
 def _download_signed_archive(
@@ -3277,26 +3971,6 @@ def _download_signed_archive(
     return actual_sha256
 
 
-def _safe_read_tar_gz_entries(
-    archive_path: Path,
-    *,
-    max_archive_bytes: int,
-    max_unpacked_bytes: int,
-    max_members: int = MAX_ARCHIVE_MEMBERS,
-    label: str = "archive",
-) -> dict[str, bytes]:
-    return _read_tar_entries(
-        archive_path,
-        max_archive_bytes=max_archive_bytes,
-        max_unpacked_bytes=max_unpacked_bytes,
-        max_members=max_members,
-        label=label,
-        require_gzip=True,
-        exit_code=EXIT_REJECTED,
-        invalid_code="package_integrity_error",
-    )
-
-
 def _write_entries_to_directory(entries: Mapping[str, bytes], target_dir: Path) -> None:
     resolved_root = target_dir.resolve()
     resolved_root.mkdir(parents=True, exist_ok=True)
@@ -3320,8 +3994,7 @@ def _commit_entries_atomically(
     *,
     overwrite: bool,
 ) -> tuple[str, ...]:
-    resolved_dest = destination.expanduser().resolve()
-    _validate_destination_ready(resolved_dest, overwrite=overwrite)
+    resolved_dest = _validate_destination_ready(destination, overwrite=overwrite)
     resolved_dest.parent.mkdir(parents=True, exist_ok=True)
 
     sibling_staging = Path(
@@ -3354,6 +4027,150 @@ def _commit_entries_atomically(
             shutil.rmtree(backup_dir, ignore_errors=True)
 
     return tuple(sorted(entries))
+
+
+def _record_installed_environment(
+    install_root: Path,
+    *,
+    resolved_ref: EnvRef,
+    install_path: Path,
+    archive_sha256: str,
+    file_count: int,
+    visibility: str | None = None,
+) -> dict[str, Any]:
+    resolved_root = install_root.expanduser().resolve()
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    index_path = resolved_root / "installed.json"
+    install_record: dict[str, Any] = {
+        "ref": f"{resolved_ref.handle}/{resolved_ref.name}@{resolved_ref.version}",
+        "owner": resolved_ref.handle,
+        "name": resolved_ref.name,
+        "version": resolved_ref.version,
+        "visibility": visibility,
+        "sha256": archive_sha256.removeprefix("sha256:"),
+        "install_path": str(install_path),
+        "file_count": file_count,
+        "installed_at": release_registry._now_iso(),
+    }
+
+    with _file_lock(resolved_root / ".installed.lock", exclusive=True):
+        lock_data: dict[str, Any] = {"version": 1, "installs": {}}
+        if index_path.exists() and not index_path.is_symlink():
+            try:
+                loaded = json.loads(index_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    lock_data = dict(loaded)
+            except (OSError, json.JSONDecodeError):
+                pass
+        installs = dict(lock_data.get("installs") or {})
+        installs[install_record["ref"]] = install_record
+        _write_json_atomic(
+            index_path,
+            {"version": 1, "installs": installs},
+            prefix=".installed-",
+        )
+    return install_record
+
+
+def _extract_license_data_spdx(raw_data: Any) -> tuple[str, ...]:
+    if not isinstance(raw_data, Sequence) or isinstance(raw_data, (str, bytes)):
+        return ()
+    out: list[str] = []
+    for item in raw_data:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+        elif isinstance(item, Mapping):
+            spdx = item.get("spdx")
+            if isinstance(spdx, str) and spdx.strip():
+                out.append(spdx.strip())
+    return tuple(dict.fromkeys(out))
+
+
+def _read_manifest_notice_text(package_root: Path | None, notice_field: str | None) -> str:
+    if not notice_field or not notice_field.strip():
+        return ""
+    cleaned = notice_field.strip()
+    if (
+        package_root is not None
+        and not cleaned.startswith("/")
+        and "\\" not in cleaned
+        and ".." not in PurePosixPath(cleaned).parts
+    ):
+        candidate = package_root / cleaned
+        if candidate.is_file() and not candidate.is_symlink():
+            try:
+                return candidate.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return cleaned
+    return cleaned
+
+
+def _extract_pull_licenses(
+    *,
+    manifest: EnvPackageManifest | None,
+    manifest_root: Path | None,
+    release_metadata: Mapping[str, Any] | None = None,
+    hub_body: Mapping[str, Any] | None = None,
+) -> tuple[str, tuple[str, ...], str]:
+    """Extract package licence, data licences, and notice without fabricating defaults."""
+    license_package = ""
+    license_data: tuple[str, ...] = ()
+    license_notice = ""
+
+    if manifest is not None:
+        license_package = manifest.license.package
+        license_data = tuple(entry.spdx for entry in manifest.license.data)
+        license_notice = _read_manifest_notice_text(manifest_root, manifest.license.notice)
+
+    if isinstance(release_metadata, Mapping):
+        if not license_package:
+            raw_pkg = (
+                release_metadata.get("license_spdx")
+                or release_metadata.get("license_package")
+                or release_metadata.get("license")
+            )
+            if isinstance(raw_pkg, str) and raw_pkg.strip():
+                license_package = raw_pkg.strip()
+        if not license_data:
+            license_data = _extract_license_data_spdx(
+                release_metadata.get("data_licenses")
+                or release_metadata.get("license_data")
+            )
+        if not license_notice:
+            raw_notice = release_metadata.get("license_notice")
+            if isinstance(raw_notice, str) and raw_notice.strip():
+                license_notice = raw_notice
+
+    if isinstance(hub_body, Mapping):
+        body_lic = hub_body.get("license")
+        if not license_package:
+            raw_pkg = (
+                hub_body.get("license_package")
+                or hub_body.get("license_spdx")
+                or (
+                    body_lic.get("package") or body_lic.get("spdx")
+                    if isinstance(body_lic, Mapping)
+                    else body_lic
+                    if isinstance(body_lic, str)
+                    else ""
+                )
+            )
+            if isinstance(raw_pkg, str) and raw_pkg.strip():
+                license_package = raw_pkg.strip()
+        if not license_data:
+            license_data = _extract_license_data_spdx(
+                hub_body.get("license_data")
+                or hub_body.get("data_licenses")
+                or (body_lic.get("data") if isinstance(body_lic, Mapping) else ())
+            )
+        if not license_notice:
+            raw_notice = hub_body.get("license_notice") or (
+                body_lic.get("notice") if isinstance(body_lic, Mapping) else ""
+            )
+            if isinstance(raw_notice, str) and raw_notice.strip():
+                license_notice = raw_notice
+
+    return license_package, license_data, license_notice
 
 
 def _load_manifest_if_present(package_dir: Path) -> EnvPackageManifest | None:
@@ -3483,13 +4300,9 @@ def _pull_from_hub(
     secret_plan = _auth_secret_plan(api_key, secret_key)
 
     if destination is not None:
-        _validate_destination_ready(destination.expanduser().resolve(), overwrite=overwrite)
+        _validate_destination_ready(destination, overwrite=overwrite)
 
-    headers = {
-        "X-Api-Key": api_key,
-        "X-Secret-Key": secret_key,
-        "Accept": "application/json",
-    }
+    headers = _platform_headers(api_key, secret_key, environ)
     pull_path = PULL_ENDPOINT_TEMPLATE.format(
         handle=parsed_ref.handle,
         name=parsed_ref.name,
@@ -3571,17 +4384,17 @@ def _pull_from_hub(
         )
 
     if destination is not None:
-        final_destination = destination.expanduser().resolve()
+        raw_destination = destination
     elif install_dir is not None:
-        final_destination = (
+        raw_destination = (
             install_dir.expanduser().resolve()
             / resolved_ref.handle
             / resolved_ref.name
             / resolved_ref.version
         )
     else:
-        final_destination = (Path.cwd() / resolved_ref.name).resolve()
-    _validate_destination_ready(final_destination, overwrite=overwrite)
+        raw_destination = Path.cwd() / resolved_ref.name
+    final_destination = _validate_destination_ready(raw_destination, overwrite=overwrite)
 
     downloads = body.get("downloads")
     if not isinstance(downloads, Mapping) or not downloads:
@@ -3617,6 +4430,10 @@ def _pull_from_hub(
         print(f"warning: {warning_text}", file=sys.stderr)
 
     package_download = downloads.get("package")
+    release_metadata: Mapping[str, Any] | None = None
+    manifest_root: Path | None = None
+    is_locked_package = False
+
     with tempfile.TemporaryDirectory(prefix="alk-env-pull-") as pull_tmp:
         scratch = Path(pull_tmp)
         manifest_obj: EnvPackageManifest | None = None
@@ -3662,37 +4479,29 @@ def _pull_from_hub(
                 label="package",
             )
 
-            try:
-                loaded = read_package(
-                    tmp_archive,
-                    expected_digest=expected_package_digest,
-                    expected_archive_sha256=verified_archive_sha,
-                    max_unpacked_bytes=max_unpacked_bytes,
-                    max_archive_bytes=max_archive_bytes,
-                )
-            except PackageSizeError as exc:
-                raise HubError(
-                    str(exc),
-                    "refuse oversized archives and verify the package on the Hub.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_too_large",
-                ) from exc
-            except SecretFileError as exc:
-                raise HubError(
-                    str(exc),
-                    "refusing package archive containing secret material.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_contains_secret",
-                ) from exc
-            except PackageIntegrityError as exc:
-                raise _map_package_integrity_error(exc) from exc
-            except PackageError as exc:
-                raise HubError(
-                    f"pulled package verification failed: {exc}",
-                    "re-run 'alk env pull' or verify the published version on the Hub.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_integrity_error",
-                ) from exc
+            # Streaming tar validation guards against gzip/tar bombs before read_package.
+            _read_tar_entries(
+                tmp_archive,
+                max_archive_bytes=max_archive_bytes,
+                max_unpacked_bytes=(
+                    max_unpacked_bytes
+                    if max_unpacked_bytes is not None
+                    else MAX_UPLOAD_ARCHIVE_BYTES
+                ),
+                label="package",
+                require_gzip=True,
+                exit_code=EXIT_REJECTED,
+                invalid_code="package_integrity_error",
+            )
+
+            loaded = _read_verified_package(
+                tmp_archive,
+                expected_digest=expected_package_digest,
+                expected_archive_sha256=verified_archive_sha,
+                max_unpacked_bytes=max_unpacked_bytes,
+                max_archive_bytes=max_archive_bytes,
+                exit_code=EXIT_REJECTED,
+            )
 
             if (
                 loaded.manifest.handle != resolved_ref.handle
@@ -3711,11 +4520,13 @@ def _pull_from_hub(
             unpacked_entries[LOCK_FILENAME] = serialize_lock(loaded.lock)
             files_unpacked = _commit_entries_atomically(
                 unpacked_entries,
-                final_destination,
+                raw_destination,
                 overwrite=overwrite,
             )
             verified_package_digest = loaded.package_digest
             manifest_obj = loaded.manifest
+            manifest_root = final_destination
+            is_locked_package = True
         else:
             env_download = downloads.get("environment")
             pub_suite_download = downloads.get("public_suite")
@@ -3754,6 +4565,13 @@ def _pull_from_hub(
                     code="package_digest_mismatch",
                 )
             expected_env_digest = environment_digest or slot_env_digest
+            if not expected_env_digest:
+                raise HubError(
+                    "hub pull response is missing required environment_digest.",
+                    "verify server compatibility and try again.",
+                    exit_code=EXIT_REJECTED,
+                    code="invalid_response",
+                )
 
             slot_pub_digest = _validate_digest_field(
                 pub_suite_download.get("digest"),
@@ -3768,6 +4586,13 @@ def _pull_from_hub(
                     code="package_digest_mismatch",
                 )
             expected_pub_digest = public_suite_digest or slot_pub_digest
+            if not expected_pub_digest:
+                raise HubError(
+                    "hub pull response is missing required public_suite_digest.",
+                    "verify server compatibility and try again.",
+                    exit_code=EXIT_REJECTED,
+                    code="invalid_response",
+                )
 
             env_archive_path = scratch / "environment.tar.gz"
             pub_archive_path = scratch / "public_suite.tar.gz"
@@ -3786,23 +4611,43 @@ def _pull_from_hub(
                 label="public_suite",
             )
 
+            top_archive_sha = _validate_digest_field(
+                body.get("archive_sha256"),
+                label="archive_sha256",
+                required=False,
+            )
+            if top_archive_sha and not secrets.compare_digest(top_archive_sha, verified_env_sha):
+                raise HubError(
+                    "hub pull response archive_sha256 does not match verified environment archive.",
+                    "refusing inconsistent archive digest metadata; try pulling again.",
+                    exit_code=EXIT_REJECTED,
+                    code="archive_sha256_mismatch",
+                )
+            verified_archive_sha = verified_env_sha
+
             unpacked_budget = (
                 max_unpacked_bytes
                 if max_unpacked_bytes is not None
                 else MAX_UPLOAD_ARCHIVE_BYTES
             )
-            env_entries = _safe_read_tar_gz_entries(
+            env_entries = _read_tar_entries(
                 env_archive_path,
                 max_archive_bytes=max_archive_bytes,
                 max_unpacked_bytes=unpacked_budget,
                 label="environment",
+                require_gzip=True,
+                exit_code=EXIT_REJECTED,
+                invalid_code="package_integrity_error",
             )
             env_bytes_used = sum(len(content) for content in env_entries.values())
-            pub_entries = _safe_read_tar_gz_entries(
+            pub_entries = _read_tar_entries(
                 pub_archive_path,
                 max_archive_bytes=max_archive_bytes,
                 max_unpacked_bytes=max(0, unpacked_budget - env_bytes_used),
                 label="public_suite",
+                require_gzip=True,
+                exit_code=EXIT_REJECTED,
+                invalid_code="package_integrity_error",
             )
 
             verify_root = scratch / "verify_release_pair"
@@ -3811,68 +4656,135 @@ def _pull_from_hub(
             _write_entries_to_directory(env_entries, verify_env_dir)
             _write_entries_to_directory(pub_entries, verify_suite_dir)
 
-            actual_env_digest = expected_env_digest
-            if (verify_env_dir / ENVIRONMENT_MANIFEST).is_file():
-                try:
-                    loaded_env = load_environment_release(verify_env_dir)
-                except ReleaseError as exc:
-                    raise HubError(
-                        f"pulled environment release verification failed: {exc}",
-                        "re-run 'alk env pull' or verify the published version on the Hub.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_digest_mismatch",
-                    ) from exc
-                if expected_env_digest and loaded_env.digest != expected_env_digest:
-                    raise HubError(
-                        f"environment_digest mismatch: expected {expected_env_digest}, "
-                        f"got {loaded_env.digest}.",
-                        "refusing corrupted or substituted environment release.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_digest_mismatch",
-                    )
-                actual_env_digest = loaded_env.digest
+            verified_env = _verify_sealed_release_dir(
+                verify_env_dir,
+                ENVIRONMENT_MANIFEST,
+                expected_schema=ENVIRONMENT_RELEASE_SCHEMA,
+                is_suite=False,
+                exit_code=EXIT_REJECTED,
+            )
+            if not secrets.compare_digest(verified_env.digest, expected_env_digest):
+                raise HubError(
+                    f"environment_digest mismatch: expected {expected_env_digest}, "
+                    f"got {verified_env.digest}.",
+                    "refusing corrupted or substituted environment release.",
+                    exit_code=EXIT_REJECTED,
+                    code="package_digest_mismatch",
+                )
 
-            actual_pub_digest = expected_pub_digest
-            if (verify_suite_dir / SUITE_MANIFEST).is_file():
-                try:
-                    loaded_suite = load_suite_release(verify_suite_dir)
-                except ReleaseError as exc:
-                    raise HubError(
-                        f"pulled public_suite release verification failed: {exc}",
-                        "re-run 'alk env pull' or verify the published version on the Hub.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_digest_mismatch",
-                    ) from exc
-                if expected_pub_digest and loaded_suite.digest != expected_pub_digest:
-                    raise HubError(
-                        f"public_suite_digest mismatch: expected {expected_pub_digest}, "
-                        f"got {loaded_suite.digest}.",
-                        "refusing corrupted or substituted public suite release.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_digest_mismatch",
-                    )
-                actual_pub_digest = loaded_suite.digest
+            verified_pub = _verify_sealed_release_dir(
+                verify_suite_dir,
+                SUITE_MANIFEST,
+                expected_schema=SUITE_RELEASE_SCHEMA,
+                is_suite=True,
+                exit_code=EXIT_REJECTED,
+            )
+            if not secrets.compare_digest(verified_pub.digest, expected_pub_digest):
+                raise HubError(
+                    f"public_suite_digest mismatch: expected {expected_pub_digest}, "
+                    f"got {verified_pub.digest}.",
+                    "refusing corrupted or substituted public suite release.",
+                    exit_code=EXIT_REJECTED,
+                    code="package_digest_mismatch",
+                )
+            if not secrets.compare_digest(verified_pub.environment_ref_digest, verified_env.digest):
+                raise HubError(
+                    "public_suite release targets a different environment digest than downloaded.",
+                    "refusing mismatched environment and public_suite pair.",
+                    exit_code=EXIT_REJECTED,
+                    code="package_digest_mismatch",
+                )
 
-            environment_digest = actual_env_digest
-            public_suite_digest = actual_pub_digest
+            environment_digest = verified_env.digest
+            public_suite_digest = verified_pub.digest
+            env_meta = verified_env.raw_manifest.get("metadata")
+            release_metadata = env_meta if isinstance(env_meta, Mapping) else None
 
+            if isinstance(release_metadata, Mapping):
+                meta_pkg_name = release_metadata.get("package_name")
+                if isinstance(meta_pkg_name, str) and meta_pkg_name.strip():
+                    if meta_pkg_name.strip() != resolved_ref.unversioned:
+                        raise HubError(
+                            f"environment manifest package_name {meta_pkg_name!r} does not match "
+                            f"{resolved_ref.unversioned!r}.",
+                            "refusing substituted environment release.",
+                            exit_code=EXIT_REJECTED,
+                            code="ref_mismatch",
+                        )
+                meta_pkg_version = release_metadata.get("package_version")
+                if isinstance(meta_pkg_version, str) and meta_pkg_version.strip():
+                    if meta_pkg_version.strip() != resolved_ref.version:
+                        raise HubError(
+                            f"environment manifest package_version {meta_pkg_version!r} does not match "
+                            f"{resolved_ref.version!r}.",
+                            "refusing substituted environment release.",
+                            exit_code=EXIT_REJECTED,
+                            code="version_mismatch",
+                        )
+
+            manifest_pkg_digest = _extract_manifest_package_digest(
+                verified_env.raw_manifest,
+                verified_pub.raw_manifest,
+                exit_code=EXIT_REJECTED,
+            )
             response_pkg_digest = _validate_digest_field(
                 body.get("package_digest"),
                 label="package_digest",
                 required=False,
             )
-            verified_package_digest = response_pkg_digest or _benchmark_release_digest(
-                {
-                    "ref": resolved_ref.canonical,
-                    "environment_digest": environment_digest,
-                    "public_suite_digest": public_suite_digest,
-                }
-            )
-            verified_archive_sha = _validate_digest_field(
-                body.get("archive_sha256"),
-                label="archive_sha256",
-                required=False,
-            ) or verified_env_sha
+            if response_pkg_digest:
+                if not manifest_pkg_digest or not secrets.compare_digest(
+                    response_pkg_digest, manifest_pkg_digest
+                ):
+                    raise HubError(
+                        "hub pull response package_digest does not match verified release manifest metadata.",
+                        "refusing forged or inconsistent package_digest metadata.",
+                        exit_code=EXIT_REJECTED,
+                        code="package_digest_mismatch",
+                    )
+                verified_package_digest = manifest_pkg_digest
+            elif manifest_pkg_digest:
+                verified_package_digest = manifest_pkg_digest
+            else:
+                verified_package_digest = _benchmark_release_digest(
+                    {
+                        "environment_digest": environment_digest,
+                        "public_suite_digest": public_suite_digest,
+                    }
+                )
+
+            embedded_pkg_dir = verify_env_dir / "world" / "package"
+            embedded_manifest_path = embedded_pkg_dir / MANIFEST_FILENAME
+            if embedded_manifest_path.exists() or embedded_manifest_path.is_symlink():
+                if embedded_manifest_path.is_symlink() or not embedded_manifest_path.is_file():
+                    raise HubError(
+                        f"embedded {MANIFEST_FILENAME} is not a regular file.",
+                        "refusing corrupted environment release.",
+                        exit_code=EXIT_REJECTED,
+                        code="package_integrity_error",
+                    )
+                try:
+                    embedded_manifest = load_manifest(embedded_manifest_path)
+                except (ManifestError, ValidationError, OSError) as exc:
+                    raise HubError(
+                        f"invalid embedded {MANIFEST_FILENAME}: {exc}",
+                        "refusing corrupted environment release.",
+                        exit_code=EXIT_REJECTED,
+                        code="package_integrity_error",
+                    ) from exc
+                if (
+                    embedded_manifest.handle != resolved_ref.handle
+                    or embedded_manifest.package_name != resolved_ref.name
+                    or embedded_manifest.version != resolved_ref.version
+                ):
+                    raise HubError(
+                        f"embedded package manifest declares {embedded_manifest.ref.canonical!r}, "
+                        f"expected {resolved_ref.canonical!r}.",
+                        "refusing substituted environment release.",
+                        exit_code=EXIT_REJECTED,
+                        code="ref_mismatch",
+                    )
+                manifest_obj = embedded_manifest
 
             combined_entries: dict[str, bytes] = {}
             for rel_path, content in env_entries.items():
@@ -3882,26 +4794,50 @@ def _pull_from_hub(
 
             files_unpacked = _commit_entries_atomically(
                 combined_entries,
-                final_destination,
+                raw_destination,
                 overwrite=overwrite,
             )
-            manifest_obj = _load_manifest_if_present(final_destination)
+            if manifest_obj is not None:
+                manifest_root = final_destination / "environment" / "world" / "package"
+            else:
+                manifest_obj = _load_manifest_if_present(final_destination)
+                if manifest_obj is not None:
+                    manifest_root = final_destination
 
-    record = PulledPackageRecord(
+    license_package, license_data, license_notice = _extract_pull_licenses(
+        manifest=manifest_obj,
+        manifest_root=manifest_root,
+        release_metadata=release_metadata,
+        hub_body=body,
+    )
+
+    install_record: dict[str, Any] | None = None
+    if install_dir is not None:
+        install_record = _record_installed_environment(
+            install_dir,
+            resolved_ref=resolved_ref,
+            install_path=final_destination,
+            archive_sha256=verified_archive_sha,
+            file_count=len(files_unpacked),
+            visibility=str(body.get("visibility") or "private"),
+        )
+
+    record_pulled_package(
+        final_destination,
         ref=resolved_ref.canonical,
         handle=resolved_ref.handle,
         name=resolved_ref.name,
         version=resolved_ref.version,
         package_digest=verified_package_digest,
         archive_sha256=verified_archive_sha,
-        destination=str(final_destination),
         source=PullSource.HUB,
-        pulled_at=release_registry._now_iso(),
         environment_digest=environment_digest,
-        suite_digest=suite_digest,
         public_suite_digest=public_suite_digest,
+        suite_digest=suite_digest,
+        locked=is_locked_package,
+        ledger_path=ledger_path,
+        environ=environ,
     )
-    _record_pulled_package(record, ledger_path=ledger_path, environ=environ)
 
     return PullResult(
         status="pulled",
@@ -3918,51 +4854,14 @@ def _pull_from_hub(
         environment_digest=environment_digest,
         suite_digest=suite_digest,
         public_suite_digest=public_suite_digest,
+        license_package=license_package,
+        license_data=license_data,
+        license_notice=license_notice,
         warnings=tuple(warnings),
         yanked=yanked,
         yanked_reason=yanked_reason,
+        install_record=install_record,
     )
-
-
-def _install_registry_version(
-    spec: str,
-    *,
-    registry_dir: Path,
-    install_root: Path,
-    viewer_owner: str | None,
-    org: str | None,
-    team: str | None,
-) -> dict[str, Any]:
-    try:
-        return release_registry.install_environment_version(
-            spec,
-            registry_dir=registry_dir,
-            install_root=install_root,
-            viewer_owner=viewer_owner,
-            viewer_org=org,
-            viewer_team=team,
-        )
-    except FileNotFoundError as exc:
-        raise HubError(
-            str(exc),
-            f"run 'alk env list --registry {registry_dir}' to view available releases.",
-            exit_code=EXIT_REJECTED,
-            code="not_found",
-        ) from exc
-    except PermissionError as exc:
-        raise HubError(
-            str(exc),
-            "pass matching '--viewer-owner', '--org', or '--team' options.",
-            exit_code=EXIT_REJECTED,
-            code="access_denied",
-        ) from exc
-    except (ValueError, OSError) as exc:
-        raise HubError(
-            f"folder-registry install failed: {exc}",
-            "verify registry archive integrity and try again.",
-            exit_code=EXIT_REJECTED,
-            code="archive_sha256_mismatch",
-        ) from exc
 
 
 def _pull_from_registry(
@@ -4027,6 +4926,13 @@ def _pull_from_registry(
     )
     manifest_path = version_dir / "manifest.json"
     archive_path = version_dir / "release.tar.gz"
+    if manifest_path.is_symlink() or archive_path.is_symlink():
+        raise HubError(
+            f"refusing symlink in registry release {resolved_ref.canonical}.",
+            "registry manifest.json and release.tar.gz must be regular files.",
+            exit_code=EXIT_REJECTED,
+            code="package_unsafe_path",
+        )
     if not manifest_path.is_file() or not archive_path.is_file():
         raise HubError(
             f"release {resolved_ref.canonical} not found in registry {resolved_registry}.",
@@ -4065,6 +4971,16 @@ def _pull_from_registry(
             code="access_denied",
         )
 
+    archive_size = archive_path.stat().st_size
+    if archive_size > max_archive_bytes:
+        raise HubError(
+            f"registry archive size ({_format_byte_size(archive_size)}) exceeds the "
+            f"{_format_byte_size(max_archive_bytes)} limit.",
+            "refuse oversized archives and verify the folder registry.",
+            exit_code=EXIT_REJECTED,
+            code="package_too_large",
+        )
+
     expected_sha_hex = str(reg_manifest.get("sha256") or "")
     actual_sha_hex = release_registry._sha256_file(archive_path)
     if not expected_sha_hex or not secrets.compare_digest(actual_sha_hex, expected_sha_hex):
@@ -4081,11 +4997,14 @@ def _pull_from_registry(
         if max_unpacked_bytes is not None
         else MAX_UPLOAD_ARCHIVE_BYTES
     )
-    verified_entries = _safe_read_tar_gz_entries(
+    verified_entries = _read_tar_entries(
         archive_path,
         max_archive_bytes=max_archive_bytes,
         max_unpacked_bytes=unpacked_budget,
         label=resolved_ref.canonical,
+        require_gzip=True,
+        exit_code=EXIT_REJECTED,
+        invalid_code="package_integrity_error",
     )
 
     metadata = reg_manifest.get("metadata")
@@ -4102,99 +5021,89 @@ def _pull_from_registry(
             code="package_digest_mismatch",
         )
 
-    lock_bytes = verified_entries.get(LOCK_FILENAME)
-    if lock_bytes is not None:
-        try:
-            lock_obj = parse_lock(json.loads(lock_bytes.decode("utf-8")))
-        except (UnicodeDecodeError, json.JSONDecodeError, PackageIntegrityError) as exc:
-            raise HubError(
-                f"invalid {LOCK_FILENAME} in registry release {resolved_ref.canonical}: {exc}",
-                "re-publish a clean release to the folder registry.",
-                exit_code=EXIT_REJECTED,
-                code="package_integrity_error",
-            ) from exc
-        if metadata_pkg_digest and lock_obj.digest != metadata_pkg_digest:
-            raise HubError(
-                f"package_digest mismatch in registry release {resolved_ref.canonical}: "
-                f"expected {metadata_pkg_digest}, got {lock_obj.digest}.",
-                "re-publish the release to the folder registry.",
-                exit_code=EXIT_REJECTED,
-                code="package_digest_mismatch",
-            )
-        verified_package_digest = lock_obj.digest
+    verified_archive_sha = f"sha256:{actual_sha_hex}"
+    is_locked_package = False
+    manifest_obj: EnvPackageManifest | None = None
+
+    if LOCK_FILENAME in verified_entries:
+        loaded = _read_verified_package(
+            archive_path,
+            expected_digest=metadata_pkg_digest or None,
+            expected_archive_sha256=verified_archive_sha,
+            max_unpacked_bytes=max_unpacked_bytes,
+            max_archive_bytes=max_archive_bytes,
+            exit_code=EXIT_REJECTED,
+        )
+        verified_package_digest = loaded.package_digest
+        manifest_obj = loaded.manifest
+        is_locked_package = True
     elif metadata_pkg_digest:
         verified_package_digest = metadata_pkg_digest
     else:
-        verified_package_digest = f"sha256:{actual_sha_hex}"
-
-    verified_archive_sha = f"sha256:{actual_sha_hex}"
+        verified_package_digest = verified_archive_sha
 
     if install_dir is not None:
-        resolved_install_root = install_dir.expanduser().resolve()
-        expected_dest = (
-            resolved_install_root
+        raw_destination = (
+            install_dir.expanduser().resolve()
             / resolved_ref.handle
             / resolved_ref.name
             / resolved_ref.version
         )
-        _validate_destination_ready(expected_dest, overwrite=overwrite)
-        if expected_dest.exists() and overwrite:
-            shutil.rmtree(expected_dest)
-        install_record = _install_registry_version(
-            resolved_ref.canonical,
-            registry_dir=resolved_registry,
-            install_root=resolved_install_root,
-            viewer_owner=viewer_owner,
-            org=org,
-            team=team,
-        )
-        final_destination = Path(install_record["install_path"]).resolve()
-        files_unpacked = tuple(sorted(verified_entries))
+    elif destination is not None:
+        raw_destination = destination
     else:
-        final_destination = (
-            destination.expanduser().resolve()
-            if destination is not None
-            else (Path.cwd() / resolved_ref.name).resolve()
-        )
-        _validate_destination_ready(final_destination, overwrite=overwrite)
-        with tempfile.TemporaryDirectory(prefix="alk-env-reg-pull-") as reg_tmp:
-            install_record = _install_registry_version(
-                resolved_ref.canonical,
-                registry_dir=resolved_registry,
-                install_root=Path(reg_tmp),
-                viewer_owner=viewer_owner,
-                org=org,
-                team=team,
-            )
-            installed_dir = Path(install_record["install_path"]).resolve()
-            extracted_map = {
-                path.relative_to(installed_dir).as_posix(): path.read_bytes()
-                for path in sorted(installed_dir.rglob("*"))
-                if path.is_file() and not path.is_symlink()
-            }
-            files_unpacked = _commit_entries_atomically(
-                extracted_map,
-                final_destination,
-                overwrite=overwrite,
-            )
-            install_record = {
-                **install_record,
-                "install_path": str(final_destination),
-            }
+        raw_destination = Path.cwd() / resolved_ref.name
 
-    manifest_obj = _load_manifest_if_present(final_destination)
-    record = PulledPackageRecord(
+    final_destination = _validate_destination_ready(raw_destination, overwrite=overwrite)
+    files_unpacked = _commit_entries_atomically(
+        verified_entries,
+        raw_destination,
+        overwrite=overwrite,
+    )
+
+    if install_dir is not None:
+        install_record = _record_installed_environment(
+            install_dir,
+            resolved_ref=resolved_ref,
+            install_path=final_destination,
+            archive_sha256=verified_archive_sha,
+            file_count=len(files_unpacked),
+            visibility=reg_manifest.get("visibility"),
+        )
+    else:
+        install_record = {
+            "ref": f"{resolved_ref.handle}/{resolved_ref.name}@{resolved_ref.version}",
+            "owner": resolved_ref.handle,
+            "name": resolved_ref.name,
+            "version": resolved_ref.version,
+            "visibility": reg_manifest.get("visibility"),
+            "sha256": actual_sha_hex,
+            "install_path": str(final_destination),
+            "file_count": len(files_unpacked),
+            "installed_at": release_registry._now_iso(),
+        }
+
+    if manifest_obj is None:
+        manifest_obj = _load_manifest_if_present(final_destination)
+    license_package, license_data, license_notice = _extract_pull_licenses(
+        manifest=manifest_obj,
+        manifest_root=final_destination if manifest_obj is not None else None,
+        release_metadata=metadata if isinstance(metadata, Mapping) else None,
+    )
+
+    record_pulled_package(
+        final_destination,
         ref=resolved_ref.canonical,
         handle=resolved_ref.handle,
         name=resolved_ref.name,
         version=resolved_ref.version,
         package_digest=verified_package_digest,
         archive_sha256=verified_archive_sha,
-        destination=str(final_destination),
         source=PullSource.REGISTRY,
-        pulled_at=release_registry._now_iso(),
+        locked=is_locked_package,
+        ledger_path=ledger_path,
+        environ=environ,
     )
-    _record_pulled_package(record, ledger_path=ledger_path, environ=environ)
 
     return PullResult(
         status="pulled",
@@ -4208,6 +5117,9 @@ def _pull_from_registry(
         destination=final_destination,
         files_unpacked=files_unpacked,
         manifest=manifest_obj,
+        license_package=license_package,
+        license_data=license_data,
+        license_notice=license_notice,
         install_record=install_record,
     )
 

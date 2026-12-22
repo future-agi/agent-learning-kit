@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
 import os
+import shutil
 import tarfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -17,29 +20,37 @@ import pytest
 from fi.alk import release_registry
 from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
 from fi.alk.cli import main as cli_main
+from fi.alk.envkit import cli as envkit_cli
 from fi.alk.envkit import hub as envkit_hub
 from fi.alk.envkit.certify import (
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
     EXIT_REJECTED,
+    certify_package,
 )
 from fi.alk.envkit.files import select
+from fi.alk.envkit.manifest import load_manifest
 from fi.alk.envkit.package import (
     LOCK_FILENAME,
+    build_lock,
     pack,
     verify_lock,
 )
 from fi.alk.envkit.views import public_suite
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
+    ENVIRONMENT_RELEASE_SCHEMA,
     POLICY,
     SCENARIOS,
     SPLITS,
     SUB_GOALS,
     SUITE_MANIFEST,
+    SUITE_RELEASE_SCHEMA,
     TOOLS,
     WORLD,
     WORLD_IMPLEMENTATION,
+    _benchmark_release_digest,
+    list_files,
     seal_environment_release,
     seal_suite_release,
     world_tool_specs,
@@ -151,10 +162,14 @@ class _NonInteractiveStdin(io.StringIO):
 def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     monkeypatch.setenv("ALK_ENV_TRUST_LEDGER", str(tmp_path / "trust_ledger.json"))
+    monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_EXECUTION", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("FI_BASE_URL", raising=False)
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
     monkeypatch.setenv("FI_API_KEY", "pull-api-key-12345678")
@@ -1754,3 +1769,874 @@ def test_execution_trust_corrupt_ledger_fails_closed_and_local_package_needs_no_
     err = capsys.readouterr().err
     assert "ledger" in err.lower()
     _assert_actionable_error(err)
+
+
+# ---------------------------------------------------------------------------
+# Audit regressions: B1, B2, B3, B4, B5, M2, M3, M4, M5, m1, m2, m3
+# ---------------------------------------------------------------------------
+
+
+def test_pull_certified_python_wheel_and_public_benchmark_via_env_and_public_suite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Certified python_wheel (`world_runtime: "env_package_world"`, `source: "env_package"`).
+    pkg_dir = _build_python_package_tree(tmp_path / "cert_src", name="@acme/parcel-desk")
+    cert_out = tmp_path / "cert_out"
+    cert_res = certify_package(pkg_dir, output_dir=cert_out)
+    assert cert_res.exit_code == EXIT_CERTIFIED
+    assert cert_res.environment_archive_path is not None
+    assert cert_res.public_suite_archive_path is not None
+    assert cert_res.releases.environment is not None
+    assert cert_res.releases.public_suite is not None
+
+    env_bytes = cert_res.environment_archive_path.read_bytes()
+    pub_bytes = cert_res.public_suite_archive_path.read_bytes()
+    env_sha = _sha256_prefixed(env_bytes)
+    pub_sha = _sha256_prefixed(pub_bytes)
+    env_digest = cert_res.releases.environment
+    pub_digest = cert_res.releases.public_suite
+    pkg_digest = cert_res.certificate["package"]["digest"]
+
+    def _pw_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "ref": "@acme/parcel-desk@1.0.0",
+                "handle": "acme",
+                "name": "parcel-desk",
+                "version": "1.0.0",
+                "package_digest": pkg_digest,
+                "archive_sha256": env_sha,
+                "environment_digest": env_digest,
+                "public_suite_digest": pub_digest,
+                "downloads": {
+                    "environment": {
+                        "url": f"{base_url}/signed/env.tar.gz",
+                        "sha256": env_sha,
+                        "digest": env_digest,
+                    },
+                    "public_suite": {
+                        "url": f"{base_url}/signed/pub.tar.gz",
+                        "sha256": pub_sha,
+                        "digest": pub_digest,
+                    },
+                },
+            },
+        )
+
+    with _FakePullHubServer(
+        pull_body_factory=_pw_factory,
+        downloads={
+            "/signed/env.tar.gz": (200, env_bytes, "application/gzip"),
+            "/signed/pub.tar.gz": (200, pub_bytes, "application/gzip"),
+        },
+    ) as server:
+        dest = tmp_path / "pulled_pw_release"
+        result = envkit_hub.pull_package(
+            "@acme/parcel-desk@1.0.0",
+            dest,
+            base_url=server.base_url,
+        )
+
+    assert result.package_digest == pkg_digest
+    assert result.environment_digest == env_digest
+    assert result.public_suite_digest == pub_digest
+    assert result.manifest is not None
+    assert result.manifest.ref.canonical == "@acme/parcel-desk@1.0.0"
+    assert result.license_package == "Apache-2.0"
+    assert "Acme Corp" in result.license_notice
+    all_text = "\n".join(
+        p.read_text(encoding="utf-8", errors="ignore")
+        for p in dest.rglob("*")
+        if p.is_file()
+    )
+    assert "HELD-PULL-SECRET-TEST" not in all_text
+
+    # 2. Official public_benchmark release with release.json["metadata"] licences (no alk-env.toml).
+    bm_env = tmp_path / "bm_env"
+    bm_suite = tmp_path / "bm_suite"
+    _write(bm_env, "world/world_config.json", '{"benchmark": "demo"}\n')
+    bm_env_manifest: dict[str, Any] = {
+        "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
+        "name": "demo_bench",
+        "source": "public_benchmark",
+        "world_runtime": "public_benchmark",
+        "files": [r.model_dump() for r in list_files(bm_env, ENVIRONMENT_MANIFEST)],
+        "metadata": {
+            "license_spdx": "MIT",
+            "data_licenses": ["CC-BY-4.0"],
+            "license_notice": "Benchmark notice text.",
+        },
+    }
+    bm_env_digest = _benchmark_release_digest(bm_env_manifest)
+    bm_env_manifest["digest"] = bm_env_digest
+    (bm_env / ENVIRONMENT_MANIFEST).write_text(json.dumps(bm_env_manifest), encoding="utf-8")
+
+    _write(bm_suite, "scenarios/t0/scenario.json", '{"id": "t0"}\n')
+    bm_suite_manifest: dict[str, Any] = {
+        "schema_version": SUITE_RELEASE_SCHEMA,
+        "name": "demo_bench_pub",
+        "source": "public_benchmark",
+        "world_runtime": "public_benchmark",
+        "environment": {"digest": bm_env_digest},
+        "files": [r.model_dump() for r in list_files(bm_suite, SUITE_MANIFEST)],
+        "metadata": {},
+    }
+    bm_pub_digest = _benchmark_release_digest(bm_suite_manifest)
+    bm_suite_manifest["digest"] = bm_pub_digest
+    (bm_suite / SUITE_MANIFEST).write_text(json.dumps(bm_suite_manifest), encoding="utf-8")
+
+    bm_env_tar = tmp_path / "bm_env.tar.gz"
+    bm_pub_tar = tmp_path / "bm_pub.tar.gz"
+    bm_env_sha = _write_reproducible_tar_gz(
+        bm_env_tar,
+        {p.relative_to(bm_env).as_posix(): p.read_bytes() for p in bm_env.rglob("*") if p.is_file()},
+    )
+    bm_pub_sha = _write_reproducible_tar_gz(
+        bm_pub_tar,
+        {p.relative_to(bm_suite).as_posix(): p.read_bytes() for p in bm_suite.rglob("*") if p.is_file()},
+    )
+
+    def _bm_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "futureagi",
+                "name": "demo-bench",
+                "version": "1.0.0",
+                "environment_digest": bm_env_digest,
+                "public_suite_digest": bm_pub_digest,
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/bm_env.tar.gz", "sha256": bm_env_sha},
+                    "public_suite": {"url": f"{base_url}/signed/bm_pub.tar.gz", "sha256": bm_pub_sha},
+                },
+            },
+        )
+
+    with _FakePullHubServer(
+        pull_body_factory=_bm_factory,
+        downloads={
+            "/signed/bm_env.tar.gz": (200, bm_env_tar.read_bytes(), "application/gzip"),
+            "/signed/bm_pub.tar.gz": (200, bm_pub_tar.read_bytes(), "application/gzip"),
+        },
+    ) as server:
+        bm_dest = tmp_path / "pulled_bm"
+        bm_res = envkit_hub.pull_package("@futureagi/demo-bench@1.0.0", bm_dest, base_url=server.base_url)
+
+    assert bm_res.manifest is None
+    assert bm_res.license_package == "MIT"
+    assert bm_res.license_data == ("CC-BY-4.0",)
+    assert bm_res.license_notice == "Benchmark notice text."
+
+    # 3. Release pair without licence metadata NEVER fabricates a default licence.
+    built_rp = _build_sealed_release_pair_archives(tmp_path / "rp_nolic")
+
+    def _rp_nolic_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "futureagi",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "environment_digest": built_rp["environment_digest"],
+                "public_suite_digest": built_rp["public_suite_digest"],
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": built_rp["env_archive_sha"]},
+                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": built_rp["pub_archive_sha"]},
+                },
+            },
+        )
+
+    with _FakePullHubServer(
+        pull_body_factory=_rp_nolic_factory,
+        downloads={
+            "/signed/e.tar.gz": (200, built_rp["env_archive_bytes"], "application/gzip"),
+            "/signed/p.tar.gz": (200, built_rp["pub_archive_bytes"], "application/gzip"),
+        },
+    ) as server:
+        nolic_res = envkit_hub.pull_package(
+            "@futureagi/ticket-desk@1.0.0",
+            tmp_path / "pulled_nolic",
+            base_url=server.base_url,
+        )
+    assert nolic_res.license_package == ""
+    assert nolic_res.license_data == ()
+    assert nolic_res.license_notice == ""
+
+
+def test_pull_env_and_public_suite_fails_closed_on_missing_manifests_and_forged_digests(
+    tmp_path: Path,
+) -> None:
+    built = _build_sealed_release_pair_archives(tmp_path / "rp_b4")
+    no_manifest_tar = _make_tar_gz_bytes([("dummy.txt", b"hello", "reg", "")])
+    no_manifest_sha = _sha256_prefixed(no_manifest_tar)
+
+    def _run_pull(
+        body_overrides: dict[str, Any],
+        *,
+        env_bytes: bytes = built["env_archive_bytes"],
+        env_sha: str = built["env_archive_sha"],
+        pub_bytes: bytes = built["pub_archive_bytes"],
+        pub_sha: str = built["pub_archive_sha"],
+        label: str,
+    ) -> envkit_hub.HubError:
+        def _factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            doc: dict[str, Any] = {
+                "handle": "futureagi",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "environment_digest": built["environment_digest"],
+                "public_suite_digest": built["public_suite_digest"],
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": env_sha},
+                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": pub_sha},
+                },
+            }
+            doc.update(body_overrides)
+            return 200, doc
+
+        dest = tmp_path / f"b4_{label}"
+        with _FakePullHubServer(
+            pull_body_factory=_factory,
+            downloads={
+                "/signed/e.tar.gz": (200, env_bytes, "application/gzip"),
+                "/signed/p.tar.gz": (200, pub_bytes, "application/gzip"),
+            },
+        ) as server:
+            with pytest.raises(envkit_hub.HubError) as exc_info:
+                envkit_hub.pull_package(
+                    "@futureagi/ticket-desk@1.0.0",
+                    dest,
+                    base_url=server.base_url,
+                )
+        assert not dest.exists()
+        return exc_info.value
+
+    # 1. Missing release.json fails closed.
+    assert _run_pull({}, env_bytes=no_manifest_tar, env_sha=no_manifest_sha, label="no_env_manifest").code == "package_integrity_error"
+    # 2. Missing suite.json fails closed.
+    assert _run_pull({}, pub_bytes=no_manifest_tar, pub_sha=no_manifest_sha, label="no_pub_manifest").code == "package_integrity_error"
+    # 3. Missing/empty environment_digest or public_suite_digest fails closed.
+    assert _run_pull({"environment_digest": ""}, label="empty_env_digest").code == "invalid_response"
+    assert _run_pull({"public_suite_digest": ""}, label="empty_pub_digest").code == "invalid_response"
+    # 4. Mismatched public_suite_digest fails closed.
+    assert _run_pull({"public_suite_digest": "sha256:" + "9" * 64}, label="bad_pub_digest").code == "package_digest_mismatch"
+    # 5. Forged body["package_digest"] (not backed by manifest metadata) fails closed.
+    assert _run_pull({"package_digest": "sha256:" + "a" * 64}, label="forged_pkg_digest").code == "package_digest_mismatch"
+    # 6. Forged body["archive_sha256"] differing from downloaded environment archive fails closed.
+    assert _run_pull({"archive_sha256": "sha256:" + "b" * 64}, label="forged_archive_sha").code == "archive_sha256_mismatch"
+
+    # 7. suite.environment.digest != actual environment digest fails closed.
+    mismatched_env = tmp_path / "other_env"
+    _write(mismatched_env, "world/world_config.json", '{"x": 1}\n')
+    m_env: dict[str, Any] = {
+        "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
+        "name": "other_env",
+        "source": "public_benchmark",
+        "world_runtime": "public_benchmark",
+        "files": [r.model_dump() for r in list_files(mismatched_env, ENVIRONMENT_MANIFEST)],
+        "metadata": {},
+    }
+    m_env_digest = _benchmark_release_digest(m_env)
+    m_env["digest"] = m_env_digest
+    (mismatched_env / ENVIRONMENT_MANIFEST).write_text(json.dumps(m_env), encoding="utf-8")
+    m_env_tar = tmp_path / "m_env.tar.gz"
+    m_env_sha = _write_reproducible_tar_gz(
+        m_env_tar,
+        {p.relative_to(mismatched_env).as_posix(): p.read_bytes() for p in mismatched_env.rglob("*") if p.is_file()},
+    )
+    assert (
+        _run_pull(
+            {"environment_digest": m_env_digest},
+            env_bytes=m_env_tar.read_bytes(),
+            env_sha=m_env_sha,
+            label="env_link_mismatch",
+        ).code
+        == "package_digest_mismatch"
+    )
+
+
+def test_execution_trust_detects_post_pull_tampering_mv_cp_tar_ci_tty_and_non_ledger_trust(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    src_pkg = _build_python_package_tree(tmp_path / "src_b1b2", name="@stranger/parcel-desk")
+    packed = pack(src_pkg, tmp_path / "packed_b1b2")
+    archive_bytes = packed.archive_path.read_bytes()
+
+    with _FakePullHubServer(
+        pull_body_factory=_package_pull_response_factory(
+            handle="stranger",
+            name="parcel-desk",
+            version="1.0.0",
+            package_digest=packed.package_digest,
+            archive_sha256=packed.archive_sha256,
+        ),
+        downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
+    ) as server:
+        dest = tmp_path / "pulled_orig"
+        envkit_hub.pull_package("@stranger/parcel-desk@1.0.0", dest, base_url=server.base_url)
+
+    monkeypatch.setattr("sys.stdin", _NonInteractiveStdin(""))
+
+    # 1. Moving (`mv`) and copying (`cp -r`) a pulled directory STILL hits trust gate by content digest.
+    copied = tmp_path / "pulled_copy"
+    shutil.copytree(dest, copied)
+    with pytest.raises(envkit_hub.HubError) as exc_copy:
+        envkit_hub.verify_execution_trust(copied)
+    assert exc_copy.value.code == "trust_required"
+
+    moved = tmp_path / "pulled_moved"
+    shutil.move(str(copied), str(moved))
+    with pytest.raises(envkit_hub.HubError) as exc_move:
+        envkit_hub.verify_execution_trust(moved)
+    assert exc_move.value.code == "trust_required"
+    assert envkit_hub.verify_execution_trust(moved, trust=packed.package_digest) == packed.package_digest
+
+    # 2. Unrelated child directory inside pulled dir does NOT falsely match via is_relative_to.
+    unrelated_child = dest / "unrelated_local_child"
+    unrelated_child.mkdir()
+    assert envkit_hub.lookup_pulled_package(unrelated_child) is None
+
+    # 3. Pulled .tar.gz archive executed directly STILL hits trust gate by content digest.
+    downloaded_tar = tmp_path / "direct_pulled.tar.gz"
+    downloaded_tar.write_bytes(archive_bytes)
+    with pytest.raises(envkit_hub.HubError) as exc_tar:
+        envkit_hub.verify_execution_trust(downloaded_tar)
+    assert exc_tar.value.code == "trust_required"
+    assert envkit_hub.verify_execution_trust(downloaded_tar, trust=packed.package_digest) == packed.package_digest
+
+    # 4. CI=true/1/yes forces non-interactive mode EVEN when stdin.isatty() is True.
+    monkeypatch.setattr("sys.stdin", _InteractiveStdin("y\n"))
+    for ci_val in ("true", "1", "YES"):
+        monkeypatch.setenv("CI", ci_val)
+        with pytest.raises(envkit_hub.HubError) as exc_ci:
+            envkit_hub.verify_execution_trust(dest)
+        assert exc_ci.value.code == "trust_required"
+    monkeypatch.delenv("CI", raising=False)
+
+    # 5. Tampering world.py on disk fails closed even with --trust <old_digest>.
+    world_file = moved / "src" / "parcel_desk" / "world.py"
+    original_world = world_file.read_text(encoding="utf-8")
+    world_file.write_text(original_world + "\n# tampered\n", encoding="utf-8")
+    with pytest.raises(envkit_hub.HubError) as exc_tamper_file:
+        envkit_hub.verify_execution_trust(moved, trust=packed.package_digest)
+    assert exc_tamper_file.value.code == "trust_digest_mismatch"
+
+    # 6. Deleting alk-env.lock.json (with or without editing world.py) fails closed even with --trust <old_digest>.
+    (dest / LOCK_FILENAME).unlink()
+    with pytest.raises(envkit_hub.HubError) as exc_del_lock:
+        envkit_hub.verify_execution_trust(dest, trust=packed.package_digest)
+    assert exc_del_lock.value.code == "trust_digest_mismatch"
+
+    (dest / "src" / "parcel_desk" / "world.py").write_text(original_world + "\n# edited\n", encoding="utf-8")
+    with pytest.raises(envkit_hub.HubError) as exc_del_and_edit:
+        envkit_hub.verify_execution_trust(dest, trust=packed.package_digest)
+    assert exc_del_and_edit.value.code == "trust_digest_mismatch"
+
+    # 7. Non-ledgered local package with --trust ALWAYS verifies actual on-disk digest.
+    local_pkg = _build_python_package_tree(tmp_path / "local_nonledger", name="@me/local-env")
+    local_manifest = load_manifest(local_pkg)
+    local_digest = build_lock(select(local_pkg, local_manifest), local_manifest).digest
+    with pytest.raises(envkit_hub.HubError) as exc_wrong_local:
+        envkit_hub.verify_execution_trust(local_pkg, trust="sha256:" + "0" * 64)
+    assert exc_wrong_local.value.code == "trust_digest_mismatch"
+    assert envkit_hub.verify_execution_trust(local_pkg, trust=local_digest) == local_digest
+
+    # 8. Pulled designed release_pair: untampered boots serve with --trust; editing handler fails closed.
+    rp_pkg = tmp_path / "rp_serve_pkg"
+    _write(
+        rp_pkg,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@stranger/ticket-desk"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket desk"
+summary = "Designed ticket desk."
+domain = "customer_support"
+modalities = ["text", "tool"]
+withheld = []
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+""",
+    )
+    _write(rp_pkg, "environment.json", json.dumps({"name": "ticket_desk", "notes": "Desk."}))
+    _write(
+        rp_pkg,
+        "tools.json",
+        json.dumps(
+            [
+                {
+                    "name": "update_ticket",
+                    "description": "Update a ticket note.",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["ticket_id", "note"],
+                        "properties": {
+                            "ticket_id": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                    },
+                    "mutates_state": True,
+                }
+            ]
+        ),
+    )
+    _write(
+        rp_pkg,
+        "policy.json",
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "id": "r1",
+                        "text": "Update ticket when requested.",
+                        "class": "agent_policy",
+                    }
+                ]
+            }
+        ),
+    )
+    _write(
+        rp_pkg,
+        "world.sql",
+        "CREATE TABLE tickets (ticket_id TEXT PRIMARY KEY, note TEXT NOT NULL);\n"
+        "INSERT INTO tickets (ticket_id, note) VALUES ('T-100', 'open');\n",
+    )
+    _write(
+        rp_pkg,
+        "handlers/update_ticket.py",
+        "def handle(arguments, db):\n"
+        "    db.execute('UPDATE tickets SET note = ? WHERE ticket_id = ?', "
+        "(arguments['note'], arguments['ticket_id']))\n"
+        "    return {'ok': True}\n",
+    )
+    train_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-100') == 'done' else 'not done'\n"
+    )
+    _write(
+        rp_pkg,
+        "suite/simulator_prompt.md",
+        "You are a customer contacting support about a ticket in this environment.\n\n"
+        "Stay in character and reply naturally to the agent.\n\n"
+        "Your profile:\n{{ persona }}\n\n"
+        "Your circumstance:\n{{ instruction }}\n",
+    )
+    _write(
+        rp_pkg,
+        "suite/sub_goals.json",
+        json.dumps(
+            {
+                "sub_goals": [
+                    {
+                        "name": "ticket_done",
+                        "what": "Ticket T-100 is marked done.",
+                        "check": train_check,
+                        "judged": "",
+                        "output": "pass_fail",
+                        "overlay": "",
+                        "reference": "T-100",
+                        "observed": "tickets",
+                        "verifier": "code",
+                        "comparison": "exact",
+                        "scope": "final state",
+                        "applicability": "always",
+                    }
+                ],
+                "suite_evals": [],
+            }
+        ),
+    )
+    (rp_pkg / "suite" / SPLITS).write_bytes(dump_splits({"case-1": "train"}))
+    _write(
+        rp_pkg,
+        "suite/scenarios/case_1/scenario.json",
+        json.dumps(
+            {
+                "name": "case_1",
+                "scenario_key": "case-1",
+                "scenario_id": "",
+                "use_case": "tickets",
+                "branch": "Update T-100",
+                "tests": "Checks T-100",
+                "instruction": "Mark ticket T-100 done.",
+                "keywords": ["tickets"],
+                "persona": {
+                    "name": "Alex",
+                    "initial_message": "Please mark T-100 done.",
+                    "languages": ["English"],
+                },
+                "variables": {},
+                "fixture": {"origin": "seed"},
+                "solution": [
+                    {
+                        "tool": "update_ticket",
+                        "arguments": {"ticket_id": "T-100", "note": "done"},
+                        "environment_arguments": {},
+                    }
+                ],
+                "alternatives": [],
+                "coverage": {},
+                "sub_goals": ["ticket_done"],
+                "max_turns": 4,
+            }
+        ),
+    )
+    _write(rp_pkg, "suite/scenarios/case_1/setup.py", 'def setup(world):\n    """No-op."""\n')
+    _write(rp_pkg, "suite/scenarios/case_1/ready.py", 'def ready(world):\n    """Ready."""\n')
+    _write(rp_pkg, "suite/scenarios/case_1/checks/ticket_done.py", _make_check_file(train_check))
+
+    packed_rp = pack(rp_pkg, tmp_path / "packed_rp_serve")
+    with _FakePullHubServer(
+        pull_body_factory=_package_pull_response_factory(
+            handle="stranger",
+            name="ticket-desk",
+            version="1.0.0",
+            package_digest=packed_rp.package_digest,
+            archive_sha256=packed_rp.archive_sha256,
+        ),
+        downloads={"/signed/package.tar.gz": (200, packed_rp.archive_path.read_bytes(), "application/gzip")},
+    ) as server:
+        pulled_rp = tmp_path / "pulled_rp_serve"
+        envkit_hub.pull_package("@stranger/ticket-desk@1.0.0", pulled_rp, base_url=server.base_url)
+
+    monkeypatch.setattr("sys.stdin", _NonInteractiveStdin(""))
+    # Untampered pulled release_pair passes trust gate and boots build_serve_app.
+    assert envkit_hub.verify_execution_trust(pulled_rp, trust=packed_rp.package_digest) == packed_rp.package_digest
+    serve_handle = envkit_cli.build_serve_app(pulled_rp)
+    try:
+        assert serve_handle.environments == ("ticket_desk",)
+    finally:
+        serve_handle.close()
+
+    # Editing a handler file in pulled release_pair causes `alk env serve --trust <old>` to fail closed.
+    handler_file = pulled_rp / "handlers" / "update_ticket.py"
+    handler_file.write_text(handler_file.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    assert cli_main(["env", "serve", str(pulled_rp), "--trust", packed_rp.package_digest]) == EXIT_BAD_INPUT
+    serve_err = capsys.readouterr().err
+    assert "modified" in serve_err.lower() or "integrity" in serve_err.lower() or "checksum" in serve_err.lower()
+
+    # 9. Sealed release_pair (no alk-env.toml): mv still hits trust gate, editing handler fails closed.
+    built_sealed = _build_sealed_release_pair_archives(tmp_path / "sealed_tamper_src")
+
+    def _sealed_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "stranger",
+                "name": "sealed-desk",
+                "version": "1.0.0",
+                "environment_digest": built_sealed["environment_digest"],
+                "public_suite_digest": built_sealed["public_suite_digest"],
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": built_sealed["env_archive_sha"]},
+                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": built_sealed["pub_archive_sha"]},
+                },
+            },
+        )
+
+    with _FakePullHubServer(
+        pull_body_factory=_sealed_factory,
+        downloads={
+            "/signed/e.tar.gz": (200, built_sealed["env_archive_bytes"], "application/gzip"),
+            "/signed/p.tar.gz": (200, built_sealed["pub_archive_bytes"], "application/gzip"),
+        },
+    ) as server:
+        sealed_dest = tmp_path / "pulled_sealed_rp"
+        sealed_res = envkit_hub.pull_package("@stranger/sealed-desk@1.0.0", sealed_dest, base_url=server.base_url)
+
+    moved_sealed = tmp_path / "moved_sealed_rp"
+    shutil.move(str(sealed_dest), str(moved_sealed))
+    with pytest.raises(envkit_hub.HubError) as exc_sealed_req:
+        envkit_hub.verify_execution_trust(moved_sealed)
+    assert exc_sealed_req.value.code == "trust_required"
+    assert envkit_hub.verify_execution_trust(moved_sealed, trust=sealed_res.package_digest) == sealed_res.package_digest
+
+    sealed_handler = moved_sealed / "environment" / "world" / "handlers" / "update_ticket.py"
+    sealed_handler.write_text(sealed_handler.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    with pytest.raises(envkit_hub.HubError) as exc_sealed_tamper:
+        envkit_hub.verify_execution_trust(moved_sealed, trust=sealed_res.package_digest)
+    assert exc_sealed_tamper.value.code == "trust_digest_mismatch"
+
+
+def test_pull_streaming_gzip_bomb_tar_bomb_device_nodes_and_symlink_destinations(
+    tmp_path: Path,
+) -> None:
+    # 1. True high-ratio gzip bomb (~20 MiB zeros compressed to ~20 KiB) aborts under streaming limit.
+    bomb_tar = tmp_path / "gzip_bomb.tar.gz"
+    raw_zero_tar = io.BytesIO()
+    with tarfile.open(fileobj=raw_zero_tar, mode="w") as raw_archive:
+        info = tarfile.TarInfo(name="huge.bin")
+        info.size = 20 * 1024 * 1024
+        raw_archive.addfile(info, io.BytesIO(b"\x00" * info.size))
+    with gzip.open(bomb_tar, mode="wb") as gz:
+        gz.write(raw_zero_tar.getvalue())
+    assert bomb_tar.stat().st_size < 100_000
+
+    with pytest.raises(envkit_hub.HubError) as exc_bomb:
+        envkit_hub._read_tar_entries(
+            bomb_tar,
+            max_archive_bytes=1024 * 1024,
+            max_unpacked_bytes=512 * 1024,
+            require_gzip=True,
+        )
+    assert exc_bomb.value.code == "package_too_large"
+
+    # 2. High-member-count tar bomb aborts immediately at max_members.
+    member_bomb = tmp_path / "member_bomb.tar.gz"
+    with tarfile.open(member_bomb, mode="w:gz") as archive:
+        for idx in range(50):
+            info = tarfile.TarInfo(name=f"f_{idx:04d}.txt")
+            info.size = 1
+            archive.addfile(info, io.BytesIO(b"x"))
+    with pytest.raises(envkit_hub.HubError) as exc_members:
+        envkit_hub._read_tar_entries(
+            member_bomb,
+            max_archive_bytes=1024 * 1024,
+            max_unpacked_bytes=1024 * 1024,
+            max_members=10,
+            require_gzip=True,
+        )
+    assert exc_members.value.code == "package_too_large"
+
+    # 3. Tar device nodes (CHRTYPE, BLKTYPE) refused.
+    for dev_type in (tarfile.CHRTYPE, tarfile.BLKTYPE):
+        dev_tar = tmp_path / f"dev_{dev_type.decode('ascii')}.tar.gz"
+        with tarfile.open(dev_tar, mode="w:gz") as archive:
+            info = tarfile.TarInfo(name="devnode")
+            info.type = dev_type
+            archive.addfile(info)
+        with pytest.raises(envkit_hub.HubError) as exc_dev:
+            envkit_hub._read_tar_entries(
+                dev_tar,
+                max_archive_bytes=1024 * 1024,
+                max_unpacked_bytes=1024 * 1024,
+                require_gzip=True,
+            )
+        assert exc_dev.value.code == "package_unsafe_path"
+
+    # 4. Symlink and dangling-symlink pull destinations refused with AND without --overwrite (M3).
+    src_pkg = _build_python_package_tree(tmp_path / "src_symdest")
+    packed = pack(src_pkg, tmp_path / "packed_symdest")
+    real_target = tmp_path / "victim_dir"
+    real_target.mkdir()
+    (real_target / "precious.txt").write_text("do not delete\n", encoding="utf-8")
+    live_symlink = tmp_path / "live_symlink"
+    os.symlink(real_target, live_symlink)
+    dangling_symlink = tmp_path / "dangling_symlink"
+    os.symlink(tmp_path / "missing_target_dir", dangling_symlink)
+
+    with _FakePullHubServer(
+        pull_body_factory=_package_pull_response_factory(
+            handle="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            package_digest=packed.package_digest,
+            archive_sha256=packed.archive_sha256,
+        ),
+        downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
+    ) as server:
+        for link_dest in (live_symlink, dangling_symlink):
+            for ow in (False, True):
+                with pytest.raises(envkit_hub.HubError) as exc_sym:
+                    envkit_hub.pull_package(
+                        "@acme/parcel-desk@1.0.0",
+                        link_dest,
+                        base_url=server.base_url,
+                        overwrite=ow,
+                    )
+                assert exc_sym.value.code == "destination_invalid"
+        assert (real_target / "precious.txt").read_text(encoding="utf-8") == "do not delete\n"
+
+
+def test_pull_registry_locked_tamper_symlinks_atomic_overwrite_install_dir_and_minors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    src_pkg = _build_python_package_tree(tmp_path / "src_m2")
+    packed = pack(src_pkg, tmp_path / "packed_m2")
+
+    # 1. Folder-registry archive containing valid alk-env.lock.json + tampered file is refused (M2).
+    reg_tamper = tmp_path / "reg_tamper"
+    ver_dir = reg_tamper / "acme" / "parcel-desk" / "1.0.0"
+    ver_dir.mkdir(parents=True)
+    tampered_entries = {
+        path.relative_to(src_pkg).as_posix(): path.read_bytes()
+        for path in sorted(src_pkg.rglob("*"))
+        if path.is_file()
+    }
+    tampered_entries[LOCK_FILENAME] = packed.lock_path.read_bytes()
+    tampered_entries["src/parcel_desk/world.py"] = tampered_entries["src/parcel_desk/world.py"] + b"\n# evil\n"
+    tampered_archive = ver_dir / "release.tar.gz"
+    tampered_sha = _write_reproducible_tar_gz(tampered_archive, tampered_entries).removeprefix("sha256:")
+    (ver_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "kind": release_registry.AGENT_LEARNING_RELEASE_REGISTRY_KIND,
+                "ref": "acme/parcel-desk@1.0.0",
+                "owner": "acme",
+                "name": "parcel-desk",
+                "version": "1.0.0",
+                "visibility": "public",
+                "org": "acme",
+                "team": None,
+                "sha256": tampered_sha,
+                "file_count": len(tampered_entries),
+                "archive": str(tampered_archive),
+                "published_at": "2026-12-22T00:00:00Z",
+                "metadata": {"package_digest": packed.package_digest},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(envkit_hub.HubError) as exc_reg_tamper:
+        envkit_hub.pull_package(
+            "@acme/parcel-desk@1.0.0",
+            tmp_path / "out_reg_tamper",
+            registry_dir=reg_tamper,
+        )
+    assert exc_reg_tamper.value.code == "package_integrity_error"
+
+    # 2. Folder-registry with symlinked manifest.json or release.tar.gz is refused (B5).
+    reg_sym = tmp_path / "reg_sym"
+    sym_ver_dir = reg_sym / "acme" / "parcel-desk" / "1.0.0"
+    sym_ver_dir.mkdir(parents=True)
+    os.symlink(ver_dir / "manifest.json", sym_ver_dir / "manifest.json")
+    shutil.copyfile(tampered_archive, sym_ver_dir / "release.tar.gz")
+    with pytest.raises(envkit_hub.HubError) as exc_reg_sym:
+        envkit_hub.pull_package(
+            "@acme/parcel-desk@1.0.0",
+            tmp_path / "out_reg_sym",
+            registry_dir=reg_sym,
+        )
+    assert exc_reg_sym.value.code == "package_unsafe_path"
+
+    # 3. Atomic --install-dir --overwrite preserves old install if commit fails midway (M2).
+    reg_atomic = tmp_path / "reg_atomic"
+    release_registry.publish_environment_release(
+        src_pkg,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_atomic,
+        visibility="public",
+        metadata={"package_digest": packed.package_digest},
+    )
+    install_root = tmp_path / "atomic_install"
+    first_res = envkit_hub.pull_package(
+        "@acme/parcel-desk@1.0.0",
+        registry_dir=reg_atomic,
+        install_dir=install_root,
+    )
+    marker = first_res.destination / "sentinel.txt"
+    marker.write_text("keep-me\n", encoding="utf-8")
+
+    real_write = envkit_hub._write_entries_to_directory
+
+    def _fail_write(_entries: Any, _target_dir: Path) -> None:
+        raise OSError("simulated disk write failure")
+
+    monkeypatch.setattr(envkit_hub, "_write_entries_to_directory", _fail_write)
+    with pytest.raises(OSError):
+        envkit_hub.pull_package(
+            "@acme/parcel-desk@1.0.0",
+            registry_dir=reg_atomic,
+            install_dir=install_root,
+            overwrite=True,
+        )
+    assert marker.read_text(encoding="utf-8") == "keep-me\n"
+    monkeypatch.setattr(envkit_hub, "_write_entries_to_directory", real_write)
+
+    # 4. Hub pull with --install-dir updates installed.json atomically and list_pulled_packages works (M4),
+    #    plus User-Agent & X-Workspace-Id sent on Hub POST only and never on signed GET (m3).
+    monkeypatch.setenv("HARNESS_PLATFORM_WORKSPACE_ID", "ws-pull-99")
+    hub_install_root = tmp_path / "hub_installed"
+    with _FakePullHubServer(
+        pull_body_factory=_package_pull_response_factory(
+            handle="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            package_digest=packed.package_digest,
+            archive_sha256=packed.archive_sha256,
+        ),
+        downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
+    ) as server:
+        hub_res = envkit_hub.pull_package(
+            "@acme/parcel-desk@1.0.0",
+            install_dir=hub_install_root,
+            base_url=server.base_url,
+        )
+        post_headers = server.requests[0]["headers"]
+        get_headers = server.requests[1]["headers"]
+        assert post_headers.get("x-workspace-id") == "ws-pull-99"
+        assert "agent-learning-kit/" in post_headers.get("user-agent", "")
+        assert "x-workspace-id" not in get_headers
+        assert "x-api-key" not in get_headers
+        assert "x-secret-key" not in get_headers
+
+    assert hub_res.install_record is not None
+    installed = release_registry.list_installed_environments(hub_install_root)
+    assert [item["ref"] for item in installed] == ["acme/parcel-desk@1.0.0"]
+    pulled_list = envkit_hub.list_pulled_packages()
+    assert any(rec.destination == str(hub_res.destination) for rec in pulled_list)
+
+    # 5. m1: concurrent record_pulled_package calls preserve all entries under flock.
+    concurrent_ledger = tmp_path / "concurrent_ledger.json"
+
+    def _record_one(idx: int) -> None:
+        dest_dir = tmp_path / f"conc_{idx}"
+        dest_dir.mkdir(exist_ok=True)
+        envkit_hub.record_pulled_package(
+            dest_dir,
+            ref=f"@acme/env-{idx}@1.0.0",
+            handle="acme",
+            name=f"env-{idx}",
+            version="1.0.0",
+            package_digest=f"sha256:{idx:064x}",
+            ledger_path=concurrent_ledger,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_record_one, range(16)))
+    assert (concurrent_ledger.parent / ".pulled_packages.lock").exists()
+    recorded = envkit_hub.list_pulled_packages(ledger_path=concurrent_ledger)
+    assert len(recorded) == 16
+
+    # 6. m2: structured publisher_not_found 404 is not misclassified as "not enabled".
+    with _FakePullHubServer(
+        pull_status=404,
+        pull_body_factory={"code": "publisher_not_found", "detail": "Not found."},
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        exit_code = cli_main(["env", "pull", "@other/env@1.0.0", str(tmp_path / "p404")])
+        err = capsys.readouterr().err
+    assert exit_code == EXIT_REJECTED
+    assert "not enabled for this deployment" not in err.lower()
+    assert "not found" in err.lower()
+
+    # 7. m3: _sanitize_url_for_error strips userinfo@ and query/fragment.
+    sanitized = envkit_hub._sanitize_url_for_error(
+        "https://alice:topsecret@cdn.example.com:8443/signed/pkg.tar.gz?X-Amz-Signature=secret#frag"
+    )
+    assert "alice" not in sanitized
+    assert "topsecret" not in sanitized
+    assert "secret" not in sanitized
+    assert sanitized == "https://cdn.example.com:8443/signed/pkg.tar.gz"
+
