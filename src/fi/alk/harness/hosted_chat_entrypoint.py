@@ -1744,6 +1744,7 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
+            check_opening_health=not getattr(self, "_land_on_turn_complete", False),
             postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
             progress_factory=self._make_progress_bridge,
         )
@@ -1823,6 +1824,7 @@ class HostedChatRuntime:
         # Separate loads leave aim_for/submit_scenario reporting newly added goals missing.
         catalogue = load_catalogue(self.workspace)
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
+        deferred_landing = getattr(self, "_land_on_turn_complete", False)
         stage = open_builder(
             contract,
             brief=environment_brief(contract, self.workspace, overview),
@@ -1831,7 +1833,8 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
-            sealed=not self._control_only(),
+            sealed=not self._control_only() and not deferred_landing,
+            check_opening_health=not deferred_landing,
             # While building, the world itself (tools, data, caller prompt) can still change; once built, only the cast.
             more_servers=self._world_servers(contract, catalogue)
             if world
@@ -2704,6 +2707,8 @@ class HostedChatRuntime:
         return _status_line(self.workspace, kept, state, unapplied, counts)
 
     def _turn_status_note(self) -> str:
+        if getattr(self, "_land_on_turn_complete", False):
+            return ""
         try:
             kept = self._suite_here()
             if not kept:
@@ -4017,6 +4022,13 @@ class HostedChatRuntime:
             # once the turn ends so a follow-up turn starts from a fresh workspace instead of
             # seeing unpublished files on disk.
             self._restart_after_turn = True
+            # If a warm sandbox already holds an interactive builder stage, close it so this
+            # deferred-landing turn opens cleanly with sealed=False and check_opening_health=False.
+            if (
+                isinstance(self.conversation, BuilderConversation)
+                and self.conversation.stage is not None
+            ):
+                await self.conversation.close()
         try:
             await self._run_command(
                 sequence=sequence, message_id=message_id, payload=payload
@@ -4079,7 +4091,10 @@ class HostedChatRuntime:
                     for k, v in self._turn_ending(message_id, outcome="failed").items()
                     if k not in {"final_text", "assistant_message_id"}
                 }
-            if state == "completed" and self._nudge is not None:
+            if state == "completed" and (
+                self._nudge is not None
+                or getattr(self, "_land_on_turn_complete", False)
+            ):
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
                     "checkpoint_committed",
@@ -4344,7 +4359,12 @@ class HostedChatRuntime:
         saved, _unsealed = await self._publish_if_changed()
         if saved:
             final_text = f"{final_text}\n\n{_redact(saved)}".strip()
-        if self._last_health and not self._last_health.startswith("Healthy") and not self._control_only():
+        if (
+            self._last_health
+            and not self._last_health.startswith("Healthy")
+            and not self._control_only()
+            and not getattr(self, "_land_on_turn_complete", False)
+        ):
             problems = [line for line in self._last_health.splitlines() if line.strip()]
             final_text = (
                 f"{final_text}\n\nStill open from the last health check ({len(problems)}): "
@@ -4352,7 +4372,10 @@ class HostedChatRuntime:
                 + ("; and more" if len(problems) > 3 else "")
             ).strip()
         self._last_health = ""
-        if open_review := self._review_line():
+        if (
+            not getattr(self, "_land_on_turn_complete", False)
+            and (open_review := self._review_line())
+        ):
             final_text = f"{final_text}\n\n{open_review}".strip()
         await self._report_again_if_written()
         overview = await self._overview()

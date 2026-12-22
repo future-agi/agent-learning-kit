@@ -7,6 +7,8 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -9405,3 +9407,138 @@ def test_second_restart_interrupted_turn_reports_prior_usage_and_clears_spend(
     assert hce._TURN_SPEND not in saved_sessions[-1][0]["files"]
     asyncio.run(rt_over._restore_coordinator_state())
     assert rt_over._read_turn_spend() == {}
+
+
+def test_land_on_turn_complete_skips_opening_health_and_sealed_bundle_checks(
+    tmp_path, monkeypatch
+):
+    from test_nudge_turn import _suite
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    # Simulate an unsaved suite draft where environment-bundle/ lags behind scenarios/.
+    bundle = root / "environment-bundle"
+    (bundle / "scenarios").mkdir(parents=True)
+    (bundle / "manifest.json").write_text("{}", encoding="utf-8")
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    client = BuilderClient()
+
+    async def fake_overview() -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(client, "overview", fake_overview, raising=False)
+    runtime = HostedChatRuntime(
+        client=client,  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=root,
+        source=tmp_path / "missing-source",
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+
+    # Normal interactive chat still surfaces the sealed-bundle mismatch at open.
+    normal_stage = asyncio.run(runtime._open_builder())
+    assert any("out of step with the suite" in line for line in normal_stage.health_at_open)
+    assert "Repair them first" in normal_stage.spec.system_prompt
+
+    # Deferred-landing turns (evidence drafts / Epoch variations) never seal or publish
+    # environment-bundle/, so opening health and bundle-drift checks must be skipped.
+    runtime._land_on_turn_complete = True
+    deferred_stage = asyncio.run(runtime._open_builder())
+    assert deferred_stage.health_at_open == []
+    assert "Repair them first" not in deferred_stage.spec.system_prompt
+    assert "out of step with the suite" not in deferred_stage.spec.system_prompt
+
+    check_tool = next(
+        one for one in deferred_stage.spec.servers["suite"].tools if one.name == "check_health"
+    )
+    health_reply = asyncio.run(check_tool.handler({}))
+    assert health_reply["content"][0]["text"].startswith("Healthy")
+
+    # End-to-end through BuilderConversation.say: prompt arrives without a health-check prefix
+    # and _last_health does not pollute the deferred-landing reply.
+    seen_prompts: list[str] = []
+
+    class FakeStage:
+        def __init__(self, inner: Any) -> None:
+            self.health_at_open = inner.health_at_open
+            self.spec = SimpleNamespace(servers={})
+            self.session_id = ""
+
+        async def __aenter__(self) -> "FakeStage":
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def say(self, message: str, on_event: Any = None) -> Any:
+            seen_prompts.append(message)
+            runtime._last_health = "stale warning from manual check"
+            if on_event is not None:
+                on_event(
+                    RuntimeEvent(
+                        kind="text",
+                        text="Drafted evidence-case-1.",
+                        detail={"stage": "builder"},
+                    )
+                )
+            return SimpleNamespace(text="Drafted evidence-case-1.")
+
+    monkeypatch.setattr(runtime, "_review_line", lambda: "Open rule review item")
+
+    real_open = runtime._open_builder
+    opened_sealed: list[list[str]] = []
+
+    async def fake_open_builder(*, resume: bool = True) -> FakeStage:
+        inner = await real_open(resume=resume)
+        opened_sealed.append(list(inner.health_at_open))
+        return FakeStage(inner)
+
+    # Even if a warm BuilderConversation already opened an interactive stage (with stale bundle
+    # health warnings), a deferred-landing turn closes and reopens cleanly with health skipped.
+    runtime._land_on_turn_complete = False
+    runtime.conversation = BuilderConversation(fake_open_builder)
+    asyncio.run(runtime.conversation._opened())
+    assert len(opened_sealed) == 1 and any(
+        "out of step with the suite" in line for line in opened_sealed[0]
+    )
+
+    _turn(
+        runtime,
+        {
+            "content": "Draft one scenario from /work/evidence.txt",
+            "from_platform": True,
+            "land_on_turn_complete": True,
+        },
+    )
+
+    assert len(opened_sealed) == 2 and opened_sealed[1] == []
+    assert seen_prompts == ["Draft one scenario from /work/evidence.txt"]
+    assert _reply(client) == "Drafted evidence-case-1."
+    assert "Still open from the last health check" not in _reply(client)
+    assert "Open rule review item" not in _reply(client)
+
+
+def test_land_on_turn_complete_replay_emits_checkpoint_committed_before_turn_completed(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+    runtime._write_journal({"m-1": "completed"})
+
+    _turn(
+        runtime,
+        {
+            "content": "Draft one scenario from /work/evidence.txt",
+            "from_platform": True,
+            "land_on_turn_complete": True,
+        },
+    )
+
+    kinds = [e["kind"] for e in client.events]
+    assert kinds[-2:] == ["checkpoint_committed", "turn_completed"]
+    assert client.events[-1]["payload"]["replayed"] is True
