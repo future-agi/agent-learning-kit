@@ -879,18 +879,14 @@ def _verify_cli_execution_trust(
     *,
     base_path: Path | None,
     trust: str | None,
+    base_trust: str | None = None,
 ) -> str | None:
-    if base_path is None:
-        return hub.verify_execution_trust(target_path, trust=trust)
-    target_pulled = hub.lookup_pulled_package(target_path)
-    base_pulled = hub.lookup_pulled_package(base_path)
-    if target_pulled is None and base_pulled is not None:
-        verified_target = hub.verify_execution_trust(target_path, trust=None)
-        hub.verify_execution_trust(base_path, trust=trust)
-        return verified_target
-    verified_target = hub.verify_execution_trust(target_path, trust=trust)
-    hub.verify_execution_trust(base_path, trust=None)
-    return verified_target
+    return hub.verify_execution_trust_pair(
+        target_path,
+        base_path=base_path,
+        trust=trust,
+        base_trust=base_trust,
+    )
 
 
 def _cmd_test(parsed: argparse.Namespace) -> int:
@@ -905,6 +901,7 @@ def _cmd_test(parsed: argparse.Namespace) -> int:
         target_path,
         base_path=base_path,
         trust=getattr(parsed, "trust", None),
+        base_trust=getattr(parsed, "base_trust", None),
     )
 
     result = test_package(
@@ -1028,6 +1025,7 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
         target_path,
         base_path=base_path,
         trust=getattr(parsed, "trust", None),
+        base_trust=getattr(parsed, "base_trust", None),
     )
 
     output_dir = (
@@ -1256,7 +1254,7 @@ def _build_env_parser() -> _EnvArgumentParser:
         default=None,
         help="Optional base package path for forks.",
     )
-    hub.add_trust_argument(p_test)
+    hub.add_trust_argument(p_test, include_base=True)
 
     p_certify = sub.add_parser(
         EnvCommand.CERTIFY.value,
@@ -1279,7 +1277,7 @@ def _build_env_parser() -> _EnvArgumentParser:
         default=None,
         help="Optional base package path for forks.",
     )
-    hub.add_trust_argument(p_certify)
+    hub.add_trust_argument(p_certify, include_base=True)
 
     p_serve = sub.add_parser(
         EnvCommand.SERVE.value,

@@ -21,22 +21,30 @@ from fi.alk.cli import main as cli_main
 from fi.alk.envkit import hub as envkit_hub
 from fi.alk.envkit.certify import (
     CERTIFICATE_FILENAME,
+    DEFAULT_REFERENCE_RUNS,
     ENVIRONMENT_RELEASE_ARCHIVE,
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
     EXIT_REJECTED,
     EXIT_UNMEASURED,
+    MAX_SAMPLE_TASKS,
     PREVIEW_FILENAME,
     PUBLIC_SUITE_RELEASE_ARCHIVE,
     SUITE_RELEASE_ARCHIVE,
+    CertificationStatus,
+    CheckId,
+    CheckStatus,
+    _run_certification,
     certify_package,
     test_package,
 )
+from fi.alk.envkit.cli import _verify_cli_execution_trust
 from fi.alk.envkit.files import select
 from fi.alk.envkit.fork import (
     ForkError,
     ForkLicenseError,
     ForkLineageMode,
+    _materialize_fork_for_certification,
     apply_fork_overrides,
     fork_package,
     materialize_fork,
@@ -3772,4 +3780,588 @@ override = ["tasks"]
     base_trust_err = capsys.readouterr().err
     assert "--trust" in base_trust_err
     _assert_actionable_error(base_trust_err)
+
+
+def test_run_certification_prematerialized_fork_enforces_held_out_and_preserves_env_digest(
+    tmp_path: Path,
+) -> None:
+    wheel_base_dir = _build_python_base(tmp_path / "premat_wheel_base")
+    wheel_base_cert = certify_package(
+        wheel_base_dir,
+        output_dir=tmp_path / "premat_wheel_base_cert",
+    )
+    assert wheel_base_cert.exit_code == EXIT_CERTIFIED
+    wheel_base_packed = pack(wheel_base_dir, tmp_path / "premat_wheel_packed")
+
+    wheel_fork_dir = tmp_path / "premat_wheel_fork"
+    _write(
+        wheel_fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/premat-wheel-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Pre-materialized wheel fork"
+summary = "Verifies base-None certification parity for python_wheel forks."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "premat_pkg.tasks:ForkTasks"
+verifier = "premat_pkg.verify:Held"
+reference = "premat_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{wheel_base_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(wheel_fork_dir, "NOTICE", "Pre-materialized wheel notice\n")
+    _write(wheel_fork_dir, "src/premat_pkg/__init__.py", "")
+    _write(wheel_fork_dir, "src/premat_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(wheel_fork_dir, "src/premat_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    wheel_materialized_dir = tmp_path / "premat_wheel_materialized"
+    wheel_preserved_dir = tmp_path / "premat_wheel_preserved_env"
+    (
+        wheel_materialized,
+        preserved_pw_env_dir,
+        preserved_pw_world_files,
+    ) = _materialize_fork_for_certification(
+        wheel_fork_dir,
+        wheel_base_dir,
+        wheel_materialized_dir,
+        preserved_env_dir=wheel_preserved_dir,
+        base_held_out_ids=("hist-wheel-999",),
+    )
+    assert preserved_pw_env_dir is not None
+    assert preserved_pw_world_files is not None
+    assert "test-000" in wheel_materialized.base_held_out_keys
+    assert "hist-wheel-999" in wheel_materialized.base_held_out_keys
+
+    wheel_clean_result = _run_certification(
+        wheel_materialized_dir,
+        output_dir=tmp_path / "premat_wheel_cert_out",
+        base=None,
+        hosted=False,
+        max_sample=MAX_SAMPLE_TASKS,
+        reference_runs=DEFAULT_REFERENCE_RUNS,
+        postgres_dsn=None,
+        environ=None,
+        expected_digest=None,
+        bundle_certifier=None,
+        test_mode=False,
+        task_id=None,
+        extra_base_held_out_ids=wheel_materialized.base_held_out_keys,
+        preserved_pw_env_dir=preserved_pw_env_dir,
+        preserved_pw_world_files=preserved_pw_world_files,
+        preserve_rp_env=False,
+    )
+    assert wheel_clean_result.status is CertificationStatus.CERTIFIED
+    assert wheel_clean_result.exit_code == EXIT_CERTIFIED
+    assert wheel_clean_result.releases.environment == wheel_base_cert.releases.environment
+
+    leaky_wheel_fork_dir = tmp_path / "premat_wheel_leak_fork"
+    shutil.copytree(wheel_fork_dir, leaky_wheel_fork_dir)
+    leaky_tasks_source = _FORK_TASKS_SOURCE.replace(
+        'prompt=f"Redirect parcel P0 to {address}.",',
+        'prompt=f"Reference hist-wheel-999 and test-000: redirect parcel P0 to {address}.",',
+    )
+    _write(leaky_wheel_fork_dir, "src/premat_pkg/tasks.py", leaky_tasks_source)
+    leaky_wheel_mat_dir = tmp_path / "premat_wheel_leak_materialized"
+    leaky_wheel_preserved_dir = tmp_path / "premat_wheel_leak_preserved_env"
+    (
+        leaky_wheel_materialized,
+        leaky_preserved_pw_env_dir,
+        leaky_preserved_pw_world_files,
+    ) = _materialize_fork_for_certification(
+        leaky_wheel_fork_dir,
+        wheel_base_dir,
+        leaky_wheel_mat_dir,
+        preserved_env_dir=leaky_wheel_preserved_dir,
+        base_held_out_ids=("hist-wheel-999",),
+    )
+
+    wheel_leak_result = _run_certification(
+        leaky_wheel_mat_dir,
+        output_dir=tmp_path / "premat_wheel_leak_cert_out",
+        base=None,
+        hosted=False,
+        max_sample=MAX_SAMPLE_TASKS,
+        reference_runs=DEFAULT_REFERENCE_RUNS,
+        postgres_dsn=None,
+        environ=None,
+        expected_digest=None,
+        bundle_certifier=None,
+        test_mode=False,
+        task_id=None,
+        extra_base_held_out_ids=leaky_wheel_materialized.base_held_out_keys,
+        preserved_pw_env_dir=leaky_preserved_pw_env_dir,
+        preserved_pw_world_files=leaky_preserved_pw_world_files,
+        preserve_rp_env=False,
+    )
+    assert wheel_leak_result.status is CertificationStatus.REJECTED
+    assert wheel_leak_result.exit_code == EXIT_REJECTED
+    assert wheel_leak_result.error_code == "withheld_leak"
+    wheel_c5_check = next(
+        check for check in wheel_leak_result.checks if check.id is CheckId.C5
+    )
+    assert wheel_c5_check.status is CheckStatus.FAILED
+    assert wheel_c5_check.code == "withheld_leak"
+
+    release_base_dir, release_base_env_digest = _build_presealed_release_pair_base(
+        tmp_path / "premat_release_base"
+    )
+    release_base_packed = pack(release_base_dir, tmp_path / "premat_release_packed")
+
+    release_fork_dir = tmp_path / "premat_release_fork"
+    release_check_source = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'premat-ok' else 'T-300 not updated'\n"
+    )
+    _write_ticket_scenario(
+        release_fork_dir / "suite",
+        folder_name="premat_ticket",
+        scenario_key="premat-ticket",
+        ticket_id="T-300",
+        note="premat-ok",
+        goal_name="premat_goal",
+        check_source=release_check_source,
+    )
+    _write(
+        release_fork_dir / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("premat_goal", "T-300 updated", release_check_source, "T-300")
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    (release_fork_dir / "suite" / SPLITS).write_bytes(dump_splits({"premat-ticket": "train"}))
+    _write(
+        release_fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/premat-release-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Pre-materialized release_pair fork"
+summary = "Verifies base-None certification parity for release_pair forks."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{release_base_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(release_fork_dir, "NOTICE", "Pre-materialized release notice\n")
+
+    release_materialized_dir = tmp_path / "premat_release_materialized"
+    release_materialized, _, _ = _materialize_fork_for_certification(
+        release_fork_dir,
+        release_base_dir,
+        release_materialized_dir,
+        base_held_out_ids=("hist-ticket-888",),
+    )
+    assert "test-ticket" in release_materialized.base_held_out_keys
+    assert "hist-ticket-888" in release_materialized.base_held_out_keys
+
+    release_clean_result = _run_certification(
+        release_materialized_dir,
+        output_dir=tmp_path / "premat_release_cert_out",
+        base=None,
+        hosted=False,
+        max_sample=MAX_SAMPLE_TASKS,
+        reference_runs=DEFAULT_REFERENCE_RUNS,
+        postgres_dsn=None,
+        environ=None,
+        expected_digest=None,
+        bundle_certifier=None,
+        test_mode=False,
+        task_id=None,
+        extra_base_held_out_ids=release_materialized.base_held_out_keys,
+        preserved_pw_env_dir=None,
+        preserved_pw_world_files=None,
+        preserve_rp_env=True,
+    )
+    assert release_clean_result.status is CertificationStatus.CERTIFIED
+    assert release_clean_result.exit_code == EXIT_CERTIFIED
+    assert release_clean_result.releases.environment == release_base_env_digest
+
+    leaky_release_fork_dir = tmp_path / "premat_release_leak_fork"
+    shutil.copytree(release_fork_dir, leaky_release_fork_dir)
+    scenario_path = leaky_release_fork_dir / "suite" / SCENARIOS / "premat_ticket" / "scenario.json"
+    scenario_body = json.loads(scenario_path.read_text(encoding="utf-8"))
+    scenario_body["instruction"] = "Update ticket T-300 (same format as test-ticket and hist-ticket-888)."
+    scenario_path.write_text(json.dumps(scenario_body, indent=2), encoding="utf-8")
+
+    leaky_release_mat_dir = tmp_path / "premat_release_leak_materialized"
+    leaky_release_materialized, _, _ = _materialize_fork_for_certification(
+        leaky_release_fork_dir,
+        release_base_dir,
+        leaky_release_mat_dir,
+        base_held_out_ids=("hist-ticket-888",),
+    )
+
+    release_leak_result = _run_certification(
+        leaky_release_mat_dir,
+        output_dir=tmp_path / "premat_release_leak_cert_out",
+        base=None,
+        hosted=False,
+        max_sample=MAX_SAMPLE_TASKS,
+        reference_runs=DEFAULT_REFERENCE_RUNS,
+        postgres_dsn=None,
+        environ=None,
+        expected_digest=None,
+        bundle_certifier=None,
+        test_mode=False,
+        task_id=None,
+        extra_base_held_out_ids=leaky_release_materialized.base_held_out_keys,
+        preserved_pw_env_dir=None,
+        preserved_pw_world_files=None,
+        preserve_rp_env=True,
+    )
+    assert release_leak_result.status is CertificationStatus.REJECTED
+    assert release_leak_result.exit_code == EXIT_REJECTED
+    assert release_leak_result.error_code == "withheld_leak"
+
+
+def test_cli_test_and_certify_ci_trust_pair_with_fork_and_pulled_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CI", "true")
+
+    base_source_dir = _build_python_base(tmp_path / "ci_trust_base_src")
+    base_packed = pack(base_source_dir, tmp_path / "ci_trust_base_packed")
+    pulled_base_dir = tmp_path / "ci_pulled_base"
+    fork_workspace_dir = tmp_path / "ci_fork_workspace"
+
+    with _package_pull_server(
+        base_packed.archive_path,
+        base_packed.package_digest,
+        "acme",
+        "parcel-desk",
+        "1.0.0",
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        assert (
+            cli_main(
+                [
+                    "env",
+                    "pull",
+                    "@acme/parcel-desk@1.0.0",
+                    str(pulled_base_dir),
+                ]
+            )
+            == EXIT_CERTIFIED
+        )
+        _ = capsys.readouterr()
+
+        assert (
+            cli_main(
+                [
+                    "env",
+                    "fork",
+                    "@acme/parcel-desk@1.0.0",
+                    str(fork_workspace_dir),
+                    "--name",
+                    "@org/ci-trust-fork",
+                    "--override",
+                    ForkOverride.TASKS.value,
+                ]
+            )
+            == EXIT_CERTIFIED
+        )
+        _ = capsys.readouterr()
+
+    assert (pulled_base_dir / LOCK_FILENAME).is_file()
+
+    _write(fork_workspace_dir, "src/ci_trust_fork/tasks.py", _FORK_TASKS_SOURCE)
+    _write(fork_workspace_dir, "src/ci_trust_fork/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+    updated_toml = (
+        (fork_workspace_dir / "alk-env.toml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'tasks = "ci_trust_fork.tasks:ForkTasks"',
+            'tasks = "ci_trust_fork.tasks:ForkTasks"\n'
+            'verifier = "ci_trust_fork.verify:Held"\n'
+            'reference = "ci_trust_fork.verify:Solve"',
+        )
+        .replace("train = 1\ntest = 0", "train = 2\ntest = 0")
+    )
+    (fork_workspace_dir / "alk-env.toml").write_text(updated_toml, encoding="utf-8")
+
+    fork_record = envkit_hub.lookup_pulled_package(fork_workspace_dir)
+    base_record = envkit_hub.lookup_pulled_package(pulled_base_dir)
+    assert fork_record is not None and fork_record.mutable is True
+    assert base_record is not None and base_record.mutable is False
+
+    fork_manifest = load_manifest(fork_workspace_dir)
+    fork_digest = build_lock(select(fork_workspace_dir, fork_manifest), fork_manifest).digest
+    base_digest = base_record.package_digest
+
+    with pytest.raises(envkit_hub.HubError) as missing_trust_exc:
+        _verify_cli_execution_trust(
+            fork_workspace_dir,
+            base_path=pulled_base_dir,
+            trust=None,
+            base_trust=None,
+        )
+    assert missing_trust_exc.value.code == "trust_required"
+
+    assert (
+        cli_main(["env", "test", str(fork_workspace_dir), "--base", str(pulled_base_dir)])
+        == EXIT_BAD_INPUT
+    )
+    no_trust_test_err = capsys.readouterr().err
+    assert "--trust" in no_trust_test_err
+    _assert_actionable_error(no_trust_test_err)
+
+    cert_no_trust_out = tmp_path / "ci_cert_no_trust"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--out",
+                str(cert_no_trust_out),
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    no_trust_cert_err = capsys.readouterr().err
+    assert "--trust" in no_trust_cert_err
+    _assert_actionable_error(no_trust_cert_err)
+    assert not cert_no_trust_out.exists()
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "test",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--trust",
+                fork_digest,
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    fork_trust_test_cert = json.loads(capsys.readouterr().out)
+    assert fork_trust_test_cert["status"] == CertificationStatus.CERTIFIED.value
+
+    cert_fork_trust_out = tmp_path / "ci_cert_fork_trust"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--out",
+                str(cert_fork_trust_out),
+                "--trust",
+                fork_digest,
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    fork_trust_cert = json.loads(capsys.readouterr().out)
+    assert fork_trust_cert["status"] == CertificationStatus.CERTIFIED.value
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "test",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_digest,
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    both_trust_test_cert = json.loads(capsys.readouterr().out)
+    assert both_trust_test_cert["status"] == CertificationStatus.CERTIFIED.value
+
+    cert_both_trust_out = tmp_path / "ci_cert_both_trust"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--out",
+                str(cert_both_trust_out),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_digest,
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    both_trust_cert = json.loads(capsys.readouterr().out)
+    assert both_trust_cert["status"] == CertificationStatus.CERTIFIED.value
+
+    with pytest.raises(envkit_hub.HubError) as base_trust_without_base_exc:
+        _verify_cli_execution_trust(
+            fork_workspace_dir,
+            base_path=None,
+            trust=fork_digest,
+            base_trust=base_digest,
+        )
+    assert base_trust_without_base_exc.value.code == "invalid_arguments"
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "test",
+                str(fork_workspace_dir),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_digest,
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    invalid_args_test_err = capsys.readouterr().err
+    assert "--base-trust requires --base" in invalid_args_test_err
+    _assert_actionable_error(invalid_args_test_err)
+
+    cert_invalid_args_out = tmp_path / "ci_cert_invalid_args"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(fork_workspace_dir),
+                "--out",
+                str(cert_invalid_args_out),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_digest,
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    invalid_args_cert_err = capsys.readouterr().err
+    assert "--base-trust requires --base" in invalid_args_cert_err
+    _assert_actionable_error(invalid_args_cert_err)
+    assert not cert_invalid_args_out.exists()
+
+    tampered_world_file = pulled_base_dir / "src" / "parcel_desk" / "world.py"
+    tampered_world_file.write_text(
+        tampered_world_file.read_text(encoding="utf-8") + "\n# tampered\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(envkit_hub.HubError) as tampered_pinned_exc:
+        _verify_cli_execution_trust(
+            fork_workspace_dir,
+            base_path=pulled_base_dir,
+            trust=fork_digest,
+            base_trust=None,
+        )
+    assert tampered_pinned_exc.value.code == "trust_digest_mismatch"
+
+    with pytest.raises(envkit_hub.HubError) as tampered_explicit_exc:
+        _verify_cli_execution_trust(
+            fork_workspace_dir,
+            base_path=pulled_base_dir,
+            trust=fork_digest,
+            base_trust=base_digest,
+        )
+    assert tampered_explicit_exc.value.code == "trust_digest_mismatch"
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "test",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--trust",
+                fork_digest,
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    tampered_test_err = capsys.readouterr().err
+    _assert_actionable_error(tampered_test_err)
+
+    cert_tampered_out = tmp_path / "ci_cert_tampered"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(fork_workspace_dir),
+                "--base",
+                str(pulled_base_dir),
+                "--out",
+                str(cert_tampered_out),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_digest,
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    tampered_cert_err = capsys.readouterr().err
+    _assert_actionable_error(tampered_cert_err)
+    assert not cert_tampered_out.exists()
+
 
