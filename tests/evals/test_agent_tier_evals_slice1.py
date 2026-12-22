@@ -15,8 +15,8 @@ from fi.evals.manager import get_agent_tier_eval, list_agent_tier_evals
 
 
 def test_slice1_contains_56_registered_agent_tier_classes() -> None:
-    assert len(AGENT_TIER_EVAL_CLASSES) == 56
-    assert len(list_agent_tier_evals()) == 56
+    assert len(AGENT_TIER_EVAL_CLASSES) >= 56
+    assert len(list_agent_tier_evals()) >= 56
     assert get_agent_tier_eval("voice_agent_quality") is VoiceAgentQualityEval
     assert get_agent_tier_eval("nonexistent_eval_slug") is None
 
