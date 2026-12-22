@@ -11,7 +11,7 @@ import sys
 import tarfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -667,13 +667,17 @@ def test_local_only_accepted_before_and_after_every_subcommand(
     assert cli_main(["env", "list", "--local-only"]) == 0
     capsys.readouterr()
 
-    # Serve accepts --local-only in both positions (returns 2 on python_wheel before AK-21, never argparse error).
-    assert cli_main(["env", "--local-only", "serve", str(init_before)]) == 2
-    err_before = capsys.readouterr().err
-    assert "AK-21" in err_before or "BenchReleases" in err_before
-    assert cli_main(["env", "serve", str(init_before), "--local-only"]) == 2
-    err_after = capsys.readouterr().err
-    assert "AK-21" in err_after or "BenchReleases" in err_after
+    served_handles: list[envkit_cli.ServeHandle] = []
+    monkeypatch.setattr(
+        envkit_cli, "_run_serve_server", lambda handle: served_handles.append(handle)
+    )
+    assert cli_main(["env", "--local-only", "serve", str(init_before)]) == 0
+    capsys.readouterr()
+    assert len(served_handles) == 1
+    assert cli_main(["env", "serve", str(init_before), "--local-only"]) == 0
+    capsys.readouterr()
+    assert len(served_handles) == 2
+    assert all(handle._closed for handle in served_handles)
 
 
 # ---------------------------------------------------------------------------
@@ -1205,52 +1209,51 @@ def test_env_serve_refuses_non_loopback_host_and_invalid_port(
         _assert_actionable_error(capsys.readouterr().err)
 
 
-def test_env_serve_python_wheel_exits_2_until_ak21_and_loads_when_available(
+def test_env_serve_python_wheel_loads_real_package_task_runner_and_handles_missing_backend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    pkg = _build_python_wheel_package(tmp_path / "wheel_pkg")
+    fastapi_testclient = pytest.importorskip("fastapi.testclient")
+    package_dir = _build_python_wheel_package(tmp_path / "wheel_pkg")
 
-    # Current build (without AK-21 PackageTaskRunner / BenchReleases): exits 2 with clear guidance.
-    exit_code = cli_main(["env", "serve", str(pkg)])
-    err = capsys.readouterr().err
-    assert exit_code == 2
-    assert "python_wheel" in err
-    assert "AK-21" in err or "BenchReleases" in err
-    _assert_actionable_error(err)
+    observed: dict[str, Any] = {}
 
-    # When AK-21 PackageTaskRunner and BenchReleases are present, serve builds an ors_router app.
-    rp_pkg = _build_release_pair_package(tmp_path / "rp_backing")
-    from fi.alk.harness.bundle_releases import BundleReleases
+    def _inspect_serve_handle(handle: envkit_cli.ServeHandle) -> None:
+        observed["handle"] = handle
+        assert handle.host == "127.0.0.1"
+        assert handle.port == 8791
+        assert "parcel_desk" in handle.environments
 
-    class _FakePackageTaskRunner:
-        pass
+        headers = trainer._headers(handle.api_key, handle.secret_key)
+        with fastapi_testclient.TestClient(handle.app) as client:
+            assert client.get("/list_environments").status_code == 401
+            environments_response = client.get("/list_environments", headers=headers)
+            assert environments_response.status_code == 200
+            assert "parcel_desk" in environments_response.json()
 
-    class _FakeBenchReleases(BundleReleases):
-        def __init__(self, bundle_root: str | Path, **kwargs: Any) -> None:
-            del bundle_root, kwargs
-            super().__init__([(rp_pkg / "environment", rp_pkg / "suite")])
+    monkeypatch.setattr(envkit_cli, "_run_serve_server", _inspect_serve_handle)
 
-    fake_runner_mod = ModuleType("fi.alk.envkit.runner")
-    fake_runner_mod.PackageTaskRunner = _FakePackageTaskRunner  # type: ignore[attr-defined]
-    fake_bench_mod = ModuleType("fi.alk.harness.bench_releases")
-    fake_bench_mod.BenchReleases = _FakeBenchReleases  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fi.alk.envkit.runner", fake_runner_mod)
-    monkeypatch.setitem(sys.modules, "fi.alk.harness.bench_releases", fake_bench_mod)
+    assert cli_main(["env", "serve", str(package_dir), "--port", "8791"]) == 0
+    serve_output = capsys.readouterr().out
+    assert "127.0.0.1:8791" in serve_output
+    assert "FI_API_KEY=" in serve_output
+    assert "FI_SECRET_KEY=" in serve_output
+    handle = observed["handle"]
+    assert f"export FI_API_KEY={handle.api_key}" in serve_output
+    assert f"export FI_SECRET_KEY={handle.secret_key}" in serve_output
+    assert handle._closed is True
 
-    captured_handles: list[envkit_cli.ServeHandle] = []
     monkeypatch.setattr(
-        envkit_cli, "_run_serve_server", lambda handle: captured_handles.append(handle)
+        envkit_cli, "_try_load_python_wheel_serve_backend", lambda: None
     )
-
-    assert cli_main(["env", "serve", str(pkg), "--port", "8791"]) == 0
-    serve_out = capsys.readouterr().out
-    assert "127.0.0.1:8791" in serve_out
-    assert "FI_API_KEY=" in serve_out
-    assert "FI_SECRET_KEY=" in serve_out
-    assert len(captured_handles) == 1
-    captured_handles[0].close()
+    exit_code = cli_main(["env", "serve", str(package_dir)])
+    error_output = capsys.readouterr().err
+    assert exit_code == 2
+    assert "python_wheel" in error_output
+    assert "PackageTaskRunner" in error_output
+    assert "BenchReleases" in error_output
+    _assert_actionable_error(error_output)
 
 
 def test_env_serve_release_pair_builds_ors_router_prints_keys_and_completes_trainer_episode(

@@ -168,6 +168,15 @@ def _try_load_python_wheel_serve_backend() -> tuple[Any, Any] | None:
     return runner_cls, bench_cls
 
 
+def _missing_python_wheel_serve_backend_error(package_dir: str | Path) -> EnvCliError:
+    return EnvCliError(
+        "serving python_wheel packages requires fi.alk.envkit.runner.PackageTaskRunner "
+        "and fi.alk.harness.bench_releases.BenchReleases, which could not be loaded.",
+        f"run 'alk env test {package_dir}' or 'alk env certify {package_dir}' locally, "
+        "or serve a release_pair package.",
+    )
+
+
 def _safe_extract_archive(archive_path: Path, destination: Path) -> None:
     resolved_dest = destination.resolve()
     resolved_dest.mkdir(parents=True, exist_ok=True)
@@ -306,12 +315,7 @@ def _load_python_wheel_releases(
 ) -> tuple[Any, Callable[[], None]]:
     backend = _try_load_python_wheel_serve_backend()
     if backend is None:
-        raise EnvCliError(
-            "serving python_wheel packages is not available in this build yet: "
-            "it awaits AK-21 (fi.alk.envkit.runner.PackageTaskRunner) and BenchReleases.",
-            f"run 'alk env test {package_dir}' or 'alk env certify {package_dir}' locally, "
-            "or serve a release_pair package.",
-        )
+        raise _missing_python_wheel_serve_backend_error(package_dir)
     _, bench_releases_cls = backend
     scratch_dir = tempfile.TemporaryDirectory(prefix="alk-env-serve-wheel-")
     scratch_root = Path(scratch_dir.name)
@@ -399,12 +403,7 @@ def build_serve_app(
 
     if manifest.kind is PackageKind.PYTHON_WHEEL:
         if _try_load_python_wheel_serve_backend() is None:
-            raise EnvCliError(
-                "serving python_wheel packages is not available in this build yet: "
-                "it awaits AK-21 (fi.alk.envkit.runner.PackageTaskRunner) and BenchReleases.",
-                f"run 'alk env test {package_dir}' or 'alk env certify {package_dir}' locally, "
-                "or serve a release_pair package.",
-            )
+            raise _missing_python_wheel_serve_backend_error(package_dir)
     elif manifest.kind is not PackageKind.RELEASE_PAIR:
         raise EnvCliError(
             f"local serving is not supported for '{manifest.kind.value}' packages yet.",
