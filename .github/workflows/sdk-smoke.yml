@@ -675,11 +675,13 @@ jobs:
               tests/harness/test_runtime_repair.py \
               tests/harness/test_runtime_builder_regressions.py \
               tests/harness/test_runtime_selection_admission.py \
+              tests/harness/test_dockerfile_spec_parsing.py \
               tests/harness/test_nudge_turn.py \
               tests/harness/test_seed_rows.py \
               tests/harness/test_builder_chat.py \
               --deselect tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta \
               tests/harness/test_hosted_conversation.py \
+              tests/harness/test_design_check_and_loop_fixes.py \
               tests/harness/test_source_tool_evidence.py \
               tests/harness/test_source_directory_names.py \
               tests/harness/test_storage_decision_admission.py \
