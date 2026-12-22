@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..bench.hosted_benchmark_entrypoint import release_manifest_digest
 from ..harness.corpora.index import (
     IndexReport,
     count_corpus_document_overlap,
@@ -102,23 +103,29 @@ def _write_minimal_synth_environment(env_dir: Path, *, name: str, adapter: Synth
         }
         for t in adapter.tools()
     ]
-    (env_dir / "tools.json").write_text(json.dumps(tools_payload, indent=2) + "\n", encoding="utf-8")
-    (env_dir / "policy.json").write_text(
-        json.dumps({"rules": [], "parameters": []}, indent=2) + "\n", encoding="utf-8"
-    )
-    digest = "sha256:" + hashlib.sha256(
-        json.dumps(
-            {"name": name, "adapter": adapter.name, "tools": tools_payload},
-            sort_keys=True,
-        ).encode("utf-8")
-    ).hexdigest()
-    release_payload = {
+    tools_bytes = (json.dumps(tools_payload, indent=2) + "\n").encode("utf-8")
+    policy_bytes = (json.dumps({"rules": [], "parameters": []}, indent=2) + "\n").encode("utf-8")
+    (env_dir / "tools.json").write_bytes(tools_bytes)
+    (env_dir / "policy.json").write_bytes(policy_bytes)
+
+    files_map = {"policy.json": policy_bytes, "tools.json": tools_bytes}
+    file_records = [
+        {
+            "path": rel,
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size": len(content),
+        }
+        for rel, content in sorted(files_map.items())
+    ]
+    release_payload: dict[str, Any] = {
         "schema_version": "futureagi.environment-release.v1",
-        "digest": digest,
         "name": name,
         "source": "corpus",
         "adapter": adapter.name,
+        "files": file_records,
     }
+    digest = release_manifest_digest(release_payload)
+    release_payload["digest"] = digest
     (env_dir / "release.json").write_text(
         json.dumps(release_payload, indent=2) + "\n", encoding="utf-8"
     )
@@ -460,6 +467,12 @@ def seal_synthetic_corpus(
         merged_proofs: dict[str, Any] = dict(extra_proofs)
         authoritative_proofs: dict[str, Any] = {
             "engine": "synth_corpus",
+            "environment": env_digest,
+            "corpus": {
+                "engine": "corpus_index",
+                "document_overlap": doc_overlap,
+                "blind_load_failures": blind_load_failures,
+            },
             "spec_digest": spec.spec_digest,
             "spec": spec.model_dump(mode="json"),
             "snapshot": report.document.snapshot,
