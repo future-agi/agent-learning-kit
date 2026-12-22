@@ -60,12 +60,15 @@ from fi.alk.harness.releases import (
 from fi.alk.harness.submit_secrets import SecretPlan
 
 from .certify import (
+    DEFAULT_REFERENCE_RUNS,
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
     EXIT_REJECTED,
     EXIT_UNMEASURED,
+    MAX_SAMPLE_TASKS,
     CertificationResult,
     CheckStatus,
+    _run_certification,
     certify_package,
 )
 from .files import (
@@ -94,6 +97,7 @@ from .manifest import (
     ManifestError,
     PackageKind,
     load_manifest,
+    load_manifest_toml,
 )
 from .package import (
     _DIGEST_RE,
@@ -147,6 +151,7 @@ __all__ = [
     "register_cli_subcommands",
     "validate_pure_python_wheel",
     "verify_execution_trust",
+    "verify_execution_trust_pair",
 ]
 
 SUBMISSIONS_ENDPOINT: Final[str] = "/simulate/api/hub/submissions/"
@@ -1494,7 +1499,10 @@ def record_pulled_package(
         not effective_tree_digest
         and resolved_dest.is_dir()
         and not effective_locked
-        and not (resolved_dest / "environment" / ENVIRONMENT_MANIFEST).is_file()
+        and (
+            (resolved_dest / MANIFEST_FILENAME).is_file()
+            or not (resolved_dest / "environment" / ENVIRONMENT_MANIFEST).is_file()
+        )
     ):
         effective_tree_digest = _compute_directory_tree_digest(resolved_dest)
 
@@ -1590,14 +1598,26 @@ def lookup_pulled_package(
     return _match_ledger_record(records, inspection)
 
 
-def add_trust_argument(parser: argparse.ArgumentParser) -> None:
-    """Register ``--trust sha256:<hex>`` on execution subcommand parsers."""
+def add_trust_argument(
+    parser: argparse.ArgumentParser,
+    *,
+    include_base: bool = False,
+) -> None:
+    """Register ``--trust sha256:<hex>`` (and optional ``--base-trust``) on execution parsers."""
     parser.add_argument(
         "--trust",
         default=None,
         metavar="sha256:<hex>",
         help="Trust a pulled package with this exact sha256:<hex> digest for non-interactive runs.",
     )
+    if include_base:
+        parser.add_argument(
+            "--base-trust",
+            dest="base_trust",
+            default=None,
+            metavar="sha256:<hex>",
+            help="Trust a pulled --base package with this exact sha256:<hex> digest for non-interactive runs.",
+        )
 
 
 def verify_execution_trust(
@@ -1797,6 +1817,123 @@ def verify_execution_trust(
             code="trust_declined",
         )
     return verified_digest
+
+
+def _extract_pinned_base_digest(target_path: Path) -> str | None:
+    """Return validated ``[base].digest`` from a verified fork directory or packed archive."""
+    resolved = target_path.expanduser().resolve()
+    manifest: EnvPackageManifest | None = None
+    if resolved.is_dir():
+        manifest_file = resolved / MANIFEST_FILENAME
+        if manifest_file.is_file() and not manifest_file.is_symlink():
+            try:
+                manifest = load_manifest(manifest_file)
+            except (ManifestError, ValidationError, OSError):
+                return None
+    elif resolved.is_file() and resolved.name.lower().endswith((".tar.gz", ".tgz")):
+        try:
+            entries = _read_tar_entries(
+                resolved,
+                max_archive_bytes=MAX_UPLOAD_ARCHIVE_BYTES,
+                max_unpacked_bytes=MAX_UPLOAD_ARCHIVE_BYTES,
+                label=resolved.name,
+                require_gzip=True,
+                exit_code=EXIT_BAD_INPUT,
+                invalid_code="trust_digest_mismatch",
+            )
+            raw_manifest = entries.get(MANIFEST_FILENAME)
+            if raw_manifest is None:
+                top_dirs = {
+                    PurePosixPath(member_path).parts[0]
+                    for member_path in entries
+                    if len(PurePosixPath(member_path).parts) >= 2
+                }
+                if len(top_dirs) == 1:
+                    only_top = next(iter(top_dirs))
+                    raw_manifest = entries.get(f"{only_top}/{MANIFEST_FILENAME}")
+            if raw_manifest is not None:
+                manifest = load_manifest_toml(raw_manifest.decode("utf-8"))
+        except (HubError, ManifestError, ValidationError, UnicodeDecodeError, OSError):
+            return None
+    if manifest is None or manifest.base is None:
+        return None
+    digest = manifest.base.digest
+    return digest if _is_valid_digest(digest) else None
+
+
+def verify_execution_trust_pair(
+    target_path: str | Path,
+    *,
+    base_path: str | Path | None = None,
+    trust: str | None = None,
+    base_trust: str | None = None,
+    interactive: bool | None = None,
+    prompt_fn: Callable[[str], str] | None = None,
+    ledger_path: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Enforce execution trust for a package target and an optional ``--base`` path."""
+    if trust is not None and not _is_valid_digest(trust):
+        raise HubError(
+            f"invalid --trust digest {trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
+            "pass the exact package digest as '--trust sha256:<hex>' or omit '--trust'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="invalid_trust_digest",
+        )
+    if base_trust is not None and not _is_valid_digest(base_trust):
+        raise HubError(
+            f"invalid --base-trust digest {base_trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
+            "pass the exact base package digest as '--base-trust sha256:<hex>' or omit '--base-trust'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="invalid_trust_digest",
+        )
+    if base_path is None:
+        if base_trust is not None:
+            raise HubError(
+                "--base-trust requires --base.",
+                "pass '--base <path>' alongside '--base-trust' or omit '--base-trust'.",
+                exit_code=EXIT_BAD_INPUT,
+                code="invalid_arguments",
+            )
+        return verify_execution_trust(
+            target_path,
+            trust=trust,
+            interactive=interactive,
+            prompt_fn=prompt_fn,
+            ledger_path=ledger_path,
+            environ=environ,
+        )
+
+    trust_kwargs: dict[str, Any] = {
+        "interactive": interactive,
+        "prompt_fn": prompt_fn,
+        "ledger_path": ledger_path,
+        "environ": environ,
+    }
+    if base_trust is not None:
+        verified_target = verify_execution_trust(target_path, trust=trust, **trust_kwargs)
+        verify_execution_trust(base_path, trust=base_trust, **trust_kwargs)
+        return verified_target
+
+    target_pulled = lookup_pulled_package(
+        target_path, ledger_path=ledger_path, environ=environ
+    )
+    base_pulled = lookup_pulled_package(
+        base_path, ledger_path=ledger_path, environ=environ
+    )
+    if target_pulled is None and base_pulled is not None:
+        verified_target = verify_execution_trust(target_path, trust=None, **trust_kwargs)
+        verify_execution_trust(base_path, trust=trust, **trust_kwargs)
+        return verified_target
+
+    verified_target = verify_execution_trust(target_path, trust=trust, **trust_kwargs)
+    pinned_base_digest = (
+        _extract_pinned_base_digest(Path(target_path))
+        if base_pulled is not None and trust is not None and verified_target is not None
+        else None
+    )
+    verify_execution_trust(base_path, trust=pinned_base_digest, **trust_kwargs)
+    return verified_target
 
 
 # ---------------------------------------------------------------------------
@@ -2786,6 +2923,21 @@ def _read_verified_package(
     exit_code: int = EXIT_REJECTED,
     invalid_code: str = "package_integrity_error",
 ) -> Any:
+    streaming_unpacked_limit = (
+        max_unpacked_bytes
+        if max_unpacked_bytes is not None
+        else MAX_UPLOAD_ARCHIVE_BYTES
+    )
+    _read_tar_entries(
+        archive_path,
+        max_archive_bytes=max_archive_bytes,
+        max_unpacked_bytes=streaming_unpacked_limit,
+        max_members=MAX_ARCHIVE_MEMBERS,
+        label=archive_path.name,
+        require_gzip=True,
+        exit_code=exit_code,
+        invalid_code=invalid_code,
+    )
     try:
         return read_package(
             archive_path,
@@ -2831,6 +2983,7 @@ def _materialize_input_source(
     scratch: Path,
     *,
     max_archive_bytes: int,
+    max_unpacked_bytes: int | None = None,
 ) -> tuple[Path, bool]:
     """Return ``(source_root, from_packed_archive)`` for a directory, sdist, or packed archive."""
     if not source_path.exists():
@@ -2864,6 +3017,7 @@ def _materialize_input_source(
     if _archive_has_package_lock(source_path, max_archive_bytes=max_archive_bytes):
         loaded = _read_verified_package(
             source_path,
+            max_unpacked_bytes=max_unpacked_bytes,
             max_archive_bytes=max_archive_bytes,
             exit_code=EXIT_BAD_INPUT,
             invalid_code="package_invalid",
@@ -3520,6 +3674,7 @@ def push_package(
     base_url: str | None = None,
     wheelhouse: str | Path | None = None,
     trust: str | None = None,
+    base_trust: str | None = None,
     interactive: bool | None = None,
     prompt_fn: Callable[[str], str] | None = None,
     ledger_path: str | Path | None = None,
@@ -3563,31 +3718,16 @@ def push_package(
     base_path = Path(base).expanduser() if base is not None else None
     wheelhouse_path = Path(wheelhouse).expanduser() if wheelhouse is not None else None
 
-    if trust is not None and not _is_valid_digest(trust):
-        raise HubError(
-            f"invalid --trust digest {trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
-            "pass the exact package digest as '--trust sha256:<hex>' or omit '--trust'.",
-            exit_code=EXIT_BAD_INPUT,
-            code="invalid_trust_digest",
-        )
-
-    trust_kwargs: dict[str, Any] = {
-        "interactive": interactive,
-        "prompt_fn": prompt_fn,
-        "ledger_path": ledger_path,
-        "environ": active_env,
-    }
-    if base_path is None:
-        verify_execution_trust(source_path, trust=trust, **trust_kwargs)
-    else:
-        source_pulled = lookup_pulled_package(source_path, ledger_path=ledger_path, environ=active_env)
-        base_pulled = lookup_pulled_package(base_path, ledger_path=ledger_path, environ=active_env)
-        if source_pulled is None and base_pulled is not None:
-            verify_execution_trust(source_path, trust=None, **trust_kwargs)
-            verify_execution_trust(base_path, trust=trust, **trust_kwargs)
-        else:
-            verify_execution_trust(source_path, trust=trust, **trust_kwargs)
-            verify_execution_trust(base_path, trust=None, **trust_kwargs)
+    verify_execution_trust_pair(
+        source_path,
+        base_path=base_path,
+        trust=trust,
+        base_trust=base_trust,
+        interactive=interactive,
+        prompt_fn=prompt_fn,
+        ledger_path=ledger_path,
+        environ=active_env,
+    )
 
     with tempfile.TemporaryDirectory(prefix="alk-env-push-") as push_tmp:
         scratch = Path(push_tmp)
@@ -3595,6 +3735,7 @@ def push_package(
             source_path,
             scratch,
             max_archive_bytes=max_archive_bytes,
+            max_unpacked_bytes=max_unpacked_bytes,
         )
 
         manifest_path = source_root / MANIFEST_FILENAME
@@ -3619,6 +3760,11 @@ def push_package(
         license_decision = _check_push_license(manifest, visibility=visibility)
 
         cert_base_path: Path | None = base_path
+        fork_prematerialized = False
+        fork_base_held_out_keys: tuple[str, ...] = ()
+        preserved_pw_env_dir: Path | None = None
+        preserved_pw_world_files: Mapping[str, bytes] | None = None
+        preserve_rp_env = False
         if (
             base_path is not None
             and manifest.base is not None
@@ -3627,22 +3773,20 @@ def push_package(
             from . import fork as envkit_fork
 
             materialized_dir = scratch / "materialized_fork"
+            effective_hosted = envkit_fork.is_hosted_or_sandbox_process(active_env)
             try:
-                materialized = envkit_fork.apply_fork_overrides(
+                (
+                    materialized,
+                    preserved_pw_env_dir,
+                    preserved_pw_world_files,
+                ) = envkit_fork._materialize_fork_for_certification(
                     source_root,
                     base_path,
                     materialized_dir,
-                    overwrite=True,
+                    preserved_env_dir=scratch / "fork_preserved_env",
+                    hosted=effective_hosted,
                     environ=active_env,
                 )
-                if materialized.manifest.kind is PackageKind.PYTHON_WHEEL:
-                    envkit_fork._check_python_wheel_fork_split_leak(
-                        materialized.destination,
-                        materialized.manifest,
-                        materialized.base_held_out_keys,
-                        hosted=envkit_fork.is_hosted_or_sandbox_process(active_env),
-                        environ=active_env,
-                    )
             except envkit_fork.ForkError as exc:
                 raise HubError(
                     exc.what,
@@ -3651,9 +3795,25 @@ def push_package(
                     code=exc.code,
                     payload=exc.payload,
                 ) from exc
+
+            if materialized.manifest.kind is PackageKind.PYTHON_WHEEL:
+                assert materialized.manifest.entrypoints is not None
+                for required_field in ("tasks", "verifier", "reference"):
+                    if getattr(materialized.manifest.entrypoints, required_field) is None:
+                        raise HubError(
+                            f"fork is missing entrypoints.{required_field}; "
+                            f"a fork never inherits its base's withheld {required_field}.",
+                            f"declare entrypoints.{required_field} in {MANIFEST_FILENAME} and try again.",
+                            exit_code=EXIT_BAD_INPUT,
+                            code=f"fork_{required_field}_required",
+                        )
+
             source_root = materialized.destination
             manifest = materialized.manifest
             license_decision = _check_push_license(manifest, visibility=visibility)
+            fork_base_held_out_keys = tuple(sorted(materialized.base_held_out_keys))
+            preserve_rp_env = manifest.kind is PackageKind.RELEASE_PAIR
+            fork_prematerialized = True
             cert_base_path = None
 
         staged_dir = scratch / "staged"
@@ -3672,12 +3832,32 @@ def push_package(
         )
 
         # Certify the exact staged package locally before asking to upload or publish.
-        cert_result = certify_package(
-            staged_dir,
-            output_dir=scratch / "local_cert",
-            base=cert_base_path,
-            environ=active_env,
-        )
+        if fork_prematerialized:
+            cert_result = _run_certification(
+                staged_dir,
+                output_dir=scratch / "local_cert",
+                base=None,
+                hosted=False,
+                max_sample=MAX_SAMPLE_TASKS,
+                reference_runs=DEFAULT_REFERENCE_RUNS,
+                postgres_dsn=None,
+                environ=active_env,
+                expected_digest=None,
+                bundle_certifier=None,
+                test_mode=False,
+                task_id=None,
+                extra_base_held_out_ids=fork_base_held_out_keys,
+                preserved_pw_env_dir=preserved_pw_env_dir,
+                preserved_pw_world_files=preserved_pw_world_files,
+                preserve_rp_env=preserve_rp_env,
+            )
+        else:
+            cert_result = certify_package(
+                staged_dir,
+                output_dir=scratch / "local_cert",
+                base=cert_base_path,
+                environ=active_env,
+            )
         if cert_result.exit_code != EXIT_CERTIFIED:
             detail = _local_cert_failure_detail(cert_result)
             raise HubError(
@@ -4516,21 +4696,6 @@ def _pull_from_hub(
                 label="package",
             )
 
-            # Streaming tar validation guards against gzip/tar bombs before read_package.
-            _read_tar_entries(
-                tmp_archive,
-                max_archive_bytes=max_archive_bytes,
-                max_unpacked_bytes=(
-                    max_unpacked_bytes
-                    if max_unpacked_bytes is not None
-                    else MAX_UPLOAD_ARCHIVE_BYTES
-                ),
-                label="package",
-                require_gzip=True,
-                exit_code=EXIT_REJECTED,
-                invalid_code="package_integrity_error",
-            )
-
             loaded = _read_verified_package(
                 tmp_archive,
                 expected_digest=expected_package_digest,
@@ -5128,16 +5293,26 @@ def _pull_from_registry(
         release_metadata=metadata if isinstance(metadata, Mapping) else None,
     )
 
+    inspected = _inspect_target_for_trust(final_destination)
+    recorded_package_digest = (
+        verified_package_digest
+        if is_locked_package
+        else (inspected.package_digest or verified_package_digest)
+    )
+
     record_pulled_package(
         final_destination,
         ref=resolved_ref.canonical,
         handle=resolved_ref.handle,
         name=resolved_ref.name,
         version=resolved_ref.version,
-        package_digest=verified_package_digest,
+        package_digest=recorded_package_digest,
         archive_sha256=verified_archive_sha,
         source=PullSource.REGISTRY,
+        environment_digest=inspected.environment_digest,
+        public_suite_digest=inspected.public_suite_digest,
         locked=is_locked_package,
+        tree_digest=inspected.tree_digest,
         ledger_path=ledger_path,
         environ=environ,
     )
@@ -5149,11 +5324,13 @@ def _pull_from_registry(
         handle=resolved_ref.handle,
         name=resolved_ref.name,
         version=resolved_ref.version,
-        package_digest=verified_package_digest,
+        package_digest=recorded_package_digest,
         archive_sha256=verified_archive_sha,
         destination=final_destination,
         files_unpacked=files_unpacked,
         manifest=manifest_obj,
+        environment_digest=inspected.environment_digest,
+        public_suite_digest=inspected.public_suite_digest,
         license_package=license_package,
         license_data=license_data,
         license_notice=license_notice,
@@ -5307,6 +5484,7 @@ def _cmd_push(parsed: argparse.Namespace) -> int:
             base_url=parsed.base_url,
             wheelhouse=parsed.wheelhouse,
             trust=getattr(parsed, "trust", None),
+            base_trust=getattr(parsed, "base_trust", None),
         )
     except HubError as exc:
         if exc.payload is not None:
@@ -5415,7 +5593,7 @@ def register_cli_subcommands(
         default=None,
         help="Local directory of pure-Python wheels to satisfy requirements.lock offline.",
     )
-    add_trust_argument(p_push)
+    add_trust_argument(p_push, include_base=True)
 
     p_pull = subparsers.add_parser(
         HubCommand.PULL.value,

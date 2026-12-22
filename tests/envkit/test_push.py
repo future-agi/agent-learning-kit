@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -30,11 +32,13 @@ from fi.alk.envkit.certify import (
     EXIT_CERTIFIED,
     EXIT_REJECTED,
     EXIT_UNMEASURED,
+    certify_package,
 )
 from fi.alk.envkit.files import select as select_files
 from fi.alk.envkit.manifest import load_manifest
 from fi.alk.envkit.package import (
     LOCK_FILENAME,
+    MAX_ARCHIVE_MEMBERS,
     MAX_PYTHON_WHEEL_UNPACKED_BYTES,
     MAX_UPLOAD_ARCHIVE_BYTES,
     build_lock,
@@ -2340,5 +2344,849 @@ setup(
             loaded_setup = read_package(rec_setup, expected_digest=res_setup.package_digest)
             assert "setup.py" not in loaded_setup.files
             assert any(p.startswith("wheels/") and p.endswith(".whl") for p in loaded_setup.files)
+
+
+def _build_release_pair_source(
+    root: Path,
+    *,
+    name: str = "@acme/ticket-desk",
+    withheld_globs: list[str] | None = None,
+    scenarios_spec: list[tuple[str, str, str, str, str, str]] | None = None,
+) -> Path:
+    from fi.alk.harness.catalogue import SubGoal
+    from fi.alk.harness.folder import check_file
+    from fi.alk.harness.releases import (
+        POLICY,
+        SCENARIOS,
+        SPLITS,
+        SUB_GOALS,
+        TOOLS,
+        WORLD,
+        WORLD_IMPLEMENTATION,
+        seal_environment_release,
+        seal_suite_release,
+        world_tool_specs,
+    )
+    from fi.alk.harness.suite_splits import dump_splits
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save as save_world
+
+    env_dir = root / "environment"
+    suite_dir = root / "suite"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    suite_dir.mkdir(parents=True, exist_ok=True)
+
+    tools = [
+        {
+            "name": "update_ticket",
+            "description": "Update a ticket note.",
+            "parameters": {
+                "type": "object",
+                "required": ["ticket_id", "note"],
+                "properties": {
+                    "ticket_id": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+            },
+            "mutates_state": True,
+        }
+    ]
+    policy = {
+        "rules": [
+            {"id": "r1", "text": "Update the requested ticket.", "class": "agent_policy"}
+        ]
+    }
+    (env_dir / TOOLS).write_text(json.dumps(tools, indent=2), encoding="utf-8")
+    (env_dir / POLICY).write_text(json.dumps(policy, indent=2), encoding="utf-8")
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "ticket_desk"
+    world.store.apply(
+        "CREATE TABLE tickets (ticket_id TEXT PRIMARY KEY, note TEXT NOT NULL);"
+        "INSERT INTO tickets VALUES ('T-1', 'open'), ('T-2', 'open');"
+    )
+    world.handlers = {
+        "update_ticket": (
+            "def handle(arguments, db):\n"
+            "    db.execute('UPDATE tickets SET note = ? WHERE ticket_id = ?', "
+            "(arguments['note'], arguments['ticket_id']))\n"
+            "    return {'ok': True}\n"
+        )
+    }
+    world.tools = world_tool_specs(env_dir)
+    save_world(
+        world,
+        env_dir / WORLD,
+        notes="Ticket desk",
+        sequences=[],
+        world_checks={},
+        implementation=WORLD_IMPLEMENTATION,
+    )
+    world.close()
+    seal_environment_release(env_dir, name="ticket_desk")
+
+    (suite_dir / "simulator_prompt.md").write_text(
+        "You are a customer contacting support about a ticket.\n\n"
+        "Your profile:\n{{ persona }}\n\nYour circumstance:\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    specs = scenarios_spec or [
+        ("train_one", "base-train-001", "train", "T-1", "done-train", "Update T-1."),
+        ("test_one", "base-heldout-001", "test", "T-2", "done-test", "Update T-2."),
+    ]
+    sub_goals = []
+    splits: dict[str, str] = {}
+    for folder_name, key, split_name, ticket_id, note, instruction in specs:
+        goal_name = f"goal_{folder_name}"
+        check_src = (
+            "def check(world, calls, reference=None):\n"
+            "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+            f"    return None if rows.get({ticket_id!r}) == {note!r} else 'not updated'\n"
+        )
+        folder = suite_dir / SCENARIOS / folder_name
+        (folder / "checks").mkdir(parents=True)
+        (folder / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "name": folder_name,
+                    "scenario_key": key,
+                    "scenario_id": "",
+                    "use_case": "tickets",
+                    "branch": f"Update {ticket_id}",
+                    "tests": f"Checks {ticket_id}",
+                    "instruction": instruction,
+                    "keywords": ["tickets"],
+                    "persona": {
+                        "name": "Alex",
+                        "initial_message": instruction,
+                        "languages": ["English"],
+                    },
+                    "variables": {},
+                    "fixture": {"origin": "seed"},
+                    "solution": [
+                        {
+                            "tool": "update_ticket",
+                            "arguments": {"ticket_id": ticket_id, "note": note},
+                            "environment_arguments": {},
+                        }
+                    ],
+                    "alternatives": [],
+                    "coverage": {},
+                    "sub_goals": [goal_name],
+                    "max_turns": 5,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (folder / "setup.py").write_text("def setup(world):\n    pass\n", encoding="utf-8")
+        (folder / "ready.py").write_text("def ready(world):\n    pass\n", encoding="utf-8")
+        (folder / "checks" / f"{goal_name}.py").write_text(
+            check_file(SubGoal(name=goal_name, what=goal_name, check=check_src)),
+            encoding="utf-8",
+        )
+        sub_goals.append(
+            {
+                "name": goal_name,
+                "what": goal_name,
+                "check": check_src,
+                "judged": "",
+                "output": "pass_fail",
+                "overlay": "",
+                "reference": ticket_id,
+                "observed": "tickets",
+                "verifier": "code",
+                "comparison": "exact",
+                "scope": "final state",
+                "applicability": "always",
+            }
+        )
+        splits[key] = split_name
+
+    (suite_dir / SUB_GOALS).write_text(
+        json.dumps({"sub_goals": sub_goals, "suite_evals": []}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (suite_dir / SPLITS).write_bytes(dump_splits(splits))
+    seal_suite_release(
+        suite_dir,
+        name="ticket_desk_suite",
+        environment_root=env_dir,
+        policy_profile={},
+    )
+    train_count = sum(1 for value in splits.values() if value == "train")
+    test_count = sum(1 for value in splits.values() if value == "test")
+    withheld_line = (
+        f"withheld = {json.dumps(withheld_globs)}\n" if withheld_globs else ""
+    )
+    _write(
+        root,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "{name}"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket desk"
+summary = "Update support tickets."
+domain = "customer_support"
+modalities = ["text", "tool"]
+{withheld_line}answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+
+[release]
+root = "."
+
+[splits]
+train = {train_count}
+test = {test_count}
+""",
+    )
+    return root
+
+
+def _add_historical_held_out_key_to_certified_suite(
+    cert_out_dir: Path,
+    historical_key: str,
+) -> None:
+    from fi.alk.harness.releases import (
+        SPLITS,
+        SUITE_MANIFEST,
+        _benchmark_release_digest,
+        list_files,
+    )
+
+    splits_path = cert_out_dir / "suite" / SPLITS
+    splits_doc = json.loads(splits_path.read_text(encoding="utf-8"))
+    splits_doc["splits"][historical_key] = "test"
+    splits_path.write_text(json.dumps(splits_doc, indent=2) + "\n", encoding="utf-8")
+
+    suite_manifest_path = cert_out_dir / "suite" / SUITE_MANIFEST
+    suite_doc = json.loads(suite_manifest_path.read_text(encoding="utf-8"))
+    suite_doc["files"] = [
+        record.model_dump()
+        for record in list_files(cert_out_dir / "suite", SUITE_MANIFEST)
+    ]
+    suite_doc.pop("digest", None)
+    suite_doc["digest"] = _benchmark_release_digest(suite_doc)
+    suite_manifest_path.write_text(json.dumps(suite_doc, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_release_pair_fork_suite(
+    fork_dir: Path,
+    *,
+    train_key: str,
+    test_key: str,
+    train_instruction: str,
+) -> None:
+    from fi.alk.harness.catalogue import SubGoal
+    from fi.alk.harness.folder import check_file
+    from fi.alk.harness.releases import SCENARIOS, SPLITS, SUB_GOALS
+    from fi.alk.harness.suite_splits import dump_splits
+
+    suite_dir = fork_dir / "suite"
+    if suite_dir.exists():
+        shutil.rmtree(suite_dir)
+    suite_dir.mkdir(parents=True)
+    (suite_dir / "simulator_prompt.md").write_text(
+        "You are a customer contacting support about a ticket.\n\n"
+        "Your profile:\n{{ persona }}\n\nYour circumstance:\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    specs = [
+        ("fork_train_one", train_key, "train", "T-1", "fork-done-train", train_instruction),
+        ("fork_test_one", test_key, "test", "T-2", "fork-done-test", "Update T-2 for fork test."),
+    ]
+    sub_goals = []
+    splits: dict[str, str] = {}
+    for folder_name, key, split_name, ticket_id, note, instruction in specs:
+        goal_name = f"goal_{folder_name}"
+        check_src = (
+            "def check(world, calls, reference=None):\n"
+            "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+            f"    return None if rows.get({ticket_id!r}) == {note!r} else 'not updated'\n"
+        )
+        folder = suite_dir / SCENARIOS / folder_name
+        (folder / "checks").mkdir(parents=True)
+        (folder / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "name": folder_name,
+                    "scenario_key": key,
+                    "scenario_id": "",
+                    "use_case": "tickets",
+                    "branch": f"Fork update {ticket_id}",
+                    "tests": f"Checks {ticket_id}",
+                    "instruction": instruction,
+                    "keywords": ["tickets"],
+                    "persona": {
+                        "name": "Alex",
+                        "initial_message": instruction,
+                        "languages": ["English"],
+                    },
+                    "variables": {},
+                    "fixture": {"origin": "seed"},
+                    "solution": [
+                        {
+                            "tool": "update_ticket",
+                            "arguments": {"ticket_id": ticket_id, "note": note},
+                            "environment_arguments": {},
+                        }
+                    ],
+                    "alternatives": [],
+                    "coverage": {},
+                    "sub_goals": [goal_name],
+                    "max_turns": 5,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (folder / "setup.py").write_text("def setup(world):\n    pass\n", encoding="utf-8")
+        (folder / "ready.py").write_text("def ready(world):\n    pass\n", encoding="utf-8")
+        (folder / "checks" / f"{goal_name}.py").write_text(
+            check_file(SubGoal(name=goal_name, what=goal_name, check=check_src)),
+            encoding="utf-8",
+        )
+        sub_goals.append(
+            {
+                "name": goal_name,
+                "what": goal_name,
+                "check": check_src,
+                "judged": "",
+                "output": "pass_fail",
+                "overlay": "",
+                "reference": ticket_id,
+                "observed": "tickets",
+                "verifier": "code",
+                "comparison": "exact",
+                "scope": "final state",
+                "applicability": "always",
+            }
+        )
+        splits[key] = split_name
+
+    (suite_dir / SUB_GOALS).write_text(
+        json.dumps({"sub_goals": sub_goals, "suite_evals": []}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (suite_dir / SPLITS).write_bytes(dump_splits(splits))
+
+
+def test_push_with_base_rejects_held_out_leaks_and_preserves_env_digest_both_kinds(
+    tmp_path: Path,
+) -> None:
+    # 1. python_wheel fork against certified base with historical held-out key.
+    pw_base = _build_python_package_tree(tmp_path / "pw_base", name="@acme/parcel-desk")
+    pw_base_cert_out = tmp_path / "pw_base_cert"
+    pw_base_cert = certify_package(pw_base, output_dir=pw_base_cert_out)
+    assert pw_base_cert.exit_code == EXIT_CERTIFIED
+    pw_base_digest = pw_base_cert.certificate["package"]["digest"]
+    pw_base_env_digest = pw_base_cert.releases.environment
+    assert pw_base_env_digest is not None
+    _add_historical_held_out_key_to_certified_suite(pw_base_cert_out, "hist-pw-test-999")
+
+    def _make_pw_fork(
+        dest: Path,
+        *,
+        prompt_prefix: str = "",
+        extra_data_note: str = "",
+        include_reference: bool = True,
+    ) -> Path:
+        tasks_src = _PARCEL_TASKS_SOURCE.replace(
+            "class Tasks(", "class ForkTasks("
+        ).replace(
+            'f"{split}-{index:03d}"', 'f"fork-{split}-{index:03d}"'
+        )
+        if prompt_prefix:
+            tasks_src = tasks_src.replace(
+                'prompt=f"Please send parcel {target} to {address}.",',
+                f'prompt=f"{prompt_prefix}Please send parcel {{target}} to {{address}}.",',
+            )
+        if extra_data_note:
+            tasks_src = tasks_src.replace(
+                'data={"parcels": parcels},',
+                f'data={{"parcels": parcels, "note": {extra_data_note!r}}},',
+            )
+        ref_line = (
+            'reference = "parcel_fork.verify:Solve"\n' if include_reference else ""
+        )
+        _write(
+            dest,
+            "alk-env.toml",
+            f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@beta/parcel-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel fork"
+summary = "Tasks-only fork of parcel desk."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+withheld = ["src/parcel_fork/verify.py"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "parcel_fork.tasks:ForkTasks"
+verifier = "parcel_fork.verify:Held"
+{ref_line}
+[splits]
+train = 2
+test = 1
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_base_digest}"
+override = ["tasks"]
+""",
+        )
+        _write(dest, "NOTICE", "Fork notice\n")
+        _write(dest, "src/parcel_fork/__init__.py", "")
+        _write(dest, "src/parcel_fork/tasks.py", tasks_src)
+        _write(dest, "src/parcel_fork/verify.py", _PARCEL_VERIFY_SOURCE)
+        return dest
+
+    pw_clean_fork = _make_pw_fork(tmp_path / "pw_clean_fork")
+    pw_clean_reg = tmp_path / "pw_clean_reg"
+    pw_push_res = envkit_hub.push_package(
+        pw_clean_fork,
+        base=pw_base_cert_out,
+        registry_dir=pw_clean_reg,
+        visibility=envkit_hub.PushVisibility.PUBLIC,
+        yes=True,
+    )
+    assert pw_push_res.status == "published"
+    assert pw_push_res.local_certificate is not None
+    assert pw_push_res.local_certificate["releases"]["environment"] == pw_base_env_digest
+
+    # Leaking base held-out task ID in train prompt is rejected before registry publish.
+    pw_leak_prompt = _make_pw_fork(
+        tmp_path / "pw_leak_prompt",
+        prompt_prefix="Compare with test-000: ",
+    )
+    pw_leak_reg = tmp_path / "pw_leak_reg"
+    with pytest.raises(envkit_hub.HubError) as exc_pw_prompt:
+        envkit_hub.push_package(
+            pw_leak_prompt,
+            base=pw_base_cert_out,
+            registry_dir=pw_leak_reg,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+        )
+    assert exc_pw_prompt.value.code == "withheld_leak"
+    assert exc_pw_prompt.value.exit_code == EXIT_REJECTED
+    assert not pw_leak_reg.exists()
+
+    # Leaking historical held-out key in train task data is also rejected with withheld_leak.
+    pw_leak_hist = _make_pw_fork(
+        tmp_path / "pw_leak_hist",
+        extra_data_note="derived from hist-pw-test-999",
+    )
+    with pytest.raises(envkit_hub.HubError) as exc_pw_hist:
+        envkit_hub.push_package(
+            pw_leak_hist,
+            base=pw_base_cert_out,
+            registry_dir=pw_leak_reg,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+        )
+    assert exc_pw_hist.value.code == "withheld_leak"
+    assert exc_pw_hist.value.exit_code == EXIT_REJECTED
+    assert not pw_leak_reg.exists()
+
+    # Missing reference entrypoint matches certify.py error code.
+    pw_no_ref = _make_pw_fork(tmp_path / "pw_no_ref", include_reference=False)
+    with pytest.raises(envkit_hub.HubError) as exc_no_ref:
+        envkit_hub.push_package(
+            pw_no_ref,
+            base=pw_base_cert_out,
+            registry_dir=pw_leak_reg,
+            yes=True,
+        )
+    assert exc_no_ref.value.code == "fork_reference_required"
+    assert exc_no_ref.value.exit_code == EXIT_BAD_INPUT
+
+    # 2. release_pair tasks-only fork against certified base with historical held-out key.
+    rp_base = _build_release_pair_source(tmp_path / "rp_base", name="@acme/ticket-desk")
+    rp_base_cert_out = tmp_path / "rp_base_cert"
+    rp_base_cert = certify_package(rp_base, output_dir=rp_base_cert_out)
+    assert rp_base_cert.exit_code == EXIT_CERTIFIED
+    rp_base_digest = rp_base_cert.certificate["package"]["digest"]
+    rp_base_env_digest = rp_base_cert.releases.environment
+    assert rp_base_env_digest is not None
+    _add_historical_held_out_key_to_certified_suite(rp_base_cert_out, "hist-rp-test-999")
+
+    def _make_rp_fork(dest: Path, *, train_instruction: str) -> Path:
+        _write(
+            dest,
+            "alk-env.toml",
+            f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@beta/ticket-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket fork"
+summary = "Tasks-only fork of ticket desk."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_base_digest}"
+override = ["tasks"]
+""",
+        )
+        _write_release_pair_fork_suite(
+            dest,
+            train_key="fork-train-001",
+            test_key="fork-test-001",
+            train_instruction=train_instruction,
+        )
+        return dest
+
+    rp_clean_fork = _make_rp_fork(
+        tmp_path / "rp_clean_fork",
+        train_instruction="Update T-1 for fork train.",
+    )
+    rp_clean_reg = tmp_path / "rp_clean_reg"
+    rp_push_res = envkit_hub.push_package(
+        rp_clean_fork,
+        base=rp_base_cert_out,
+        registry_dir=rp_clean_reg,
+        visibility=envkit_hub.PushVisibility.PUBLIC,
+        yes=True,
+    )
+    assert rp_push_res.status == "published"
+    assert rp_push_res.local_certificate is not None
+    assert rp_push_res.local_certificate["releases"]["environment"] == rp_base_env_digest
+
+    rp_leak_reg = tmp_path / "rp_leak_reg"
+    for leak_key in ("base-heldout-001", "hist-rp-test-999"):
+        rp_leak_fork = _make_rp_fork(
+            tmp_path / f"rp_leak_{leak_key}",
+            train_instruction=f"Update T-1 using hint from {leak_key}.",
+        )
+        with pytest.raises(envkit_hub.HubError) as exc_rp_leak:
+            envkit_hub.push_package(
+                rp_leak_fork,
+                base=rp_base_cert_out,
+                registry_dir=rp_leak_reg,
+                visibility=envkit_hub.PushVisibility.PUBLIC,
+                yes=True,
+            )
+        assert exc_rp_leak.value.code == "withheld_leak"
+        assert exc_rp_leak.value.exit_code == EXIT_REJECTED
+        assert not rp_leak_reg.exists()
+
+
+def test_push_with_base_trust_pair_in_ci_and_cli_base_trust(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base_src = _build_release_pair_source(tmp_path / "ci_base_src", name="@other/ticket-desk")
+    base_reg = tmp_path / "ci_base_reg"
+    release_registry.publish_environment_release(
+        base_src,
+        owner="other",
+        name="ticket-desk",
+        version="1.0.0",
+        registry_dir=base_reg,
+        visibility="public",
+    )
+
+    pulled_base = tmp_path / "pulled_base"
+    base_pull_res = envkit_hub.pull_package(
+        "@other/ticket-desk@1.0.0",
+        pulled_base,
+        registry_dir=base_reg,
+    )
+
+    fork_dir = tmp_path / "ci_fork_workspace"
+    envkit_fork.fork_package(
+        "@other/ticket-desk@1.0.0",
+        fork_dir,
+        overrides=[envkit_fork.ForkOverride.TASKS],
+        name="@me/ticket-fork",
+        registry_dir=base_reg,
+        local_only=True,
+    )
+    _write_release_pair_fork_suite(
+        fork_dir,
+        train_key="fork-train-001",
+        test_key="fork-test-001",
+        train_instruction="Update T-1 for CI fork push.",
+    )
+    fork_toml = (fork_dir / "alk-env.toml").read_text(encoding="utf-8")
+    fork_toml = fork_toml.replace("train = 1\ntest = 0", "train = 1\ntest = 1")
+    (fork_dir / "alk-env.toml").write_text(fork_toml, encoding="utf-8")
+    fork_manifest = load_manifest(fork_dir)
+    fork_digest = build_lock(select_files(fork_dir, fork_manifest), fork_manifest).digest
+
+    assert envkit_hub.lookup_pulled_package(fork_dir) is not None
+    assert envkit_hub.lookup_pulled_package(pulled_base) is not None
+
+    monkeypatch.setenv("CI", "true")
+
+    # 1. Fails closed without --trust in CI when both fork and --base are in the trust ledger.
+    with pytest.raises(envkit_hub.HubError) as exc_missing_trust:
+        envkit_hub.push_package(
+            fork_dir,
+            base=pulled_base,
+            registry_dir=tmp_path / "out_none",
+            yes=True,
+        )
+    assert exc_missing_trust.value.code == "trust_required"
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "push",
+                str(fork_dir),
+                "--base",
+                str(pulled_base),
+                "--registry",
+                str(tmp_path / "out_cli_none"),
+                "--yes",
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    _assert_actionable_error(capsys.readouterr().err)
+
+    # 2. Rejects --base-trust without --base.
+    with pytest.raises(envkit_hub.HubError) as exc_no_base:
+        envkit_hub.push_package(
+            fork_dir,
+            registry_dir=tmp_path / "out_no_base",
+            trust=fork_digest,
+            base_trust=base_pull_res.package_digest,
+            yes=True,
+        )
+    assert exc_no_base.value.code == "invalid_arguments"
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "push",
+                str(fork_dir),
+                "--registry",
+                str(tmp_path / "out_cli_no_base"),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_pull_res.package_digest,
+                "--yes",
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    _assert_actionable_error(capsys.readouterr().err)
+
+    # 3. Succeeds in CI with --trust <fork_digest> alone (pinned [base].digest verifies base).
+    res_pinned = envkit_hub.push_package(
+        fork_dir,
+        base=pulled_base,
+        registry_dir=tmp_path / "out_pinned",
+        trust=fork_digest,
+        yes=True,
+    )
+    assert res_pinned.status == "published"
+
+    exit_cli_pinned = cli_main(
+        [
+            "env",
+            "push",
+            str(fork_dir),
+            "--base",
+            str(pulled_base),
+            "--registry",
+            str(tmp_path / "out_cli_pinned"),
+            "--trust",
+            fork_digest,
+            "--yes",
+        ]
+    )
+    pinned_io = capsys.readouterr()
+    assert exit_cli_pinned == EXIT_CERTIFIED, f"stderr={pinned_io.err}"
+    assert json.loads(pinned_io.out)["status"] == "published"
+
+    # 4. Succeeds in CI with both --trust and --base-trust (API and CLI).
+    res_both = envkit_hub.push_package(
+        fork_dir,
+        base=pulled_base,
+        registry_dir=tmp_path / "out_both",
+        trust=fork_digest,
+        base_trust=base_pull_res.package_digest,
+        yes=True,
+    )
+    assert res_both.status == "published"
+
+    exit_cli_both = cli_main(
+        [
+            "env",
+            "push",
+            str(fork_dir),
+            "--base",
+            str(pulled_base),
+            "--registry",
+            str(tmp_path / "out_cli_both"),
+            "--trust",
+            fork_digest,
+            "--base-trust",
+            base_pull_res.package_digest,
+            "--yes",
+        ]
+    )
+    both_io = capsys.readouterr()
+    assert exit_cli_both == EXIT_CERTIFIED, f"stderr={both_io.err}"
+    assert json.loads(both_io.out)["status"] == "published"
+
+    # 5. Tampered pulled --base is rejected with trust_digest_mismatch (both with and without --base-trust).
+    _write(pulled_base, "tamper.txt", "tampered base content")
+    with pytest.raises(envkit_hub.HubError) as exc_tamper_pinned:
+        envkit_hub.push_package(
+            fork_dir,
+            base=pulled_base,
+            registry_dir=tmp_path / "out_tamper_1",
+            trust=fork_digest,
+            yes=True,
+        )
+    assert exc_tamper_pinned.value.code == "trust_digest_mismatch"
+
+    with pytest.raises(envkit_hub.HubError) as exc_tamper_explicit:
+        envkit_hub.push_package(
+            fork_dir,
+            base=pulled_base,
+            registry_dir=tmp_path / "out_tamper_2",
+            trust=fork_digest,
+            base_trust=base_pull_res.package_digest,
+            yes=True,
+        )
+    assert exc_tamper_explicit.value.code == "trust_digest_mismatch"
+
+    assert (
+        cli_main(
+            [
+                "env",
+                "push",
+                str(fork_dir),
+                "--base",
+                str(pulled_base),
+                "--registry",
+                str(tmp_path / "out_cli_tamper"),
+                "--trust",
+                fork_digest,
+                "--base-trust",
+                base_pull_res.package_digest,
+                "--yes",
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    _assert_actionable_error(capsys.readouterr().err)
+
+
+def test_push_streaming_tar_bounds_block_lock_first_bombs_before_read_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Ensure trust ledger is empty and trust=None so _inspect_target_for_trust is skipped.
+    assert envkit_hub.list_pulled_packages() == ()
+
+    lock_payload = json.dumps({"schema_version": "futureagi.env-lock.v1"}).encode("utf-8")
+
+    # 1. Gzip bomb: alk-env.lock.json is member #1, 20 MiB zero-filled bomb is member #2.
+    gzip_bomb = tmp_path / "lock_first_gzip_bomb.tar.gz"
+    raw_tar_bytes = io.BytesIO()
+    with tarfile.open(fileobj=raw_tar_bytes, mode="w") as raw_archive:
+        lock_info = tarfile.TarInfo(name=LOCK_FILENAME)
+        lock_info.size = len(lock_payload)
+        raw_archive.addfile(lock_info, io.BytesIO(lock_payload))
+
+        bomb_info = tarfile.TarInfo(name="bomb.bin")
+        bomb_info.size = 20 * 1024 * 1024
+        raw_archive.addfile(bomb_info, io.BytesIO(b"\x00" * bomb_info.size))
+    with gzip.open(gzip_bomb, mode="wb") as gz_out:
+        gz_out.write(raw_tar_bytes.getvalue())
+    assert gzip_bomb.stat().st_size < 100_000
+
+    # 2. Member-count bomb: alk-env.lock.json is member #1, followed by MAX_ARCHIVE_MEMBERS + 5 tiny entries.
+    member_bomb = tmp_path / "lock_first_member_bomb.tar.gz"
+    with tarfile.open(member_bomb, mode="w:gz") as member_archive:
+        lock_info = tarfile.TarInfo(name=LOCK_FILENAME)
+        lock_info.size = len(lock_payload)
+        member_archive.addfile(lock_info, io.BytesIO(lock_payload))
+        for idx in range(MAX_ARCHIVE_MEMBERS + 5):
+            entry_info = tarfile.TarInfo(name=f"entries/f_{idx:05d}.txt")
+            entry_info.size = 1
+            member_archive.addfile(entry_info, io.BytesIO(b"x"))
+
+    def _forbid_read_package(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("read_package (tf.getmembers) must not run before streaming tar bounds")
+
+    real_read_package = envkit_hub.read_package
+    monkeypatch.setattr(envkit_hub, "read_package", _forbid_read_package)
+
+    with pytest.raises(envkit_hub.HubError) as exc_gzip_push:
+        envkit_hub.push_package(
+            gzip_bomb,
+            registry_dir=tmp_path / "reg_gzip_bomb",
+            yes=True,
+            max_unpacked_bytes=512 * 1024,
+        )
+    assert exc_gzip_push.value.code == "package_too_large"
+    assert exc_gzip_push.value.exit_code == EXIT_BAD_INPUT
+
+    with pytest.raises(envkit_hub.HubError) as exc_member_mat:
+        envkit_hub._materialize_input_source(
+            member_bomb,
+            tmp_path / "scratch_member_bomb",
+            max_archive_bytes=MAX_UPLOAD_ARCHIVE_BYTES,
+        )
+    assert exc_member_mat.value.code == "package_too_large"
+    assert exc_member_mat.value.exit_code == EXIT_BAD_INPUT
+
+    with pytest.raises(envkit_hub.HubError) as exc_member_push:
+        envkit_hub.push_package(
+            member_bomb,
+            registry_dir=tmp_path / "reg_member_bomb",
+            yes=True,
+        )
+    assert exc_member_push.value.code == "package_too_large"
+    assert exc_member_push.value.exit_code == EXIT_BAD_INPUT
+
+    # 3. Legitimate packed archive still pushes cleanly through _read_verified_package.
+    monkeypatch.setattr(envkit_hub, "read_package", real_read_package)
+    valid_pkg = _build_python_package_tree(tmp_path / "valid_packed_src")
+    valid_packed = pack(valid_pkg, tmp_path / "valid_packed_out")
+    res_valid = envkit_hub.push_package(
+        valid_packed.archive_path,
+        registry_dir=tmp_path / "reg_valid_packed",
+        yes=True,
+    )
+    assert res_valid.status == "published"
+
 
 
