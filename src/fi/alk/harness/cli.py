@@ -486,8 +486,10 @@ async def _build(args: argparse.Namespace) -> int:
             return 1
     if environment is not None:
         print(f"environment: {environment.project} ({', '.join(environment.services)})")
+        from .provision import redact_url_password
+
         for name, value in sorted(environment.overrides.items()):
-            print(f"override:    {name}={value}")
+            print(f"override:    {name}={redact_url_password(value)}")
 
     stage, _ = build_stage(
         contract,
@@ -655,8 +657,10 @@ async def _environment(args: argparse.Namespace) -> int:
         print(f"last provisioned in: {environment.provision_seconds:.3f}s")
     else:
         print(f"ready in:    {environment.provision_seconds:.3f}s")
+    from .provision import redact_url_password
+
     for name, value in sorted(environment.overrides.items()):
-        print(f"set:         {name}={value}")
+        print(f"set:         {name}={redact_url_password(value)}")
     return 0
 
 

@@ -1518,20 +1518,74 @@ _DEFAULT_SCHEME_PORTS: dict[str, int] = {
     "redis": 6379,
     "rediss": 6379,
     "amqp": 5672,
-    "amqps": 5672,
+    "amqps": 5671,
     "nats": 4222,
     "mongodb": 27017,
 }
 
 
+def redact_url_password(value: str) -> str:
+    """Mask any password in a URL's userinfo before printing or prompting."""
+    if "://" not in value:
+        return value
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return value
+    if parsed.password is None:
+        return value
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port_part = f":{parsed.port}" if parsed.port is not None else ""
+    except ValueError:
+        return value
+    user_part = parsed.username or ""
+    masked_netloc = f"{user_part}:***@{host}{port_part}"
+    return parsed._replace(netloc=masked_netloc).geturl()
+
+
+def _literal_compose_postgres_password(compose_file: str, service_name: str) -> str:
+    """Return POSTGRES_PASSWORD only when declared as a literal in the Compose file itself.
+
+    Never reads interpolated `${...}` references or `env_file:` values so job/runtime
+    secrets are never persisted into environment.json.
+    """
+    if not compose_file:
+        return ""
+    try:
+        raw = yaml.safe_load(Path(compose_file).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    services = raw.get("services")
+    if not isinstance(services, dict):
+        return ""
+    service = services.get(service_name)
+    if not isinstance(service, dict):
+        return ""
+    raw_env = _environment_values(service)
+    password = raw_env.get("POSTGRES_PASSWORD") or ""
+    if not password or "$" in password:
+        return ""
+    return password
+
+
 def _postgres_endpoint_address(
-    config: dict[str, Any], service_name: str, host: str, port: int
+    config: dict[str, Any],
+    service_name: str,
+    host: str,
+    port: int,
+    *,
+    compose_file: str = "",
 ) -> str:
-    """Build a Postgres DSN carrying the Compose service's declared credentials and database."""
+    """Build a Postgres DSN carrying declared user/db and only literal Compose passwords."""
     service = (config.get("services") or {}).get(service_name) or {}
     values = _environment_values(service)
     user = values.get("POSTGRES_USER") or "postgres"
-    password = values.get("POSTGRES_PASSWORD") or ""
+    password = _literal_compose_postgres_password(compose_file, service_name)
     database = values.get("POSTGRES_DB") or user
     userinfo = quote(user, safe="")
     if password:
@@ -1599,6 +1653,7 @@ def _overrides(
                     str(endpoint["service"]),
                     _published_host(),
                     int(endpoint["host_port"]),
+                    compose_file=environment.compose_file,
                 )
             else:
                 value = str(endpoint["external_address"])
@@ -1664,6 +1719,7 @@ def _internal_overrides(
                 str(endpoint["service"]),
                 str(endpoint["service"]),
                 int(endpoint["container_port"]),
+                compose_file=environment.compose_file,
             )
         else:
             value = str(endpoint["internal_address"])
