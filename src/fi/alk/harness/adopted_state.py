@@ -80,7 +80,28 @@ _WRITE_VERBS = frozenset({"put", "change", "drop"})
 _CALL_ONLY_WORLD_ATTRS = frozenset({"calls", "events"})
 # Dynamic introspection/execution builtins that defeat static classification.
 _FORBIDDEN_DYNAMIC_NAMES = frozenset(
-    {"getattr", "vars", "dir", "eval", "exec", "globals", "locals", "breakpoint", "__import__"}
+    {
+        "getattr",
+        "setattr",
+        "delattr",
+        "hasattr",
+        "vars",
+        "dir",
+        "eval",
+        "exec",
+        "globals",
+        "locals",
+        "breakpoint",
+        "__import__",
+        "open",
+        "type",
+        "object",
+        "super",
+        "builtins",
+        "__builtins__",
+        "inspect",
+        "sys",
+    }
 )
 
 _log = logging.getLogger(__name__)
@@ -203,13 +224,16 @@ def is_call_only_check(source: str, *, entry: str = "check") -> bool:
     """Conservatively classify whether check ``source`` reads only tool calls and never world state.
 
     Returns ``True`` only when AST analysis proves that:
-    - ``source`` parses cleanly and defines a single top-level ``entry`` function with positional
-      parameters (no ``*args`` / ``**kwargs``);
-    - no dynamic introspection builtins (``getattr``, ``vars``, ``eval``, etc.) appear;
-    - every reference to the first parameter (``world``) is a direct attribute read of an allowed
-      call-log accessor (``world.calls`` or ``world.events``), never ``world.state()``,
-      ``world.get``, record/row readers, ``world.read_only()``, aliasing, or passing ``world`` to
-      a helper; and
+    - ``source`` parses cleanly and contains only an optional leading module docstring, optional
+      ``from __future__ import annotations``, and a single undecorated top-level ``entry``
+      function taking 1 or 2 positional parameters (no ``*args``, ``**kwargs``, or keyword-only
+      parameters);
+    - no imports appear inside the function, no dynamic introspection/runtime names appear
+      anywhere in the module, and no dunder attribute access (``__...``) appears anywhere;
+    - every reference to the first parameter (``world``) is a read-only ``Load`` attribute access
+      of an allowed call-log accessor (``world.calls`` or ``world.events``), never ``world.state()``,
+      ``world.get``, record/row readers, ``world.read_only()``, mutation/deletion, aliasing,
+      exception-handler rebinding, or passing ``world`` to a helper; and
     - the check actually reads the ``calls`` parameter or ``world.calls`` / ``world.events``.
 
     Any doubt fails closed and returns ``False`` (treated as a world-state check).
@@ -221,21 +245,51 @@ def is_call_only_check(source: str, *, entry: str = "check") -> bool:
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
 
-    matches = [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == entry
-    ]
-    if len(matches) != 1:
+    function: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for idx, stmt in enumerate(tree.body):
+        if (
+            idx == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if (
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.module == "__future__"
+            and stmt.level == 0
+            and stmt.names
+            and all(alias.name == "annotations" and alias.asname is None for alias in stmt.names)
+        ):
+            continue
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == entry
+            and function is None
+        ):
+            function = stmt
+            continue
         return False
-    function = matches[0]
-    if function.args.vararg is not None or function.args.kwarg is not None:
+
+    if function is None or function.decorator_list:
+        return False
+    if (
+        function.args.vararg is not None
+        or function.args.kwarg is not None
+        or function.args.kwonlyargs
+    ):
         return False
     params = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
-    if not params:
+    if not (1 <= len(params) <= 2):
         return False
     world_param = params[0]
-    calls_param = params[1] if len(params) >= 2 else ""
+    calls_param = params[1] if len(params) == 2 else ""
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_DYNAMIC_NAMES:
+            return False
+        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            return False
 
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(function):
@@ -244,7 +298,13 @@ def is_call_only_check(source: str, *, entry: str = "check") -> bool:
 
     reads_calls = False
     for node in ast.walk(function):
-        if node is not function and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False
+        if isinstance(node, ast.ExceptHandler) and node.name == world_param:
+            return False
+        if node is not function and isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+        ):
             nested_args = [
                 arg.arg
                 for arg in (
@@ -262,8 +322,6 @@ def is_call_only_check(source: str, *, entry: str = "check") -> bool:
 
         if not isinstance(node, ast.Name):
             continue
-        if node.id in _FORBIDDEN_DYNAMIC_NAMES:
-            return False
         if node.id == world_param:
             if not isinstance(node.ctx, ast.Load):
                 return False
@@ -271,6 +329,7 @@ def is_call_only_check(source: str, *, entry: str = "check") -> bool:
             if not (
                 isinstance(parent, ast.Attribute)
                 and parent.value is node
+                and isinstance(parent.ctx, ast.Load)
                 and parent.attr in _CALL_ONLY_WORLD_ATTRS
             ):
                 return False
@@ -282,13 +341,14 @@ def is_call_only_check(source: str, *, entry: str = "check") -> bool:
 
 
 def excluded_scenarios(root: Path, carried: Collection[str] = ()) -> list[Exclusion]:
-    """Every scenario under ``root`` with a code check, or whose setup writes one of the ``carried`` collections
-    (`setup_writes`), in folder order.
+    """Every scenario under ``root`` with a world-state code check, or whose setup writes one of
+    the ``carried`` collections (`setup_writes`), in folder order.
 
-    The definition of judged-only is the proof's own (`prove.judged_only`): a scenario with no
-    deterministic check. Any code check counts as a world-state check here. Fails closed: a
-    scenario that cannot be read, or a missing catalogue, is an error rather than a judged-only
-    scenario nobody looked at.
+    A scenario that is judged-only (`prove.judged_only`) or whose code checks are all
+    conservatively classified as call-only (`is_call_only_check`) stays in the hosted suite
+    unless its setup writes a carried collection. Any doubt in static classification counts as a
+    world-state check. Fails closed: a scenario that cannot be read, a missing catalogue, or a
+    stray unlisted check file raises ``AdoptedStateError``.
     """
     from .catalogue import CATALOGUE, load_catalogue
     from .folder import SCENARIOS, read_folder

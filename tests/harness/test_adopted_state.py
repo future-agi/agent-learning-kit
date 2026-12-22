@@ -246,6 +246,69 @@ def test_write_and_read_shapes_round_trip(tmp_path: Path) -> None:
             False,
         ),
         ("def check(world, calls):\n    return (\n", False),
+        (
+            '"""Module doc."""\nfrom __future__ import annotations\n'
+            "def check(world, calls):\n"
+            "    return None if world.calls else 'no calls'\n",
+            True,
+        ),
+        (
+            "@wrap\ndef check(world, calls):\n"
+            "    return None if world.calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.calls else 'no calls'\n"
+            "check = lambda w, c: w.state()\n",
+            False,
+        ),
+        (
+            "import inspect\ndef check(world, calls):\n"
+            "    return None if world.calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    import inspect\n"
+            "    return None if world.calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    world.calls = []\n"
+            "    return None if calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    del world.calls\n"
+            "    return None if calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.calls.__self__ else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, *, flag=True):\n"
+            "    return None if world.calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls, extra):\n"
+            "    return None if calls else 'no calls'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    try:\n"
+            "        return None if calls else 'no calls'\n"
+            "    except Exception as world:\n"
+            "        return str(world)\n",
+            False,
+        ),
         ("", False),
     ],
 )
@@ -332,3 +395,45 @@ def test_excluded_scenarios_keeps_call_only_and_excludes_world_state(
     assert excluded["s_call_write"].code == adopted_state.WRITE_UNSUPPORTED
     assert excluded["s_call_write"].checks == ()
     assert excluded["s_call_write"].writes == ("orders",)
+
+
+def test_excluded_scenarios_rejects_stray_check_file_beside_call_only_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import catalogue as catalogue_mod
+    from fi.alk.harness import folder as folder_mod
+    from fi.alk.harness import prove as prove_mod
+
+    (tmp_path / catalogue_mod.CATALOGUE).write_text("{}", encoding="utf-8")
+    checks_dir = tmp_path / folder_mod.SCENARIOS / "s_stray" / "checks"
+    checks_dir.mkdir(parents=True)
+    (checks_dir / "g_unlisted.py").write_text(
+        "def check(world, calls):\n    return None if world.state() else 'bad'\n",
+        encoding="utf-8",
+    )
+
+    scenario = SimpleNamespace(
+        scenario_key="s_stray",
+        name="Stray Check File",
+        setup_code="",
+        sub_goals=["g_call", "g_unlisted"],
+    )
+    call_only_src = (
+        "def check(world, calls):\n"
+        "    return None if world.calls else 'no calls'\n"
+    )
+
+    monkeypatch.setattr(catalogue_mod, "load_catalogue", lambda _root: {})
+    monkeypatch.setattr(folder_mod, "read_folder", lambda _root, _name: scenario)
+    monkeypatch.setattr(prove_mod, "judged_only", lambda _scenario, _cat: False)
+    monkeypatch.setattr(
+        prove_mod,
+        "checks_for",
+        lambda _scenario, _cat: [("g_call", call_only_src)],
+    )
+
+    with pytest.raises(adopted_state.AdoptedStateError, match="g_unlisted"):
+        adopted_state.excluded_scenarios(tmp_path)
