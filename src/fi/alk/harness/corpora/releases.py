@@ -13,6 +13,7 @@ Security & scale properties:
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -130,6 +131,10 @@ class _CorpusDoor:
         verifier: Verifier = exact_match,
         geo_session: Any | None = None,
         cost_mode: str | None = None,
+        media_kind: str | None = None,
+        license_spdx: str | None = None,
+        evaluation_only: bool = False,
+        is_blind: bool = False,
     ) -> None:
         self.task = task
         self.handle = handle
@@ -143,6 +148,10 @@ class _CorpusDoor:
         self.reward_unit: RewardUnit = reward_unit
         self.verifier: Verifier = verifier
         self.cost_mode: str | None = cost_mode
+        self.media_kind: str | None = media_kind
+        self.license_spdx: str | None = license_spdx
+        self.evaluation_only: bool = bool(evaluation_only)
+        self.is_blind: bool = bool(is_blind)
         if geo_session is None and raw_panorama is not None and hasattr(adapter, "create_session"):
             geo_session = adapter.create_session(task, raw_panorama, policy=policy)
         self.geo_session: Any | None = geo_session
@@ -482,6 +491,7 @@ class CorpusReleases(Served):
                     hide_task_identity=rel.suite.corpus.hide_task_identity,
                 )
 
+            is_blind = split == "blind" or handle in rel.roster._blind
             door = _CorpusDoor(
                 task=indexed_task,
                 handle=handle,
@@ -496,6 +506,15 @@ class CorpusReleases(Served):
                 verifier=rel.verifier,
                 geo_session=geo_session,
                 cost_mode=rel.suite.corpus.cost_mode,
+                media_kind=getattr(media_obj, "kind", None)
+                or (
+                    str(indexed_task.metadata.get("media_kind"))
+                    if indexed_task.metadata.get("media_kind")
+                    else None
+                ),
+                license_spdx=rel.suite.corpus.license.spdx or rel.adapter.license().spdx,
+                evaluation_only=bool(rel.suite.corpus.evaluation_only),
+                is_blind=is_blind,
             )
             return Episode(
                 episode_id=uuid.uuid4().hex,
@@ -643,10 +662,133 @@ class CorpusReleases(Served):
                 failure_detail="the corpus verifier failed",
             )
 
-        world_state = bound_world_state(
-            record.to_world_observation(grader_kind=vid).to_dict()
+        effective_vid = str(raw_decision.score_verifier or vid)
+        verifier_details: Mapping[str, Any] = {}
+        if isinstance(raw_decision.provenance, Mapping):
+            maybe_details = raw_decision.provenance.get("details")
+            if isinstance(maybe_details, Mapping):
+                verifier_details = maybe_details
+
+        raw_split = str(task.split or "").strip().lower()
+        effective_split = "blind" if door.is_blind else (raw_split or "test")
+        # Defense-in-depth: NEVER expose reference on test/blind/unknown splits, on verifier
+        # errors, or on non-synthetic Track C corpora (Table 2.9 withholding invariant).
+        allow_reference = (
+            door.adapter.name == "synthetic"
+            and effective_split in ("train", "validation")
+            and raw_split in ("train", "validation")
+            and raw_decision.status is not Status.ERRORED
         )
-        # Strict allowlisted provenance (never carries reference or raw exception text).
+
+        adapter_meta: Mapping[str, Any] = {}
+        try:
+            maybe_meta = door.adapter.post_grade_metadata(task)
+            if isinstance(maybe_meta, Mapping):
+                adapter_meta = maybe_meta
+        except Exception:  # noqa: BLE001 - never fail grading on advisory metadata
+            adapter_meta = {}
+
+        raw_media_kind = (
+            door.media_kind
+            or task.metadata.get("media_kind")
+            or adapter_meta.get("media_kind")
+        )
+        media_kind: str | None = (
+            str(raw_media_kind).strip().lower()
+            if isinstance(raw_media_kind, str) and raw_media_kind.strip()
+            else None
+        )
+        if media_kind not in ("image", "audio"):
+            media_kind = None
+
+        raw_media_url = task.metadata.get("media_url")
+        media_url: str | None = (
+            str(raw_media_url).strip()
+            if isinstance(raw_media_url, str) and raw_media_url.strip()
+            else None
+        )
+        raw_media_ref = task.metadata.get("media_ref") or task.metadata.get("media_object_key")
+        media_ref: str = (
+            str(raw_media_ref).strip()
+            if isinstance(raw_media_ref, str) and raw_media_ref.strip()
+            else f"{door.snapshot}:{door.handle}"
+        )
+
+        raw_err_rate = verifier_details.get("error_rate")
+        error_rate: float | None = (
+            float(raw_err_rate)
+            if isinstance(raw_err_rate, (int, float)) and not isinstance(raw_err_rate, bool)
+            else None
+        )
+        raw_err_unit = verifier_details.get("error_unit") or err_unit
+        error_unit_out: str | None = (
+            str(raw_err_unit) if raw_err_unit in ("cer", "wer") else None
+        )
+
+        field_matches_out: list[dict[str, Any]] = []
+        raw_field_matches = verifier_details.get("field_matches")
+        if isinstance(raw_field_matches, Mapping):
+            pred_map: Mapping[str, Any] = {}
+            ref_map: Mapping[str, Any] = {}
+            if allow_reference:
+                try:
+                    parsed_pred = json.loads(raw_answer)
+                    if isinstance(parsed_pred, Mapping):
+                        pred_map = parsed_pred
+                except (ValueError, TypeError):
+                    pred_map = {}
+                if isinstance(reference, Mapping):
+                    ref_map = reference
+            for fname, matched in raw_field_matches.items():
+                row: dict[str, Any] = {"field": str(fname), "matched": bool(matched)}
+                if allow_reference:
+                    if fname in pred_map:
+                        row["predicted"] = pred_map[fname]
+                    if fname in ref_map:
+                        row["expected"] = ref_map[fname]
+                field_matches_out.append(row)
+
+        raw_tts = task.metadata.get("tts_backend") or adapter_meta.get("tts_backend")
+        tts_backend: str | None = (
+            str(raw_tts).strip() if isinstance(raw_tts, str) and raw_tts.strip() else None
+        )
+
+        passed_flag: bool | None = (
+            True
+            if raw_decision.status is Status.PASSED
+            else (False if raw_decision.status is Status.FAILED else None)
+        )
+        score_out: float | None = (
+            float(raw_decision.score) if raw_decision.score is not None else None
+        )
+
+        corpus_episode: dict[str, Any] = {
+            "split": effective_split,
+            "media_kind": media_kind,
+            "media_url": media_url,
+            "media_ref": media_ref,
+            "prediction": raw_answer,
+            "reference_redacted": not allow_reference,
+            "score": score_out,
+            "passed": passed_flag,
+            "verifier_id": effective_vid,
+            "error_rate": error_rate,
+            "error_unit": error_unit_out,
+            "field_matches": field_matches_out,
+            "tts_backend": tts_backend,
+            "license_spdx": door.license_spdx or door.adapter.license().spdx,
+            "evaluation_only": door.evaluation_only,
+        }
+        if allow_reference:
+            corpus_episode["reference"] = reference
+
+        obs_dict = record.to_world_observation(grader_kind=effective_vid).to_dict()
+        obs_dict["corpus_episode"] = corpus_episode
+        if isinstance(obs_dict.get("episode"), dict):
+            obs_dict["episode"]["corpus_episode"] = dict(corpus_episode)
+        world_state = bound_world_state(obs_dict)
+        # Strict allowlisted provenance (never carries raw exception text; reference is only
+        # present inside corpus_episode on train/validation synthetic episodes).
         provenance: dict[str, Any] = {
             "environment": door.identity["environment"],
             "suite": door.identity["suite"],

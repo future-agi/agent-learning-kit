@@ -42,6 +42,12 @@ EXPLICIT_OPT_IN_DESELECTED_TESTS: dict[str, str] = {
     "tests/bench/test_portsim_v3_v5.py::test_berth_solver_live_cpsat": (
         "Opt-in OR-Tools CP-SAT solver test (requires optional bench-or extra not installed in kit-tests)."
     ),
+    "tests/synth/test_procedural_factory.py::test_portsim_real_cpsat_solve_end_to_end": (
+        "Opt-in OR-Tools CP-SAT procedural synthesis test (requires optional bench-or extra not installed in kit-tests)."
+    ),
+    "tests/synth/test_procedural_factory.py::test_airops_real_highs_solve_end_to_end": (
+        "Opt-in HiGHS MIP procedural synthesis test (requires optional highspy extra not installed in kit-tests)."
+    ),
 }
 
 MIN_OFFLINE_TAU_UPSTREAM_TESTS = 11

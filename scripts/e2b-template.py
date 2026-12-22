@@ -55,6 +55,17 @@ TEMPLATE_NAME_PATH = "/opt/alk/template-name"
 ALK_NOTICE_PATH = "/opt/alk/NOTICE"
 WATERCOLOUR_VENDOR_DIR = "/opt/watercolour-vendor"
 DESIGNWORLD_FONTS_DIR = "/opt/designworld-fonts"
+KATEX_DIR = "/opt/katex"
+KATEX_VERSION = "0.16.21"
+KATEX_TARBALL_URL = (
+    f"https://github.com/KaTeX/KaTeX/releases/download/v{KATEX_VERSION}/katex.tar.gz"
+)
+KATEX_TARBALL_SHA256 = (
+    "f4847baffac99915b0ce2fff4bca25c28b7a17c174f5ebed36b71722115d1e40"
+)
+KATEX_LICENSE_URL = (
+    f"https://raw.githubusercontent.com/KaTeX/KaTeX/v{KATEX_VERSION}/LICENSE"
+)
 LEAN4_TOOLCHAIN = "leanprover/lean4:v4.34.1"
 LEAN4_MATHLIB_REV = "d13f23b723b8a846827a245b89c10fc7d3f11612"
 LEAN4_COMPARATOR_REV = "d03acab154d269c06e60e4de7e4cc85deebff94b"
@@ -205,6 +216,29 @@ DESIGNWORLD_OFL_FONT_ASSETS: dict[str, dict[str, str]] = {
     },
 }
 
+# Build-time fetched KaTeX v0.16.21 offline math typesetting assets (MIT; never committed to git).
+# Mirrored verbatim in Dockerfile.hosted and verified by `synth-katex-assets`.
+KATEX_VENDOR_ASSETS: dict[str, dict[str, str]] = {
+    "katex.min.js": {
+        "sha256": "863811e2baa0849c77bc92d26d44f4d0a4843c2a8ab52c462017dea57316e4d8",
+        "spdx": "MIT",
+        "version": KATEX_VERSION,
+        "license_file": "LICENSE",
+    },
+    "katex.min.css": {
+        "sha256": "f787891b550d554c214aa8902f39ac46df2dbd48fdec500a2040a5dce1e8ab58",
+        "spdx": "MIT",
+        "version": KATEX_VERSION,
+        "license_file": "LICENSE",
+    },
+    "LICENSE": {
+        "url": KATEX_LICENSE_URL,
+        "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3",
+        "spdx": "MIT",
+        "version": KATEX_VERSION,
+    },
+}
+
 PHASE2_HOSTED_CERT_CHECKS: tuple[str, ...] = (
     "watercolour-vendor-licenses",
     "designworld-fonts-ofl",
@@ -212,6 +246,12 @@ PHASE2_HOSTED_CERT_CHECKS: tuple[str, ...] = (
     "notebook-kernel",
     "agent-uid-distinct",
     "no-ortools-no-highspy",
+)
+SYNTH_HOSTED_CERT_CHECKS: tuple[str, ...] = (
+    "synth-no-gpl",
+    "synth-katex-assets",
+    "synth-fonts-ofl",
+    "synth-document-and-multimodal-e2e",
 )
 PHASE2_LEAN4_CERT_CHECKS: tuple[str, ...] = (
     "lean-toolchain-version",
@@ -264,6 +304,7 @@ HOSTED_RUNTIME_ENV = {
     "ALK_HOSTED_TEMPLATE_NAME": DEFAULT_HOSTED_TEMPLATE_IDENTITY,
     "ALK_WATERCOLOUR_VENDOR_DIR": WATERCOLOUR_VENDOR_DIR,
     "ALK_DESIGNWORLD_FONTS_DIR": DESIGNWORLD_FONTS_DIR,
+    "ALK_KATEX_DIR": KATEX_DIR,
 }
 LEAN4_RUNTIME_ENV = {
     "ELAN_HOME": "/opt/elan",
@@ -964,6 +1005,7 @@ PY""",
     )
     checks.extend(_desktop_checks())
     checks.extend(_phase2_hosted_base_checks())
+    checks.extend(_synth_hosted_base_checks())
     checks.append(
         (
             "claude-agent-sdk-bundled-cli",
@@ -1429,6 +1471,266 @@ installed = {
 }
 present = sorted({"ortools", "highspy"} & installed)
 assert not present, f"forbidden seal-only distributions installed: {present}"
+PY""",
+        ),
+    ]
+
+
+def _synth_hosted_base_checks() -> list[tuple[str, str]]:
+    """Synthetic modality asset, license, font, and E2E checks runnable as svc-control."""
+    katex_expected_json = json.dumps(KATEX_VENDOR_ASSETS, sort_keys=True)
+    return [
+        (
+            "synth-no-gpl",
+            """/opt/alk-venv/bin/python - <<'PY'
+import fnmatch, importlib.util, os
+from importlib.metadata import distributions
+
+blocked_dists = {
+    "phonemizer",
+    "phonemizer-fork",
+    "espeakng-loader",
+    "piper-tts",
+    "kokoro",
+    "kokoro-onnx",
+    "num2words",
+    "soxr",
+    "soundfile",
+}
+blocked_modules = (
+    "phonemizer",
+    "espeakng_loader",
+    "piper",
+    "kokoro",
+    "kokoro_onnx",
+    "num2words",
+    "soxr",
+    "soundfile",
+)
+installed = {
+    str(d.metadata["Name"]).lower().replace("_", "-")
+    for d in distributions()
+    if d.metadata["Name"]
+}
+present_dists = sorted(blocked_dists & installed)
+assert not present_dists, f"forbidden GPL/LGPL speech/text distributions installed: {present_dists}"
+present_mods = [m for m in blocked_modules if importlib.util.find_spec(m) is not None]
+assert not present_mods, f"forbidden GPL/LGPL speech/text modules importable: {present_mods}"
+
+scan_roots = ("/usr", "/lib", "/lib64", "/opt")
+seen_roots = set()
+espeak_hits = []
+for raw_root in scan_roots:
+    if not os.path.isdir(raw_root):
+        continue
+    real_root = os.path.realpath(raw_root)
+    if real_root in seen_roots:
+        continue
+    seen_roots.add(real_root)
+    for dirpath, _dirnames, filenames in os.walk(real_root):
+        for fname in filenames:
+            if fnmatch.fnmatch(fname, "libespeak-ng*"):
+                espeak_hits.append(os.path.join(dirpath, fname))
+                if len(espeak_hits) >= 10:
+                    break
+        if len(espeak_hits) >= 10:
+            break
+assert not espeak_hits, f"forbidden GPL libespeak-ng libraries present: {espeak_hits}"
+PY""",
+        ),
+        (
+            "synth-katex-assets",
+            f"""/opt/alk-venv/bin/python - <<'PY'
+import hashlib, json, os, pathlib, stat
+from fi.alk.synth.document.latex import render_latex_expression_png
+
+root = pathlib.Path({KATEX_DIR!r})
+expected = json.loads({katex_expected_json!r})
+assert root.is_dir(), f"missing {{root}}"
+assert not (root.stat().st_mode & 0o222), f"katex dir is writable: {{oct(stat.S_IMODE(root.stat().st_mode))}}"
+licenses_path = root / "licenses.json"
+assert licenses_path.is_file(), f"missing {{licenses_path}}"
+manifest = json.loads(licenses_path.read_text(encoding="utf-8"))
+assert manifest.get("spdx") == "MIT", f"unexpected katex spdx: {{manifest.get('spdx')!r}}"
+files = manifest.get("files") or {{}}
+for name, spec in expected.items():
+    path = root / name
+    assert path.is_file() and path.stat().st_size > 0, f"missing or empty {{path}}"
+    mode = stat.S_IMODE(path.stat().st_mode)
+    assert not (mode & 0o222), f"{{path}} must be read-only, got mode {{oct(mode)}}"
+    assert not os.access(path, os.W_OK), f"{{path}} must not be writable by current user"
+    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert actual_sha == spec["sha256"], f"sha256 mismatch for {{name}}: {{actual_sha}} != {{spec['sha256']}}"
+    entry = files.get(name) or {{}}
+    assert entry.get("sha256") == actual_sha, f"licenses.json sha256 mismatch for {{name}}"
+    assert entry.get("spdx") == "MIT", f"licenses.json spdx mismatch for {{name}}"
+license_text = (root / "LICENSE").read_text(encoding="utf-8")
+assert "MIT" in license_text, "KaTeX LICENSE missing MIT text"
+woff2_files = sorted((root / "fonts").glob("*.woff2"))
+assert len(woff2_files) >= 20, f"expected >=20 KaTeX woff2 fonts, found {{len(woff2_files)}}"
+for wf in woff2_files:
+    assert not (wf.stat().st_mode & 0o222), f"{{wf}} must be read-only"
+
+notice_path = pathlib.Path({ALK_NOTICE_PATH!r})
+assert notice_path.is_file(), f"missing {{notice_path}}"
+notice_text = notice_path.read_text(encoding="utf-8")
+for token in ("KaTeX", "MIT", "OFL-1.1", "ENABLE"):
+    assert token in notice_text, f"missing {{token!r}} attribution in {{notice_path}}"
+
+rendered = render_latex_expression_png(r"\\frac{{a}}{{b}}", katex_dir=root)
+assert rendered.png_bytes[:8] == b"\\x89PNG\\r\\n\\x1a\\n", "invalid KaTeX PNG header"
+assert len(rendered.png_bytes) > 128, f"unexpectedly small KaTeX PNG: {{len(rendered.png_bytes)}} bytes"
+assert rendered.typeset_katex is True and rendered.backend == "chromium_katex", rendered
+assert rendered.width > 0 and rendered.height > 0, (rendered.width, rendered.height)
+PY""",
+        ),
+        (
+            "synth-fonts-ofl",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, subprocess
+from fi.alk.synth.document.render import (
+    DomGtElement,
+    RenderedDocument,
+    check_font_cmap_coverage,
+)
+from fi.alk.synth.document.templates import resolve_pinned_font_paths
+
+fc = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, check=True)
+families = {
+    part.strip()
+    for line in fc.stdout.splitlines()
+    for part in line.split(",")
+    if part.strip()
+}
+required_families = (
+    "Noto Sans Devanagari",
+    "Noto Sans Tamil",
+    "Noto Sans Bengali",
+    "Liberation Sans",
+    "Liberation Serif",
+    "Liberation Mono",
+)
+missing = [f for f in required_families if f not in families]
+assert not missing, f"missing required OFL font families in fc-list: {missing}"
+
+sample_texts = {
+    "Latn": "Invoice Total $1,234.50",
+    "Deva": "कार्यालय सूचना",
+    "Taml": "அலுவலக அறிவிப்பு",
+    "Beng": "দপ্তরের বিজ্ঞপ্তি",
+}
+for script_code in ("Latn", "Deva", "Taml", "Beng"):
+    train_fonts = resolve_pinned_font_paths(script_code, "train_validation")
+    test_fonts = resolve_pinned_font_paths(script_code, "test")
+    assert train_fonts and test_fonts, f"empty font resolution for {script_code}"
+    for p in (*train_fonts, *test_fonts):
+        fp = pathlib.Path(p)
+        assert fp.is_file(), f"resolved font file missing: {fp}"
+        assert fp.suffix.lower() == ".ttf", f"expected .ttf font file, got {fp}"
+    overlap = set(train_fonts) & set(test_fonts)
+    assert not overlap, f"train/test fonts overlap for {script_code}: {sorted(overlap)}"
+    for bucket_fonts in (train_fonts, test_fonts):
+        probe_doc = RenderedDocument(
+            png_bytes=b"",
+            image_width=100,
+            image_height=100,
+            gt_elements=(
+                DomGtElement(
+                    key="probe",
+                    role="field",
+                    field_type="string",
+                    inner_text=sample_texts[script_code],
+                    text_content=sample_texts[script_code],
+                    bbox=(0.0, 0.0, 50.0, 20.0),
+                    overflow=False,
+                    visible=True,
+                    font_family="",
+                ),
+            ),
+            viewport={"width": 100, "height": 100},
+            font_paths=tuple(bucket_fonts),
+        )
+        gate = check_font_cmap_coverage(probe_doc, font_paths=bucket_fonts)
+        assert gate.passed, f"cmap coverage failed for {script_code}: {gate}"
+PY""",
+        ),
+        (
+            "synth-document-and-multimodal-e2e",
+            """/opt/alk-venv/bin/python - <<'PY'
+import json, pathlib, subprocess, tempfile
+from fi.alk.synth.document.factory import build_document_corpus
+from fi.alk.synth.multimodal.factory import build_multimodal_corpus
+from fi.alk.synth.spec import SynthSpec
+
+with tempfile.TemporaryDirectory(prefix="alk-cert-synth-") as d:
+    root = pathlib.Path(d)
+
+    doc_spec = SynthSpec(
+        modality="ocr_document",
+        domain="invoice",
+        count=6,
+        seed=42,
+        perturb_profile="office_scan",
+    )
+    doc_out = root / "ocr_doc"
+    doc_sealed = build_document_corpus(doc_spec, doc_out, hosted=True)
+    assert doc_sealed.index_report.total_tasks >= 6, (
+        f"expected >=6 ocr_document tasks, got {doc_sealed.index_report.total_tasks}"
+    )
+    doc_verify = subprocess.run(
+        [
+            "/opt/alk-venv/bin/python",
+            "-m",
+            "fi.alk.harness.corpora",
+            "verify",
+            "--bundle",
+            str(doc_out),
+            "--hosted",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert doc_verify.returncode == 0, (
+        f"ocr_document corpora verify failed: {doc_verify.stdout}\\n{doc_verify.stderr}"
+    )
+    doc_payload = json.loads(doc_verify.stdout)
+    assert doc_payload.get("ok") is True, doc_payload
+    assert doc_payload.get("commercial_use") is True, doc_payload
+
+    mm_spec = SynthSpec(
+        modality="multimodal_vqa",
+        domain="charts",
+        count=4,
+        seed=42,
+        perturb_profile="clean",
+        extra={"questions_per_chart": 1},
+    )
+    mm_out = root / "mm_vqa"
+    mm_sealed = build_multimodal_corpus(mm_spec, mm_out, hosted=True)
+    assert mm_sealed.index_report.total_tasks >= 4, (
+        f"expected >=4 multimodal_vqa tasks, got {mm_sealed.index_report.total_tasks}"
+    )
+    mm_verify = subprocess.run(
+        [
+            "/opt/alk-venv/bin/python",
+            "-m",
+            "fi.alk.harness.corpora",
+            "verify",
+            "--bundle",
+            str(mm_out),
+            "--hosted",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mm_verify.returncode == 0, (
+        f"multimodal_vqa corpora verify failed: {mm_verify.stdout}\\n{mm_verify.stderr}"
+    )
+    mm_payload = json.loads(mm_verify.stdout)
+    assert mm_payload.get("ok") is True, mm_payload
+    assert mm_payload.get("commercial_use") is True, mm_payload
 PY""",
         ),
     ]

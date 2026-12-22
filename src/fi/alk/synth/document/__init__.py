@@ -1,0 +1,95 @@
+"""Track 1: Synthetic OCR & Document Factory (offline Chromium DOM-GT + scan degradation)."""
+
+from __future__ import annotations
+
+from ._pools import (
+    DOCUMENT_FAMILIES,
+    INDIC_LANGUAGE_SCRIPTS,
+    CustomFieldEntry,
+    generate_custom_field_values,
+    is_indic_language,
+    normalize_language_code,
+    resolve_domain_families,
+    script_for_language,
+)
+from .degrade import VALID_SCAN_PROFILES, DegradedDocument, degrade_document
+from .factory import (
+    GENERATOR_VERSION,
+    VALID_TASK_FAMILIES,
+    SealResult,
+    build_document_corpus,
+    default_task_families_for_domain,
+    generate_document_rows,
+)
+from .latex import (
+    LatexRenderResult,
+    find_katex_dir,
+    katex_available,
+    latex_to_html_math,
+    latex_to_unicode_math,
+    render_latex_expression_png,
+    render_latex_pillow,
+)
+from .render import (
+    DomGtElement,
+    RenderedDocument,
+    check_font_cmap_coverage,
+    check_gt_visibility_and_bounds,
+    check_non_blank_render,
+    check_zero_overflow,
+    ensure_chromium_env,
+    extract_fields_from_gt,
+    extract_layout_regions_from_gt,
+    extract_page_text_from_gt,
+    make_document_quality_gate,
+    render_document_html,
+)
+from .templates import (
+    TEMPLATE_VARIANTS_BY_FAMILY,
+    RenderedTemplateSpec,
+    build_document_template,
+    select_template_variant,
+)
+
+__all__ = [
+    "DOCUMENT_FAMILIES",
+    "GENERATOR_VERSION",
+    "INDIC_LANGUAGE_SCRIPTS",
+    "TEMPLATE_VARIANTS_BY_FAMILY",
+    "VALID_SCAN_PROFILES",
+    "VALID_TASK_FAMILIES",
+    "CustomFieldEntry",
+    "DegradedDocument",
+    "DomGtElement",
+    "LatexRenderResult",
+    "RenderedDocument",
+    "RenderedTemplateSpec",
+    "SealResult",
+    "build_document_corpus",
+    "build_document_template",
+    "check_font_cmap_coverage",
+    "check_gt_visibility_and_bounds",
+    "check_non_blank_render",
+    "check_zero_overflow",
+    "default_task_families_for_domain",
+    "degrade_document",
+    "ensure_chromium_env",
+    "extract_fields_from_gt",
+    "extract_layout_regions_from_gt",
+    "extract_page_text_from_gt",
+    "find_katex_dir",
+    "generate_custom_field_values",
+    "generate_document_rows",
+    "is_indic_language",
+    "katex_available",
+    "latex_to_html_math",
+    "latex_to_unicode_math",
+    "make_document_quality_gate",
+    "normalize_language_code",
+    "render_document_html",
+    "render_latex_expression_png",
+    "render_latex_pillow",
+    "resolve_domain_families",
+    "script_for_language",
+    "select_template_variant",
+]

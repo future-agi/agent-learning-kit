@@ -841,7 +841,16 @@ jobs:
               tests/test_pydantic_floor.py \
               tests/test_hosted_runner.py \
               tests/test_rw1_decision_score.py \
-              tests/test_e2b_template_phase2.py
+              tests/test_e2b_template_phase2.py \
+              tests/synth \
+              tests/bench/test_synth_procedural_inv2.py \
+              tests/harness/test_corpora_verdict_synth.py \
+              tests/harness/test_page_render_readback.py \
+              tests/test_image_perturb_scan.py \
+              tests/live/test_perturb_v2.py \
+              tests/harness/test_synth_kinds.py \
+              tests/harness/test_builder_synthesis_tool.py \
+              tests/test_e2b_template_synth.py
             echo "::endgroup::"
           done
 
@@ -1186,6 +1195,10 @@ jobs:
             tests/bench/test_portsim_v3_v5.py \
             --deselect tests/bench/test_portsim_v3_v5.py::test_berth_solver_live_cpsat \
             tests/bench/test_retro_c10.py \
+            tests/bench/test_synth_procedural_inv2.py \
+            tests/synth/test_procedural_factory.py \
+            --deselect tests/synth/test_procedural_factory.py::test_portsim_real_cpsat_solve_end_to_end \
+            --deselect tests/synth/test_procedural_factory.py::test_airops_real_highs_solve_end_to_end \
             tests/harness/test_fleurs_remote_index.py \
             tests/test_harbor_contrast_matrix.py \
             tests/harness/test_track_b_cli_harness.py \

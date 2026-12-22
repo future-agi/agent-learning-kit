@@ -55,6 +55,11 @@ from .observations import HttpObservation, HttpStateSnapshotContract
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
 MODALITIES = ("voice", "chat", "browser")
+# Synthetic modality environments driven by a SynthSpec rather than interactive tools or
+# conversational scenarios. Discovered dynamically by known_modalities() via skills/kinds/*.md.
+SYNTHETIC_MODALITIES: frozenset[str] = frozenset(
+    {"ocr_document", "speech_asr", "multimodal_vqa", "procedural_sim"}
+)
 # What an agent needs from the environment it runs in, beside how it is reached:
 # a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
 # also provides a browser). Both are reached as chat agents.
@@ -3093,8 +3098,11 @@ def validate_contract(
                 )
     problems.extend(_credential_problems(contract, saved))
     # Conversational agents may expose no tools. Zero-argument tools are also legitimate;
-    # cardinality alone is not evidence that authoring omitted something.
-    if not contract.real_use_cases:
+    # cardinality alone is not evidence that authoring omitted something. Synthetic modality
+    # environments (OCR/document, speech ASR, multimodal VQA, procedural sim) are driven by a
+    # SynthSpec rather than tools, world dependencies, or conversational use cases.
+    is_synthetic = contract.modality in SYNTHETIC_MODALITIES
+    if not contract.real_use_cases and not is_synthetic:
         problems.append("no-use-cases")
     # An `import`/`construct` entry without both halves is unusable: bundling compiles a binding
     # from exactly these two fields. Caught here so the model is told while it can still fix the

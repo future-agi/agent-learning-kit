@@ -323,6 +323,516 @@ _ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
 _AUTHORING_BASIS = ".futureagi-authoring-basis.json"
+SYNTHESIS_SPEC_FILENAME = "synthesis.json"
+SYNTHESIS_PREVIEW_DIRNAME = "synthesis-preview"
+SYNTHESIS_SPEC_SCHEMA_VERSION = "futureagi.synthesis-spec.v1"
+_SYNTHESIS_PREVIEW_LIMIT = 3
+
+
+def _synthesis_tool_result(payload: Any, *, error: bool = False) -> dict[str, Any]:
+    body = (
+        payload
+        if isinstance(payload, str)
+        else json.dumps(payload, indent=1, sort_keys=True, ensure_ascii=False)
+    )
+    return {"content": [{"type": "text", "text": body}], "is_error": error}
+
+
+def _find_disallowed_hosted_tts_backend(raw: Mapping[str, Any]) -> str | None:
+    """Detect TTS backends disallowed on hosted platform builds (e.g. OpenAI TTS)."""
+    for key in ("tts_backend", "tts_provider"):
+        val = raw.get(key)
+        if isinstance(val, str) and re.sub(r"[^a-z0-9]", "", val.lower()) == "openai":
+            return val
+    extra = raw.get("extra")
+    if isinstance(extra, Mapping):
+        for key in ("tts_backend", "tts_provider", "provider"):
+            val = extra.get(key)
+            if isinstance(val, str) and re.sub(r"[^a-z0-9]", "", val.lower()) == "openai":
+                return val
+    return None
+
+
+def _find_excluded_tts_backend(raw: Mapping[str, Any]) -> str | None:
+    from ..synth.spec import is_excluded_tts_backend
+
+    for key in ("tts_backend", "tts_provider"):
+        val = raw.get(key)
+        if isinstance(val, str) and is_excluded_tts_backend(val):
+            return val
+    extra = raw.get("extra")
+    if isinstance(extra, Mapping):
+        for key in ("tts_backend", "tts_provider", "provider"):
+            val = extra.get(key)
+            if isinstance(val, str) and is_excluded_tts_backend(val):
+                return val
+    return None
+
+
+def _validate_synth_domain_and_profile(spec: Any) -> None:
+    if spec.modality == "ocr_document":
+        from ..synth.document._pools import resolve_domain_families
+        from ..synth.document.degrade import VALID_SCAN_PROFILES
+
+        resolve_domain_families(spec.domain)
+        profile = spec.perturb_profile.strip().lower()
+        if profile != "mixed" and profile not in VALID_SCAN_PROFILES:
+            raise ValueError(
+                f"unknown ocr_document perturb_profile {spec.perturb_profile!r}; "
+                f"expected one of {VALID_SCAN_PROFILES} or 'mixed'"
+            )
+    elif spec.modality == "speech_asr":
+        from ..live._perturb import SYNTH_ACOUSTIC_PROFILES
+
+        profile = spec.perturb_profile.strip().lower()
+        if profile not in SYNTH_ACOUSTIC_PROFILES:
+            raise ValueError(
+                f"unknown speech_asr perturb_profile {spec.perturb_profile!r}; "
+                f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
+            )
+    elif spec.modality == "multimodal_vqa":
+        from ..synth.multimodal.factory import SUPPORTED_MULTIMODAL_DOMAINS
+
+        domain_key = spec.domain.strip().lower()
+        if domain_key not in SUPPORTED_MULTIMODAL_DOMAINS:
+            raise ValueError(
+                f"unsupported multimodal_vqa domain {spec.domain!r}; "
+                f"expected one of {SUPPORTED_MULTIMODAL_DOMAINS}"
+            )
+    elif spec.modality == "procedural_sim":
+        from ..synth.procedural.factory import SUPPORTED_PROCEDURAL_DOMAINS
+
+        domain_key = spec.domain.strip().lower()
+        if domain_key not in SUPPORTED_PROCEDURAL_DOMAINS:
+            raise ValueError(
+                f"unsupported procedural_sim domain {spec.domain!r}; "
+                f"expected one of {sorted(SUPPORTED_PROCEDURAL_DOMAINS)}"
+            )
+
+
+def _clear_preview_files(preview_dir: Path) -> None:
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    for existing in preview_dir.glob("preview_*"):
+        if existing.is_file():
+            existing.unlink(missing_ok=True)
+
+
+def _write_preview_json(preview_dir: Path, idx: int, data: Mapping[str, Any]) -> Path:
+    out_file = preview_dir / f"preview_{idx:02d}.json"
+    out_file.write_text(
+        json.dumps(dict(data), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return out_file
+
+
+def _render_ocr_previews(
+    spec: Any, preview_dir: Path, count: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    warnings: list[str] = []
+    preview_spec = spec.model_copy(update={"count": count})
+    try:
+        from ..synth.document.factory import generate_document_rows
+
+        rows, _stats = generate_document_rows(preview_spec)
+        items: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows[:count]):
+            out_file = preview_dir / f"preview_{idx:02d}.png"
+            out_file.write_bytes(row.media_bytes)
+            items.append(
+                {
+                    "index": idx,
+                    "doc_id": row.doc_id,
+                    "family": row.family,
+                    "language": row.language,
+                    "script": row.script,
+                    "prompt": row.prompt,
+                    "verifier_id": row.verifier_id,
+                    "media_kind": row.media_kind,
+                    "media_mime": row.media_mime,
+                    "file": str(out_file),
+                    "size_bytes": len(row.media_bytes),
+                    "preview_mode": "rendered_image",
+                }
+            )
+        if items:
+            return items, warnings
+    except Exception as exc:  # noqa: BLE001 - fall back to lightweight template metadata preview
+        warnings.append(
+            f"Chromium OCR image preview unavailable ({type(exc).__name__}: {exc}); "
+            "generated template metadata previews instead."
+        )
+
+    from ..synth.document._pools import normalize_language_code, resolve_domain_families
+    from ..synth.document.templates import build_document_template
+
+    families = resolve_domain_families(spec.domain)
+    items = []
+    for idx in range(count):
+        family = families[idx % len(families)]
+        lang = normalize_language_code(spec.languages[idx % len(spec.languages)])
+        tpl = build_document_template(
+            family=family,
+            seed=spec.task_seed(idx),
+            split="train",
+            language=lang,
+            difficulty=spec.difficulty,
+            field_schema=spec.field_schema or None,
+        )
+        entry: dict[str, Any] = {
+            "index": idx,
+            "family": tpl.family,
+            "language": tpl.language,
+            "script": tpl.script,
+            "variant": tpl.variant,
+            "width": tpl.width,
+            "height": tpl.height,
+            "perturb_profile": spec.perturb_profile,
+            "field_names": sorted(tpl.data.keys()),
+            "custom_field_keys": list(tpl.custom_field_keys),
+            "preview_mode": "metadata_fallback",
+        }
+        out_file = _write_preview_json(preview_dir, idx, entry)
+        entry["file"] = str(out_file)
+        items.append(entry)
+    return items, warnings
+
+
+def _render_multimodal_previews(
+    spec: Any, preview_dir: Path, count: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    warnings: list[str] = []
+    preview_spec = spec.model_copy(update={"count": count})
+    try:
+        from ..synth.multimodal.factory import generate_multimodal_rows
+
+        rows, _stats = generate_multimodal_rows(preview_spec)
+        items: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows[:count]):
+            ext = ".svg" if row.media_mime == "image/svg+xml" else ".png"
+            out_file = preview_dir / f"preview_{idx:02d}{ext}"
+            out_file.write_bytes(row.media_bytes)
+            items.append(
+                {
+                    "index": idx,
+                    "doc_id": row.doc_id,
+                    "family": row.family,
+                    "language": row.language,
+                    "prompt": row.prompt,
+                    "verifier_id": row.verifier_id,
+                    "media_kind": row.media_kind,
+                    "media_mime": row.media_mime,
+                    "file": str(out_file),
+                    "size_bytes": len(row.media_bytes),
+                    "preview_mode": "rendered_image",
+                }
+            )
+        if items:
+            return items, warnings
+    except Exception as exc:  # noqa: BLE001 - fall back to lightweight metadata preview
+        warnings.append(
+            f"Multimodal image preview unavailable ({type(exc).__name__}: {exc}); "
+            "generated metadata previews instead."
+        )
+
+    items = []
+    for idx in range(count):
+        entry: dict[str, Any] = {
+            "index": idx,
+            "domain": spec.domain,
+            "language": spec.languages[idx % len(spec.languages)],
+            "difficulty": spec.difficulty,
+            "seed": spec.task_seed(idx),
+            "preview_mode": "metadata_fallback",
+        }
+        out_file = _write_preview_json(preview_dir, idx, entry)
+        entry["file"] = str(out_file)
+        items.append(entry)
+    return items, warnings
+
+
+def _render_speech_previews(
+    spec: Any, preview_dir: Path, count: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    from ..synth.spec import LOCAL_TTS_BACKENDS
+    from ..synth.speech.acoustic import process_speech_audio
+    from ..synth.speech.scripts import generate_speech_script
+    from ..synth.speech.tts_base import TtsError, TtsUnavailableError, resolve_tts_backend
+
+    warnings: list[str] = []
+    backend: Any = None
+    resolved_backend_name = spec.tts_backend
+    tts_available = False
+    try:
+        candidate = resolve_tts_backend(spec.tts_backend)
+        resolved_backend_name = candidate.name
+        if candidate.is_available():
+            backend = candidate
+            tts_available = True
+        else:
+            warnings.append(
+                f"TTS backend {candidate.name!r} credentials/assets are unavailable in this "
+                "chat sandbox; generated speech script metadata previews instead."
+            )
+    except (TtsUnavailableError, TtsError, ValueError, RuntimeError, OSError) as exc:
+        warnings.append(
+            f"TTS backend {spec.tts_backend!r} unavailable in this chat sandbox ({exc}); "
+            "generated speech script metadata previews instead."
+        )
+
+    evaluation_only = spec.effective_evaluation_only(
+        resolved_tts_backend=resolved_backend_name if tts_available else None
+    )
+    items: list[dict[str, Any]] = []
+    for idx in range(count):
+        task_seed = spec.task_seed(idx)
+        lang = spec.languages[idx % len(spec.languages)]
+        script = generate_speech_script(spec, split="train", seed=task_seed, language=lang)
+        entry: dict[str, Any] = {
+            "index": idx,
+            "domain": script.domain,
+            "template_family": script.template_family,
+            "language": script.language,
+            "script": script.script,
+            "spoken_form": script.spoken_form,
+            "phoneme_estimate": script.phoneme_estimate,
+            "perturb_profile": spec.perturb_profile,
+            "tts_backend": resolved_backend_name,
+            "tts_available": tts_available,
+            "evaluation_only": evaluation_only,
+            "preview_mode": "speech_metadata",
+        }
+        if backend is not None and resolved_backend_name in LOCAL_TTS_BACKENDS:
+            try:
+                voices = backend.list_voices(lang=lang)
+                voice_id = voices[0] if voices else "default"
+                pcm, sr = backend.synthesize(
+                    script.spoken_form, voice_id, lang=lang, seed=task_seed
+                )
+                processed = process_speech_audio(
+                    pcm, src_sr=sr, profile=spec.perturb_profile, seed=task_seed
+                )
+                wav_file = preview_dir / f"preview_{idx:02d}.wav"
+                wav_file.write_bytes(processed.wav_bytes)
+                entry["audio_file"] = str(wav_file)
+                entry["duration_s"] = round(processed.duration_s, 3)
+                entry["sample_rate"] = processed.sample_rate
+                entry["preview_mode"] = "rendered_audio"
+            except Exception as exc:  # noqa: BLE001 - keep metadata preview on synthesis error
+                warnings.append(
+                    f"Local TTS preview synthesis failed for sample {idx} "
+                    f"({type(exc).__name__}: {exc}); kept script metadata preview."
+                )
+        out_file = _write_preview_json(preview_dir, idx, entry)
+        entry["file"] = str(out_file)
+        items.append(entry)
+    return items, warnings
+
+
+def _render_procedural_previews(
+    spec: Any, preview_dir: Path, count: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    warnings: list[str] = []
+    domain_key = spec.domain.strip().lower()
+    batch: Any = None
+    try:
+        if domain_key == "wordle":
+            from ..synth.procedural.wordle import generate_wordle_tasks
+
+            batch = generate_wordle_tasks(
+                count,
+                seed=spec.seed,
+                difficulty=spec.difficulty,
+                splits=spec.splits,
+            )
+        elif domain_key in ("cards", "card_arithmetic"):
+            from ..synth.procedural.cards import generate_card_tasks
+
+            batch = generate_card_tasks(
+                count,
+                seed=spec.seed,
+                difficulty=spec.difficulty,
+                splits=spec.splits,
+            )
+        elif domain_key == "portsim":
+            from ..synth.procedural.portsim import generate_portsim_tasks
+
+            batch = generate_portsim_tasks(
+                count,
+                seed=spec.seed,
+                difficulty=spec.difficulty,
+                splits=spec.splits,
+                time_limit=5.0,
+            )
+        elif domain_key == "airops":
+            from ..synth.procedural.airops import generate_airops_tasks
+
+            batch = generate_airops_tasks(
+                count,
+                seed=spec.seed,
+                difficulty=spec.difficulty,
+                splits=spec.splits,
+                time_limit=5.0,
+            )
+    except Exception as exc:  # noqa: BLE001 - optional solver missing or preview error
+        warnings.append(
+            f"Procedural solver preview unavailable for {domain_key!r} "
+            f"({type(exc).__name__}: {exc}); generated metadata previews instead."
+        )
+
+    items: list[dict[str, Any]] = []
+    if batch is not None and getattr(batch, "task_ids", None):
+        for idx, task_id in enumerate(batch.task_ids[:count]):
+            entry: dict[str, Any] = {
+                "index": idx,
+                "task_id": str(task_id),
+                "domain": batch.domain,
+                "benchmark_id": batch.benchmark_id,
+                "split": batch.split_by_task_id.get(task_id, "train"),
+                "tier": batch.tier_by_task_id.get(task_id, spec.difficulty),
+                "preview_mode": "procedural_metadata",
+            }
+            out_file = _write_preview_json(preview_dir, idx, entry)
+            entry["file"] = str(out_file)
+            items.append(entry)
+        return items, warnings
+
+    for idx in range(count):
+        entry = {
+            "index": idx,
+            "domain": domain_key,
+            "difficulty": spec.difficulty,
+            "seed": spec.task_seed(idx),
+            "preview_mode": "metadata_fallback",
+        }
+        out_file = _write_preview_json(preview_dir, idx, entry)
+        entry["file"] = str(out_file)
+        items.append(entry)
+    return items, warnings
+
+
+def handle_submit_synthesis_spec(
+    args: Mapping[str, Any],
+    authoring_dir: str | Path = Path("/work/authoring"),
+) -> dict[str, Any]:
+    """Validate a ``SynthSpec``, render up to 3 preview items, and write ``synthesis.json`` atomically.
+
+    Pure, unit-testable helper backing the builder's ``submit_synthesis_spec`` MCP tool.
+    """
+    from pydantic import ValidationError
+
+    from ..synth.spec import SynthSpec
+    from ..synth.speech.tts_base import ELEVENLABS_REFUSAL_MESSAGE
+
+    if not isinstance(args, Mapping):
+        return _synthesis_tool_result(
+            {"ok": False, "error": "invalid_arguments", "message": "arguments must be a JSON object"},
+            error=True,
+        )
+
+    raw: dict[str, Any] = (
+        dict(args["spec"])
+        if "spec" in args and "modality" not in args and isinstance(args["spec"], Mapping)
+        else dict(args)
+    )
+    if excluded := _find_excluded_tts_backend(raw):
+        return _synthesis_tool_result(
+            {
+                "ok": False,
+                "error": "excluded_tts_backend",
+                "rejected_backend": excluded,
+                "message": ELEVENLABS_REFUSAL_MESSAGE,
+            },
+            error=True,
+        )
+    if disallowed := _find_disallowed_hosted_tts_backend(raw):
+        return _synthesis_tool_result(
+            {
+                "ok": False,
+                "error": "unsupported_hosted_tts_backend",
+                "rejected_backend": disallowed,
+                "message": (
+                    "OpenAI TTS is not supported for hosted platform synthesis builds; "
+                    "choose one of: auto, vertex, gemini, cartesia."
+                ),
+            },
+            error=True,
+        )
+
+    try:
+        spec = SynthSpec.model_validate(raw)
+    except ValidationError as exc:
+        return _synthesis_tool_result(
+            {
+                "ok": False,
+                "error": "invalid_synth_spec",
+                "message": str(exc),
+            },
+            error=True,
+        )
+
+    try:
+        _validate_synth_domain_and_profile(spec)
+    except ValueError as exc:
+        return _synthesis_tool_result(
+            {
+                "ok": False,
+                "error": "invalid_synth_spec",
+                "message": str(exc),
+            },
+            error=True,
+        )
+
+    authoring_path = Path(authoring_dir)
+    authoring_path.mkdir(parents=True, exist_ok=True)
+    preview_dir = authoring_path / SYNTHESIS_PREVIEW_DIRNAME
+    _clear_preview_files(preview_dir)
+
+    preview_count = min(_SYNTHESIS_PREVIEW_LIMIT, spec.count)
+    if spec.modality == "ocr_document":
+        preview_items, warnings = _render_ocr_previews(spec, preview_dir, preview_count)
+    elif spec.modality == "multimodal_vqa":
+        preview_items, warnings = _render_multimodal_previews(spec, preview_dir, preview_count)
+    elif spec.modality == "speech_asr":
+        preview_items, warnings = _render_speech_previews(spec, preview_dir, preview_count)
+    else:
+        preview_items, warnings = _render_procedural_previews(spec, preview_dir, preview_count)
+
+    synthesis_path = authoring_path / SYNTHESIS_SPEC_FILENAME
+    document = {
+        "schema_version": SYNTHESIS_SPEC_SCHEMA_VERSION,
+        "spec": spec.model_dump(mode="json"),
+        "preview": preview_items,
+    }
+    tmp_path = authoring_path / f".{SYNTHESIS_SPEC_FILENAME}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        tmp_path.replace(synthesis_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    confirmation = {
+        "ok": True,
+        "schema_version": SYNTHESIS_SPEC_SCHEMA_VERSION,
+        "spec_digest": spec.spec_digest,
+        "modality": spec.modality,
+        "domain": spec.domain,
+        "count": spec.count,
+        "splits": list(spec.splits),
+        "languages": list(spec.languages),
+        "difficulty": spec.difficulty,
+        "perturb_profile": spec.perturb_profile,
+        "evaluation_only": spec.effective_evaluation_only(),
+        "synthesis_path": str(synthesis_path),
+        "preview_dir": str(preview_dir),
+        "preview_files": [item["file"] for item in preview_items if item.get("file")],
+        "preview": preview_items,
+        "warnings": warnings,
+    }
+    return _synthesis_tool_result(confirmation, error=False)
 _PUBLISHED = ".futureagi-published.json"
 _LEDGER = ".futureagi-ledger.json"
 _LEDGER_NOTES = 40
@@ -2552,7 +3062,66 @@ class HostedChatRuntime:
         async def confirm_plan(args: dict[str, Any]) -> dict[str, Any]:
             return await self._confirm_plan(args.get("changes") or [])
 
-        tools = [find_scenarios, save_changes, read_runs, remember, confirm_plan]
+        @tool(
+            "submit_synthesis_spec",
+            "Validate a synthetic modality environment specification (SynthSpec) for "
+            "ocr_document, speech_asr, multimodal_vqa, or procedural_sim, render up to 3 "
+            "lightweight preview samples into synthesis-preview/, and write synthesis.json "
+            "atomically. Rejects ElevenLabs TTS and invalid fields with clear error feedback. "
+            "Use this instead of building a SQLite chat world for synthetic modalities.",
+            schema(
+                {
+                    "modality": {
+                        "type": "string",
+                        "enum": [
+                            "ocr_document",
+                            "speech_asr",
+                            "multimodal_vqa",
+                            "procedural_sim",
+                        ],
+                    },
+                    "domain": str,
+                    "count": int,
+                    "seed": int,
+                    "splits": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 3,
+                        "maxItems": 3,
+                    },
+                    "languages": {"type": "array", "items": {"type": "string"}},
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["easy", "medium", "hard", "mixed"],
+                    },
+                    "perturb_profile": str,
+                    "field_schema": {"type": "object"},
+                    "tts_backend": {
+                        "type": "string",
+                        "enum": [
+                            "auto",
+                            "vertex",
+                            "gemini",
+                            "cartesia",
+                        ],
+                    },
+                    "allow_training_with_cloud_tts": bool,
+                    "extra": {"type": "object"},
+                },
+                ["modality", "domain"],
+            ),
+        )
+        async def submit_synthesis_spec(args: dict[str, Any]) -> dict[str, Any]:
+            return await asyncio.to_thread(handle_submit_synthesis_spec, args, self.workspace)
+
+        tools = [
+            find_scenarios,
+            save_changes,
+            read_runs,
+            remember,
+            confirm_plan,
+            submit_synthesis_spec,
+        ]
         if self.reviewed is None or not self._control_only():
             tools.insert(3, run_scenarios)
         if self._control_only():
