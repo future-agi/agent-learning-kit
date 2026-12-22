@@ -545,3 +545,106 @@ def test_inferred_endpoints_do_not_overwrite_compose_db_or_password_redis_by_nam
     assert "DATABASE_URL" not in internal
     assert "POSTGRES_HOST" not in internal
     assert "REDIS_URL" not in internal
+
+
+def test_inferred_url_default_does_not_overwrite_compose_credentialed_store(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
+    monkeypatch.delenv("ALK_DOCKER_PUBLISHED_HOST", raising=False)
+    env = _make_env(tmp_path)
+    env.runtime_services = ["agent"]
+    (tmp_path / ".env.example").write_text(
+        "DATABASE_URL=postgresql://user:password@localhost:5432/mydb\n"
+        "REDIS_URL=redis://localhost:6379/0\n",
+        encoding="utf-8",
+    )
+    env.service_endpoints = [
+        {
+            "service": "db",
+            "kind": "postgres",
+            "protocol": "postgresql",
+            "container_port": 5432,
+            "host_port": 45432,
+            "configured_host_port": 0,
+            "external_address": "postgresql://127.0.0.1:45432",
+            "internal_address": "postgresql://db:5432",
+            "configuration_names": ["DATABASE_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+        {
+            "service": "cache",
+            "kind": "redis",
+            "protocol": "redis",
+            "container_port": 6379,
+            "host_port": 46379,
+            "configured_host_port": 0,
+            "external_address": "redis://127.0.0.1:46379",
+            "internal_address": "redis://cache:6379",
+            "configuration_names": ["REDIS_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+    ]
+    config = {
+        "services": {
+            "db": {"image": "postgres:16-alpine"},
+            "cache": {"image": "redis:7-alpine"},
+            "agent": {
+                "environment": {
+                    "DATABASE_URL": "postgresql://app:secret@db:5432/orders",
+                    "REDIS_URL": "redis://:secret@cache:6379/0",
+                }
+            },
+        }
+    }
+
+    internal = _internal_overrides(env, config)
+    assert "DATABASE_URL" not in internal
+    assert "REDIS_URL" not in internal
+
+    external = _overrides(env, config)
+    assert external["DATABASE_URL"] == "postgresql://user:password@127.0.0.1:45432/mydb"
+    assert external["REDIS_URL"] == "redis://127.0.0.1:46379/0"
+
+
+def test_inferred_url_default_does_not_overwrite_runtime_env_file(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
+    monkeypatch.delenv("ALK_DOCKER_PUBLISHED_HOST", raising=False)
+    env = _make_env(tmp_path)
+    env.runtime_services = ["agent"]
+    (tmp_path / ".env.example").write_text(
+        "DATABASE_URL=postgresql://user:password@localhost:5432/mydb\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".env.agent").write_text(
+        "DATABASE_URL=postgresql://app:secret@db:5432/orders\n",
+        encoding="utf-8",
+    )
+    env.service_endpoints = [
+        {
+            "service": "db",
+            "kind": "postgres",
+            "protocol": "postgresql",
+            "container_port": 5432,
+            "host_port": 45432,
+            "configured_host_port": 0,
+            "external_address": "postgresql://127.0.0.1:45432",
+            "internal_address": "postgresql://db:5432",
+            "configuration_names": ["DATABASE_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+    ]
+    config = {
+        "services": {
+            "db": {"image": "postgres:16-alpine"},
+            "agent": {"env_file": [".env.agent"]},
+        }
+    }
+
+    internal = _internal_overrides(env, config)
+    assert "DATABASE_URL" not in internal

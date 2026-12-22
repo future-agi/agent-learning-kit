@@ -1685,12 +1685,73 @@ def _overrides(
     return answers
 
 
+def _read_env_file_values(path: Path) -> dict[str, str]:
+    """Read non-empty ``KEY=VALUE`` assignments from a Compose ``env_file``."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        if key and val.strip():
+            values[key] = val
+    return values
+
+
+def _runtime_declared_env(
+    environment: ProvisionedEnvironment, config: dict[str, Any]
+) -> dict[str, str]:
+    """Non-empty env vars already declared on the runtime services via Compose
+    ``environment`` or ``env_file``."""
+    services = config.get("services")
+    if not isinstance(services, dict):
+        return {}
+    compose_dir = Path(environment.compose_file).parent
+    recorded_env_files = config.get(_ENV_FILES_KEY)
+    declared: dict[str, str] = {}
+    for service_name in environment.runtime_services:
+        service = services.get(service_name)
+        if not isinstance(service, dict):
+            continue
+        env_paths = list(_env_file_paths(service.get("env_file")))
+        if isinstance(recorded_env_files, dict):
+            for extra in recorded_env_files.get(service_name) or ():
+                if isinstance(extra, str) and extra not in env_paths:
+                    env_paths.append(extra)
+        for rel_path in env_paths:
+            candidate = Path(rel_path)
+            if not candidate.is_absolute():
+                candidate = compose_dir / candidate
+            declared.update(_read_env_file_values(candidate))
+        raw_env = service.get("environment")
+        if isinstance(raw_env, dict):
+            for key, val in raw_env.items():
+                if val is not None and str(val).strip():
+                    declared[str(key)] = str(val)
+        elif isinstance(raw_env, list):
+            for entry in raw_env:
+                if isinstance(entry, str) and "=" in entry:
+                    key, val = entry.split("=", 1)
+                    if val.strip():
+                        declared[key] = val
+    return declared
+
+
 def _internal_overrides(
     environment: ProvisionedEnvironment, config: dict[str, Any]
 ) -> dict[str, str]:
     """The same inferred endpoints, addressed from another Compose container."""
     endpoints = environment.service_endpoints or _service_endpoints(environment, config)
     declared = _declared_port_targets(Path(environment.compose_file))
+    runtime_env = _runtime_declared_env(environment, config)
     answers: dict[str, str] = {}
     for variable, default in _url_settings(Path(environment.source)):
         parsed = urlsplit(default)
@@ -1700,10 +1761,13 @@ def _internal_overrides(
             continue
         expected_target = declared.get(default_port)
         match = _match_url_endpoint(endpoints, parsed, default_port, expected_target)
-        if match is not None:
-            answers[variable] = _replace_endpoint(
-                default, str(match["service"]), int(match["container_port"])
-            )
+        if match is None:
+            continue
+        if match.get("inferred") and runtime_env.get(variable, "").strip():
+            continue
+        answers[variable] = _replace_endpoint(
+            default, str(match["service"]), int(match["container_port"])
+        )
     external = _overrides(environment, config)
     by_name: dict[str, dict[str, Any]] = {}
     for endpoint in endpoints:
