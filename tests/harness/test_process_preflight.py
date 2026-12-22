@@ -1367,6 +1367,7 @@ _SECTION_2F_CODES = frozenset(
         # build or repair. A host setup gap the user fixes by installing it, never a bundle defect:
         # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
         "host_engine_binary_missing",
+        "host_python_driver_missing",
         "policy_unsupported_sdk",
         "policy_endpoint_missing",
     }

@@ -1,0 +1,8 @@
+{
+  "rule": "futureagi.split.v1",
+  "splits": {
+    "test-escalate-card": "test",
+    "train-add-card": "train",
+    "train-complete-card": "train"
+  }
+}

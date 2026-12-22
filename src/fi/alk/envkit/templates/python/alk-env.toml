@@ -1,0 +1,30 @@
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/parcel-desk"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel desk"
+summary = "Reroute parcels without breaking delivery rules."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+withheld = ["src/parcel_desk/held/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+world = "parcel_desk.world:ParcelDesk"
+tasks = "parcel_desk.held.tasks:Tasks"
+verifier = "parcel_desk.held.verify:Held"
+reference = "parcel_desk.held.verify:Solve"
+
+[splits]
+train = 40
+test = 10
+
+[limits]
+max_turns = 20
+call_timeout_seconds = 30
+memory_mb = 1024

@@ -807,7 +807,7 @@ def test_rerun_explains_environment_still_building(source, tmp_path, capsys, sta
         assert output.err == ('environment agent is still being built on the platform; '
                               'wait for the build to finish, then rerun\n')
     else:
-        assert output.err == 'platform submission failed at create_job\n'
+        assert output.err == f'platform submission failed at create_job: {code} (HTTP {status})\n'
     assert 'private-provider-key' not in output.out + output.err
     assert 'create' not in fake.calls and 'get' not in fake.calls
     assert not (tmp_path / 'out').exists()

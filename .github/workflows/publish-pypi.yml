@@ -25,11 +25,17 @@ on:
       - .dockerignore
       - hosted-snapshot/**
       - pyproject.toml
+      - uv.lock
       - src/**
+      - tests/envkit/**
+      - tests/extensions/**
+      - tests/harness/test_cli_model_key.py
       - tests/harness/test_ready_environments.py
       - tests/harness/test_ready_splits.py
+      - tests/harness/test_submit_platform_reason.py
       - tests/harness/test_suite_splits.py
       - tests/fixtures/split_cases.json
+      - tests/test_doctor_path.py
       - tests/test_splits.py
 
 permissions:
@@ -460,7 +466,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [sealing, splits]
+        leg: [sealing, splits, envkit]
     name: ready-environments-check (${{ matrix.leg }})
     services:
       postgres:
@@ -477,7 +483,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: matrix.leg == 'splits'
+        if: matrix.leg != 'sealing'
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -517,6 +523,18 @@ jobs:
             pytest -q -rs -n auto --dist=worksteal tests/test_splits.py tests/harness/test_suite_splits.py \
             tests/harness/test_ready_splits.py | tee pytest.out
           ! grep -q "SKIPPED" pytest.out
+      - name: Check envkit, extensions, and CLI tests
+        if: matrix.leg == 'envkit'
+        env:
+          ALK_HANDLER_ISOLATION: process
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen --python 3.12 --extra env --extra harness-stores --with pytest \
+            pytest -q -rs tests/envkit tests/extensions \
+            tests/harness/test_cli_model_key.py \
+            tests/harness/test_submit_platform_reason.py \
+            tests/test_doctor_path.py
 
   ready-environments-version:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

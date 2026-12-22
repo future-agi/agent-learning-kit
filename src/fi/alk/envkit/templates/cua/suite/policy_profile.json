@@ -1,0 +1,10 @@
+{
+  "parameters": {},
+  "scored_agent_rules": {
+    "update_requested_card_only": [
+      "card_added_to_board",
+      "card_marked_done",
+      "held_card_escalated"
+    ]
+  }
+}

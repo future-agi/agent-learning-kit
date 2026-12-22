@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from fi.alk.environments import designed, retail
 from fi.alk.harness import prove
+from fi.alk.harness.actor_model import ActorModelFailed
 from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Catalogue
 from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.episode_driver import EndReason
@@ -699,6 +700,57 @@ def test_a_customer_who_cannot_answer_leaves_the_episode_ungraded(built, judge):
         assert judge.asked == []
     finally:
         releases.close()
+
+
+def test_failed_customer_model_is_ungraded_not_an_error(built, judge):
+    class FailedOpeningCustomer(_Customer):
+        def opening(self):
+            raise ActorModelFailed("provider returned 403")
+
+    class FailedReplyCustomer(_Customer):
+        def reply(self, agent_text):
+            raise ActorModelFailed("provider returned 503")
+
+    for make_customer, speak in (
+        (lambda: FailedOpeningCustomer(""), False),
+        (lambda: FailedReplyCustomer("Hi."), True),
+    ):
+        releases = BundleReleases(
+            [(built / "environment", built / "suite")],
+            judge=judge,
+            customer=_scripted(make_customer),
+        )
+        try:
+            episode = releases.open_episode(ENV, split=None, index=None, task=TASK)
+            try:
+                if speak:
+                    receipt = episode.step(
+                        action_id="ask", tool=_speech(episode), arguments={"message": "Hello?"}
+                    )
+                    assert receipt.public.ok is True
+                    assert receipt.public.output["conversation_ended"] is True
+                else:
+                    assert episode.observe().closed is True
+                assert episode.observe().end_reason is EndReason.SIMULATOR_FAILED
+
+                decision = releases.grade(episode)
+                assert (
+                    decision.status,
+                    decision.graded,
+                    decision.failure_code,
+                    reward_for(decision),
+                ) == (Status.ERRORED, False, "simulator_failed", None)
+                assert decision.sub_goals is None
+                assert decision.provenance == episode.door.provenance
+
+                decision_from_parts, parts = releases.grade_parts(episode)
+                assert decision_from_parts == decision
+                assert parts == {}
+                assert judge.asked == []
+            finally:
+                episode.close()
+        finally:
+            releases.close()
 
 
 def test_a_customer_that_cannot_open_releases_the_world(built, judge):

@@ -139,6 +139,10 @@ harness-ui = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.30,<1",
 ]
+env = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+]
 # Stores the harness can provision for an agent under test. Each engine the
 # harness can stand up needs a driver to seed it, read its state and put it
 # back; the container itself is pulled at build time, not declared here.
@@ -260,6 +264,9 @@ dev = [
   # tests/test_harness.py reads a PDF the way a design job does (the documents extra), so a
   # checkout that runs the suite needs the reader. Repeated here, as the two above are.
   "pypdf>=7.0.1,<8",
+  # tests/envkit certifies a PostgreSQL-backed bundle_v2 agent (the harness-stores extra), so
+  # syncing without harness-stores must not uninstall psycopg out from under the test suite.
+  "psycopg[binary]>=3.2",
 ]
 
 [tool.pytest.ini_options]
