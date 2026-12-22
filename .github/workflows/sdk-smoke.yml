@@ -700,6 +700,7 @@ jobs:
               tests/harness/test_certify_only.py \
               tests/harness/test_bundle_author_v2.py \
               tests/harness/test_in_process_door.py \
+              tests/harness/test_world_door_script_launcher.py \
               tests/harness/test_framework_tool_spans.py \
               tests/harness/test_python_extras.py \
               tests/harness/test_tool_certification.py \
