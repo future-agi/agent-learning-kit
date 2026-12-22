@@ -4,6 +4,12 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Wire read `*_PORT` env aliases to per-world port placeholders (`fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.scenario_tools`, `fi.alk.harness.input_requests`): non-LiveKit control `*_PORT`
+  variables equal to the contract port without a remote or malformed `*_HOST`/`*_URL` peer now resolve
+  to `{{PORT_<control>}}` across Python and JS/TS/Deno env-read forms (reusing `env_read_patterns_for`
+  and `strip_comments_preserving_lines`) and clear `fixed_port=None` for parallel `W >= 2` execution.
+
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
   modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.
