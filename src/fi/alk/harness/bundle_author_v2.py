@@ -173,6 +173,7 @@ from .world_door import (
 from .node_workspace_compile import (
     NodeWorkspaceCompileError,
     discover_node_workspace_packages,
+    plan_node_package_compile,
     plan_node_workspace_compile,
 )
 from .diagnostics import DiagnosticLocation, RepairOwner
@@ -3450,6 +3451,119 @@ def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
 
+def _node_script_launch_name(command: Sequence[str]) -> str | None:
+    """Extract the package.json script name from a package-manager launch command."""
+    if len(command) < 2 or command[0] not in {"npm", "pnpm", "yarn"}:
+        return None
+    head, sub = command[0], command[1]
+    if sub.startswith("-") or sub in {"exec", "dlx"}:
+        return None
+    if sub == "start":
+        return "start"
+    if sub in {"run", "run-script"}:
+        return (
+            command[2]
+            if len(command) >= 3 and not command[2].startswith("-")
+            else None
+        )
+    if head in {"pnpm", "yarn"}:
+        return sub
+    return None
+
+
+def _node_folder_main_target(
+    target: Path,
+    member_resolved: Path,
+    member_manifest: dict[str, Any],
+) -> Path | None:
+    """Resolve a directory's ``package.json`` ``main`` entry inside ``member_resolved``."""
+    if target == member_resolved:
+        pkg_doc: Any = member_manifest
+    else:
+        pkg_path = target / "package.json"
+        if (
+            pkg_path.is_symlink()
+            or not pkg_path.is_file()
+            or not pkg_path.resolve().is_relative_to(member_resolved)
+        ):
+            return None
+        try:
+            pkg_doc = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return None
+    if not isinstance(pkg_doc, dict):
+        return None
+    main = pkg_doc.get("main")
+    if not isinstance(main, str) or not main.strip():
+        return None
+    main_path = Path(os.path.normpath(target / main.strip()))
+    if not main_path.is_relative_to(member_resolved):
+        return None
+    return main_path
+
+
+def _node_missing_startup_targets(
+    member: Path,
+    command: Sequence[str],
+    run_command: Sequence[str],
+    manifest: dict[str, Any],
+) -> list[str]:
+    """Return missing in-package Node startup targets referenced by ``command``."""
+    scripts = manifest.get("scripts")
+    script_name = _node_script_launch_name(command)
+    if script_name and isinstance(scripts, dict):
+        pre_hook = scripts.get(f"pre{script_name}")
+        if isinstance(pre_hook, str) and pre_hook.strip():
+            # Package-manager launches with a pre<script> hook (e.g. prestart)
+            # already run their own build step at launch; preserve dev behaviour.
+            return []
+
+    node_argv: Sequence[str] | None = None
+    if run_command[:1] == ["node"]:
+        node_argv = run_command
+    else:
+        raw_script = (
+            scripts.get(script_name)
+            if script_name and isinstance(scripts, dict)
+            else None
+        )
+        if isinstance(raw_script, str) and raw_script.strip():
+            try:
+                tokens = shlex.split(raw_script)
+            except ValueError:
+                tokens = []
+            if tokens[:1] == ["node"]:
+                node_argv = tokens
+    if not node_argv:
+        return []
+    try:
+        operands = _node_startup_operands(node_argv)
+    except BundleAuthorError:
+        return []
+    member_resolved = member.resolve()
+    missing: list[str] = []
+    for _index, _role, value in operands:
+        if value.startswith("file:"):
+            continue
+        target = Path(os.path.normpath(member_resolved / value))
+        if not target.is_relative_to(member_resolved):
+            continue
+        if "node_modules" in target.relative_to(member_resolved).parts:
+            continue
+        if not _node_resolve(target):
+            probe_target = target
+            if target.is_dir():
+                main_target = _node_folder_main_target(
+                    target, member_resolved, manifest
+                )
+                if main_target is not None:
+                    probe_target = main_target
+            rel = probe_target.relative_to(member_resolved).as_posix()
+            if rel not in missing:
+                missing.append(rel)
+    return missing
+
+
 _NODE_LTS_MAJORS: dict[str, int] = {
     "erbium": 12,
     "fermium": 14,
@@ -3881,6 +3995,24 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
             )
         except NodeWorkspaceCompileError as exc:
             raise BundleAuthorError(str(exc)) from exc
+    else:
+        missing_targets = _node_missing_startup_targets(
+            member, command, run_command, member_manifest
+        )
+        scripts = member_manifest.get("scripts")
+        raw_build = scripts.get("build") if isinstance(scripts, dict) else None
+        if missing_targets and isinstance(raw_build, str) and raw_build.strip():
+            try:
+                workspace_build_steps, workspace_required_files = (
+                    plan_node_package_compile(
+                        member,
+                        member_manifest,
+                        missing_targets,
+                        node_workspace_bin=_NODE_WORKSPACE_BIN,
+                    )
+                )
+            except NodeWorkspaceCompileError as exc:
+                raise BundleAuthorError(str(exc)) from exc
 
     process = _python_process(
         name=kwargs["name"],
