@@ -304,7 +304,7 @@ def test_auto_published_readback_failure_drops_exited_init_internal_net_and_udp_
     assert endpoints[0]["host_port"] == 41080
 
 
-def test_expose_derived_ports_skip_readiness_wait_and_runtime_port_selection(
+def test_expose_skips_readiness_wait_while_only_image_inferred_ports_skip_runtime_selection(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.delenv("ALK_RUNNER_CONTAINER", raising=False)
@@ -315,15 +315,16 @@ def test_expose_derived_ports_skip_readiness_wait_and_runtime_port_selection(
         "services": {
             "agent": {"image": "custom/agent:latest", "ports": [{"target": 9000}]},
             "blob": {"image": "clickhouse/clickhouse-server:24.8"},
-            "search": {"image": "elasticsearch:8.15.0", "expose": ["9200", "9000"]},
+            "search": {"image": "elasticsearch:8.15.0", "expose": ["9200"]},
         }
     }
 
     _write_port_override(tmp_path / "out", env, raw_config)
     assert env.inferred_service_ports == {
         "blob": [8123, 9000],
-        "search": [9200, 9000],
+        "search": [9200],
     }
+    assert env.image_inferred_service_ports == {"blob": [8123, 9000]}
 
     merged_config = {
         "services": {
@@ -340,11 +341,8 @@ def test_expose_derived_ports_skip_readiness_wait_and_runtime_port_selection(
             },
             "search": {
                 "image": "elasticsearch:8.15.0",
-                "expose": ["9200", "9000"],
-                "ports": [
-                    {"target": 9200, "published": "0"},
-                    {"target": 9000, "published": "0"},
-                ],
+                "expose": ["9200"],
+                "ports": [{"target": 9200, "published": "0"}],
             },
         }
     }
@@ -354,12 +352,12 @@ def test_expose_derived_ports_skip_readiness_wait_and_runtime_port_selection(
     selected = _runtime_services(
         merged_config,
         contract,
-        auto_published_ports=env.inferred_service_ports,
+        auto_published_ports=env.image_inferred_service_ports,
     )
     assert selected == ["agent"]
 
     env.services = ["agent", "search"]
-    port_map = {("agent", 9000): 41900, ("search", 9200): 41920, ("search", 9000): 41901}
+    port_map = {("agent", 9000): 41900, ("search", 9200): 41920}
     monkeypatch.setattr(
         provision,
         "_published_port",
@@ -369,8 +367,8 @@ def test_expose_derived_ports_skip_readiness_wait_and_runtime_port_selection(
     search_endpoints = [
         item for item in env.service_endpoints if item["service"] == "search"
     ]
-    assert len(search_endpoints) == 2
-    assert all(item.get("inferred") is True for item in search_endpoints)
+    assert len(search_endpoints) == 1
+    assert search_endpoints[0].get("inferred") is True
 
     waited: list[list[dict[str, object]]] = []
     monkeypatch.setattr(
@@ -381,6 +379,47 @@ def test_expose_derived_ports_skip_readiness_wait_and_runtime_port_selection(
     _wait_for_environment_endpoints(env)
     assert len(waited) == 1
     assert [item["service"] for item in waited[0]] == ["agent"]
+
+
+def test_expose_only_agent_remains_selected_by_runtime_services(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
+    monkeypatch.delenv("ALK_DOCKER_PUBLISHED_HOST", raising=False)
+    env = _make_env(tmp_path)
+    raw_config = {
+        "services": {
+            "agent": {"image": "custom/agent:latest", "expose": ["8000"]},
+            "db": {"image": "postgres:16"},
+        }
+    }
+
+    _write_port_override(tmp_path / "out", env, raw_config)
+    assert env.inferred_service_ports == {"agent": [8000], "db": [5432]}
+    assert env.image_inferred_service_ports == {"db": [5432]}
+
+    merged_config = {
+        "services": {
+            "agent": {
+                "image": "custom/agent:latest",
+                "expose": ["8000"],
+                "ports": [{"target": 8000, "published": "0"}],
+            },
+            "db": {
+                "image": "postgres:16",
+                "ports": [{"target": 5432, "published": "0"}],
+            },
+        }
+    }
+    contract = SimpleNamespace(
+        runtime=SimpleNamespace(interface=SimpleNamespace(port=8000))
+    )
+    selected = _runtime_services(
+        merged_config,
+        contract,
+        auto_published_ports=env.image_inferred_service_ports,
+    )
+    assert selected == ["agent"]
 
 
 def test_multi_store_auto_published_urls_match_by_service_host_or_stay_unchanged(
@@ -434,3 +473,75 @@ def test_multi_store_auto_published_urls_match_by_service_host_or_stay_unchanged
     assert internal["ORDERS_DATABASE_URL"] == "postgresql://app:secret@orders-db:5432/orders"
     assert internal["USERS_DATABASE_URL"] == "postgresql://app:secret@users-db:5432/users"
     assert "AMBIGUOUS_DATABASE_URL" not in internal
+
+
+def test_inferred_endpoints_do_not_overwrite_compose_db_or_password_redis_by_name(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
+    monkeypatch.delenv("ALK_DOCKER_PUBLISHED_HOST", raising=False)
+    env = _make_env(tmp_path)
+    # Settings declared by name only (no URL default in .env.example) as when an agent's
+    # Compose environment sets DATABASE_URL, POSTGRES_HOST, or REDIS_URL with --requirepass.
+    (tmp_path / ".env.example").write_text(
+        "DATABASE_URL=\n"
+        "POSTGRES_HOST=\n"
+        "REDIS_URL=\n",
+        encoding="utf-8",
+    )
+    env.service_endpoints = [
+        {
+            "service": "orders-db",
+            "kind": "postgres",
+            "protocol": "postgresql",
+            "container_port": 5432,
+            "host_port": 45432,
+            "configured_host_port": 0,
+            "external_address": "postgresql://127.0.0.1:45432",
+            "internal_address": "postgresql://orders-db:5432",
+            "configuration_names": ["DATABASE_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+        {
+            "service": "users-db",
+            "kind": "postgres",
+            "protocol": "postgresql",
+            "container_port": 5432,
+            "host_port": 45433,
+            "configured_host_port": 0,
+            "external_address": "postgresql://127.0.0.1:45433",
+            "internal_address": "postgresql://users-db:5432",
+            "configuration_names": ["DATABASE_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+        {
+            "service": "cache",
+            "kind": "redis",
+            "protocol": "redis",
+            "container_port": 6379,
+            "host_port": 46379,
+            "configured_host_port": 0,
+            "external_address": "redis://127.0.0.1:46379",
+            "internal_address": "redis://cache:6379",
+            "configuration_names": ["REDIS_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+    ]
+    config = {"services": {"orders-db": {}, "users-db": {}, "cache": {}}}
+
+    # Multiple auto-published Postgres stores: _overrides must not pick one by name.
+    external = _overrides(env, config)
+    assert "DATABASE_URL" not in external
+    assert "POSTGRES_HOST" not in external
+    # Single auto-published Redis still gets a host-side override when declared by name,
+    # while _internal_overrides skips inferred endpoints so container-side REDIS_URL
+    # (e.g. carrying --requirepass credentials) and DATABASE_URL/POSTGRES_HOST stay intact.
+    assert external["REDIS_URL"] == "redis://127.0.0.1:46379"
+
+    internal = _internal_overrides(env, config)
+    assert "DATABASE_URL" not in internal
+    assert "POSTGRES_HOST" not in internal
+    assert "REDIS_URL" not in internal

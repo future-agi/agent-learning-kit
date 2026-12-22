@@ -125,6 +125,7 @@ class ProvisionedEnvironment:
     internal_overrides: dict[str, str] = field(default_factory=dict)
     service_endpoints: list[dict[str, Any]] = field(default_factory=list)
     inferred_service_ports: dict[str, list[int]] = field(default_factory=dict)
+    image_inferred_service_ports: dict[str, list[int]] = field(default_factory=dict)
     runtime_services: list[str] = field(default_factory=list)
     runtime_container: str = ""
     runtime_trace_volume: str = ""
@@ -1164,6 +1165,7 @@ def _write_port_override(
     """
     services: list[tuple[str, list[dict[str, Any]], bool]] = []
     inferred_ports: dict[str, list[int]] = {}
+    image_inferred_ports: dict[str, list[int]] = {}
     bind_host = os.environ.get("ALK_DOCKER_BIND_HOST", "").strip() or (
         "127.0.0.1" if _published_host() == "127.0.0.1" else "0.0.0.0"
     )
@@ -1221,6 +1223,7 @@ def _write_port_override(
                         "protocol": protocol,
                     }
                 )
+        image_targets: list[int] = []
         if not ports and bind_host == "127.0.0.1" and not has_network_mode:
             image = str(service.get("image") or "").strip()
             for target in default_ports_for(name, image) if image else ():
@@ -1228,6 +1231,7 @@ def _write_port_override(
                     continue
                 seen_targets.add((target, "tcp"))
                 auto_targets.append(target)
+                image_targets.append(target)
                 ports.append(
                     {
                         "target": target,
@@ -1238,10 +1242,13 @@ def _write_port_override(
                 )
         if auto_targets:
             inferred_ports[name] = auto_targets
+        if image_targets:
+            image_inferred_ports[name] = image_targets
         fixed_container_name = bool(str(service.get("container_name") or "").strip())
         if ports or fixed_container_name:
             services.append((name, ports, fixed_container_name))
     environment.inferred_service_ports = inferred_ports
+    environment.image_inferred_service_ports = image_inferred_ports
     reset_env_files = _missing_env_file_services(Path(environment.compose_file))
     if not services and not reset_env_files:
         return
@@ -1641,7 +1648,21 @@ def _overrides(
         answers[variable] = _replace_endpoint(
             default, _published_host(), int(match["host_port"])
         )
+    inferred_name_counts: dict[str, int] = {}
     for endpoint in endpoints:
+        if not endpoint.get("inferred"):
+            continue
+        kind = str(endpoint["kind"]).upper().replace("-", "_")
+        for candidate in set(endpoint["configuration_names"]) | {
+            f"{kind}_HOST",
+            f"{kind}_PORT",
+        }:
+            inferred_name_counts[candidate] = inferred_name_counts.get(candidate, 0) + 1
+    ordered_endpoints = [
+        *[ep for ep in endpoints if not ep.get("inferred")],
+        *[ep for ep in endpoints if ep.get("inferred")],
+    ]
+    for endpoint in ordered_endpoints:
         kind = str(endpoint["kind"]).upper().replace("-", "_")
         candidates = set(endpoint["configuration_names"]) | {
             f"{kind}_HOST",
@@ -1649,6 +1670,8 @@ def _overrides(
         }
         for variable in sorted(names & candidates):
             if variable in answers:
+                continue
+            if endpoint.get("inferred") and inferred_name_counts.get(variable, 0) > 1:
                 continue
             if variable.endswith("_HOST"):
                 value = _published_host()
@@ -1684,6 +1707,11 @@ def _internal_overrides(
     external = _overrides(environment, config)
     by_name: dict[str, dict[str, Any]] = {}
     for endpoint in endpoints:
+        # Never overwrite Compose container env vars (e.g. DATABASE_URL with a specific
+        # store host or REDIS_URL carrying --requirepass credentials) from an
+        # auto-published loopback endpoint.
+        if endpoint.get("inferred"):
+            continue
         for name in endpoint["configuration_names"]:
             by_name[name] = endpoint
         kind = str(endpoint["kind"]).upper().replace("-", "_")
@@ -2664,7 +2692,7 @@ def provision(
                 config, source=_source_roots(existing), project=existing.project
             )
             existing.runtime_services = _runtime_services(
-                config, contract, auto_published_ports=existing.inferred_service_ports
+                config, contract, auto_published_ports=existing.image_inferred_service_ports
             )
             existing.services = _started_services(config, existing.runtime_services)
             existing.service_endpoints = _service_endpoints(existing, config)
@@ -2722,7 +2750,7 @@ def provision(
             config, source=_source_roots(environment), project=environment.project
         )
     environment.runtime_services = _runtime_services(
-        config, contract, auto_published_ports=environment.inferred_service_ports
+        config, contract, auto_published_ports=environment.image_inferred_service_ports
     )
     environment.services = _started_services(config, environment.runtime_services)
     if not environment.services and len(environment.runtime_services) != 1:
@@ -2767,7 +2795,7 @@ def provision(
             environment.runtime_services = _runtime_services(
                 config,
                 contract,
-                auto_published_ports=environment.inferred_service_ports,
+                auto_published_ports=environment.image_inferred_service_ports,
             )
             environment.services = _started_services(
                 config, environment.runtime_services
@@ -2777,7 +2805,7 @@ def provision(
             environment.runtime_services = _runtime_services(
                 config,
                 contract,
-                auto_published_ports=environment.inferred_service_ports,
+                auto_published_ports=environment.image_inferred_service_ports,
             )
             environment.services = _started_services(
                 config, environment.runtime_services
@@ -2860,7 +2888,7 @@ def reset(destination: str | Path) -> ProvisionedEnvironment:
         name for name in environment.runtime_services if name in config["services"]
     ]
     environment.runtime_services = recorded_runtime or _runtime_services(
-        config, auto_published_ports=environment.inferred_service_ports
+        config, auto_published_ports=environment.image_inferred_service_ports
     )
     environment.services = _started_services(config, environment.runtime_services)
     environment.service_endpoints = _service_endpoints(environment, config)
