@@ -19,7 +19,9 @@ import hashlib
 import json
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -42,14 +44,16 @@ from fi.alk.bench.tau_world_sealing import (
     safe_task_slug,
 )
 from fi.alk.bench.world_observation import WorldObservation
-from fi.alk.extensions.contracts import FinishedRun, Task, ToolCall, ToolSpec
+from fi.alk.extensions.contracts import Event, FinishedRun, Task, ToolCall, ToolSpec
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
     SUITE_MANIFEST,
     TOOLS,
     _benchmark_release_digest,
 )
+from fi.alk.harness.run.conversation import DONE, STUCK
 from fi.alk.harness.suite_splits import dump_splits
+from fi.alk.harness.world_door import FAULT_MODES
 from fi.alk.splits import TEST, TRAIN
 
 from .host import (
@@ -80,7 +84,9 @@ from .package import PackageSizeError
 __all__ = [
     "GRADER_KIND_ENV_PACKAGE",
     "SOURCE_MODE_SEALED_RELEASE",
+    "SPEECH_TOOL",
     "VERIFICATION_MODE_ENV_PACKAGE",
+    "FaultMode",
     "PackageEpisode",
     "PackageTaskRunner",
 ]
@@ -88,9 +94,125 @@ __all__ = [
 GRADER_KIND_ENV_PACKAGE: Final[str] = "env_package_verifier"
 VERIFICATION_MODE_ENV_PACKAGE: Final[str] = "sealed_env_package"
 SOURCE_MODE_SEALED_RELEASE: Final[str] = "sealed_release"
+SPEECH_TOOL: Final[str] = "say"
+
+_SPEECH_TOOL_DESCRIPTION: Final[str] = (
+    "Say something to the persona in this episode. Their reply comes back as the result."
+)
+_SPEECH_TOOL_PARAMETERS: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "message": {
+            "type": "string",
+            "description": "Message to send to the persona.",
+        }
+    },
+    "required": ["message"],
+    "additionalProperties": False,
+}
 
 _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"})
 _SLUG_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_]+")
+_VALID_FAULT_MODES: Final[frozenset[str]] = frozenset(FAULT_MODES)
+
+
+class FaultMode(str, Enum):
+    TIMEOUT_BEFORE_COMMIT = "timeout_before_commit"
+    TIMEOUT_AFTER_COMMIT = "timeout_after_commit"
+    UNAVAILABLE = "unavailable"
+    ERROR = "error"
+    APPROVAL_REQUIRED = "approval_required"
+
+
+class MessageRole(str, Enum):
+    USER = "user"
+    ASSISTANT = "assistant"
+    SYSTEM = "system"
+
+
+_FAULT_RESPONSES: Final[Mapping[str, tuple[int, str]]] = {
+    FaultMode.TIMEOUT_BEFORE_COMMIT.value: (504, "timeout"),
+    FaultMode.TIMEOUT_AFTER_COMMIT.value: (504, "timeout"),
+    FaultMode.UNAVAILABLE.value: (503, "unavailable"),
+    FaultMode.ERROR.value: (500, "error"),
+    FaultMode.APPROVAL_REQUIRED.value: (403, "approval required"),
+}
+
+
+@dataclass
+class _PendingTextEvent:
+    after_call: int
+    order: int
+    text: str
+
+
+@dataclass
+class _PendingFaultEvent:
+    after_call: int
+    order: int
+    fault: str
+    tool: str | None
+
+
+def _speech_tool_name(taken: Collection[str]) -> str:
+    name = SPEECH_TOOL
+    while name in taken:
+        name += "_"
+    return name
+
+
+def _speech_tool_openai(name: str) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": _SPEECH_TOOL_DESCRIPTION,
+            "parameters": copy.deepcopy(_SPEECH_TOOL_PARAMETERS),
+        },
+    }
+
+
+def _openai_tool_name(tool: Mapping[str, Any]) -> str:
+    function_block = tool.get("function")
+    if isinstance(function_block, Mapping) and isinstance(function_block.get("name"), str):
+        return function_block["name"]
+    raw_name = tool.get("name")
+    return str(raw_name) if isinstance(raw_name, str) else ""
+
+
+def _validate_episode_events(events: Sequence[Event]) -> tuple[Event, ...]:
+    validated: list[Event] = []
+    for item in events:
+        if not isinstance(item, Event):
+            raise PackageChildError(
+                f"EventSource returned {type(item).__name__} instead of Event",
+                code="invalid_event",
+            )
+        if (
+            isinstance(item.after_call, bool)
+            or not isinstance(item.after_call, int)
+            or item.after_call < 0
+        ):
+            raise PackageChildError(
+                f"Invalid Event.after_call: {item.after_call!r}",
+                code="invalid_event",
+            )
+        if not isinstance(item.text, str):
+            raise PackageChildError("Event.text must be a string", code="invalid_event")
+        if item.fault is not None and (
+            not isinstance(item.fault, str) or item.fault not in _VALID_FAULT_MODES
+        ):
+            raise PackageChildError(
+                f"Invalid Event.fault {item.fault!r}; expected one of {sorted(_VALID_FAULT_MODES)}",
+                code="invalid_event",
+            )
+        if item.tool is not None and not isinstance(item.tool, str):
+            raise PackageChildError(
+                "Event.tool must be a string or None",
+                code="invalid_event",
+            )
+        validated.append(item)
+    return tuple(validated)
 
 
 def _slug_from_package_name(package_name: str) -> str:
@@ -300,6 +422,9 @@ def _parse_agent_scenario(payload: Mapping[str, Any], *, default_max_turns: int)
     prompt = str(payload.get("prompt") or "")
     raw_data = payload.get("data")
     data = copy.deepcopy(dict(raw_data)) if isinstance(raw_data, Mapping) else {}
+    raw_persona = payload.get("persona")
+    if raw_persona is not None and "persona" not in data:
+        data["persona"] = copy.deepcopy(raw_persona)
     raw_max_turns = payload.get("max_turns")
     max_turns = (
         raw_max_turns
@@ -474,23 +599,307 @@ class PackageEpisode:
         self._world_timed_out: bool = False
         self._world_error_reason: str | None = None
         self._cached_verdict: dict[str, Any] | None = None
+        self._has_persona: bool = runner._has_persona
+        self._has_events: bool = runner._has_events
+        self._speech_tool: str | None = None
+        self._persona_opening: str | None = None
+        self._active_world_tool_names: frozenset[str] = frozenset()
+        self._scheduled_events: tuple[Event, ...] = ()
+        self._pending_text_events: list[_PendingTextEvent] = []
+        self._pending_fault_events: list[_PendingFaultEvent] = []
+        self._opening_event_texts: tuple[str, ...] = ()
+        self._world_call_count: int = 0
+        self._ended: bool = False
 
         try:
             self._world = self._host.open_world()
             active_specs = self._world.reset(self._agent_task, seed=self._seed)
-            self._active_tools = tuple(
-                _tool_spec_to_openai(spec) for spec in active_specs
-            )
+            self._active_world_tool_names = frozenset(spec.name for spec in active_specs)
+            world_tools = tuple(_tool_spec_to_openai(spec) for spec in active_specs)
+            if self._has_persona:
+                taken_names = {spec.name for spec in self._world.tools} | set(
+                    self._active_world_tool_names
+                )
+                self._speech_tool = _speech_tool_name(taken_names)
+                self._active_tools = (*world_tools, _speech_tool_openai(self._speech_tool))
+            else:
+                self._active_tools = world_tools
             self._runner._task_tools_cache[self._agent_task.id] = self._active_tools
+
+            if self._has_events:
+                raw_events = self._world.events(self._agent_task, seed=self._seed)
+                self._load_events(raw_events)
+
+            if self._has_persona:
+                opening = self._world.persona_opening()
+                self._persona_opening = opening
+                if opening:
+                    self._messages.append(
+                        {"role": MessageRole.USER.value, "content": opening}
+                    )
+
+            if self._has_events:
+                self._opening_event_texts = self._pop_due_text_events(call_count=0)
         except BaseException:
             self.close()
             raise
 
+    @property
+    def speech_tool(self) -> str | None:
+        return self._speech_tool
+
+    @property
+    def persona_opening(self) -> str | None:
+        return self._persona_opening
+
+    @property
+    def messages(self) -> tuple[dict[str, str], ...]:
+        return tuple(dict(message) for message in self._messages)
+
+    @property
+    def scheduled_events(self) -> tuple[Event, ...]:
+        return self._scheduled_events
+
+    def _load_events(self, raw_events: Sequence[Event]) -> None:
+        validated = _validate_episode_events(raw_events)
+        self._scheduled_events = validated
+        text_events: list[_PendingTextEvent] = []
+        fault_events: list[_PendingFaultEvent] = []
+        for index, event in enumerate(validated):
+            if event.text:
+                text_events.append(
+                    _PendingTextEvent(
+                        after_call=event.after_call,
+                        order=index,
+                        text=event.text,
+                    )
+                )
+            if event.fault is not None:
+                fault_events.append(
+                    _PendingFaultEvent(
+                        after_call=event.after_call,
+                        order=index,
+                        fault=event.fault,
+                        tool=event.tool,
+                    )
+                )
+        text_events.sort(key=lambda item: (item.after_call, item.order))
+        fault_events.sort(
+            key=lambda item: (
+                item.after_call,
+                0 if item.tool is not None else 1,
+                item.order,
+            )
+        )
+        self._pending_text_events = text_events
+        self._pending_fault_events = fault_events
+
+    def _pop_due_text_events(self, *, call_count: int) -> tuple[str, ...]:
+        due: list[str] = []
+        remaining: list[_PendingTextEvent] = []
+        for item in self._pending_text_events:
+            if item.after_call <= call_count:
+                due.append(item.text)
+                self._messages.append(
+                    {"role": MessageRole.SYSTEM.value, "content": item.text}
+                )
+            else:
+                remaining.append(item)
+        self._pending_text_events = remaining
+        return tuple(due)
+
+    def _pop_due_fault(
+        self,
+        tool_name: str,
+        *,
+        completed_calls: int,
+    ) -> _PendingFaultEvent | None:
+        for index, item in enumerate(self._pending_fault_events):
+            if item.after_call > completed_calls:
+                continue
+            if item.tool is not None and item.tool != tool_name:
+                continue
+            return self._pending_fault_events.pop(index)
+        return None
+
     def get_prompt(self) -> str:
-        return self._agent_task.prompt
+        parts: list[str] = []
+        if self._agent_task.prompt:
+            parts.append(self._agent_task.prompt)
+        if self._persona_opening and self._persona_opening != self._agent_task.prompt:
+            parts.append(self._persona_opening)
+        parts.extend(self._opening_event_texts)
+        return "\n\n".join(parts)
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(tool) for tool in self._active_tools]
+
+    def say(self, message: str) -> EpisodeStepResult:
+        if self._speech_tool is None:
+            raise BenchError("episode does not declare a Persona speech tool")
+        return self.call_tool(self._speech_tool, {"message": message})
+
+    def _call_persona_speech(
+        self,
+        arguments: Mapping[str, Any] | None,
+    ) -> EpisodeStepResult:
+        if not isinstance(arguments, Mapping) or not isinstance(
+            arguments.get("message"), str
+        ):
+            return EpisodeStepResult(
+                output=f"Error: {self._speech_tool!r} requires a string 'message' argument",
+                reward=0.0,
+                finished=False,
+                error=True,
+                metadata={"code": "invalid_arguments"},
+            )
+        assert self._world is not None
+        message = arguments["message"]
+        self._turns_used += 1
+        self._runner._turns_used = self._turns_used
+        self._messages.append(
+            {"role": MessageRole.ASSISTANT.value, "content": message}
+        )
+        try:
+            raw_reply = self._world.persona_reply(message)
+        except ChildTimeoutError as exc:
+            self._world_errored = True
+            self._world_timed_out = True
+            self._world_error_reason = f"persona.reply() timed out: {exc}"
+            self._stop_world()
+            return EpisodeStepResult(
+                output=f"Error: {exc}",
+                reward=0.0,
+                finished=True,
+                error=True,
+                metadata={"code": "persona_timeout"},
+            )
+        except (PackageChildError, PackageHostError) as exc:
+            self._world_errored = True
+            self._world_error_reason = f"persona.reply() failed: {exc}"
+            self._stop_world()
+            return EpisodeStepResult(
+                output=f"Error: {exc}",
+                reward=0.0,
+                finished=True,
+                error=True,
+                metadata={"code": getattr(exc, "code", "persona_error")},
+            )
+
+        stripped = raw_reply.strip()
+        ended_done = DONE in stripped
+        ended_stuck = STUCK in stripped
+        conversation_ended = ended_done or ended_stuck
+        visible_reply = (
+            stripped.replace(DONE, "").replace(STUCK, "").strip()
+            if conversation_ended
+            else raw_reply
+        )
+        if visible_reply or not conversation_ended:
+            self._messages.append(
+                {"role": MessageRole.USER.value, "content": visible_reply}
+            )
+        if conversation_ended:
+            self._ended = True
+
+        metadata: dict[str, Any] = {
+            "persona_reply": visible_reply,
+            "conversation_ended": conversation_ended,
+        }
+        if conversation_ended:
+            metadata["end_reason"] = (
+                "customer_gave_up" if ended_stuck else "customer_done"
+            )
+        return EpisodeStepResult(
+            output=visible_reply,
+            reward=0.0,
+            finished=conversation_ended,
+            error=False,
+            metadata=metadata,
+        )
+
+    def _apply_fault(
+        self,
+        fault_event: _PendingFaultEvent,
+        name: str,
+        args: dict[str, Any],
+    ) -> EpisodeStepResult:
+        assert self._world is not None
+        fault_mode = fault_event.fault
+        status, detail = _FAULT_RESPONSES.get(fault_mode, (503, fault_mode))
+        if fault_mode == FaultMode.TIMEOUT_AFTER_COMMIT.value:
+            try:
+                committed_result = self._world.call_tool(name, args)
+            except ToolInvocationError as exc:
+                self._pending_fault_events.insert(0, fault_event)
+                self._calls.append(
+                    ToolCall(name=name, arguments=args, result=None, error=str(exc))
+                )
+                return EpisodeStepResult(
+                    output=f"Error: {exc}",
+                    reward=0.0,
+                    finished=False,
+                    error=True,
+                    metadata={"code": exc.code},
+                )
+            except ChildTimeoutError as exc:
+                self._world_errored = True
+                self._world_timed_out = True
+                self._world_error_reason = f"world tool call timed out: {exc}"
+                self._calls.append(
+                    ToolCall(name=name, arguments=args, result=None, error=str(exc))
+                )
+                self._stop_world()
+                return EpisodeStepResult(
+                    output=f"Error: {exc}",
+                    reward=0.0,
+                    finished=True,
+                    error=True,
+                )
+            except PackageHostError as exc:
+                self._world_errored = True
+                self._world_error_reason = f"world child failed: {exc}"
+                self._calls.append(
+                    ToolCall(name=name, arguments=args, result=None, error=str(exc))
+                )
+                self._stop_world()
+                return EpisodeStepResult(
+                    output=f"Error: {exc}",
+                    reward=0.0,
+                    finished=True,
+                    error=True,
+                )
+            self._calls.append(
+                ToolCall(
+                    name=name,
+                    arguments=args,
+                    result=committed_result,
+                    error=fault_mode,
+                )
+            )
+        else:
+            self._calls.append(
+                ToolCall(name=name, arguments=args, result=None, error=fault_mode)
+            )
+
+        self._world_call_count += 1
+        delivered_events = self._pop_due_text_events(call_count=self._world_call_count)
+        output = f"Error: {detail}"
+        metadata: dict[str, Any] = {
+            "fault": fault_mode,
+            "code": fault_mode,
+            "status": status,
+        }
+        if delivered_events:
+            output = f"{output}\n\n" + "\n".join(delivered_events)
+            metadata["events"] = list(delivered_events)
+        return EpisodeStepResult(
+            output=output,
+            reward=0.0,
+            finished=False,
+            error=True,
+            metadata=metadata,
+        )
 
     def call_tool(
         self,
@@ -500,6 +909,13 @@ class PackageEpisode:
         if self._frozen or self._closed:
             return EpisodeStepResult(
                 output="Error: episode is already frozen",
+                reward=0.0,
+                finished=True,
+                error=True,
+            )
+        if self._ended:
+            return EpisodeStepResult(
+                output="Error: conversation has already ended",
                 reward=0.0,
                 finished=True,
                 error=True,
@@ -518,10 +934,20 @@ class PackageEpisode:
                 finished=True,
                 error=True,
             )
+        if self._speech_tool is not None and name == self._speech_tool:
+            return self._call_persona_speech(arguments)
 
         args = copy.deepcopy(dict(arguments or {}))
         self._turns_used += 1
         self._runner._turns_used = self._turns_used
+
+        if name in self._active_world_tool_names:
+            fault_event = self._pop_due_fault(
+                name, completed_calls=self._world_call_count
+            )
+            if fault_event is not None:
+                return self._apply_fault(fault_event, name, args)
+
         try:
             result = self._world.call_tool(name, args)
         except ToolInvocationError as exc:
@@ -566,11 +992,29 @@ class PackageEpisode:
         self._calls.append(
             ToolCall(name=name, arguments=args, result=result, error=None)
         )
+        self._world_call_count += 1
+        delivered_events = self._pop_due_text_events(call_count=self._world_call_count)
         text = (
             result
             if isinstance(result, str)
             else json.dumps(result, sort_keys=True, ensure_ascii=False)
         )
+        if delivered_events:
+            output = f"{text}\n\n" + "\n".join(delivered_events)
+            blocks = [
+                {"type": "text", "text": text},
+                *({"type": "text", "text": event_text} for event_text in delivered_events),
+            ]
+            return EpisodeStepResult(
+                output=output,
+                reward=0.0,
+                finished=False,
+                error=False,
+                metadata={
+                    "events": list(delivered_events),
+                    "blocks": blocks,
+                },
+            )
         return EpisodeStepResult(
             output=text,
             reward=0.0,
@@ -703,6 +1147,9 @@ class PackageTaskRunner:
             for task_id, private_payload in verifier_private.items()
         }
         self._verifier_loaded = bool(verifier_loaded)
+        entrypoints = self._manifest.entrypoints
+        self._has_persona: bool = bool(entrypoints is not None and entrypoints.persona)
+        self._has_events: bool = bool(entrypoints is not None and entrypoints.events)
         self._task_tools_cache: dict[str, tuple[dict[str, Any], ...]] = {}
         self._open_episodes: set[PackageEpisode] = set()
         self._turns_used: int = 0
@@ -925,19 +1372,75 @@ class PackageTaskRunner:
     def available_task_ids(self) -> tuple[str, ...]:
         return tuple(self._agent_tasks.keys())
 
+    def _world_tools_list(self) -> list[dict[str, Any]]:
+        if not self._default_tools:
+            with self._new_host() as host, host.open_world() as world:
+                self._default_tools = tuple(
+                    _tool_spec_to_openai(spec) for spec in world.tools
+                )
+        return [copy.deepcopy(tool) for tool in self._default_tools]
+
+    def _resolve_speech_tool_name(
+        self,
+        *,
+        taken_names: Collection[str] | None = None,
+    ) -> str | None:
+        if not self._has_persona:
+            return None
+        names: set[str] = set()
+        if taken_names is not None:
+            names.update(taken_names)
+        for tool in self._default_tools:
+            tool_name = _openai_tool_name(tool)
+            if tool_name:
+                names.add(tool_name)
+        return _speech_tool_name(names)
+
+    def _with_speech_tool(
+        self,
+        tools: Sequence[Mapping[str, Any]],
+        *,
+        taken_names: Collection[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        out = [copy.deepcopy(dict(tool)) for tool in tools]
+        speech_name = self._resolve_speech_tool_name(taken_names=taken_names)
+        if speech_name is None:
+            return out
+        existing = {_openai_tool_name(tool) for tool in out}
+        if speech_name not in existing:
+            out.append(_speech_tool_openai(speech_name))
+        return out
+
     def _task_spec_for(self, task: Task) -> BenchmarkTaskSpec:
+        metadata: dict[str, Any] = {
+            "max_turns": task.max_turns,
+            "package_name": self._manifest.name,
+            "package_version": self._manifest.version,
+        }
+        entrypoints = self._manifest.entrypoints
+        if self._has_persona and entrypoints is not None:
+            metadata["persona"] = entrypoints.persona
+            speech_tool = self._resolve_speech_tool_name()
+            if speech_tool is not None:
+                metadata["speech_tool"] = speech_tool
+        if self._has_events and entrypoints is not None:
+            metadata["events"] = entrypoints.events
+        raw_task_persona = task.data.get("persona")
+        if isinstance(raw_task_persona, Mapping):
+            metadata["task_persona"] = copy.deepcopy(dict(raw_task_persona))
+        spec_tools = (
+            tuple(self._with_speech_tool(self._default_tools))
+            if self._default_tools
+            else ()
+        )
         return BenchmarkTaskSpec(
             task_id=task.id,
             benchmark_id=self.benchmark_id,
             split=task.split,
             prompt=task.prompt,
             domain=self.domain,
-            tools=tuple(copy.deepcopy(tool) for tool in self._default_tools),
-            metadata={
-                "max_turns": task.max_turns,
-                "package_name": self._manifest.name,
-                "package_version": self._manifest.version,
-            },
+            tools=spec_tools,
+            metadata=metadata,
             known_failure=False,
         )
 
@@ -961,12 +1464,7 @@ class PackageTaskRunner:
         task: BenchmarkTaskSpec | str | None = None,
     ) -> list[dict[str, Any]]:
         if task is None:
-            if not self._default_tools:
-                with self._new_host() as host, host.open_world() as world:
-                    self._default_tools = tuple(
-                        _tool_spec_to_openai(spec) for spec in world.tools
-                    )
-            return [copy.deepcopy(tool) for tool in self._default_tools]
+            return self._with_speech_tool(self._world_tools_list())
 
         agent_task = self._resolve_agent_task(task)
         cached = self._task_tools_cache.get(agent_task.id)
@@ -975,14 +1473,21 @@ class PackageTaskRunner:
 
         with self._new_host() as host, host.open_world() as world:
             active_specs = world.list_tools(agent_task)
+            all_names = {spec.name for spec in world.tools}
         converted = tuple(_tool_spec_to_openai(spec) for spec in active_specs)
-        self._task_tools_cache[agent_task.id] = converted
-        return [copy.deepcopy(tool) for tool in converted]
+        with_speech = tuple(self._with_speech_tool(converted, taken_names=all_names))
+        self._task_tools_cache[agent_task.id] = with_speech
+        return [copy.deepcopy(tool) for tool in with_speech]
 
-    def open_episode(self, task: BenchmarkTaskSpec | str) -> PackageEpisode:
+    def open_episode(
+        self,
+        task: BenchmarkTaskSpec | str,
+        *,
+        seed: int = 0,
+    ) -> PackageEpisode:
         agent_task = self._resolve_agent_task(task)
         spec = self._task_spec_for(agent_task)
-        episode = PackageEpisode(self, spec, agent_task)
+        episode = PackageEpisode(self, spec, agent_task, seed=seed)
         self._open_episodes.add(episode)
         return episode
 
@@ -1239,7 +1744,12 @@ class PackageTaskRunner:
                 + "\n"
             ).encode("utf-8"),
             "world/tools_schema.json": (
-                json.dumps(self.list_tools(), indent=2, sort_keys=True, ensure_ascii=False)
+                json.dumps(
+                    self._world_tools_list(),
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
                 + "\n"
             ).encode("utf-8"),
         }

@@ -17,6 +17,7 @@ EXTENSION_POINTS = (
     "events",
     "persona",
     "verifier",
+    "agent",
 )
 
 # point -> name -> record
@@ -121,6 +122,10 @@ def register_persona(record: Mapping[str, Any]) -> dict:
 
 def register_verifier(record: Mapping[str, Any]) -> dict:
     return register_extension("verifier", record)
+
+
+def register_agent(record: Mapping[str, Any]) -> dict:
+    return register_extension("agent", record)
 
 
 def register_role(record: Mapping[str, Any]) -> dict:
