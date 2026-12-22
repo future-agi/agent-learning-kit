@@ -5766,6 +5766,14 @@ def _python_bound_script_index(
             if parts[cursor].split("=", 1)[0] == "PYTHONPATH":
                 return None
             cursor += 1
+    if (
+        cursor + 1 < len(parts)
+        and Path(parts[cursor]).name == "uv"
+        and parts[cursor + 1] == "run"
+    ):
+        cursor += 2
+        while cursor < len(parts) and parts[cursor] in _UV_RUN_FLAGS:
+            cursor += 1
     if cursor >= len(parts) - 1 or not _INTERPRETER.fullmatch(Path(parts[cursor]).name):
         return None
     cursor += 1
@@ -5812,6 +5820,9 @@ _SHELL_SAFE_EXPORT_RE = re.compile(
 )
 _SHELL_SAFE_ECHO_RE = re.compile(
     r"echo(?:\s+(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+))*\s*(?=&&|;|\n)"
+)
+_SHELL_SAFE_BARE_ASSIGNS_RE = re.compile(
+    rf"{_SHELL_SAFE_ASSIGN_RE.pattern}(?:\s+{_SHELL_SAFE_ASSIGN_RE.pattern})*\s*(?=&&|;|\n)"
 )
 
 
@@ -5896,6 +5907,18 @@ def _shell_command_script_insert_offset(
                 while probe < length and shell_cmd[probe] in " \t":
                     probe += 1
                 continue
+            uv_match = re.match(r"(?:\S*/)?uv\s+run\s+", lead)
+            if uv_match:
+                after_uv = probe + uv_match.end()
+                while after_uv < length:
+                    flag_match = re.match(r"--[a-z-]+(?=\s)", shell_cmd[after_uv:])
+                    if not flag_match or flag_match.group(0) not in _UV_RUN_FLAGS:
+                        break
+                    after_uv += flag_match.end()
+                    while after_uv < length and shell_cmd[after_uv] in " \t":
+                        after_uv += 1
+                probe = after_uv
+                continue
             break
 
         py_match = _DOOR_SHELL_SCRIPT_RE.match(shell_cmd[probe:])
@@ -5919,10 +5942,7 @@ def _shell_command_script_insert_offset(
                 break
         if advanced is None:
             # Bare assignment statement: VAR=VAL; or VAR=VAL &&
-            bare = re.match(
-                r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+)\s*)+(?=&&|;|\n)",
-                shell_cmd[i:],
-            )
+            bare = _SHELL_SAFE_BARE_ASSIGNS_RE.match(shell_cmd[i:])
             if bare:
                 advanced = i + bare.end()
         if advanced is None:

@@ -505,3 +505,58 @@ def test_launcher_propagates_script_binding_to_spawned_worker_child(
     begin_payload = next(body for path, body in recorder.events if path == "/begin")
     assert begin_payload["name"] == "fetch_ticket"
     assert begin_payload["arguments"] == {"ticket_id": "T-CHILD"}
+
+
+def test_shell_bare_assignment_with_many_commas_is_linear() -> None:
+    import time
+
+    attrs = ",".join(f"k{idx}=v{idx}" for idx in range(25))
+    command = [
+        "sh",
+        "-c",
+        f"OTEL_RESOURCE_ATTRIBUTES={attrs} uvicorn src.agent:app --port 8000",
+    ]
+    start = time.monotonic()
+    rewritten = wrap_bound_script_for_door(command, _bound("src.agent"))
+    elapsed = time.monotonic() - start
+    assert rewritten == command
+    assert elapsed < 0.5
+
+
+def test_uv_run_bound_script_is_wrapped_with_allowed_flags_only() -> None:
+    bound = _bound("src.agent")
+    assert wrap_bound_script_for_door(
+        ["uv", "run", "--no-sync", "python", "src/agent.py"], bound
+    ) == [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        DOOR_SCRIPT_LAUNCHER,
+        "src/agent.py",
+    ]
+    assert wrap_bound_script_for_door(
+        ["uv", "run", "--frozen", "--offline", "python3", "src/agent.py"], bound
+    ) == [
+        "uv",
+        "run",
+        "--frozen",
+        "--offline",
+        "python3",
+        "-m",
+        DOOR_SCRIPT_LAUNCHER,
+        "src/agent.py",
+    ]
+    assert wrap_bound_script_for_door(
+        ["sh", "-c", "uv run --no-sync python src/agent.py"], bound
+    ) == [
+        "sh",
+        "-c",
+        f"uv run --no-sync python -m {DOOR_SCRIPT_LAUNCHER} src/agent.py",
+    ]
+    # Unrecognized uv run flags fail closed (unwrapped).
+    unsafe = ["uv", "run", "--with", "extra", "python", "src/agent.py"]
+    assert wrap_bound_script_for_door(unsafe, bound) == unsafe
+    unsafe_shell = ["sh", "-c", "uv run --with extra python src/agent.py"]
+    assert wrap_bound_script_for_door(unsafe_shell, bound) == unsafe_shell
