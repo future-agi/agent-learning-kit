@@ -2205,10 +2205,16 @@ override = ["tasks", "tools"]
         "update_ticket",
         "tag_ticket",
     }
-    # M4: test_fork on an extended release_pair passes AND recertifying fork1_mat preserves `extends` & digest!
     assert test_fork(fork1, base=root_base).exit_code == EXIT_CERTIFIED
+    recert_ext_no_base = certify_package(
+        fork1_mat,
+        output_dir=tmp_path / "ext_fork1_recert_no_base",
+    )
+    assert recert_ext_no_base.exit_code == EXIT_BAD_INPUT
+    assert recert_ext_no_base.error_code == "base_required"
+
     recert_ext_out = tmp_path / "ext_fork1_recert"
-    recert_ext = certify_package(fork1_mat, output_dir=recert_ext_out)
+    recert_ext = certify_package(fork1, base=root_base, output_dir=recert_ext_out)
     assert recert_ext.exit_code == EXIT_CERTIFIED
     assert recert_ext.releases.environment == env1.digest
     assert load_environment_release(recert_ext_out / "environment").extends is not None
@@ -2726,20 +2732,34 @@ override = ["tasks"]
 
     pw_out = tmp_path / "del_pw_out"
     pw_mat = tmp_path / "del_pw_mat"
-    seal_fork(pw_fork, base=pw_base, output_dir=pw_out, materialized_dir=pw_mat)
+    pw_sealed = seal_fork(pw_fork, base=pw_base, output_dir=pw_out, materialized_dir=pw_mat)
 
     # Delete the base directory completely!
     shutil.rmtree(pw_base)
     assert not pw_base.exists()
 
-    # Sealed artifacts and self-contained materialized package remain valid, loadable, and certifiable!
     assert (pw_mat / "src" / "parcel_desk" / "world.py").is_file()
     assert not (pw_mat / "src" / "parcel_desk" / "held").exists()
     assert not _tree_contains_text(pw_mat, "HELD-FORK-SECRET")
     assert not _tree_contains_text(pw_out, "HELD-FORK-SECRET")
+    sealed_pw_env_doc = json.loads(
+        (pw_out / "environment" / ENVIRONMENT_MANIFEST).read_text(encoding="utf-8")
+    )
+    sealed_pw_suite_doc = json.loads(
+        (pw_out / "suite" / SUITE_MANIFEST).read_text(encoding="utf-8")
+    )
+    assert sealed_pw_env_doc["digest"] == pw_sealed.environment_digest
+    assert sealed_pw_env_doc["digest"] == _benchmark_release_digest(
+        {key: value for key, value in sealed_pw_env_doc.items() if key != "digest"}
+    )
+    assert sealed_pw_suite_doc["digest"] == pw_sealed.suite_digest
+    assert sealed_pw_suite_doc["environment"]["digest"] == pw_sealed.environment_digest
+    assert (pw_out / ENVIRONMENT_RELEASE_ARCHIVE).is_file()
+    assert (pw_out / SUITE_RELEASE_ARCHIVE).is_file()
     verify_lock(pw_mat)
     recert_pw = certify_package(pw_mat, output_dir=tmp_path / "recert_pw")
-    assert recert_pw.exit_code == EXIT_CERTIFIED
+    assert recert_pw.exit_code == EXIT_BAD_INPUT
+    assert recert_pw.error_code == "base_required"
 
     # 2. release_pair
     rp_base, rp_env_digest = _build_presealed_release_pair_base(tmp_path / "del_rp_base")
@@ -2817,7 +2837,8 @@ override = ["tasks"]
     assert not _tree_contains_text(rp_mat, "SECRET-HELD-OUT-ANSWER-999111")
     verify_lock(rp_mat)
     recert_rp = certify_package(rp_mat, output_dir=tmp_path / "recert_rp")
-    assert recert_rp.exit_code == EXIT_CERTIFIED
+    assert recert_rp.exit_code == EXIT_BAD_INPUT
+    assert recert_rp.error_code == "base_required"
 
 
 # ---------------------------------------------------------------------------
@@ -3851,6 +3872,28 @@ override = ["tasks"]
     assert "test-000" in wheel_materialized.base_held_out_keys
     assert "hist-wheel-999" in wheel_materialized.base_held_out_keys
 
+    wheel_unverified_result = _run_certification(
+        wheel_materialized_dir,
+        output_dir=tmp_path / "premat_wheel_unverified_out",
+        base=None,
+        hosted=False,
+        max_sample=MAX_SAMPLE_TASKS,
+        reference_runs=DEFAULT_REFERENCE_RUNS,
+        postgres_dsn=None,
+        environ=None,
+        expected_digest=None,
+        bundle_certifier=None,
+        test_mode=False,
+        task_id=None,
+        extra_base_held_out_ids=wheel_materialized.base_held_out_keys,
+        preserved_pw_env_dir=preserved_pw_env_dir,
+        preserved_pw_world_files=preserved_pw_world_files,
+        preserve_rp_env=False,
+    )
+    assert wheel_unverified_result.status is CertificationStatus.BAD_INPUT
+    assert wheel_unverified_result.exit_code == EXIT_BAD_INPUT
+    assert wheel_unverified_result.error_code == "base_required"
+
     wheel_clean_result = _run_certification(
         wheel_materialized_dir,
         output_dir=tmp_path / "premat_wheel_cert_out",
@@ -3868,6 +3911,7 @@ override = ["tasks"]
         preserved_pw_env_dir=preserved_pw_env_dir,
         preserved_pw_world_files=preserved_pw_world_files,
         preserve_rp_env=False,
+        base_preverified=True,
     )
     assert wheel_clean_result.status is CertificationStatus.CERTIFIED
     assert wheel_clean_result.exit_code == EXIT_CERTIFIED
@@ -3911,6 +3955,7 @@ override = ["tasks"]
         preserved_pw_env_dir=leaky_preserved_pw_env_dir,
         preserved_pw_world_files=leaky_preserved_pw_world_files,
         preserve_rp_env=False,
+        base_preverified=True,
     )
     assert wheel_leak_result.status is CertificationStatus.REJECTED
     assert wheel_leak_result.exit_code == EXIT_REJECTED
@@ -4017,6 +4062,7 @@ override = ["tasks"]
         preserved_pw_env_dir=None,
         preserved_pw_world_files=None,
         preserve_rp_env=True,
+        base_preverified=True,
     )
     assert release_clean_result.status is CertificationStatus.CERTIFIED
     assert release_clean_result.exit_code == EXIT_CERTIFIED
@@ -4054,6 +4100,7 @@ override = ["tasks"]
         preserved_pw_env_dir=None,
         preserved_pw_world_files=None,
         preserve_rp_env=True,
+        base_preverified=True,
     )
     assert release_leak_result.status is CertificationStatus.REJECTED
     assert release_leak_result.exit_code == EXIT_REJECTED
@@ -4363,5 +4410,288 @@ def test_cli_test_and_certify_ci_trust_pair_with_fork_and_pulled_base(
     tampered_cert_err = capsys.readouterr().err
     _assert_actionable_error(tampered_cert_err)
     assert not cert_tampered_out.exists()
+
+
+def test_materialized_forks_require_base_in_certify_test_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wheel_base_dir = _build_python_base(
+        tmp_path / "wheel_sharealike_base",
+        name="@acme/sa-parcel-desk",
+        package_license="CC-BY-SA-4.0",
+    )
+    wheel_base_packed = pack(wheel_base_dir, tmp_path / "wheel_sharealike_base_packed")
+    wheel_fork_source_dir = tmp_path / "wheel_sharealike_fork_src"
+    _write(
+        wheel_fork_source_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/sa-parcel-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Share-alike parcel fork"
+summary = "Tasks fork of CC-BY-SA-4.0 parcel desk."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "CC-BY-SA-4.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "sa_fork_pkg.tasks:ForkTasks"
+verifier = "sa_fork_pkg.verify:Held"
+reference = "sa_fork_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/sa-parcel-desk@1.0.0"
+digest = "{wheel_base_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(wheel_fork_source_dir, "NOTICE", "Share-alike fork notice\n")
+    _write(wheel_fork_source_dir, "src/sa_fork_pkg/__init__.py", "")
+    _write(wheel_fork_source_dir, "src/sa_fork_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(wheel_fork_source_dir, "src/sa_fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    wheel_materialized_dir = tmp_path / "wheel_sharealike_materialized"
+    seal_fork(
+        wheel_fork_source_dir,
+        base=wheel_base_dir,
+        output_dir=tmp_path / "wheel_sharealike_seal_out",
+        materialized_dir=wheel_materialized_dir,
+    )
+
+    wheel_mit_fork_dir = tmp_path / "wheel_mit_laundered_fork"
+    shutil.copytree(wheel_materialized_dir, wheel_mit_fork_dir)
+    (wheel_mit_fork_dir / LOCK_FILENAME).unlink()
+    wheel_mit_manifest_path = wheel_mit_fork_dir / "alk-env.toml"
+    wheel_mit_manifest_path.write_text(
+        wheel_mit_manifest_path.read_text(encoding="utf-8").replace(
+            'package = "CC-BY-SA-4.0"',
+            'package = "MIT"',
+        ),
+        encoding="utf-8",
+    )
+    wheel_mit_manifest = load_manifest(wheel_mit_fork_dir)
+    assert wheel_mit_manifest.entrypoints is not None
+    assert wheel_mit_manifest.entrypoints.world is not None
+    assert wheel_mit_manifest.entrypoints.tasks is not None
+    assert wheel_mit_manifest.entrypoints.verifier is not None
+    assert wheel_mit_manifest.entrypoints.reference is not None
+    assert wheel_mit_manifest.license.package == "MIT"
+    wheel_mit_digest = build_lock(
+        select(wheel_mit_fork_dir, wheel_mit_manifest),
+        wheel_mit_manifest,
+    ).digest
+
+    wheel_cert_without_base = certify_package(
+        wheel_mit_fork_dir,
+        output_dir=tmp_path / "wheel_mit_cert_no_base",
+    )
+    assert wheel_cert_without_base.status is CertificationStatus.BAD_INPUT
+    assert wheel_cert_without_base.exit_code == EXIT_BAD_INPUT
+    assert wheel_cert_without_base.error_code == "base_required"
+
+    wheel_test_without_base = test_package(wheel_mit_fork_dir)
+    assert wheel_test_without_base.status is CertificationStatus.BAD_INPUT
+    assert wheel_test_without_base.exit_code == EXIT_BAD_INPUT
+    assert wheel_test_without_base.error_code == "base_required"
+
+    wheel_cli_out = tmp_path / "wheel_mit_cli_no_base"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(wheel_mit_fork_dir),
+                "--trust",
+                wheel_mit_digest,
+                "--out",
+                str(wheel_cli_out),
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    wheel_cli_io = capsys.readouterr()
+    wheel_cli_cert = json.loads(wheel_cli_io.out)
+    assert wheel_cli_cert["error"]["code"] == "base_required"
+    _assert_actionable_error(wheel_cli_io.err)
+
+    wheel_cert_with_base = certify_package(
+        wheel_mit_fork_dir,
+        base=wheel_base_dir,
+        output_dir=tmp_path / "wheel_mit_cert_with_base",
+    )
+    assert wheel_cert_with_base.status is CertificationStatus.REJECTED
+    assert wheel_cert_with_base.exit_code == EXIT_REJECTED
+    assert wheel_cert_with_base.error_code == "license_fork_violation"
+
+    wheel_split_leak_dir = tmp_path / "wheel_split_leak_materialized"
+    shutil.copytree(wheel_materialized_dir, wheel_split_leak_dir)
+    (wheel_split_leak_dir / LOCK_FILENAME).unlink()
+    split_leak_tasks_source = (
+        _FORK_TASKS_SOURCE.replace('return {"train": 2, "test": 0}', 'return {"train": 1, "test": 0}')
+        .replace('id=f"fork-train-{index:03d}",', 'id="test-000",')
+    )
+    _write(wheel_split_leak_dir, "src/sa_fork_pkg/tasks.py", split_leak_tasks_source)
+    split_leak_manifest_path = wheel_split_leak_dir / "alk-env.toml"
+    split_leak_manifest_path.write_text(
+        split_leak_manifest_path.read_text(encoding="utf-8").replace(
+            "train = 2\ntest = 0",
+            "train = 1\ntest = 0",
+        ),
+        encoding="utf-8",
+    )
+
+    split_leak_without_base = certify_package(
+        wheel_split_leak_dir,
+        output_dir=tmp_path / "wheel_split_leak_no_base",
+    )
+    assert split_leak_without_base.status is CertificationStatus.BAD_INPUT
+    assert split_leak_without_base.exit_code == EXIT_BAD_INPUT
+    assert split_leak_without_base.error_code == "base_required"
+
+    split_leak_with_base = certify_package(
+        wheel_split_leak_dir,
+        base=wheel_base_dir,
+        output_dir=tmp_path / "wheel_split_leak_with_base",
+    )
+    assert split_leak_with_base.status is CertificationStatus.REJECTED
+    assert split_leak_with_base.exit_code == EXIT_REJECTED
+    assert split_leak_with_base.error_code == "fork_split_leak"
+
+    release_base_dir, _ = _build_presealed_release_pair_base(
+        tmp_path / "release_sharealike_base",
+        name="@acme/sa-ticket-desk",
+        package_license="CC-BY-SA-4.0",
+    )
+    release_base_packed = pack(release_base_dir, tmp_path / "release_sharealike_packed")
+    release_fork_source_dir = tmp_path / "release_sharealike_fork_src"
+    release_check_source = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'sa-ok' else 'T-300 missing'\n"
+    )
+    _write_ticket_scenario(
+        release_fork_source_dir / "suite",
+        folder_name="sa_ticket",
+        scenario_key="sa-ticket",
+        ticket_id="T-300",
+        note="sa-ok",
+        goal_name="sa_goal",
+        check_source=release_check_source,
+    )
+    _write(
+        release_fork_source_dir / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("sa_goal", "Ticket T-300 updated", release_check_source, "T-300")
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    (release_fork_source_dir / "suite" / SPLITS).write_bytes(dump_splits({"sa-ticket": "train"}))
+    _write(
+        release_fork_source_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/sa-ticket-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Share-alike ticket fork"
+summary = "Tasks fork of CC-BY-SA-4.0 ticket desk."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "CC-BY-SA-4.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/sa-ticket-desk@1.0.0"
+digest = "{release_base_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(release_fork_source_dir, "NOTICE", "Share-alike ticket fork notice\n")
+
+    release_materialized_dir = tmp_path / "release_sharealike_materialized"
+    seal_fork(
+        release_fork_source_dir,
+        base=release_base_dir,
+        output_dir=tmp_path / "release_sharealike_seal_out",
+        materialized_dir=release_materialized_dir,
+    )
+
+    release_mit_fork_dir = tmp_path / "release_mit_laundered_fork"
+    shutil.copytree(release_materialized_dir, release_mit_fork_dir)
+    (release_mit_fork_dir / LOCK_FILENAME).unlink()
+    release_mit_manifest_path = release_mit_fork_dir / "alk-env.toml"
+    release_mit_manifest_path.write_text(
+        release_mit_manifest_path.read_text(encoding="utf-8").replace(
+            'package = "CC-BY-SA-4.0"',
+            'package = "MIT"',
+        ),
+        encoding="utf-8",
+    )
+    env_manifest_path = release_mit_fork_dir / "environment" / ENVIRONMENT_MANIFEST
+    tampered_env_doc = json.loads(env_manifest_path.read_text(encoding="utf-8"))
+    tampered_env_meta = dict(tampered_env_doc.get("metadata") or {})
+    tampered_env_meta["license"] = "MIT"
+    tampered_env_meta["license_spdx"] = "MIT"
+    tampered_env_doc["metadata"] = tampered_env_meta
+    tampered_env_doc.pop("digest", None)
+    tampered_env_doc["digest"] = _benchmark_release_digest(tampered_env_doc)
+    env_manifest_path.write_text(
+        json.dumps(tampered_env_doc, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    release_cert_without_base = certify_package(
+        release_mit_fork_dir,
+        output_dir=tmp_path / "release_mit_cert_no_base",
+    )
+    assert release_cert_without_base.status is CertificationStatus.BAD_INPUT
+    assert release_cert_without_base.exit_code == EXIT_BAD_INPUT
+    assert release_cert_without_base.error_code == "base_required"
+
+    release_test_without_base = test_package(release_mit_fork_dir)
+    assert release_test_without_base.status is CertificationStatus.BAD_INPUT
+    assert release_test_without_base.exit_code == EXIT_BAD_INPUT
+    assert release_test_without_base.error_code == "base_required"
+
+    release_cert_with_base = certify_package(
+        release_mit_fork_dir,
+        base=release_base_dir,
+        output_dir=tmp_path / "release_mit_cert_with_base",
+    )
+    assert release_cert_with_base.status is CertificationStatus.REJECTED
+    assert release_cert_with_base.exit_code == EXIT_REJECTED
+    assert release_cert_with_base.error_code == "license_fork_violation"
+
 
 

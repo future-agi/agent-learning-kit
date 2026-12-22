@@ -3759,6 +3759,15 @@ def push_package(
         _verify_expected_ref(manifest, expected_ref)
         license_decision = _check_push_license(manifest, visibility=visibility)
 
+        if manifest.base is not None and base_path is None:
+            raise HubError(
+                f"package declares [base] ({manifest.base.ref}); "
+                "pass --base <path> to verify base digest, licence, and held-out splits.",
+                "re-run 'alk env push <dir> --base <base-path>' with the base package path.",
+                exit_code=EXIT_BAD_INPUT,
+                code="base_required",
+            )
+
         cert_base_path: Path | None = base_path
         fork_prematerialized = False
         fork_base_held_out_keys: tuple[str, ...] = ()
@@ -3850,6 +3859,7 @@ def push_package(
                 preserved_pw_env_dir=preserved_pw_env_dir,
                 preserved_pw_world_files=preserved_pw_world_files,
                 preserve_rp_env=preserve_rp_env,
+                base_preverified=True,
             )
         else:
             cert_result = certify_package(

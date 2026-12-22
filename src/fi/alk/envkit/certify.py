@@ -4392,6 +4392,7 @@ def _run_certification(
     preserved_pw_env_dir: Path | None = None,
     preserved_pw_world_files: Mapping[str, bytes] | None = None,
     preserve_rp_env: bool = False,
+    base_preverified: bool = False,
 ) -> CertificationResult:
     effective_hosted = bool(hosted) or is_hosted_or_sandbox_process(environ)
     package_path = Path(package)
@@ -4535,94 +4536,26 @@ def _run_certification(
                 write_output=not test_mode,
             )
 
-        if staged.manifest.base is not None and base_path is None:
-            unmat_detail = ""
-            if staged.manifest.kind is PackageKind.PYTHON_WHEEL:
-                ep = staged.manifest.entrypoints
-                missing_ep = [
-                    field
-                    for field in ("world", "tasks", "verifier", "reference")
-                    if ep is None or getattr(ep, field) is None
-                ]
-                if missing_ep:
-                    unmat_detail = (
-                        f"Package declares [base] ({staged.manifest.base.ref}) and is missing "
-                        f"materialized entrypoint(s): {', '.join(missing_ep)}; pass --base <path>"
-                    )
-            elif staged.manifest.kind is PackageKind.RELEASE_PAIR and staged.manifest.release:
-                rel_root = staged.work_dir / staged.manifest.release.root
-                has_env = (rel_root / "environment" / ENVIRONMENT_MANIFEST).is_file()
-                has_designed = (
-                    (rel_root / designed.SPEC).is_file()
-                    and (rel_root / designed.SUITE).is_dir()
-                )
-                has_unmerged_ext = (
-                    (rel_root / TOOLS).is_file()
-                    or (rel_root / "handlers").is_dir()
-                )
-                if (not has_env and not has_designed) or (has_env and has_unmerged_ext):
-                    unmat_detail = (
-                        f"Package declares [base] ({staged.manifest.base.ref}) without "
-                        "materialized release files; pass --base <path>"
-                    )
-                elif has_env:
-                    try:
-                        raw_env_doc = json.loads(
-                            (rel_root / "environment" / ENVIRONMENT_MANIFEST).read_text(
-                                encoding="utf-8"
-                            )
-                        )
-                    except (OSError, json.JSONDecodeError):
-                        raw_env_doc = {}
-                    env_meta = (
-                        raw_env_doc.get("metadata")
-                        if isinstance(raw_env_doc, Mapping)
-                        else {}
-                    )
-                    if isinstance(env_meta, Mapping):
-                        base_lic = env_meta.get("license_spdx") or env_meta.get("license")
-                        raw_base_data = env_meta.get("data_licenses") or ()
-                        base_data_spdx = [
-                            str(item["spdx"])
-                            for item in raw_base_data
-                            if isinstance(item, Mapping) and isinstance(item.get("spdx"), str)
-                        ]
-                        if isinstance(base_lic, str) and base_lic.strip():
-                            try:
-                                validate_fork_licenses(
-                                    base_package_license=base_lic.strip(),
-                                    fork_package_license=staged.manifest.license.package,
-                                    base_data_licenses=base_data_spdx,
-                                    fork_data_licenses=[
-                                        entry.spdx for entry in staged.manifest.license.data
-                                    ],
-                                )
-                            except LicenseViolationError as exc:
-                                return _error_result(
-                                    status=CertificationStatus.REJECTED,
-                                    exit_code=EXIT_REJECTED,
-                                    error_code="license_fork_violation",
-                                    error_detail=str(exc),
-                                    manifest=staged.manifest,
-                                    package_digest=staged.package_digest,
-                                    hosting=license_decision.hosting.value,
-                                    output_dir=out_path,
-                                    environ=environ,
-                                    write_output=not test_mode,
-                                )
-            if unmat_detail:
-                return _error_result(
-                    status=CertificationStatus.BAD_INPUT,
-                    exit_code=EXIT_BAD_INPUT,
-                    error_code="base_required",
-                    error_detail=unmat_detail,
-                    manifest=staged.manifest,
-                    package_digest=staged.package_digest,
-                    hosting=license_decision.hosting.value,
-                    output_dir=out_path,
-                    environ=environ,
-                    write_output=not test_mode,
-                )
+        if (
+            staged.manifest.base is not None
+            and base_path is None
+            and not base_preverified
+        ):
+            return _error_result(
+                status=CertificationStatus.BAD_INPUT,
+                exit_code=EXIT_BAD_INPUT,
+                error_code="base_required",
+                error_detail=(
+                    f"Package declares [base] ({staged.manifest.base.ref}); "
+                    "pass --base <path> to verify base digest, licence, and held-out splits."
+                ),
+                manifest=staged.manifest,
+                package_digest=staged.package_digest,
+                hosting=license_decision.hosting.value,
+                output_dir=out_path,
+                environ=environ,
+                write_output=not test_mode,
+            )
 
         if (
             staged.manifest.base is not None

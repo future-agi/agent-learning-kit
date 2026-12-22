@@ -2350,6 +2350,8 @@ def _build_release_pair_source(
     root: Path,
     *,
     name: str = "@acme/ticket-desk",
+    license_package: str = "Apache-2.0",
+    notice_text: str | None = None,
     withheld_globs: list[str] | None = None,
     scenarios_spec: list[tuple[str, str, str, str, str, str]] | None = None,
 ) -> Path:
@@ -2422,7 +2424,11 @@ def _build_release_pair_source(
         implementation=WORLD_IMPLEMENTATION,
     )
     world.close()
-    seal_environment_release(env_dir, name="ticket_desk")
+    seal_environment_release(
+        env_dir,
+        name="ticket_desk",
+        metadata={"license_spdx": license_package} if notice_text is not None else None,
+    )
 
     (suite_dir / "simulator_prompt.md").write_text(
         "You are a customer contacting support about a ticket.\n\n"
@@ -2518,6 +2524,7 @@ def _build_release_pair_source(
     withheld_line = (
         f"withheld = {json.dumps(withheld_globs)}\n" if withheld_globs else ""
     )
+    notice_line = 'notice = "NOTICE"\n' if notice_text is not None else ""
     _write(
         root,
         "alk-env.toml",
@@ -2534,8 +2541,8 @@ modalities = ["text", "tool"]
 {withheld_line}answer_exposure = "withheld"
 
 [license]
-package = "Apache-2.0"
-
+package = "{license_package}"
+{notice_line}
 [release]
 root = "."
 
@@ -2544,6 +2551,8 @@ train = {train_count}
 test = {test_count}
 """,
     )
+    if notice_text is not None:
+        _write(root, "NOTICE", notice_text)
     return root
 
 
@@ -3187,6 +3196,285 @@ def test_push_streaming_tar_bounds_block_lock_first_bombs_before_read_package(
         yes=True,
     )
     assert res_valid.status == "published"
+
+
+def test_push_refuses_materialized_forks_without_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness.releases import (
+        ENVIRONMENT_MANIFEST,
+        _benchmark_release_digest,
+    )
+
+    wheel_base_dir = _build_python_package_tree(
+        tmp_path / "push_wheel_sa_base",
+        name="@acme/sa-parcel-desk",
+        license_package="CC-BY-SA-4.0",
+    )
+    wheel_base_packed = pack(wheel_base_dir, tmp_path / "push_wheel_sa_base_packed")
+    wheel_fork_tasks_source = _PARCEL_TASKS_SOURCE.replace(
+        "class Tasks(", "class ForkTasks("
+    ).replace(
+        'return {"train": 2, "test": 1}', 'return {"train": 2, "test": 0}'
+    ).replace(
+        'f"{split}-{index:03d}"', 'f"fork-{split}-{index:03d}"'
+    )
+    wheel_fork_source_dir = tmp_path / "push_wheel_sa_fork_src"
+    _write(
+        wheel_fork_source_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@beta/sa-parcel-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Share-alike parcel fork"
+summary = "Tasks fork of CC-BY-SA-4.0 parcel desk."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+withheld = ["src/sa_parcel_fork/verify.py"]
+answer_exposure = "withheld"
+
+[license]
+package = "CC-BY-SA-4.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "sa_parcel_fork.tasks:ForkTasks"
+verifier = "sa_parcel_fork.verify:Held"
+reference = "sa_parcel_fork.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/sa-parcel-desk@1.0.0"
+digest = "{wheel_base_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(wheel_fork_source_dir, "NOTICE", "Share-alike fork notice\n")
+    _write(wheel_fork_source_dir, "src/sa_parcel_fork/__init__.py", "")
+    _write(wheel_fork_source_dir, "src/sa_parcel_fork/tasks.py", wheel_fork_tasks_source)
+    _write(wheel_fork_source_dir, "src/sa_parcel_fork/verify.py", _PARCEL_VERIFY_SOURCE)
+
+    wheel_materialized_dir = tmp_path / "push_wheel_sa_materialized"
+    envkit_fork.seal_fork(
+        wheel_fork_source_dir,
+        base=wheel_base_dir,
+        output_dir=tmp_path / "push_wheel_sa_seal_out",
+        materialized_dir=wheel_materialized_dir,
+    )
+
+    wheel_mit_fork_dir = tmp_path / "push_wheel_mit_fork"
+    shutil.copytree(wheel_materialized_dir, wheel_mit_fork_dir)
+    (wheel_mit_fork_dir / LOCK_FILENAME).unlink()
+    wheel_mit_manifest_path = wheel_mit_fork_dir / "alk-env.toml"
+    wheel_mit_manifest_path.write_text(
+        wheel_mit_manifest_path.read_text(encoding="utf-8").replace(
+            'package = "CC-BY-SA-4.0"',
+            'package = "MIT"',
+        ),
+        encoding="utf-8",
+    )
+    wheel_mit_manifest = load_manifest(wheel_mit_fork_dir)
+    assert wheel_mit_manifest.entrypoints is not None
+    assert wheel_mit_manifest.entrypoints.world is not None
+    assert wheel_mit_manifest.entrypoints.tasks is not None
+    assert wheel_mit_manifest.entrypoints.verifier is not None
+    assert wheel_mit_manifest.entrypoints.reference is not None
+
+    def _forbid_wheel_builder(_source_dir: Path, _dest_dir: Path) -> Path:
+        raise AssertionError("wheel_builder must not run before --base validation")
+
+    wheel_registry_dir = tmp_path / "push_wheel_no_base_reg"
+    with pytest.raises(envkit_hub.HubError) as exc_wheel_no_base:
+        envkit_hub.push_package(
+            wheel_mit_fork_dir,
+            registry_dir=wheel_registry_dir,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+            wheel_builder=_forbid_wheel_builder,
+        )
+    assert exc_wheel_no_base.value.code == "base_required"
+    assert exc_wheel_no_base.value.exit_code == EXIT_BAD_INPUT
+    assert not wheel_registry_dir.exists()
+
+    with _FakeHubServer() as fake_hub:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", fake_hub.base_url)
+        with pytest.raises(envkit_hub.HubError) as exc_wheel_remote_no_base:
+            envkit_hub.push_package(
+                wheel_mit_fork_dir,
+                yes=True,
+                wheel_builder=_forbid_wheel_builder,
+            )
+        assert exc_wheel_remote_no_base.value.code == "base_required"
+        assert exc_wheel_remote_no_base.value.exit_code == EXIT_BAD_INPUT
+        assert fake_hub.requests == []
+    monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+
+    with pytest.raises(envkit_hub.HubError) as exc_wheel_with_base:
+        envkit_hub.push_package(
+            wheel_mit_fork_dir,
+            base=wheel_base_dir,
+            registry_dir=wheel_registry_dir,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+        )
+    assert exc_wheel_with_base.value.code == "license_fork_violation"
+    assert exc_wheel_with_base.value.exit_code == EXIT_REJECTED
+    assert not wheel_registry_dir.exists()
+
+    wheel_split_leak_dir = tmp_path / "push_wheel_split_leak_fork"
+    shutil.copytree(wheel_materialized_dir, wheel_split_leak_dir)
+    (wheel_split_leak_dir / LOCK_FILENAME).unlink()
+    split_leak_tasks_source = (
+        wheel_fork_tasks_source.replace(
+            'return {"train": 2, "test": 0}', 'return {"train": 1, "test": 0}'
+        ).replace('id=f"fork-{split}-{index:03d}",', 'id="test-000",')
+    )
+    _write(wheel_split_leak_dir, "src/sa_parcel_fork/tasks.py", split_leak_tasks_source)
+    split_leak_manifest_path = wheel_split_leak_dir / "alk-env.toml"
+    split_leak_manifest_path.write_text(
+        split_leak_manifest_path.read_text(encoding="utf-8").replace(
+            "train = 2\ntest = 0",
+            "train = 1\ntest = 0",
+        ),
+        encoding="utf-8",
+    )
+
+    split_registry_dir = tmp_path / "push_wheel_split_leak_reg"
+    with pytest.raises(envkit_hub.HubError) as exc_split_no_base:
+        envkit_hub.push_package(
+            wheel_split_leak_dir,
+            registry_dir=split_registry_dir,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+            wheel_builder=_forbid_wheel_builder,
+        )
+    assert exc_split_no_base.value.code == "base_required"
+    assert exc_split_no_base.value.exit_code == EXIT_BAD_INPUT
+    assert not split_registry_dir.exists()
+
+    with pytest.raises(envkit_hub.HubError) as exc_split_with_base:
+        envkit_hub.push_package(
+            wheel_split_leak_dir,
+            base=wheel_base_dir,
+            registry_dir=split_registry_dir,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+        )
+    assert exc_split_with_base.value.code == "fork_split_leak"
+    assert exc_split_with_base.value.exit_code == EXIT_REJECTED
+    assert not split_registry_dir.exists()
+
+    release_base_dir = _build_release_pair_source(
+        tmp_path / "push_release_sa_base",
+        name="@acme/sa-ticket-desk",
+        license_package="CC-BY-SA-4.0",
+        notice_text="Copyright Acme SA Tickets\n",
+    )
+    release_base_packed = pack(release_base_dir, tmp_path / "push_release_sa_base_packed")
+    release_fork_source_dir = tmp_path / "push_release_sa_fork_src"
+    _write(
+        release_fork_source_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@beta/sa-ticket-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Share-alike ticket fork"
+summary = "Tasks fork of CC-BY-SA-4.0 ticket desk."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "CC-BY-SA-4.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+
+[base]
+ref = "@acme/sa-ticket-desk@1.0.0"
+digest = "{release_base_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(release_fork_source_dir, "NOTICE", "Share-alike ticket fork notice\n")
+    _write_release_pair_fork_suite(
+        release_fork_source_dir,
+        train_key="sa-fork-train-001",
+        test_key="sa-fork-test-001",
+        train_instruction="Update T-1 for share-alike fork.",
+    )
+
+    release_materialized_dir = tmp_path / "push_release_sa_materialized"
+    envkit_fork.seal_fork(
+        release_fork_source_dir,
+        base=release_base_dir,
+        output_dir=tmp_path / "push_release_sa_seal_out",
+        materialized_dir=release_materialized_dir,
+    )
+
+    release_mit_fork_dir = tmp_path / "push_release_mit_fork"
+    shutil.copytree(release_materialized_dir, release_mit_fork_dir)
+    (release_mit_fork_dir / LOCK_FILENAME).unlink()
+    release_mit_manifest_path = release_mit_fork_dir / "alk-env.toml"
+    release_mit_manifest_path.write_text(
+        release_mit_manifest_path.read_text(encoding="utf-8").replace(
+            'package = "CC-BY-SA-4.0"',
+            'package = "MIT"',
+        ),
+        encoding="utf-8",
+    )
+    env_manifest_path = release_mit_fork_dir / "environment" / ENVIRONMENT_MANIFEST
+    tampered_env_doc = json.loads(env_manifest_path.read_text(encoding="utf-8"))
+    tampered_env_meta = dict(tampered_env_doc.get("metadata") or {})
+    tampered_env_meta["license"] = "MIT"
+    tampered_env_meta["license_spdx"] = "MIT"
+    tampered_env_doc["metadata"] = tampered_env_meta
+    tampered_env_doc.pop("digest", None)
+    tampered_env_doc["digest"] = _benchmark_release_digest(tampered_env_doc)
+    env_manifest_path.write_text(
+        json.dumps(tampered_env_doc, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    release_registry_dir = tmp_path / "push_release_no_base_reg"
+    with pytest.raises(envkit_hub.HubError) as exc_release_no_base:
+        envkit_hub.push_package(
+            release_mit_fork_dir,
+            registry_dir=release_registry_dir,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+        )
+    assert exc_release_no_base.value.code == "base_required"
+    assert exc_release_no_base.value.exit_code == EXIT_BAD_INPUT
+    assert not release_registry_dir.exists()
+
+    with pytest.raises(envkit_hub.HubError) as exc_release_with_base:
+        envkit_hub.push_package(
+            release_mit_fork_dir,
+            base=release_base_dir,
+            registry_dir=release_registry_dir,
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            yes=True,
+        )
+    assert exc_release_with_base.value.code == "license_fork_violation"
+    assert exc_release_with_base.value.exit_code == EXIT_REJECTED
+    assert not release_registry_dir.exists()
+
 
 
 
