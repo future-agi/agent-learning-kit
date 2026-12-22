@@ -687,6 +687,7 @@ jobs:
               tests/harness/test_failure_file.py \
               tests/harness/test_contract_tools_subfolder.py \
               tests/harness/test_native_workspace.py \
+              tests/harness/test_node_single_package_compile.py \
               tests/harness/test_secret_paths.py \
               tests/harness/test_secret_cleaning_files.py \
               tests/harness/test_contract_tool_seams.py \

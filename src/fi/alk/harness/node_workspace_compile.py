@@ -526,6 +526,10 @@ def _validate_tsconfig_chain(
             raise NodeWorkspaceCompileError(
                 f"{err_prefix}, and {rel_posix} sets noEmit: true"
             )
+        if effective_options.get("plugins"):
+            raise NodeWorkspaceCompileError(
+                f"{err_prefix}, and {rel_posix} configures compilerOptions.plugins"
+            )
 
         # Validate `files` and `include` so tsc without an explicit outDir cannot emit next to
         # sources pulled from outside the workspace root.

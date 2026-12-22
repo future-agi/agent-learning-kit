@@ -198,3 +198,65 @@ def test_single_package_refuses_tsconfig_compiler_plugins(tmp_path: Path) -> Non
 
     with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
         _plan(tmp_path, ["node", "dist/index.js"])
+
+
+@pytest.mark.parametrize(
+    "build_script",
+    [
+        "tsc && cp src/prompt.txt dist/prompt.txt",
+        "rm -rf dist && tsc",
+    ],
+)
+def test_single_package_with_prestart_hook_keeps_dev_behaviour(
+    tmp_path: Path, build_script: str
+) -> None:
+    (tmp_path / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    _write_json(
+        tmp_path / "package.json",
+        {
+            "name": "prestart-agent",
+            "version": "1.0.0",
+            "scripts": {
+                "build": build_script,
+                "prestart": "npm run build",
+                "start": "node dist/index.js",
+            },
+            "devDependencies": {"typescript": "^5.6.0"},
+        },
+    )
+
+    process = _plan(tmp_path, ["npm", "start"])
+
+    # No added compile step and no refusal when prestart handles the build.
+    assert len(process.build_commands) == 2
+    assert process.workspace_required_files == ()
+
+
+def test_single_package_node_dot_resolves_package_main_for_dist_probe(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    _write_json(
+        tmp_path / "package.json",
+        {
+            "name": "dot-main-agent",
+            "version": "1.0.0",
+            "main": "dist/index.js",
+            "scripts": {"build": "tsc", "start": "node ."},
+            "devDependencies": {"typescript": "^5.6.0"},
+        },
+    )
+    _write_json(
+        tmp_path / "tsconfig.json",
+        {"compilerOptions": {"outDir": "dist", "rootDir": "src"}},
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text(
+        "export const ok = true;\n", encoding="utf-8"
+    )
+
+    process = _plan(tmp_path, ["node", "."])
+
+    assert process.build_commands[2] == [*_NODE_WORKSPACE_BIN, ".", "tsc"]
+    assert process.build_commands[3][-1] == "dist/index.js"
+    assert "tsconfig.json" in process.workspace_required_files
