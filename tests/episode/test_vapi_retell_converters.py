@@ -1,0 +1,244 @@
+"""Tests for the built-in Vapi and Retell Episode converters."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from fi.alk.episode import (
+    VOICE_CAPABILITIES,
+    EpisodeConversionError,
+    check_conformance,
+    convert_call,
+    episode_from_json,
+    episode_to_json,
+    registered_providers,
+)
+
+ALL_CAPABILITIES = list(VOICE_CAPABILITIES)
+CONTEXT = {
+    "tenant_id": "0b7e6a52-3c1d-4f6e-9a61-2f1c5d8e9a10",
+    "unit_id": "main",
+    "declared_capabilities": ALL_CAPABILITIES,
+}
+
+
+def _vapi_record() -> dict:
+    return {
+        "id": "vapi-call-1",
+        "type": "outboundPhoneCall",
+        "status": "ended",
+        "assistantId": "asst-123",
+        "startedAt": "2026-09-01T10:00:02.000Z",
+        "endedAt": "2026-09-01T10:00:24.000Z",
+        "endedReason": "customer-ended-call",
+        "cost": 0.0834,
+        "costBreakdown": {
+            "stt": 0.012,
+            "llm": 0.0312,
+            "tts": 0.021,
+            "vapi": 0.015,
+            "transport": 0.0042,
+            "llmPromptTokens": 420,
+            "llmCompletionTokens": 95,
+        },
+        "analysis": {
+            "summary": "Booked Tuesday morning.",
+            "successEvaluation": "true",
+            "structuredData": {"slot": "Tuesday 09:00"},
+        },
+        "artifact": {
+            "logUrl": "https://storage.example.com/logs/vapi-1.jsonl.gz",
+            "recording": {
+                "mono": {
+                    "combinedUrl": "https://storage.example.com/vapi-1/mono.wav",
+                    "assistantUrl": "https://storage.example.com/vapi-1/agent.wav",
+                    "customerUrl": "https://storage.example.com/vapi-1/caller.wav",
+                },
+                "stereoUrl": "https://storage.example.com/vapi-1/stereo.wav",
+            },
+            "performanceMetrics": {
+                "turnLatencyAverage": 850,
+                "transcriberLatencyAverage": 110,
+                "modelLatencyAverage": 380,
+                "voiceLatencyAverage": 213.3,
+                "endpointingLatencyAverage": 146.7,
+            },
+            "messages": [
+                {"role": "system", "message": "Be polite.", "time": 1788256802000, "duration": 0},
+                {
+                    "role": "bot",
+                    "message": "Hello, how can I help?",
+                    "time": 1788256802800,
+                    "duration": 2800,
+                },
+                {
+                    "role": "user",
+                    "message": "Book Tuesday morning.",
+                    "time": 1788256806500,
+                    "duration": 3200,
+                },
+                {
+                    "role": "tool_calls",
+                    "time": 1788256809800,
+                    "toolCalls": [
+                        {
+                            "id": "tc-1",
+                            "function": {
+                                "name": "book_slot",
+                                "arguments": '{"day": "Tuesday"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool_call_result",
+                    "time": 1788256810100,
+                    "toolCallId": "tc-1",
+                    "result": {"confirmed": True},
+                },
+            ],
+        },
+    }
+
+
+def _retell_record() -> dict:
+    return {
+        "call_id": "retell-call-1",
+        "direction": "inbound",
+        "call_status": "ended",
+        "agent_id": "agent-99",
+        "agent_version": 4,
+        "start_timestamp": 1788256800000,
+        "end_timestamp": 1788256820000,
+        "disconnection_reason": "user_hangup",
+        "public_log_url": "https://storage.example.com/logs/retell-1.txt",
+        "recording_url": "https://storage.example.com/retell-1/mono.wav",
+        "recording_multi_channel_url": "https://storage.example.com/retell-1/multi.wav",
+        "call_cost": {
+            "combined_cost": 4.25,
+            "product_costs": [
+                {"product": "elevenlabs_tts", "cost": 1.25},
+                {"product": "gpt_4_1_llm", "cost": 3.0},
+            ],
+        },
+        "latency": {
+            "e2e": {"p50": 720, "p90": 950, "p99": 1100},
+            "llm": {"p50": 310, "p90": 420},
+            "tts": {"p50": 180},
+        },
+        "call_analysis": {
+            "call_summary": "Resolved order inquiry.",
+            "call_successful": True,
+            "user_sentiment": "Positive",
+            "custom_analysis_data": {"order_id": "ORD-7"},
+        },
+        "transcript_with_tool_calls": [
+            {
+                "role": "agent",
+                "content": "Welcome to Support.",
+                "words": [{"word": "Welcome", "start": 0.5, "end": 1.5}],
+            },
+            {
+                "role": "user",
+                "content": "Check order ORD-7.",
+                "words": [{"word": "Check", "start": 2.0, "end": 3.2}],
+            },
+            {
+                "role": "tool_call_invocation",
+                "tool_call_id": "rt-1",
+                "name": "lookup_order",
+                "arguments": '{"order_id": "ORD-7"}',
+            },
+            {
+                "role": "tool_call_result",
+                "tool_call_id": "rt-1",
+                "content": "Shipped",
+                "successful": True,
+            },
+            {"role": "node_transition", "content": "support -> closing"},
+        ],
+    }
+
+
+def test_builtin_converters_are_registered():
+    assert registered_providers() == ("retell", "vapi")
+
+
+@pytest.mark.parametrize(("provider", "factory"), [("vapi", _vapi_record), ("retell", _retell_record)])
+def test_converters_pass_conformance_and_are_byte_deterministic(provider, factory):
+    first = convert_call(provider, factory(), CONTEXT)
+    second = convert_call(provider, factory(), CONTEXT)
+    assert check_conformance(first, CONTEXT) == ()
+    assert [entry["capability"] for entry in first["coverage"]] == ALL_CAPABILITIES
+    assert episode_to_json(episode_from_json(json.dumps(first))) == episode_to_json(
+        episode_from_json(json.dumps(second))
+    )
+
+
+def test_vapi_utterances_match_total_turns_and_cost_is_exact_micros():
+    episode = convert_call("vapi", _vapi_record(), CONTEXT)
+    utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
+    assert len(utterances) == 2
+    assert [u["payload"]["role"] for u in utterances] == ["agent", "caller"]
+    assert episode["unmapped_entries"] == {"system": 1}
+    assert episode["cost"]["amount_micros"] == 83400
+    assert len(episode["recordings"]) == 4
+    assert len(episode["latency"]) == 5
+    assert episode["analysis"]["success"] is True
+
+
+def test_retell_converts_cents_version_words_and_unmapped_entries():
+    episode = convert_call("retell", _retell_record(), CONTEXT)
+    utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
+    assert len(utterances) == 2
+    assert utterances[0]["payload"]["duration_ms"] == 1000
+    assert utterances[1]["payload"]["duration_ms"] == 1200
+    assert episode["unmapped_entries"] == {"node_transition": 1}
+    assert episode["provider_ref"] == {"provider": "retell", "id": "agent-99", "version": "4"}
+    assert episode["cost"]["amount_micros"] == 42500
+    assert episode["analysis"]["sentiment"] == "Positive"
+
+
+@pytest.mark.parametrize(
+    ("provider", "minimal"),
+    [("vapi", {"id": "min-vapi"}), ("retell", {"call_id": "min-retell"})],
+)
+def test_minimal_record_converts_without_raising(provider, minimal):
+    episode = convert_call(provider, minimal, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    assert episode["status"] == "in_progress"
+    assert [ev["type"] for ev in episode["events"]] == ["episode.started"]
+    assert all(
+        entry["status"] == "unavailable" and entry["reason"] == "call_in_progress"
+        for entry in episode["coverage"]
+    )
+
+
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_missing_call_id_raises_episode_conversion_error(provider):
+    with pytest.raises(EpisodeConversionError) as raised:
+        convert_call(provider, {}, CONTEXT)
+    assert raised.value.code == "call_id_missing"
+
+
+def test_unresolved_tool_call_emits_tool_unresolved_and_partial_coverage():
+    rec = _vapi_record()
+    rec["artifact"]["messages"] = [
+        m for m in rec["artifact"]["messages"] if m.get("role") != "tool_call_result"
+    ]
+    episode = convert_call("vapi", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    types = [ev["type"] for ev in episode["events"]]
+    assert "tool.unresolved" in types
+    tool_cov = next(c for c in episode["coverage"] if c["capability"] == "tool_calls")
+    assert tool_cov == {"capability": "tool_calls", "status": "partial", "reason": "result_missing"}
+
+
+def test_non_finite_values_in_structured_data_are_sanitized():
+    rec = _retell_record()
+    rec["call_analysis"]["custom_analysis_data"] = {"score": float("nan"), "ok": 1}
+    episode = convert_call("retell", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    assert episode["analysis"]["structured"] == {"score": None, "ok": 1}
