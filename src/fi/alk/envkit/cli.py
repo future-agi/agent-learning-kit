@@ -31,6 +31,7 @@ from fi.alk.harness.releases import (
 )
 from fi.alk.harness.world import handler_host
 
+from . import hub
 from .certify import (
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
@@ -852,6 +853,7 @@ def _cmd_test(parsed: argparse.Namespace) -> int:
             f"package path not found: {parsed.dir}",
             "check the path or run 'alk env init <dir>' to create an environment package.",
         )
+    hub.verify_execution_trust(target_path, trust=getattr(parsed, "trust", None))
 
     result = test_package(
         target_path,
@@ -968,6 +970,7 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
             f"package path not found: {parsed.dir}",
             "check the path or run 'alk env init <dir>' to create an environment package.",
         )
+    hub.verify_execution_trust(target_path, trust=getattr(parsed, "trust", None))
 
     base_path = Path(parsed.base).expanduser() if parsed.base is not None else None
     output_dir = (
@@ -1000,6 +1003,10 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
 
 
 def _cmd_serve(parsed: argparse.Namespace) -> int:
+    hub.verify_execution_trust(
+        Path(parsed.dir).expanduser(),
+        trust=getattr(parsed, "trust", None),
+    )
     handle = build_serve_app(
         parsed.dir,
         host=parsed.host,
@@ -1175,6 +1182,7 @@ def _build_env_parser() -> _EnvArgumentParser:
         default=None,
         help="Optional base package path for forks.",
     )
+    hub.add_trust_argument(p_test)
 
     p_certify = sub.add_parser(
         EnvCommand.CERTIFY.value,
@@ -1197,6 +1205,7 @@ def _build_env_parser() -> _EnvArgumentParser:
         default=None,
         help="Optional base package path for forks.",
     )
+    hub.add_trust_argument(p_certify)
 
     p_serve = sub.add_parser(
         EnvCommand.SERVE.value,
@@ -1220,6 +1229,7 @@ def _build_env_parser() -> _EnvArgumentParser:
         default=LOOPBACK_HOST,
         help=f"Bind address (restricted to {LOOPBACK_HOST} only).",
     )
+    hub.add_trust_argument(p_serve)
 
     p_list = sub.add_parser(
         EnvCommand.LIST.value,
@@ -1252,6 +1262,8 @@ def _build_env_parser() -> _EnvArgumentParser:
         help="Caller team slug for folder-registry visibility filtering.",
     )
 
+    hub.register_cli_subcommands(sub, _add_local_only)
+
     return parser
 
 
@@ -1273,11 +1285,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_error(
             "alk env",
             "no subcommand specified.",
-            "run 'alk env --help' to see available commands (init, doctor, test, certify, serve, list).",
+            "run 'alk env --help' to see available commands (init, doctor, test, certify, serve, list, push).",
         )
         return EXIT_BAD_INPUT
 
-    subcommand = EnvCommand(parsed.subcommand)
     handlers: dict[EnvCommand, Callable[[argparse.Namespace], int]] = {
         EnvCommand.INIT: _cmd_init,
         EnvCommand.DOCTOR: _cmd_doctor,
@@ -1287,14 +1298,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         EnvCommand.LIST: _cmd_list,
     }
     try:
+        hub_exit = hub.dispatch_cli_subcommand(parsed.subcommand, parsed)
+        if hub_exit is not None:
+            return hub_exit
+        subcommand = EnvCommand(parsed.subcommand)
         return handlers[subcommand](parsed)
-    except EnvCliError as exc:
-        _emit_error(f"alk env {subcommand.value}", exc.what, exc.next_step)
+    except (EnvCliError, hub.HubError) as exc:
+        _emit_error(f"alk env {parsed.subcommand}", exc.what, exc.next_step)
         return exc.exit_code
     except (IsolationError, handler_host.HandlerHostError) as exc:
         target_label = getattr(parsed, "dir", None)
         _emit_error(
-            f"alk env {subcommand.value}",
+            f"alk env {parsed.subcommand}",
             f"isolation_unavailable: {exc}",
             _isolation_next_step(target_label),
         )
