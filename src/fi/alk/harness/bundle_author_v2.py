@@ -3614,6 +3614,17 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         and lock_path is not None
         and node_lockfile == "ignore_and_resolve"
     )
+    from .node_native_addons import NodeNativeAddonError, ensure_no_node_native_addons
+
+    try:
+        ensure_no_node_native_addons(
+            [ws_manifest, member_manifest],
+            lock_path=None if ignore_npm_lockfile else lock_path,
+            lock_manager=lock_manager,
+            source=source,
+        )
+    except NodeNativeAddonError as exc:
+        raise BundleAuthorError(str(exc)) from exc
     run_command = _node_run_command(
         command,
         lock_manager,

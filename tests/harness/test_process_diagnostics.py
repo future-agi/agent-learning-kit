@@ -1450,3 +1450,177 @@ def test_claude_settings_and_secret_files_inside_claude_skills_still_fail_closed
     )
     with pytest.raises(OSError):
         source_secret_masks(s6)
+
+
+def test_node_native_addon_refused_from_unlocked_manifest(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_node_process
+
+    src = tmp_path / "node_unlocked"
+    src.mkdir()
+    (src / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (src / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "native-demo",
+                "dependencies": {"better-sqlite3": "^11.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+        _plan_node_process(
+            src,
+            name="agent",
+            root=src,
+            run_override=["node", "server.js"],
+            control={},
+            needs_secrets=[],
+        )
+    assert "better-sqlite3" in str(exc.value)
+
+
+def test_node_native_addon_refused_from_package_lock_with_custom_and_known(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_node_process
+
+    src = tmp_path / "node_npm_lock"
+    src.mkdir()
+    (src / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (src / "package.json").write_text(
+        json.dumps({"name": "demo", "dependencies": {"express": "^4.19.0"}}),
+        encoding="utf-8",
+    )
+    (src / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "demo"},
+                    "node_modules/bcrypt": {
+                        "version": "5.1.1",
+                        "hasInstallScript": True,
+                    },
+                    "node_modules/onnxruntime-node": {
+                        "version": "1.19.0",
+                        "hasInstallScript": True,
+                    },
+                    "node_modules/custom-native-ext": {
+                        "version": "1.0.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp-build": "^4.8.0"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+        _plan_node_process(
+            src,
+            name="agent",
+            root=src,
+            run_override=["node", "server.js"],
+            control={},
+            needs_secrets=[],
+        )
+    msg = str(exc.value)
+    assert "bcrypt" in msg
+    assert "custom-native-ext" in msg
+    assert "onnxruntime-node" in msg
+
+
+def test_node_native_addon_allows_optional_dev_and_non_native_install_scripts(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+
+    src = tmp_path / "node_clean"
+    src.mkdir()
+    (src / "server.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (src / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "clean-demo",
+                "dependencies": {"protobufjs": "^7.2.0"},
+                "devDependencies": {"sqlite3": "^5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (src / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "clean-demo",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "clean-demo"},
+                    "node_modules/protobufjs": {
+                        "version": "7.2.0",
+                        "hasInstallScript": True,
+                        "dependencies": {"long": "^5.0.0"},
+                    },
+                    "node_modules/fsevents": {
+                        "version": "2.3.3",
+                        "optional": True,
+                        "hasInstallScript": True,
+                        "dependencies": {"node-gyp": "^9.0.0"},
+                    },
+                    "node_modules/sqlite3": {
+                        "version": "5.1.7",
+                        "dev": True,
+                        "hasInstallScript": True,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    planned = _plan_node_process(
+        src,
+        name="agent",
+        root=src,
+        run_override=["node", "server.js"],
+        control={},
+        needs_secrets=[],
+    )
+    assert any("--ignore-scripts" in cmd for cmd in planned.build_commands)
+
+
+def test_node_native_addon_refused_in_pnpm_and_yarn_lockfiles(tmp_path: Path) -> None:
+    from fi.alk.harness.node_native_addons import (
+        NodeNativeAddonError,
+        ensure_no_node_native_addons,
+    )
+
+    pnpm_lock = tmp_path / "pnpm-lock.yaml"
+    pnpm_lock.write_text(
+        "lockfileVersion: '9.0'\n"
+        "packages:\n"
+        "  custom-addon@1.0.0:\n"
+        "    requiresBuild: true\n"
+        "    dependencies:\n"
+        "      prebuild-install: 7.1.2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(NodeNativeAddonError, match="custom-addon"):
+        ensure_no_node_native_addons(
+            [{"dependencies": {}}],
+            lock_path=pnpm_lock,
+            lock_manager="pnpm",
+            source=tmp_path,
+        )
+
+    yarn_lock = tmp_path / "yarn.lock"
+    yarn_lock.write_text(
+        '"sqlite3@^5.1.7":\n  version "5.1.7"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(NodeNativeAddonError, match="sqlite3"):
+        ensure_no_node_native_addons(
+            [{"dependencies": {"wrapper": "^1.0.0"}}],
+            lock_path=yarn_lock,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
