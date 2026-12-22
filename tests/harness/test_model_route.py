@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime
 import gzip
+import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -207,7 +209,9 @@ def _unused_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _self_signed_ssl_context(tmp_path: Path) -> ssl.SSLContext:
+def _self_signed_tls_contexts(
+    tmp_path: Path,
+) -> tuple[ssl.SSLContext, ssl.SSLContext]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -219,6 +223,12 @@ def _self_signed_ssl_context(tmp_path: Path) -> ssl.SSLContext:
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
         .sign(key, hashes.SHA256())
     )
     cert_path = tmp_path / "stub.crt"
@@ -231,9 +241,140 @@ def _self_signed_ssl_context(tmp_path: Path) -> ssl.SSLContext:
             serialization.NoEncryption(),
         )
     )
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-    return ctx
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_ctx.load_verify_locations(cafile=str(cert_path))
+    return server_ctx, client_ctx
+
+
+def _self_signed_ssl_context(tmp_path: Path) -> ssl.SSLContext:
+    return _self_signed_tls_contexts(tmp_path)[0]
+
+
+class _EarlyActionServer:
+    """Raw TCP/TLS stub that reads only HTTP request headers and never reads the body."""
+
+    def __init__(
+        self,
+        *,
+        mode: str = "reply",
+        status: int = 401,
+        reason: str = "Unauthorized",
+        body: bytes = b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
+        close_delay: float = 0.1,
+        base_path: str = "",
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.call_count = 0
+        self.lock = threading.Lock()
+        self.replied = threading.Event()
+        self._mode = mode
+        self._status = status
+        self._reason = reason
+        self._body = body
+        self._close_delay = close_delay
+        self._base_path = base_path.rstrip("/")
+        self._ssl_context = ssl_context
+        self._scheme = "https" if ssl_context is not None else "http"
+        self._closed = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self._sock.settimeout(0.05)
+        self._workers: list[threading.Thread] = []
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    @property
+    def port(self) -> int:
+        return int(self._sock.getsockname()[1])
+
+    @property
+    def url(self) -> str:
+        return f"{self._scheme}://127.0.0.1:{self.port}{self._base_path}"
+
+    def _accept_loop(self) -> None:
+        while not self._closed.is_set():
+            try:
+                client_sock, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(
+                target=self._handle_client,
+                args=(client_sock,),
+                daemon=True,
+            )
+            self._workers.append(worker)
+            worker.start()
+
+    def _handle_client(self, raw_conn: socket.socket) -> None:
+        conn: socket.socket = raw_conn
+        try:
+            conn.settimeout(5.0)
+            if self._ssl_context is not None:
+                conn = self._ssl_context.wrap_socket(raw_conn, server_side=True)
+                conn.settimeout(5.0)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            with self.lock:
+                self.call_count += 1
+            if self._mode == "drop_no_reply":
+                raw_conn.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                return
+            payload = (
+                f"HTTP/1.1 {self._status} {self._reason}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(self._body)}\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            ).encode("ascii") + self._body
+            conn.sendall(payload)
+            self.replied.set()
+            if self._ssl_context is None:
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            if self._close_delay > 0:
+                time.sleep(self._close_delay)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if conn is not raw_conn:
+                try:
+                    raw_conn.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._closed.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+        for worker in self._workers:
+            worker.join(timeout=2.0)
+
+    def __enter__(self) -> _EarlyActionServer:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def _error_response(
@@ -2358,3 +2499,527 @@ def test_entrypoint_main_passes_local_token_and_route_keys_to_observability_begi
     assert local_token in secret_values
     assert GATEWAY_KEY in secret_values
     assert BACKEND_TOKEN in secret_values
+
+
+# -- Early upstream refusal on large bodies, thread-start cleanup, malformed backend host --------
+
+
+def _large_body(size: int = 5 * 1024 * 1024) -> bytes:
+    pattern = b"0123456789abcdef" * 256
+    full = (pattern * ((size // len(pattern)) + 1))[:size]
+    return b"HEAD" + full[4:-4] + b"TAIL"
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+def test_large_body_early_401_fails_over_to_backend(
+    use_tls: bool,
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = (
+        _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
+    payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    def be_reply(
+        _handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
+    ) -> StubResponse:
+        return StubResponse(
+            status=200,
+            body=json.dumps(
+                {
+                    "len": len(call.body),
+                    "sha256": hashlib.sha256(call.body).hexdigest(),
+                }
+            ).encode("utf-8"),
+        )
+
+    with (
+        _EarlyActionServer(
+            mode="reply",
+            status=401,
+            reason="Unauthorized",
+            body=b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
+            close_delay=0.1,
+            ssl_context=server_ctx,
+        ) as gw,
+        StubServer(
+            be_reply,
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            ssl_context=client_ctx,
+        ) as route:
+            status1, _, data1, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=15.0,
+            )
+            assert status1 == 200
+            parsed = json.loads(data1)
+            assert parsed == {"len": len(payload), "sha256": expected_sha}
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert len(be.calls) == 1
+
+            status2, _, data2, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=b'{"follow_up":true}',
+                timeout=10.0,
+            )
+            assert status2 == 200
+            assert json.loads(data2)["len"] == len(b'{"follow_up":true}')
+            assert gw.call_count == 1
+            assert len(be.calls) == 2
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+def test_large_body_mid_send_drop_without_reply_returns_502_and_never_calls_backend(
+    use_tls: bool,
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = (
+        _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
+    payload = _large_body()
+
+    with (
+        _EarlyActionServer(
+            mode="drop_no_reply",
+            ssl_context=server_ctx,
+        ) as gw,
+        StubServer(
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            ssl_context=client_ctx,
+        ) as route:
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=15.0,
+            )
+            assert status == 502
+            assert json.loads(data)["error"]["code"] == "upstream_error"
+            assert route.using_backend is False
+            assert len(be.calls) == 0
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+def test_large_body_early_refusal_on_backend_returns_backend_status(
+    use_tls: bool,
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = (
+        _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
+    payload = _large_body()
+
+    with (
+        _EarlyActionServer(
+            mode="reply",
+            status=401,
+            reason="Unauthorized",
+            body=b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
+            close_delay=0.1,
+            ssl_context=server_ctx,
+        ) as gw,
+        _EarlyActionServer(
+            mode="reply",
+            status=403,
+            reason="Forbidden",
+            body=b'{"error":{"code":"permission_denied","message":"backend denied"}}',
+            close_delay=0.1,
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            ssl_context=client_ctx,
+        ) as route:
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=15.0,
+            )
+            assert status == 403
+            assert json.loads(data)["error"]["message"] == "backend denied"
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert be.call_count == 1
+
+
+def test_large_body_healthy_200_over_tls_completes_under_backpressure(
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = _self_signed_tls_contexts(tmp_path)
+    payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    class SlowBodyServer:
+        """TLS server that reads the full 5 MB body slowly in small chunks before replying 200."""
+
+        def __init__(self) -> None:
+            self.received_len = 0
+            self.received_sha = ""
+            self._closed = threading.Event()
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._sock.bind(("127.0.0.1", 0))
+            self._sock.listen(4)
+            self._sock.settimeout(0.05)
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+
+        @property
+        def url(self) -> str:
+            return f"https://127.0.0.1:{self._sock.getsockname()[1]}"
+
+        def _serve(self) -> None:
+            while not self._closed.is_set():
+                try:
+                    raw, _ = self._sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conn = server_ctx.wrap_socket(raw, server_side=True)
+                try:
+                    conn.settimeout(10.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        part = conn.recv(4096)
+                        if not part:
+                            return
+                        buf += part
+                    head, _, rest = buf.partition(b"\r\n\r\n")
+                    content_length = 0
+                    for line in head.decode("ascii").split("\r\n")[1:]:
+                        if line.lower().startswith("content-length:"):
+                            content_length = int(line.split(":", 1)[1].strip())
+                    hasher = hashlib.sha256()
+                    hasher.update(rest)
+                    read_total = len(rest)
+                    chunks = 0
+                    while read_total < content_length:
+                        piece = conn.recv(min(16384, content_length - read_total))
+                        if not piece:
+                            break
+                        hasher.update(piece)
+                        read_total += len(piece)
+                        chunks += 1
+                        if chunks % 16 == 0:
+                            time.sleep(0.005)
+                    self.received_len = read_total
+                    self.received_sha = hasher.hexdigest()
+                    body = json.dumps(
+                        {"len": read_total, "sha256": self.received_sha}
+                    ).encode("utf-8")
+                    conn.sendall(
+                        (
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        + body
+                    )
+                finally:
+                    conn.close()
+
+        def close(self) -> None:
+            self._closed.set()
+            self._sock.close()
+            self._thread.join(timeout=2.0)
+
+        def __enter__(self) -> SlowBodyServer:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.close()
+
+    with (
+        SlowBodyServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            ssl_context=client_ctx,
+        ) as route:
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=20.0,
+            )
+            assert status == 200
+            assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
+            assert gw.received_len == len(payload)
+            assert gw.received_sha == expected_sha
+            assert route.using_backend is False
+            assert len(be.calls) == 0
+
+
+def test_large_body_stalled_upload_times_out_with_504_without_calling_backend() -> None:
+    payload = _large_body()
+    release = threading.Event()
+
+    class StalledReaderServer:
+        def __init__(self) -> None:
+            self._closed = threading.Event()
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._sock.bind(("127.0.0.1", 0))
+            self._sock.listen(4)
+            self._sock.settimeout(0.05)
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+
+        @property
+        def url(self) -> str:
+            return f"http://127.0.0.1:{self._sock.getsockname()[1]}"
+
+        def _serve(self) -> None:
+            while not self._closed.is_set():
+                try:
+                    conn, _ = self._sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(5.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    release.wait(timeout=5.0)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        def close(self) -> None:
+            release.set()
+            self._closed.set()
+            self._sock.close()
+            self._thread.join(timeout=2.0)
+
+        def __enter__(self) -> StalledReaderServer:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.close()
+
+    with (
+        StalledReaderServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=1.0,
+            read_timeout=0.2,
+        ) as route:
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=10.0,
+            )
+            assert status == 504
+            assert json.loads(data)["error"]["code"] == "upstream_timeout"
+            assert route.using_backend is False
+            assert len(be.calls) == 0
+
+
+def test_send_error_recovers_already_buffered_early_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _large_body(128 * 1024)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    def be_reply(
+        _handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
+    ) -> StubResponse:
+        return StubResponse(
+            status=200,
+            body=json.dumps(
+                {
+                    "len": len(call.body),
+                    "sha256": hashlib.sha256(call.body).hexdigest(),
+                }
+            ).encode("utf-8"),
+        )
+
+    orig_send_body = ModelRoute._send_body
+
+    def broken_pipe_on_gateway(
+        self: ModelRoute, sock: socket.socket, body: bytes
+    ) -> bytes:
+        # Force the send-exception recovery path on the gateway once its 401 is sent.
+        if sock.getpeername()[1] == gw.port:
+            assert gw.replied.wait(timeout=5.0)
+            raise BrokenPipeError("simulated broken pipe after early 401")
+        return orig_send_body(self, sock, body)
+
+    with (
+        _EarlyActionServer(
+            mode="reply",
+            status=401,
+            reason="Unauthorized",
+            body=b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
+            close_delay=0.2,
+        ) as gw,
+        StubServer(be_reply, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        monkeypatch.setattr(ModelRoute, "_send_body", broken_pipe_on_gateway)
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=10.0,
+            )
+            assert status == 200
+            assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert len(be.calls) == 1
+
+
+def test_thread_start_runtime_error_closes_bound_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound_ports: list[int] = []
+    closed_ports: list[int] = []
+    orig_bind = _RouteHTTPServer.server_bind
+    orig_close = _RouteHTTPServer.server_close
+
+    def spy_bind(self):
+        orig_bind(self)
+        bound_ports.append(int(self.server_address[1]))
+
+    def spy_close(self):
+        closed_ports.append(int(self.server_address[1]))
+        orig_close(self)
+
+    def fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(_RouteHTTPServer, "server_bind", spy_bind)
+    monkeypatch.setattr(_RouteHTTPServer, "server_close", spy_close)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        ModelRoute(
+            "https://gateway.example.test",
+            GATEWAY_KEY,
+            "https://backend.example.test/simulate/api/agent-reading-model",
+            BACKEND_TOKEN,
+        )
+
+    assert len(bound_ports) == 1
+    assert closed_ports == bound_ports
+    with pytest.raises(OSError):
+        with socket.create_connection(("127.0.0.1", bound_ports[0]), timeout=1.0):
+            pass
+
+
+def test_start_model_route_thread_start_runtime_error_falls_back_to_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    backend_url = "https://backend.example.test/simulate/api/agent-reading-model"
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", backend_url)
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", BACKEND_TOKEN)
+    monkeypatch.setenv("AGENTCC_BASE_URL", backend_url)
+    monkeypatch.setenv("AGENTCC_API_KEY", BACKEND_TOKEN)
+
+    closed_count = 0
+    orig_close = _RouteHTTPServer.server_close
+
+    def spy_close(self):
+        nonlocal closed_count
+        closed_count += 1
+        orig_close(self)
+
+    def fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(_RouteHTTPServer, "server_close", spy_close)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    caplog.set_level(
+        logging.WARNING, logger="fi.alk.harness.hosted_authoring_entrypoint"
+    )
+
+    result = entrypoint.start_model_route(
+        {
+            DIRECT_GATEWAY_URL_ENV: "https://gateway.example.test",
+            DIRECT_GATEWAY_API_KEY_ENV: GATEWAY_KEY,
+        }
+    )
+    assert result is None
+    assert closed_count == 1
+    assert os.environ["ALK_CLAUDE_GATEWAY_URL"] == backend_url
+    assert os.environ["ALK_CLAUDE_GATEWAY_API_KEY"] == BACKEND_TOKEN
+    assert os.environ["AGENTCC_BASE_URL"] == backend_url
+    assert os.environ["AGENTCC_API_KEY"] == BACKEND_TOKEN
+    assert "RuntimeError" in caplog.text
+    assert GATEWAY_KEY not in caplog.text
+    assert BACKEND_TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_backend_url",
+    [
+        "http://a..b:8080/simulate/api/agent-reading-model",
+        "http://bad host:8080/simulate/api/agent-reading-model",
+        f"http://{'a' * 64}.example:8080/simulate/api/agent-reading-model",
+    ],
+)
+def test_unconnectable_malformed_backend_host_returns_502_json(
+    bad_backend_url: str,
+) -> None:
+    with StubServer(lambda _h, _c, _i: _error_response(401, "invalid_api_key")) as gw:
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            bad_backend_url,
+            BACKEND_TOKEN,
+        ) as route:
+            status, headers, data, _ = _request(route.base_url, token=route.local_token)
+            assert status == 502
+            assert headers.get("content-type") == "application/json"
+            payload = json.loads(data)
+            assert payload["error"]["code"] == "upstream_connect_error"
+            assert route.using_backend is False
+            assert GATEWAY_KEY.encode() not in data
+            assert BACKEND_TOKEN.encode() not in data

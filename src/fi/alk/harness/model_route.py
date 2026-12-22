@@ -4,11 +4,16 @@ if its key is refused."""
 from __future__ import annotations
 
 import http.client
+import io
 import json
+import math
 import re
 import secrets
+import select
+import socket
 import ssl
 import threading
+import time
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +29,8 @@ CONNECT_TIMEOUT_SECONDS = 10.0
 READ_TIMEOUT_SECONDS = 600.0
 
 _STREAM_PIECE_BYTES = 65536
+_SEND_SLICE_BYTES = 65536
+_EARLY_REPLY_PROBE_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_BODY_BYTES = 1024 * 1024
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
@@ -358,6 +365,106 @@ def _read_error_body(answer: http.client.HTTPResponse) -> tuple[bytes, bool]:
     return raw, False
 
 
+class _PrefixedSocketIO(io.RawIOBase):
+    """Prepend already-decrypted bytes before an unbuffered socket stream."""
+
+    def __init__(self, prefix: bytes, raw: Any) -> None:
+        self._prefix = prefix
+        self._raw = raw
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        view = memoryview(b).cast("B")
+        if self._prefix:
+            n = min(len(view), len(self._prefix))
+            view[:n] = self._prefix[:n]
+            self._prefix = self._prefix[n:]
+            return n
+        result = self._raw.readinto(view)
+        return 0 if result is None else result
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _PrefixedSocket:
+    """Temporarily wrap a connection socket so HTTPConnection.getresponse sees prefixed bytes."""
+
+    def __init__(self, sock: socket.socket, prefix: bytes) -> None:
+        self._sock = sock
+        self._prefix = prefix
+        self.created_fps: list[io.BufferedReader] = []
+
+    def makefile(self, mode: str = "rb", buffering: int = -1) -> Any:
+        if "r" in mode and "b" in mode and self._prefix:
+            prefix = self._prefix
+            self._prefix = b""
+            raw = self._sock.makefile("rb", buffering=0)
+            fp = io.BufferedReader(_PrefixedSocketIO(prefix, raw))
+            self.created_fps.append(fp)
+            return fp
+        return self._sock.makefile(mode, buffering)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def _socket_ready(
+    sock: socket.socket,
+    *,
+    read: bool = False,
+    write: bool = False,
+    timeout: float = 0.0,
+) -> tuple[bool, bool]:
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        mask = (select.POLLIN if read else 0) | (select.POLLOUT if write else 0)
+        poller.register(sock, mask)
+        timeout_ms = 0 if timeout <= 0 else math.ceil(timeout * 1000)
+        events = poller.poll(timeout_ms)
+        if not events:
+            return False, False
+        revents = events[0][1]
+        error_mask = select.POLLHUP | select.POLLERR | select.POLLNVAL
+        return (
+            read and bool(revents & (select.POLLIN | error_mask)),
+            write and bool(revents & (select.POLLOUT | error_mask)),
+        )
+    rlist, wlist, _ = select.select(
+        [sock] if read else [],
+        [sock] if write else [],
+        [],
+        max(0.0, timeout),
+    )
+    return bool(rlist), bool(wlist)
+
+
+def _probe_early_reply(sock: socket.socket) -> tuple[bool, bytes]:
+    """Check a non-blocking socket for an early upstream reply without tripping on TLS tickets."""
+    if isinstance(sock, ssl.SSLSocket):
+        if sock.pending() == 0 and not _socket_ready(sock, read=True)[0]:
+            return False, b""
+        try:
+            chunk = sock.recv(1)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            # TLS 1.3 servers send post-handshake tickets after connect; consume and keep writing.
+            return False, b""
+        return True, chunk
+
+    if not _socket_ready(sock, read=True)[0]:
+        return False, b""
+    try:
+        sock.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return False, b""
+    return True, b""
+
+
 class _RouteHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
     daemon_threads = True
@@ -418,7 +525,11 @@ class ModelRoute:
             name="alk-model-route",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._server.server_close()
+            raise
 
     def _build_secret_forms(self) -> tuple[str, ...]:
         raw = {
@@ -468,6 +579,7 @@ class ModelRoute:
         return cleaned
 
     def _open_upstream(self, target: _RouteTarget) -> http.client.HTTPConnection:
+        # connect_timeout bounds each socket/TLS connect step, not total DNS or multi-address time.
         if target.scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 target.host,
@@ -492,6 +604,76 @@ class ModelRoute:
             conn.sock.settimeout(self._read_timeout)
         return conn
 
+    def _send_body(self, sock: socket.socket, body: bytes) -> bytes:
+        view = memoryview(body)
+        offset = 0
+        total = len(view)
+        deadline = time.monotonic() + self._read_timeout
+        sock.settimeout(0.0)
+        try:
+            while offset < total:
+                stop, prefix = _probe_early_reply(sock)
+                if stop:
+                    return prefix
+                chunk = view[offset : offset + _SEND_SLICE_BYTES]
+                try:
+                    written = sock.send(chunk)
+                except ssl.SSLWantReadError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("timed out writing request body") from None
+                    can_read, _ = _socket_ready(sock, read=True, timeout=remaining)
+                    if not can_read:
+                        raise TimeoutError("timed out writing request body") from None
+                    continue
+                except (BlockingIOError, ssl.SSLWantWriteError):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("timed out writing request body") from None
+                    can_read, can_write = _socket_ready(
+                        sock, read=True, write=True, timeout=remaining
+                    )
+                    if not can_read and not can_write:
+                        raise TimeoutError("timed out writing request body") from None
+                    continue
+                if written <= 0:
+                    raise ConnectionResetError(
+                        "upstream closed connection while sending request body"
+                    )
+                offset += written
+                deadline = time.monotonic() + self._read_timeout
+        finally:
+            try:
+                sock.settimeout(self._read_timeout)
+            except OSError:
+                pass
+        return b""
+
+    def _get_response(
+        self,
+        conn: http.client.HTTPConnection,
+        sock: socket.socket | None,
+        early_prefix: bytes,
+    ) -> http.client.HTTPResponse:
+        if early_prefix and sock is not None:
+            wrapper = _PrefixedSocket(sock, early_prefix)
+            conn.sock = wrapper  # type: ignore[assignment]
+            got_response = False
+            try:
+                response = conn.getresponse()
+                got_response = True
+                return response
+            finally:
+                if conn.sock is wrapper:
+                    conn.sock = sock
+                if not got_response:
+                    for fp in wrapper.created_fps:
+                        try:
+                            fp.close()
+                        except OSError:
+                            pass
+        return conn.getresponse()
+
     def _send_on_connection(
         self,
         conn: http.client.HTTPConnection,
@@ -511,8 +693,43 @@ class ModelRoute:
         conn.putheader("Accept-Encoding", "identity")
         if has_body:
             conn.putheader("Content-Length", str(len(body)))
-        conn.endheaders(body if body else None)
-        return conn.getresponse()
+        conn.endheaders()
+
+        early_prefix = b""
+        sock = conn.sock
+        if body:
+            try:
+                if sock is not None:
+                    early_prefix = self._send_body(sock, body)
+                else:
+                    conn.send(body)
+            except (OSError, ssl.SSLError, http.client.HTTPException) as send_exc:
+                if isinstance(send_exc, TimeoutError):
+                    raise
+                # Upstream may have written an early refusal and closed before draining the body;
+                # bound the recovery read so a dead half-open socket cannot stall for read_timeout.
+                probe_timeout = min(
+                    self._connect_timeout, _EARLY_REPLY_PROBE_TIMEOUT_SECONDS
+                )
+                if sock is not None:
+                    try:
+                        sock.settimeout(probe_timeout)
+                    except OSError:
+                        pass
+                try:
+                    response = conn.getresponse()
+                except (OSError, ssl.SSLError, http.client.HTTPException):
+                    raise send_exc from None
+                if sock is not None:
+                    try:
+                        if sock.fileno() != -1:
+                            sock.settimeout(self._read_timeout)
+                    except OSError:
+                        pass
+                return response
+
+        # Client disconnect while waiting for first bytes is noticed on write; key spend cap bounds it.
+        return self._get_response(conn, sock, early_prefix)
 
     def close(self) -> None:
         with self._lock:
@@ -735,7 +952,12 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
             try:
                 try:
                     conn = route._open_upstream(route._backend)
-                except (OSError, ssl.SSLError) as exc:
+                except (
+                    OSError,
+                    ssl.SSLError,
+                    ValueError,
+                    http.client.HTTPException,
+                ) as exc:
                     self._send_json(
                         502,
                         {

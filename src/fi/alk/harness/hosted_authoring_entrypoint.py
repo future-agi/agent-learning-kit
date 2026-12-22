@@ -328,7 +328,7 @@ def start_model_route(gateway_values: Mapping[str, str]) -> ModelRoute | None:
             backend_base_url=backend_url,
             backend_api_key=backend_key,
         )
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         logger.warning(
             "could not start direct model route (%s); continuing on backend route",
             type(exc).__name__,
