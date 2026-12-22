@@ -687,6 +687,8 @@ def summarise(results: list[Result]) -> str:
                 lines.append(
                     f"  grading error ({item.kind}): {item.claim}\n         {item.why}"
                 )
+            for problem in result.problems:
+                lines.append(f"  {problem}")
             for crash in result.crashes:
                 lines.append(f"  the world crashed: {crash}")
     return "\n".join(lines)
@@ -716,6 +718,7 @@ def as_json(results: list[Result]) -> str:
                 ],
                 "state_failures": result.state_failures,
                 "crashes": result.crashes,
+                **({"problems": result.problems} if result.problems else {}),
                 "conduct": [
                     {
                         "claim": item.claim,

@@ -223,6 +223,10 @@ class LocalAgent:
         return self._stage.spent_usd
 
 
+class UnsupportedInterfaceError(RuntimeError):
+    """Raised when an agent's declared interface is not supported by this execution lane."""
+
+
 class RepositoryChatTarget:
     """The submitted chat runtime, reached over its existing turn ingress.
 
@@ -273,9 +277,10 @@ class RepositoryChatTarget:
         if interface.local_auth:
             raise ValueError("runtime_local_auth_requires_native_process")
         if interface.kind not in {"http", "websocket"}:
-            raise RuntimeError(
-                f"submitted chat interface {interface.kind!r} is not wired for hosted repository "
-                "execution yet; supported now: HTTP and WebSocket"
+            raise UnsupportedInterfaceError(
+                f"submitted chat interface {interface.kind!r} is not supported by this repository "
+                "execution lane yet; supported here: HTTP and WebSocket "
+                "(use `auto` to run callable or command agents on the certified local lane)"
             )
         if interface.port is None:
             raise RuntimeError("submitted HTTP chat interface has no container port")
