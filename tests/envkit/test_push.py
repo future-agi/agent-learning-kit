@@ -1880,9 +1880,15 @@ def test_push_with_base_materializes_tasks_only_fork_before_certifying_and_packi
     fork_toml = fork_toml.replace("train = 1\ntest = 0", "train = 2\ntest = 1")
     (fork_dir / "alk-env.toml").write_text(fork_toml, encoding="utf-8")
 
+    fork_manifest = load_manifest(fork_dir)
+    fork_digest = build_lock(select_files(fork_dir, fork_manifest), fork_manifest).digest
+
     with _FakeHubServer() as hub_server:
         monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
-        res = envkit_hub.push_package(fork_dir, base=base_dir, yes=True)
+        with pytest.raises(envkit_hub.HubError) as exc_trust:
+            envkit_hub.push_package(fork_dir, base=base_dir, yes=True)
+        assert exc_trust.value.code == "trust_required"
+        res = envkit_hub.push_package(fork_dir, base=base_dir, yes=True, trust=fork_digest)
         _, uploaded_bytes = hub_server.uploaded_files["file"]
 
     assert res.status == "certified"
