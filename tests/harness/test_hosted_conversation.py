@@ -1318,6 +1318,220 @@ def test_inherited_scenario_count_carries_seal_failure_to_builder(tmp_path, monk
     assert "six missing approved source cases" in handled[0]
 
 
+def test_idle_design_that_fails_to_seal_stops_instead_of_looping_finish_design(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.design.hosted import OUTPUT
+    from fi.alk.harness.design.tools import FINISHED_MARKER, RESULT
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeClient:
+        command_watermark = 1
+        turn_context: dict[str, Any] = {}
+
+        async def emit(self, kind: str, **kwargs: Any):
+            emitted.append((kind, kwargs))
+
+        async def checkpoint(self, _workspace: Path):
+            return {"digest": "sha256:" + "0" * 64, "size": 0}
+
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"metadata": {"design": {"name": "returns", "attempt_id": "att-1"}}}
+    runtime.client = FakeClient()
+    runtime.conversation = SimpleNamespace(stage_name="builder")
+    runtime._asking = False
+    runtime._last_progress = ("suite", 0)
+    runtime._idle_turns = 3
+    runtime._checkpoint_lock = asyncio.Lock()
+    runtime._last_tool_checkpoint_at = None
+    runtime._tool_checkpoint_debounce_seconds = 0.0
+    runtime._endings = {}
+    runtime._pending_endings = {}
+    runtime._loose_ending_paths = set()
+    runtime._control_only = lambda: False
+    runtime._record_provider_session = lambda: False
+    runtime._record_turn_spend = lambda: None
+    runtime._consolidate_ending_shards = lambda: None
+
+    calls = 0
+
+    class FailingTools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            nonlocal calls
+            calls += 1
+            return {
+                "content": [
+                    {
+                        "text": "Not finished; nothing was sealed. design_check_files_invalid: drifted"
+                    }
+                ],
+                "is_error": True,
+            }
+
+    runtime.design_tools = FailingTools()
+    monkeypatch.setattr(
+        "fi.alk.harness.design.workspace.load_design",
+        lambda _workspace: SimpleNamespace(stage="suite"),
+    )
+
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert calls == 1
+    assert runtime.design_tools.done is True
+    result = json.loads((tmp_path / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["attempt_id"] == "att-1"
+    assert result["failure"]["code"] == "design_stalled"
+    assert (tmp_path / FINISHED_MARKER).is_file()
+    assert any(
+        kind == "assistant_message" and kw["payload"].get("error") == "design_stalled"
+        for kind, kw in emitted
+    )
+
+    # Subsequent ticks must NOT re-invoke finish_design in an infinite loop.
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert calls == 1
+
+
+def test_design_http_402_spend_limit_stops_immediately_without_retrying(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.design.hosted import OUTPUT
+    from fi.alk.harness.design.tools import FINISHED_MARKER, RESULT
+    from fi.alk.harness.hosted_chat_entrypoint import _is_spend_limit_error
+
+    assert _is_spend_limit_error(402, "anything") is True
+    assert (
+        _is_spend_limit_error(
+            None,
+            "the model call failed: API Error: 402 this run has used its model spend",
+        )
+        is True
+    )
+    assert _is_spend_limit_error(None, "the model call failed (402): limit") is True
+    assert _is_spend_limit_error(402, "third-party billing 402", from_model_call=False) is False
+    assert (
+        _is_spend_limit_error(
+            402, "this run has used its model spend", from_model_call=False
+        )
+        is True
+    )
+    assert _is_spend_limit_error(None, "order APP-BL-402 failed") is False
+    assert _is_spend_limit_error(500, "internal server error") is False
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeClient:
+        command_watermark = 1
+        turn_context: dict[str, Any] = {}
+
+        async def emit(self, kind: str, **kwargs: Any):
+            emitted.append((kind, kwargs))
+
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"metadata": {"design": {"name": "returns", "attempt_id": "att-402"}}}
+    runtime.client = FakeClient()
+    runtime.conversation = SimpleNamespace(stage_name="builder")
+    runtime._asking = False
+    runtime._failed_turns = 0
+    runtime._partial_turns = 0
+    runtime._retry_at = 0.0
+    runtime._last_failure_error = ""
+    runtime._last_progress = ("suite", 1)
+    runtime._idle_turns = 0
+    runtime._turn_acknowledged_through = 1
+    runtime._end_turn = lambda message_id, outcome, **detail: {
+        "command_message_id": message_id,
+        "outcome": outcome,
+        **detail,
+    }
+    runtime._journal_unsuccessful = lambda _j, _m: None
+
+    async def noop_checkpoint():
+        return {}
+
+    runtime._checkpoint = noop_checkpoint
+
+    class StubTools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            raise AssertionError("finish_design must not run after HTTP 402 spend cap")
+
+    runtime.design_tools = StubTools()
+    asyncio.run(
+        runtime._fail_turn(
+            {},
+            "m-1",
+            "a-1",
+            "inv-1",
+            "I couldn't complete that turn: API Error: 402 this run has used its model spend",
+            "spend_limit_exceeded",
+        )
+    )
+    assert runtime.design_tools.done is True
+    result = json.loads((tmp_path / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["attempt_id"] == "att-402"
+    assert result["failure"]["code"] == "spend_limit_exceeded"
+    assert (tmp_path / FINISHED_MARKER).is_file()
+    assert asyncio.run(runtime._carry_on_designing()) is False
+
+
+def test_design_repeated_failed_turns_respects_backoff_and_stops_at_limit(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from fi.alk.harness.design.hosted import OUTPUT
+    from fi.alk.harness.design.tools import RESULT
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"metadata": {"design": {"name": "returns", "attempt_id": "att-fail"}}}
+    runtime.client = SimpleNamespace(command_watermark=1)
+    runtime._asking = False
+    runtime._failed_turns = 1
+    runtime._partial_turns = 0
+    runtime._retry_at = time.monotonic() + 60.0
+    runtime._last_failure_error = "stage_failed"
+    runtime._last_progress = ("suite", 0)
+    runtime._idle_turns = 0
+
+    class StubTools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            raise AssertionError("must not call finish_design during backoff or after limit")
+
+    runtime.design_tools = StubTools()
+    monkeypatch.setattr(
+        "fi.alk.harness.design.workspace.load_design",
+        lambda _workspace: SimpleNamespace(stage="suite"),
+    )
+
+    # During backoff window, do nothing and do not fail yet.
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert not (tmp_path / OUTPUT / RESULT).exists()
+
+    # Once failed turns exceed backoff budget, stop design cleanly.
+    runtime._failed_turns = len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    runtime._retry_at = 0.0
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert runtime.design_tools.done is True
+    result = json.loads((tmp_path / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["failure"]["code"] == "model_unavailable"
+
+
 def test_open_for_building_passes_subfolder(tmp_path, monkeypatch):
     policy_path = tmp_path / "policy.yaml"
     policy_path.write_text(

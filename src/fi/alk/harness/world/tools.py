@@ -4192,6 +4192,11 @@ def world_tools(
         ]
         catalogue.sub_goals.append(sub_goal)
         save_catalogue(catalogue, destination)
+        # Keep any scenario folders already on disk (e.g. template customization) in step
+        # with the updated sub-goal check so sealing never sees stale checks/*.py drift.
+        from ..folder import refresh_check
+
+        refresh_check(destination, sub_goal)
         if sub_goal.covers_rules:
             for rid in sub_goal.covers_rules:
                 untestable_rules.pop(rid, None)

@@ -386,8 +386,12 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
             continue
         (root / "checks" / f"{name}.py").write_text(check_file(sub_goal), encoding="utf-8")
 
-    # Drop checks for sub-goals a rewrite removed.
-    wanted = {f"{name}.py" for name in scenario.sub_goals}
+    # Drop checks for sub-goals a rewrite removed or turned judged.
+    wanted = {
+        f"{name}.py"
+        for name in scenario.sub_goals
+        if (sub_goal := catalogue.named(name)) is not None and sub_goal.deterministic()
+    }
     for stale in (root / "checks").glob("*.py"):
         if stale.name not in wanted:
             stale.unlink()
