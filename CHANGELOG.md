@@ -4,6 +4,11 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Preserve `python -m <module>` start commands during upload scan (`fi.alk.harness.scan_entry`,
+  `fi.alk.harness.bundle_author_v2`, `fi.alk.harness.job`): `start_file()` now resolves in-repo
+  `python -m <pkg.module>` targets (sharing `_python_flag_cursor`) when `Dockerfile` `CMD` or `Procfile`
+  launches a packaged module, keeping the runnable server entry instead of falling back to another file.
+
 - Connect-only chat endpoints are read as chat agents (`fi.alk.harness.understand`, `fi.alk.harness.tools`):
   a provider-source connect-only job on the `http` or `chat_endpoint` connector now saves its contract with
   modality `chat` whatever modality the reading submits, so a build no longer authors voice scenarios for it.

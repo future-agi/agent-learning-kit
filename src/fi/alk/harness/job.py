@@ -945,9 +945,10 @@ class HarnessJob(BaseModel):
             instructions.append(
                 f"The person picked {self.source.entry} (a path from the source's root) as the "
                 "file that starts this agent. Read it first. The runtime you record must start "
-                "this file, with the launcher its project uses (node, tsx, bun, python, uv or the "
-                "like), even where a Dockerfile, a package.json script or another file name "
-                "suggests a different one."
+                "this file cleanly (using `python -m <package.module>` from the folder above "
+                "the package when its package-relative imports only work as a module), with the "
+                "launcher its project uses (node, tsx, bun, python, uv or the like), even where "
+                "a Dockerfile, a package.json script or another file name suggests a different one."
             )
         names = self.available_target_environment_names()
         target_model = self.agent.config.get("target_model")
