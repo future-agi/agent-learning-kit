@@ -596,7 +596,12 @@ async def _environment(args: argparse.Namespace) -> int:
 
             try:
                 digest = reseal_scenarios(destination)
-            except (BundleAuthorError, BundleError, BundleV2Error) as failed:
+            except (
+                BundleAuthorError,
+                BundleError,
+                BundleV2Error,
+                ReleaseError,
+            ) as failed:
                 print(f"Environment reseal failed: {failed}", file=sys.stderr)
                 return 1
             if digest is None:
