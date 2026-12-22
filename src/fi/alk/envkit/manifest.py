@@ -463,7 +463,10 @@ class EnvPackageManifest(_StrictModel):
     @field_validator("title")
     @classmethod
     def _validate_title(cls, value: str) -> str:
-        return _validate_non_blank(value, field_name="title")
+        validated = _validate_non_blank(value, field_name="title")
+        if "<" in validated or ">" in validated:
+            raise ValueError("title must be plain text and must not contain '<' or '>'")
+        return validated
 
     @field_validator("summary")
     @classmethod

@@ -1207,6 +1207,10 @@ def validate_preview(
         title = raw_card["title"]
         if not isinstance(title, str):
             raise PreviewValidationError(f"tasks[{index}].title must be a string")
+        if "<" in title or ">" in title:
+            raise PreviewValidationError(
+                f"tasks[{index}].title must be plain text and must not contain '<' or '>'"
+            )
         split_value = raw_card["split"]
         if split_value != TRAIN:
             raise PreviewValidationError(

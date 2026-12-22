@@ -1173,6 +1173,27 @@ class _ChildSession:
         self.reference.solve(task, call_tool)
         return _ok()
 
+    def _lingering_namespace_pids(self) -> list[int]:
+        if not self.pid_namespace_entered:
+            return []
+        while True:
+            try:
+                reaped_pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if reaped_pid <= 0:
+                break
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return []
+        current_pid = os.getpid()
+        return sorted(
+            int(entry)
+            for entry in entries
+            if entry.isdigit() and int(entry) != current_pid
+        )
+
     def _handle_close(self) -> dict[str, Any]:
         self._close_persona()
         if self.world is not None:
@@ -1181,8 +1202,11 @@ class _ChildSession:
             except _UNTRUSTED_ERRORS:
                 pass
             self.world = None
+        lingering_pids = self._lingering_namespace_pids()
         self._cleanup_files()
         self.closed = True
+        if lingering_pids:
+            return _ok(lingering_pids=lingering_pids)
         return _ok()
 
     def dispatch(self, msg: dict[str, Any]) -> dict[str, Any] | None:

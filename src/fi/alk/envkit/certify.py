@@ -1443,6 +1443,9 @@ def _run_python_wheel_checks_c2_c3(
     except (IsolationError, PackageHostError) as exc:
         return _infra_error("isolation_unavailable", str(exc))
 
+    nop_lingering = host.lingering_processes_detected
+    ref_lingering = False
+
     nop_passed_list: list[bool | None] = []
     for idx, outcome in enumerate(nop_outcomes):
         if outcome is None:
@@ -1476,6 +1479,8 @@ def _run_python_wheel_checks_c2_c3(
                     if reference is None or not reference.is_alive:
                         if reference is not None:
                             reference.close()
+                            if reference.lingering_processes_detected:
+                                ref_lingering = True
                         reference = ReferenceChild(
                             mode=host.isolation_mode,
                             payload=host.payload,
@@ -1517,6 +1522,8 @@ def _run_python_wheel_checks_c2_c3(
                         ref_error = str(exc)
                         if not reference.is_alive:
                             reference.close()
+                            if reference.lingering_processes_detected:
+                                ref_lingering = True
                             reference = None
 
                     if world.is_alive:
@@ -1545,12 +1552,16 @@ def _run_python_wheel_checks_c2_c3(
                         world = None
                     if reference is not None and not reference.is_alive:
                         reference.close()
+                        if reference.lingering_processes_detected:
+                            ref_lingering = True
                         reference = None
                 except PackageHostError as exc:
                     return _infra_error("isolation_unavailable", str(exc))
         finally:
             if reference is not None:
                 reference.close()
+                if reference.lingering_processes_detected:
+                    ref_lingering = True
             if world is not None:
                 world.close()
 
@@ -1622,7 +1633,14 @@ def _run_python_wheel_checks_c2_c3(
     flaky = [item for item in outcomes if item.verdict == "flaky"]
     unavailable = [item for item in outcomes if item.verdict == "unavailable"]
 
-    if vacuous:
+    if nop_lingering:
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.FAILED,
+            "lingering_process",
+            "Isolated child left lingering descendant process(es) or timed out on close during nop check",
+        )
+    elif vacuous:
         sample_ids = ", ".join(item.task.id for item in vacuous[:5])
         c3 = CheckResult(
             CheckId.C3,
@@ -1648,7 +1666,18 @@ def _run_python_wheel_checks_c2_c3(
             f"{total_checked} of {total_checked} tasks failed nop as expected",
         )
 
-    if ref_failed:
+    if host.lingering_processes_detected or ref_lingering:
+        lingering_sources = list(host.lingering_roles)
+        if ref_lingering and "reference" not in lingering_sources:
+            lingering_sources.append("reference")
+        roles_label = ", ".join(lingering_sources) or "child"
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.FAILED,
+            "lingering_process",
+            f"Isolated {roles_label} process left lingering descendant process(es) or timed out on close",
+        )
+    elif ref_failed:
         first_fail = ref_failed[0]
         c2 = CheckResult(
             CheckId.C2,
@@ -2510,6 +2539,20 @@ def _certify_python_wheel(
                 checks=[c1],
             )
 
+        if host.lingering_processes_detected:
+            detail = (
+                f"Isolated {', '.join(host.lingering_roles)} process left lingering "
+                "descendant process(es) or timed out on close"
+            )
+            c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "lingering_process", detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                "lingering_process",
+                detail,
+                checks=[c1],
+            )
+
         c1 = CheckResult(
             CheckId.C1,
             CheckStatus.PASSED,
@@ -2606,6 +2649,20 @@ def _certify_python_wheel(
                 "isolation_unavailable",
                 str(exc),
                 checks=[c1],
+            )
+
+        if host.lingering_processes_detected:
+            detail = (
+                f"Isolated {', '.join(host.lingering_roles)} process left lingering "
+                "descendant process(es) or timed out on close"
+            )
+            c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "lingering_process", detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                "lingering_process",
+                detail,
+                checks=[c1, c7],
             )
 
         c7 = (
@@ -2814,7 +2871,15 @@ def _certify_python_wheel(
                 and sealed_first.public_suite_archive_sha256
                 == sealed_second.public_suite_archive_sha256
             )
-            if world_nondet_task is not None:
+            if host.lingering_processes_detected:
+                c6 = CheckResult(
+                    CheckId.C6,
+                    CheckStatus.FAILED,
+                    "lingering_process",
+                    f"Isolated {', '.join(host.lingering_roles)} process left lingering "
+                    "descendant process(es) or timed out on close",
+                )
+            elif world_nondet_task is not None:
                 c6 = CheckResult(
                     CheckId.C6,
                     CheckStatus.FAILED,

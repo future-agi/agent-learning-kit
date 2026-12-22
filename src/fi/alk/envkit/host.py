@@ -772,6 +772,8 @@ class _ManagedChild:
         self._namespace_init_pid: int | None = None
         self._init_reply: dict[str, Any] = {}
         self._ready_received: bool = False
+        self._lingering_pids: tuple[int, ...] = ()
+        self._close_timed_out: bool = False
 
         raw_child = handler_host._Child(
             mode.value,
@@ -824,6 +826,18 @@ class _ManagedChild:
     @property
     def process(self) -> subprocess.Popen[bytes] | None:
         return self._process
+
+    @property
+    def lingering_pids(self) -> tuple[int, ...]:
+        return self._lingering_pids
+
+    @property
+    def close_timed_out(self) -> bool:
+        return self._close_timed_out
+
+    @property
+    def lingering_processes_detected(self) -> bool:
+        return bool(self._lingering_pids) or self._close_timed_out
 
     def _require_alive(self) -> handler_host._Child:
         if self._child is None or self._child.process.poll() is not None:
@@ -993,10 +1007,13 @@ class _ManagedChild:
             return
         try:
             graceful_timed_out = False
+            close_reply: dict[str, Any] | None = None
             if self._ready_received and child.process.poll() is None:
                 try:
                     child.send({"op": "close"})
-                    child.receive(time.monotonic() + _GRACEFUL_CLOSE_TIMEOUT_SECONDS)
+                    close_reply = child.receive(
+                        time.monotonic() + _GRACEFUL_CLOSE_TIMEOUT_SECONDS
+                    )
                 except handler_host.HandlerTimeout:
                     graceful_timed_out = True
                 except (handler_host.HandlerHostError, OSError):
@@ -1005,7 +1022,19 @@ class _ManagedChild:
                     try:
                         child.process.wait(timeout=_GRACEFUL_CLOSE_TIMEOUT_SECONDS)
                     except subprocess.TimeoutExpired:
-                        pass
+                        graceful_timed_out = True
+            if graceful_timed_out:
+                self._close_timed_out = True
+            if isinstance(close_reply, dict):
+                raw_lingering = close_reply.get("lingering_pids")
+                if isinstance(raw_lingering, list):
+                    valid_pids = tuple(
+                        pid
+                        for pid in raw_lingering
+                        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                    )
+                    if valid_pids:
+                        self._lingering_pids = valid_pids
             if child.process.poll() is None:
                 # Signal the outer supervisor with SIGTERM first so it kills PID 1
                 # and waits until the entire PID namespace is reaped.
@@ -1484,6 +1513,7 @@ class PackageHost:
         self._last_reference_init_pid: int | None = None
         self._last_world_closed_at: float | None = None
         self._last_verifier_started_at: float | None = None
+        self._lingering_roles: list[str] = []
 
     @classmethod
     def from_directory(
@@ -1571,19 +1601,37 @@ class PackageHost:
     def last_verifier_started_at(self) -> float | None:
         return self._last_verifier_started_at
 
+    @property
+    def lingering_processes_detected(self) -> bool:
+        return bool(self._lingering_roles)
+
+    @property
+    def lingering_roles(self) -> tuple[str, ...]:
+        return tuple(self._lingering_roles)
+
     def _current_isolation_mode(self) -> IsolationMode:
         return resolve_isolation_mode(hosted=self._hosted, environ=self._environ)
 
+    def _record_lingering(self, child: _ManagedChild) -> None:
+        if (
+            child.lingering_processes_detected
+            and child.role.value not in self._lingering_roles
+        ):
+            self._lingering_roles.append(child.role.value)
+
     def _on_world_closed(self, child: _ManagedChild) -> None:
         self._last_world_closed_at = child.closed_at
+        self._record_lingering(child)
         if self._world_child is child:
             self._world_child = None
 
     def _on_verifier_closed(self, child: _ManagedChild) -> None:
+        self._record_lingering(child)
         if self._verifier_child is child:
             self._verifier_child = None
 
     def _on_reference_closed(self, child: _ManagedChild) -> None:
+        self._record_lingering(child)
         if self._reference_child is child:
             self._reference_child = None
 
