@@ -338,3 +338,43 @@ def test_single_package_node_dot_falls_back_to_index_js_when_main_missing(
     # already resolves and must not be flagged missing or force a tsc build.
     assert len(process.build_commands) == 2
     assert process.workspace_required_files == ()
+
+
+@pytest.mark.parametrize(
+    ("start_script", "build_script"),
+    [
+        ("node node_modules/tsx/dist/cli.mjs src/index.ts", "esbuild src/index.ts"),
+        ("node ./node_modules/.bin/tsx src/index.ts", "tsc"),
+    ],
+)
+def test_single_package_node_modules_entrypoint_keeps_dev_behaviour(
+    tmp_path: Path, start_script: str, build_script: str
+) -> None:
+    (tmp_path / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    _write_json(
+        tmp_path / "package.json",
+        {
+            "name": "node-modules-runner-agent",
+            "version": "1.0.0",
+            "scripts": {
+                "build": build_script,
+                "start": start_script,
+            },
+            "devDependencies": {"typescript": "^5.6.0", "tsx": "^4.0.0"},
+        },
+    )
+    _write_json(
+        tmp_path / "tsconfig.json",
+        {"compilerOptions": {"outDir": "dist", "rootDir": "src"}},
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text(
+        "export const ok = true;\n", encoding="utf-8"
+    )
+
+    process = _plan(tmp_path, ["npm", "start"])
+
+    # node_modules paths are populated during dependency install, not workspace build:
+    # never refuse with runtime_node_workspace_unbuilt or force an extra tsc compile.
+    assert len(process.build_commands) == 2
+    assert process.workspace_required_files == ()

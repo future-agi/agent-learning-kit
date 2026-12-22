@@ -3549,6 +3549,8 @@ def _node_missing_startup_targets(
         target = Path(os.path.normpath(member_resolved / value))
         if not target.is_relative_to(member_resolved):
             continue
+        if "node_modules" in target.relative_to(member_resolved).parts:
+            continue
         if not _node_resolve(target):
             probe_target = target
             if target.is_dir():
