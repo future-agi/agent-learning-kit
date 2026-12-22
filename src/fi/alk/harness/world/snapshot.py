@@ -513,7 +513,11 @@ def world_state_digest(world, *, source_only: bool = False) -> str:
     harness's own tables (`source_state`), both for asking whether something changed the world and for reset checks
     after restarting an agent that writes harness trace rows on startup."""
 
-    state = world.read_only().state()
+    reader = world.read_only()
+    # The rows the database holds, where the world has them apart from the shapes scenario code reads: a carried
+    # collection keyed by id would otherwise be fingerprinted by its keys alone.
+    rows_of = getattr(reader, "_table_state", None)
+    state = rows_of() if rows_of is not None else reader.state()
     if source_only:
         state = source_state(state)
     canonical = {
