@@ -2149,3 +2149,359 @@ def test_node_plan_yarn_berry_refuses_native_addons_and_respects_optional_meta_a
             needs_secrets=False,
         )
     assert "sqlite3" in str(exc.value)
+
+
+def test_working_npm_aliases_and_yarn_resolutions_are_not_refused(tmp_path):
+    """Working aliases to safe packages must be checked by resolved target, not alias name."""
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+    from fi.alk.harness.node_native_addons import detect_node_native_addons
+
+    # 1. Yarn 1 aliases: bcrypt -> bcryptjs, bcrypt -> @node-rs/bcrypt, canvas -> @napi-rs/canvas, node-sass -> sass
+    y1 = tmp_path / "yarn1_safe_aliases"
+    y1.mkdir()
+    (y1 / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y1 / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "y1-aliases",
+                "dependencies": {
+                    "bcrypt": "npm:bcryptjs@2.4.3",
+                    "hasher": "npm:@node-rs/bcrypt@1.10.7",
+                    "canvas": "npm:@napi-rs/canvas@0.1.65",
+                    "node-sass": "npm:sass@1.77.8",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y1 / "yarn.lock").write_text(
+        '"bcrypt@npm:bcryptjs@2.4.3":\n  version "2.4.3"\n\n'
+        '"hasher@npm:@node-rs/bcrypt@1.10.7":\n  version "1.10.7"\n\n'
+        '"canvas@npm:@napi-rs/canvas@0.1.65":\n  version "0.1.65"\n\n'
+        '"node-sass@npm:sass@1.77.8":\n  version "1.77.8"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        y1,
+        name="agent",
+        root=y1,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 2. Yarn 4 alias + resolutions override ("bcrypt": "npm:bcryptjs@2.4.3")
+    y4 = tmp_path / "yarn4_resolutions_safe"
+    y4.mkdir()
+    (y4 / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y4 / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "y4-resolutions",
+                "packageManager": "yarn@4.5.3",
+                "dependencies": {
+                    "bcrypt": "^5.1.1",
+                    "canvas": "npm:@napi-rs/canvas@0.1.65",
+                    "node-sass": "npm:sass@1.77.8",
+                },
+                "resolutions": {"bcrypt": "npm:bcryptjs@2.4.3"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4 / "yarn.lock").write_text(
+        '__metadata:\n  version: 8\n\n'
+        '"bcrypt@npm:^5.1.1":\n'
+        '  version: 2.4.3\n'
+        '  resolution: "bcryptjs@npm:2.4.3"\n\n'
+        '"canvas@npm:@napi-rs/canvas@0.1.65":\n'
+        '  version: 0.1.65\n'
+        '  resolution: "@napi-rs/canvas@npm:0.1.65"\n\n'
+        '"node-sass@npm:sass@1.77.8":\n'
+        '  version: 1.77.8\n'
+        '  resolution: "sass@npm:1.77.8"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        y4,
+        name="agent",
+        root=y4,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 3. npm + pnpm aliases for KNOWN_NATIVE_ADDON_PACKAGES (canvas, node-sass) are not refused.
+    npm_proj = tmp_path / "npm_safe_aliases"
+    npm_proj.mkdir()
+    npm_manifest = {
+        "name": "npm-safe-aliases",
+        "dependencies": {
+            "canvas": "npm:@napi-rs/canvas@0.1.65",
+            "node-sass": "npm:sass@1.77.8",
+        },
+    }
+    npm_lock = npm_proj / "package-lock.json"
+    npm_lock.write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": npm_manifest,
+                    "node_modules/canvas": {
+                        "name": "@napi-rs/canvas",
+                        "version": "0.1.65",
+                    },
+                    "node_modules/node-sass": {
+                        "name": "sass",
+                        "version": "1.77.8",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        detect_node_native_addons(
+            [npm_manifest], lock_path=npm_lock, lock_manager="npm", source=npm_proj
+        )
+        == []
+    )
+
+    pnpm_lock = npm_proj / "pnpm-lock.yaml"
+    pnpm_lock.write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies:\n"
+        "      canvas:\n"
+        "        specifier: npm:@napi-rs/canvas@0.1.65\n"
+        "        version: '@napi-rs/canvas@0.1.65'\n"
+        "      node-sass:\n"
+        "        specifier: npm:sass@1.77.8\n"
+        "        version: sass@1.77.8\n"
+        "packages:\n"
+        "  '@napi-rs/canvas@0.1.65': {}\n"
+        "  sass@1.77.8: {}\n",
+        encoding="utf-8",
+    )
+    assert (
+        detect_node_native_addons(
+            [npm_manifest], lock_path=pnpm_lock, lock_manager="pnpm", source=npm_proj
+        )
+        == []
+    )
+
+
+def test_yarn_workspaces_outside_root_and_leading_slash_do_not_crash(tmp_path):
+    """Workspaces pointing to ../shared/* or /packages/* must not raise ValueError/NotImplementedError."""
+    from fi.alk.harness.bundle_author_v2 import _plan_node_process
+    (tmp_path / "shared" / "util").mkdir(parents=True)
+    (tmp_path / "shared" / "util" / "package.json").write_text(
+        json.dumps({"name": "@acme/shared", "version": "1.0.0"}),
+        encoding="utf-8",
+    )
+    app = tmp_path / "app"
+    (app / "packages" / "a").mkdir(parents=True)
+    (app / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "app-root",
+                "private": True,
+                "workspaces": ["packages/*", "../shared/*", "/packages/*"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (app / "packages" / "a" / "package.json").write_text(
+        json.dumps({"name": "@acme/a", "dependencies": {"ms": "^2.1.3"}}),
+        encoding="utf-8",
+    )
+    (app / "packages" / "a" / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (app / "yarn.lock").write_text('"ms@^2.1.3":\n  version "2.1.3"\n', encoding="utf-8")
+    _plan_node_process(
+        tmp_path,
+        name="agent",
+        root=app / "packages" / "a",
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+
+def test_crafted_and_malformed_lockfiles_do_not_stall_or_crash(tmp_path):
+    """Adversarial or malformed lockfiles must complete quickly without unhandled exceptions."""
+    import time
+
+    from fi.alk.harness.node_native_addons import detect_node_native_addons
+
+    # 1. Yarn dependency/resolution lines with 78 KB of spaces do not backtrack quadratically.
+    spaces = " " * 78_000
+    yarn_spaces = tmp_path / "yarn_spaces.lock"
+    yarn_spaces.write_text(
+        '__metadata:\n  version: 8\n\n'
+        '"a@npm:1.0.0":\n'
+        '  version: 1.0.0\n'
+        f'  resolution:{spaces}"   a@npm:1.0.0"\n'
+        '  dependencies:\n'
+        f'    dep:{spaces}"   ^1.0.0"\n'
+        f'    dep2{spaces}"   ^1.0.0"\n',
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"a": "1.0.0"}}],
+            lock_path=yarn_spaces,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+        == []
+    )
+    assert time.monotonic() - t0 < 1.0
+
+    # 2. Yarn 1 chain of 600 sibling workspaces does not hit RecursionError.
+    ws_chain = tmp_path / "ws_chain"
+    ws_chain.mkdir()
+    ws_manifest = {"name": "chain-root", "private": True, "workspaces": ["pkgs/*"]}
+    (ws_chain / "package.json").write_text(json.dumps(ws_manifest), encoding="utf-8")
+    for idx in range(600):
+        pkg_dir = ws_chain / "pkgs" / f"p{idx}"
+        pkg_dir.mkdir(parents=True)
+        deps = {f"p{idx + 1}": "1.0.0"} if idx + 1 < 600 else {"sqlite3": "^5.1.7"}
+        (pkg_dir / "package.json").write_text(
+            json.dumps({"name": f"p{idx}", "version": "1.0.0", "dependencies": deps}),
+            encoding="utf-8",
+        )
+    chain_lock = ws_chain / "yarn.lock"
+    chain_lock.write_text('"sqlite3@^5.1.7":\n  version "5.1.7"\n', encoding="utf-8")
+    assert detect_node_native_addons(
+        [ws_manifest, {"dependencies": {"p0": "1.0.0"}}],
+        lock_path=chain_lock,
+        lock_manager="yarn",
+        source=ws_chain,
+    ) == ["sqlite3"]
+
+    # 3. 16,000 yarn blocks for one package with non-matching ranges do not go quadratic.
+    many_blocks_lock = tmp_path / "yarn_many_blocks.lock"
+    block_lines = [
+        f'"pkg@npm:{i}.0.0":\n  version: {i}.0.0\n  dependencies:\n    pkg: "npm:^999999.0.0"\n'
+        for i in range(16_000)
+    ]
+    many_blocks_lock.write_text("\n".join(block_lines), encoding="utf-8")
+    t1 = time.monotonic()
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"pkg": "^999999.0.0"}}],
+            lock_path=many_blocks_lock,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+        == []
+    )
+    assert time.monotonic() - t1 < 2.0
+
+    # 4. Very long npm link target path completes quickly.
+    long_target = "/".join(["a"] * 5000)
+    npm_long = tmp_path / "npm_long_link.json"
+    npm_long.write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"dependencies": {"linked": "1.0.0"}},
+                    "node_modules/linked": {"link": True, "resolved": long_target},
+                    long_target: {
+                        "name": "linked",
+                        "version": "1.0.0",
+                        "dependencies": {f"d{i}": "1.0.0" for i in range(200)},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t2 = time.monotonic()
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"linked": "1.0.0"}}],
+            lock_path=npm_long,
+            lock_manager="npm",
+            source=tmp_path,
+        )
+        == []
+    )
+    assert time.monotonic() - t2 < 1.0
+
+    # 5. Non-UTF-8, deeply nested JSON/YAML, and invalid YAML date fail safely as unreadable.
+    bad_utf8 = tmp_path / "bad_utf8.lock"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=bad_utf8,
+            lock_manager="yarn",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text('{"a":' * 2000 + "1" + "}" * 2000, encoding="utf-8")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=deep_json,
+            lock_manager="npm",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    deep_yaml = tmp_path / "deep.yaml"
+    deep_yaml.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=deep_yaml,
+            lock_manager="pnpm",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    bad_date_yaml = tmp_path / "bad_date.yaml"
+    bad_date_yaml.write_text("lockfileVersion: 9999-99-99\n", encoding="utf-8")
+    assert (
+        detect_node_native_addons(
+            [{"dependencies": {"ms": "^2.0.0"}}],
+            lock_path=bad_date_yaml,
+            lock_manager="pnpm",
+            source=tmp_path,
+        )
+        == []
+    )
+
+    # 6. Multi-document pnpm lockfile is still scanned.
+    multi_pnpm = tmp_path / "multi-pnpm-lock.yaml"
+    multi_pnpm.write_text(
+        "lockfileVersion: '9.0'\n"
+        "importers:\n"
+        "  .:\n"
+        "    dependencies:\n"
+        "      sqlite3:\n"
+        "        specifier: ^5.1.7\n"
+        "        version: 5.1.7\n"
+        "packages:\n"
+        "  sqlite3@5.1.7: {}\n"
+        "---\n"
+        "settings:\n"
+        "  autoInstallPeers: true\n",
+        encoding="utf-8",
+    )
+    assert detect_node_native_addons(
+        [{"dependencies": {"sqlite3": "^5.1.7"}}],
+        lock_path=multi_pnpm,
+        lock_manager="pnpm",
+        source=tmp_path,
+    ) == ["sqlite3"]

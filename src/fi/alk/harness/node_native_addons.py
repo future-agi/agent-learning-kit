@@ -69,9 +69,12 @@ NATIVE_BUILD_HELPERS: frozenset[str] = frozenset(
 )
 
 _MAX_LOCKFILE_BYTES = 16 * 1024 * 1024
-_YARN_VERSION_RE = re.compile(r'^\s+version(?::\s*|\s+)"?([^"\s]+)"?')
-_YARN_RESOLUTION_RE = re.compile(r'^\s+resolution(?::\s*|\s+)"?([^"\n]+?)"?\s*$')
-_YARN_DEP_ENTRY_RE = re.compile(r'^\s+"?(@?[^"\s:]+)"?(?::\s*|\s+)"?([^"\n]+?)"?\s*$')
+_MAX_NPM_OWNER_PATH_LEN = 4096
+_MAX_NPM_OWNER_DEPTH = 64
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YARN_VERSION_RE = re.compile(r'^version(?::\s*|\s+)"?([^"\s]+)"?$')
+_YARN_RESOLUTION_RE = re.compile(r'^resolution(?::\s*|\s+)"?([^"\s][^"\n]*)"?$')
+_YARN_DEP_ENTRY_RE = re.compile(r'^"?(@?[^"\s:]+)"?(?::\s*|\s+)"?([^"\s][^"\n]*)"?$')
 _SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
@@ -142,7 +145,7 @@ def _read_bounded_text(lock_path: Path, source: Path | None) -> str | None:
         if lock_path.stat().st_size > _MAX_LOCKFILE_BYTES:
             return None
         return lock_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -150,6 +153,9 @@ def _resolve_npm_package_key(
     packages: Mapping[str, Any], owner_path: str, dep_name: str
 ) -> str | None:
     cur = owner_path.strip("/")
+    if len(cur) > _MAX_NPM_OWNER_PATH_LEN or cur.count("/") > _MAX_NPM_OWNER_DEPTH:
+        root_candidate = f"node_modules/{dep_name}"
+        return root_candidate if root_candidate in packages else None
     while True:
         candidate = (
             f"{cur}/node_modules/{dep_name}" if cur else f"node_modules/{dep_name}"
@@ -183,8 +189,15 @@ def _scan_npm_lock_v1_deps(
         visited.add(key)
         if entry.get("optional") is True or entry.get("dev") is True:
             continue
-        if _is_known_or_gated_native_addon(pkg, entry.get("version")):
-            found.add(pkg)
+        raw_version = entry.get("version")
+        alias = (
+            _parse_npm_alias_spec(raw_version.strip())
+            if isinstance(raw_version, str)
+            else None
+        )
+        check_pkg, check_ver = alias if alias is not None else (pkg, raw_version)
+        if _is_known_or_gated_native_addon(check_pkg, check_ver):
+            found.add(check_pkg)
         nested = entry.get("dependencies")
         nested_map = nested if isinstance(nested, Mapping) else {}
         requires = entry.get("requires")
@@ -212,7 +225,7 @@ def _scan_npm_lock(
     found: set[str] = set()
     try:
         doc = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return found
     if not isinstance(doc, Mapping):
         return found
@@ -271,13 +284,14 @@ def _scan_npm_lock(
                     effective_owner = target_key
 
             pkg = _package_name_from_npm_path(pkg_key, entry)
-            if pkg:
-                if _is_known_or_gated_native_addon(pkg, entry.get("version")):
-                    found.add(pkg)
-                elif entry.get("hasInstallScript") is True and (
-                    _entry_dep_names(entry) & NATIVE_BUILD_HELPERS
-                ):
-                    found.add(pkg)
+            if pkg and (
+                _is_known_or_gated_native_addon(pkg, entry.get("version"))
+                or (
+                    entry.get("hasInstallScript") is True
+                    and bool(_entry_dep_names(entry) & NATIVE_BUILD_HELPERS)
+                )
+            ):
+                found.add(pkg)
 
             for child_dep in _entry_dep_names(entry):
                 queue.append((effective_owner, child_dep))
@@ -334,20 +348,13 @@ def _pnpm_package_entry(
     return None
 
 
-def _scan_pnpm_lock(
-    text: str,
+def _scan_pnpm_lock_doc(
+    doc: Mapping[str, Any],
     *,
     runtime_deps: set[str],
     member_rel: str | None = None,
 ) -> set[str]:
     found: set[str] = set()
-    try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError:
-        return found
-    if not isinstance(doc, Mapping):
-        return found
-
     packages = doc.get("packages")
     snapshots = doc.get("snapshots")
     package_map = packages if isinstance(packages, Mapping) else {}
@@ -477,6 +484,25 @@ def _scan_pnpm_lock(
     return found
 
 
+def _scan_pnpm_lock(
+    text: str,
+    *,
+    runtime_deps: set[str],
+    member_rel: str | None = None,
+) -> set[str]:
+    found: set[str] = set()
+    try:
+        docs = list(yaml.load_all(text, Loader=_YAML_LOADER))
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return found
+    for doc in docs:
+        if isinstance(doc, Mapping):
+            found |= _scan_pnpm_lock_doc(
+                doc, runtime_deps=runtime_deps, member_rel=member_rel
+            )
+    return found
+
+
 def _split_pkg_and_spec(descriptor: str) -> tuple[str, str] | None:
     """Split ``pkg@spec`` or ``@scope/pkg@spec`` into ``(pkg, spec)``."""
     seg = descriptor.strip().strip('"').strip("'")
@@ -527,7 +553,7 @@ def _read_safe_json_manifest(path: Path, source: Path | None) -> Mapping[str, An
         return None
     try:
         doc = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return doc if isinstance(doc, Mapping) else None
 
@@ -567,9 +593,11 @@ def _discover_workspace_runtime_deps(
         if pat.startswith("!"):
             continue
         clean_pat = pat.rstrip("/")
+        if not clean_pat or clean_pat.startswith("/"):
+            continue
         try:
             matches = sorted(ws_resolved.glob(clean_pat))
-        except (OSError, ValueError):
+        except (OSError, ValueError, NotImplementedError):
             continue
         for match in matches:
             if match.is_symlink() or not match.is_dir():
@@ -595,7 +623,7 @@ def _discover_workspace_runtime_deps(
                 dep_spec = str(v).strip() if isinstance(v, str) else ""
                 if dep_name:
                     deps_list.append((dep_name, dep_spec))
-        rel = pkg_dir.relative_to(ws_resolved).as_posix()
+        rel = os.path.relpath(pkg_dir, ws_resolved).replace("\\", "/")
         by_rel[rel] = deps_list
         pkg_name = doc.get("name")
         if isinstance(pkg_name, str) and pkg_name.strip():
@@ -628,6 +656,7 @@ def _scan_yarn_lock(
     by_pkg: dict[str, list[int]] = {}
 
     current_headers: list[tuple[str, str, str]] = []
+    current_target_pkgs: set[str] = set()
     current_version: str | None = None
     current_resolution_pkg: str | None = None
     current_deps: list[tuple[str, str]] = []
@@ -641,9 +670,12 @@ def _scan_yarn_lock(
         if not current_headers:
             return
         idx = len(blocks)
-        pkgs_set: set[str] = {pkg for pkg, _, _ in current_headers}
         if current_resolution_pkg:
-            pkgs_set.add(current_resolution_pkg)
+            pkgs_set: set[str] = {current_resolution_pkg}
+        elif current_target_pkgs:
+            pkgs_set = set(current_target_pkgs)
+        else:
+            pkgs_set = {pkg for pkg, _, _ in current_headers}
         workspace_rel: str | None = None
         for _, _, raw_spec in current_headers:
             if raw_spec.startswith("workspace:"):
@@ -662,14 +694,15 @@ def _scan_yarn_lock(
                 "workspace_rel": workspace_rel,
             }
         )
+        indexed_pkgs: set[str] = set()
         for pkg, spec, raw_spec in current_headers:
             by_spec.setdefault((pkg, spec), []).append(idx)
             if raw_spec != spec:
                 by_spec.setdefault((pkg, raw_spec), []).append(idx)
-            by_pkg.setdefault(pkg, []).append(idx)
-        if current_resolution_pkg and current_resolution_pkg not in {
-            pkg for pkg, _, _ in current_headers
-        }:
+            if pkg not in indexed_pkgs:
+                indexed_pkgs.add(pkg)
+                by_pkg.setdefault(pkg, []).append(idx)
+        if current_resolution_pkg and current_resolution_pkg not in indexed_pkgs:
             by_pkg.setdefault(current_resolution_pkg, []).append(idx)
 
     for raw_line in text.splitlines():
@@ -678,6 +711,7 @@ def _scan_yarn_lock(
         if raw_line[0] not in (" ", "\t"):
             _flush()
             current_headers = []
+            current_target_pkgs = set()
             current_version = None
             current_resolution_pkg = None
             current_deps = []
@@ -705,6 +739,9 @@ def _scan_yarn_lock(
                 if alias is not None:
                     alias_pkg, alias_range = alias
                     current_headers.append((alias_pkg, alias_range, raw_spec))
+                    current_target_pkgs.add(alias_pkg)
+                else:
+                    current_target_pkgs.add(pkg)
             continue
 
         if not current_headers:
@@ -730,12 +767,12 @@ def _scan_yarn_lock(
                 meta_pkg = None
                 continue
             if current_version is None:
-                ver_match = _YARN_VERSION_RE.match(raw_line)
+                ver_match = _YARN_VERSION_RE.match(stripped)
                 if ver_match:
                     current_version = ver_match.group(1).strip()
                     continue
             if current_resolution_pkg is None:
-                res_match = _YARN_RESOLUTION_RE.match(raw_line)
+                res_match = _YARN_RESOLUTION_RE.match(stripped)
                 if res_match:
                     res_parsed = _split_pkg_and_spec(res_match.group(1))
                     if res_parsed is not None:
@@ -743,7 +780,7 @@ def _scan_yarn_lock(
             continue
 
         if section == "dependencies":
-            dep_match = _YARN_DEP_ENTRY_RE.match(raw_line)
+            dep_match = _YARN_DEP_ENTRY_RE.match(stripped)
             if dep_match:
                 dep_pkg = dep_match.group(1).strip()
                 dep_spec = dep_match.group(2).strip().strip('"').strip("'")
@@ -765,10 +802,15 @@ def _scan_yarn_lock(
     _flush()
 
     queue: deque[int] = deque()
+    ws_queue: deque[tuple[str, str | None]] = deque()
     visited_blocks: set[int] = set()
     visited_ws: set[str] = set()
+    seen_lookups: set[tuple[str, str]] = set()
+    seen_by_pkg: set[str] = set()
 
-    def _enqueue_workspace(pkg_name: str, ws_rel: str | None = None) -> bool:
+    def _resolve_workspace_deps(
+        pkg_name: str, ws_rel: str | None = None
+    ) -> tuple[str, list[tuple[str, str]]] | None:
         deps: list[tuple[str, str]] | None = None
         visit_key: str | None = None
         if ws_rel is not None:
@@ -797,16 +839,16 @@ def _scan_yarn_lock(
             visit_key = f"name:{pkg_name}"
             deps = ws_deps_by_name[pkg_name]
         if deps is None or visit_key is None:
-            return False
-        if visit_key in visited_ws:
-            return True
-        visited_ws.add(visit_key)
-        for dep_pkg, dep_spec in deps:
-            _enqueue(dep_pkg, dep_spec)
-        return True
+            return None
+        return visit_key, deps
 
     def _enqueue(pkg: str, spec: str | None = None) -> None:
         raw_spec = (spec or "").strip().strip('"').strip("'")
+        lookup_key = (pkg, raw_spec)
+        if lookup_key in seen_lookups:
+            return
+        seen_lookups.add(lookup_key)
+
         alias = _parse_npm_alias_spec(raw_spec)
         if alias is not None:
             alias_pkg, alias_range = alias
@@ -815,13 +857,14 @@ def _scan_yarn_lock(
             matched_alias = (
                 by_spec.get((pkg, raw_spec), [])
                 or by_spec.get((alias_pkg, alias_range), [])
-                or by_pkg.get(alias_pkg, [])
             )
+            if not matched_alias and alias_pkg not in seen_by_pkg:
+                seen_by_pkg.add(alias_pkg)
+                matched_alias = by_pkg.get(alias_pkg, [])
             for idx in matched_alias:
                 if idx not in visited_blocks:
                     queue.append(idx)
-            if matched_alias:
-                return
+            return
 
         if pkg in ws_deps_by_name and (
             raw_spec.startswith("workspace:") or pkg not in by_pkg
@@ -832,8 +875,8 @@ def _scan_yarn_lock(
                 and raw_spec[len("workspace:") :].strip() not in ("", "^", "~", "*")
                 else None
             )
-            if _enqueue_workspace(pkg, ws_rel):
-                return
+            ws_queue.append((pkg, ws_rel))
+            return
 
         norm_spec = _normalize_yarn_spec(raw_spec) if raw_spec else ""
         matched: list[int] = []
@@ -841,7 +884,8 @@ def _scan_yarn_lock(
             matched = by_spec.get((pkg, raw_spec), [])
         if not matched and norm_spec:
             matched = by_spec.get((pkg, norm_spec), [])
-        if not matched:
+        if not matched and pkg not in seen_by_pkg:
+            seen_by_pkg.add(pkg)
             matched = by_pkg.get(pkg, [])
         for idx in matched:
             if idx not in visited_blocks:
@@ -854,7 +898,20 @@ def _scan_yarn_lock(
         else:
             _enqueue(pkg)
 
-    while queue:
+    while queue or ws_queue:
+        while ws_queue:
+            ws_pkg, ws_rel = ws_queue.popleft()
+            resolved_ws = _resolve_workspace_deps(ws_pkg, ws_rel)
+            if resolved_ws is None:
+                continue
+            visit_key, ws_deps = resolved_ws
+            if visit_key in visited_ws:
+                continue
+            visited_ws.add(visit_key)
+            for dep_pkg, dep_spec in ws_deps:
+                _enqueue(dep_pkg, dep_spec)
+        if not queue:
+            break
         idx = queue.popleft()
         if idx in visited_blocks:
             continue
@@ -865,7 +922,7 @@ def _scan_yarn_lock(
             # In Yarn 2+, a workspace lockfile block merges devDependencies into
             # `dependencies`; follow only runtime `dependencies` from its package.json.
             pkg_name = block["pkgs"][0] if block["pkgs"] else ""
-            _enqueue_workspace(pkg_name, ws_rel)
+            ws_queue.append((pkg_name, ws_rel))
             continue
         version = block["version"]
         for pkg in block["pkgs"]:
@@ -902,14 +959,16 @@ def detect_node_native_addons(
                 specs = runtime_dep_specs.setdefault(pkg, set())
                 if isinstance(raw_spec, str) and raw_spec.strip():
                     specs.add(raw_spec.strip())
-                if pkg in KNOWN_NATIVE_ADDON_PACKAGES:
-                    found.add(pkg)
-                elif isinstance(raw_spec, str):
-                    alias = _parse_npm_alias_spec(raw_spec.strip())
-                    if alias is not None and _is_known_or_gated_native_addon(
-                        alias[0], alias[1]
-                    ):
+                alias = (
+                    _parse_npm_alias_spec(raw_spec.strip())
+                    if isinstance(raw_spec, str)
+                    else None
+                )
+                if alias is not None:
+                    if _is_known_or_gated_native_addon(alias[0], alias[1]):
                         found.add(alias[0])
+                elif pkg in KNOWN_NATIVE_ADDON_PACKAGES:
+                    found.add(pkg)
 
     if lock_path is not None:
         text = _read_bounded_text(lock_path, source)
