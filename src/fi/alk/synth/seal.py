@@ -84,11 +84,18 @@ class SealedSyntheticCorpus:
     evaluation_only: bool
 
 
+def _normalize_bundle_name(raw_name: str | None, spec: SynthSpec) -> str:
+    candidate = (raw_name or "").strip() or f"synth_{spec.modality}_{spec.domain}"
+    slug = re.sub(r"[^a-z0-9]+", "_", candidate.lower()).strip("_")
+    if not slug:
+        return "synth_corpus"
+    if not slug[0].isalpha():
+        slug = f"synth_{slug}"
+    return slug
+
+
 def _default_bundle_name(spec: SynthSpec) -> str:
-    raw = re.sub(r"[^a-z0-9]+", "_", f"synth_{spec.modality}_{spec.domain}".lower()).strip("_")
-    if not raw or not raw[0].isalpha():
-        raw = f"synth_{raw}" if raw else "synth_corpus"
-    return raw
+    return _normalize_bundle_name(None, spec)
 
 
 def _write_minimal_synth_environment(env_dir: Path, *, name: str, adapter: SyntheticCorpusAdapter) -> str:
@@ -326,7 +333,7 @@ def seal_synthetic_corpus(
 
     out_path = Path(out_dir).resolve()
     adapter = SyntheticCorpusAdapter()
-    bundle_name = (name or _default_bundle_name(spec)).strip()
+    bundle_name = _normalize_bundle_name(name, spec)
 
     meta_summary = _inspect_parquet_metadata(parquet_files)
 

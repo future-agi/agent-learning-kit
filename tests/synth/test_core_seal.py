@@ -953,3 +953,26 @@ def test_corpus_episode_emits_media_artifact_id_and_invokes_uploader_for_image_a
         assert "UPLOAD_BACKEND_SECRET_ERR_42" not in json.dumps(dec_fail.provenance)
     finally:
         failing_releases.close()
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "expected_name"),
+    [
+        ("gst-invoice-procurement-agent", "gst_invoice_procurement_agent"),
+        ("My Upper-Case Repo!!", "my_upper_case_repo"),
+        ("1A_invoice_office_scan", "synth_1a_invoice_office_scan"),
+        ("---", "synth_corpus"),
+    ],
+)
+def test_seal_synthetic_corpus_normalizes_caller_bundle_name(
+    tmp_path: Path, raw_name: str, expected_name: str
+) -> None:
+    spec = SynthSpec(modality="ocr_document", domain="invoice", count=4, seed=77)
+    rows_dir = tmp_path / "rows"
+    out_dir = tmp_path / "bundle"
+    write_synth_parquet(_build_ocr_rows(spec, count=4), rows_dir)
+
+    sealed = seal_synthetic_corpus(spec, rows_dir, out_dir, name=raw_name)
+    assert sealed.suite.name == expected_name
+    loaded_suite, _, _ = load_corpus_suite(out_dir / "suite", verify_hosted_license=True)
+    assert loaded_suite.name == expected_name
