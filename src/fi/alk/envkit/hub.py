@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from datetime import datetime, timezone
+import bz2
+import gzip
 import hashlib
 import json
+import lzma
 import os
 import re
 import secrets
@@ -31,6 +33,9 @@ import httpx
 from pydantic import ValidationError
 
 from fi.alk import _mode, release_registry
+from fi.alk._user_agent import with_alk_user_agent
+from fi.alk.harness import outbound
+from fi.alk.harness import platform as harness_platform
 from fi.alk.harness import submit as harness_submit
 from fi.alk.harness.backends.files import secret_text
 from fi.alk.harness.public_material import SECRET_CONTENT_PATTERNS
@@ -54,7 +59,6 @@ from .certify import (
     certify_package,
 )
 from .files import (
-    SKIPPED_DIR_NAMES,
     STRIPPED_FILE_NAMES,
     FileSelection,
     FileSelectionError,
@@ -82,6 +86,7 @@ from .manifest import (
     load_manifest,
 )
 from .package import (
+    _DIGEST_RE,
     LOCK_FILENAME,
     MAX_ARCHIVE_MEMBERS,
     MAX_PYTHON_WHEEL_UNPACKED_BYTES,
@@ -91,6 +96,8 @@ from .package import (
     PackageIntegrityError,
     PackageSizeError,
     PackedPackage,
+    _read_bounded_member,
+    _validate_safe_member_path,
     pack,
     parse_lock,
     read_package,
@@ -137,14 +144,41 @@ REQUIREMENTS_LOCK_FILENAME: Final[str] = "requirements.lock"
 WHEELS_DIRNAME: Final[str] = "wheels"
 DEPENDENCY_WHEELS_SUBDIR: Final[str] = "wheels/deps"
 
-_TRUST_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^sha256:[0-9a-f]{64}\Z", re.ASCII)
 _SAFE_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z", re.ASCII)
 _ENTRY_NOT_FOUND_CODES: Final[frozenset[str]] = frozenset(
-    {"not_found", "entry_not_found", "environment_not_found", "version_not_found"}
+    {
+        "not_found",
+        "entry_not_found",
+        "environment_not_found",
+        "version_not_found",
+        "publisher_not_found",
+        "submission_not_found",
+    }
 )
 _FEATURE_DISABLED_CODES: Final[frozenset[str]] = frozenset(
     {"feature_not_enabled", "feature_disabled", "not_enabled"}
 )
+_BUILD_ENV_EXACT: Final[frozenset[str]] = frozenset(
+    {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "VIRTUAL_ENV", "SYSTEMROOT"}
+)
+_BUILD_ENV_PREFIXES: Final[tuple[str, ...]] = ("LC_", "PYTHON")
+_PIP_ENV_EXACT: Final[frozenset[str]] = frozenset(
+    {
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    }
+)
+_PIP_ENV_PREFIXES: Final[tuple[str, ...]] = ("PIP_", "SSL_")
+_TAR_DECOMPRESS_HEADROOM_PER_MEMBER: Final[int] = 4096
+_TAR_DECOMPRESS_BASE_HEADROOM: Final[int] = 65536
 _SUBMISSION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
 _SHA256_HASH_FLAG_RE: Final[re.Pattern[str]] = re.compile(
     r"^--hash=sha256:([0-9a-f]{64})\Z", re.ASCII
@@ -300,9 +334,9 @@ class PulledPackageRecord:
         destination = str(raw["destination"])
         source = PullSource(str(raw["source"]))
         pulled_at = str(raw["pulled_at"])
-        if _TRUST_DIGEST_RE.fullmatch(package_digest) is None:
+        if not _is_valid_digest(package_digest):
             raise ValueError(f"invalid package_digest in trust ledger: {package_digest!r}")
-        if _TRUST_DIGEST_RE.fullmatch(archive_sha256) is None:
+        if archive_sha256 and not _is_valid_digest(archive_sha256):
             raise ValueError(f"invalid archive_sha256 in trust ledger: {archive_sha256!r}")
         parse_ref(ref, require_version=True)
         return cls(
@@ -412,8 +446,12 @@ def _normalize_dist_name(name: str) -> str:
     return _NORMALIZE_DIST_RE.sub("_", name.strip().lower())
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _is_valid_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and "\n" not in value
+        and _DIGEST_RE.fullmatch(value) is not None
+    )
 
 
 def _format_byte_size(byte_count: int) -> str:
@@ -424,38 +462,236 @@ def _format_byte_size(byte_count: int) -> str:
     return f"{byte_count / (1024 * 1024):.2f} MiB"
 
 
-def _validate_safe_zip_member(raw_path: str) -> str:
-    if not raw_path or any(ord(char) < 32 for char in raw_path):
+def _safe_archive_member_path(
+    raw_path: str,
+    *,
+    allow_trailing_slash: bool = False,
+    exit_code: int = EXIT_BAD_INPUT,
+) -> str:
+    candidate = raw_path.rstrip("/") if allow_trailing_slash else raw_path
+    while candidate.startswith("./"):
+        candidate = candidate[2:]
+    try:
+        return _validate_safe_member_path(candidate)
+    except PackageIntegrityError as exc:
         raise HubError(
-            f"unsafe archive member path {raw_path!r}.",
-            "rebuild the package without control characters or absolute paths.",
-            exit_code=EXIT_BAD_INPUT,
-            code="package_unsafe_path",
-        )
-    if raw_path.startswith("/") or "\\" in raw_path:
-        raise HubError(
-            f"unsafe archive member path {raw_path!r}.",
+            f"unsafe archive member path {raw_path!r}: {exc}",
             "rebuild the package with relative POSIX paths only.",
-            exit_code=EXIT_BAD_INPUT,
+            exit_code=exit_code,
             code="package_unsafe_path",
+        ) from exc
+
+
+def _read_bounded_stream(
+    stream: Any,
+    *,
+    remaining_budget: int,
+    limit_bytes: int,
+    member_name: str,
+    exit_code: int = EXIT_BAD_INPUT,
+) -> bytes:
+    try:
+        return _read_bounded_member(
+            stream,
+            remaining_budget=remaining_budget,
+            member_name=member_name,
+            limit_bytes=limit_bytes,
         )
-    cleaned = raw_path.rstrip("/")
-    if not cleaned:
+    except PackageSizeError as exc:
         raise HubError(
-            f"unsafe archive member path {raw_path!r}.",
-            "rebuild the package with valid relative paths.",
-            exit_code=EXIT_BAD_INPUT,
-            code="package_unsafe_path",
+            str(exc),
+            "reduce unpacked package size and try again.",
+            exit_code=exit_code,
+            code="package_too_large",
+        ) from exc
+
+
+class _BoundedDecompressStream:
+    """Byte-counting forward stream wrapper that aborts gzip/tar bombs before full decompression."""
+
+    def __init__(
+        self,
+        wrapped: Any,
+        *,
+        max_unpacked_bytes: int,
+        label: str,
+        exit_code: int,
+    ) -> None:
+        self._wrapped = wrapped
+        self._max_unpacked_bytes = max_unpacked_bytes
+        self._label = label
+        self._exit_code = exit_code
+        self.total_read = 0
+        self.seen_members = 0
+
+    def _check_budget(self) -> None:
+        ceiling = (
+            self._max_unpacked_bytes
+            + (self.seen_members + 1) * _TAR_DECOMPRESS_HEADROOM_PER_MEMBER
+            + _TAR_DECOMPRESS_BASE_HEADROOM
         )
-    parsed = PurePosixPath(cleaned)
-    if parsed.is_absolute() or not parsed.parts or ".." in parsed.parts:
+        if self.total_read > ceiling:
+            raise HubError(
+                f"unpacked {self._label} size exceeds maximum limit "
+                f"({_format_byte_size(self._max_unpacked_bytes)}).",
+                "refuse oversized archives and verify package contents.",
+                exit_code=self._exit_code,
+                code="package_too_large",
+            )
+
+    def read(self, size: int = -1) -> bytes:
+        to_read = 65536 if size is None or size < 0 else min(size, 65536)
+        chunk = self._wrapped.read(to_read)
+        if chunk:
+            self.total_read += len(chunk)
+            self._check_budget()
+        return chunk
+
+
+def _open_decompressed_stream(raw_fh: Any, *, require_gzip: bool) -> Any:
+    magic = raw_fh.read(6)
+    raw_fh.seek(0)
+    if magic.startswith(b"\x1f\x8b"):
+        return gzip.GzipFile(fileobj=raw_fh, mode="rb")
+    if require_gzip:
+        raise tarfile.ReadError("archive is not a valid gzip stream")
+    if magic.startswith(b"BZh"):
+        return bz2.BZ2File(raw_fh, mode="rb")
+    if magic.startswith(b"\xfd7zXZ\x00"):
+        return lzma.LZMAFile(raw_fh, mode="rb")
+    return raw_fh
+
+
+def _read_tar_entries(
+    archive_path: Path,
+    *,
+    max_archive_bytes: int,
+    max_unpacked_bytes: int,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+    label: str = "archive",
+    require_gzip: bool = False,
+    exit_code: int = EXIT_REJECTED,
+    invalid_code: str = "package_integrity_error",
+) -> dict[str, bytes]:
+    """Stream-read a tar archive with strict member-count, path, type, and decompression bounds."""
+    archive_size = archive_path.stat().st_size
+    if archive_size > max_archive_bytes:
         raise HubError(
-            f"path-traversal entry {raw_path!r} is not allowed in package archives.",
-            "remove path-traversal entries and try again.",
-            exit_code=EXIT_BAD_INPUT,
-            code="package_unsafe_path",
+            f"{label} size ({_format_byte_size(archive_size)}) exceeds the "
+            f"{_format_byte_size(max_archive_bytes)} limit.",
+            "reduce package size below limits and try again.",
+            exit_code=exit_code,
+            code="package_too_large",
         )
-    return parsed.as_posix()
+
+    entries: dict[str, bytes] = {}
+    total_unpacked = 0
+    member_count = 0
+    try:
+        with archive_path.open("rb") as raw_fh:
+            decompressed = _open_decompressed_stream(raw_fh, require_gzip=require_gzip)
+            try:
+                bounded = _BoundedDecompressStream(
+                    decompressed,
+                    max_unpacked_bytes=max_unpacked_bytes,
+                    label=label,
+                    exit_code=exit_code,
+                )
+                with tarfile.open(fileobj=bounded, mode="r|") as archive:
+                    while True:
+                        member = archive.next()
+                        if member is None:
+                            break
+                        member_count += 1
+                        bounded.seen_members = member_count
+                        if member_count > max_members:
+                            raise HubError(
+                                f"{label} member count exceeds limit ({max_members}).",
+                                "reduce file count in the archive and try again.",
+                                exit_code=exit_code,
+                                code="package_too_large",
+                            )
+                        if member.issym() or member.islnk():
+                            raise HubError(
+                                f"refusing symlink or hardlink entry {member.name!r} in {label}.",
+                                "archives must contain regular files only.",
+                                exit_code=exit_code,
+                                code="package_unsafe_path",
+                            )
+                        if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                            raise HubError(
+                                f"refusing device or FIFO entry {member.name!r} in {label}.",
+                                "archives must contain regular files only.",
+                                exit_code=exit_code,
+                                code="package_unsafe_path",
+                            )
+                        if member.isdir():
+                            raw_dir = member.name.rstrip("/")
+                            if raw_dir and raw_dir != ".":
+                                _safe_archive_member_path(
+                                    raw_dir,
+                                    allow_trailing_slash=True,
+                                    exit_code=exit_code,
+                                )
+                            continue
+                        if not member.isreg():
+                            raise HubError(
+                                f"refusing unsupported entry type {member.name!r} in {label}.",
+                                "archives must contain regular files only.",
+                                exit_code=exit_code,
+                                code="package_unsafe_path",
+                            )
+                        rel_path = _safe_archive_member_path(
+                            member.name,
+                            exit_code=exit_code,
+                        )
+                        if rel_path in entries:
+                            raise HubError(
+                                f"refusing duplicate entry {rel_path!r} in {label}.",
+                                "archives must not contain duplicate member paths.",
+                                exit_code=exit_code,
+                                code="package_unsafe_path",
+                            )
+                        if member.size < 0 or total_unpacked + member.size > max_unpacked_bytes:
+                            raise HubError(
+                                f"unpacked {label} size exceeds maximum limit "
+                                f"({_format_byte_size(max_unpacked_bytes)}).",
+                                "reduce package size below limits and try again.",
+                                exit_code=exit_code,
+                                code="package_too_large",
+                            )
+                        extracted = archive.extractfile(member)
+                        if extracted is None:
+                            raise HubError(
+                                f"failed to read entry {rel_path!r} from {label}.",
+                                "re-create or re-download a clean archive.",
+                                exit_code=exit_code,
+                                code=invalid_code,
+                            )
+                        with extracted:
+                            data = _read_bounded_stream(
+                                extracted,
+                                remaining_budget=max_unpacked_bytes - total_unpacked,
+                                limit_bytes=max_unpacked_bytes,
+                                member_name=rel_path,
+                                exit_code=exit_code,
+                            )
+                        total_unpacked += len(data)
+                        entries[rel_path] = data
+            finally:
+                if decompressed is not raw_fh:
+                    decompressed.close()
+    except HubError:
+        raise
+    except (tarfile.TarError, gzip.BadGzipFile, lzma.LZMAError, EOFError, OSError) as exc:
+        raise HubError(
+            f"could not read {label} tar archive: {exc}",
+            "pass or download a valid tar archive and try again.",
+            exit_code=exit_code,
+            code=invalid_code,
+        ) from exc
+
+    return entries
 
 
 def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
@@ -476,8 +712,8 @@ def _resolve_base_url(
 ) -> str:
     resolved = (
         base_url
-        or environ.get("HARNESS_PLATFORM_URL")
-        or environ.get("FI_BASE_URL")
+        or environ.get(harness_platform.BASE_URL[0])
+        or environ.get(harness_platform.BASE_URL[1])
         or "https://api.futureagi.com"
     ).strip()
     parsed = urlsplit(resolved)
@@ -499,22 +735,18 @@ def _resolve_platform_keys(
         for name in environ.get("ALK_REPOSITORY_ENV_NAMES", "").split(",")
         if name.strip()
     }
-    api_key = next(
-        (
-            environ[name].strip()
-            for name in _mode.PLATFORM_KEY_NAMES[::2]
-            if name not in excluded and environ.get(name, "").strip()
-        ),
-        "",
-    )
-    secret_key = next(
-        (
-            environ[name].strip()
-            for name in _mode.PLATFORM_KEY_NAMES[1::2]
-            if name not in excluded and environ.get(name, "").strip()
-        ),
-        "",
-    )
+    api_key = ""
+    secret_key = ""
+    for api_name, secret_name in zip(
+        _mode.PLATFORM_KEY_NAMES[::2],
+        _mode.PLATFORM_KEY_NAMES[1::2],
+        strict=True,
+    ):
+        cand_api = "" if api_name in excluded else environ.get(api_name, "").strip()
+        cand_secret = "" if secret_name in excluded else environ.get(secret_name, "").strip()
+        if cand_api or cand_secret:
+            api_key, secret_key = cand_api, cand_secret
+            break
     if not api_key or not secret_key:
         raise HubError(
             "missing Future AGI platform credentials (FI_API_KEY and FI_SECRET_KEY).",
@@ -523,6 +755,83 @@ def _resolve_platform_keys(
             code="missing_credentials",
         )
     return api_key, secret_key
+
+
+def _platform_headers(
+    api_key: str,
+    secret_key: str,
+    environ: Mapping[str, str],
+) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "X-Api-Key": api_key,
+        "X-Secret-Key": secret_key,
+        "Accept": "application/json",
+    }
+    workspace_id = environ.get(harness_platform.WORKSPACE_ID, "").strip()
+    if workspace_id:
+        headers["X-Workspace-Id"] = workspace_id
+    return with_alk_user_agent(headers)
+
+
+def _scrubbed_build_env(
+    environ: Mapping[str, str],
+    *,
+    allow_pip: bool = False,
+) -> dict[str, str]:
+    scrubbed: dict[str, str] = {}
+    for key, value in environ.items():
+        if key.startswith(_mode.NEVER_UPLOADED_PREFIXES):
+            continue
+        allowed = key in _BUILD_ENV_EXACT or key.startswith(_BUILD_ENV_PREFIXES)
+        if not allowed and allow_pip:
+            allowed = key in _PIP_ENV_EXACT or key.startswith(_PIP_ENV_PREFIXES)
+        if allowed:
+            scrubbed[key] = value
+    return scrubbed
+
+
+def _redact_text_with_secrets(text: str, secret_values: Sequence[str] = ()) -> str:
+    ordered = tuple(sorted({value for value in secret_values if value}, key=len, reverse=True))
+    cleaned = text
+    for secret in ordered:
+        cleaned = cleaned.replace(secret, "***")
+    return outbound.redact_outbound_text(cleaned, ordered)
+
+
+def _redact_json_value(value: Any, secret_values: Sequence[str]) -> Any:
+    if isinstance(value, str):
+        return _redact_text_with_secrets(value, secret_values)
+    if isinstance(value, Mapping):
+        return {
+            key: _redact_json_value(item, secret_values)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json_value(item, secret_values) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_json_value(item, secret_values) for item in value]
+    return value
+
+
+def _classify_404_is_feature_disabled(http_err: _HubHttpError) -> bool:
+    err_code = (getattr(http_err, "code", "") or "").strip().lower()
+    raw_msg = (
+        str(http_err.body.get("message") or "").strip().lower()
+        if isinstance(getattr(http_err, "body", None), Mapping)
+        else ""
+    )
+    if err_code in _FEATURE_DISABLED_CODES or "not enabled" in raw_msg:
+        return True
+    if (
+        err_code in _ENTRY_NOT_FOUND_CODES
+        or err_code.endswith("_not_found")
+        or any(
+            keyword in raw_msg
+            for keyword in ("environment", "entry", "version", "package", "publisher", "submission")
+        )
+    ):
+        return False
+    return True
 
 
 def _auth_secret_plan(api_key: str, secret_key: str) -> SecretPlan:
@@ -572,15 +881,6 @@ def _extract_error_from_response(response: httpx.Response) -> _HubHttpError:
 # ---------------------------------------------------------------------------
 # External pull provenance ledger and execution trust gate
 # ---------------------------------------------------------------------------
-
-
-def _utc_now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
 
 
 def _resolve_trust_ledger_path(
@@ -734,7 +1034,7 @@ def verify_execution_trust(
 ) -> str | None:
     """Validate ``--trust`` syntax and enforce the execution trust gate on pulled packages."""
     if trust is not None:
-        if not isinstance(trust, str) or _TRUST_DIGEST_RE.fullmatch(trust) is None:
+        if not _is_valid_digest(trust):
             raise HubError(
                 f"invalid --trust digest {trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
                 "pass the exact package digest as '--trust sha256:<hex>' or omit '--trust'.",
@@ -956,7 +1256,7 @@ def validate_pure_python_wheel(
                 )
             if info.is_dir():
                 continue
-            member_path = _validate_safe_zip_member(info.filename)
+            member_path = _safe_archive_member_path(info.filename)
             if member_path in seen_members:
                 raise HubError(
                     f"wheel {wheel_path.name!r} contains duplicate entry {member_path!r}.",
@@ -982,7 +1282,7 @@ def validate_pure_python_wheel(
                     code="wheel_not_supported",
                 )
             with archive.open(info, mode="r") as member_stream:
-                member_bytes = _read_bounded_bytes(
+                member_bytes = _read_bounded_stream(
                     member_stream,
                     remaining_budget=max_unpacked_bytes - uncompressed_total,
                     limit_bytes=max_unpacked_bytes,
@@ -1088,7 +1388,10 @@ def inspect_wheel_license(wheel_path: Path) -> WheelLicenseReport:
 def _download_wheels_with_pip(
     requirements_lock_path: Path,
     dest_dir: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
 ) -> list[Path]:
+    active_env = os.environ if environ is None else environ
     command = [
         sys.executable,
         "-m",
@@ -1109,16 +1412,18 @@ def _download_wheels_with_pip(
             text=True,
             check=False,
             timeout=_PIP_DOWNLOAD_TIMEOUT_SECONDS,
+            env=_scrubbed_build_env(active_env, allow_pip=True),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise HubError(
-            f"failed to download hash-pinned wheels with pip: {exc}",
+            f"failed to download hash-pinned wheels with pip: {outbound.redact_outbound_text(str(exc))}",
             "ensure pip is installed or pass '--wheelhouse DIR' for offline wheels.",
             exit_code=EXIT_BAD_INPUT,
             code="dependency_download_failed",
         ) from exc
     if completed.returncode != 0:
-        detail = " ".join((completed.stderr or completed.stdout).split())[:300]
+        raw_detail = " ".join((completed.stderr or completed.stdout).split())
+        detail = outbound.redact_outbound_text(raw_detail)[:300]
         raise HubError(
             f"pip download failed for {REQUIREMENTS_LOCK_FILENAME}: {detail or f'exit {completed.returncode}'}",
             "verify requirements.lock hashes and network access, or pass '--wheelhouse DIR'.",
@@ -1151,7 +1456,7 @@ def _resolve_wheels_from_wheelhouse(
             continue
         key = (_normalize_dist_name(stem_parts[0]), stem_parts[1])
         candidates_by_key.setdefault(key, []).append(
-            (wheel_file, _sha256_bytes(wheel_file.read_bytes()))
+            (wheel_file, release_registry._sha256_file(wheel_file))
         )
 
     copied: list[Path] = []
@@ -1192,6 +1497,10 @@ def _bundle_locked_dependencies(
     wheelhouse: Path | None,
     wheel_downloader: Callable[[Path, Path], Sequence[Path]] | None,
     max_unpacked_bytes: int,
+    visibility: PushVisibility = PushVisibility.PRIVATE,
+    allow_network: bool = True,
+    offline_code: str = "local_only",
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[list[Path], list[str]]:
     requirements = parse_requirements_lock(requirements_lock_path)
     if not requirements:
@@ -1207,8 +1516,26 @@ def _bundle_locked_dependencies(
             raw_downloaded = _resolve_wheels_from_wheelhouse(
                 requirements, wheelhouse, download_dir
             )
+        elif not allow_network:
+            if offline_code == "local_only":
+                raise HubError(
+                    f"refusing to download {REQUIREMENTS_LOCK_FILENAME} dependencies over the network under --local-only.",
+                    "pass '--wheelhouse DIR' with pre-downloaded pure-Python wheels or remove '--local-only'.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="local_only",
+                )
+            raise HubError(
+                f"refusing to download {REQUIREMENTS_LOCK_FILENAME} dependencies over the network while {_mode.KILL_SWITCH} is off.",
+                f"pass '--wheelhouse DIR' with pre-downloaded pure-Python wheels or unset {_mode.KILL_SWITCH}.",
+                exit_code=EXIT_BAD_INPUT,
+                code="telemetry_off",
+            )
         else:
-            raw_downloaded = _download_wheels_with_pip(requirements_lock_path, download_dir)
+            raw_downloaded = _download_wheels_with_pip(
+                requirements_lock_path,
+                download_dir,
+                environ=environ,
+            )
 
         if not raw_downloaded:
             raise HubError(
@@ -1245,7 +1572,7 @@ def _bundle_locked_dependencies(
                     exit_code=EXIT_BAD_INPUT,
                     code="dependency_unpinned",
                 )
-            actual_sha = _sha256_bytes(candidate.read_bytes())
+            actual_sha = release_registry._sha256_file(candidate)
             if actual_sha not in requirement.sha256_hashes:
                 raise HubError(
                     f"sha256 hash mismatch for dependency wheel {candidate.name!r} "
@@ -1271,6 +1598,17 @@ def _bundle_locked_dependencies(
                     exit_code=EXIT_BAD_INPUT,
                     code=error_code,
                 )
+            if (
+                license_report.status is WheelLicenseStatus.UNLISTED
+                and visibility is PushVisibility.PUBLIC
+            ):
+                raise HubError(
+                    f"bundled dependency wheel {candidate.name!r} has unlisted or missing licence "
+                    f"({license_report.declared_license or 'unspecified'}) which is not allowed for public push.",
+                    "use dependencies with listed SPDX licences or push with private visibility.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="license_unverified",
+                )
             if license_report.warning is not None:
                 warnings.append(license_report.warning)
 
@@ -1295,6 +1633,34 @@ def _bundle_locked_dependencies(
     return bundled_paths, warnings
 
 
+def _write_deterministic_wheel(
+    dest_wheel_path: Path,
+    entries: Mapping[str, bytes],
+    *,
+    record_path: str | None,
+) -> None:
+    payload = dict(entries)
+    if record_path is not None:
+        record_lines: list[str] = []
+        for member_path, data in sorted(payload.items()):
+            digest = (
+                base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+                .rstrip(b"=")
+                .decode("ascii")
+            )
+            record_lines.append(f"{member_path},sha256={digest},{len(data)}")
+        record_lines.append(f"{record_path},,")
+        payload[record_path] = ("\n".join(record_lines) + "\n").encode("utf-8")
+
+    dest_wheel_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(
+        dest_wheel_path, mode="w", compression=zipfile.ZIP_DEFLATED
+    ) as archive:
+        for member_path, data in sorted(payload.items()):
+            info = zipfile.ZipInfo(member_path, date_time=_FIXED_ZIP_TIME)
+            archive.writestr(info, data)
+
+
 def _build_wheel_directly(
     source_root: Path,
     manifest: EnvPackageManifest,
@@ -1302,6 +1668,7 @@ def _build_wheel_directly(
     out_dir: Path,
 ) -> Path:
     """Assemble a deterministic PEP 427 pure-Python wheel when no build config exists."""
+    del source_root
     dist_name = _normalize_dist_name(manifest.package_name)
     wheel_name = f"{dist_name}-{manifest.version}-py3-none-any.whl"
     wheel_path = out_dir / wheel_name
@@ -1341,45 +1708,18 @@ def _build_wheel_directly(
     )
     entries[f"{dist_info}/METADATA"] = metadata_text.encode("utf-8")
     entries[f"{dist_info}/WHEEL"] = wheel_text.encode("utf-8")
-
-    record_lines: list[str] = []
-    for member_path, data in sorted(entries.items()):
-        digest = (
-            base64.urlsafe_b64encode(hashlib.sha256(data).digest())
-            .rstrip(b"=")
-            .decode("ascii")
-        )
-        record_lines.append(f"{member_path},sha256={digest},{len(data)}")
-    record_path = f"{dist_info}/RECORD"
-    record_lines.append(f"{record_path},,")
-    entries[record_path] = ("\n".join(record_lines) + "\n").encode("utf-8")
-
-    with zipfile.ZipFile(wheel_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for member_path, data in sorted(entries.items()):
-            info = zipfile.ZipInfo(member_path, date_time=_FIXED_ZIP_TIME)
-            archive.writestr(info, data)
+    _write_deterministic_wheel(wheel_path, entries, record_path=f"{dist_info}/RECORD")
     return wheel_path
 
 
-def _copy_for_wheel_build(source_root: Path, dest_dir: Path) -> None:
+def _copy_for_wheel_build(selection: FileSelection, dest_dir: Path) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for current_dir, dirnames, filenames in os.walk(
-        source_root, topdown=True, followlinks=False
-    ):
-        dirnames[:] = sorted(
-            name for name in dirnames if name not in SKIPPED_DIR_NAMES
-        )
-        current_path = Path(current_dir)
-        for filename in sorted(filenames):
-            source_file = current_path / filename
-            if source_file.is_symlink() or not source_file.is_file():
-                continue
-            rel = source_file.relative_to(source_root)
-            if secret_text(rel.as_posix()):
-                continue
-            target_file = dest_dir / rel
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_file, target_file)
+    for decision in selection.suite_files:
+        if decision.path.lower().endswith(".whl"):
+            continue
+        target_file = dest_dir / decision.path
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(decision.source_path, target_file)
 
 
 def _build_local_wheel(
@@ -1389,7 +1729,9 @@ def _build_local_wheel(
     out_dir: Path,
     *,
     wheel_builder: Callable[[Path, Path], Path] | None,
+    environ: Mapping[str, str] | None = None,
 ) -> Path:
+    active_env = os.environ if environ is None else environ
     out_dir.mkdir(parents=True, exist_ok=True)
     if wheel_builder is not None:
         built_path = Path(wheel_builder(source_root, out_dir))
@@ -1409,7 +1751,7 @@ def _build_local_wheel(
 
     with tempfile.TemporaryDirectory(prefix="alk-wheel-build-") as build_tmp:
         build_copy = Path(build_tmp) / "source"
-        _copy_for_wheel_build(source_root, build_copy)
+        _copy_for_wheel_build(selection, build_copy)
         command = [
             sys.executable,
             "-m",
@@ -1427,17 +1769,19 @@ def _build_local_wheel(
                 text=True,
                 check=False,
                 timeout=_WHEEL_BUILD_TIMEOUT_SECONDS,
+                env=_scrubbed_build_env(active_env, allow_pip=False),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise HubError(
-                f"local wheel build failed: {exc}",
+                f"local wheel build failed: {outbound.redact_outbound_text(str(exc))}",
                 "install 'build' and your declared build backend, then re-run 'alk env push'.",
                 exit_code=EXIT_BAD_INPUT,
                 code="wheel_build_failed",
             ) from exc
 
         if completed.returncode != 0:
-            detail = " ".join((completed.stderr or completed.stdout).split())[:300]
+            raw_detail = " ".join((completed.stderr or completed.stdout).split())
+            detail = outbound.redact_outbound_text(raw_detail)[:300]
             hint = (
                 "add a PEP 517 pyproject.toml (e.g. hatchling) or install setuptools and wheel."
                 if has_setup_py and not has_pyproject
@@ -1468,12 +1812,46 @@ def _sanitize_built_wheel(
     selection: FileSelection,
 ) -> None:
     """Write a deterministic pure-Python wheel with withheld and secret files stripped."""
+    public_paths: set[str] = set()
+    public_hashes: set[str] = set()
+    for decision in selection.environment_files:
+        parts = PurePosixPath(decision.path).parts
+        public_paths.add(decision.path)
+        for index in range(1, max(1, len(parts) - 1)):
+            public_paths.add("/".join(parts[index:]))
+        digest = (
+            decision.sha256
+            if decision.sha256 is not None
+            else release_registry._sha256_file(decision.source_path)
+        )
+        public_hashes.add(digest)
+
     withheld_paths: set[str] = set()
+    withheld_suffixes: set[str] = set()
+    withheld_content_hashes: set[str] = set()
     for decision in selection.withheld_files:
         withheld_paths.add(decision.path)
+        parts = PurePosixPath(decision.path).parts
         for prefix in ("src/", "lib/"):
             if decision.path.startswith(prefix):
                 withheld_paths.add(decision.path[len(prefix) :])
+        for index in range(1, max(1, len(parts) - 1)):
+            suffix = "/".join(parts[index:])
+            if suffix not in public_paths:
+                withheld_suffixes.add(suffix)
+        size = (
+            decision.size
+            if decision.size is not None
+            else decision.source_path.stat().st_size
+        )
+        if size > 0:
+            digest = (
+                decision.sha256
+                if decision.sha256 is not None
+                else release_registry._sha256_file(decision.source_path)
+            )
+            if digest not in public_hashes:
+                withheld_content_hashes.add(digest)
 
     compiled_withheld = tuple(_compile_glob(pattern) for pattern in manifest.withheld)
     withheld_entrypoints = _declared_withheld_entrypoints(manifest)
@@ -1482,7 +1860,7 @@ def _sanitize_built_wheel(
         filename = PurePosixPath(member_path).name
         if filename in STRIPPED_FILE_NAMES or secret_text(member_path):
             return True
-        if member_path in withheld_paths:
+        if member_path in withheld_paths or member_path in withheld_suffixes:
             return True
         if _is_always_withheld_path(member_path):
             return True
@@ -1506,9 +1884,10 @@ def _sanitize_built_wheel(
         for info in source_zip.infolist():
             if info.is_dir():
                 continue
-            member_path = _validate_safe_zip_member(info.filename)
+            member_path = _safe_archive_member_path(info.filename)
             parts = PurePosixPath(member_path).parts
-            if len(parts) == 2 and parts[0].endswith(".dist-info"):
+            is_dist_info = len(parts) == 2 and parts[0].endswith(".dist-info")
+            if is_dist_info:
                 dist_info_dir = parts[0]
                 if parts[1] == "RECORD":
                     record_path = member_path
@@ -1516,6 +1895,12 @@ def _sanitize_built_wheel(
             if _is_excluded_member(member_path):
                 continue
             data = source_zip.read(info)
+            if (
+                not is_dist_info
+                and data
+                and hashlib.sha256(data).hexdigest() in withheld_content_hashes
+            ):
+                continue
             if any(pattern.search(data) for pattern in SECRET_CONTENT_PATTERNS):
                 raise HubError(
                     f"secret material detected in built wheel member {member_path!r}.",
@@ -1527,56 +1912,12 @@ def _sanitize_built_wheel(
 
     if record_path is None and dist_info_dir is not None:
         record_path = f"{dist_info_dir}/RECORD"
-    if record_path is not None:
-        record_lines: list[str] = []
-        for member_path, data in sorted(kept_entries.items()):
-            digest = (
-                base64.urlsafe_b64encode(hashlib.sha256(data).digest())
-                .rstrip(b"=")
-                .decode("ascii")
-            )
-            record_lines.append(f"{member_path},sha256={digest},{len(data)}")
-        record_lines.append(f"{record_path},,")
-        kept_entries[record_path] = ("\n".join(record_lines) + "\n").encode("utf-8")
-
-    dest_wheel_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(
-        dest_wheel_path, mode="w", compression=zipfile.ZIP_DEFLATED
-    ) as dest_zip:
-        for member_path, data in sorted(kept_entries.items()):
-            info = zipfile.ZipInfo(member_path, date_time=_FIXED_ZIP_TIME)
-            dest_zip.writestr(info, data)
+    _write_deterministic_wheel(dest_wheel_path, kept_entries, record_path=record_path)
 
 
 # ---------------------------------------------------------------------------
 # Input extraction (directory, packed archive, or sdist .tar.gz/.zip)
 # ---------------------------------------------------------------------------
-
-
-def _read_bounded_bytes(
-    stream: Any,
-    *,
-    remaining_budget: int,
-    limit_bytes: int,
-    member_name: str,
-) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = stream.read(65536)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > remaining_budget:
-            raise HubError(
-                f"unpacked archive exceeds maximum size ({_format_byte_size(limit_bytes)}) "
-                f"while extracting {member_name!r}.",
-                "reduce unpacked package size and try again.",
-                exit_code=EXIT_BAD_INPUT,
-                code="package_too_large",
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 def _extract_sdist_archive(
@@ -1627,7 +1968,7 @@ def _extract_sdist_archive(
                     )
                 if info.is_dir():
                     continue
-                member_path = _validate_safe_zip_member(info.filename)
+                member_path = _safe_archive_member_path(info.filename)
                 if member_path in seen_members:
                     raise HubError(
                         f"sdist archive contains duplicate entry {member_path!r}.",
@@ -1637,7 +1978,7 @@ def _extract_sdist_archive(
                     )
                 seen_members.add(member_path)
                 with archive.open(info, mode="r") as stream:
-                    data = _read_bounded_bytes(
+                    data = _read_bounded_stream(
                         stream,
                         remaining_budget=max_archive_bytes - total_extracted,
                         limit_bytes=max_archive_bytes,
@@ -1648,65 +1989,17 @@ def _extract_sdist_archive(
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
     elif any(lower_name.endswith(suffix) for suffix in _SDIST_TAR_SUFFIXES):
-        try:
-            with tarfile.open(archive_path, mode="r:*") as archive:
-                members = archive.getmembers()
-                if len(members) > MAX_ARCHIVE_MEMBERS:
-                    raise HubError(
-                        f"archive member count ({len(members)}) exceeds limit ({MAX_ARCHIVE_MEMBERS}).",
-                        "reduce file count in the archive and try again.",
-                        exit_code=EXIT_BAD_INPUT,
-                        code="package_too_large",
-                    )
-                for member in members:
-                    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                        raise HubError(
-                            f"refusing unsafe tar entry {member.name!r} in sdist archive.",
-                            "remove symlinks, hardlinks, and special files from the archive.",
-                            exit_code=EXIT_BAD_INPUT,
-                            code="package_unsafe_path",
-                        )
-                    if member.isdir():
-                        continue
-                    if not member.isreg():
-                        raise HubError(
-                            f"unsupported tar entry type for {member.name!r}.",
-                            "include regular files only in the source archive.",
-                            exit_code=EXIT_BAD_INPUT,
-                            code="package_unsafe_path",
-                        )
-                    member_path = _validate_safe_zip_member(member.name)
-                    if member_path in seen_members:
-                        raise HubError(
-                            f"sdist archive contains duplicate entry {member_path!r}.",
-                            "recreate the source archive without duplicate paths.",
-                            exit_code=EXIT_BAD_INPUT,
-                            code="package_unsafe_path",
-                        )
-                    seen_members.add(member_path)
-                    extracted = archive.extractfile(member)
-                    if extracted is None:
-                        continue
-                    with extracted:
-                        data = _read_bounded_bytes(
-                            extracted,
-                            remaining_budget=max_archive_bytes - total_extracted,
-                            limit_bytes=max_archive_bytes,
-                            member_name=member_path,
-                        )
-                    total_extracted += len(data)
-                    target = extract_dir / member_path
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(data)
-        except HubError:
-            raise
-        except (tarfile.TarError, OSError) as exc:
-            raise HubError(
-                f"could not read source archive {archive_path}: {exc}",
-                "pass a valid source directory or sdist archive (.tar.gz or .zip).",
-                exit_code=EXIT_BAD_INPUT,
-                code="package_invalid",
-            ) from exc
+        entries = _read_tar_entries(
+            archive_path,
+            max_archive_bytes=max_archive_bytes,
+            max_unpacked_bytes=max_archive_bytes,
+            max_members=MAX_ARCHIVE_MEMBERS,
+            label=archive_path.name,
+            require_gzip=False,
+            exit_code=EXIT_BAD_INPUT,
+            invalid_code="package_invalid",
+        )
+        _write_entries_to_directory(entries, extract_dir)
     else:
         raise HubError(
             f"unsupported package input file {archive_path.name!r}.",
@@ -1729,14 +2022,48 @@ def _extract_sdist_archive(
     )
 
 
-def _archive_has_package_lock(archive_path: Path) -> bool:
+def _archive_has_package_lock(
+    archive_path: Path,
+    *,
+    max_archive_bytes: int = MAX_UPLOAD_ARCHIVE_BYTES,
+    max_members: int = MAX_ARCHIVE_MEMBERS,
+) -> bool:
     if not archive_path.name.lower().endswith((".tar.gz", ".tgz")):
         return False
+    member_count = 0
     try:
-        with tarfile.open(archive_path, mode="r:gz") as archive:
-            return LOCK_FILENAME in set(archive.getnames())
-    except (tarfile.TarError, OSError):
+        with archive_path.open("rb") as raw_fh:
+            with _open_decompressed_stream(raw_fh, require_gzip=True) as decompressed:
+                bounded = _BoundedDecompressStream(
+                    decompressed,
+                    max_unpacked_bytes=max_archive_bytes,
+                    label=archive_path.name,
+                    exit_code=EXIT_BAD_INPUT,
+                )
+                with tarfile.open(fileobj=bounded, mode="r|") as archive:
+                    while True:
+                        member = archive.next()
+                        if member is None:
+                            break
+                        member_count += 1
+                        bounded.seen_members = member_count
+                        if member_count > max_members:
+                            raise HubError(
+                                f"archive member count exceeds limit ({max_members}).",
+                                "reduce file count in the archive and try again.",
+                                exit_code=EXIT_BAD_INPUT,
+                                code="package_too_large",
+                            )
+                        cleaned = member.name
+                        while cleaned.startswith("./"):
+                            cleaned = cleaned[2:]
+                        if cleaned == LOCK_FILENAME:
+                            return True
+    except HubError:
+        raise
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError):
         return False
+    return False
 
 
 def _materialize_input_source(
@@ -1764,7 +2091,17 @@ def _materialize_input_source(
             code="package_invalid",
         )
 
-    if _archive_has_package_lock(source_path):
+    archive_size = source_path.stat().st_size
+    if archive_size > max_archive_bytes:
+        raise HubError(
+            f"archive size ({_format_byte_size(archive_size)}) exceeds the "
+            f"{_format_byte_size(max_archive_bytes)} upload limit.",
+            "reduce package size below 200 MiB and try again.",
+            exit_code=EXIT_BAD_INPUT,
+            code="package_too_large",
+        )
+
+    if _archive_has_package_lock(source_path, max_archive_bytes=max_archive_bytes):
         try:
             loaded = read_package(source_path, max_archive_bytes=max_archive_bytes)
         except PackageSizeError as exc:
@@ -1808,7 +2145,10 @@ def _stage_package_for_push(
     wheel_builder: Callable[[Path, Path], Path] | None,
     wheel_downloader: Callable[[Path, Path], Sequence[Path]] | None,
     max_unpacked_bytes: int | None,
-    max_archive_bytes: int,
+    visibility: PushVisibility = PushVisibility.PRIVATE,
+    allow_network: bool = True,
+    offline_code: str = "local_only",
+    environ: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Build wheels, bundle hash-pinned dependencies, and verify unpacked size budgets."""
     try:
@@ -1851,9 +2191,11 @@ def _stage_package_for_push(
         else MAX_PYTHON_WHEEL_UNPACKED_BYTES
     )
 
-    existing_wheels: list[Path] = []
+    prebuilt_package_wheels: list[Path] = []
+    source_dep_wheels: list[tuple[str, Path]] = []
     for decision in selection.suite_files:
-        name_lower = PurePosixPath(decision.path).name.lower()
+        parts = PurePosixPath(decision.path).parts
+        name_lower = parts[-1].lower()
         rel_lower = decision.path.lower()
         # Raw setup.py is replaced by the locally built pure-Python wheel.
         if name_lower == "setup.py":
@@ -1872,17 +2214,60 @@ def _stage_package_for_push(
                 exit_code=EXIT_BAD_INPUT,
                 code="wheel_not_supported",
             )
+        if rel_lower.endswith(".whl"):
+            if len(parts) == 3 and parts[0] == WHEELS_DIRNAME and parts[1] == "deps":
+                source_dep_wheels.append((decision.path, decision.source_path))
+                continue
+            if len(parts) == 2 and parts[0] == WHEELS_DIRNAME:
+                prebuilt_package_wheels.append(decision.source_path)
+                continue
+            raise HubError(
+                f"unexpected wheel file {decision.path!r} outside '{WHEELS_DIRNAME}/' or '{DEPENDENCY_WHEELS_SUBDIR}/'.",
+                "remove stray .whl files from the package directory and pin dependencies in requirements.lock.",
+                exit_code=EXIT_BAD_INPUT,
+                code="wheel_not_supported",
+            )
         dest = staged_dir / decision.path
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(decision.source_path, dest)
-        if rel_lower.endswith(".whl"):
-            existing_wheels.append(dest)
+
+    requirements_lock_path = source_root / REQUIREMENTS_LOCK_FILENAME
+    if source_dep_wheels:
+        if not requirements_lock_path.is_file():
+            raise HubError(
+                f"unpinned dependency wheel {source_dep_wheels[0][0]!r} is not allowed without {REQUIREMENTS_LOCK_FILENAME}.",
+                f"remove pre-existing wheels under '{DEPENDENCY_WHEELS_SUBDIR}/' or pin them in {REQUIREMENTS_LOCK_FILENAME}.",
+                exit_code=EXIT_BAD_INPUT,
+                code="dependency_unpinned",
+            )
+        pinned_by_key = {
+            (req.normalized_name, req.version): req
+            for req in parse_requirements_lock(requirements_lock_path)
+        }
+        for rel_path, dep_wheel_path in source_dep_wheels:
+            dist_name, dist_version = _parse_wheel_filename(dep_wheel_path.name)
+            requirement = pinned_by_key.get((dist_name, dist_version))
+            if requirement is None:
+                raise HubError(
+                    f"pre-existing dependency wheel {rel_path!r} is not pinned in {REQUIREMENTS_LOCK_FILENAME}.",
+                    f"remove {rel_path!r} or pin it with '--hash=sha256:...' in {REQUIREMENTS_LOCK_FILENAME}.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="dependency_unpinned",
+                )
+            actual_sha = release_registry._sha256_file(dep_wheel_path)
+            if actual_sha not in requirement.sha256_hashes:
+                raise HubError(
+                    f"sha256 hash mismatch for pre-existing dependency wheel {rel_path!r}.",
+                    f"replace {rel_path!r} or update its '--hash=sha256:...' pin in {REQUIREMENTS_LOCK_FILENAME}.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="dependency_hash_mismatch",
+                )
 
     has_build_config = (
         (source_root / "pyproject.toml").is_file()
         or (source_root / "setup.py").is_file()
     )
-    if wheel_builder is not None or has_build_config or not existing_wheels:
+    if wheel_builder is not None or has_build_config or not prebuilt_package_wheels:
         with tempfile.TemporaryDirectory(prefix="alk-wheel-out-") as wheel_out_tmp:
             built_wheel = _build_local_wheel(
                 source_root,
@@ -1890,15 +2275,24 @@ def _stage_package_for_push(
                 selection,
                 Path(wheel_out_tmp),
                 wheel_builder=wheel_builder,
+                environ=environ,
             )
             validate_pure_python_wheel(built_wheel, max_unpacked_bytes=unpacked_limit)
             target_wheel = staged_dir / WHEELS_DIRNAME / built_wheel.name
             _sanitize_built_wheel(built_wheel, target_wheel, manifest, selection)
+    elif len(prebuilt_package_wheels) == 1:
+        prebuilt_wheel = prebuilt_package_wheels[0]
+        validate_pure_python_wheel(prebuilt_wheel, max_unpacked_bytes=unpacked_limit)
+        target_wheel = staged_dir / WHEELS_DIRNAME / prebuilt_wheel.name
+        _sanitize_built_wheel(prebuilt_wheel, target_wheel, manifest, selection)
     else:
-        for existing_wheel in existing_wheels:
-            validate_pure_python_wheel(existing_wheel, max_unpacked_bytes=unpacked_limit)
+        raise HubError(
+            f"found {len(prebuilt_package_wheels)} pre-built wheels under '{WHEELS_DIRNAME}/' without build configuration.",
+            "keep at most one pre-built package wheel under 'wheels/' or add pyproject.toml.",
+            exit_code=EXIT_BAD_INPUT,
+            code="wheel_not_supported",
+        )
 
-    requirements_lock_path = source_root / REQUIREMENTS_LOCK_FILENAME
     if requirements_lock_path.is_file():
         bundled_deps_dir = source_root / DEPENDENCY_WHEELS_SUBDIR
         effective_wheelhouse = (
@@ -1916,6 +2310,10 @@ def _stage_package_for_push(
             wheelhouse=effective_wheelhouse,
             wheel_downloader=wheel_downloader,
             max_unpacked_bytes=unpacked_limit,
+            visibility=visibility,
+            allow_network=allow_network,
+            offline_code=offline_code,
+            environ=environ,
         )
         warnings.extend(dep_warnings)
 
@@ -1937,13 +2335,6 @@ def _stage_package_for_push(
             f"unpacked python_wheel package size ({_format_byte_size(total_unpacked)}) "
             f"exceeds the {_format_byte_size(unpacked_limit)} limit (64 MiB cap including dependencies).",
             "reduce package or dependency wheel size and try again.",
-            exit_code=EXIT_BAD_INPUT,
-            code="package_too_large",
-        )
-    if staged_bytes > max_archive_bytes and total_unpacked > max_archive_bytes:
-        raise HubError(
-            f"package size exceeds the {_format_byte_size(max_archive_bytes)} limit.",
-            "reduce package size below 200 MiB and try again.",
             exit_code=EXIT_BAD_INPUT,
             code="package_too_large",
         )
@@ -2028,7 +2419,12 @@ class _SubmissionPollAdapter:
 
     def get(self, submission_id: str) -> dict[str, Any]:
         url = f"{self._base_url}{SUBMISSIONS_ENDPOINT}{submission_id}/"
-        response = self._client.get(url, headers=self._headers)
+        try:
+            response = self._client.get(url, headers=self._headers)
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(str(exc)) from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise ConnectionError(str(exc)) from exc
         if response.status_code < 200 or response.status_code >= 300:
             raise _extract_error_from_response(response)
         try:
@@ -2100,17 +2496,16 @@ def _upload_and_wait_submission(
     base_url: str,
     api_key: str,
     secret_key: str,
+    environ: Mapping[str, str],
     files_sent: tuple[str, ...],
     warnings: tuple[str, ...],
     local_certificate: Mapping[str, Any],
 ) -> PushResult:
     secret_plan = _auth_secret_plan(api_key, secret_key)
-    headers = {
-        "X-Api-Key": api_key,
-        "X-Secret-Key": secret_key,
-        "Accept": "application/json",
-    }
-    archive_bytes = packed.archive_path.read_bytes()
+    declared_secrets = tuple(
+        value for value in secret_plan.values.values() if isinstance(value, str) and value
+    )
+    headers = _platform_headers(api_key, secret_key, environ)
     submissions_url = f"{base_url}{SUBMISSIONS_ENDPOINT}"
     timeout = httpx.Timeout(harness_submit.BUNDLE_UPLOAD_TIMEOUT, connect=30.0)
 
@@ -2119,30 +2514,41 @@ def _upload_and_wait_submission(
             timeout=timeout,
             trust_env=not _is_loopback_url(base_url),
         ) as client:
-            response = client.post(
-                submissions_url,
-                headers=headers,
-                data={
-                    "visibility": visibility.value,
-                    "ref": manifest.ref.canonical,
-                    "package_digest": packed.package_digest,
-                    "archive_sha256": packed.archive_sha256,
-                },
-                files={
-                    "file": (
-                        PACKAGE_ARCHIVE_FILENAME,
-                        archive_bytes,
-                        "application/gzip",
-                    )
-                },
-            )
+            with packed.archive_path.open("rb") as archive_stream:
+                response = client.post(
+                    submissions_url,
+                    headers=headers,
+                    data={
+                        "visibility": visibility.value,
+                        "ref": manifest.ref.canonical,
+                        "package_digest": packed.package_digest,
+                        "archive_sha256": packed.archive_sha256,
+                    },
+                    files={
+                        "file": (
+                            PACKAGE_ARCHIVE_FILENAME,
+                            archive_stream,
+                            "application/gzip",
+                        )
+                    },
+                )
             if response.status_code == 404:
+                http_err = _extract_error_from_response(response)
+                if _classify_404_is_feature_disabled(http_err):
+                    raise HubError(
+                        "private registry is not enabled for this deployment (HTTP 404).",
+                        "ask your deployment administrator to enable ENV_HUB_PRIVATE_PUBLISH "
+                        "or publish locally with '--registry DIR'.",
+                        exit_code=EXIT_REJECTED,
+                        code="feature_not_enabled",
+                    )
+                reason = harness_submit._platform_reason(http_err, secret_plan)
+                err_code = (getattr(http_err, "code", "") or "").strip().lower() or "not_found"
                 raise HubError(
-                    "private registry is not enabled for this deployment (HTTP 404).",
-                    "ask your deployment administrator to enable ENV_HUB_PRIVATE_PUBLISH "
-                    "or publish locally with '--registry DIR'.",
+                    f"hub submission failed: {reason or 'HTTP 404'}",
+                    "verify the publisher handle and organization access, or publish locally with '--registry DIR'.",
                     exit_code=EXIT_REJECTED,
-                    code="feature_not_enabled",
+                    code=err_code,
                 )
             if response.status_code < 200 or response.status_code >= 300:
                 http_err = _extract_error_from_response(response)
@@ -2193,7 +2599,7 @@ def _upload_and_wait_submission(
             exit_code=EXIT_REJECTED,
             code=getattr(exc, "code", "") or f"http_{exc.status_code}",
         ) from None
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
         raise HubError(
             f"could not reach hub endpoint ({type(exc).__name__}).",
             "verify network connectivity and HARNESS_PLATFORM_URL, or use '--registry DIR'.",
@@ -2209,7 +2615,7 @@ def _upload_and_wait_submission(
             code="submission_timeout",
         )
 
-    submission_body = terminal_document["submission"]
+    submission_body = _redact_json_value(terminal_document["submission"], declared_secrets)
     terminal_state = terminal_document["status"]["state"]
     if terminal_state != "completed":
         reason = _extract_hosted_rejection_reason(submission_body, secret_plan)
@@ -2289,6 +2695,13 @@ def _check_push_license(
     *,
     visibility: PushVisibility,
 ) -> LicenseDecision:
+    if visibility is PushVisibility.PUBLIC and manifest.kind is PackageKind.BUNDLE_V2:
+        raise HubError(
+            "bundle_v2 packages contain agent source and cannot be pushed with public visibility.",
+            "push bundle_v2 packages privately (or with team/org visibility) instead.",
+            exit_code=EXIT_BAD_INPUT,
+            code="package_contains_agent",
+        )
     decision = evaluate_licenses(
         manifest.license.package,
         [entry.spdx for entry in manifest.license.data],
@@ -2356,7 +2769,10 @@ def push_package(
     base: str | Path | None = None,
     base_url: str | None = None,
     wheelhouse: str | Path | None = None,
+    trust: str | None = None,
     interactive: bool | None = None,
+    prompt_fn: Callable[[str], str] | None = None,
+    ledger_path: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
     max_archive_bytes: int = MAX_UPLOAD_ARCHIVE_BYTES,
     max_unpacked_bytes: int | None = None,
@@ -2366,6 +2782,9 @@ def push_package(
     """Build, certify locally, confirm, and publish an environment package privately or to a folder registry."""
     active_env = os.environ if environ is None else environ
     is_remote = registry_dir is None
+    kill_switch_active = _mode.kill_switch_set(active_env)
+    allow_network = not (local_only or kill_switch_active)
+    offline_code = "local_only" if local_only else "telemetry_off"
 
     if is_remote:
         if visibility is not PushVisibility.PRIVATE:
@@ -2382,7 +2801,7 @@ def push_package(
                 exit_code=EXIT_BAD_INPUT,
                 code="local_only",
             )
-        if _mode.kill_switch_set(active_env):
+        if kill_switch_active:
             raise HubError(
                 f"remote push is refused while {_mode.KILL_SWITCH} is off.",
                 f"unset {_mode.KILL_SWITCH} to upload remotely, or pass '--registry DIR' for a local folder registry.",
@@ -2393,6 +2812,69 @@ def push_package(
     source_path = Path(source).expanduser()
     base_path = Path(base).expanduser() if base is not None else None
     wheelhouse_path = Path(wheelhouse).expanduser() if wheelhouse is not None else None
+
+    if trust is not None and not _is_valid_digest(trust):
+        raise HubError(
+            f"invalid --trust digest {trust!r}: expected 'sha256:<64 lowercase hex characters>'.",
+            "pass the exact package digest as '--trust sha256:<hex>' or omit '--trust'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="invalid_trust_digest",
+        )
+
+    if base_path is None:
+        verify_execution_trust(
+            source_path,
+            trust=trust,
+            interactive=interactive,
+            prompt_fn=prompt_fn,
+            ledger_path=ledger_path,
+            environ=active_env,
+        )
+    else:
+        source_pulled = lookup_pulled_package(
+            source_path,
+            ledger_path=ledger_path,
+            environ=active_env,
+        )
+        base_pulled = lookup_pulled_package(
+            base_path,
+            ledger_path=ledger_path,
+            environ=active_env,
+        )
+        if source_pulled is None and base_pulled is not None:
+            verify_execution_trust(
+                source_path,
+                trust=None,
+                interactive=interactive,
+                prompt_fn=prompt_fn,
+                ledger_path=ledger_path,
+                environ=active_env,
+            )
+            verify_execution_trust(
+                base_path,
+                trust=trust,
+                interactive=interactive,
+                prompt_fn=prompt_fn,
+                ledger_path=ledger_path,
+                environ=active_env,
+            )
+        else:
+            verify_execution_trust(
+                source_path,
+                trust=trust,
+                interactive=interactive,
+                prompt_fn=prompt_fn,
+                ledger_path=ledger_path,
+                environ=active_env,
+            )
+            verify_execution_trust(
+                base_path,
+                trust=None,
+                interactive=interactive,
+                prompt_fn=prompt_fn,
+                ledger_path=ledger_path,
+                environ=active_env,
+            )
 
     with tempfile.TemporaryDirectory(prefix="alk-env-push-") as push_tmp:
         scratch = Path(push_tmp)
@@ -2423,6 +2905,44 @@ def push_package(
         _verify_expected_ref(manifest, expected_ref)
         license_decision = _check_push_license(manifest, visibility=visibility)
 
+        cert_base_path: Path | None = base_path
+        if (
+            base_path is not None
+            and manifest.base is not None
+            and manifest.kind in (PackageKind.PYTHON_WHEEL, PackageKind.RELEASE_PAIR)
+        ):
+            from . import fork as envkit_fork
+
+            materialized_dir = scratch / "materialized_fork"
+            try:
+                materialized = envkit_fork.apply_fork_overrides(
+                    source_root,
+                    base_path,
+                    materialized_dir,
+                    overwrite=True,
+                    environ=active_env,
+                )
+                if materialized.manifest.kind is PackageKind.PYTHON_WHEEL:
+                    envkit_fork._check_python_wheel_fork_split_leak(
+                        materialized.destination,
+                        materialized.manifest,
+                        materialized.base_held_out_keys,
+                        hosted=envkit_fork.is_hosted_or_sandbox_process(active_env),
+                        environ=active_env,
+                    )
+            except envkit_fork.ForkError as exc:
+                raise HubError(
+                    exc.what,
+                    exc.next_step,
+                    exit_code=exc.exit_code,
+                    code=exc.code,
+                    payload=exc.payload,
+                ) from exc
+            source_root = materialized.destination
+            manifest = materialized.manifest
+            license_decision = _check_push_license(manifest, visibility=visibility)
+            cert_base_path = None
+
         staged_dir = scratch / "staged"
         warnings = _stage_package_for_push(
             source_root,
@@ -2432,14 +2952,17 @@ def push_package(
             wheel_builder=wheel_builder,
             wheel_downloader=wheel_downloader,
             max_unpacked_bytes=max_unpacked_bytes,
-            max_archive_bytes=max_archive_bytes,
+            visibility=visibility,
+            allow_network=allow_network,
+            offline_code=offline_code,
+            environ=active_env,
         )
 
         # Certify the exact staged package locally before asking to upload or publish.
         cert_result = certify_package(
             staged_dir,
             output_dir=scratch / "local_cert",
-            base=base_path,
+            base=cert_base_path,
             environ=active_env,
         )
         if cert_result.exit_code != EXIT_CERTIFIED:
@@ -2582,6 +3105,7 @@ def push_package(
             base_url=resolved_base_url,
             api_key=api_key,
             secret_key=secret_key,
+            environ=active_env,
             files_sent=tuple(path for path, _ in archive_entries),
             warnings=tuple(warnings),
             local_certificate=cert_result.certificate,
@@ -2636,7 +3160,7 @@ def _validate_digest_field(
                 code="invalid_response",
             )
         return ""
-    if not isinstance(raw_value, str) or _TRUST_DIGEST_RE.fullmatch(raw_value) is None:
+    if not _is_valid_digest(raw_value):
         raise HubError(
             f"hub pull response returned an invalid {label}: {raw_value!r}.",
             "expected 'sha256:<64 lowercase hex characters>'.",
@@ -2761,106 +3285,23 @@ def _safe_read_tar_gz_entries(
     max_members: int = MAX_ARCHIVE_MEMBERS,
     label: str = "archive",
 ) -> dict[str, bytes]:
-    archive_size = archive_path.stat().st_size
-    if archive_size > max_archive_bytes:
-        raise HubError(
-            f"{label} size ({_format_byte_size(archive_size)}) exceeds the "
-            f"{_format_byte_size(max_archive_bytes)} limit.",
-            "refuse oversized archives and check package integrity.",
-            exit_code=EXIT_REJECTED,
-            code="package_too_large",
-        )
-
-    entries: dict[str, bytes] = {}
-    total_unpacked = 0
-    try:
-        with tarfile.open(archive_path, mode="r:gz") as archive:
-            members = archive.getmembers()
-            if len(members) > max_members:
-                raise HubError(
-                    f"{label} member count ({len(members)}) exceeds limit ({max_members}).",
-                    "refuse archives with excessive file counts.",
-                    exit_code=EXIT_REJECTED,
-                    code="package_too_large",
-                )
-            for member in members:
-                if member.issym() or member.islnk():
-                    raise HubError(
-                        f"refusing symlink or hardlink entry {member.name!r} in {label}.",
-                        "pulled archives must contain regular files only.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_unsafe_path",
-                    )
-                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
-                    raise HubError(
-                        f"refusing device or FIFO entry {member.name!r} in {label}.",
-                        "pulled archives must contain regular files only.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_unsafe_path",
-                    )
-                if member.isdir():
-                    raw_dir = member.name.rstrip("/")
-                    if raw_dir and raw_dir != ".":
-                        _validate_safe_zip_member(raw_dir)
-                    continue
-                if not member.isreg():
-                    raise HubError(
-                        f"refusing unsupported entry type {member.name!r} in {label}.",
-                        "pulled archives must contain regular files only.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_unsafe_path",
-                    )
-                rel_path = _validate_safe_zip_member(member.name)
-                if rel_path in entries:
-                    raise HubError(
-                        f"refusing duplicate entry {rel_path!r} in {label}.",
-                        "pulled archives must not contain duplicate member paths.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_unsafe_path",
-                    )
-                if member.size < 0 or total_unpacked + member.size > max_unpacked_bytes:
-                    raise HubError(
-                        f"unpacked {label} size exceeds maximum limit "
-                        f"({_format_byte_size(max_unpacked_bytes)}).",
-                        "refuse oversized archives and verify package contents.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_too_large",
-                    )
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    raise HubError(
-                        f"failed to read entry {rel_path!r} from {label}.",
-                        "re-run 'alk env pull' to download a clean archive.",
-                        exit_code=EXIT_REJECTED,
-                        code="package_integrity_error",
-                    )
-                with extracted:
-                    data = _read_bounded_bytes(
-                        extracted,
-                        remaining_budget=max_unpacked_bytes - total_unpacked,
-                        limit_bytes=max_unpacked_bytes,
-                        member_name=rel_path,
-                    )
-                total_unpacked += len(data)
-                entries[rel_path] = data
-    except HubError:
-        raise
-    except (tarfile.TarError, OSError) as exc:
-        raise HubError(
-            f"could not read {label} tar.gz archive: {exc}",
-            "re-run 'alk env pull' or verify the archive on the registry.",
-            exit_code=EXIT_REJECTED,
-            code="package_integrity_error",
-        ) from exc
-
-    return entries
+    return _read_tar_entries(
+        archive_path,
+        max_archive_bytes=max_archive_bytes,
+        max_unpacked_bytes=max_unpacked_bytes,
+        max_members=max_members,
+        label=label,
+        require_gzip=True,
+        exit_code=EXIT_REJECTED,
+        invalid_code="package_integrity_error",
+    )
 
 
 def _write_entries_to_directory(entries: Mapping[str, bytes], target_dir: Path) -> None:
     resolved_root = target_dir.resolve()
     resolved_root.mkdir(parents=True, exist_ok=True)
     for rel_path in sorted(entries):
-        safe_path = _validate_safe_zip_member(rel_path)
+        safe_path = _safe_archive_member_path(rel_path, exit_code=EXIT_REJECTED)
         file_target = (resolved_root / safe_path).resolve()
         if resolved_root not in file_target.parents:
             raise HubError(
@@ -2939,24 +3380,9 @@ def _raise_pull_http_error(
         raw_body = None
 
     err_code = (getattr(http_err, "code", "") or "").strip().lower()
-    raw_msg = (
-        str(http_err.body.get("message") or "").strip().lower()
-        if isinstance(getattr(http_err, "body", None), Mapping)
-        else ""
-    )
 
     if response.status_code == 404:
-        is_explicit_disabled = (
-            err_code in _FEATURE_DISABLED_CODES or "not enabled" in raw_msg
-        )
-        is_missing_entry = not is_explicit_disabled and (
-            err_code in _ENTRY_NOT_FOUND_CODES
-            or any(
-                keyword in raw_msg
-                for keyword in ("environment", "entry", "version", "package", "publisher")
-            )
-        )
-        if is_missing_entry:
+        if not _classify_404_is_feature_disabled(http_err):
             detail_suffix = f": {reason}" if reason else " (HTTP 404)"
             raise HubError(
                 f"environment {parsed_ref.canonical} was not found{detail_suffix}.",
@@ -3470,7 +3896,7 @@ def _pull_from_hub(
         archive_sha256=verified_archive_sha,
         destination=str(final_destination),
         source=PullSource.HUB,
-        pulled_at=_utc_now_iso(),
+        pulled_at=release_registry._now_iso(),
         environment_digest=environment_digest,
         suite_digest=suite_digest,
         public_suite_digest=public_suite_digest,
@@ -3640,7 +4066,7 @@ def _pull_from_registry(
         )
 
     expected_sha_hex = str(reg_manifest.get("sha256") or "")
-    actual_sha_hex = _sha256_bytes(archive_path.read_bytes())
+    actual_sha_hex = release_registry._sha256_file(archive_path)
     if not expected_sha_hex or not secrets.compare_digest(actual_sha_hex, expected_sha_hex):
         raise HubError(
             f"archive sha256 mismatch for {resolved_ref.canonical}: "
@@ -3668,7 +4094,7 @@ def _pull_from_registry(
         if isinstance(metadata, Mapping)
         else ""
     )
-    if metadata_pkg_digest and _TRUST_DIGEST_RE.fullmatch(metadata_pkg_digest) is None:
+    if metadata_pkg_digest and not _is_valid_digest(metadata_pkg_digest):
         raise HubError(
             f"registry metadata contains invalid package_digest {metadata_pkg_digest!r}.",
             "re-publish the release to the folder registry.",
@@ -3766,7 +4192,7 @@ def _pull_from_registry(
         archive_sha256=verified_archive_sha,
         destination=str(final_destination),
         source=PullSource.REGISTRY,
-        pulled_at=_utc_now_iso(),
+        pulled_at=release_registry._now_iso(),
     )
     _record_pulled_package(record, ledger_path=ledger_path, environ=environ)
 
@@ -3931,6 +4357,7 @@ def _cmd_push(parsed: argparse.Namespace) -> int:
             base=parsed.base,
             base_url=parsed.base_url,
             wheelhouse=parsed.wheelhouse,
+            trust=getattr(parsed, "trust", None),
         )
     except HubError as exc:
         if exc.payload is not None:
@@ -4039,6 +4466,7 @@ def register_cli_subcommands(
         default=None,
         help="Local directory of pure-Python wheels to satisfy requirements.lock offline.",
     )
+    add_trust_argument(p_push)
 
     p_pull = subparsers.add_parser(
         HubCommand.PULL.value,

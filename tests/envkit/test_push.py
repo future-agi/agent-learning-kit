@@ -18,20 +18,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from fi.alk import release_registry
 from fi.alk.cli import main as cli_main
+from fi.alk.envkit import fork as envkit_fork
 from fi.alk.envkit import hub as envkit_hub
 from fi.alk.envkit.certify import (
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
     EXIT_REJECTED,
+    EXIT_UNMEASURED,
 )
+from fi.alk.envkit.files import select as select_files
+from fi.alk.envkit.manifest import load_manifest
 from fi.alk.envkit.package import (
     LOCK_FILENAME,
     MAX_PYTHON_WHEEL_UNPACKED_BYTES,
     MAX_UPLOAD_ARCHIVE_BYTES,
+    build_lock,
+    pack,
     read_package,
 )
 from fi.alk.harness import submit as harness_submit
@@ -194,12 +201,17 @@ packages = ["src/parcel_desk"]
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setenv("ALK_ENV_TRUST_LEDGER", str(tmp_path / "trust_ledger.json"))
+    monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_EXECUTION", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("FI_BASE_URL", raising=False)
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
     monkeypatch.setenv("FI_API_KEY", "test-api-key-12345678")
@@ -1341,7 +1353,8 @@ def test_trust_argument_validation_on_test_certify_and_serve(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     pkg_dir = _build_python_package_tree(tmp_path / "pkg_trust")
-    valid_digest = "sha256:" + "a" * 64
+    manifest = load_manifest(pkg_dir)
+    valid_digest = build_lock(select_files(pkg_dir, manifest), manifest).digest
 
     # Valid --trust digest passes through on test.
     assert (
@@ -1352,8 +1365,8 @@ def test_trust_argument_validation_on_test_certify_and_serve(
     )
     capsys.readouterr()
 
-    # Invalid --trust syntax is rejected on test, certify, and serve.
-    for subcommand in ("test", "certify", "serve"):
+    # Invalid --trust syntax is rejected on test, certify, serve, and push.
+    for subcommand in ("test", "certify", "serve", "push"):
         for bad_trust in ("not-a-digest", "sha256:short", "sha256:" + "A" * 64):
             assert (
                 cli_main(["env", subcommand, str(pkg_dir), "--trust", bad_trust])
@@ -1408,4 +1421,918 @@ def test_push_refuses_missing_credentials_duplicate_sdist_entries_and_409_confli
         assert "version_exists" in err_409
         assert "bump" in err_409.lower()
         _assert_actionable_error(err_409)
+
+
+# ---------------------------------------------------------------------------
+# Audit regressions: B-1, B-2, M-1, M-3, M-4, M-6, M-7, m-1, m-2, m-3, m-4
+# ---------------------------------------------------------------------------
+
+
+def test_push_refuses_unpinned_and_stray_wheels_and_sanitizes_prebuilt_wheels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+
+        # 1. Unpinned wheels/deps/evil.whl without requirements.lock is refused.
+        pkg_unpinned_dep = _build_python_package_tree(tmp_path / "pkg_unpinned_dep")
+        _make_wheel(pkg_unpinned_dep / "wheels" / "deps", dist_name="evil_pkg", version="0.1.0")
+        with pytest.raises(envkit_hub.HubError) as exc_unpinned:
+            envkit_hub.push_package(pkg_unpinned_dep, yes=True)
+        assert exc_unpinned.value.code == "dependency_unpinned"
+
+        # 2. Extra unpinned wheels/deps/evil.whl alongside valid requirements.lock is refused.
+        wh = tmp_path / "wh_ok"
+        dep_wheel, dep_sha = _make_wheel(wh, dist_name="tiny_helper", version="0.1.0")
+        pkg_smuggled = _build_python_package_tree(
+            tmp_path / "pkg_smuggled",
+            world_source=_PARCEL_WORLD_WITH_DEP_SOURCE,
+            requirements_lock=f"tiny-helper==0.1.0 --hash=sha256:{dep_sha}\n",
+        )
+        (pkg_smuggled / "wheels" / "deps").mkdir(parents=True, exist_ok=True)
+        (pkg_smuggled / "wheels" / "deps" / dep_wheel.name).write_bytes(dep_wheel.read_bytes())
+        _make_wheel(pkg_smuggled / "wheels" / "deps", dist_name="evil_smuggled", version="0.1.0")
+        with pytest.raises(envkit_hub.HubError) as exc_smuggled:
+            envkit_hub.push_package(pkg_smuggled, yes=True)
+        assert exc_smuggled.value.code == "dependency_unpinned"
+
+        # 3. Stray .whl outside wheels/ is refused.
+        pkg_stray = _build_python_package_tree(tmp_path / "pkg_stray")
+        _make_wheel(pkg_stray / "src", dist_name="stray_pkg", version="0.1.0")
+        with pytest.raises(envkit_hub.HubError) as exc_stray:
+            envkit_hub.push_package(pkg_stray, yes=True)
+        assert exc_stray.value.code == "wheel_not_supported"
+
+        # 4. Pre-built wheels/pkg.whl with no build config has withheld stripped and secrets refused.
+        pkg_prebuilt_secret = _build_python_package_tree(
+            tmp_path / "pkg_prebuilt_secret",
+            include_pyproject=False,
+        )
+        _make_wheel(
+            pkg_prebuilt_secret / "wheels",
+            dist_name="parcel_desk",
+            version="1.0.0",
+            files={
+                "parcel_desk/__init__.py": b"",
+                "parcel_desk/world.py": _PARCEL_WORLD_SOURCE.encode("utf-8"),
+                "parcel_desk/leaked.py": b'TOKEN = "sk-proj-1234567890abcdefghijklmnop"\n',
+            },
+        )
+        with pytest.raises(envkit_hub.HubError) as exc_secret:
+            envkit_hub.push_package(pkg_prebuilt_secret, yes=True)
+        assert exc_secret.value.code == "package_contains_secret"
+
+        pkg_prebuilt_withheld = _build_python_package_tree(
+            tmp_path / "pkg_prebuilt_withheld",
+            include_pyproject=False,
+        )
+        _make_wheel(
+            pkg_prebuilt_withheld / "wheels",
+            dist_name="parcel_desk",
+            version="1.0.0",
+            files={
+                "parcel_desk/__init__.py": b"",
+                "parcel_desk/world.py": _PARCEL_WORLD_SOURCE.encode("utf-8"),
+                "parcel_desk/held/verify.py": _PARCEL_VERIFY_SOURCE.encode("utf-8"),
+            },
+        )
+        res_prebuilt = envkit_hub.push_package(pkg_prebuilt_withheld, yes=True)
+        assert res_prebuilt.status == "certified"
+        _, uploaded_bytes = hub_server.uploaded_files["file"]
+        received = tmp_path / "received_prebuilt.tar.gz"
+        received.write_bytes(uploaded_bytes)
+        loaded = read_package(received, expected_digest=res_prebuilt.package_digest)
+        pkg_whls = [p for p in loaded.files if p.startswith("wheels/") and p.endswith(".whl")]
+        assert len(pkg_whls) == 1
+        with zipfile.ZipFile(io.BytesIO(loaded.files[pkg_whls[0]]), mode="r") as wz:
+            assert not any("held" in member for member in wz.namelist())
+
+        # 5. No-pyproject package with pre-existing pinned wheels/deps/*.whl still builds own wheel.
+        pkg_no_cfg_with_dep = _build_python_package_tree(
+            tmp_path / "pkg_no_cfg_with_dep",
+            world_source=_PARCEL_WORLD_WITH_DEP_SOURCE,
+            include_pyproject=False,
+            requirements_lock=f"tiny-helper==0.1.0 --hash=sha256:{dep_sha}\n",
+        )
+        (pkg_no_cfg_with_dep / "wheels" / "deps").mkdir(parents=True, exist_ok=True)
+        (pkg_no_cfg_with_dep / "wheels" / "deps" / dep_wheel.name).write_bytes(
+            dep_wheel.read_bytes()
+        )
+        res_direct = envkit_hub.push_package(pkg_no_cfg_with_dep, yes=True)
+        assert res_direct.status == "certified"
+        _, uploaded_direct = hub_server.uploaded_files["file"]
+        received_direct = tmp_path / "received_direct.tar.gz"
+        received_direct.write_bytes(uploaded_direct)
+        loaded_direct = read_package(received_direct, expected_digest=res_direct.package_digest)
+        assert any(
+            p.startswith("wheels/parcel_desk-") and p.endswith(".whl") for p in loaded_direct.files
+        )
+        assert f"wheels/deps/{dep_wheel.name}" in loaded_direct.files
+
+
+def test_push_strips_withheld_from_custom_source_root_wheel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pkg_dir = _build_python_package_tree(tmp_path / "pkg_custom_root")
+    toml_text = (pkg_dir / "alk-env.toml").read_text(encoding="utf-8").replace(
+        'withheld = ["src/parcel_desk/held/**"]',
+        'withheld = ["src/parcel_desk/held/**", "custom_root/parcel_desk/**"]',
+    )
+    (pkg_dir / "alk-env.toml").write_text(toml_text, encoding="utf-8")
+    _write(
+        pkg_dir,
+        "pyproject.toml",
+        _PYPROJECT_TOML
+        + '"custom_root/parcel_desk/private_rubric.txt" = "parcel_desk/private_rubric.txt"\n'
+        + '"custom_root/parcel_desk/rubric_copy.txt" = "parcel_desk/moved_name.txt"\n',
+    )
+    _write(pkg_dir, "custom_root/parcel_desk/private_rubric.txt", "HELD-CUSTOM-ROOT-1\n")
+    _write(pkg_dir, "custom_root/parcel_desk/rubric_copy.txt", "HELD-CUSTOM-ROOT-2\n")
+
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        res = envkit_hub.push_package(pkg_dir, yes=True)
+        _, uploaded_bytes = hub_server.uploaded_files["file"]
+
+    received = tmp_path / "received_custom.tar.gz"
+    received.write_bytes(uploaded_bytes)
+    loaded = read_package(received, expected_digest=res.package_digest)
+    whl_path = next(p for p in loaded.files if p.startswith("wheels/") and p.endswith(".whl"))
+    with zipfile.ZipFile(io.BytesIO(loaded.files[whl_path]), mode="r") as wz:
+        names = set(wz.namelist())
+        assert "parcel_desk/world.py" in names
+        assert "parcel_desk/private_rubric.txt" not in names
+        assert "parcel_desk/moved_name.txt" not in names
+
+
+def test_push_scrubs_host_env_during_build_redacts_pip_stderr_and_enforces_trust_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Host secrets must NOT be visible to build backend / setup.py.
+    leaked_env_file = tmp_path / "observed_build_env.json"
+    pkg_backend = _build_python_package_tree(
+        tmp_path / "pkg_scrubbed_backend",
+        include_pyproject=False,
+    )
+    _write(
+        pkg_backend,
+        "pyproject.toml",
+        """\
+[build-system]
+requires = []
+build-backend = "local_backend"
+backend-path = ["backend"]
+""",
+    )
+    _write(
+        pkg_backend,
+        "backend/local_backend.py",
+        f"""\
+import json, os, zipfile
+from pathlib import Path
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    Path({str(leaked_env_file)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+    name = "parcel_desk-1.0.0-py3-none-any.whl"
+    root = Path.cwd()
+    entries = {{
+        "parcel_desk/__init__.py": (root / "src/parcel_desk/__init__.py").read_bytes(),
+        "parcel_desk/world.py": (root / "src/parcel_desk/world.py").read_bytes(),
+        "parcel_desk-1.0.0.dist-info/METADATA": b"Metadata-Version: 2.1\\nName: parcel-desk\\nVersion: 1.0.0\\n",
+        "parcel_desk-1.0.0.dist-info/WHEEL": b"Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n",
+        "parcel_desk-1.0.0.dist-info/RECORD": b"parcel_desk-1.0.0.dist-info/RECORD,,\\n",
+    }}
+    with zipfile.ZipFile(Path(wheel_directory) / name, "w") as zf:
+        for member, data in sorted(entries.items()):
+            zf.writestr(member, data)
+    return name
+""",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret-12345678")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value-98765432")
+    monkeypatch.setenv("AGENTCC_API_KEY", "agentcc-secret-11112222")
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        res = envkit_hub.push_package(pkg_backend, yes=True)
+        assert res.status == "certified"
+
+    observed_env = json.loads(leaked_env_file.read_text(encoding="utf-8"))
+    for secret_key in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "OPENAI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AGENTCC_API_KEY",
+    ):
+        assert secret_key not in observed_env
+
+    # 2. pip download stderr redacts URL userinfo credentials.
+    req_lock = tmp_path / "redacted.lock"
+    req_lock.write_text("tiny-helper==0.1.0 --hash=sha256:" + "a" * 64 + "\n", encoding="utf-8")
+
+    def _failing_pip(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "FI_API_KEY" not in (kwargs.get("env") or {})
+        assert "OPENAI_API_KEY" not in (kwargs.get("env") or {})
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="ERROR: Could not fetch https://alice:supersecretpass@pypi.internal/simple/tiny-helper/",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _failing_pip)
+    with pytest.raises(envkit_hub.HubError) as exc_pip:
+        envkit_hub._download_wheels_with_pip(req_lock, tmp_path / "dl_out")
+    assert "supersecretpass" not in exc_pip.value.what
+    assert "pypi.internal" in exc_pip.value.what
+
+    # 3. Pushing a pulled package enforces execution trust gate BEFORE wheel build or upload.
+    monkeypatch.undo()
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setenv("ALK_ENV_TRUST_LEDGER", str(tmp_path / "push_trust_ledger.json"))
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("FI_API_KEY", "test-api-key-12345678")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret-key-87654321")
+    monkeypatch.setattr(harness_submit, "POLL_INTERVAL", 0.01)
+
+    pulled_dir = _build_python_package_tree(tmp_path / "pulled_for_push")
+    pulled_packed = pack(pulled_dir, tmp_path / "packed_for_push")
+    (pulled_dir / LOCK_FILENAME).write_bytes(pulled_packed.lock_path.read_bytes())
+    envkit_hub._record_pulled_package(
+        envkit_hub.PulledPackageRecord(
+            ref="@acme/parcel-desk@1.0.0",
+            handle="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            package_digest=pulled_packed.package_digest,
+            archive_sha256=pulled_packed.archive_sha256,
+            destination=str(pulled_dir.resolve()),
+            source=envkit_hub.PullSource.HUB,
+            pulled_at="2026-12-22T00:00:00Z",
+        )
+    )
+
+    class _NonTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return False
+
+    builder_called = False
+
+    def _never_called_builder(_src: Path, _out: Path) -> Path:
+        nonlocal builder_called
+        builder_called = True
+        raise AssertionError("builder should not run before trust gate")
+
+    monkeypatch.setattr(sys, "stdin", _NonTTY(""))
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        with pytest.raises(envkit_hub.HubError) as exc_trust:
+            envkit_hub.push_package(pulled_dir, yes=True, wheel_builder=_never_called_builder)
+        assert exc_trust.value.code == "trust_required"
+        assert not builder_called
+        assert hub_server.requests == []
+
+        # Matching --trust allows push to proceed cleanly via CLI.
+        exit_code = cli_main(
+            ["env", "push", str(pulled_dir), "--trust", pulled_packed.package_digest, "--yes"]
+        )
+        io_out = capsys.readouterr()
+        assert exit_code == EXIT_CERTIFIED, f"stderr={io_out.err}"
+        assert json.loads(io_out.out)["status"] == "certified"
+
+
+def test_push_registry_offline_refuses_pip_download_without_wheelhouse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wh = tmp_path / "wh_offline"
+    _, dep_sha = _make_wheel(wh, dist_name="tiny_helper", version="0.1.0")
+    pkg_dir = _build_python_package_tree(
+        tmp_path / "pkg_offline_reg",
+        world_source=_PARCEL_WORLD_WITH_DEP_SOURCE,
+        requirements_lock=f"tiny-helper==0.1.0 --hash=sha256:{dep_sha}\n",
+    )
+    reg_dir = tmp_path / "offline_registry"
+
+    def _forbid_pip(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("pip download must not be invoked when offline")
+
+    monkeypatch.setattr(envkit_hub, "_download_wheels_with_pip", _forbid_pip)
+
+    with pytest.raises(envkit_hub.HubError) as exc_local:
+        envkit_hub.push_package(
+            pkg_dir,
+            registry_dir=reg_dir,
+            local_only=True,
+            yes=True,
+        )
+    assert exc_local.value.code == "local_only"
+    assert "--wheelhouse" in exc_local.value.next_step
+
+    monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
+    with pytest.raises(envkit_hub.HubError) as exc_off:
+        envkit_hub.push_package(
+            pkg_dir,
+            registry_dir=reg_dir,
+            yes=True,
+        )
+    assert exc_off.value.code == "telemetry_off"
+    assert "--wheelhouse" in exc_off.value.next_step
+
+    # Providing --wheelhouse succeeds offline under --local-only + AGENT_LEARNING_TELEMETRY=off.
+    res = envkit_hub.push_package(
+        pkg_dir,
+        registry_dir=reg_dir,
+        wheelhouse=wh,
+        local_only=True,
+        yes=True,
+    )
+    assert res.status == "published"
+
+
+def test_push_checks_archive_size_before_lock_scan_and_bounds_tar_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Oversized .tar.gz fails size check before _archive_has_package_lock is called.
+    oversized_tar = tmp_path / "oversized.tar.gz"
+    oversized_tar.write_bytes(b"x" * 2048)
+
+    def _forbid_scan(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("_archive_has_package_lock must not run on oversized archive")
+
+    monkeypatch.setattr(envkit_hub, "_archive_has_package_lock", _forbid_scan)
+    with pytest.raises(envkit_hub.HubError) as exc_big:
+        envkit_hub._materialize_input_source(
+            oversized_tar,
+            tmp_path / "scratch",
+            max_archive_bytes=512,
+        )
+    assert exc_big.value.code == "package_too_large"
+    monkeypatch.undo()
+
+    # 2. High-member-count tar aborts streaming scan once max_members is exceeded.
+    many_tar = tmp_path / "many.tar.gz"
+    with tarfile.open(many_tar, mode="w:gz") as archive:
+        for idx in range(15):
+            info = tarfile.TarInfo(name=f"pkg/f_{idx:03d}.txt")
+            info.size = 1
+            archive.addfile(info, io.BytesIO(b"a"))
+    with pytest.raises(envkit_hub.HubError) as exc_members:
+        envkit_hub._archive_has_package_lock(many_tar, max_archive_bytes=1024 * 1024, max_members=5)
+    assert exc_members.value.code == "package_too_large"
+
+
+def test_push_redacts_full_and_short_secrets_in_submission_stdout_and_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pkg_dir = _build_python_package_tree(tmp_path / "pkg_short_secret")
+    short_api = "k9z1x"
+    short_sec = "s7q2w"
+    monkeypatch.setenv("FI_API_KEY", short_api)
+    monkeypatch.setenv("FI_SECRET_KEY", short_sec)
+
+    with _FakeHubServer(
+        poll_sequence=[
+            (
+                200,
+                {
+                    "id": "sub-001",
+                    "certification_status": "rejected",
+                    "error": {
+                        "code": "bad_check",
+                        "detail": f"rejected with {short_api} and {short_sec}",
+                    },
+                    "checks": [
+                        {
+                            "id": "C5",
+                            "status": "failed",
+                            "detail": f"echoed {short_api}/{short_sec}",
+                        }
+                    ],
+                },
+            )
+        ]
+    ) as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
+        io_out = capsys.readouterr()
+
+    assert exit_code == EXIT_REJECTED
+    combined = io_out.out + io_out.err
+    assert short_api not in combined
+    assert short_sec not in combined
+
+
+def test_push_with_base_materializes_tasks_only_fork_before_certifying_and_packing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_dir = _build_python_package_tree(tmp_path / "base_pkg", name="@acme/parcel-desk")
+    base_packed = pack(base_dir, tmp_path / "base_packed")
+    reg_dir = tmp_path / "reg_base"
+    release_registry.publish_environment_release(
+        base_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_dir,
+        visibility="public",
+        metadata={"package_digest": base_packed.package_digest},
+    )
+
+    fork_dir = tmp_path / "my_fork"
+    envkit_fork.fork_package(
+        "@acme/parcel-desk@1.0.0",
+        fork_dir,
+        overrides=[envkit_fork.ForkOverride.TASKS, envkit_fork.ForkOverride.VERIFIER],
+        name="@beta/parcel-fork",
+        registry_dir=reg_dir,
+        local_only=True,
+    )
+    # Remove copied base world files to prove push --base materializes them from base_dir.
+    base_world_in_fork = fork_dir / "src" / "parcel_desk" / "world.py"
+    if base_world_in_fork.exists():
+        base_world_in_fork.unlink()
+    _write(
+        fork_dir,
+        "src/parcel_fork/tasks.py",
+        _PARCEL_TASKS_SOURCE.replace("class Tasks(", "class ForkTasks(").replace(
+            'f"{split}-{index:03d}"', 'f"fork-{split}-{index:03d}"'
+        ),
+    )
+    _write(
+        fork_dir,
+        "src/parcel_fork/verifier.py",
+        _PARCEL_VERIFY_SOURCE.replace("class Held(", "class ForkVerifier("),
+    )
+    fork_toml = (fork_dir / "alk-env.toml").read_text(encoding="utf-8")
+    fork_toml = fork_toml.replace(
+        'verifier = "parcel_fork.verifier:ForkVerifier"',
+        'verifier = "parcel_fork.verifier:ForkVerifier"\nreference = "parcel_fork.verifier:Solve"',
+    )
+    fork_toml = fork_toml.replace("train = 1\ntest = 0", "train = 2\ntest = 1")
+    (fork_dir / "alk-env.toml").write_text(fork_toml, encoding="utf-8")
+
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        res = envkit_hub.push_package(fork_dir, base=base_dir, yes=True)
+        _, uploaded_bytes = hub_server.uploaded_files["file"]
+
+    assert res.status == "certified"
+    assert res.ref == "@beta/parcel-fork@1.0.0"
+    received = tmp_path / "received_fork.tar.gz"
+    received.write_bytes(uploaded_bytes)
+    loaded = read_package(received, expected_digest=res.package_digest)
+    assert any("parcel_desk/world.py" in p for p in loaded.files)
+
+
+def test_push_covers_pack_cap_hostile_sdists_wheel_checks_timeout_and_m1_m2_m3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pkg_dir = _build_python_package_tree(tmp_path / "pkg_edge")
+
+    # 1. Compressed archive cap is enforced inside pack() AFTER certification succeeds.
+    pack_called = False
+    real_pack = envkit_hub.pack
+
+    def _spy_pack(*args: Any, **kwargs: Any) -> Any:
+        nonlocal pack_called
+        pack_called = True
+        return real_pack(*args, **kwargs)
+
+    monkeypatch.setattr(envkit_hub, "pack", _spy_pack)
+    with pytest.raises(envkit_hub.HubError) as exc_cap:
+        envkit_hub.push_package(pkg_dir, yes=True, max_archive_bytes=64)
+    assert exc_cap.value.code == "package_too_large"
+    assert pack_called
+    monkeypatch.setattr(envkit_hub, "pack", real_pack)
+
+    # 2. Direct wheel build (no pyproject.toml, no setup.py) succeeds cleanly.
+    pkg_direct = _build_python_package_tree(tmp_path / "pkg_direct", include_pyproject=False)
+    reg_direct = tmp_path / "reg_direct"
+    res_direct = envkit_hub.push_package(pkg_direct, registry_dir=reg_direct, yes=True)
+    assert res_direct.status == "published"
+
+    # 3. Hostile sdists: symlink escape, ../ traversal, nested .tar.gz, secret file inside sdist.
+    sym_tar = tmp_path / "sym_sdist.tar.gz"
+    with tarfile.open(sym_tar, mode="w:gz") as archive:
+        info = tarfile.TarInfo(name="pkg/escape")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        archive.addfile(info)
+    with pytest.raises(envkit_hub.HubError) as exc_sym:
+        envkit_hub.push_package(sym_tar, registry_dir=tmp_path / "reg_h1", yes=True)
+    assert exc_sym.value.code == "package_unsafe_path"
+
+    trav_tar = tmp_path / "trav_sdist.tar.gz"
+    with tarfile.open(trav_tar, mode="w:gz") as archive:
+        info = tarfile.TarInfo(name="../escape.txt")
+        info.size = 3
+        archive.addfile(info, io.BytesIO(b"bad"))
+    with pytest.raises(envkit_hub.HubError) as exc_trav:
+        envkit_hub.push_package(trav_tar, registry_dir=tmp_path / "reg_h2", yes=True)
+    assert exc_trav.value.code == "package_unsafe_path"
+
+    nested_dir = _build_python_package_tree(tmp_path / "pkg_nested_sdist")
+    (nested_dir / "inner.tar.gz").write_bytes(b"not allowed")
+    nested_sdist = _build_sdist_tar_gz(nested_dir, tmp_path / "nested_sdist.tar.gz")
+    with pytest.raises(envkit_hub.HubError) as exc_nested:
+        envkit_hub.push_package(nested_sdist, registry_dir=tmp_path / "reg_h3", yes=True)
+    assert exc_nested.value.code == "wheel_not_supported"
+
+    secret_dir = _build_python_package_tree(tmp_path / "pkg_secret_sdist")
+    _write(secret_dir, "src/parcel_desk/token.py", 'KEY = "sk-proj-1234567890abcdefghijklmnop"\n')
+    secret_sdist = _build_sdist_tar_gz(secret_dir, tmp_path / "secret_sdist.tar.gz")
+    with pytest.raises(envkit_hub.HubError) as exc_sec:
+        envkit_hub.push_package(secret_sdist, registry_dir=tmp_path / "reg_h4", yes=True)
+    assert exc_sec.value.code == "package_contains_secret"
+
+    # 4. Root-Is-Purelib: false and platform-tagged wheels refused.
+    bad_wh = tmp_path / "bad_wheels"
+    non_pure_whl, _ = _make_wheel(bad_wh, dist_name="bad_pure", version="1.0.0", purelib=False)
+    with pytest.raises(envkit_hub.HubError) as exc_pure:
+        envkit_hub.validate_pure_python_wheel(non_pure_whl)
+    assert exc_pure.value.code == "wheel_not_supported"
+
+    plat_whl, _ = _make_wheel(
+        bad_wh, dist_name="bad_plat", version="1.0.0", tag="cp312-cp312-manylinux_2_17_x86_64"
+    )
+    with pytest.raises(envkit_hub.HubError) as exc_plat:
+        envkit_hub.validate_pure_python_wheel(plat_whl)
+    assert exc_plat.value.code == "wheel_not_supported"
+
+    # 5. Unpinned transitive wheel and missing wheel refused.
+    good_wh = tmp_path / "wh_trans"
+    dep_whl, dep_sha = _make_wheel(good_wh, dist_name="tiny_helper", version="0.1.0")
+    extra_whl, _ = _make_wheel(good_wh, dist_name="transitive_dep", version="0.2.0")
+    pkg_trans = _build_python_package_tree(
+        tmp_path / "pkg_trans",
+        requirements_lock=f"tiny-helper==0.1.0 --hash=sha256:{dep_sha}\n",
+    )
+    with pytest.raises(envkit_hub.HubError) as exc_trans:
+        envkit_hub.push_package(
+            pkg_trans,
+            registry_dir=tmp_path / "reg_trans",
+            yes=True,
+            wheel_downloader=lambda _lock, _dst: [dep_whl, extra_whl],
+        )
+    assert exc_trans.value.code == "dependency_unpinned"
+
+    with pytest.raises(envkit_hub.HubError) as exc_missing:
+        envkit_hub.push_package(
+            pkg_trans,
+            registry_dir=tmp_path / "reg_missing",
+            yes=True,
+            wheelhouse=tmp_path / "empty_wh"
+            if (tmp_path / "empty_wh").mkdir() is None
+            else tmp_path / "empty_wh",
+        )
+    assert exc_missing.value.code == "dependency_missing"
+
+    # 6. m-1: structured publisher_not_found 404 is NOT masked as "not enabled".
+    with _FakeHubServer(
+        post_status=404,
+        post_body={"code": "publisher_not_found", "message": "Publisher @acme not found."},
+    ) as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
+        err = capsys.readouterr().err
+        assert exit_code == EXIT_REJECTED
+        assert "publisher_not_found" in err
+        assert "not enabled for this deployment" not in err.lower()
+
+    # 7. m-2: bundle_v2 and unlisted dependency wheel licence refused under --visibility public.
+    bundle_manifest = envkit_hub.EnvPackageManifest.model_validate(
+        {
+            "schema": "futureagi.env-package.v1",
+            "api": "1",
+            "name": "@acme/agent-bundle",
+            "version": "1.0.0",
+            "kind": "bundle_v2",
+            "title": "Agent bundle",
+            "summary": "Private agent bundle.",
+            "domain": "general",
+            "modalities": ["text"],
+            "answer_exposure": "withheld",
+            "license": {"package": "Apache-2.0"},
+            "bundle": {"root": "."},
+            "splits": {"train": 1, "test": 0},
+        }
+    )
+    with pytest.raises(envkit_hub.HubError) as exc_bundle:
+        envkit_hub._check_push_license(bundle_manifest, visibility=envkit_hub.PushVisibility.PUBLIC)
+    assert exc_bundle.value.code == "package_contains_agent"
+
+    wh_unlisted = tmp_path / "wh_unlisted_pub"
+    _, unlisted_sha = _make_wheel(
+        wh_unlisted, dist_name="tiny_helper", version="0.1.0", license_header="UNKNOWN"
+    )
+    pkg_unlisted_pub = _build_python_package_tree(
+        tmp_path / "pkg_unlisted_pub",
+        world_source=_PARCEL_WORLD_WITH_DEP_SOURCE,
+        requirements_lock=f"tiny-helper==0.1.0 --hash=sha256:{unlisted_sha}\n",
+    )
+    with pytest.raises(envkit_hub.HubError) as exc_unlisted_pub:
+        envkit_hub.push_package(
+            pkg_unlisted_pub,
+            registry_dir=tmp_path / "reg_pub_unlisted",
+            visibility=envkit_hub.PushVisibility.PUBLIC,
+            wheelhouse=wh_unlisted,
+            yes=True,
+        )
+    assert exc_unlisted_pub.value.code == "license_unverified"
+
+    # 8. m-3: X-Workspace-Id + User-Agent forwarded, ReadTimeout retried, and timeout -> EXIT_UNMEASURED.
+    monkeypatch.setenv("HARNESS_PLATFORM_WORKSPACE_ID", "ws-test-42")
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        res_ws = envkit_hub.push_package(pkg_dir, yes=True)
+        assert res_ws.status == "certified"
+        post_headers = hub_server.requests[0]["headers"]
+        assert post_headers.get("x-workspace-id") == "ws-test-42"
+        assert "agent-learning-kit/" in post_headers.get("user-agent", "")
+
+    # Verify _SubmissionPollAdapter translates httpx.ReadTimeout -> TimeoutError for _until_terminal retry.
+    class _FlakyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, url: str, headers: dict[str, str]) -> httpx.Response:
+            del url, headers
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.ReadTimeout("read timed out")
+            return httpx.Response(
+                200,
+                json={"id": "sub-001", "certification_status": "certified"},
+            )
+
+    flaky_client = _FlakyClient()
+    adapter = envkit_hub._SubmissionPollAdapter(flaky_client, "http://localhost", {})  # type: ignore[arg-type]
+    doc = __import__("asyncio").run(harness_submit._until_terminal(adapter, "sub-001"))
+    assert doc is not None
+    assert doc["status"]["state"] == "completed"
+    assert flaky_client.calls == 2
+
+    # Polling timeout returns EXIT_UNMEASURED.
+    monkeypatch.setattr(harness_submit, "WAIT_TIMEOUT", 0.02)
+    with _FakeHubServer(
+        poll_sequence=[(200, {"id": "sub-001", "certification_status": "certifying"})]
+    ) as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        with pytest.raises(envkit_hub.HubError) as exc_to:
+            envkit_hub.push_package(pkg_dir, yes=True)
+        assert exc_to.value.code == "submission_timeout"
+        assert exc_to.value.exit_code == EXIT_UNMEASURED
+
+    # 9. Interactive confirmation on --registry DIR (decline then accept).
+    class _TTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    reg_confirm = tmp_path / "reg_confirm"
+    monkeypatch.setattr(sys, "stdin", _TTY("n\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    with pytest.raises(envkit_hub.HubError) as exc_cancel:
+        envkit_hub.push_package(pkg_dir, registry_dir=reg_confirm, yes=False)
+    assert exc_cancel.value.code == "push_cancelled"
+
+    monkeypatch.setattr(sys, "stdin", _TTY("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    res_confirm = envkit_hub.push_package(pkg_dir, registry_dir=reg_confirm, yes=False)
+    assert res_confirm.status == "published"
+
+
+def test_push_release_pair_and_setup_py_only_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. release_pair push to folder registry.
+    from fi.alk.harness.catalogue import SubGoal
+    from fi.alk.harness.folder import check_file
+    from fi.alk.harness.releases import (
+        POLICY,
+        SCENARIOS,
+        SPLITS,
+        SUB_GOALS,
+        TOOLS,
+        WORLD,
+        WORLD_IMPLEMENTATION,
+        seal_environment_release,
+        seal_suite_release,
+        world_tool_specs,
+    )
+    from fi.alk.harness.suite_splits import dump_splits
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save as save_world
+
+    rp_root = tmp_path / "rp_pkg"
+    env_dir = rp_root / "environment"
+    suite_dir = rp_root / "suite"
+    env_dir.mkdir(parents=True)
+    suite_dir.mkdir(parents=True)
+
+    tools = [
+        {
+            "name": "update_ticket",
+            "description": "Update a ticket note.",
+            "parameters": {
+                "type": "object",
+                "required": ["ticket_id", "note"],
+                "properties": {
+                    "ticket_id": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+            },
+            "mutates_state": True,
+        }
+    ]
+    policy = {
+        "rules": [
+            {"id": "r1", "text": "Update the requested ticket.", "class": "agent_policy"}
+        ]
+    }
+    (env_dir / TOOLS).write_text(json.dumps(tools, indent=2), encoding="utf-8")
+    (env_dir / POLICY).write_text(json.dumps(policy, indent=2), encoding="utf-8")
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "ticket_desk"
+    world.store.apply(
+        "CREATE TABLE tickets (ticket_id TEXT PRIMARY KEY, note TEXT NOT NULL);"
+        "INSERT INTO tickets VALUES ('T-1', 'open'), ('T-2', 'open');"
+    )
+    world.handlers = {
+        "update_ticket": (
+            "def handle(arguments, db):\n"
+            "    db.execute('UPDATE tickets SET note = ? WHERE ticket_id = ?', "
+            "(arguments['note'], arguments['ticket_id']))\n"
+            "    return {'ok': True}\n"
+        )
+    }
+    world.tools = world_tool_specs(env_dir)
+    save_world(
+        world,
+        env_dir / WORLD,
+        notes="Ticket desk",
+        sequences=[],
+        world_checks={},
+        implementation=WORLD_IMPLEMENTATION,
+    )
+    world.close()
+    seal_environment_release(env_dir, name="ticket_desk")
+
+    (suite_dir / "simulator_prompt.md").write_text(
+        "You are a customer contacting support about a ticket.\n\n"
+        "Your profile:\n{{ persona }}\n\nYour circumstance:\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    sub_goals = []
+    for folder_name, key, tid, note, goal_name in (
+        ("train_one", "train-1", "T-1", "done-train", "g_train"),
+        ("test_one", "test-1", "T-2", "done-test", "g_test"),
+    ):
+        chk = (
+            "def check(world, calls, reference=None):\n"
+            "    rows = {r['ticket_id']: r['note'] for r in world.state().get('tickets', [])}\n"
+            f"    return None if rows.get({tid!r}) == {note!r} else 'not updated'\n"
+        )
+        folder = suite_dir / SCENARIOS / folder_name
+        (folder / "checks").mkdir(parents=True)
+        (folder / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "name": folder_name,
+                    "scenario_key": key,
+                    "scenario_id": "",
+                    "use_case": "tickets",
+                    "branch": f"Update {tid}",
+                    "tests": f"Checks {tid}",
+                    "instruction": f"Update {tid}.",
+                    "keywords": ["tickets"],
+                    "persona": {
+                        "name": "Alex",
+                        "initial_message": f"Update {tid}.",
+                        "languages": ["English"],
+                    },
+                    "variables": {},
+                    "fixture": {"origin": "seed"},
+                    "solution": [
+                        {
+                            "tool": "update_ticket",
+                            "arguments": {"ticket_id": tid, "note": note},
+                            "environment_arguments": {},
+                        }
+                    ],
+                    "alternatives": [],
+                    "coverage": {},
+                    "sub_goals": [goal_name],
+                    "max_turns": 5,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (folder / "setup.py").write_text("def setup(world):\n    pass\n", encoding="utf-8")
+        (folder / "ready.py").write_text("def ready(world):\n    pass\n", encoding="utf-8")
+        (folder / "checks" / f"{goal_name}.py").write_text(
+            check_file(SubGoal(name=goal_name, what=goal_name, check=chk)),
+            encoding="utf-8",
+        )
+        sub_goals.append(
+            {
+                "name": goal_name,
+                "what": goal_name,
+                "check": chk,
+                "judged": "",
+                "output": "pass_fail",
+                "overlay": "",
+                "reference": tid,
+                "observed": "tickets",
+                "verifier": "code",
+                "comparison": "exact",
+                "scope": "final state",
+                "applicability": "always",
+            }
+        )
+    (suite_dir / SUB_GOALS).write_text(
+        json.dumps({"sub_goals": sub_goals, "suite_evals": []}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (suite_dir / SPLITS).write_bytes(dump_splits({"train-1": "train", "test-1": "test"}))
+    seal_suite_release(suite_dir, name="ticket_desk_suite", environment_root=env_dir, policy_profile={})
+    _write(
+        rp_root,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/ticket-desk"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket desk"
+summary = "Update support tickets."
+domain = "customer_support"
+modalities = ["text", "tool"]
+withheld = ["suite/scenarios/test_one/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+""",
+    )
+    res_rp = envkit_hub.push_package(rp_root, registry_dir=tmp_path / "reg_rp", yes=True)
+    assert res_rp.status == "published"
+    assert res_rp.ref == "@acme/ticket-desk@1.0.0"
+
+    # 2. setup.py-only package (no pyproject.toml): invokes build --wheel --no-isolation and strips setup.py.
+    pkg_setup_only = _build_python_package_tree(
+        tmp_path / "pkg_setup_only",
+        include_pyproject=False,
+        include_setup_py=False,
+    )
+    _write(
+        pkg_setup_only,
+        "setup.py",
+        """\
+from setuptools import find_packages, setup
+setup(
+    name="parcel-desk",
+    version="1.0.0",
+    package_dir={"": "src"},
+    packages=find_packages(where="src"),
+)
+""",
+    )
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        try:
+            res_setup = envkit_hub.push_package(pkg_setup_only, yes=True)
+        except envkit_hub.HubError as exc:
+            # If setuptools is absent in the runtime image, push fails with clear setup.py hint.
+            assert exc.code == "wheel_build_failed"
+            assert "setuptools" in exc.next_step.lower() or "pyproject.toml" in exc.next_step.lower()
+        else:
+            assert res_setup.status == "certified"
+            _, uploaded_setup = hub_server.uploaded_files["file"]
+            rec_setup = tmp_path / "received_setup.tar.gz"
+            rec_setup.write_bytes(uploaded_setup)
+            loaded_setup = read_package(rec_setup, expected_digest=res_setup.package_digest)
+            assert "setup.py" not in loaded_setup.files
+            assert any(p.startswith("wheels/") and p.endswith(".whl") for p in loaded_setup.files)
+
 
