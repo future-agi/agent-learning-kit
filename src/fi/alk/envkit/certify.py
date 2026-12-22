@@ -56,6 +56,11 @@ from fi.alk.environments.gates import GateReport, gate_world
 from fi.alk.extensions.contracts import FinishedRun, Task, ToolCall, ToolSpec
 from fi.alk.harness.catalogue import load_catalogue
 from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.corpora import (
+    CorpusDocument,
+    CorpusRoster,
+    load_corpus_suite,
+)
 from fi.alk.harness.folder import read_folder
 from fi.alk.harness.leaks import (
     SHINGLE,
@@ -64,6 +69,7 @@ from fi.alk.harness.leaks import (
     _tokens,
     leaks as scan_scenario_leaks,
 )
+from fi.alk.harness.public_material import inspect_public_file
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
     ENVIRONMENT_RELEASE_SCHEMA,
@@ -146,6 +152,7 @@ from .package import (
     verify_lock,
 )
 from .views import (
+    MAX_PREVIEW_TASKS,
     MIN_LEAK_ANSWER_LENGTH,
     EnvPreview,
     PreviewLeakError,
@@ -256,6 +263,7 @@ _ANSWER_DATA_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _SLUG_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_]+")
+_SHA256_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^sha256:[0-9a-f]{64}$", re.ASCII)
 _VALID_SPLITS: Final[tuple[str, ...]] = ("train", "validation", "test")
 
 HARBOR_GRADER_USER_ENV: Final[str] = "ALK_HARBOR_GRADER_USER"
@@ -1155,6 +1163,25 @@ def _validate_base_package(
                 raw_split = base_spec.metadata.get("split")
                 if isinstance(raw_split, str) and raw_split.strip() in {"validation", "test"}:
                     held_out_keys.add(base_spec.task_id)
+    elif staged_base.manifest.kind is PackageKind.CORPUS and staged_base.manifest.corpus:
+        base_suite_dir, _base_env_dir, _err_code, _err_detail = _resolve_corpus_paths(
+            staged_base.work_dir, staged_base.manifest.corpus.release
+        )
+        if base_suite_dir is not None:
+            verify_base_suite, _prep_code, _prep_detail = _prepare_corpus_verify_suite_dir(
+                base_suite_dir,
+                staged_work_dir=staged_base.work_dir,
+                source_package_path=base_path,
+                scratch=base_scratch / "corpus_base_verify",
+            )
+            if verify_base_suite is not None:
+                try:
+                    _base_suite, _base_doc, base_blind = load_corpus_suite(
+                        verify_base_suite, verify_hosted_license=False
+                    )
+                except (ReleaseError, OSError):
+                    base_blind = []
+                held_out_keys.update(base_blind)
 
     return frozenset(held_out_keys), "", "", EXIT_CERTIFIED
 
@@ -1337,24 +1364,28 @@ class _RunContext:
         judge_only_tasks: int,
         preview: EnvPreview | None,
         sealed: _SealedReleaseDirs | None,
+        releases: ReleaseDigests | None = None,
     ) -> CertificationResult:
         status, exit_code, err_code, err_detail = _summarize_checks(checks)
-        releases = (
-            ReleaseDigests(
+        if status is not CertificationStatus.CERTIFIED:
+            effective_releases = ReleaseDigests()
+        elif releases is not None:
+            effective_releases = releases
+        elif sealed is not None:
+            effective_releases = ReleaseDigests(
                 environment=sealed.environment_digest,
                 suite=sealed.suite_digest,
                 public_suite=sealed.public_suite_digest,
             )
-            if status is CertificationStatus.CERTIFIED and sealed is not None
-            else ReleaseDigests()
-        )
+        else:
+            effective_releases = ReleaseDigests()
         certificate = _build_certificate(
             manifest=self.staged.manifest,
             package_digest=self.staged.package_digest,
             status=status,
             checks=checks,
             sample=sample,
-            releases=releases,
+            releases=effective_releases,
             runtime_kind=runtime_kind,
             hosting=self.hosting,
             answer_exposure=self.staged.manifest.answer_exposure.value,
@@ -1387,7 +1418,7 @@ class _RunContext:
             certificate=certificate,
             checks=tuple(checks),
             sample=sample,
-            releases=releases,
+            releases=effective_releases,
             runtime_kind=runtime_kind,
             hosting=self.hosting,
             answer_exposure=self.staged.manifest.answer_exposure.value,
@@ -6155,25 +6186,695 @@ def _certify_harbor(
     )
 
 
+def _resolve_corpus_paths(
+    staged_work_dir: Path,
+    release_rel: str,
+) -> tuple[Path | None, Path | None, str, str]:
+    """Resolve sealed corpus ``(suite_dir, environment_dir)`` beneath ``staged_work_dir``."""
+    resolved_work = staged_work_dir.resolve()
+    release_root = (resolved_work / release_rel).resolve()
+    if (
+        release_root != resolved_work
+        and resolved_work not in release_root.parents
+    ) or not release_root.is_dir():
+        return (
+            None,
+            None,
+            "corpus_release_missing",
+            f"Corpus release directory not found: {release_rel!r}",
+        )
+
+    nested_suite = release_root / "suite"
+    if (nested_suite / SUITE_MANIFEST).is_file():
+        nested_env = release_root / "environment"
+        return (
+            nested_suite,
+            nested_env if nested_env.is_dir() else None,
+            "",
+            "",
+        )
+    if (release_root / SUITE_MANIFEST).is_file():
+        return release_root, None, "", ""
+
+    return (
+        None,
+        None,
+        "corpus_suite_missing",
+        f"No sealed corpus suite ({SUITE_MANIFEST}) found under {release_rel!r}",
+    )
+
+
+def _suite_manifest_lists_file(suite_dir: Path, filename: str) -> bool:
+    manifest_path = suite_dir / SUITE_MANIFEST
+    if not manifest_path.is_file():
+        return False
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("files"), list):
+        return False
+    return any(
+        isinstance(entry, Mapping) and entry.get("path") == filename
+        for entry in raw["files"]
+    )
+
+
+def _prepare_corpus_verify_suite_dir(
+    suite_dir: Path,
+    *,
+    staged_work_dir: Path,
+    source_package_path: Path | None,
+    scratch: Path,
+) -> tuple[Path | None, str, str]:
+    """Stage corpus suite directory for ``load_corpus_suite``.
+
+    When certifying a directory produced directly by ``corpora seal``, ``files.select`` strips
+    ``proofs.json`` from ``staged_work_dir`` even though ``suite.json`` hashes it in ``files``.
+    Restore that regular, secret-checked ``proofs.json`` into an isolated verification directory
+    so ``load_corpus_suite`` verifies its cryptographic hash without altering ``package_digest``.
+    """
+    if (
+        source_package_path is None
+        or not source_package_path.is_dir()
+        or (suite_dir / PROOFS).exists()
+        or not _suite_manifest_lists_file(suite_dir, PROOFS)
+    ):
+        return suite_dir, "", ""
+
+    rel_suite = suite_dir.resolve().relative_to(staged_work_dir.resolve())
+    orig_proofs = source_package_path.resolve() / rel_suite / PROOFS
+    if orig_proofs.is_symlink():
+        return (
+            None,
+            "package_unsafe_path",
+            f"Symlink is not allowed in corpus suite: {(rel_suite / PROOFS).as_posix()!r}",
+        )
+    if not orig_proofs.is_file():
+        return suite_dir, "", ""
+
+    try:
+        inspect_public_file(orig_proofs)
+    except ValueError:
+        return (
+            None,
+            "package_contains_secret",
+            f"Secret material detected in file {(rel_suite / PROOFS).as_posix()!r}",
+        )
+
+    verify_dir = scratch
+    if verify_dir.exists():
+        shutil.rmtree(verify_dir)
+    shutil.copytree(suite_dir, verify_dir)
+    shutil.copyfile(orig_proofs, verify_dir / PROOFS)
+    return verify_dir, "", ""
+
+
+def _load_corpus_env_header_and_tools(
+    env_dir: Path,
+    *,
+    expected_env_digest: str,
+) -> tuple[str, tuple[str, ...], str, str]:
+    """Validate corpus environment header against ``expected_env_digest`` and read tool names."""
+    env_digest = ""
+    try:
+        loaded_env = load_environment_release(env_dir)
+        env_digest = loaded_env.digest
+    except ReleaseError:
+        manifest_path = env_dir / ENVIRONMENT_MANIFEST
+        if not manifest_path.is_file():
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"Corpus environment is missing {ENVIRONMENT_MANIFEST}",
+            )
+        try:
+            raw_env = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"Invalid {ENVIRONMENT_MANIFEST}: {exc}",
+            )
+        if not isinstance(raw_env, Mapping):
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"{ENVIRONMENT_MANIFEST} must be a JSON object",
+            )
+        schema_version = raw_env.get("schema_version")
+        raw_name = raw_env.get("name")
+        raw_digest = raw_env.get("digest")
+        if (
+            schema_version != ENVIRONMENT_RELEASE_SCHEMA
+            or not isinstance(raw_name, str)
+            or not raw_name.strip()
+            or not isinstance(raw_digest, str)
+            or _SHA256_DIGEST_RE.fullmatch(raw_digest) is None
+        ):
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"Corpus {ENVIRONMENT_MANIFEST} is missing required schema_version, name, or sha256 digest",
+            )
+        env_digest = raw_digest
+
+    if env_digest != expected_env_digest:
+        return (
+            "",
+            (),
+            "suite_environment_mismatch",
+            f"Corpus suite targets environment {expected_env_digest}, not {env_digest}",
+        )
+
+    tool_names: list[str] = []
+    tools_path = env_dir / TOOLS
+    if tools_path.is_file():
+        try:
+            raw_tools = json.loads(tools_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return (
+                "",
+                (),
+                "environment_tools_invalid",
+                f"Invalid corpus {TOOLS}: {exc}",
+            )
+        if not isinstance(raw_tools, list):
+            return (
+                "",
+                (),
+                "environment_tools_invalid",
+                f"Corpus {TOOLS} must be a JSON list",
+            )
+        for index, entry in enumerate(raw_tools):
+            if not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str):
+                return (
+                    "",
+                    (),
+                    "environment_tools_invalid",
+                    f"Corpus {TOOLS}[{index}] must be an object with a string 'name'",
+                )
+            tool_names.append(entry["name"])
+
+    return env_digest, tuple(tool_names), "", ""
+
+
+def _check_corpus_withheld_absent(
+    staged: _StagedPackage,
+    *,
+    environment_dir: Path | None,
+) -> CheckResult:
+    """Check C4 for ``corpus``: withheld files, blind handles, and shards stay absent from env."""
+    withheld_paths: set[str] = set()
+    for decision in staged.selection.withheld_files:
+        if decision.environment_archive or decision.public_suite or decision.preview:
+            return CheckResult(
+                CheckId.C4,
+                CheckStatus.FAILED,
+                "withheld_file_present",
+                f"Withheld file {decision.path!r} selected for public output",
+            )
+        withheld_paths.add(decision.path)
+
+    if environment_dir is not None and environment_dir.is_dir():
+        resolved_work = staged.work_dir.resolve()
+        resolved_env = environment_dir.resolve()
+        for file_path in sorted(resolved_env.rglob("*")):
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            rel_work = file_path.relative_to(resolved_work).as_posix()
+            rel_env = file_path.relative_to(resolved_env).as_posix()
+            name_lower = file_path.name.lower()
+            if (
+                rel_work in withheld_paths
+                or name_lower == "blind.json"
+                or name_lower.endswith((".sqlite", ".sqlite.gz"))
+            ):
+                return CheckResult(
+                    CheckId.C4,
+                    CheckStatus.FAILED,
+                    "withheld_file_present",
+                    f"Withheld corpus file {rel_env!r} present in environment release",
+                )
+
+    return CheckResult(
+        CheckId.C4,
+        CheckStatus.PASSED,
+        "",
+        f"{len(withheld_paths)} withheld file(s) absent from corpus environment release",
+    )
+
+
+def _build_corpus_preview(
+    manifest: EnvPackageManifest,
+    doc: CorpusDocument,
+    roster: CorpusRoster,
+    *,
+    blind_handles: Sequence[str],
+    tool_names: Sequence[str],
+) -> EnvPreview:
+    """Build a bounded, allowlisted train-only preview without enumerating large rosters."""
+    counts = roster.counts()
+    held_out_count = counts.get("test", 0) + counts.get("validation", 0)
+
+    train_cards: list[dict[str, Any]] = []
+    remaining = MAX_PREVIEW_TASKS
+    for group in doc.groups:
+        if group.split != TRAIN or remaining <= 0:
+            continue
+        take = min(group.count, remaining)
+        category = str(group.labels.get("family") or manifest.domain.value)
+        for ordinal in range(take):
+            handle = roster.format_handle(TRAIN, group.key, ordinal)
+            train_cards.append(
+                {
+                    "id": handle,
+                    "title": f"{group.key.replace('_', ' ').replace('-', ' ').strip().capitalize()} #{ordinal}",
+                    "split": TRAIN,
+                    "instruction": f"Corpus task {handle} ({doc.adapter}, group {group.key}).",
+                    "category": category,
+                    "modalities": [item.value for item in manifest.modalities],
+                    "tools": list(tool_names),
+                }
+            )
+        remaining -= take
+
+    withheld_kinds: list[WithheldKind] = []
+    if held_out_count > 0:
+        withheld_kinds.append(WithheldKind.HELD_OUT_TASKS)
+    withheld_kinds.append(WithheldKind.REFERENCE_SOLUTIONS)
+
+    withheld_summary = build_withheld_summary(
+        test_tasks=held_out_count,
+        kinds=withheld_kinds,
+        answer_exposure=manifest.answer_exposure,
+    )
+    preview = build_preview(
+        train_cards,
+        withheld=withheld_summary,
+        default_modalities=manifest.modalities,
+        default_tools=tool_names,
+        default_category=manifest.domain.value,
+        held_out_keys=blind_handles,
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+    return validate_preview(
+        preview,
+        held_out_keys=blind_handles,
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+
+
+def _archive_corpus_release_once(
+    *,
+    env_dir: Path,
+    env_digest: str,
+    suite_dir: Path,
+    suite_digest: str,
+    target_root: Path,
+) -> _SealedReleaseDirs:
+    target_root.mkdir(parents=True, exist_ok=True)
+    staged_env = target_root / "environment"
+    staged_suite = target_root / "suite"
+    shutil.copytree(env_dir, staged_env)
+    shutil.copytree(suite_dir, staged_suite)
+
+    env_archive = target_root / ENVIRONMENT_RELEASE_ARCHIVE
+    env_archive_sha = _archive_directory(staged_env, env_archive)
+    suite_archive = target_root / SUITE_RELEASE_ARCHIVE
+    suite_archive_sha = _archive_directory(staged_suite, suite_archive)
+
+    return _SealedReleaseDirs(
+        environment_dir=staged_env,
+        environment_digest=env_digest,
+        environment_archive=env_archive,
+        environment_archive_sha256=env_archive_sha,
+        suite_dir=staged_suite,
+        suite_digest=suite_digest,
+        suite_archive=suite_archive,
+        suite_archive_sha256=suite_archive_sha,
+        public_suite_dir=None,
+        public_suite_digest=None,
+        public_suite_archive=None,
+        public_suite_archive_sha256=None,
+    )
+
+
 def _certify_corpus(
     staged: _StagedPackage,
     *,
     license_decision: LicenseDecision,
+    base_held_out_keys: frozenset[str],
+    source_package_path: Path | None,
     output_dir: Path | None,
+    scratch: Path,
+    hosted: bool,
     environ: Mapping[str, str] | None,
     test_mode: bool,
+    task_id: str | None,
 ) -> CertificationResult:
-    return _error_result(
-        status=CertificationStatus.BAD_INPUT,
-        exit_code=EXIT_BAD_INPUT,
-        error_code="kind_requires_corpus_runtime",
-        error_detail="Package kind 'corpus' requires the corpora verification runtime",
-        manifest=staged.manifest,
-        package_digest=staged.package_digest,
+    """Certify a ``corpus`` package through ``fi.alk.harness.corpora.load_corpus_suite``."""
+    manifest = staged.manifest
+    assert manifest.corpus is not None
+    runtime_kind = RuntimeKind.CORPUS.value
+    ctx = _RunContext(
+        staged=staged,
         hosting=license_decision.hosting.value,
         output_dir=output_dir,
         environ=environ,
-        write_output=not test_mode,
+        test_mode=test_mode,
+    )
+
+    suite_dir, env_dir, path_code, path_detail = _resolve_corpus_paths(
+        staged.work_dir, manifest.corpus.release
+    )
+    if suite_dir is None:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            path_code,
+            path_detail,
+        )
+
+    verify_suite_dir, prep_code, prep_detail = _prepare_corpus_verify_suite_dir(
+        suite_dir,
+        staged_work_dir=staged.work_dir,
+        source_package_path=source_package_path,
+        scratch=scratch / "corpus_verify_suite",
+    )
+    if verify_suite_dir is None:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            prep_code,
+            prep_detail,
+        )
+
+    # C1: Delegate corpus cryptographic & licence verification to load_corpus_suite.
+    try:
+        suite, doc, blind_handles = load_corpus_suite(
+            verify_suite_dir,
+            verify_hosted_license=hosted,
+        )
+    except ReleaseError as exc:
+        c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, exc.code, exc.detail)
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            exc.code,
+            exc.detail,
+            checks=[c1],
+        )
+
+    effective_license = evaluate_licenses(
+        manifest.license.package,
+        [*(entry.spdx for entry in manifest.license.data), suite.corpus.license.spdx],
+    )
+    ctx = _RunContext(
+        staged=staged,
+        hosting=effective_license.hosting.value,
+        output_dir=output_dir,
+        environ=environ,
+        test_mode=test_mode,
+    )
+    if not test_mode:
+        if not effective_license.allow_certify:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                "license_unverified",
+                f"Corpus licence {suite.corpus.license.spdx!r} is not certifiable",
+            )
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                c1.code,
+                c1.detail,
+                checks=[c1],
+            )
+        if hosted and effective_license.hosting is HostingPolicy.BYO_ONLY:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                "license_byo_only",
+                f"Corpus licence {suite.corpus.license.spdx!r} is BYO-only and cannot be certified hosted",
+            )
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                c1.code,
+                c1.detail,
+                checks=[c1],
+            )
+
+    tool_names: tuple[str, ...] = ()
+    env_digest = suite.environment.digest
+    if env_dir is not None:
+        env_digest, tool_names, env_code, env_detail = _load_corpus_env_header_and_tools(
+            env_dir,
+            expected_env_digest=suite.environment.digest,
+        )
+        if env_code:
+            c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, env_code, env_detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                env_code,
+                env_detail,
+                checks=[c1],
+            )
+
+    roster = CorpusRoster(doc.snapshot, doc.groups, blind_handles=blind_handles)
+    total_tasks = len(roster)
+    if total_tasks < 1:
+        c1 = CheckResult(
+            CheckId.C1,
+            CheckStatus.FAILED,
+            "corpus_empty",
+            "Corpus roster contains zero tasks",
+        )
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            c1.code,
+            c1.detail,
+            checks=[c1],
+        )
+
+    c1 = CheckResult(
+        CheckId.C1,
+        CheckStatus.PASSED,
+        "",
+        (
+            f"Verified corpus suite {suite.name!r} "
+            f"(adapter={doc.adapter}, license={suite.corpus.license.spdx}, "
+            f"tasks={total_tasks}, blind={len(blind_handles)})"
+        ),
+    )
+
+    if task_id is not None and task_id not in roster:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            "task_not_found",
+            f"Task {task_id!r} not found in corpus roster",
+            checks=[c1],
+        )
+
+    sample_summary = SampleSummary(
+        checked=1 if task_id is not None else total_tasks,
+        total=total_tasks,
+        seed=staged.package_digest,
+    )
+
+    # C7: Declared [splits] match the verified CorpusRoster counts and preserve fork splits.
+    counts = roster.counts()
+    actual_train = counts.get("train", 0)
+    actual_val = counts.get("validation", 0)
+    actual_test = counts.get("test", 0)
+    expected_train = manifest.splits.train
+    expected_val = manifest.splits.validation or 0
+    expected_test = manifest.splits.test
+
+    if (
+        actual_train != expected_train
+        or actual_val != expected_val
+        or actual_test != expected_test
+    ):
+        c7 = CheckResult(
+            CheckId.C7,
+            CheckStatus.FAILED,
+            "splits_count_mismatch",
+            (
+                f"Declared splits (train={expected_train}, validation={expected_val}, test={expected_test}) "
+                f"do not match corpus roster (train={actual_train}, validation={actual_val}, test={actual_test})"
+            ),
+        )
+    elif any(roster.get(key) == TRAIN for key in base_held_out_keys):
+        c7 = CheckResult(
+            CheckId.C7,
+            CheckStatus.FAILED,
+            "fork_split_leak",
+            "Base held-out corpus handle cannot move into fork train split",
+        )
+    else:
+        c7 = CheckResult(
+            CheckId.C7,
+            CheckStatus.PASSED,
+            "",
+            (
+                f"{total_tasks} tasks across corpus splits matching declared counts "
+                f"(train={actual_train}, validation={actual_val}, test={actual_test})"
+            ),
+        )
+
+    # C4: Withheld files, blind.json, and shard files stay absent from environment release.
+    c4 = _check_corpus_withheld_absent(staged, environment_dir=env_dir)
+
+    # C5: Held-out blind handles must not leak into environment files or public group labels.
+    leak_locations: list[str] = []
+    if blind_handles:
+        if env_dir is not None and env_dir.is_dir():
+            env_scan = scan_directory_for_leaks(
+                env_dir,
+                held_out_keys=blind_handles,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            leak_locations.extend(sorted({hit.location for hit in env_scan.hits}))
+        label_texts = {
+            f"group[{group.split}:{group.key}].labels": json.dumps(
+                group.labels, sort_keys=True, ensure_ascii=False
+            )
+            for group in doc.groups
+            if group.labels
+        }
+        if label_texts:
+            label_scan = scan_texts_for_leaks(
+                label_texts,
+                held_out_keys=blind_handles,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            leak_locations.extend(sorted({hit.location for hit in label_scan.hits}))
+
+    if leak_locations:
+        c5 = CheckResult(
+            CheckId.C5,
+            CheckStatus.FAILED,
+            "withheld_leak",
+            f"Held-out blind handle leaked into: {', '.join(leak_locations[:5])}",
+        )
+    else:
+        c5 = CheckResult(
+            CheckId.C5,
+            CheckStatus.PASSED,
+            "",
+            "No blind handles leaked into corpus environment or public group labels",
+        )
+
+    if test_mode:
+        return ctx.finalize(
+            checks=(c1, c4, c5, c7),
+            sample=sample_summary,
+            runtime_kind=runtime_kind,
+            short_answers=0,
+            judge_only_tasks=0,
+            preview=None,
+            sealed=None,
+        )
+
+    # C8: Build and validate bounded, allowlisted train-only preview.
+    preview: EnvPreview | None = None
+    try:
+        preview = _build_corpus_preview(
+            manifest,
+            doc,
+            roster,
+            blind_handles=blind_handles,
+            tool_names=tool_names,
+        )
+        c8 = CheckResult(
+            CheckId.C8,
+            CheckStatus.PASSED,
+            "",
+            f"Allowlisted preview validated ({len(preview['tasks'])} train task card(s))",
+        )
+    except PreviewLeakError as exc:
+        c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "withheld_leak", str(exc))
+        if c5.status is CheckStatus.PASSED:
+            c5 = CheckResult(CheckId.C5, CheckStatus.FAILED, "withheld_leak", str(exc))
+    except PreviewValidationError as exc:
+        c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "preview_invalid", str(exc))
+
+    # C6: Independently re-verify via load_corpus_suite and archive twice for determinism.
+    sealed_first: _SealedReleaseDirs | None = None
+    if env_dir is not None:
+        sealed_first = _archive_corpus_release_once(
+            env_dir=env_dir,
+            env_digest=env_digest,
+            suite_dir=verify_suite_dir,
+            suite_digest=suite.digest,
+            target_root=scratch / "corpus_seal_1",
+        )
+
+    try:
+        suite_second, doc_second, blind_second = load_corpus_suite(
+            verify_suite_dir,
+            verify_hosted_license=hosted,
+        )
+        deterministic = (
+            suite_second.digest == suite.digest
+            and doc_second.snapshot == doc.snapshot
+            and blind_second == blind_handles
+        )
+        if deterministic and sealed_first is not None and env_dir is not None:
+            sealed_second = _archive_corpus_release_once(
+                env_dir=env_dir,
+                env_digest=env_digest,
+                suite_dir=verify_suite_dir,
+                suite_digest=suite_second.digest,
+                target_root=scratch / "corpus_seal_2",
+            )
+            deterministic = (
+                sealed_first.environment_archive_sha256
+                == sealed_second.environment_archive_sha256
+                and sealed_first.suite_archive_sha256
+                == sealed_second.suite_archive_sha256
+            )
+        if deterministic:
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.PASSED,
+                "",
+                "Verifying and archiving twice produced identical corpus release digests",
+            )
+        else:
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.FAILED,
+                "digest_changed",
+                "Verifying corpus release twice produced different digests or archives",
+            )
+    except ReleaseError as exc:
+        c6 = CheckResult(CheckId.C6, CheckStatus.FAILED, exc.code, exc.detail)
+
+    releases_override = (
+        ReleaseDigests(environment=env_digest, suite=suite.digest)
+        if sealed_first is None
+        else None
+    )
+    return ctx.finalize(
+        checks=(c1, c4, c5, c6, c7, c8),
+        sample=sample_summary,
+        runtime_kind=runtime_kind,
+        short_answers=0,
+        judge_only_tasks=0,
+        preview=preview,
+        sealed=sealed_first,
+        releases=releases_override,
     )
 
 
@@ -6411,9 +7112,14 @@ def _run_certification(
         return _certify_corpus(
             staged,
             license_decision=license_decision,
+            base_held_out_keys=base_held_out,
+            source_package_path=package_path,
             output_dir=out_path,
+            scratch=scratch,
+            hosted=effective_hosted,
             environ=environ,
             test_mode=test_mode,
+            task_id=task_id,
         )
 
 
