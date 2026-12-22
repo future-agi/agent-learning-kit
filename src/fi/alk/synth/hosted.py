@@ -13,7 +13,7 @@ import shutil
 import sys
 import tarfile
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..bench.hosted_benchmark_entrypoint import (
@@ -116,19 +116,74 @@ def _corpus_result_payload(
     }
 
 
+_VERIFIED_SOLVER_STATUSES: frozenset[str] = frozenset(
+    {"optimal", "solved_exact", "greedy_calibrated"}
+)
+
+
 def _read_tar_members(archive_path: Path) -> dict[str, bytes]:
     members: dict[str, bytes] = {}
     with tarfile.open(archive_path, "r:gz") as tf:
         for member in tf.getmembers():
             if not member.isfile():
                 continue
+            raw_name = member.name
+            while raw_name.startswith("./"):
+                raw_name = raw_name[2:]
+            path_obj = PurePosixPath(raw_name)
+            if path_obj.is_absolute() or ".." in path_obj.parts or not path_obj.parts:
+                raise ValueError(f"Unsafe tar member path {member.name!r} in {archive_path}")
+            rel = path_obj.as_posix()
             fp = tf.extractfile(member)
             if fp is None:
                 continue
-            rel = member.name.lstrip("./")
-            if rel:
-                members[rel] = fp.read()
+            members[rel] = fp.read()
     return members
+
+
+def _sanitize_procedural_proofs_for_suite(value: Any) -> Any:
+    """Recursively strip seal secrets before embedding procedural proofs in suite releases."""
+    if isinstance(value, Mapping):
+        return {
+            str(k): _sanitize_procedural_proofs_for_suite(v)
+            for k, v in value.items()
+            if "secret" not in str(k).lower()
+        }
+    if isinstance(value, list):
+        return [_sanitize_procedural_proofs_for_suite(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_procedural_proofs_for_suite(item) for item in value]
+    return value
+
+
+def _evaluate_procedural_parity(
+    proc_sealed: Any,
+    *,
+    inv2_verified: bool,
+) -> tuple[bool, bool, dict[str, int]]:
+    """Derive parity_matched and known_failure_matched from real solver & INV-2 checks."""
+    batch = proc_sealed.batch
+    total_tasks = len(batch.task_ids)
+    raw_statuses = proc_sealed.proofs.get("solver_statuses") or {}
+    status_counts: dict[str, int] = {}
+    all_int_nonneg = isinstance(raw_statuses, Mapping)
+    if isinstance(raw_statuses, Mapping):
+        for k, v in raw_statuses.items():
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                all_int_nonneg = False
+                break
+            status_counts[str(k)] = v
+
+    all_statuses_verified = (
+        all_int_nonneg
+        and bool(status_counts)
+        and all(k.strip().lower() in _VERIFIED_SOLVER_STATUSES for k in status_counts)
+        and sum(status_counts.values()) == total_tasks
+    )
+    accepted_count = int(getattr(batch.quality_stats, "accepted", 0))
+    parity_matched = total_tasks > 0 and all_statuses_verified and accepted_count == total_tasks
+    known_failure_matched = parity_matched and bool(inv2_verified)
+    return parity_matched, known_failure_matched, status_counts
 
 
 def _write_dir_files(target_dir: Path, files_map: Mapping[str, bytes]) -> None:
@@ -147,9 +202,12 @@ def _package_procedural_harness_release(
     out_path: Path,
     *,
     bundle_name: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Wrap procedural runner tarballs into verified ``environment-release.v1`` / ``suite-release.v1``
-    archives while strictly preserving INV-2 zero-leak isolation (no targets or proofs in environment)."""
+    archives while strictly preserving INV-2 zero-leak isolation (no targets, secrets, or proofs in environment)."""
+    from .__main__ import _verify_procedural_inv2
+
+    out_path.mkdir(parents=True, exist_ok=True)
     raw_env_files = _read_tar_members(proc_sealed.environment_release)
     raw_suite_files = _read_tar_members(proc_sealed.suite_release)
 
@@ -194,6 +252,21 @@ def _package_procedural_harness_release(
         "release.json", env_manifest_core, env_files
     )
     env_digest = str(env_manifest["digest"])
+    env_tar_path = out_path / "environment_release.tar.gz"
+    env_tar_path.write_bytes(env_archive_bytes)
+
+    # Verify INV-2 zero-leak isolation on the packaged environment tarball first.
+    pre_inv2 = _verify_procedural_inv2(env_tar_path, proc_sealed.suite_release, proc_sealed.batch)
+    parity_matched, known_failure_matched, status_counts = _evaluate_procedural_parity(
+        proc_sealed,
+        inv2_verified=bool(pre_inv2.get("inv2_verified")),
+    )
+    if not (parity_matched and known_failure_matched):
+        raise RuntimeError(
+            "Procedural release failed solver parity / INV-2 verification: "
+            f"parity_matched={parity_matched}, known_failure_matched={known_failure_matched}, "
+            f"solver_statuses={status_counts!r}"
+        )
 
     batch = proc_sealed.batch
     suite_files: dict[str, bytes] = {
@@ -238,8 +311,9 @@ def _package_procedural_harness_release(
             }
         )
 
+    sanitized_proofs = _sanitize_procedural_proofs_for_suite(proc_sealed.proofs)
     fixture_digest = (
-        "sha256:" + hashlib.sha256(_canonical_json_bytes(proc_sealed.proofs)).hexdigest()
+        "sha256:" + hashlib.sha256(_canonical_json_bytes(sanitized_proofs)).hexdigest()
     )
     proofs_doc: dict[str, Any] = {
         "parity_proof": {
@@ -247,18 +321,23 @@ def _package_procedural_harness_release(
             "verification_mode": "procedural_solver_verified",
             "world_runtime": proc_sealed.world_runtime,
             "fixture_digest": fixture_digest,
-            "parity_matched": True,
-            "known_failure_matched": True,
-            "solver_statuses": dict(proc_sealed.proofs.get("solver_statuses") or {}),
+            "parity_matched": parity_matched,
+            "known_failure_matched": known_failure_matched,
+            "solver_statuses": status_counts,
             "difficulty_curve": dict(proc_sealed.difficulty_curve),
         },
-        "procedural_proofs": proc_sealed.proofs,
+        "procedural_proofs": sanitized_proofs,
     }
+    proofs_bytes = _canonical_json_bytes(proofs_doc)
+    seal_secret_hex = proc_sealed.proofs.get("seal_secret_hex")
+    if isinstance(seal_secret_hex, str) and seal_secret_hex:
+        if seal_secret_hex.encode("utf-8") in proofs_bytes:
+            raise RuntimeError("INV-2 violation: seal_secret_hex leaked into suite proofs.json")
     suite_files["provision.json"] = _canonical_json_bytes({"personas": personas})
     suite_files["splits.json"] = _canonical_json_bytes(
         {"rule": "synthetic_procedural_v1", "splits": bench_splits}
     )
-    suite_files["proofs.json"] = _canonical_json_bytes(proofs_doc)
+    suite_files["proofs.json"] = proofs_bytes
 
     suite_manifest_core: dict[str, Any] = {
         "schema_version": SUITE_RELEASE_SCHEMA,
@@ -279,8 +358,9 @@ def _package_procedural_harness_release(
         "suite.json", suite_manifest_core, suite_files
     )
 
-    (out_path / "environment_release.tar.gz").write_bytes(env_archive_bytes)
-    (out_path / "suite_release.tar.gz").write_bytes(suite_archive_bytes)
+    suite_tar_path = out_path / "suite_release.tar.gz"
+    suite_tar_path.write_bytes(suite_archive_bytes)
+    inv2_report = _verify_procedural_inv2(env_tar_path, suite_tar_path, proc_sealed.batch)
     _write_dir_files(
         out_path / "environment",
         {"release.json": _canonical_json_bytes(env_manifest), **env_files},
@@ -289,7 +369,7 @@ def _package_procedural_harness_release(
         out_path / "suite",
         {"suite.json": _canonical_json_bytes(suite_manifest), **suite_files},
     )
-    return env_manifest, suite_manifest
+    return env_manifest, suite_manifest, inv2_report
 
 
 def run_hosted_synth_job(
@@ -347,7 +427,7 @@ def run_hosted_synth_job(
             out_path,
             seal_secret=str(seal_secret_hex) if seal_secret_hex is not None else None,
         )
-        env_manifest, suite_manifest = _package_procedural_harness_release(
+        env_manifest, suite_manifest, inv2_report = _package_procedural_harness_release(
             spec, proc_sealed, out_path, bundle_name=bundle_name
         )
         result = {
@@ -362,7 +442,7 @@ def run_hosted_synth_job(
             "suite_tarball": str(out_path / "suite_release.tar.gz"),
             "environment_digest": str(env_manifest["digest"]),
             "suite_digest": str(suite_manifest["digest"]),
-            "inv2_verified": True,
+            "inv2_verified": bool(inv2_report.get("inv2_verified")),
             "sources_dir": None,
             "shards_dir": None,
             "proofs_path": str(proc_sealed.proofs_path),

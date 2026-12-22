@@ -869,7 +869,7 @@ class CorpusReleases(Served):
                     door._media_bytes,
                     kind=artifact_kind,
                     mime_type=media_mime or default_mime,
-                    scenario_key=door.handle,
+                    scenario_key=None,
                 )
             except Exception:  # noqa: BLE001 - never fail grading on advisory media upload
                 uploaded_id = None

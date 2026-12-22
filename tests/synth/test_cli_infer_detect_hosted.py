@@ -755,3 +755,44 @@ def test_hosted_entrypoint_procedural_wordle_e2e_deterministic_and_zero_gt(
     for word in targets:
         assert f'"{word}"' not in result_text
         assert f'"{word}"' not in env_blob
+
+    # Verify seal_secret_hex NEVER leaks into suite_release.tar.gz, suite/proofs.json, or environment_release.tar.gz.
+    assert secret_hex not in env_blob
+    assert secret_hex not in result_text
+    suite_proofs_raw = (suite_dir / "proofs.json").read_text(encoding="utf-8")
+    assert secret_hex not in suite_proofs_raw
+    assert "seal_secret" not in suite_proofs_raw
+    suite_proofs_doc = json.loads(suite_proofs_raw)
+    assert suite_proofs_doc["parity_proof"]["parity_matched"] is True
+    assert suite_proofs_doc["parity_proof"]["known_failure_matched"] is True
+    assert res_a["inv2_verified"] is True
+    suite_tar = out_a / "suite_release.tar.gz"
+    with tarfile.open(suite_tar, "r:gz") as tf:
+        suite_blob = b"".join(
+            tf.extractfile(m).read()
+            for m in tf.getmembers()
+            if m.isfile() and tf.extractfile(m) is not None
+        ).decode("utf-8", errors="ignore")
+    assert secret_hex not in suite_blob
+
+
+def test_procedural_packaging_fails_closed_on_unverified_solver_status(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from fi.alk.synth.hosted import _package_procedural_harness_release
+    from fi.alk.synth.procedural import build_procedural_env
+
+    spec = SynthSpec(
+        modality="procedural_sim",
+        domain="wordle",
+        count=4,
+        seed=91,
+        difficulty="easy",
+    )
+    proc_sealed = build_procedural_env(spec, tmp_path / "raw_wordle")
+    tampered_proofs = dict(proc_sealed.proofs)
+    tampered_proofs["solver_statuses"] = {"INFEASIBLE": 4}
+    tampered = replace(proc_sealed, proofs=tampered_proofs)
+
+    with pytest.raises(RuntimeError, match="solver parity"):
+        _package_procedural_harness_release(spec, tampered, tmp_path / "pkg_fail")

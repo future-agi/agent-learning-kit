@@ -864,6 +864,7 @@ def test_corpus_episode_emits_media_artifact_id_and_invokes_uploader_for_image_a
 
         assert len(async_uploads) == 2
         assert all(kind is ArtifactKind.SCREENSHOT for kind, *_ in async_uploads)
+        assert all(sk is None for _, sk, *_ in async_uploads)
     finally:
         ocr_releases.close()
 
@@ -920,8 +921,7 @@ def test_corpus_episode_emits_media_artifact_id_and_invokes_uploader_for_image_a
         up_kind, up_mime, up_key, up_sha = sync_uploads[0]
         assert up_kind == "recording_combined"
         assert up_mime == "audio/wav"
-        assert up_key == ep_audio.door.handle  # type: ignore[union-attr]
-        assert ".test." in up_key
+        assert up_key is None
         assert up_sha == expected_audio_sha
     finally:
         asr_releases.close()
