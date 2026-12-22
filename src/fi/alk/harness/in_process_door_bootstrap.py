@@ -14,6 +14,7 @@ import builtins
 import functools
 import importlib.abc
 import importlib.machinery
+import importlib.util
 import inspect
 import json
 import os
@@ -526,6 +527,13 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         self.tails: dict[str, list[str]] = {}
         for module in modules:
             self.tails.setdefault(module.rpartition(".")[2], []).append(module)
+        self.script_files: dict[Path, dict[str, str]] = {}
+
+    def register_script_file(self, file_path: Path, targets: dict[str, str]) -> None:
+        try:
+            self.script_files[file_path.resolve()] = dict(targets)
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     def _bound_by_file(self, fullname: str, spec: Any) -> dict[str, str] | None:
         """The targets of the bound module whose file `spec` loads as `fullname`, a
@@ -547,11 +555,20 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         targets = self.modules.get(fullname)
         if targets:
             spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-        elif ROUTE == "mcp" and fullname.rpartition(".")[2] in self.tails:
-            # Loaded as it is, the bound module's file would run its tools' own
-            # bodies against the agent's backend: it gets the door on them too.
+        elif (
+            (ROUTE == "mcp" or self.script_files)
+            and fullname.rpartition(".")[2] in self.tails
+        ):
             spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-            targets = self._bound_by_file(fullname, spec)
+            if ROUTE == "mcp":
+                targets = self._bound_by_file(fullname, spec)
+            if not targets and self.script_files and spec is not None:
+                origin = getattr(spec, "origin", None)
+                if isinstance(origin, str) and origin:
+                    try:
+                        targets = self.script_files.get(Path(origin).resolve())
+                    except (OSError, RuntimeError, ValueError):
+                        targets = None
             if not targets:
                 return None
         else:
@@ -910,35 +927,44 @@ def run_script(argv: list[str] | None = None) -> None:
         sys.stderr.flush()
         raise SystemExit(2)
     script = args[0]
+    script_abs = os.path.abspath(script)
     script_path = Path(script).resolve()
     script_dir = str(script_path.parent)
     sys.argv = [script, *args[1:]]
     if not getattr(sys.flags, "safe_path", 0):
-        if not sys.path or sys.path[0] != script_dir:
+        # `-m` places the working directory at sys.path[0]; replace it with the
+        # script directory (matching plain `python script.py`) so cwd cannot
+        # shadow installed packages on sys.path[1].
+        if sys.path:
+            sys.path[0] = script_dir
+        else:
             sys.path.insert(0, script_dir)
     install(check_main_script=False)
     modules = bindings()
     targets = _targets_for_script(script_path, modules)
     if not targets:
-        runpy.run_path(str(script_path), run_name="__main__")
+        runpy.run_path(script, run_name="__main__")
         return
-    source = script_path.read_text(encoding="utf-8")
+    for finder in sys.meta_path:
+        if isinstance(finder, _DoorFinder):
+            finder.register_script_file(script_path, targets)
+    source = importlib.util.decode_source(script_path.read_bytes())
     tree, decorated = _decorate(source, targets)
     if ROUTE == "mcp" and decorated != set(targets):
         missed = ", ".join(sorted(set(targets) - decorated))
         raise ImportError(f"the world's door cannot reach {missed}", name="__main__")
     if tree is None:
-        runpy.run_path(str(script_path), run_name="__main__")
+        runpy.run_path(script, run_name="__main__")
         return
     main_mod = types.ModuleType("__main__")
-    main_mod.__file__ = str(script_path)
+    main_mod.__file__ = script_abs
     main_mod.__package__ = None
     main_mod.__loader__ = None
     main_mod.__spec__ = None
     main_mod.__builtins__ = builtins
     main_mod.__dict__[DECORATOR] = door
     sys.modules["__main__"] = main_mod
-    code = compile(tree, str(script_path), "exec")
+    code = compile(tree, script_abs, "exec", dont_inherit=True)
     # Run the script's own AST with the world door decorator applied.
     exec(code, main_mod.__dict__)  # noqa: S102
     remaining = {

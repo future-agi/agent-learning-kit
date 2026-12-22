@@ -13,13 +13,13 @@ from pathlib import Path
 from fi.alk.harness import in_process_door_bootstrap as bootstrap_mod
 from fi.alk.harness.bundle_author_v2 import (
     DOOR_SCRIPT_LAUNCHER,
+    EnvironmentPlanV2,
+    SourceProcess,
     door_unreached_tools,
     run_bound_script_as_module,
     with_in_process_door,
     wrap_bound_script_for_door,
 )
-from fi.alk.harness.compose_plan import ComposePlan, SourceProcess
-from fi.alk.harness.job_spec import ToolEntrypoint
 
 
 def _bound(
@@ -55,7 +55,7 @@ class _DoorRecorder:
                         "result": {"content": [{"type": "text", "text": text}]},
                     }
                 else:
-                    response_obj = {"call_id": f"call-{len(recorder.events)}"}
+                    response_obj = {"id": f"call-{len(recorder.events)}"}
                 payload = json.dumps(response_obj).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -97,21 +97,24 @@ def test_wrap_bound_script_for_door_rewrites_nested_and_flagged_scripts() -> Non
         DOOR_SCRIPT_LAUNCHER,
         "src/agent.py",
     ]
-    # Idempotent if already wrapped.
     wrapped = ["python", "-m", DOOR_SCRIPT_LAUNCHER, "src/agent.py"]
     assert wrap_bound_script_for_door(wrapped, bound) == wrapped
 
 
-def test_wrap_bound_script_for_door_rewrites_shell_wrapped_script() -> None:
+def test_wrap_bound_script_preserves_shell_expansions_redirections_and_skips_pythonpath() -> None:
     bound = _bound("src.agent")
-    result = wrap_bound_script_for_door(
-        ["sh", "-c", "python -u src/agent.py --port 8080"], bound
-    )
+    shell_cmd = "python -u src/agent.py --port ${PORT:-8000} --files *.txt > /tmp/log 2>/dev/null"
+    result = wrap_bound_script_for_door(["sh", "-c", shell_cmd], bound)
     assert result == [
         "sh",
         "-c",
-        f"python -u -m {DOOR_SCRIPT_LAUNCHER} src/agent.py --port 8080",
+        f"python -u -m {DOOR_SCRIPT_LAUNCHER} src/agent.py --port ${{PORT:-8000}} --files *.txt > /tmp/log 2>/dev/null",
     ]
+
+    inline_pp = ["sh", "-c", "PYTHONPATH=src python src/agent.py --port $PORT"]
+    assert wrap_bound_script_for_door(inline_pp, bound) == inline_pp
+    env_pp = ["env", "PYTHONPATH=src", "python", "src/agent.py"]
+    assert wrap_bound_script_for_door(env_pp, bound) == env_pp
 
 
 def test_run_bound_script_as_module_unchanged_for_nested_and_reserved() -> None:
@@ -128,24 +131,34 @@ def test_run_bound_script_as_module_unchanged_for_nested_and_reserved() -> None:
 
 
 def test_with_in_process_door_wraps_nested_script_and_clears_unreached() -> None:
-    entrypoint = ToolEntrypoint(
-        name="fetch_ticket",
-        module="src.agent",
-        callable="fetch_ticket",
-        description="Fetch a ticket",
-    )
-    plan = ComposePlan(
+    entrypoint = {
+        "tool": "fetch_ticket",
+        "mode": "import",
+        "module": "src.agent",
+        "callable": "fetch_ticket",
+    }
+    plan = EnvironmentPlanV2(
+        packaging="process",
         control_service="agent",
-        processes=(
+        capabilities={},
+        readiness=(),
+        processes=[
+            SourceProcess(
+                name="world-db",
+                user="svc-data",
+                working_directory=".",
+                run_command=["python", "db.py"],
+            ),
             SourceProcess(
                 name="agent",
+                user="svc-agent",
+                working_directory=".",
                 run_command=["python", "src/agent.py", "--port", "8080"],
                 environment={},
             ),
-        ),
-        capabilities={},
+        ],
     )
-    updated = with_in_process_door(plan, (entrypoint,))
+    updated = with_in_process_door(plan, [entrypoint])
     agent_proc = next(p for p in updated.processes if p.name == "agent")
     assert agent_proc.run_command == [
         "python",
@@ -155,19 +168,25 @@ def test_with_in_process_door_wraps_nested_script_and_clears_unreached() -> None
         "--port",
         "8080",
     ]
-    assert door_unreached_tools(updated, (entrypoint,)) == []
+    assert door_unreached_tools(updated.processes, updated.control_service, [entrypoint], "python") == {}
 
 
-def test_launcher_records_door_events_and_preserves_main_argv_and_sibling_imports(
+def test_launcher_records_door_events_avoids_cwd_shadow_and_preserves_annotations(
     tmp_path: Path,
 ) -> None:
     app_dir = tmp_path / "src"
     app_dir.mkdir()
+    shadow_pkg = tmp_path / "csv"
+    shadow_pkg.mkdir()
+    (shadow_pkg / "__init__.py").write_text(
+        "raise RuntimeError('cwd shadowed stdlib csv!')\n", encoding="utf-8"
+    )
     (app_dir / "helper_mod.py").write_text(
         "VALUE = 'from-sibling'\n", encoding="utf-8"
     )
     script = app_dir / "agent.py"
     script.write_text(
+        "import csv\n"
         "import json\n"
         "import sys\n"
         "import helper_mod\n"
@@ -184,7 +203,8 @@ def test_launcher_records_door_events_and_preserves_main_argv_and_sibling_import
         "\n"
         "if __name__ == '__main__':\n"
         "    res = REGISTRY[0](sys.argv[1])\n"
-        "    print(json.dumps({'name': __name__, 'argv': sys.argv[1:], 'res': res}))\n",
+        "    ann_is_type = fetch_ticket.__annotations__.get('ticket_id') is str\n"
+        "    print(json.dumps({'name': __name__, 'argv': sys.argv[1:], 'res': res, 'ann_is_type': ann_is_type, 'csv_ok': hasattr(csv, 'reader')}))\n",
         encoding="utf-8",
     )
 
@@ -213,11 +233,93 @@ def test_launcher_records_door_events_and_preserves_main_argv_and_sibling_import
     assert output["name"] == "__main__"
     assert output["argv"] == ["T-42"]
     assert output["res"] == {"id": "T-42", "helper": "from-sibling"}
+    assert output["ann_is_type"] is True
+    assert output["csv_ok"] is True
     paths = [path for path, _ in recorder.events]
     assert "/begin" in paths
     assert "/end" in paths
     begin_payload = next(body for path, body in recorder.events if path == "/begin")
-    assert begin_payload["tool"] == "fetch_ticket"
+    assert begin_payload["name"] == "fetch_ticket"
+
+
+def test_launcher_handles_bom_latin1_and_self_reimport_alias(tmp_path: Path) -> None:
+    app_dir = tmp_path / "src"
+    app_dir.mkdir()
+    bootstrap_dir = str(Path(bootstrap_mod.__file__).resolve().parent)
+
+    bom_script = app_dir / "agent.py"
+    bom_source = (
+        "import importlib\n"
+        "import json\n"
+        "\n"
+        "def fetch_ticket(ticket_id: str) -> dict:\n"
+        "    return {'id': ticket_id}\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    mod = importlib.import_module('agent')\n"
+        "    print(json.dumps(mod.fetch_ticket('T-ALIAS')))\n"
+    )
+    bom_script.write_bytes(b"\xef\xbb\xbf" + bom_source.encode("utf-8"))
+
+    recorder = _DoorRecorder()
+    try:
+        env = {
+            **os.environ,
+            "PYTHONPATH": bootstrap_dir,
+            "ALK_WORLD_DOOR_URL": recorder.url,
+            "ALK_WORLD_DOOR_BINDINGS": json.dumps(_bound("src.agent")),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", DOOR_SCRIPT_LAUNCHER, "src/agent.py"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        recorder.close()
+    assert json.loads(proc.stdout.strip()) == {"id": "T-ALIAS"}
+    paths = [path for path, _ in recorder.events]
+    assert "/begin" in paths
+    assert "/end" in paths
+
+    latin_script = app_dir / "latin_agent.py"
+    latin_source = (
+        "# -*- coding: latin-1 -*-\n"
+        "import json\n"
+        "LABEL = 'caf\xe9'\n"
+        "def fetch_ticket(ticket_id: str) -> dict:\n"
+        "    return {'id': ticket_id, 'label': LABEL}\n"
+        "if __name__ == '__main__':\n"
+        "    print(json.dumps(fetch_ticket('T-LATIN')))\n"
+    )
+    latin_script.write_bytes(latin_source.encode("latin-1"))
+
+    recorder2 = _DoorRecorder()
+    try:
+        env2 = {
+            **os.environ,
+            "PYTHONPATH": bootstrap_dir,
+            "ALK_WORLD_DOOR_URL": recorder2.url,
+            "ALK_WORLD_DOOR_BINDINGS": json.dumps(_bound("src.latin_agent")),
+        }
+        proc2 = subprocess.run(
+            [sys.executable, "-m", DOOR_SCRIPT_LAUNCHER, "src/latin_agent.py"],
+            cwd=str(tmp_path),
+            env=env2,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        recorder2.close()
+    assert json.loads(proc2.stdout.strip()) == {"id": "T-LATIN", "label": "caf\u00e9"}
+    paths2 = [path for path, _ in recorder2.events]
+    assert "/begin" in paths2
+    assert "/end" in paths2
 
 
 def test_launcher_routes_under_mcp_mode_without_exiting(tmp_path: Path) -> None:
@@ -225,6 +327,7 @@ def test_launcher_routes_under_mcp_mode_without_exiting(tmp_path: Path) -> None:
     app_dir.mkdir()
     script = app_dir / "agent.py"
     script.write_text(
+        "import csv\n"
         "import json\n"
         "import sys\n"
         "\n"

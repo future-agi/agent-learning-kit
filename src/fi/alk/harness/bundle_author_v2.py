@@ -5783,6 +5783,23 @@ def _python_bound_script_index(
     return None
 
 
+_DOOR_SHELL_PYTHONPATH_RE = re.compile(r"(?:^|[\s;&|])PYTHONPATH=")
+_DOOR_SHELL_SCRIPT_RE = re.compile(
+    r"(?<![^\s'\"])((?:\S*/)?python[0-9.]*(?:\s+(?:-[A-Za-z]+|-[WQX]\s+\S+))*)\s+(?P<script>[^\s'\"]+\.py)(?=[\s'\"]|$)"
+)
+
+
+def _command_overrides_pythonpath(parts: Sequence[str], script_idx: int) -> bool:
+    """True when the command replaces or unsets PYTHONPATH before invoking Python."""
+    for token in parts[:script_idx]:
+        if token.startswith("PYTHONPATH="):
+            return True
+    for i in range(max(0, script_idx - 1)):
+        if parts[i] in {"-u", "--unset"} and parts[i + 1] == "PYTHONPATH":
+            return True
+    return False
+
+
 def wrap_bound_script_for_door(
     command: list[str],
     bound: list[dict[str, str]],
@@ -5800,6 +5817,8 @@ def wrap_bound_script_for_door(
         return command
     script_idx = _python_bound_script_index(parts, bound, folder)
     if script_idx is not None:
+        if _command_overrides_pythonpath(parts, script_idx):
+            return command
         return [
             *head,
             *parts[:script_idx],
@@ -5807,24 +5826,22 @@ def wrap_bound_script_for_door(
             DOOR_SCRIPT_LAUNCHER,
             *parts[script_idx:],
         ]
-    if _runs_shell_command(parts) and not any(
-        p in parts[2] for p in _SHELL_PUNCTUATION
-    ):
-        try:
-            split = shlex.split(parts[2])
-        except ValueError:
+    if _runs_shell_command(parts):
+        shell_cmd = parts[2]
+        if f"-m {DOOR_SCRIPT_LAUNCHER}" in shell_cmd:
             return command
-        if _launcher_wrapped_script_index(split) is not None:
+        if _DOOR_SHELL_PYTHONPATH_RE.search(shell_cmd):
             return command
-        shell_idx = _python_bound_script_index(split, bound, folder)
-        if shell_idx is not None:
-            rewritten = [
-                *split[:shell_idx],
-                "-m",
-                DOOR_SCRIPT_LAUNCHER,
-                *split[shell_idx:],
-            ]
-            return [*head, *parts[:2], shlex.join(rewritten), *parts[3:]]
+        for match in _DOOR_SHELL_SCRIPT_RE.finditer(shell_cmd):
+            script_tok = match.group("script")
+            if _bound_files([script_tok], bound, folder):
+                insert_at = match.start("script")
+                rewritten = (
+                    shell_cmd[:insert_at]
+                    + f"-m {DOOR_SCRIPT_LAUNCHER} "
+                    + shell_cmd[insert_at:]
+                )
+                return [*head, *parts[:2], rewritten, *parts[3:]]
     return command
 
 
