@@ -17536,3 +17536,78 @@ def test_declared_python_with_requirements_files_and_root_go_mod_is_not_refused(
         output=tmp_path / "bundle",
     )
     assert any(process.name == "agent" for process in manifest.processes)
+def test_dockerfile_readers_follow_in_root_symlinks_and_refuse_escape_loop_or_oversized(
+    tmp_path: Path,
+):
+    from fi.alk.harness import bundle_author_v2 as author
+
+    # 1. In-repo sibling-folder symlink is followed when source_root is the repo root.
+    repo = tmp_path / "repo"
+    shared_docker = repo / "docker"
+    shared_docker.mkdir(parents=True)
+    (shared_docker / "Dockerfile.prod").write_text(
+        'FROM python:3.11\nCMD ["python", "agent.py"]\n', encoding="utf-8"
+    )
+    service_dir = repo / "agents" / "a"
+    service_dir.mkdir(parents=True)
+    (service_dir / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (service_dir / "Dockerfile").symlink_to("../../docker/Dockerfile.prod")
+
+    assert (
+        author._read_regular_dockerfile(service_dir / "Dockerfile", root=repo)
+        is not None
+    )
+    assert author._docker_python(service_dir, source_root=repo) == "python3.11"
+    spec = author._parse_dockerfile_spec(service_dir, source_root=repo)
+    assert spec.command is not None and spec.command[-1] == "agent.py"
+    assert (
+        author._unsupported_non_python_language(
+            service_dir, None, excluded_names=set(), source_root=repo
+        )
+        is None
+    )
+
+    # Full resolve_environment_plan with source_subfolder and sibling Dockerfile symlink.
+    (repo / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+    (service_dir / "requirements.txt").write_text(
+        "-r ../../requirements.txt\n", encoding="utf-8"
+    )
+    plan = resolve_environment_plan(
+        repo,
+        _job(connector="auto"),
+        contract_interface_kind="http",
+        contract_modality="chat",
+        contract_runtime={"source_subfolder": "agents/a"},
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert any("agent.py" in token for token in control.run_command)
+
+    # 2. Escaping symlink fails closed with dockerfile_escape.
+    outside = tmp_path / "outside.dockerfile"
+    outside.write_text('FROM python:3.11\nCMD ["python", "secret.py"]\n')
+    escape_dir = tmp_path / "escape_svc"
+    escape_dir.mkdir()
+    (escape_dir / "Dockerfile").symlink_to(outside)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        author._read_regular_dockerfile(escape_dir / "Dockerfile", root=escape_dir)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        author._parse_dockerfile_spec(escape_dir)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        _docker_python(escape_dir)
+
+    # 3. Symlink loop fails closed cleanly with dockerfile_unread (no uncaught RuntimeError).
+    loop_dir = tmp_path / "loop_svc"
+    loop_dir.mkdir()
+    (loop_dir / "Dockerfile").symlink_to("Dockerfile.b")
+    (loop_dir / "Dockerfile.b").symlink_to("Dockerfile")
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        author._read_regular_dockerfile(loop_dir / "Dockerfile", root=loop_dir)
+
+    # 4. Oversized (> 1 MiB) Dockerfile fails closed with dockerfile_unread.
+    big_dir = tmp_path / "big_svc"
+    big_dir.mkdir()
+    (big_dir / "Dockerfile").write_text(
+        "FROM python:3.12\n" + ("# pad\n" * 200_000), encoding="utf-8"
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        author._read_regular_dockerfile(big_dir / "Dockerfile", root=big_dir)

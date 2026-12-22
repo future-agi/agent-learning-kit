@@ -3697,3 +3697,32 @@ def test_select_python_requirements_rejects_divergent_include_paths_and_separate
     sub.mkdir(parents=True)
     (sub / "requirements.txt").write_text("-e ..\\\n/..\n", encoding="utf-8")
     assert python_requirements_root(repo, sub) == repo.resolve()
+def test_context_excludes_protects_python_scripts_and_skips_ignored_dirs(tmp_path):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import generated_runtime
+
+    pkg = tmp_path / "app"
+    pkg.mkdir()
+    (pkg / "server.py").write_text("app = object()\n")
+    (tmp_path / "main.py").write_text("print('ok')\n")
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_bin / "python").write_text("#!/bin/sh\n")
+
+    assert (
+        generated_runtime._command_file_candidates(tmp_path, ".venv/bin/python") == []
+    )
+
+    for command, excluded in (
+        (["uvicorn", "app.server:app", "--port", "8080"], "app/server.py"),
+        (["python", "-m", "app.server"], "app/server.py"),
+        (["python", "/app/main.py"], "main.py"),
+        (["sh", "-c", "python main.py"], "main.py"),
+    ):
+        runtime = SimpleNamespace(context_excludes=[excluded])
+        with pytest.raises(
+            generated_runtime.GeneratedRuntimeError,
+            match="generated_runtime_context_exclude_required",
+        ):
+            generated_runtime._context_excludes(tmp_path, runtime, "", command)

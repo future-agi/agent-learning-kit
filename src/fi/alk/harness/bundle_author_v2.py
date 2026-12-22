@@ -1863,6 +1863,7 @@ def _unsupported_non_python_language(
     requirements_files: Sequence[str] | None = None,
     entry: str | None = None,
     run_folder: Path | None = None,
+    source_root: Path | None = None,
 ) -> str | None:
     """Identify an unsupported non-Python/Node/Bun runtime on a service routed to ``_plan_python``."""
     if language.strip().lower() in {"python", "py"}:
@@ -1893,11 +1894,8 @@ def _unsupported_non_python_language(
         return None
 
     dockerfile = root / "Dockerfile"
-    if dockerfile.is_file() and "Dockerfile" not in excluded_names:
-        try:
-            text = dockerfile.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
+    if "Dockerfile" not in excluded_names:
+        text = _read_regular_dockerfile(dockerfile, root=source_root or root) or ""
         from_images = re.findall(
             r"(?mi)^FROM\s+(?:--platform=\S+\s+)?([^\s]+)", text
         )
@@ -1969,6 +1967,7 @@ def _plan_python(
         requirements_files=requirements_files,
         entry=entry,
         run_folder=run_folder,
+        source_root=source,
     )
     if unsupported_lang is not None:
         raise BundleAuthorError(
@@ -2048,7 +2047,7 @@ def _plan_python(
             if not any(marker in python for marker in "<>=!~,*"):
                 python = f"python{python}"
         else:
-            python = _docker_python(root)
+            python = _docker_python(root, source_root=source)
         effective_extras = list(extras or [])
         if python_extras_override:
             allowed_overrides = filter_declared_python_extras(
@@ -4161,11 +4160,33 @@ def _uv_sync_build_command(
     )
 
 
-def _docker_python(root: Path) -> str:
+_UNBOUNDED_DOCKERFILE_MAX_BYTES = 1024 * 1024
+
+
+def _read_regular_dockerfile(dockerfile: Path, *, root: Path) -> str | None:
+    """Read a Dockerfile inside ``root``, following in-root symlinks and failing closed on escapes, loops, or oversized files."""
+    if not dockerfile.exists() and not dockerfile.is_symlink():
+        return None
+    root_resolved = root.resolve()
+    try:
+        resolved = dockerfile.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise BundleAuthorError(f"dockerfile_unread: {dockerfile}: {exc}") from exc
+    if not resolved.is_relative_to(root_resolved):
+        raise BundleAuthorError(f"dockerfile_escape: {dockerfile}")
+    if not resolved.is_file():
+        return None
+    try:
+        return _bounded_dockerfile(resolved, _UNBOUNDED_DOCKERFILE_MAX_BYTES)
+    except DockerfileUnread as exc:
+        raise BundleAuthorError(str(exc)) from exc
+
+
+def _docker_python(root: Path, *, source_root: Path | None = None) -> str:
     dockerfile = root / "Dockerfile"
     candidate = "3.12"
-    if dockerfile.is_file():
-        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+    text = _read_regular_dockerfile(dockerfile, root=source_root or root)
+    if text is not None:
         argument = re.search(
             r"(?mi)^ARG\s+PYTHON_VERSION\s*=\s*([0-9]+\.[0-9]+)\s*$", text
         )
@@ -4399,6 +4420,7 @@ def _parse_dockerfile_spec(
     *,
     largest: int | None = None,
     dockerfile_path: Path | None = None,
+    source_root: Path | None = None,
 ) -> _DockerfileSpec:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
@@ -4408,10 +4430,8 @@ def _parse_dockerfile_spec(
     dockerfile = dockerfile_path if dockerfile_path is not None else root / "Dockerfile"
     if largest is not None:
         text = _bounded_dockerfile(dockerfile, largest)
-    elif dockerfile.is_file():
-        text = dockerfile.read_text(encoding="utf-8", errors="replace")
     else:
-        text = None
+        text = _read_regular_dockerfile(dockerfile, root=source_root or root)
     if text is None:
         return _DockerfileSpec(command=None, env={})
 
@@ -4512,9 +4532,16 @@ def _dockerfile_run(
     entry: Path | None = None,
     *,
     largest: int | None = None,
+    dockerfile_path: Path | None = None,
+    source_root: Path | None = None,
 ) -> list[str] | None:
     return _parse_dockerfile_spec(
-        root, project=project, entry=entry, largest=largest
+        root,
+        project=project,
+        entry=entry,
+        largest=largest,
+        dockerfile_path=dockerfile_path,
+        source_root=source_root,
     ).command
 
 
@@ -4530,7 +4557,7 @@ def _undeclared_node_dockerfile_run(
     if folder == root or not folder.is_relative_to(root) or not folder.is_dir():
         return None
     try:
-        command = _dockerfile_run(folder, entry=entry)
+        command = _dockerfile_run(folder, entry=entry, source_root=root)
     except BundleAuthorError:
         # Not proven Node: the plan goes on with no command, as before the Node lane.
         return None
@@ -7828,6 +7855,7 @@ def resolve_environment_plan(
                     run_folder,
                     project=_runtime_component(root, runtime_workdir),
                     entry=named_entry,
+                    source_root=root,
                 )
                 or []
             )
@@ -7837,13 +7865,14 @@ def resolve_environment_plan(
                 _dockerfile_run(
                     _runtime_component(root, runtime_workdir, python_project=False),
                     entry=named_entry,
+                    source_root=root,
                 )
                 or []
             )
         else:
             # The root Dockerfile first, as before the Node lane; a workdir `node` CMD only fills its gap.
             runtime_command = (
-                _dockerfile_run(run_folder, entry=named_entry)
+                _dockerfile_run(run_folder, entry=named_entry, source_root=root)
                 or (
                     not language
                     and _undeclared_node_dockerfile_run(
@@ -8089,6 +8118,7 @@ def resolve_environment_plan(
                 service_df = _parse_dockerfile_spec(
                     service_root,
                     dockerfile_path=dockerfile_path,
+                    source_root=root,
                     largest=(
                         _LARGEST_RUNTIME_MANIFEST
                         if dockerfile_path is not None
@@ -8504,6 +8534,7 @@ def resolve_environment_plan(
             run_folder if subfolder else component,
             project=component,
             entry=named_entry,
+            source_root=root,
         )
         if single_df.unapplied_runs:
             logger.warning(
