@@ -4386,9 +4386,12 @@ def _run_certification(
     bundle_certifier: Callable[[list[str]], int] | None,
     test_mode: bool,
     task_id: str | None,
-    extra_base_held_out_ids: Sequence[str] = (),
+    extra_base_held_out_ids: Iterable[str] = (),
     materialized_out: Path | None = None,
     fork_meta_out: dict[str, Any] | None = None,
+    preserved_pw_env_dir: Path | None = None,
+    preserved_pw_world_files: Mapping[str, bytes] | None = None,
+    preserve_rp_env: bool = False,
 ) -> CertificationResult:
     effective_hosted = bool(hosted) or is_hosted_or_sandbox_process(environ)
     package_path = Path(package)
@@ -4499,10 +4502,23 @@ def _run_certification(
                 write_output=not test_mode,
             )
 
-        base_held_out: frozenset[str] = frozenset()
-        preserved_pw_env_dir: Path | None = None
-        preserved_pw_world_files: Mapping[str, bytes] | None = None
-        preserve_rp_env = False
+        normalized_extra_held_out = tuple(
+            sorted(
+                {
+                    key.strip()
+                    for key in extra_base_held_out_ids
+                    if isinstance(key, str) and key.strip()
+                }
+            )
+        )
+        base_held_out: frozenset[str] = frozenset(normalized_extra_held_out)
+        active_preserved_pw_env_dir: Path | None = (
+            Path(preserved_pw_env_dir) if preserved_pw_env_dir is not None else None
+        )
+        active_preserved_pw_world_files: Mapping[str, bytes] | None = (
+            preserved_pw_world_files
+        )
+        active_preserve_rp_env = bool(preserve_rp_env)
         mat_dir_ready: Path | None = None
 
         if staged.manifest.base is None and base_path is not None:
@@ -4620,14 +4636,14 @@ def _run_certification(
             try:
                 (
                     materialized,
-                    preserved_pw_env_dir,
-                    preserved_pw_world_files,
+                    active_preserved_pw_env_dir,
+                    active_preserved_pw_world_files,
                 ) = envkit_fork._materialize_fork_for_certification(
                     staged.work_dir,
                     base_path,
                     mat_dir,
                     preserved_env_dir=preserved_out,
-                    base_held_out_ids=extra_base_held_out_ids,
+                    base_held_out_ids=normalized_extra_held_out,
                     hosted=effective_hosted,
                     environ=environ,
                 )
@@ -4700,8 +4716,10 @@ def _run_certification(
                 selection=mat_selection,
                 work_dir=mat_dir,
             )
-            base_held_out = materialized.base_held_out_keys
-            preserve_rp_env = materialized.manifest.kind is PackageKind.RELEASE_PAIR
+            base_held_out = base_held_out | materialized.base_held_out_keys
+            active_preserve_rp_env = (
+                materialized.manifest.kind is PackageKind.RELEASE_PAIR
+            )
             mat_dir_ready = mat_dir
             if fork_meta_out is not None:
                 fork_meta_out["lineage_mode"] = materialized.lineage_mode
@@ -4709,12 +4727,14 @@ def _run_certification(
                 fork_meta_out["base_digest"] = materialized.base_digest
                 fork_meta_out["package_digest"] = materialized.package_digest
         elif base_path is not None:
-            base_held_out, base_code, base_detail, base_exit = _validate_base_package(
-                staged.manifest,
-                base_path,
-                scratch,
-                hosted=effective_hosted,
-                environ=environ,
+            validated_base_held_out, base_code, base_detail, base_exit = (
+                _validate_base_package(
+                    staged.manifest,
+                    base_path,
+                    scratch,
+                    hosted=effective_hosted,
+                    environ=environ,
+                )
             )
             if base_code:
                 base_status = (
@@ -4738,6 +4758,7 @@ def _run_certification(
                     environ=environ,
                     write_output=not test_mode,
                 )
+            base_held_out = base_held_out | validated_base_held_out
 
         kind = staged.manifest.kind
         if kind is PackageKind.PYTHON_WHEEL:
@@ -4753,8 +4774,8 @@ def _run_certification(
                 environ=environ,
                 test_mode=test_mode,
                 task_id=task_id,
-                preserved_environment_dir=preserved_pw_env_dir,
-                world_files_override=preserved_pw_world_files,
+                preserved_environment_dir=active_preserved_pw_env_dir,
+                world_files_override=active_preserved_pw_world_files,
             )
         elif kind is PackageKind.RELEASE_PAIR:
             cert_res = _certify_release_pair(
@@ -4770,7 +4791,7 @@ def _run_certification(
                 environ=environ,
                 test_mode=test_mode,
                 task_id=task_id,
-                preserve_environment=preserve_rp_env,
+                preserve_environment=active_preserve_rp_env,
             )
         elif kind is PackageKind.BUNDLE_V2:
             cert_res = _certify_bundle_v2(
