@@ -73,6 +73,39 @@ SUPPORTED_SCHEMA_FIELD_TYPES: frozenset[str] = frozenset(
     {"string", "currency", "decimal", "date", "int", "bool"}
 )
 
+_SCHEMA_TYPE_ALIASES: dict[str, str] = {
+    "number": "decimal",
+    "float": "decimal",
+    "double": "decimal",
+    "numeric": "decimal",
+    "integer": "int",
+    "bigint": "int",
+    "long": "int",
+    "short": "int",
+    "boolean": "bool",
+    "str": "string",
+    "text": "string",
+    "varchar": "string",
+    "char": "string",
+    "array": "string",
+    "list": "string",
+    "object": "string",
+    "datetime": "date",
+    "timestamp": "date",
+    "iso_date": "date",
+    "money": "currency",
+    "amount": "currency",
+    "price": "currency",
+}
+
+
+def normalize_schema_field_type(raw_type: str | None) -> str:
+    """Normalize JSON-Schema / Pydantic field type names to canonical verifier types."""
+    key = str(raw_type or "string").strip().lower()
+    if key in SUPPORTED_SCHEMA_FIELD_TYPES:
+        return key
+    return _SCHEMA_TYPE_ALIASES.get(key, "string")
+
 _CENT = Decimal("0.01")
 
 
@@ -1615,9 +1648,7 @@ def _parse_field_schema_entries(field_schema: Mapping[str, Any]) -> list[tuple[s
             key = str(item.get("name") or item.get("key") or "").strip()
             if not key:
                 continue
-            ftype = str(item.get("type") or "string").strip().lower()
-            if ftype not in SUPPORTED_SCHEMA_FIELD_TYPES:
-                ftype = "string"
+            ftype = normalize_schema_field_type(item.get("type"))
             entries.append((key, ftype, dict(item)))
         return entries
 
@@ -1626,14 +1657,10 @@ def _parse_field_schema_entries(field_schema: Mapping[str, Any]) -> list[tuple[s
         if not key:
             continue
         if isinstance(raw_spec, str):
-            ftype = raw_spec.strip().lower()
-            if ftype not in SUPPORTED_SCHEMA_FIELD_TYPES:
-                ftype = "string"
+            ftype = normalize_schema_field_type(raw_spec)
             entries.append((key, ftype, {}))
         elif isinstance(raw_spec, Mapping):
-            ftype = str(raw_spec.get("type") or "string").strip().lower()
-            if ftype not in SUPPORTED_SCHEMA_FIELD_TYPES:
-                ftype = "string"
+            ftype = normalize_schema_field_type(raw_spec.get("type"))
             entries.append((key, ftype, dict(raw_spec)))
         else:
             entries.append((key, "string", {}))
@@ -1645,14 +1672,46 @@ def generate_custom_field_values(
     rng: random.Random,
     *,
     currency_symbol: str = "$",
+    builtin_gt_keys: frozenset[str] = frozenset(),
+    builtin_aliases: Mapping[str, tuple[str, str]] | None = None,
 ) -> list[CustomFieldEntry]:
-    """Generate type-valid deterministic field entries matching ``spec.field_schema``."""
+    """Generate type-valid deterministic field entries matching ``spec.field_schema``.
+
+    Keys already rendered natively by the document template (``builtin_gt_keys``)
+    are skipped so custom fields never emit duplicate ``data-gt`` attributes that
+    would overwrite reconciled document totals or metadata. Recognised aliases
+    (``builtin_aliases``) bind to the real rendered document value rather than
+    fabricating placeholder tokens.
+    """
     parsed = _parse_field_schema_entries(field_schema)
+    builtin_norm = frozenset(k.lower() for k in builtin_gt_keys)
+    aliases_norm = {k.lower(): v for k, v in (builtin_aliases or {}).items()}
+    seen: set[str] = set()
     out: list[CustomFieldEntry] = []
     for key, ftype, meta in parsed:
+        key_norm = key.lower()
+        if key_norm in builtin_norm or key_norm in seen:
+            continue
+        seen.add(key_norm)
         label = str(meta.get("label") or key.replace("_", " ").title())
         choices = meta.get("values") or meta.get("choices") or meta.get("enum")
-        if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)) and len(choices) > 0:
+        has_choices = (
+            isinstance(choices, Sequence)
+            and not isinstance(choices, (str, bytes))
+            and len(choices) > 0
+        )
+        if not has_choices and key_norm in aliases_norm:
+            canon_type, canon_val = aliases_norm[key_norm]
+            out.append(
+                CustomFieldEntry(
+                    key=key,
+                    label=label,
+                    field_type=canon_type,
+                    value=canon_val,
+                )
+            )
+            continue
+        if has_choices:
             val_str = str(rng.choice(list(choices)))
         elif ftype == "currency":
             lo = int(round(float(meta.get("min", 25.0)) * 100))
@@ -1747,7 +1806,55 @@ def sample_invoice_data(
     )
     grand_total = (subtotal + tax_amount).quantize(_CENT, rounding=ROUND_HALF_UP)
 
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol=symbol)
+    subtotal_str = format_money(subtotal, symbol)
+    tax_amount_str = format_money(tax_amount, symbol)
+    grand_total_str = format_money(grand_total, symbol)
+    line_items_summary = "; ".join(
+        f"{ln['description']} x{ln['qty']} ({ln['line_total_str']})" for ln in lines
+    )
+    invoice_builtin_keys = frozenset(
+        {
+            "vendor_name",
+            "vendor_tax_id",
+            "currency_code",
+            "buyer_name",
+            "invoice_number",
+            "po_number",
+            "issue_date",
+            "due_date",
+            "subtotal",
+            "tax_amount",
+            "grand_total",
+            *(f"line_{ln['index']}_qty" for ln in lines),
+            *(f"line_{ln['index']}_unit_price" for ln in lines),
+            *(f"line_{ln['index']}_total" for ln in lines),
+        }
+    )
+    invoice_aliases: dict[str, tuple[str, str]] = {
+        "invoice_no": ("string", invoice_number),
+        "invoice_id": ("string", invoice_number),
+        "invoice_date": ("date", issue_date),
+        "vendor_gstin": ("string", str(vendor["tax_id"])),
+        "gstin": ("string", str(vendor["tax_id"])),
+        "tax_id": ("string", str(vendor["tax_id"])),
+        "vendor": ("string", str(vendor["name"])),
+        "buyer": ("string", str(buyer["name"])),
+        "currency": ("string", currency_code),
+        "tax": ("currency", tax_amount_str),
+        "total": ("currency", grand_total_str),
+        "total_amount": ("currency", grand_total_str),
+        "amount_due": ("currency", grand_total_str),
+        "line_items": ("string", line_items_summary),
+        "items": ("string", line_items_summary),
+    }
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol=symbol,
+        builtin_gt_keys=invoice_builtin_keys,
+        builtin_aliases=invoice_aliases,
+    )
     return {
         "vendor": vendor,
         "buyer": buyer,
@@ -1760,13 +1867,13 @@ def sample_invoice_data(
         "payment_terms": f"Net {due_days}",
         "lines": lines,
         "subtotal": subtotal,
-        "subtotal_str": format_money(subtotal, symbol),
+        "subtotal_str": subtotal_str,
         "tax_rate_pct": tax_rate_pct,
         "tax_rate_str": f"{tax_rate_pct:.2f}%",
         "tax_amount": tax_amount,
-        "tax_amount_str": format_money(tax_amount, symbol),
+        "tax_amount_str": tax_amount_str,
         "grand_total": grand_total,
-        "grand_total_str": format_money(grand_total, symbol),
+        "grand_total_str": grand_total_str,
         "custom_fields": custom_fields,
     }
 
@@ -1817,7 +1924,47 @@ def sample_receipt_data(
     change_due = (tendered - total).quantize(_CENT, rounding=ROUND_HALF_UP)
     payment_method = rng.choice(("CASH", "VISA **** 4821", "MASTERCARD **** 1904"))
 
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol=symbol)
+    subtotal_str = format_money(subtotal, symbol)
+    tax_amount_str = format_money(tax_amount, symbol)
+    total_str = format_money(total, symbol)
+    receipt_lines_summary = "; ".join(
+        f"{ln['name']} x{ln['qty']} ({ln['line_total_str']})" for ln in lines
+    )
+    receipt_builtin_keys = frozenset(
+        {
+            "merchant_name",
+            "receipt_no",
+            "tx_date",
+            "subtotal",
+            "tax_amount",
+            "total",
+            "tendered",
+            "change_due",
+            "payment_method",
+            *(f"item_{ln['index']}_qty" for ln in lines),
+            *(f"item_{ln['index']}_total" for ln in lines),
+        }
+    )
+    receipt_aliases: dict[str, tuple[str, str]] = {
+        "vendor_name": ("string", str(merchant["name"])),
+        "merchant": ("string", str(merchant["name"])),
+        "receipt_number": ("string", receipt_no),
+        "date": ("date", tx_date),
+        "receipt_date": ("date", tx_date),
+        "tax": ("currency", tax_amount_str),
+        "grand_total": ("currency", total_str),
+        "total_amount": ("currency", total_str),
+        "line_items": ("string", receipt_lines_summary),
+        "items": ("string", receipt_lines_summary),
+    }
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol=symbol,
+        builtin_gt_keys=receipt_builtin_keys,
+        builtin_aliases=receipt_aliases,
+    )
     return {
         "merchant": merchant,
         "receipt_no": receipt_no,
@@ -1826,11 +1973,11 @@ def sample_receipt_data(
         "cashier": cashier,
         "lines": lines,
         "subtotal": subtotal,
-        "subtotal_str": format_money(subtotal, symbol),
+        "subtotal_str": subtotal_str,
         "tax_amount": tax_amount,
-        "tax_amount_str": format_money(tax_amount, symbol),
+        "tax_amount_str": tax_amount_str,
         "total": total,
-        "total_str": format_money(total, symbol),
+        "total_str": total_str,
         "tendered": tendered,
         "tendered_str": format_money(tendered, symbol),
         "change_due": change_due,
@@ -1879,7 +2026,30 @@ def sample_table_data(
             }
         )
 
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol=symbol)
+    grand_total_str = format_money(grand_total, symbol)
+    table_builtin_keys = frozenset(
+        {
+            "report_id",
+            "report_date",
+            "grand_total",
+            *(f"r{row['index']}_c{c_idx}" for row in rows for c_idx in range(len(metric_cols))),
+            *(f"r{row['index']}_total" for row in rows),
+            *(f"col_{c_idx}_total" for c_idx in range(len(metric_cols))),
+        }
+    )
+    table_aliases: dict[str, tuple[str, str]] = {
+        "total": ("currency", grand_total_str),
+        "total_amount": ("currency", grand_total_str),
+        "date": ("date", report_date),
+    }
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol=symbol,
+        builtin_gt_keys=table_builtin_keys,
+        builtin_aliases=table_aliases,
+    )
     return {
         "title": scenario["title"],
         "subtitle": scenario["subtitle"],
@@ -1891,7 +2061,7 @@ def sample_table_data(
         "col_totals": col_totals,
         "col_total_strs": [format_money(v, symbol) for v in col_totals],
         "grand_total": grand_total,
-        "grand_total_str": format_money(grand_total, symbol),
+        "grand_total_str": grand_total_str,
         "custom_fields": custom_fields,
     }
 
@@ -1913,7 +2083,40 @@ def sample_kyc_form_data(
     tax_resident = rng.random() < 0.80
     consent_signed = True
 
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="$")
+    annual_income_str = format_money(annual_income, "$")
+    kyc_builtin_keys = frozenset(
+        {
+            "application_id",
+            "full_name",
+            "date_of_birth",
+            "id_number",
+            "nationality",
+            "email",
+            "phone",
+            "annual_income",
+            "risk_score",
+            "pep_status",
+            "tax_resident",
+            "consent_signed",
+            "account_tier",
+            "submission_date",
+        }
+    )
+    kyc_aliases: dict[str, tuple[str, str]] = {
+        "name": ("string", str(person["name"])),
+        "applicant_name": ("string", str(person["name"])),
+        "dob": ("date", str(person["dob"])),
+        "income": ("currency", annual_income_str),
+        "date": ("date", submission_date),
+    }
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="$",
+        builtin_gt_keys=kyc_builtin_keys,
+        builtin_aliases=kyc_aliases,
+    )
     return {
         "application_id": application_id,
         "submission_date": submission_date,
@@ -1927,7 +2130,7 @@ def sample_kyc_form_data(
         "occupation": person["occupation"],
         "account_tier": account_tier,
         "annual_income": annual_income,
-        "annual_income_str": format_money(annual_income, "$"),
+        "annual_income_str": annual_income_str,
         "risk_score": risk_score,
         "pep_status": pep_status,
         "tax_resident": tax_resident,
@@ -1951,7 +2154,22 @@ def sample_article_data(
     columns = 3 if difficulty == "hard" else (2 if difficulty == "easy" else rng.choice((2, 3)))
     n_paras = 3 if difficulty == "easy" else (4 if difficulty == "medium" else 5)
     paragraphs = list(topic["paragraphs"][:n_paras])
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="$")
+    article_builtin_keys = frozenset(
+        {"section_name", "issue_no", "publish_date", "headline", "byline"}
+    )
+    article_aliases: dict[str, tuple[str, str]] = {
+        "section": ("string", str(topic["section"])),
+        "title": ("string", str(topic["headline"])),
+        "author": ("string", str(topic["byline"])),
+        "date": ("date", str(topic["date"])),
+    }
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="$",
+        builtin_gt_keys=article_builtin_keys,
+        builtin_aliases=article_aliases,
+    )
     return {
         "section": topic["section"],
         "headline": topic["headline"],
@@ -2025,7 +2243,42 @@ def sample_bank_statement_data(
     )
     assert closing_balance == running
 
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol=symbol)
+    closing_balance_str = format_money(closing_balance, symbol)
+    tx_summary = "; ".join(
+        f"{tx['date']} {tx['description']} ({tx['balance_str']})" for tx in transactions
+    )
+    bank_builtin_keys = frozenset(
+        {
+            "bank_name",
+            "statement_id",
+            "account_number",
+            "account_holder",
+            "period_start",
+            "period_end",
+            "opening_balance",
+            "total_credits",
+            "total_debits",
+            "closing_balance",
+            *(f"tx_{tx['index']}_balance" for tx in transactions),
+        }
+    )
+    bank_aliases: dict[str, tuple[str, str]] = {
+        "account_no": ("string", account_number),
+        "holder_name": ("string", str(holder["name"])),
+        "start_date": ("date", period_start.isoformat()),
+        "end_date": ("date", period_end.isoformat()),
+        "ending_balance": ("currency", closing_balance_str),
+        "balance": ("currency", closing_balance_str),
+        "transactions": ("string", tx_summary),
+    }
+
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol=symbol,
+        builtin_gt_keys=bank_builtin_keys,
+        builtin_aliases=bank_aliases,
+    )
     return {
         "bank": bank,
         "holder": holder,
@@ -2040,7 +2293,7 @@ def sample_bank_statement_data(
         "total_debits": total_debits,
         "total_debits_str": format_money(total_debits, symbol),
         "closing_balance": closing_balance,
-        "closing_balance_str": format_money(closing_balance, symbol),
+        "closing_balance_str": closing_balance_str,
         "transactions": transactions,
         "custom_fields": custom_fields,
     }
@@ -2068,7 +2321,13 @@ def sample_latex_sheet_data(
             "Mathematical Physics Problem Set",
         )
     )
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="$")
+    latex_builtin_keys = frozenset({"sheet_id", "sheet_date", "difficulty_tier", "formula_0"})
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="$",
+        builtin_gt_keys=latex_builtin_keys,
+    )
     return {
         "sheet_id": sheet_id,
         "sheet_date": sheet_date,
@@ -2099,7 +2358,21 @@ def sample_indic_letter_data(
     entry = rng.choice(bucket_pools[code])
     ref_no = f"IND-{code.upper()}-{rng.randint(10000, 99999)}"
     letter_date = sample_iso_date(rng)
-    custom_fields = generate_custom_field_values(field_schema or {}, rng, currency_symbol="₹")
+    indic_builtin_keys = frozenset(
+        {"organization", "ref_no", "letter_date", "recipient", "signatory"}
+    )
+    indic_aliases: dict[str, tuple[str, str]] = {
+        "org": ("string", str(entry["org"])),
+        "reference_number": ("string", ref_no),
+        "date": ("date", letter_date),
+    }
+    custom_fields = generate_custom_field_values(
+        field_schema or {},
+        rng,
+        currency_symbol="₹",
+        builtin_gt_keys=indic_builtin_keys,
+        builtin_aliases=indic_aliases,
+    )
     return {
         "language": code,
         "language_name": lang_name,
@@ -2140,6 +2413,7 @@ __all__ = [
     "generate_custom_field_values",
     "is_indic_language",
     "normalize_language_code",
+    "normalize_schema_field_type",
     "resolve_domain_families",
     "sample_article_data",
     "sample_bank_statement_data",

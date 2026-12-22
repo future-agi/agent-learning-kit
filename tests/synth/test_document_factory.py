@@ -640,6 +640,102 @@ def test_custom_field_schema_drives_generated_fields() -> None:
         assert dec.score == 1.0
 
 
+def test_custom_field_schema_normalizes_json_types_and_binds_builtin_aliases() -> None:
+    from collections import Counter
+    import random
+    import re
+
+    from fi.alk.synth.document._pools import (
+        generate_custom_field_values,
+        normalize_schema_field_type,
+        sample_invoice_data,
+        sample_receipt_data,
+    )
+    from fi.alk.synth.document.templates import build_document_template
+
+    # 1. JSON-Schema / Pydantic type aliases normalize to verifier canonical types.
+    assert normalize_schema_field_type("number") == "decimal"
+    assert normalize_schema_field_type("float") == "decimal"
+    assert normalize_schema_field_type("integer") == "int"
+    assert normalize_schema_field_type("boolean") == "bool"
+    assert normalize_schema_field_type("array") == "string"
+    assert normalize_schema_field_type("datetime") == "date"
+    assert normalize_schema_field_type("money") == "currency"
+
+    # Non-built-in keys using JSON-Schema aliases emit type-valid values (not XXX-9999).
+    entries = generate_custom_field_values(
+        {
+            "discount_rate": "number",
+            "retry_count": "integer",
+            "is_verified": "boolean",
+            "approved_at": "datetime",
+        },
+        random.Random(42),
+    )
+    by_key = {e.key: e for e in entries}
+    assert by_key["discount_rate"].field_type == "decimal"
+    assert re.fullmatch(r"\d+\.\d{2}", by_key["discount_rate"].value)
+    assert by_key["retry_count"].field_type == "int"
+    assert by_key["retry_count"].value.isdigit()
+    assert by_key["is_verified"].field_type == "bool"
+    assert by_key["is_verified"].value in {"Yes", "No"}
+    assert by_key["approved_at"].field_type == "date"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", by_key["approved_at"].value)
+
+    # 2. Connected-repo invoice schema (e.g. GST procurement agent) never duplicates
+    # built-in data-gt keys or fabricates TOT-5896 / SUB-9541 / LIN-9335 filler.
+    gst_schema = {
+        "vendor_gstin": "string",
+        "invoice_no": "string",
+        "invoice_date": "date",
+        "due_date": "date",
+        "subtotal": "number",
+        "tax": "number",
+        "total": "number",
+        "line_items": "array",
+        "cost_center": "string",
+    }
+    inv = sample_invoice_data(random.Random(101), field_schema=gst_schema)
+    cf_map = {cf.key: cf for cf in inv["custom_fields"]}
+    # Built-in keys already rendered by the invoice template must be skipped.
+    assert "subtotal" not in cf_map
+    assert "due_date" not in cf_map
+    # Alias keys must bind to the exact reconciled document values.
+    assert cf_map["vendor_gstin"].value == inv["vendor"]["tax_id"]
+    assert cf_map["invoice_no"].value == inv["invoice_number"]
+    assert cf_map["invoice_date"].value == inv["issue_date"]
+    assert cf_map["tax"].value == inv["tax_amount_str"]
+    assert cf_map["tax"].field_type == "currency"
+    assert cf_map["total"].value == inv["grand_total_str"]
+    assert cf_map["total"].field_type == "currency"
+    assert inv["lines"][0]["description"] in cf_map["line_items"].value
+    assert not re.fullmatch(r"[A-Z]{3}-\d{4}", cf_map["line_items"].value)
+    # Genuinely custom keys still generate deterministic values.
+    assert re.fullmatch(r"COS-\d{4}", cf_map["cost_center"].value)
+
+    # Built HTML must have zero duplicate data-gt attributes.
+    tpl = build_document_template(
+        family="invoice",
+        split="train",
+        seed=101,
+        field_schema=gst_schema,
+    )
+    gt_counts = Counter(re.findall(r'data-gt="([^"]+)"', tpl.html))
+    dupes = {k: v for k, v in gt_counts.items() if v > 1}
+    assert dupes == {}, f"duplicate data-gt keys emitted: {dupes}"
+
+    # 3. Receipt aliases bind cleanly without colliding with built-in total/subtotal.
+    rcp = sample_receipt_data(
+        random.Random(102),
+        field_schema={"subtotal": "number", "tax": "number", "total": "number", "grand_total": "number"},
+    )
+    rcp_cf = {cf.key: cf for cf in rcp["custom_fields"]}
+    assert "subtotal" not in rcp_cf
+    assert "total" not in rcp_cf
+    assert rcp_cf["tax"].value == rcp["tax_amount_str"]
+    assert rcp_cf["grand_total"].value == rcp["total_str"]
+
+
 def test_unknown_domain_raises_value_error() -> None:
     with pytest.raises(ValueError, match="unknown document domain"):
         resolve_domain_families("nonexistent_custom_domain_xyz")
