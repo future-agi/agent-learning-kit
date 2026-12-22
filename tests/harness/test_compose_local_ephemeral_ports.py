@@ -68,3 +68,61 @@ def test_write_port_override_publishes_known_store_default_ports_without_ports_o
     assert parsed["services"]["cache"]["ports"] == [
         {"target": 6379, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}
     ]
+def test_write_port_override_does_not_infer_ports_for_sidecars_and_exporters(
+    tmp_path: Path,
+):
+    env = _make_env(tmp_path)
+    config = {
+        "services": {
+            "cache": {"image": "bitnami/redis:7.2"},
+            "analytics": {"image": "clickhouse/clickhouse-server:24.8"},
+            "db": {"image": "postgres:16@sha256:deadbeef"},
+            "cache-exporter": {"image": "oliver006/redis_exporter:v1.62.0"},
+            "redis-ui": {"image": "redis/redisinsight:latest"},
+            "minio-init": {"image": "minio/mc:latest"},
+            "ch-keeper": {"image": "clickhouse/clickhouse-keeper:24.8"},
+            "nats-cli": {"image": "natsio/nats-box:latest"},
+            "mongo-ui": {"image": "mongo-express:latest"},
+            "kafka-console": {"image": "provectuslabs/kafka-ui:latest"},
+            "postgres-migrate": {"image": "custom/migrator:latest"},
+        }
+    }
+
+    _write_port_override(tmp_path / "out", env, config)
+
+    assert env.compose_override_file
+    raw = Path(env.compose_override_file).read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw.replace("!override", ""))
+    assert set(parsed["services"].keys()) == {"cache", "analytics", "db"}
+    assert parsed["services"]["cache"]["ports"] == [
+        {"target": 6379, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}
+    ]
+    assert [p["target"] for p in parsed["services"]["analytics"]["ports"]] == [8123, 9000]
+    assert parsed["services"]["db"]["ports"] == [
+        {"target": 5432, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}
+    ]
+
+
+def test_write_port_override_skips_expose_and_inferred_ports_when_bind_host_is_non_loopback(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("ALK_DOCKER_PUBLISHED_HOST", "192.0.2.10")
+    monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
+    env = _make_env(tmp_path)
+    config = {
+        "services": {
+            "web": {"image": "custom/web:latest", "ports": [{"target": 8080}]},
+            "internal-api": {"image": "custom/api:latest", "expose": ["8081"]},
+            "cache": {"image": "redis:7-alpine"},
+        }
+    }
+
+    _write_port_override(tmp_path / "out", env, config)
+
+    assert env.compose_override_file
+    raw = Path(env.compose_override_file).read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw.replace("!override", ""))
+    assert set(parsed["services"].keys()) == {"web"}
+    assert parsed["services"]["web"]["ports"] == [
+        {"target": 8080, "published": "0", "host_ip": "0.0.0.0", "protocol": "tcp"}
+    ]

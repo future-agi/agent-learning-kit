@@ -1186,9 +1186,10 @@ def _write_port_override(
                     "protocol": protocol,
                 }
             )
-        if not ports:
-            # Local runs also need loopback reachability for services that only declare
+        if not ports and bind_host == "127.0.0.1":
+            # Local loopback runs also need reachability for services that only declare
             # `expose:` or omit `ports:` altogether (for example internal Postgres/Redis stores).
+            # Never publish internal stores when bind_host is non-loopback (e.g. 0.0.0.0).
             for entry in service.get("expose") or []:
                 rendered = str(entry).strip()
                 port_part, _, proto_part = rendered.partition("/")
@@ -1203,11 +1204,11 @@ def _write_port_override(
                     {
                         "target": target,
                         "published": "0",
-                        "host_ip": bind_host,
+                        "host_ip": "127.0.0.1",
                         "protocol": protocol,
                     }
                 )
-        if not ports:
+        if not ports and bind_host == "127.0.0.1":
             image = str(service.get("image") or "").strip()
             for target in default_ports_for(name, image) if image else ():
                 if (target, "tcp") in seen_targets:
@@ -1217,7 +1218,7 @@ def _write_port_override(
                     {
                         "target": target,
                         "published": "0",
-                        "host_ip": bind_host,
+                        "host_ip": "127.0.0.1",
                         "protocol": "tcp",
                     }
                 )
