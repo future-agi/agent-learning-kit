@@ -1728,11 +1728,23 @@ def _declared_home(resolved_user: Any, process: SourceProcess | ManagedProcess) 
     return getattr(resolved_user, "pw_dir", f"/tmp/{process.user.value}")
 
 
+_NODE_RUNTIME_OPT_ROOT = Path("/opt")
+
+
+def _node_runtime_bin_dir(node_version: str | None) -> str | None:
+    """Return ``/opt/node<major>/bin`` when the selected Node major is provisioned in the image."""
+    if not node_version:
+        return None
+    candidate = _NODE_RUNTIME_OPT_ROOT / f"node{node_version}" / "bin"
+    return str(candidate) if candidate.is_dir() else None
+
+
 def _base_process_env(
     build_dir: Path,
     extra: dict[str, str] | None = None,
     *,
     base: dict[str, str] | None = None,
+    node_version: str | None = None,
 ) -> dict[str, str]:
     """§2b: `build_environment` "merged" env, plus the provisioner's own unconditional PATH
     prepend — applied last so it always wins even if `extra` (or the ambient environment) sets
@@ -1745,6 +1757,9 @@ def _base_process_env(
         str(build_dir / ".venv" / "bin"),
         str(build_dir / "node_modules" / ".bin"),
     ]
+    node_bin = _node_runtime_bin_dir(node_version)
+    if node_bin is not None:
+        prepend.append(node_bin)
     # F14, p5-round1-review: `filter(None, ...)` — an unset/empty `PATH` would otherwise leave a
     # trailing `:`, and POSIX `execvp` reads an empty PATH element as "current directory." cwd for
     # both build and run is the customer's own build tree, so that would let a repo shipping an
@@ -2758,7 +2773,9 @@ def build_process_tree(
     spawn_uid = resolved_user.pw_uid if resolved_user is not None else None
     spawn_gid = resolved_user.pw_gid if resolved_user is not None else None
 
-    env = _base_process_env(build_dir, process.build_environment)
+    env = _base_process_env(
+        build_dir, process.build_environment, node_version=process.node_version
+    )
     env.update(runtime_environment)
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
@@ -4838,6 +4855,7 @@ def spawn_source_process(
             **config_environment,
             **authoritative_endpoints,
         },
+        node_version=process.node_version,
     )
     env.update(runtime_environment)
     for name, value in customer_code_environment.items():

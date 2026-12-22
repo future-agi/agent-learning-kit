@@ -3451,6 +3451,206 @@ def _reject_node_workdir_symlinks(root: Path, configured_workdir: str) -> None:
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
 
+_NODE_LTS_MAJORS: dict[str, int] = {
+    "erbium": 12,
+    "fermium": 14,
+    "gallium": 16,
+    "hydrogen": 18,
+    "iron": 20,
+    "jod": 22,
+    "krypton": 24,
+}
+_NODE_COMPARATOR_RE = re.compile(
+    r"^(>=|<=|>|<|=|\^|~)?v?(\d+)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?(?:[-+][0-9A-Za-z.-]+)?$"
+)
+_NODE_HYPHEN_RE = re.compile(r"^(.+?)\s+-\s+(.+)$")
+
+
+def _parse_node_version_parts(token: str) -> tuple[int, int | None, int | None] | None:
+    match = _NODE_COMPARATOR_RE.fullmatch(token.strip())
+    if not match or match.group(1):
+        return None
+    major = int(match.group(2))
+    minor_raw = match.group(3)
+    patch_raw = match.group(4)
+    minor = int(minor_raw) if minor_raw is not None and minor_raw.isdigit() else None
+    patch = int(patch_raw) if patch_raw is not None and patch_raw.isdigit() else None
+    return major, minor, patch
+
+
+def _node_comparator_matches(token: str, candidate: int) -> bool | None:
+    """Return True/False whether ``candidate`` major satisfies comparator ``token``, or None if unparseable."""
+    if token in {"*", "x", "X"}:
+        return True
+    match = _NODE_COMPARATOR_RE.fullmatch(token)
+    if not match:
+        return None
+    op = match.group(1) or ""
+    major = int(match.group(2))
+    minor_raw = match.group(3)
+    patch_raw = match.group(4)
+    minor = int(minor_raw) if minor_raw is not None and minor_raw.isdigit() else None
+    patch = int(patch_raw) if patch_raw is not None and patch_raw.isdigit() else None
+    if op in {"", "=", "^", "~"}:
+        return candidate == major
+    if op == ">=":
+        return candidate >= major
+    if op == ">":
+        return candidate > major if minor is None else candidate >= major
+    if op == "<=":
+        return candidate <= major
+    if op == "<":
+        if (minor is None or minor == 0) and (patch is None or patch == 0):
+            return candidate < major
+        return candidate <= major
+    return None
+
+
+def _node_branch_matches(branch: str, candidate: int) -> bool | None:
+    hyphen = _NODE_HYPHEN_RE.fullmatch(branch)
+    if hyphen:
+        low = _parse_node_version_parts(hyphen.group(1))
+        high = _parse_node_version_parts(hyphen.group(2))
+        if low is None or high is None:
+            return None
+        return low[0] <= candidate <= high[0]
+    normalized = re.sub(r"([<>]=?|=|\^|~)\s+", r"\1", branch)
+    tokens = normalized.split()
+    if not tokens:
+        return None
+    for token in tokens:
+        matched = _node_comparator_matches(token, candidate)
+        if matched is None:
+            return None
+        if not matched:
+            return False
+    return True
+
+
+def _match_node_major_range(spec: str, shipped_majors: Sequence[int]) -> int | None:
+    """Select the highest shipped Node major satisfying ``spec``, or None when unsatisfiable.
+
+    Raises ``ValueError`` if ``spec`` cannot be parsed.
+    """
+    cleaned = spec.split("#", 1)[0].strip()
+    if not cleaned:
+        raise ValueError("empty")
+    lowered = cleaned.lower()
+    if lowered in {"lts/*", "lts", "node", "stable"}:
+        return max(shipped_majors) if shipped_majors else None
+    if lowered.startswith("lts/"):
+        codename = lowered.removeprefix("lts/").strip()
+        if codename in _NODE_LTS_MAJORS:
+            target = _NODE_LTS_MAJORS[codename]
+            return target if target in shipped_majors else None
+        raise ValueError("unknown_lts_alias")
+
+    branches = [part.strip() for part in cleaned.split("||")]
+    branches = [part for part in branches if part]
+    if not branches:
+        raise ValueError("empty")
+    any_parseable = False
+    matching: list[int] = []
+    for candidate in shipped_majors:
+        candidate_ok = False
+        for branch in branches:
+            result = _node_branch_matches(branch, candidate)
+            if result is not None:
+                any_parseable = True
+                if result:
+                    candidate_ok = True
+        if candidate_ok:
+            matching.append(candidate)
+    if not any_parseable:
+        raise ValueError("unparseable")
+    return max(matching) if matching else None
+
+
+def _read_nvmrc(folder: Path, source: Path) -> str | None:
+    nvmrc = folder / ".nvmrc"
+    if nvmrc.is_symlink():
+        raise BundleAuthorError("runtime_node_manifest_unsafe")
+    if not nvmrc.is_file():
+        return None
+    if not nvmrc.resolve().is_relative_to(source):
+        raise BundleAuthorError("runtime_node_manifest_unsafe")
+    try:
+        raw = nvmrc.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in raw.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _declared_node_version_spec(
+    source: Path,
+    ws_root: Path,
+    member: Path,
+    ws_manifest: Mapping[str, Any],
+    member_manifest: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    """Return ``(spec, source_label)`` from ``engines.node`` or ``.nvmrc``, or None if undeclared."""
+    for manifest, label in (
+        (member_manifest, "package.json engines.node"),
+        *(([(ws_manifest, "workspace package.json engines.node")]) if member != ws_root else []),
+    ):
+        engines = manifest.get("engines")
+        if isinstance(engines, Mapping):
+            raw_node = engines.get("node")
+            if isinstance(raw_node, str) and raw_node.strip():
+                return raw_node.strip(), label
+    for folder, label in (
+        (member, ".nvmrc"),
+        *(([(ws_root, "workspace .nvmrc")]) if member != ws_root else []),
+    ):
+        nvmrc_spec = _read_nvmrc(folder, source)
+        if nvmrc_spec:
+            return nvmrc_spec, label
+    return None
+
+
+def _select_node_major(
+    source: Path,
+    ws_root: Path,
+    member: Path,
+    ws_manifest: Mapping[str, Any],
+    member_manifest: Mapping[str, Any],
+) -> str | None:
+    """Resolve declared ``engines.node`` / ``.nvmrc`` against shipped Node majors from the catalog."""
+    declared = _declared_node_version_spec(
+        source, ws_root, member, ws_manifest, member_manifest
+    )
+    if declared is None:
+        return None
+    spec, source_label = declared
+    from .hosted_snapshot_catalog import supported_runtime_versions
+
+    _, catalog_node_versions = supported_runtime_versions()
+    shipped_majors = sorted(
+        int(v) for v in catalog_node_versions if str(v).isdigit()
+    )
+    try:
+        selected = _match_node_major_range(spec, shipped_majors)
+    except ValueError as exc:
+        raise BundleAuthorError(
+            f"runtime_node_version_unsupported: declared Node version {spec!r} "
+            f"(from {source_label}) could not be parsed; hosted image ships Node "
+            f"{', '.join(str(m) for m in shipped_majors)}",
+            reason="runtime_unsupported",
+        ) from exc
+    if selected is None:
+        raise BundleAuthorError(
+            f"runtime_node_version_unsupported: declared Node version {spec!r} "
+            f"(from {source_label}) is not satisfied by the hosted image "
+            f"(ships Node {', '.join(str(m) for m in shipped_majors)})",
+            reason="runtime_unsupported",
+        )
+    return str(selected)
+
+
 def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
     """Native Node: single package or listed npm/pnpm/yarn workspace member installed from its root lockfile or unlocked npm manifest."""
     from .instrumentation_evidence import names_workspace_member
@@ -3608,6 +3808,10 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
+    selected_node_major = _select_node_major(
+        source, ws_root, member, ws_manifest, member_manifest
+    )
+
     node_lockfile = kwargs.get("node_lockfile")
     ignore_npm_lockfile = (
         lock_manager == "npm"
@@ -3697,6 +3901,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
                 *workspace_build_steps,
             ],
             "run_command": run_command,
+            "node_version": selected_node_major,
             "source_component": member.relative_to(ws_root).as_posix(),
             "workspace_required_files": tuple(workspace_required_files),
         }
