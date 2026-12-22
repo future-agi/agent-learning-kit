@@ -1031,9 +1031,9 @@ def _build_eval_registry() -> Dict[str, type]:
     registry.update(TIER_EVAL_CLASSES)
     registry.update(AGENT_TIER_EVAL_CLASSES)
     try:
-        from fi.evals.local.voice import HYBRID_VOICE_EVAL_CLASSES  # type: ignore[attr-defined]
+        from fi.evals.local.voice.hybrid import VOICE_HYBRID_EVALS
 
-        registry.update(HYBRID_VOICE_EVAL_CLASSES)
+        registry.update(VOICE_HYBRID_EVALS)
     except (ImportError, AttributeError):
         pass
     return registry

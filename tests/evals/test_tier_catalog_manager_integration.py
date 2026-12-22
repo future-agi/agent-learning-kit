@@ -9,8 +9,12 @@ from fi.evals.metrics.tiers import TIER_EVAL_CLASSES
 
 
 def test_all_registered_code_and_agent_tier_evals_importable_from_manager() -> None:
-    expected_slugs = set(TIER_EVAL_CLASSES) | set(AGENT_TIER_EVAL_CLASSES)
-    assert len(expected_slugs) == 169
+    from fi.evals.local.voice.hybrid import VOICE_HYBRID_EVALS
+
+    expected_slugs = (
+        set(TIER_EVAL_CLASSES) | set(AGENT_TIER_EVAL_CLASSES) | set(VOICE_HYBRID_EVALS)
+    )
+    assert len(expected_slugs) == 173
     assert expected_slugs <= set(manager._EVAL_REGISTRY)
     assert set(manager.list_registered_evals()) == set(manager._EVAL_REGISTRY)
 
@@ -18,8 +22,9 @@ def test_all_registered_code_and_agent_tier_evals_importable_from_manager() -> N
         cls = manager.get(slug)
         assert cls is not None, f"manager.get({slug!r}) returned None"
         assert hasattr(cls, "evaluate")
-        assert hasattr(fi_evals, cls.__name__), f"{cls.__name__} missing from fi.evals"
-        assert cls.__name__ in fi_evals.__all__
+        if slug not in VOICE_HYBRID_EVALS:
+            assert hasattr(fi_evals, cls.__name__), f"{cls.__name__} missing from fi.evals"
+            assert cls.__name__ in fi_evals.__all__
 
 
 def test_manager_split_helpers_and_unknown_lookup() -> None:
