@@ -4,18 +4,14 @@ if its key is refused."""
 from __future__ import annotations
 
 import http.client
-import io
 import json
 import math
 import re
 import secrets
-import select
-import socket
 import ssl
 import threading
-import time
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -26,12 +22,15 @@ DIRECT_GATEWAY_API_KEY_ENV = "ALK_READING_DIRECT_GATEWAY_API_KEY"
 BUDGET_UNREADABLE_MARKER = "cannot be read"
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 CONNECT_TIMEOUT_SECONDS = 10.0
+SEND_TIMEOUT_SECONDS = 60.0
 READ_TIMEOUT_SECONDS = 600.0
+KEY_CHECK_CONNECT_TIMEOUT_SECONDS = 10.0
+KEY_CHECK_READ_TIMEOUT_SECONDS = 10.0
 
 _STREAM_PIECE_BYTES = 65536
 _SEND_SLICE_BYTES = 65536
-_EARLY_REPLY_PROBE_TIMEOUT_SECONDS = 2.0
 _MAX_ERROR_BODY_BYTES = 1024 * 1024
+_KEY_CHECK_PATH = "/v1/models"
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
 _ASCII_DIGITS = re.compile(r"[0-9]+")
@@ -365,104 +364,33 @@ def _read_error_body(answer: http.client.HTTPResponse) -> tuple[bytes, bool]:
     return raw, False
 
 
-class _PrefixedSocketIO(io.RawIOBase):
-    """Prepend already-decrypted bytes before an unbuffered socket stream."""
-
-    def __init__(self, prefix: bytes, raw: Any) -> None:
-        self._prefix = prefix
-        self._raw = raw
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, b: Any) -> int:
-        view = memoryview(b).cast("B")
-        if self._prefix:
-            n = min(len(view), len(self._prefix))
-            view[:n] = self._prefix[:n]
-            self._prefix = self._prefix[n:]
-            return n
-        result = self._raw.readinto(view)
-        return 0 if result is None else result
-
-    def close(self) -> None:
-        try:
-            self._raw.close()
-        finally:
-            super().close()
+def _validate_positive_timeout(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return result
 
 
-class _PrefixedSocket:
-    """Temporarily wrap a connection socket so HTTPConnection.getresponse sees prefixed bytes."""
-
-    def __init__(self, sock: socket.socket, prefix: bytes) -> None:
-        self._sock = sock
-        self._prefix = prefix
-        self.created_fps: list[io.BufferedReader] = []
-
-    def makefile(self, mode: str = "rb", buffering: int = -1) -> Any:
-        if "r" in mode and "b" in mode and self._prefix:
-            prefix = self._prefix
-            self._prefix = b""
-            raw = self._sock.makefile("rb", buffering=0)
-            fp = io.BufferedReader(_PrefixedSocketIO(prefix, raw))
-            self.created_fps.append(fp)
-            return fp
-        return self._sock.makefile(mode, buffering)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._sock, name)
+def _body_slices(body: bytes) -> Iterator[memoryview]:
+    view = memoryview(body)
+    for offset in range(0, len(view), _SEND_SLICE_BYTES):
+        yield view[offset : offset + _SEND_SLICE_BYTES]
 
 
-def _socket_ready(
-    sock: socket.socket,
-    *,
-    read: bool = False,
-    write: bool = False,
-    timeout: float = 0.0,
-) -> tuple[bool, bool]:
-    if hasattr(select, "poll"):
-        poller = select.poll()
-        mask = (select.POLLIN if read else 0) | (select.POLLOUT if write else 0)
-        poller.register(sock, mask)
-        timeout_ms = 0 if timeout <= 0 else math.ceil(timeout * 1000)
-        events = poller.poll(timeout_ms)
-        if not events:
-            return False, False
-        revents = events[0][1]
-        error_mask = select.POLLHUP | select.POLLERR | select.POLLNVAL
-        return (
-            read and bool(revents & (select.POLLIN | error_mask)),
-            write and bool(revents & (select.POLLOUT | error_mask)),
-        )
-    rlist, wlist, _ = select.select(
-        [sock] if read else [],
-        [sock] if write else [],
-        [],
-        max(0.0, timeout),
-    )
-    return bool(rlist), bool(wlist)
+class _UpstreamStepError(Exception):
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
 
 
-def _probe_early_reply(sock: socket.socket) -> tuple[bool, bytes]:
-    """Check a non-blocking socket for an early upstream reply without tripping on TLS tickets."""
-    if isinstance(sock, ssl.SSLSocket):
-        if sock.pending() == 0 and not _socket_ready(sock, read=True)[0]:
-            return False, b""
-        try:
-            chunk = sock.recv(1)
-        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
-            # TLS 1.3 servers send post-handshake tickets after connect; consume and keep writing.
-            return False, b""
-        return True, chunk
+class _UpstreamSendError(_UpstreamStepError):
+    pass
 
-    if not _socket_ready(sock, read=True)[0]:
-        return False, b""
-    try:
-        sock.recv(1, socket.MSG_PEEK)
-    except BlockingIOError:
-        return False, b""
-    return True, b""
+
+class _UpstreamReplyError(_UpstreamStepError):
+    pass
 
 
 class _RouteHTTPServer(ThreadingHTTPServer):
@@ -485,15 +413,25 @@ class ModelRoute:
         backend_api_key: str,
         *,
         connect_timeout: float = CONNECT_TIMEOUT_SECONDS,
+        send_timeout: float = SEND_TIMEOUT_SECONDS,
         read_timeout: float = READ_TIMEOUT_SECONDS,
+        key_check_connect_timeout: float = KEY_CHECK_CONNECT_TIMEOUT_SECONDS,
+        key_check_read_timeout: float = KEY_CHECK_READ_TIMEOUT_SECONDS,
         max_request_bytes: int = MAX_REQUEST_BODY_BYTES,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
-        if connect_timeout <= 0:
-            raise ValueError("connect_timeout must be positive")
-        if read_timeout <= 0:
-            raise ValueError("read_timeout must be positive")
-        if max_request_bytes < 1:
+        self._connect_timeout = _validate_positive_timeout(
+            connect_timeout, "connect_timeout"
+        )
+        self._send_timeout = _validate_positive_timeout(send_timeout, "send_timeout")
+        self._read_timeout = _validate_positive_timeout(read_timeout, "read_timeout")
+        self._key_check_connect_timeout = _validate_positive_timeout(
+            key_check_connect_timeout, "key_check_connect_timeout"
+        )
+        self._key_check_read_timeout = _validate_positive_timeout(
+            key_check_read_timeout, "key_check_read_timeout"
+        )
+        if isinstance(max_request_bytes, bool) or max_request_bytes < 1:
             raise ValueError("max_request_bytes must be positive")
         self._gateway = _parse_route_target(
             gateway_base_url, gateway_api_key, label="gateway"
@@ -501,8 +439,6 @@ class ModelRoute:
         self._backend = _parse_route_target(
             backend_base_url, backend_api_key, label="backend"
         )
-        self._connect_timeout = float(connect_timeout)
-        self._read_timeout = float(read_timeout)
         self._max_request_bytes = int(max_request_bytes)
         self._ssl_context = ssl_context
         self._local_token = secrets.token_hex(24)
@@ -517,15 +453,20 @@ class ModelRoute:
         self._lock = threading.Lock()
         self._use_backend = False
         self._closed = False
+        self._check_cond = threading.Condition(self._lock)
+        self._gateway_key_refused = False
+        self._checks_started = 0
+        self._checks_finished = 0
+        self._check_in_flight = False
         # Bind synchronously before starting the serving thread so base_url is immediately live.
         self._server = _RouteHTTPServer(("127.0.0.1", 0), _make_handler(self))
-        self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.05},
-            name="alk-model-route",
-            daemon=True,
-        )
         try:
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                name="alk-model-route",
+                daemon=True,
+            )
             self._thread.start()
         except BaseException:
             self._server.server_close()
@@ -560,9 +501,14 @@ class ModelRoute:
         with self._lock:
             return self._use_backend
 
-    def _move_to_backend(self) -> None:
+    def _routing_state(self) -> tuple[bool, bool]:
         with self._lock:
+            return self._use_backend, self._gateway_key_refused
+
+    def _move_to_backend(self) -> None:
+        with self._check_cond:
             self._use_backend = True
+            self._check_cond.notify_all()
 
     def _scrub(self, text: str) -> str:
         cleaned = text
@@ -578,101 +524,104 @@ class ModelRoute:
                 cleaned = cleaned.replace(secret, b"***")
         return cleaned
 
-    def _open_upstream(self, target: _RouteTarget) -> http.client.HTTPConnection:
+    def _open_upstream(
+        self,
+        target: _RouteTarget,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> http.client.HTTPConnection:
+        c_timeout = (
+            self._connect_timeout if connect_timeout is None else connect_timeout
+        )
+        r_timeout = self._read_timeout if read_timeout is None else read_timeout
         # connect_timeout bounds each socket/TLS connect step, not total DNS or multi-address time.
         if target.scheme == "https":
             conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 target.host,
                 target.port,
-                timeout=self._connect_timeout,
+                timeout=c_timeout,
                 context=self._ssl_context,
             )
         else:
             conn = http.client.HTTPConnection(
                 target.host,
                 target.port,
-                timeout=self._connect_timeout,
+                timeout=c_timeout,
             )
         try:
             conn.connect()
         except BaseException:
             conn.close()
             raise
-        # Connect + TLS handshake succeeded within connect_timeout; widen timeout for model reply.
-        conn.timeout = self._read_timeout
+        conn.timeout = r_timeout
         if conn.sock is not None:
-            conn.sock.settimeout(self._read_timeout)
+            conn.sock.settimeout(r_timeout)
         return conn
 
-    def _send_body(self, sock: socket.socket, body: bytes) -> bytes:
-        view = memoryview(body)
-        offset = 0
-        total = len(view)
-        deadline = time.monotonic() + self._read_timeout
-        sock.settimeout(0.0)
+    def _probe_gateway_key(self) -> bool:
+        conn: http.client.HTTPConnection | None = None
+        answer: http.client.HTTPResponse | None = None
         try:
-            while offset < total:
-                stop, prefix = _probe_early_reply(sock)
-                if stop:
-                    return prefix
-                chunk = view[offset : offset + _SEND_SLICE_BYTES]
-                try:
-                    written = sock.send(chunk)
-                except ssl.SSLWantReadError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("timed out writing request body") from None
-                    can_read, _ = _socket_ready(sock, read=True, timeout=remaining)
-                    if not can_read:
-                        raise TimeoutError("timed out writing request body") from None
-                    continue
-                except (BlockingIOError, ssl.SSLWantWriteError):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("timed out writing request body") from None
-                    can_read, can_write = _socket_ready(
-                        sock, read=True, write=True, timeout=remaining
-                    )
-                    if not can_read and not can_write:
-                        raise TimeoutError("timed out writing request body") from None
-                    continue
-                if written <= 0:
-                    raise ConnectionResetError(
-                        "upstream closed connection while sending request body"
-                    )
-                offset += written
-                deadline = time.monotonic() + self._read_timeout
+            conn = self._open_upstream(
+                self._gateway,
+                connect_timeout=min(
+                    self._key_check_connect_timeout, self._connect_timeout
+                ),
+                read_timeout=min(self._key_check_read_timeout, self._read_timeout),
+            )
+            upstream_path = f"{self._gateway.base_path}{_KEY_CHECK_PATH}"
+            conn.putrequest("GET", upstream_path, skip_accept_encoding=True)
+            conn.putheader("Authorization", f"Bearer {self._gateway.api_key}")
+            conn.putheader("Accept-Encoding", "identity")
+            conn.putheader("Connection", "close")
+            conn.endheaders()
+            answer = conn.getresponse()
+            if answer.status != 401:
+                return False
+            raw_body, _ = _read_error_body(answer)
+            err_code, err_message = _parse_error_fields(raw_body)
+            return _gateway_failover_kind(401, err_code, err_message) == "401"
+        except (OSError, ssl.SSLError, ValueError, http.client.HTTPException):
+            return False
         finally:
             try:
-                sock.settimeout(self._read_timeout)
-            except OSError:
-                pass
-        return b""
-
-    def _get_response(
-        self,
-        conn: http.client.HTTPConnection,
-        sock: socket.socket | None,
-        early_prefix: bytes,
-    ) -> http.client.HTTPResponse:
-        if early_prefix and sock is not None:
-            wrapper = _PrefixedSocket(sock, early_prefix)
-            conn.sock = wrapper  # type: ignore[assignment]
-            got_response = False
-            try:
-                response = conn.getresponse()
-                got_response = True
-                return response
+                if answer is not None:
+                    answer.close()
             finally:
-                if conn.sock is wrapper:
-                    conn.sock = sock
-                if not got_response:
-                    for fp in wrapper.created_fps:
-                        try:
-                            fp.close()
-                        except OSError:
-                            pass
-        return conn.getresponse()
+                if conn is not None:
+                    conn.close()
+
+    def _is_gateway_key_refused(self, *, skip_if_moved: bool = False) -> bool:
+        with self._check_cond:
+            noted = self._checks_started
+            while True:
+                if self._gateway_key_refused:
+                    return True
+                # Only a check started after this call failed can clear it without re-checking.
+                if self._checks_finished > noted:
+                    return False
+                if skip_if_moved and self._use_backend:
+                    return False
+                if not self._check_in_flight:
+                    self._check_in_flight = True
+                    self._checks_started += 1
+                    break
+                self._check_cond.wait()
+
+        refused = False
+        try:
+            refused = self._probe_gateway_key()
+        except Exception:
+            refused = False
+        finally:
+            with self._check_cond:
+                if refused:
+                    self._gateway_key_refused = True
+                self._checks_finished += 1
+                self._check_in_flight = False
+                self._check_cond.notify_all()
+        return refused
 
     def _send_on_connection(
         self,
@@ -686,50 +635,27 @@ class ModelRoute:
         has_body: bool,
     ) -> http.client.HTTPResponse:
         upstream_path = f"{target.base_path}{path}"
-        conn.putrequest(method, upstream_path, skip_accept_encoding=True)
-        for key, value in headers:
-            conn.putheader(key, value)
-        conn.putheader("Authorization", f"Bearer {target.api_key}")
-        conn.putheader("Accept-Encoding", "identity")
-        if has_body:
-            conn.putheader("Content-Length", str(len(body)))
-        conn.endheaders()
+        send_timeout = min(self._send_timeout, self._read_timeout)
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(send_timeout)
+            conn.putrequest(method, upstream_path, skip_accept_encoding=True)
+            for key, value in headers:
+                conn.putheader(key, value)
+            conn.putheader("Authorization", f"Bearer {target.api_key}")
+            conn.putheader("Accept-Encoding", "identity")
+            if has_body:
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(_body_slices(body) if body else None)
+        except (http.client.HTTPException, OSError) as exc:
+            raise _UpstreamSendError(exc) from exc
 
-        early_prefix = b""
-        sock = conn.sock
-        if body:
-            try:
-                if sock is not None:
-                    early_prefix = self._send_body(sock, body)
-                else:
-                    conn.send(body)
-            except (OSError, ssl.SSLError, http.client.HTTPException) as send_exc:
-                if isinstance(send_exc, TimeoutError):
-                    raise
-                # Upstream may have written an early refusal and closed before draining the body;
-                # bound the recovery read so a dead half-open socket cannot stall for read_timeout.
-                probe_timeout = min(
-                    self._connect_timeout, _EARLY_REPLY_PROBE_TIMEOUT_SECONDS
-                )
-                if sock is not None:
-                    try:
-                        sock.settimeout(probe_timeout)
-                    except OSError:
-                        pass
-                try:
-                    response = conn.getresponse()
-                except (OSError, ssl.SSLError, http.client.HTTPException):
-                    raise send_exc from None
-                if sock is not None:
-                    try:
-                        if sock.fileno() != -1:
-                            sock.settimeout(self._read_timeout)
-                    except OSError:
-                        pass
-                return response
-
-        # Client disconnect while waiting for first bytes is noticed on write; key spend cap bounds it.
-        return self._get_response(conn, sock, early_prefix)
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(self._read_timeout)
+            return conn.getresponse()
+        except (http.client.HTTPException, OSError) as exc:
+            raise _UpstreamReplyError(exc) from exc
 
     def close(self) -> None:
         with self._lock:
@@ -980,19 +906,21 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                         body=body,
                         has_body=has_body,
                     )
-                except TimeoutError as exc:
-                    self._send_json(
-                        504,
-                        {
-                            "error": {
-                                "type": "model_route_error",
-                                "code": "upstream_timeout",
-                                "message": route._scrub(f"backend timed out: {exc}"),
-                            }
-                        },
-                    )
-                    return
-                except (http.client.HTTPException, OSError) as exc:
+                except _UpstreamStepError as exc:
+                    if isinstance(exc.cause, TimeoutError):
+                        self._send_json(
+                            504,
+                            {
+                                "error": {
+                                    "type": "model_route_error",
+                                    "code": "upstream_timeout",
+                                    "message": route._scrub(
+                                        f"backend timed out: {exc.cause}"
+                                    ),
+                                }
+                            },
+                        )
+                        return
                     self._send_json(
                         502,
                         {
@@ -1000,7 +928,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                                 "type": "model_route_error",
                                 "code": "upstream_error",
                                 "message": route._scrub(
-                                    f"backend connection failed: {exc}"
+                                    f"backend connection failed: {exc.cause}"
                                 ),
                             }
                         },
@@ -1085,7 +1013,8 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                 if key.lower() not in dropped
             ]
 
-            if route.using_backend:
+            using_backend, key_refused = route._routing_state()
+            if using_backend:
                 self._forward_to_backend(
                     method=method,
                     path=path,
@@ -1095,8 +1024,20 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                     failover_reason=None,
                 )
                 return
+            if key_refused:
+                self._forward_to_backend(
+                    method=method,
+                    path=path,
+                    headers=forward_headers,
+                    body=body,
+                    has_body=has_body,
+                    failover_reason="401",
+                )
+                return
 
             failover_reason: str | None = None
+            send_failed_exc: Exception | None = None
+            reply_lost_exc: Exception | None = None
             conn: http.client.HTTPConnection | None = None
             answer: http.client.HTTPResponse | None = None
             try:
@@ -1117,52 +1058,33 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                             body=body,
                             has_body=has_body,
                         )
-                    except TimeoutError as exc:
-                        self._send_json(
-                            504,
-                            {
-                                "error": {
-                                    "type": "model_route_error",
-                                    "code": "upstream_timeout",
-                                    "message": route._scrub(
-                                        f"gateway timed out: {exc}"
-                                    ),
-                                }
-                            },
-                        )
-                        return
-                    except (http.client.HTTPException, OSError) as exc:
-                        self._send_json(
-                            502,
-                            {
-                                "error": {
-                                    "type": "model_route_error",
-                                    "code": "upstream_error",
-                                    "message": route._scrub(
-                                        f"gateway connection failed: {exc}"
-                                    ),
-                                }
-                            },
-                        )
-                        return
-
-                    if answer.status in (401, 402, 403):
-                        try:
-                            raw_body, decompressed = _read_error_body(answer)
-                        except (http.client.HTTPException, OSError):
-                            return
-                        err_code, err_message = _parse_error_fields(raw_body)
-                        failover_reason = _gateway_failover_kind(
-                            answer.status, err_code, err_message
-                        )
-                        if failover_reason is None:
-                            self._write_buffered_error(
-                                answer, raw_body, strip_encoding=decompressed
-                            )
-                            return
+                    except _UpstreamSendError as exc:
+                        send_failed_exc = exc.cause
+                    except _UpstreamReplyError as exc:
+                        reply_lost_exc = exc.cause
                     else:
-                        self._relay_response(answer, method=method)
-                        return
+                        if answer.status in (401, 402, 403):
+                            try:
+                                raw_body, decompressed = _read_error_body(answer)
+                            except (http.client.HTTPException, OSError) as exc:
+                                if answer.status == 401:
+                                    # A 401 happens before any model call; check the key as on a failed send.
+                                    send_failed_exc = exc
+                                else:
+                                    return
+                            else:
+                                err_code, err_message = _parse_error_fields(raw_body)
+                                failover_reason = _gateway_failover_kind(
+                                    answer.status, err_code, err_message
+                                )
+                                if failover_reason is None:
+                                    self._write_buffered_error(
+                                        answer, raw_body, strip_encoding=decompressed
+                                    )
+                                    return
+                        else:
+                            self._relay_response(answer, method=method)
+                            return
             finally:
                 try:
                     if answer is not None:
@@ -1171,6 +1093,18 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                     if conn is not None:
                         conn.close()
 
+            if send_failed_exc is not None:
+                if route._is_gateway_key_refused(skip_if_moved=False):
+                    failover_reason = "401"
+                else:
+                    self._send_gateway_transport_error(send_failed_exc)
+                    return
+            elif reply_lost_exc is not None:
+                if not isinstance(reply_lost_exc, TimeoutError):
+                    route._is_gateway_key_refused(skip_if_moved=True)
+                self._send_gateway_transport_error(reply_lost_exc)
+                return
+
             self._forward_to_backend(
                 method=method,
                 path=path,
@@ -1178,6 +1112,30 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                 body=body,
                 has_body=has_body,
                 failover_reason=failover_reason,
+            )
+
+        def _send_gateway_transport_error(self, exc: Exception) -> None:
+            if isinstance(exc, TimeoutError):
+                self._send_json(
+                    504,
+                    {
+                        "error": {
+                            "type": "model_route_error",
+                            "code": "upstream_timeout",
+                            "message": route._scrub(f"gateway timed out: {exc}"),
+                        }
+                    },
+                )
+                return
+            self._send_json(
+                502,
+                {
+                    "error": {
+                        "type": "model_route_error",
+                        "code": "upstream_error",
+                        "message": route._scrub(f"gateway connection failed: {exc}"),
+                    }
+                },
             )
 
         do_GET = _handle_request

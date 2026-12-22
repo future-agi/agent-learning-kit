@@ -16,7 +16,7 @@ import struct
 import threading
 import time
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,8 +37,11 @@ from fi.alk.harness.model_route import (
     CONNECT_TIMEOUT_SECONDS,
     DIRECT_GATEWAY_API_KEY_ENV,
     DIRECT_GATEWAY_URL_ENV,
+    KEY_CHECK_CONNECT_TIMEOUT_SECONDS,
+    KEY_CHECK_READ_TIMEOUT_SECONDS,
     MAX_REQUEST_BODY_BYTES,
     READ_TIMEOUT_SECONDS,
+    SEND_TIMEOUT_SECONDS,
     ModelRoute,
     _has_valid_bearer,
     _RouteHTTPServer,
@@ -142,6 +145,7 @@ class StubServer:
             do_OPTIONS = _handle
 
         class Server(ThreadingHTTPServer):
+            request_queue_size = 128
             daemon_threads = True
             allow_reuse_address = True
 
@@ -252,38 +256,129 @@ def _self_signed_ssl_context(tmp_path: Path) -> ssl.SSLContext:
     return _self_signed_tls_contexts(tmp_path)[0]
 
 
-class _EarlyActionServer:
-    """Raw TCP/TLS stub that reads only HTTP request headers and never reads the body."""
+@dataclass
+class _RawRequestHead:
+    method: str
+    path: str
+    headers: dict[str, str]
+    rest: bytes
+
+
+def _read_http_head(conn: socket.socket) -> _RawRequestHead | None:
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < 65536:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        buf += chunk
+    if b"\r\n\r\n" not in buf:
+        return None
+    head_bytes, _, rest = buf.partition(b"\r\n\r\n")
+    lines = head_bytes.decode("iso-8859-1").split("\r\n")
+    parts = lines[0].split(" ")
+    method = parts[0] if parts else ""
+    path = parts[1] if len(parts) > 1 else ""
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return _RawRequestHead(method=method, path=path, headers=headers, rest=rest)
+
+
+def _write_raw_response(
+    conn: socket.socket,
+    status: int,
+    reason: str,
+    body: bytes,
+    *,
+    extra_headers: Sequence[tuple[str, str]] = (),
+    content_length: int | None = None,
+) -> None:
+    cl = len(body) if content_length is None else content_length
+    header_lines = [
+        f"HTTP/1.1 {status} {reason}",
+        "Content-Type: application/json",
+        f"Content-Length: {cl}",
+        *(f"{k}: {v}" for k, v in extra_headers),
+        "Connection: close",
+        "",
+        "",
+    ]
+    conn.sendall("\r\n".join(header_lines).encode("ascii") + body)
+
+
+def _read_remaining_body(conn: socket.socket, head: _RawRequestHead) -> bytes:
+    cl = int(head.headers.get("content-length") or 0)
+    chunks = [head.rest]
+    total = len(head.rest)
+    while total < cl:
+        part = conn.recv(min(65536, cl - total))
+        if not part:
+            break
+        chunks.append(part)
+        total += len(part)
+    return b"".join(chunks)[:cl]
+
+
+_GATEWAY_OPENAI_401_BODY = json.dumps(
+    {
+        "error": {
+            "message": (
+                "This gateway API key is not recognized: it may be mistyped, "
+                "revoked or deleted. Check it on the Gateway API Keys page, "
+                "or create a new one there."
+            ),
+            "type": "authentication_error",
+            "param": None,
+            "code": "invalid_api_key",
+            "metadata": {"reason": "unknown_api_key"},
+        }
+    }
+).encode("utf-8")
+
+
+class _RawGatewayStub:
+    """Raw TCP/TLS stub for controlling framing, early replies, stalls, and key checks."""
 
     def __init__(
         self,
         *,
-        mode: str = "reply",
-        status: int = 401,
-        reason: str = "Unauthorized",
-        body: bytes = b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
-        close_delay: float = 0.1,
+        on_request: Callable[[socket.socket, socket.socket, _RawRequestHead, int], None]
+        | None = None,
+        on_models: Callable[[socket.socket, socket.socket, _RawRequestHead, int], None]
+        | None = None,
+        on_raw_connection: Callable[[socket.socket, socket.socket, int], None]
+        | None = None,
         base_path: str = "",
         ssl_context: ssl.SSLContext | None = None,
+        rcvbuf: int | None = None,
+        backlog: int = 128,
     ) -> None:
         self.call_count = 0
+        self.models_check_count = 0
+        self.models_checks: list[_RawRequestHead] = []
+        self.request_heads: list[_RawRequestHead] = []
+        self.handshake_failures = 0
+        self.closed_raw_sockets = 0
         self.lock = threading.Lock()
-        self.replied = threading.Event()
-        self._mode = mode
-        self._status = status
-        self._reason = reason
-        self._body = body
-        self._close_delay = close_delay
+        self._on_request = on_request
+        self._on_models = on_models
+        self._on_raw_connection = on_raw_connection
         self._base_path = base_path.rstrip("/")
+        self._models_path = f"{self._base_path}/v1/models"
         self._ssl_context = ssl_context
         self._scheme = "https" if ssl_context is not None else "http"
         self._closed = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if rcvbuf is not None:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         self._sock.bind(("127.0.0.1", 0))
-        self._sock.listen(16)
+        self._sock.listen(backlog)
         self._sock.settimeout(0.05)
         self._workers: list[threading.Thread] = []
+        self._conn_seq = 0
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
@@ -303,50 +398,49 @@ class _EarlyActionServer:
                 continue
             except OSError:
                 break
+            with self.lock:
+                self._conn_seq += 1
+                conn_idx = self._conn_seq
             worker = threading.Thread(
                 target=self._handle_client,
-                args=(client_sock,),
+                args=(client_sock, conn_idx),
                 daemon=True,
             )
             self._workers.append(worker)
             worker.start()
 
-    def _handle_client(self, raw_conn: socket.socket) -> None:
+    def _handle_client(self, raw_conn: socket.socket, conn_idx: int) -> None:
         conn: socket.socket = raw_conn
         try:
-            conn.settimeout(5.0)
+            conn.settimeout(10.0)
             if self._ssl_context is not None:
-                conn = self._ssl_context.wrap_socket(raw_conn, server_side=True)
-                conn.settimeout(5.0)
-            buf = b""
-            while b"\r\n\r\n" not in buf and len(buf) < 65536:
-                chunk = conn.recv(4096)
-                if not chunk:
+                try:
+                    conn = self._ssl_context.wrap_socket(raw_conn, server_side=True)
+                except OSError:
+                    with self.lock:
+                        self.handshake_failures += 1
                     return
-                buf += chunk
+                conn.settimeout(10.0)
+            if self._on_raw_connection is not None:
+                self._on_raw_connection(conn, raw_conn, conn_idx)
+                return
+            head = _read_http_head(conn)
+            if head is None:
+                return
+            if head.method == "GET" and head.path == self._models_path:
+                with self.lock:
+                    self.models_check_count += 1
+                    check_idx = self.models_check_count
+                    self.models_checks.append(head)
+                if self._on_models is not None:
+                    self._on_models(conn, raw_conn, head, check_idx)
+                return
             with self.lock:
                 self.call_count += 1
-            if self._mode == "drop_no_reply":
-                raw_conn.setsockopt(
-                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-                )
-                return
-            payload = (
-                f"HTTP/1.1 {self._status} {self._reason}\r\n"
-                "Content-Type: application/json\r\n"
-                f"Content-Length: {len(self._body)}\r\n"
-                "Connection: close\r\n"
-                "\r\n"
-            ).encode("ascii") + self._body
-            conn.sendall(payload)
-            self.replied.set()
-            if self._ssl_context is None:
-                try:
-                    conn.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-            if self._close_delay > 0:
-                time.sleep(self._close_delay)
+                call_idx = self.call_count
+                self.request_heads.append(head)
+            if self._on_request is not None:
+                self._on_request(conn, raw_conn, head, call_idx)
         except OSError:
             pass
         finally:
@@ -359,6 +453,9 @@ class _EarlyActionServer:
                     raw_conn.close()
                 except OSError:
                     pass
+            if raw_conn.fileno() == -1:
+                with self.lock:
+                    self.closed_raw_sockets += 1
 
     def close(self) -> None:
         self._closed.set()
@@ -370,7 +467,7 @@ class _EarlyActionServer:
         for worker in self._workers:
             worker.join(timeout=2.0)
 
-    def __enter__(self) -> _EarlyActionServer:
+    def __enter__(self) -> _RawGatewayStub:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -398,7 +495,10 @@ def test_constants_match_contract() -> None:
     assert BUDGET_UNREADABLE_MARKER == "cannot be read"
     assert MAX_REQUEST_BODY_BYTES == 32 * 1024 * 1024
     assert CONNECT_TIMEOUT_SECONDS == 10.0
+    assert SEND_TIMEOUT_SECONDS == 60.0
     assert READ_TIMEOUT_SECONDS >= 600.0
+    assert KEY_CHECK_CONNECT_TIMEOUT_SECONDS == 10.0
+    assert KEY_CHECK_READ_TIMEOUT_SECONDS == 10.0
 
 
 def test_binds_loopback_ephemeral_port_synchronously_and_closes_cleanly() -> None:
@@ -2501,7 +2601,7 @@ def test_entrypoint_main_passes_local_token_and_route_keys_to_observability_begi
     assert BACKEND_TOKEN in secret_values
 
 
-# -- Early upstream refusal on large bodies, thread-start cleanup, malformed backend host --------
+# -- Key-check failover on failed sends/lost replies, send timeout, and startup hardening --------
 
 
 def _large_body(size: int = 5 * 1024 * 1024) -> bytes:
@@ -2510,9 +2610,31 @@ def _large_body(size: int = 5 * 1024 * 1024) -> bytes:
     return b"HEAD" + full[4:-4] + b"TAIL"
 
 
+def _sha_backend_reply(
+    _handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
+) -> StubResponse:
+    return StubResponse(
+        status=200,
+        body=json.dumps(
+            {
+                "len": len(call.body),
+                "sha256": hashlib.sha256(call.body).hexdigest(),
+            }
+        ).encode("utf-8"),
+    )
+
+
+def _rst_drop(raw_conn: socket.socket) -> None:
+    raw_conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
 @pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+@pytest.mark.parametrize(
+    "close_delay", [0.0, 0.1], ids=["close_at_once", "close_after_delay"]
+)
 def test_large_body_early_401_fails_over_to_backend(
     use_tls: bool,
+    close_delay: float,
     tmp_path: Path,
 ) -> None:
     server_ctx, client_ctx = (
@@ -2521,30 +2643,49 @@ def test_large_body_early_401_fails_over_to_backend(
     payload = _large_body()
     expected_sha = hashlib.sha256(payload).hexdigest()
 
-    def be_reply(
-        _handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
-    ) -> StubResponse:
-        return StubResponse(
-            status=200,
-            body=json.dumps(
-                {
-                    "len": len(call.body),
-                    "sha256": hashlib.sha256(call.body).hexdigest(),
-                }
-            ).encode("utf-8"),
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        assert head.headers.get("content-length") == str(len(payload))
+        assert "transfer-encoding" not in head.headers
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+        if not use_tls:
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        if close_delay > 0:
+            time.sleep(close_delay)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        assert head.headers.get("authorization") == f"Bearer {GATEWAY_KEY}"
+        assert head.headers.get("accept-encoding") == "identity"
+        assert head.headers.get("connection", "").lower() == "close"
+        _write_raw_response(
+            conn,
+            401,
+            "Unauthorized",
+            _GATEWAY_OPENAI_401_BODY,
+            extra_headers=(("WWW-Authenticate", 'Bearer realm="agentcc-gateway"'),),
         )
 
     with (
-        _EarlyActionServer(
-            mode="reply",
-            status=401,
-            reason="Unauthorized",
-            body=b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
-            close_delay=0.1,
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
             ssl_context=server_ctx,
+            rcvbuf=32768,
         ) as gw,
         StubServer(
-            be_reply,
+            _sha_backend_reply,
             base_path="/simulate/api/agent-reading-model",
             ssl_context=server_ctx,
         ) as be,
@@ -2563,10 +2704,10 @@ def test_large_body_early_401_fails_over_to_backend(
                 timeout=15.0,
             )
             assert status1 == 200
-            parsed = json.loads(data1)
-            assert parsed == {"len": len(payload), "sha256": expected_sha}
+            assert json.loads(data1) == {"len": len(payload), "sha256": expected_sha}
             assert route.using_backend is True
             assert gw.call_count == 1
+            assert gw.models_check_count == 1
             assert len(be.calls) == 1
 
             status2, _, data2, _ = _request(
@@ -2578,6 +2719,7 @@ def test_large_body_early_401_fails_over_to_backend(
             assert status2 == 200
             assert json.loads(data2)["len"] == len(b'{"follow_up":true}')
             assert gw.call_count == 1
+            assert gw.models_check_count == 1
             assert len(be.calls) == 2
 
 
@@ -2591,10 +2733,28 @@ def test_large_body_mid_send_drop_without_reply_returns_502_and_never_calls_back
     )
     payload = _large_body()
 
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
     with (
-        _EarlyActionServer(
-            mode="drop_no_reply",
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
             ssl_context=server_ctx,
+            rcvbuf=32768,
         ) as gw,
         StubServer(
             base_path="/simulate/api/agent-reading-model",
@@ -2617,34 +2777,1195 @@ def test_large_body_mid_send_drop_without_reply_returns_502_and_never_calls_back
             assert status == 502
             assert json.loads(data)["error"]["code"] == "upstream_error"
             assert route.using_backend is False
+            assert gw.models_check_count == 1
             assert len(be.calls) == 0
 
 
+def test_lost_reply_after_full_send_with_good_key_returns_502_and_next_call_asks_gateway() -> (
+    None
+):
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        body = _read_remaining_body(conn, head)
+        if idx == 1:
+            return
+        _write_raw_response(
+            conn,
+            200,
+            "OK",
+            json.dumps({"route": "gw", "len": len(body)}).encode("utf-8"),
+        )
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            status1, _, data1, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"call":1}'
+            )
+            assert status1 == 502
+            assert json.loads(data1)["error"]["code"] == "upstream_error"
+            assert route.using_backend is False
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 0
+
+            status2, _, data2, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"call":2}'
+            )
+            assert status2 == 200
+            assert json.loads(data2)["route"] == "gw"
+            assert gw.call_count == 2
+            assert len(be.calls) == 0
+
+
+def test_lost_reply_after_full_send_with_refused_key_routes_next_call_to_backend() -> (
+    None
+):
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(
+            lambda _h, _c, _i: StubResponse(status=200, body=b'{"route":"be"}'),
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            status1, _, _, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"call":1}'
+            )
+            assert status1 == 502
+            assert len(be.calls) == 0
+            assert route.using_backend is False
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+
+            # Next call skips gateway completely and moves on backend's answer.
+            status2, _, data2, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"call":2}'
+            )
+            assert status2 == 200
+            assert data2 == b'{"route":"be"}'
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 1
+
+
+def test_reply_timeout_after_full_send_returns_504_without_key_check() -> None:
+    release = threading.Event()
+
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+        if idx == 1:
+            release.wait(timeout=5.0)
+            return
+        _write_raw_response(conn, 200, "OK", b'{"route":"gw"}')
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            read_timeout=0.25,
+        ) as route:
+            try:
+                status1, _, data1, _ = _request(
+                    route.base_url, token=route.local_token, body=b'{"call":1}'
+                )
+                assert status1 == 504
+                assert json.loads(data1)["error"]["code"] == "upstream_timeout"
+                assert gw.call_count == 1
+                assert gw.models_check_count == 0
+                assert len(be.calls) == 0
+                assert route.using_backend is False
+
+                status2, _, data2, _ = _request(
+                    route.base_url, token=route.local_token, body=b'{"call":2}'
+                )
+                assert status2 == 200
+                assert data2 == b'{"route":"gw"}'
+                assert gw.call_count == 2
+                assert gw.models_check_count == 0
+                assert len(be.calls) == 0
+            finally:
+                release.set()
+
+
+def test_send_failed_refused_and_backend_401_returns_no_retry_401_without_moving() -> (
+    None
+):
+    payload = _large_body()
+    be_statuses = [401, 200]
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    def be_reply(_h, _c, idx: int) -> StubResponse:
+        status = be_statuses[min(idx - 1, len(be_statuses) - 1)]
+        if status == 401:
+            return _error_response(401, "invalid_api_key", "be-401")
+        return StubResponse(status=200, body=b'{"route":"be"}')
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(be_reply, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            status1, headers1, data1, _ = _request(
+                route.base_url, token=route.local_token, body=payload, timeout=15.0
+            )
+            assert status1 == 401
+            assert headers1.get("x-should-retry") == "false"
+            assert b"be-401" in data1
+            assert route.using_backend is False
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 1
+
+            # Refusal flag is sticky: next call skips gateway and moves when backend accepts.
+            status2, _, data2, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"next":true}'
+            )
+            assert status2 == 200
+            assert data2 == b'{"route":"be"}'
+            assert route.using_backend is True
+            assert gw.call_count == 1
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "check_case",
+    [
+        "status_503",
+        "status_403_scope",
+        "status_403_model",
+        "status_402_budget_unreadable",
+        "status_429",
+        "status_401_other_code",
+        "status_401_no_code",
+        "status_401_malformed_json",
+        "status_401_truncated_body",
+        "timeout",
+        "cannot_connect",
+    ],
+)
+def test_key_check_non_refusal_outcomes_return_502_without_calling_backend(
+    check_case: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _large_body()
+    release = threading.Event()
+    connect_attempts = 0
+    orig_connect = http.client.HTTPConnection.connect
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        if check_case == "status_503":
+            _write_raw_response(
+                conn,
+                503,
+                "Service Unavailable",
+                b'{"error":{"code":"gateway_starting","message":"starting"}}',
+            )
+        elif check_case == "status_403_scope":
+            _write_raw_response(
+                conn,
+                403,
+                "Forbidden",
+                b'{"error":{"code":"key_scope_denied","message":"scope"}}',
+            )
+        elif check_case == "status_403_model":
+            _write_raw_response(
+                conn,
+                403,
+                "Forbidden",
+                b'{"error":{"code":"model_not_permitted","message":"model"}}',
+            )
+        elif check_case == "status_402_budget_unreadable":
+            _write_raw_response(
+                conn,
+                402,
+                "Payment Required",
+                json.dumps(
+                    {
+                        "error": {
+                            "code": "agent_key_budget_exhausted",
+                            "message": f"budget {BUDGET_UNREADABLE_MARKER}",
+                        }
+                    }
+                ).encode("utf-8"),
+            )
+        elif check_case == "status_429":
+            _write_raw_response(
+                conn,
+                429,
+                "Too Many Requests",
+                b'{"error":{"code":"rate_limit_exceeded","message":"slow down"}}',
+            )
+        elif check_case == "status_401_other_code":
+            _write_raw_response(
+                conn,
+                401,
+                "Unauthorized",
+                b'{"error":{"code":"provider_401","message":"upstream"}}',
+            )
+        elif check_case == "status_401_no_code":
+            _write_raw_response(
+                conn,
+                401,
+                "Unauthorized",
+                b'{"error":{"message":"unauthorized"}}',
+            )
+        elif check_case == "status_401_malformed_json":
+            _write_raw_response(conn, 401, "Unauthorized", b"not-json")
+        elif check_case == "status_401_truncated_body":
+            _write_raw_response(
+                conn,
+                401,
+                "Unauthorized",
+                b'{"error":{"code":"invalid_',
+                content_length=200,
+            )
+        elif check_case == "timeout":
+            release.wait(timeout=5.0)
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        if check_case == "cannot_connect":
+
+            def fail_check_connect(self):
+                nonlocal connect_attempts
+                if self.port == gw.port:
+                    connect_attempts += 1
+                    if connect_attempts >= 2:
+                        raise ConnectionRefusedError("check connection refused")
+                return orig_connect(self)
+
+            monkeypatch.setattr(
+                http.client.HTTPConnection, "connect", fail_check_connect
+            )
+
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            key_check_connect_timeout=0.5,
+            key_check_read_timeout=0.2 if check_case == "timeout" else 5.0,
+        ) as route:
+            try:
+                status, _, data, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=15.0,
+                )
+                assert status == 502
+                assert json.loads(data)["error"]["code"] == "upstream_error"
+                assert route.using_backend is False
+                assert len(be.calls) == 0
+                if check_case == "cannot_connect":
+                    assert connect_attempts == 2
+                else:
+                    assert gw.models_check_count == 1
+            finally:
+                release.set()
+
+
+def test_key_check_recognizes_gateway_openai_401_shape_and_joins_base_path() -> None:
+    payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(
+            conn,
+            401,
+            "Unauthorized",
+            _GATEWAY_OPENAI_401_BODY,
+            extra_headers=(("WWW-Authenticate", 'Bearer realm="agentcc-gateway"'),),
+        )
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            base_path="/gw-prefix",
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(
+            _sha_backend_reply,
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url + "/",
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+        ) as route:
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=15.0,
+            )
+            assert status == 200
+            assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
+            assert route.using_backend is True
+            assert gw.models_check_count == 1
+            assert gw.models_checks[0].path == "/gw-prefix/v1/models"
+            assert gw.models_checks[0].headers["authorization"] == (
+                f"Bearer {GATEWAY_KEY}"
+            )
+            assert gw.models_checks[0].headers["accept-encoding"] == "identity"
+
+
+def test_forty_concurrent_failed_uploads_share_one_key_check_within_time_bound() -> (
+    None
+):
+    count = 40
+    barrier = threading.Barrier(count, timeout=15.0)
+    # 4 MiB exceeds loopback send+receive socket buffers so all 40 block inside endheaders.
+    payload_base = _large_body(4 * 1024 * 1024)
+    key_check_connect = 2.0
+    key_check_read = 2.0
+    backend_durations: list[float] = []
+    backend_lock = threading.Lock()
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        barrier.wait()
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        time.sleep(0.15)
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    def be_on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        t0 = time.monotonic()
+        cl = int(head.headers.get("content-length") or 0)
+        hasher = hashlib.sha256()
+        hasher.update(head.rest)
+        read_total = len(head.rest)
+        while read_total < cl:
+            part = conn.recv(min(65536, cl - read_total))
+            if not part:
+                break
+            hasher.update(part)
+            read_total += len(part)
+        _write_raw_response(
+            conn,
+            200,
+            "OK",
+            json.dumps({"len": read_total, "sha256": hasher.hexdigest()}).encode(
+                "utf-8"
+            ),
+        )
+        with backend_lock:
+            backend_durations.append(time.monotonic() - t0)
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+            backlog=128,
+        ) as gw,
+        _RawGatewayStub(
+            on_request=be_on_request,
+            base_path="/simulate/api/agent-reading-model",
+            backlog=128,
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            key_check_connect_timeout=key_check_connect,
+            key_check_read_timeout=key_check_read,
+        ) as route:
+            results: list[tuple[int, dict[str, Any], str, float]] = []
+            errors: list[BaseException] = []
+            res_lock = threading.Lock()
+
+            def worker(idx: int) -> None:
+                marker = f"w{idx:02d}".encode("ascii")
+                body = marker + payload_base[len(marker) :]
+                expected_sha = hashlib.sha256(body).hexdigest()
+                started = time.monotonic()
+                try:
+                    status, _, data, _ = _request(
+                        route.base_url,
+                        token=route.local_token,
+                        body=body,
+                        timeout=15.0,
+                    )
+                    elapsed = time.monotonic() - started
+                    with res_lock:
+                        results.append(
+                            (status, json.loads(data), expected_sha, elapsed)
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    with res_lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(count)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=20.0)
+
+            assert not errors
+            assert len(results) == count
+            non_200 = [(s, p) for s, p, _, _ in results if s != 200]
+            assert not non_200, non_200[:5]
+            assert all(
+                parsed["sha256"] == expected_sha
+                for _, parsed, expected_sha, _ in results
+            )
+            assert gw.models_check_count == 1
+            assert be.call_count == count
+            assert route.using_backend is True
+            max_backend = max(backend_durations) if backend_durations else 0.0
+            bound = 2 * (key_check_connect + key_check_read) + max_backend
+            assert all(elapsed <= bound for _, _, _, elapsed in results), (
+                max(e for _, _, _, e in results),
+                bound,
+            )
+
+
+def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_persisting() -> (
+    None
+):
+    count = 40
+    barrier = threading.Barrier(count, timeout=15.0)
+    payload = _large_body(4 * 1024 * 1024)
+    key_check_connect = 2.0
+    key_check_read = 2.0
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        if idx <= count:
+            barrier.wait()
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        time.sleep(0.15)
+        _write_raw_response(
+            conn,
+            503,
+            "Service Unavailable",
+            b'{"error":{"code":"gateway_starting","message":"starting"}}',
+        )
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+            backlog=128,
+        ) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            key_check_connect_timeout=key_check_connect,
+            key_check_read_timeout=key_check_read,
+        ) as route:
+            statuses: list[int] = []
+            elapsed_list: list[float] = []
+            errors: list[BaseException] = []
+            res_lock = threading.Lock()
+
+            def worker() -> None:
+                started = time.monotonic()
+                try:
+                    status, _, _, _ = _request(
+                        route.base_url,
+                        token=route.local_token,
+                        body=payload,
+                        timeout=15.0,
+                    )
+                    elapsed = time.monotonic() - started
+                    with res_lock:
+                        statuses.append(status)
+                        elapsed_list.append(elapsed)
+                except BaseException as exc:  # noqa: BLE001
+                    with res_lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(count)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=20.0)
+
+            assert not errors
+            assert statuses == [502] * count
+            checks_during_burst = gw.models_check_count
+            assert 1 <= checks_during_burst <= 2
+            assert len(be.calls) == 0
+            assert route.using_backend is False
+            assert max(elapsed_list) <= key_check_connect + key_check_read
+
+            # Not-refused is not persisted: a later failure runs a fresh check.
+            status_after, _, _, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=payload,
+                timeout=15.0,
+            )
+            assert status_after == 502
+            assert gw.models_check_count == checks_during_burst + 1
+            assert len(be.calls) == 0
+
+
+def test_stale_check_answer_not_shared_with_later_wave_of_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _large_body(4 * 1024 * 1024)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    wave_count = 5
+    check1_started = threading.Event()
+    wave_entered_check = threading.Event()
+    release_check1 = threading.Event()
+    entered_count = 0
+    enter_lock = threading.Lock()
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        if idx == 1:
+            check1_started.set()
+            release_check1.wait(timeout=5.0)
+            _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+            return
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(
+            _sha_backend_reply,
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            orig_check = route._is_gateway_key_refused
+
+            def tracked_check(*, skip_if_moved: bool = False) -> bool:
+                nonlocal entered_count
+                with enter_lock:
+                    entered_count += 1
+                    if entered_count == 1 + wave_count:
+                        wave_entered_check.set()
+                return orig_check(skip_if_moved=skip_if_moved)
+
+            monkeypatch.setattr(route, "_is_gateway_key_refused", tracked_check)
+
+            res1: list[int] = []
+            wave_results: list[tuple[int, bytes]] = []
+            res_lock = threading.Lock()
+
+            def run_call1() -> None:
+                s, _, _, _ = _request(
+                    route.base_url, token=route.local_token, body=payload, timeout=15.0
+                )
+                res1.append(s)
+
+            def run_wave_call() -> None:
+                s, _, body, _ = _request(
+                    route.base_url, token=route.local_token, body=payload, timeout=15.0
+                )
+                with res_lock:
+                    wave_results.append((s, body))
+
+            t1 = threading.Thread(target=run_call1)
+            wave_threads = [
+                threading.Thread(target=run_wave_call) for _ in range(wave_count)
+            ]
+            try:
+                t1.start()
+                assert check1_started.wait(timeout=5.0)
+
+                for t in wave_threads:
+                    t.start()
+                assert wave_entered_check.wait(timeout=10.0)
+                time.sleep(0.05)
+            finally:
+                release_check1.set()
+
+            t1.join(timeout=15.0)
+            for t in wave_threads:
+                t.join(timeout=15.0)
+
+            assert res1 == [502]
+            assert len(wave_results) == wave_count
+            assert all(s == 200 for s, _ in wave_results)
+            assert all(
+                json.loads(body) == {"len": len(payload), "sha256": expected_sha}
+                for _, body in wave_results
+            )
+            assert gw.models_check_count == 2
+            assert route.using_backend is True
+            assert len(be.calls) == wave_count
+
+
+def test_waiter_never_waits_for_more_than_two_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _large_body(4 * 1024 * 1024)
+    check_started = {i: threading.Event() for i in (1, 2, 3)}
+    release_check = {i: threading.Event() for i in (1, 2, 3)}
+    entered_at: dict[int, threading.Event] = {
+        3: threading.Event(),
+        5: threading.Event(),
+    }
+    entered_count = 0
+    enter_lock = threading.Lock()
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        if idx in check_started:
+            check_started[idx].set()
+            release_check[idx].wait(timeout=10.0)
+        _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            orig_check = route._is_gateway_key_refused
+
+            def tracked_check(*, skip_if_moved: bool = False) -> bool:
+                nonlocal entered_count
+                with enter_lock:
+                    entered_count += 1
+                    if entered_count in entered_at:
+                        entered_at[entered_count].set()
+                return orig_check(skip_if_moved=skip_if_moved)
+
+            monkeypatch.setattr(route, "_is_gateway_key_refused", tracked_check)
+
+            outcomes: dict[str, int] = {}
+            out_lock = threading.Lock()
+
+            def run_named(name: str) -> None:
+                s, _, _, _ = _request(
+                    route.base_url, token=route.local_token, body=payload, timeout=15.0
+                )
+                with out_lock:
+                    outcomes[name] = s
+
+            t1 = threading.Thread(target=run_named, args=("call1",))
+            ta = threading.Thread(target=run_named, args=("waiter_a",))
+            tb = threading.Thread(target=run_named, args=("waiter_b",))
+            t3 = threading.Thread(target=run_named, args=("call3",))
+            t4 = threading.Thread(target=run_named, args=("call4",))
+            try:
+                t1.start()
+                assert check_started[1].wait(timeout=5.0)
+
+                # Waiters A and B both fail while check 1 is held open (noted = 1).
+                ta.start()
+                tb.start()
+                assert entered_at[3].wait(timeout=10.0)
+                time.sleep(0.05)
+
+                release_check[1].set()
+                assert check_started[2].wait(timeout=5.0)
+
+                # Calls 3 and 4 fail while check 2 is held open (noted = 2).
+                t3.start()
+                t4.start()
+                assert entered_at[5].wait(timeout=10.0)
+                time.sleep(0.05)
+
+                release_check[2].set()
+                assert check_started[3].wait(timeout=5.0)
+
+                # Waiters A and B must both finish when check 2 ends, while check 3 is still held.
+                ta.join(timeout=3.0)
+                tb.join(timeout=3.0)
+                assert not ta.is_alive()
+                assert not tb.is_alive()
+                assert not release_check[3].is_set()
+                assert outcomes["waiter_a"] == 502
+                assert outcomes["waiter_b"] == 502
+            finally:
+                for ev in release_check.values():
+                    ev.set()
+
+            t1.join(timeout=5.0)
+            t3.join(timeout=5.0)
+            t4.join(timeout=5.0)
+            assert gw.models_check_count == 3
+            assert len(be.calls) == 0
+
+
+def test_using_backend_and_close_return_promptly_while_check_is_held_open() -> None:
+    payload = _large_body(4 * 1024 * 1024)
+    check_started = threading.Event()
+    release_check = threading.Event()
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        check_started.set()
+        release_check.wait(timeout=5.0)
+        _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        route = ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN)
+        t = threading.Thread(
+            target=lambda: _request(
+                route.base_url, token=route.local_token, body=payload, timeout=15.0
+            ),
+            daemon=True,
+        )
+        try:
+            t.start()
+            assert check_started.wait(timeout=5.0)
+
+            t0 = time.monotonic()
+            assert route.using_backend is False
+            assert time.monotonic() - t0 < 0.5
+
+            t1 = time.monotonic()
+            route.close()
+            assert time.monotonic() - t1 < 1.0
+        finally:
+            release_check.set()
+            route.close()
+            t.join(timeout=5.0)
+
+
+def test_mixed_sizes_in_flight_large_call_checks_key_after_small_401_moves_reading() -> (
+    None
+):
+    large_payload = _large_body()
+    expected_sha = hashlib.sha256(large_payload).hexdigest()
+    large_started = threading.Event()
+    release_large = threading.Event()
+
+    def on_request(
+        conn: socket.socket,
+        raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        cl = int(head.headers.get("content-length") or 0)
+        if cl >= len(large_payload):
+            large_started.set()
+            release_large.wait(timeout=10.0)
+            _rst_drop(raw)
+            return
+        _read_remaining_body(conn, head)
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(
+            _sha_backend_reply,
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            large_res: list[tuple[int, bytes]] = []
+
+            def run_large() -> None:
+                s, _, body, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=large_payload,
+                    timeout=15.0,
+                )
+                large_res.append((s, body))
+
+            t_large = threading.Thread(target=run_large)
+            try:
+                t_large.start()
+                assert large_started.wait(timeout=5.0)
+
+                # Small call gets a readable 401 and moves the reading without setting the check flag.
+                s_small, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"small":true}',
+                    timeout=10.0,
+                )
+                assert s_small == 200
+                assert route.using_backend is True
+                assert gw.models_check_count == 0
+            finally:
+                release_large.set()
+
+            t_large.join(timeout=15.0)
+            assert len(large_res) == 1
+            assert large_res[0][0] == 200
+            assert json.loads(large_res[0][1]) == {
+                "len": len(large_payload),
+                "sha256": expected_sha,
+            }
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 2
+
+
+def test_in_flight_send_failed_after_flag_and_move_uses_backend_without_rechecking() -> (
+    None
+):
+    payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    held_started = threading.Event()
+    release_held = threading.Event()
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        if idx == 1:
+            held_started.set()
+            release_held.wait(timeout=10.0)
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(
+            _sha_backend_reply,
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            held_res: list[tuple[int, bytes]] = []
+
+            def run_held() -> None:
+                s, _, body, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=15.0,
+                )
+                held_res.append((s, body))
+
+            t_held = threading.Thread(target=run_held)
+            try:
+                # Hold call 1 in flight on gateway before call 2 sets the flag and moves the reading.
+                t_held.start()
+                assert held_started.wait(timeout=5.0)
+
+                s2, _, body2, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=15.0,
+                )
+                assert s2 == 200
+                assert json.loads(body2) == {
+                    "len": len(payload),
+                    "sha256": expected_sha,
+                }
+                assert route.using_backend is True
+                assert gw.models_check_count == 1
+            finally:
+                release_held.set()
+
+            t_held.join(timeout=15.0)
+            assert len(held_res) == 1
+            assert held_res[0][0] == 200
+            assert json.loads(held_res[0][1]) == {
+                "len": len(payload),
+                "sha256": expected_sha,
+            }
+            assert gw.models_check_count == 1
+            assert len(be.calls) == 2
+
+
+def test_key_check_exception_counts_as_not_refused_without_wedging_later_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    probe_calls = 0
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    with (
+        _RawGatewayStub(on_request=on_request, rcvbuf=32768) as gw,
+        StubServer(
+            _sha_backend_reply,
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+
+            def flaky_probe() -> bool:
+                nonlocal probe_calls
+                probe_calls += 1
+                if probe_calls == 1:
+                    raise RuntimeError("unexpected check failure")
+                return True
+
+            monkeypatch.setattr(route, "_probe_gateway_key", flaky_probe)
+
+            s1, _, _, _ = _request(
+                route.base_url, token=route.local_token, body=payload, timeout=15.0
+            )
+            assert s1 == 502
+            assert route.using_backend is False
+            assert len(be.calls) == 0
+
+            s2, _, data2, _ = _request(
+                route.base_url, token=route.local_token, body=payload, timeout=15.0
+            )
+            assert s2 == 200
+            assert json.loads(data2) == {"len": len(payload), "sha256": expected_sha}
+            assert probe_calls == 2
+            assert route.using_backend is True
+            assert len(be.calls) == 1
+
+
 @pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
-def test_large_body_early_refusal_on_backend_returns_backend_status(
+@pytest.mark.parametrize("key_refused", [True, False], ids=["key_refused", "key_good"])
+def test_stalled_peer_gives_up_at_send_timeout_then_checks_key(
     use_tls: bool,
+    key_refused: bool,
     tmp_path: Path,
 ) -> None:
     server_ctx, client_ctx = (
         _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
     )
     payload = _large_body()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    release = threading.Event()
+    models_checked = 0
+    check_lock = threading.Lock()
+
+    def on_raw(conn: socket.socket, _raw: socket.socket, conn_idx: int) -> None:
+        nonlocal models_checked
+        if conn_idx == 1:
+            # Accept and never read or close.
+            release.wait(timeout=10.0)
+            return
+        head = _read_http_head(conn)
+        if head is not None and head.method == "GET" and head.path == "/v1/models":
+            with check_lock:
+                models_checked += 1
+            if key_refused:
+                _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+            else:
+                _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
 
     with (
-        _EarlyActionServer(
-            mode="reply",
-            status=401,
-            reason="Unauthorized",
-            body=b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
-            close_delay=0.1,
+        _RawGatewayStub(
+            on_raw_connection=on_raw,
             ssl_context=server_ctx,
+            rcvbuf=32768,
         ) as gw,
-        _EarlyActionServer(
-            mode="reply",
-            status=403,
-            reason="Forbidden",
-            body=b'{"error":{"code":"permission_denied","message":"backend denied"}}',
-            close_delay=0.1,
+        StubServer(
+            _sha_backend_reply,
             base_path="/simulate/api/agent-reading-model",
             ssl_context=server_ctx,
         ) as be,
@@ -2654,19 +3975,202 @@ def test_large_body_early_refusal_on_backend_returns_backend_status(
             GATEWAY_KEY,
             be.url,
             BACKEND_TOKEN,
+            connect_timeout=2.0,
+            send_timeout=0.3,
+            read_timeout=5.0,
             ssl_context=client_ctx,
         ) as route:
-            status, _, data, _ = _request(
-                route.base_url,
-                token=route.local_token,
-                body=payload,
-                timeout=15.0,
-            )
-            assert status == 403
-            assert json.loads(data)["error"]["message"] == "backend denied"
-            assert route.using_backend is True
-            assert gw.call_count == 1
-            assert be.call_count == 1
+            try:
+                started = time.monotonic()
+                status, _, data, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=15.0,
+                )
+                elapsed = time.monotonic() - started
+                assert elapsed < 4.0
+                assert models_checked == 1
+                if key_refused:
+                    assert status == 200
+                    assert json.loads(data) == {
+                        "len": len(payload),
+                        "sha256": expected_sha,
+                    }
+                    assert route.using_backend is True
+                    assert len(be.calls) == 1
+                else:
+                    assert status == 504
+                    assert json.loads(data)["error"]["code"] == "upstream_timeout"
+                    assert route.using_backend is False
+                    assert len(be.calls) == 0
+            finally:
+                release.set()
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+def test_stalled_backend_peer_returns_504_at_send_timeout_without_key_check(
+    use_tls: bool,
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = (
+        _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
+    payload = _large_body()
+    release = threading.Event()
+
+    def stalled_backend(
+        _conn: socket.socket, _raw: socket.socket, _conn_idx: int
+    ) -> None:
+        release.wait(timeout=10.0)
+
+    with (
+        StubServer(
+            lambda _h, _c, _i: _error_response(401, "invalid_api_key"),
+            ssl_context=server_ctx,
+        ) as gw,
+        _RawGatewayStub(
+            on_raw_connection=stalled_backend,
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+            rcvbuf=32768,
+        ) as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=2.0,
+            send_timeout=0.3,
+            read_timeout=5.0,
+            ssl_context=client_ctx,
+        ) as route:
+            try:
+                started = time.monotonic()
+                status, _, data, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=15.0,
+                )
+                elapsed = time.monotonic() - started
+                assert elapsed < 4.0
+                assert status == 504
+                parsed = json.loads(data)
+                assert parsed["error"]["code"] == "upstream_timeout"
+                assert "backend timed out" in parsed["error"]["message"]
+                assert [c.path for c in gw.calls] == ["/v1/messages"]
+            finally:
+                release.set()
+
+
+def test_large_body_stalled_upload_times_out_with_504_without_calling_backend() -> None:
+    payload = _large_body()
+    release = threading.Event()
+
+    def on_raw(conn: socket.socket, _raw: socket.socket, conn_idx: int) -> None:
+        if conn_idx == 1:
+            release.wait(timeout=10.0)
+            return
+        head = _read_http_head(conn)
+        if head is not None and head.method == "GET" and head.path == "/v1/models":
+            _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    with (
+        _RawGatewayStub(on_raw_connection=on_raw, rcvbuf=32768) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        # Default send_timeout is 60s, but read_timeout=0.2s clamps the send timeout to 0.2s.
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=1.0,
+            read_timeout=0.2,
+        ) as route:
+            try:
+                started = time.monotonic()
+                status, _, data, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=10.0,
+                )
+                elapsed = time.monotonic() - started
+                assert elapsed < 3.0
+                assert status == 504
+                assert json.loads(data)["error"]["code"] == "upstream_timeout"
+                assert route.using_backend is False
+                assert len(be.calls) == 0
+            finally:
+                release.set()
+
+
+def test_key_check_200_with_huge_body_returns_promptly_without_reading_body() -> None:
+    payload = _large_body()
+    release = threading.Event()
+    body_sent_bytes = 0
+
+    def on_request(
+        _conn: socket.socket,
+        raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _rst_drop(raw)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        nonlocal body_sent_bytes
+        # Advertise 50 MiB and stall before sending the body; check must close after headers.
+        conn.sendall(
+            (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 52428800\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+        )
+        release.wait(timeout=5.0)
+        body_sent_bytes = 0
+
+    with (
+        _RawGatewayStub(
+            on_request=on_request,
+            on_models=on_models,
+            rcvbuf=32768,
+        ) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            key_check_read_timeout=5.0,
+        ) as route:
+            try:
+                started = time.monotonic()
+                status, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=payload,
+                    timeout=15.0,
+                )
+                elapsed = time.monotonic() - started
+                assert status == 502
+                assert elapsed < 2.0
+                assert gw.models_check_count == 1
+                assert len(be.calls) == 0
+                assert body_sent_bytes == 0
+            finally:
+                release.set()
 
 
 def test_large_body_healthy_200_over_tls_completes_under_backpressure(
@@ -2675,91 +4179,41 @@ def test_large_body_healthy_200_over_tls_completes_under_backpressure(
     server_ctx, client_ctx = _self_signed_tls_contexts(tmp_path)
     payload = _large_body()
     expected_sha = hashlib.sha256(payload).hexdigest()
+    received: dict[str, Any] = {}
 
-    class SlowBodyServer:
-        """TLS server that reads the full 5 MB body slowly in small chunks before replying 200."""
-
-        def __init__(self) -> None:
-            self.received_len = 0
-            self.received_sha = ""
-            self._closed = threading.Event()
-            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._sock.bind(("127.0.0.1", 0))
-            self._sock.listen(4)
-            self._sock.settimeout(0.05)
-            self._thread = threading.Thread(target=self._serve, daemon=True)
-            self._thread.start()
-
-        @property
-        def url(self) -> str:
-            return f"https://127.0.0.1:{self._sock.getsockname()[1]}"
-
-        def _serve(self) -> None:
-            while not self._closed.is_set():
-                try:
-                    raw, _ = self._sock.accept()
-                except TimeoutError:
-                    continue
-                except OSError:
-                    break
-                conn = server_ctx.wrap_socket(raw, server_side=True)
-                try:
-                    conn.settimeout(10.0)
-                    buf = b""
-                    while b"\r\n\r\n" not in buf:
-                        part = conn.recv(4096)
-                        if not part:
-                            return
-                        buf += part
-                    head, _, rest = buf.partition(b"\r\n\r\n")
-                    content_length = 0
-                    for line in head.decode("ascii").split("\r\n")[1:]:
-                        if line.lower().startswith("content-length:"):
-                            content_length = int(line.split(":", 1)[1].strip())
-                    hasher = hashlib.sha256()
-                    hasher.update(rest)
-                    read_total = len(rest)
-                    chunks = 0
-                    while read_total < content_length:
-                        piece = conn.recv(min(16384, content_length - read_total))
-                        if not piece:
-                            break
-                        hasher.update(piece)
-                        read_total += len(piece)
-                        chunks += 1
-                        if chunks % 16 == 0:
-                            time.sleep(0.005)
-                    self.received_len = read_total
-                    self.received_sha = hasher.hexdigest()
-                    body = json.dumps(
-                        {"len": read_total, "sha256": self.received_sha}
-                    ).encode("utf-8")
-                    conn.sendall(
-                        (
-                            "HTTP/1.1 200 OK\r\n"
-                            "Content-Type: application/json\r\n"
-                            f"Content-Length: {len(body)}\r\n"
-                            "Connection: close\r\n\r\n"
-                        ).encode("ascii")
-                        + body
-                    )
-                finally:
-                    conn.close()
-
-        def close(self) -> None:
-            self._closed.set()
-            self._sock.close()
-            self._thread.join(timeout=2.0)
-
-        def __enter__(self) -> SlowBodyServer:
-            return self
-
-        def __exit__(self, *_exc: object) -> None:
-            self.close()
+    def slow_reader(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        assert head.headers.get("content-length") == str(len(payload))
+        assert "transfer-encoding" not in head.headers
+        content_length = int(head.headers["content-length"])
+        hasher = hashlib.sha256()
+        hasher.update(head.rest)
+        read_total = len(head.rest)
+        chunks = 0
+        while read_total < content_length:
+            piece = conn.recv(min(16384, content_length - read_total))
+            if not piece:
+                break
+            hasher.update(piece)
+            read_total += len(piece)
+            chunks += 1
+            if chunks % 16 == 0:
+                time.sleep(0.005)
+        received["len"] = read_total
+        received["sha256"] = hasher.hexdigest()
+        _write_raw_response(
+            conn,
+            200,
+            "OK",
+            json.dumps(received).encode("utf-8"),
+        )
 
     with (
-        SlowBodyServer() as gw,
+        _RawGatewayStub(on_request=slow_reader, ssl_context=server_ctx) as gw,
         StubServer(base_path="/simulate/api/agent-reading-model") as be,
     ):
         with ModelRoute(
@@ -2777,142 +4231,492 @@ def test_large_body_healthy_200_over_tls_completes_under_backpressure(
             )
             assert status == 200
             assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
-            assert gw.received_len == len(payload)
-            assert gw.received_sha == expected_sha
+            assert received == {"len": len(payload), "sha256": expected_sha}
             assert route.using_backend is False
             assert len(be.calls) == 0
 
 
-def test_large_body_stalled_upload_times_out_with_504_without_calling_backend() -> None:
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain_http", "tls"])
+def test_unasked_100_continue_during_large_upload_completes_with_200(
+    use_tls: bool,
+    tmp_path: Path,
+) -> None:
+    server_ctx, client_ctx = (
+        _self_signed_tls_contexts(tmp_path) if use_tls else (None, None)
+    )
     payload = _large_body()
-    release = threading.Event()
+    expected_sha = hashlib.sha256(payload).hexdigest()
 
-    class StalledReaderServer:
-        def __init__(self) -> None:
-            self._closed = threading.Event()
-            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._sock.bind(("127.0.0.1", 0))
-            self._sock.listen(4)
-            self._sock.settimeout(0.05)
-            self._thread = threading.Thread(target=self._serve, daemon=True)
-            self._thread.start()
-
-        @property
-        def url(self) -> str:
-            return f"http://127.0.0.1:{self._sock.getsockname()[1]}"
-
-        def _serve(self) -> None:
-            while not self._closed.is_set():
-                try:
-                    conn, _ = self._sock.accept()
-                except TimeoutError:
-                    continue
-                except OSError:
-                    break
-                try:
-                    conn.settimeout(5.0)
-                    buf = b""
-                    while b"\r\n\r\n" not in buf and len(buf) < 65536:
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
-                        buf += chunk
-                    release.wait(timeout=5.0)
-                except OSError:
-                    pass
-                finally:
-                    conn.close()
-
-        def close(self) -> None:
-            release.set()
-            self._closed.set()
-            self._sock.close()
-            self._thread.join(timeout=2.0)
-
-        def __enter__(self) -> StalledReaderServer:
-            return self
-
-        def __exit__(self, *_exc: object) -> None:
-            self.close()
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        assert "expect" not in head.headers
+        assert head.headers.get("content-length") == str(len(payload))
+        conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+        body = _read_remaining_body(conn, head)
+        _write_raw_response(
+            conn,
+            200,
+            "OK",
+            json.dumps(
+                {"len": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+            ).encode("utf-8"),
+        )
 
     with (
-        StalledReaderServer() as gw,
-        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+        _RawGatewayStub(on_request=on_request, ssl_context=server_ctx) as gw,
+        StubServer(
+            base_path="/simulate/api/agent-reading-model",
+            ssl_context=server_ctx,
+        ) as be,
     ):
         with ModelRoute(
             gw.url,
             GATEWAY_KEY,
             be.url,
             BACKEND_TOKEN,
-            connect_timeout=1.0,
-            read_timeout=0.2,
+            ssl_context=client_ctx,
         ) as route:
             status, _, data, _ = _request(
                 route.base_url,
                 token=route.local_token,
                 body=payload,
-                timeout=10.0,
-            )
-            assert status == 504
-            assert json.loads(data)["error"]["code"] == "upstream_timeout"
-            assert route.using_backend is False
-            assert len(be.calls) == 0
-
-
-def test_send_error_recovers_already_buffered_early_401(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = _large_body(128 * 1024)
-    expected_sha = hashlib.sha256(payload).hexdigest()
-
-    def be_reply(
-        _handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
-    ) -> StubResponse:
-        return StubResponse(
-            status=200,
-            body=json.dumps(
-                {
-                    "len": len(call.body),
-                    "sha256": hashlib.sha256(call.body).hexdigest(),
-                }
-            ).encode("utf-8"),
-        )
-
-    orig_send_body = ModelRoute._send_body
-
-    def broken_pipe_on_gateway(
-        self: ModelRoute, sock: socket.socket, body: bytes
-    ) -> bytes:
-        # Force the send-exception recovery path on the gateway once its 401 is sent.
-        if sock.getpeername()[1] == gw.port:
-            assert gw.replied.wait(timeout=5.0)
-            raise BrokenPipeError("simulated broken pipe after early 401")
-        return orig_send_body(self, sock, body)
-
-    with (
-        _EarlyActionServer(
-            mode="reply",
-            status=401,
-            reason="Unauthorized",
-            body=b'{"error":{"code":"invalid_api_key","message":"revoked"}}',
-            close_delay=0.2,
-        ) as gw,
-        StubServer(be_reply, base_path="/simulate/api/agent-reading-model") as be,
-    ):
-        monkeypatch.setattr(ModelRoute, "_send_body", broken_pipe_on_gateway)
-        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
-            status, _, data, _ = _request(
-                route.base_url,
-                token=route.local_token,
-                body=payload,
-                timeout=10.0,
+                timeout=20.0,
             )
             assert status == 200
             assert json.loads(data) == {"len": len(payload), "sha256": expected_sha}
+            assert route.using_backend is False
+            assert gw.models_check_count == 0
+            assert len(be.calls) == 0
+
+
+def test_no_key_check_after_reading_has_moved_or_on_backend_failure() -> None:
+    payload = _large_body()
+
+    def be_on_request(
+        conn: socket.socket,
+        raw: socket.socket,
+        head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        if idx == 1:
+            _read_remaining_body(conn, head)
+            _write_raw_response(conn, 200, "OK", b'{"moved":true}')
+            return
+        _rst_drop(raw)
+
+    with (
+        StubServer(lambda _h, _c, _i: _error_response(401, "invalid_api_key")) as gw,
+        _RawGatewayStub(
+            on_request=be_on_request,
+            base_path="/simulate/api/agent-reading-model",
+            rcvbuf=32768,
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            # First call moves the reading to backend.
+            s1, _, _, _ = _request(
+                route.base_url, token=route.local_token, body=b'{"init":1}'
+            )
+            assert s1 == 200
             assert route.using_backend is True
-            assert gw.call_count == 1
+            assert [c.path for c in gw.calls] == ["/v1/messages"]
+
+            # Second call fails mid-send on backend: 502 and no /v1/models check on gateway.
+            s2, _, data2, _ = _request(
+                route.base_url, token=route.local_token, body=payload, timeout=15.0
+            )
+            assert s2 == 502
+            assert json.loads(data2)["error"]["code"] == "upstream_error"
+            assert [c.path for c in gw.calls] == ["/v1/messages"]
+
+    # Also verify a backend failure before the reading has moved triggers no key check.
+    with (
+        StubServer(lambda _h, _c, _i: _error_response(401, "invalid_api_key")) as gw2,
+        _RawGatewayStub(
+            on_request=lambda _c, raw, _h, _i: _rst_drop(raw),
+            base_path="/simulate/api/agent-reading-model",
+            rcvbuf=32768,
+        ) as be2,
+    ):
+        with ModelRoute(gw2.url, GATEWAY_KEY, be2.url, BACKEND_TOKEN) as route2:
+            s3, _, data3, _ = _request(
+                route2.base_url, token=route2.local_token, body=payload, timeout=15.0
+            )
+            assert s3 == 502
+            assert json.loads(data3)["error"]["code"] == "upstream_error"
+            assert route2.using_backend is False
+            assert [c.path for c in gw2.calls] == ["/v1/messages"]
+
+
+def test_lost_reply_after_reading_has_moved_starts_no_key_check() -> None:
+    call1_sent = threading.Event()
+    release_call1 = threading.Event()
+
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+        if idx == 1:
+            call1_sent.set()
+            release_call1.wait(timeout=10.0)
+            # Close without sending any reply so call 1 hits Reply lost after call 2 moved the reading.
+            return
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(
+            lambda _h, _c, _i: StubResponse(status=200, body=b'{"route":"be"}'),
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            res1: list[int] = []
+
+            def run_call1() -> None:
+                s, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"call":1}',
+                    timeout=10.0,
+                )
+                res1.append(s)
+
+            t1 = threading.Thread(target=run_call1)
+            try:
+                t1.start()
+                assert call1_sent.wait(timeout=5.0)
+
+                s2, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"call":2}',
+                    timeout=10.0,
+                )
+                assert s2 == 200
+                assert route.using_backend is True
+                assert gw.models_check_count == 0
+            finally:
+                release_call1.set()
+
+            t1.join(timeout=10.0)
+            assert res1 == [502]
+            assert gw.models_check_count == 0
             assert len(be.calls) == 1
+
+
+@pytest.mark.parametrize("target_side", ["gateway", "backend"])
+def test_reply_slower_than_connect_and_send_timeouts_still_arrives(
+    target_side: str,
+) -> None:
+    def slow_reply(_h, call: RecordedCall, _idx: int) -> StubResponse:
+        if call.path.endswith("/prime"):
+            return StubResponse(status=200, body=b'{"primed":true}')
+        # Exceed both connect_timeout (0.2 s) and send_timeout (0.25 s).
+        time.sleep(0.6)
+        return StubResponse(status=200, body=b'{"slow":"ok"}')
+
+    def gw_reply(handler, call: RecordedCall, idx: int) -> StubResponse:
+        if target_side == "backend":
+            return _error_response(401, "invalid_api_key")
+        return slow_reply(handler, call, idx)
+
+    with (
+        StubServer(gw_reply) as gw,
+        StubServer(slow_reply, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=0.2,
+            send_timeout=0.25,
+            read_timeout=5.0,
+        ) as route:
+            if target_side == "backend":
+                s0, _, _, _ = _request(
+                    route.base_url, path="/v1/prime", token=route.local_token
+                )
+                assert s0 == 200
+                assert route.using_backend is True
+
+            status, _, data, _ = _request(
+                route.base_url,
+                token=route.local_token,
+                body=b'{"payload":"non-empty"}',
+                timeout=10.0,
+            )
+            assert status == 200
+            assert data == b'{"slow":"ok"}'
+
+
+def test_tls_stub_closes_raw_socket_when_handshake_fails(tmp_path: Path) -> None:
+    server_ctx, _ = _self_signed_tls_contexts(tmp_path)
+    with _RawGatewayStub(ssl_context=server_ctx) as tls_stub:
+        with socket.create_connection(
+            ("127.0.0.1", tls_stub.port), timeout=5.0
+        ) as sock:
+            # Send plain HTTP bytes to a TLS listener to force a handshake failure.
+            sock.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            try:
+                sock.recv(1024)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and tls_stub.closed_raw_sockets < 1:
+            time.sleep(0.01)
+        assert tls_stub.handshake_failures == 1
+        assert tls_stub.closed_raw_sockets == 1
+
+
+@pytest.mark.parametrize(
+    ("cut_mode", "key_refused", "backend_status", "expected_status", "expected_moved"),
+    [
+        ("eof", True, 200, 200, True),
+        ("eof", True, 401, 401, False),
+        ("eof", False, 200, 502, False),
+        ("timeout", True, 200, 200, True),
+        ("timeout", False, 200, 504, False),
+    ],
+    ids=[
+        "eof_refused_be_ok",
+        "eof_refused_be_401",
+        "eof_good_key_502",
+        "timeout_refused_be_ok",
+        "timeout_good_key_504",
+    ],
+)
+def test_gateway_401_with_truncated_body_checks_key_and_routes_per_result(
+    cut_mode: str,
+    key_refused: bool,
+    backend_status: int,
+    expected_status: int,
+    expected_moved: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    gw_socks: list[socket.socket] = []
+    gw_answers: list[http.client.HTTPResponse] = []
+    closed_before_check: list[tuple[bool, bool]] = []
+    orig_connect = http.client.HTTPConnection.connect
+    orig_getresponse = http.client.HTTPConnection.getresponse
+
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+        _write_raw_response(
+            conn,
+            401,
+            "Unauthorized",
+            b'{"error":{"code":"invalid_',
+            content_length=200,
+        )
+        if cut_mode == "timeout":
+            release.wait(timeout=5.0)
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        if key_refused:
+            _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+        else:
+            _write_raw_response(conn, 200, "OK", b'{"object":"list","data":[]}')
+
+    def be_reply(_h, _c, _idx: int) -> StubResponse:
+        if backend_status == 401:
+            return _error_response(401, "invalid_api_key", "be-401")
+        return StubResponse(status=200, body=b'{"route":"be"}')
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(be_reply, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+
+        def tracked_connect(self):
+            if self.port == gw.port and gw_socks:
+                closed_before_check.append(
+                    (
+                        all(s.fileno() == -1 for s in gw_socks),
+                        all(a.isclosed() for a in gw_answers),
+                    )
+                )
+            res = orig_connect(self)
+            if self.port == gw.port and self.sock is not None:
+                gw_socks.append(self.sock)
+            return res
+
+        def tracked_getresponse(self, *args, **kwargs):
+            resp = orig_getresponse(self, *args, **kwargs)
+            if self.port == gw.port:
+                gw_answers.append(resp)
+            return resp
+
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", tracked_connect)
+        monkeypatch.setattr(
+            http.client.HTTPConnection, "getresponse", tracked_getresponse
+        )
+
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            read_timeout=0.25 if cut_mode == "timeout" else READ_TIMEOUT_SECONDS,
+        ) as route:
+            try:
+                status, headers, data, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"prompt":"hello"}',
+                )
+                assert status == expected_status
+                assert route.using_backend is expected_moved
+                assert gw.models_check_count == 1
+                assert closed_before_check == [(True, True)]
+                if key_refused:
+                    assert len(be.calls) == 1
+                    assert be.calls[0].body == b'{"prompt":"hello"}'
+                    if backend_status == 401:
+                        assert headers.get("x-should-retry") == "false"
+                else:
+                    assert len(be.calls) == 0
+                    expected_code = (
+                        "upstream_timeout"
+                        if cut_mode == "timeout"
+                        else "upstream_error"
+                    )
+                    assert json.loads(data)["error"]["code"] == expected_code
+            finally:
+                release.set()
+
+
+def test_gateway_403_with_truncated_body_does_not_check_key_or_call_backend() -> None:
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+        _write_raw_response(
+            conn,
+            403,
+            "Forbidden",
+            b'{"error":{"code":"model_',
+            content_length=200,
+        )
+
+    def on_models(
+        conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _write_raw_response(conn, 401, "Unauthorized", _GATEWAY_OPENAI_401_BODY)
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            with pytest.raises((http.client.HTTPException, OSError)):
+                _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"prompt":"hello"}',
+                )
+            assert gw.models_check_count == 0
+            assert len(be.calls) == 0
+            assert route.using_backend is False
+
+
+@pytest.mark.parametrize(
+    "param_name",
+    [
+        "connect_timeout",
+        "send_timeout",
+        "read_timeout",
+        "key_check_connect_timeout",
+        "key_check_read_timeout",
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_value",
+    [0.0, -1.0, float("inf"), float("-inf"), float("nan"), True],
+)
+def test_constructor_rejects_non_finite_or_non_positive_timeouts(
+    param_name: str,
+    bad_value: Any,
+) -> None:
+    with pytest.raises(ValueError):
+        ModelRoute(
+            "https://gw.test",
+            GATEWAY_KEY,
+            "https://be.test",
+            BACKEND_TOKEN,
+            **{param_name: bad_value},
+        )
+
+
+def test_thread_creation_error_closes_bound_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound_ports: list[int] = []
+    closed_ports: list[int] = []
+    orig_bind = _RouteHTTPServer.server_bind
+    orig_close = _RouteHTTPServer.server_close
+
+    def spy_bind(self):
+        orig_bind(self)
+        bound_ports.append(int(self.server_address[1]))
+
+    def spy_close(self):
+        closed_ports.append(int(self.server_address[1]))
+        orig_close(self)
+
+    def fail_thread(*_args, **_kwargs):
+        raise RuntimeError("thread allocation failed")
+
+    monkeypatch.setattr(_RouteHTTPServer, "server_bind", spy_bind)
+    monkeypatch.setattr(_RouteHTTPServer, "server_close", spy_close)
+    monkeypatch.setattr(threading, "Thread", fail_thread)
+
+    with pytest.raises(RuntimeError, match="thread allocation failed"):
+        ModelRoute(
+            "https://gateway.example.test",
+            GATEWAY_KEY,
+            "https://backend.example.test/simulate/api/agent-reading-model",
+            BACKEND_TOKEN,
+        )
+
+    assert len(bound_ports) == 1
+    assert closed_ports == bound_ports
+    with pytest.raises(OSError):
+        with socket.create_connection(("127.0.0.1", bound_ports[0]), timeout=1.0):
+            pass
 
 
 def test_thread_start_runtime_error_closes_bound_server(
