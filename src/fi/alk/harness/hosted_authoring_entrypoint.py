@@ -321,12 +321,19 @@ def start_model_route(gateway_values: Mapping[str, str]) -> ModelRoute | None:
     backend_url, backend_key = _resolve_backend_route(gateway_values)
     if not backend_url or not backend_key:
         return None
-    route = ModelRoute(
-        gateway_base_url=direct_url,
-        gateway_api_key=direct_key,
-        backend_base_url=backend_url,
-        backend_api_key=backend_key,
-    )
+    try:
+        route = ModelRoute(
+            gateway_base_url=direct_url,
+            gateway_api_key=direct_key,
+            backend_base_url=backend_url,
+            backend_api_key=backend_key,
+        )
+    except (ValueError, OSError) as exc:
+        logger.warning(
+            "could not start direct model route (%s); continuing on backend route",
+            type(exc).__name__,
+        )
+        return None
     os.environ["ALK_CLAUDE_GATEWAY_URL"] = route.base_url
     os.environ["ALK_CLAUDE_GATEWAY_API_KEY"] = route.local_token
     os.environ["AGENTCC_BASE_URL"] = route.base_url
@@ -346,8 +353,9 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
     all_values, gateway_values = configure_authoring_credentials()
-    model_route = start_model_route(gateway_values)
+    model_route: ModelRoute | None = None
     try:
+        model_route = start_model_route(gateway_values)
         # This process holds the platform's generation credentials, and authoring loads the customer's
         # .env into it: only through the same allowlist as the sandbox controller.
         mark_controller_process()

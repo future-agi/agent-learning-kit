@@ -1420,12 +1420,22 @@ class _RoutedReadingStub(_DelegatingStub):
     refuse_gateway_after_streamed: int | None = None
     refuse_readers_barrier: threading.Barrier | None = None
     refuse_backend_401 = False
-    cut_gateway_reply = False
+    cut_gateway_replies = 0
+    gw_streamed_cut = 0
 
-    def _json(self, body: dict, *, status: int = 200) -> None:
+    def _json(
+        self,
+        body: dict,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         encoded = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("content-type", "application/json")
+        if headers:
+            for key, value in headers.items():
+                self.send_header(key, value)
         self.send_header("content-length", str(len(encoded)))
         self.send_header("connection", "close")
         self.end_headers()
@@ -1502,42 +1512,59 @@ class _RoutedReadingStub(_DelegatingStub):
             )
             return
 
-        if side == "gateway" and _RoutedReadingStub.cut_gateway_reply:
-            record(who, True, 200)
-            self.send_response(200)
-            self.send_header("content-type", "text/event-stream")
-            self.send_header("transfer-encoding", "chunked")
-            self.send_header("connection", "close")
-            self.end_headers()
-            start_event = (
-                "event: message_start\n"
-                "data: "
-                + json.dumps(
-                    {
-                        "type": "message_start",
-                        "message": {
-                            "id": "msg_cut",
-                            "type": "message",
-                            "role": "assistant",
-                            "model": request.get("model") or M,
-                            "content": [],
-                            "stop_reason": None,
-                            "stop_sequence": None,
-                            "usage": {
-                                "input_tokens": 100,
-                                "output_tokens": 1,
-                                "cache_read_input_tokens": 0,
+        if side == "gateway" and _RoutedReadingStub.cut_gateway_replies > 0:
+            with _DelegatingStub.lock:
+                _RoutedReadingStub.gw_streamed_cut += 1
+                attempt = _RoutedReadingStub.gw_streamed_cut
+            if attempt <= _RoutedReadingStub.cut_gateway_replies:
+                record(who, True, 200)
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("transfer-encoding", "chunked")
+                self.send_header("connection", "close")
+                self.end_headers()
+                start_event = (
+                    "event: message_start\n"
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": "msg_cut",
+                                "type": "message",
+                                "role": "assistant",
+                                "model": request.get("model") or M,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {
+                                    "input_tokens": 100,
+                                    "output_tokens": 1,
+                                    "cache_read_input_tokens": 0,
+                                },
                             },
-                        },
-                    }
+                        }
+                    )
+                    + "\n\n"
+                ).encode("utf-8")
+                self.wfile.write(
+                    f"{len(start_event):x}\r\n".encode("ascii") + start_event + b"\r\n"
                 )
-                + "\n\n"
-            ).encode("utf-8")
-            self.wfile.write(
-                f"{len(start_event):x}\r\n".encode("ascii") + start_event + b"\r\n"
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            record(who, True, 500)
+            self._json(
+                {
+                    "error": {
+                        "type": "api_error",
+                        "code": "internal_error",
+                        "message": "gateway stream aborted",
+                    }
+                },
+                status=500,
+                headers={"x-should-retry": "false"},
             )
-            self.wfile.flush()
-            self.close_connection = True
             return
 
         if side == "gateway":
@@ -1618,7 +1645,7 @@ def _reset_routed_stub(
     refuse_gateway_after_streamed: int | None = None,
     refuse_readers_barrier: threading.Barrier | None = None,
     refuse_backend_401: bool = False,
-    cut_gateway_reply: bool = False,
+    cut_gateway_replies: int = 0,
 ) -> None:
     _DelegatingStub.served_by = []
     _DelegatingStub.seen = []
@@ -1633,10 +1660,11 @@ def _reset_routed_stub(
     _RoutedReadingStub.gateway_calls = []
     _RoutedReadingStub.backend_calls = []
     _RoutedReadingStub.gw_streamed_ok = 0
+    _RoutedReadingStub.gw_streamed_cut = 0
     _RoutedReadingStub.refuse_gateway_after_streamed = refuse_gateway_after_streamed
     _RoutedReadingStub.refuse_readers_barrier = refuse_readers_barrier
     _RoutedReadingStub.refuse_backend_401 = refuse_backend_401
-    _RoutedReadingStub.cut_gateway_reply = cut_gateway_reply
+    _RoutedReadingStub.cut_gateway_replies = cut_gateway_replies
 
 
 def _make_reading_fixture(root: Path) -> tuple[Path, Path, Path]:
@@ -1678,7 +1706,7 @@ def _read_through_model_route(
     refuse_gateway_after_streamed: int | None = None,
     refuse_readers_barrier: threading.Barrier | None = None,
     refuse_backend_401: bool = False,
-    cut_gateway_reply: bool = False,
+    cut_gateway_replies: int = 0,
     max_duration_seconds: int = 90,
 ):
     from fi.alk.harness import agent_reading, session as harness_session
@@ -1696,7 +1724,7 @@ def _read_through_model_route(
         refuse_gateway_after_streamed=refuse_gateway_after_streamed,
         refuse_readers_barrier=refuse_readers_barrier,
         refuse_backend_401=refuse_backend_401,
-        cut_gateway_reply=cut_gateway_reply,
+        cut_gateway_replies=cut_gateway_replies,
     )
     stub = ThreadingHTTPServer(("127.0.0.1", 0), _RoutedReadingStub)
     stub.daemon_threads = True
@@ -1932,20 +1960,23 @@ def test_the_cli_both_routes_refused_401_fails_as_non_retryable_model_error(
     assert [c["status"] for c in be_streamed] == [401]
 
 
-def test_the_cli_reply_cut_partway_fails_without_calling_backend(cli, tmp_path, monkeypatch):
+def test_the_cli_reply_cut_partway_fails_without_calling_backend(
+    cli, tmp_path, monkeypatch
+):
     code, output, gw_calls, be_calls = _read_through_model_route(
         tmp_path / "cut",
         monkeypatch,
         budget=20,
         main_plan=("glob", "answer"),
-        cut_gateway_reply=True,
-        max_duration_seconds=8,
+        cut_gateway_replies=2,
     )
 
     assert code != 0
-    assert (output / "failure.json").is_file()
+    failure = json.loads((output / "failure.json").read_text(encoding="utf-8"))
+    assert failure["code"] == "agent_reading_model_error"
     assert not (output / "agent.json").exists()
-    # The CLI treated the cut stream as a failure and retried rather than accepting a partial turn.
-    assert len([c for c in gw_calls if c["streamed"]]) >= 2
+    # The CLI treated both cut streams as failures, retried only the gateway, then stopped on the
+    # non-retryable 500 without ever calling the backend.
+    gw_streamed = [c for c in gw_calls if c["streamed"]]
+    assert [c["status"] for c in gw_streamed] == [200, 200, 500]
     assert be_calls == []
-

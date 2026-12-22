@@ -10,7 +10,7 @@ import secrets
 import ssl
 import threading
 import zlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -27,6 +27,8 @@ _STREAM_PIECE_BYTES = 65536
 _MAX_ERROR_BODY_BYTES = 1024 * 1024
 _MAX_CHUNK_LINE = 65537
 _HEX_SIZE = re.compile(rb"[0-9a-fA-F]+")
+_ASCII_DIGITS = re.compile(r"[0-9]+")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 _DROPPED_REQUEST_HEADERS = frozenset(
     {
@@ -110,17 +112,21 @@ def _parse_route_target(base_url: str, api_key: str, *, label: str) -> _RouteTar
 def _valid_request_path(path: str) -> bool:
     if not path.startswith("/") or path.startswith("//"):
         return False
-    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+    return not any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in path)
 
 
 def _raw_request_target(requestline: str, fallback: str) -> str:
-    # BaseHTTPRequestHandler.parse_request collapses leading `//` in self.path (gh-87389), so
-    # validate the wire request-target from self.requestline before trusting self.path.
-    parts = requestline.split()
-    return parts[1] if len(parts) >= 2 else fallback
+    # BaseHTTPRequestHandler.parse_request collapses leading `//` in self.path (gh-87389) and
+    # splits on Unicode whitespace, so extract the wire target using ASCII spaces only.
+    parts = requestline.split(" ")
+    if len(parts) == 3:
+        return parts[1]
+    return fallback if not requestline else ""
 
 
 def _has_valid_bearer(headers: Any, expected_token: str) -> bool:
+    if not hasattr(headers, "get_all"):
+        return False
     auth_values = headers.get_all("authorization") or []
     if len(auth_values) != 1:
         return False
@@ -131,6 +137,26 @@ def _has_valid_bearer(headers: Any, expected_token: str) -> bool:
         token.encode("utf-8", "surrogateescape"),
         expected_token.encode("utf-8"),
     )
+
+
+def _valid_header_name(name: str) -> bool:
+    return bool(_HEADER_NAME_RE.fullmatch(name))
+
+
+def _valid_header_value(value: str) -> bool:
+    return not any((ord(ch) < 0x20 and ch != "\t") or ord(ch) >= 0x7F for ch in value)
+
+
+def _validate_request_headers(headers: Any) -> None:
+    if hasattr(headers, "defects") and headers.defects:
+        raise _RequestBodyError("invalid_header", "malformed request headers")
+    if hasattr(headers, "get_payload") and headers.get_payload():
+        raise _RequestBodyError("invalid_header", "malformed request headers")
+    for key, value in headers.items():
+        if not _valid_header_name(key) or not _valid_header_value(value):
+            raise _RequestBodyError(
+                "invalid_header", "request header contains invalid characters"
+            )
 
 
 def _connection_header_tokens(headers: Any) -> frozenset[str]:
@@ -185,48 +211,67 @@ def _read_chunked_body(rfile: Any, *, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_request_body(
-    headers: Any, rfile: Any, *, max_bytes: int
-) -> tuple[bytes, bool]:
-    """Read the full request body up to ``max_bytes``. Returns ``(body, had_framing)``."""
-    transfer_encodings = [
-        token.strip().lower()
-        for header_value in (headers.get_all("transfer-encoding") or [])
-        for token in header_value.split(",")
-        if token.strip()
-    ]
-    if transfer_encodings:
+def _validate_request_framing(
+    headers: Any, *, max_bytes: int
+) -> tuple[str, int | None]:
+    raw_te = (
+        (headers.get_all("transfer-encoding") or [])
+        if hasattr(headers, "get_all")
+        else []
+    )
+    lengths = (
+        (headers.get_all("content-length") or []) if hasattr(headers, "get_all") else []
+    )
+    if raw_te:
+        if lengths:
+            raise _RequestBodyError(
+                "invalid_framing",
+                "transfer-encoding and content-length cannot both be set",
+            )
+        transfer_encodings = [
+            token.strip().lower()
+            for header_value in raw_te
+            for token in header_value.split(",")
+            if token.strip()
+        ]
         if transfer_encodings != ["chunked"]:
             raise _RequestBodyError(
                 "unsupported_transfer_encoding",
                 "only chunked transfer-encoding is supported",
             )
-        return _read_chunked_body(rfile, max_bytes=max_bytes), True
+        return "chunked", None
 
-    lengths = headers.get_all("content-length") or []
-    if len({value.strip() for value in lengths}) > 1:
-        raise _RequestBodyError(
-            "invalid_content_length", "conflicting content-length headers"
-        )
     if lengths:
-        try:
-            size = int(lengths[0].strip())
-        except ValueError as exc:
-            raise _RequestBodyError(
-                "invalid_content_length",
-                "content-length must be a non-negative integer",
-            ) from exc
-        if size < 0:
+        stripped = [value.strip() for value in lengths]
+        if not all(_ASCII_DIGITS.fullmatch(value) for value in stripped):
             raise _RequestBodyError(
                 "invalid_content_length",
                 "content-length must be a non-negative integer",
             )
+        if len(set(stripped)) > 1:
+            raise _RequestBodyError(
+                "invalid_content_length", "conflicting content-length headers"
+            )
+        size = int(stripped[0])
         if size > max_bytes:
             raise _RequestBodyError(
                 "payload_too_large",
                 f"request body exceeds {max_bytes} bytes",
                 status=413,
             )
+        return "length", size
+    return "none", None
+
+
+def _read_request_body(
+    headers: Any, rfile: Any, *, max_bytes: int
+) -> tuple[bytes, bool]:
+    """Read the full request body up to ``max_bytes``. Returns ``(body, had_framing)``."""
+    mode, size = _validate_request_framing(headers, max_bytes=max_bytes)
+    if mode == "chunked":
+        return _read_chunked_body(rfile, max_bytes=max_bytes), True
+    if mode == "length":
+        assert size is not None
         body = rfile.read(size) if size else b""
         if len(body) != size:
             raise _RequestBodyError(
@@ -299,10 +344,15 @@ def _read_error_body(answer: http.client.HTTPResponse) -> tuple[bytes, bool]:
     enc = str(answer.getheader("content-encoding") or "").strip().lower()
     if enc == "gzip" and raw:
         try:
-            decompressed = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
-                raw, _MAX_ERROR_BODY_BYTES
-            )
-            return decompressed, True
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            decompressed = decompressor.decompress(raw, _MAX_ERROR_BODY_BYTES)
+            if not decompressor.unconsumed_tail:
+                tail = decompressor.flush()
+                if tail:
+                    decompressed = (decompressed + tail)[:_MAX_ERROR_BODY_BYTES]
+            if decompressor.eof or bool(decompressor.unconsumed_tail):
+                return decompressed, True
+            return raw, False
         except (OSError, EOFError, zlib.error):
             return raw, False
     return raw, False
@@ -350,6 +400,13 @@ class ModelRoute:
         self._ssl_context = ssl_context
         self._local_token = secrets.token_hex(24)
         self._secrets = self._build_secret_forms()
+        self._secret_bytes = tuple(
+            sorted(
+                (secret.encode("utf-8") for secret in self._secrets),
+                key=len,
+                reverse=True,
+            )
+        )
         self._lock = threading.Lock()
         self._use_backend = False
         self._closed = False
@@ -401,6 +458,13 @@ class ModelRoute:
         for secret in self._secrets:
             if secret in cleaned:
                 cleaned = cleaned.replace(secret, "***")
+        return cleaned
+
+    def _scrub_bytes(self, body: bytes) -> bytes:
+        cleaned = body
+        for secret in self._secret_bytes:
+            if secret in cleaned:
+                cleaned = cleaned.replace(secret, b"***")
         return cleaned
 
     def _open_upstream(self, target: _RouteTarget) -> http.client.HTTPConnection:
@@ -511,23 +575,23 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                     },
                 )
                 return False
-            lengths = self.headers.get_all("content-length") or []
-            if len(lengths) == 1:
-                try:
-                    if int(lengths[0].strip()) > route._max_request_bytes:
-                        self._send_json(
-                            413,
-                            {
-                                "error": {
-                                    "type": "invalid_request_error",
-                                    "code": "payload_too_large",
-                                    "message": f"request body exceeds {route._max_request_bytes} bytes",
-                                }
-                            },
-                        )
-                        return False
-                except ValueError:
-                    pass
+            try:
+                _validate_request_headers(self.headers)
+                _validate_request_framing(
+                    self.headers, max_bytes=route._max_request_bytes
+                )
+            except _RequestBodyError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": exc.code,
+                            "message": route._scrub(str(exc)),
+                        }
+                    },
+                )
+                return False
             return super().handle_expect_100()
 
         def _send_upstream_headers(
@@ -535,7 +599,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
             answer: http.client.HTTPResponse,
             *,
             strip_encoding: bool = False,
-            extra_headers: list[tuple[str, str]] = (),
+            extra_headers: Sequence[tuple[str, str]] = (),
         ) -> None:
             reason = _sanitize_header_text(route._scrub(answer.reason or ""))
             self.send_response_only(answer.status, reason or None)
@@ -566,9 +630,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
             strip_encoding: bool,
             no_retry: bool = False,
         ) -> None:
-            scrubbed = route._scrub(body.decode("utf-8", errors="replace")).encode(
-                "utf-8"
-            )
+            scrubbed = route._scrub_bytes(body)
             extra: list[tuple[str, str]] = [("content-length", str(len(scrubbed)))]
             if no_retry and answer.getheader("x-should-retry") is None:
                 # Both routes refused 401: prevent Anthropic SDK's bearer-auth 401 retry loop.
@@ -628,7 +690,6 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                 if expected == 0:
                     self.wfile.flush()
                     return
-                sent = 0
                 try:
                     while True:
                         piece = answer.read1(_STREAM_PIECE_BYTES)
@@ -636,10 +697,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                             break
                         self.wfile.write(piece)
                         self.wfile.flush()
-                        sent += len(piece)
                 except (http.client.HTTPException, OSError):
-                    return
-                if sent < expected:
                     return
                 return
 
@@ -673,6 +731,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
             failover_reason: str | None,
         ) -> None:
             conn: http.client.HTTPConnection | None = None
+            answer: http.client.HTTPResponse | None = None
             try:
                 try:
                     conn = route._open_upstream(route._backend)
@@ -736,11 +795,17 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                     no_retry=(failover_reason == "401" and answer.status == 401),
                 )
             finally:
-                if conn is not None:
-                    conn.close()
+                try:
+                    if answer is not None:
+                        answer.close()
+                finally:
+                    if conn is not None:
+                        conn.close()
 
         def _handle_request(self) -> None:
             self.close_connection = True
+            if self.request_version == "HTTP/0.9":
+                self.request_version = "HTTP/1.1"
             if not _has_valid_bearer(self.headers, route.local_token):
                 self._send_json(
                     401,
@@ -770,6 +835,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
             path = raw_path
 
             try:
+                _validate_request_headers(self.headers)
                 body, had_framing = _read_request_body(
                     self.headers,
                     self.rfile,
@@ -810,6 +876,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
 
             failover_reason: str | None = None
             conn: http.client.HTTPConnection | None = None
+            answer: http.client.HTTPResponse | None = None
             try:
                 try:
                     conn = route._open_upstream(route._gateway)
@@ -875,8 +942,12 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
                         self._relay_response(answer, method=method)
                         return
             finally:
-                if conn is not None:
-                    conn.close()
+                try:
+                    if answer is not None:
+                        answer.close()
+                finally:
+                    if conn is not None:
+                        conn.close()
 
             self._forward_to_backend(
                 method=method,

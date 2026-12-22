@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import datetime
+import gzip
 import http.client
 import json
+import logging
 import os
 import socket
 import ssl
 import struct
 import threading
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +30,7 @@ from cryptography.x509.oid import NameOID
 
 from fi.alk.harness import hosted_authoring_entrypoint as entrypoint
 from fi.alk.harness.model_route import (
+    _MAX_ERROR_BODY_BYTES,
     BUDGET_UNREADABLE_MARKER,
     CONNECT_TIMEOUT_SECONDS,
     DIRECT_GATEWAY_API_KEY_ENV,
@@ -34,6 +38,8 @@ from fi.alk.harness.model_route import (
     MAX_REQUEST_BODY_BYTES,
     READ_TIMEOUT_SECONDS,
     ModelRoute,
+    _has_valid_bearer,
+    _RouteHTTPServer,
 )
 
 GATEWAY_KEY = "direct-gateway-placeholder-alpha"
@@ -1103,37 +1109,304 @@ def test_reply_cut_partway_reaches_caller_as_failure_without_calling_backend(
 # -- Concurrency, connection closing order, and secrets hygiene ----------------------------------
 
 
+@pytest.mark.parametrize("mode", ["keep_alive", "close_oversized"])
 def test_closes_gateway_connection_before_opening_backend(
+    mode: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    order: list[str] = []
-    orig_close = http.client.HTTPConnection.close
+    gw_conns: list[http.client.HTTPConnection] = []
+    gw_socks: list[socket.socket] = []
+    gw_answers: list[http.client.HTTPResponse] = []
+    state_at_be_connect: list[dict[str, list[bool]]] = []
     orig_connect = http.client.HTTPConnection.connect
+    orig_getresponse = http.client.HTTPConnection.getresponse
+
+    def gw_reply(
+        handler: BaseHTTPRequestHandler, _call: RecordedCall, _idx: int
+    ) -> None:
+        prefix = json.dumps(
+            {"error": {"code": "invalid_api_key", "message": "revoked"}}
+        ).encode("utf-8")
+        if mode == "keep_alive":
+            payload = prefix
+            handler.connection.settimeout(2.0)
+            handler.send_response(401, "Unauthorized")
+            handler.send_header("content-type", "application/json")
+            handler.send_header("content-length", str(len(payload)))
+            handler.send_header("connection", "keep-alive")
+            handler.end_headers()
+            handler.wfile.write(payload)
+            handler.wfile.flush()
+            handler.close_connection = False
+            return None
+
+        payload = prefix + (b" " * (_MAX_ERROR_BODY_BYTES + 4096))
+        handler.send_response(401, "Unauthorized")
+        handler.send_header("content-type", "application/json")
+        handler.send_header("content-length", str(len(payload)))
+        handler.send_header("connection", "close")
+        handler.end_headers()
+        try:
+            handler.wfile.write(payload)
+            handler.wfile.flush()
+        except OSError:
+            pass
+        handler.close_connection = True
+        return None
 
     with (
-        StubServer(lambda _h, _c, _i: _error_response(401, "invalid_api_key")) as gw,
+        StubServer(gw_reply) as gw,
         StubServer(base_path="/simulate/api/agent-reading-model") as be,
     ):
 
         def tracked_connect(self):
+            if self.port == be.port:
+                state_at_be_connect.append(
+                    {
+                        "sock_none": [c.sock is None for c in gw_conns],
+                        "fd_closed": [s.fileno() == -1 for s in gw_socks],
+                        "answer_closed": [a.isclosed() for a in gw_answers],
+                        "answer_will_close": [a.will_close for a in gw_answers],
+                    }
+                )
+            res = orig_connect(self)
             if self.port == gw.port:
-                order.append("gw:connect")
-            elif self.port == be.port:
-                order.append("be:connect")
-            return orig_connect(self)
+                gw_conns.append(self)
+                assert self.sock is not None
+                gw_socks.append(self.sock)
+            return res
 
-        def tracked_close(self):
-            if self.port == gw.port and self.sock is not None:
-                order.append("gw:close")
-            return orig_close(self)
+        def tracked_getresponse(self, *args, **kwargs):
+            resp = orig_getresponse(self, *args, **kwargs)
+            if self.port == gw.port:
+                gw_answers.append(resp)
+            return resp
 
         monkeypatch.setattr(http.client.HTTPConnection, "connect", tracked_connect)
-        monkeypatch.setattr(http.client.HTTPConnection, "close", tracked_close)
+        monkeypatch.setattr(
+            http.client.HTTPConnection, "getresponse", tracked_getresponse
+        )
 
         with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
             status, _, _, _ = _request(route.base_url, token=route.local_token)
             assert status == 200
-        assert order.index("gw:close") < order.index("be:connect")
+
+        assert len(state_at_be_connect) == 1
+        snap = state_at_be_connect[0]
+        assert snap["answer_will_close"] == [mode != "keep_alive"]
+        assert snap["sock_none"] == [True]
+        assert snap["fd_closed"] == [True]
+        assert snap["answer_closed"] == [True]
+
+
+@pytest.mark.parametrize(
+    ("method", "status_code", "target_side"),
+    [
+        ("HEAD", 200, "gateway"),
+        ("GET", 204, "gateway"),
+        ("HEAD", 200, "backend"),
+        ("GET", 204, "backend"),
+    ],
+)
+def test_head_and_204_with_connection_close_close_upstream_answer(
+    method: str,
+    status_code: int,
+    target_side: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[http.client.HTTPResponse, socket.socket]] = []
+    last_sock: dict[int, socket.socket] = {}
+    handler_done = threading.Event()
+    orig_connect = http.client.HTTPConnection.connect
+    orig_getresponse = http.client.HTTPConnection.getresponse
+    orig_finish = _RouteHTTPServer.finish_request
+
+    def target_reply(
+        handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
+    ) -> StubResponse | None:
+        if call.method == "POST":
+            return StubResponse(status=200, body=b'{"primed":true}')
+        handler.send_response(status_code)
+        if method == "HEAD":
+            handler.send_header("content-length", "128")
+        handler.send_header("connection", "close")
+        handler.end_headers()
+        handler.close_connection = True
+        return None
+
+    def gw_reply(
+        handler: BaseHTTPRequestHandler, call: RecordedCall, idx: int
+    ) -> StubResponse | None:
+        if target_side == "backend":
+            return _error_response(401, "invalid_api_key")
+        return target_reply(handler, call, idx)
+
+    with (
+        StubServer(gw_reply) as gw,
+        StubServer(target_reply, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        target_port = gw.port if target_side == "gateway" else be.port
+
+        def spy_connect(self):
+            res = orig_connect(self)
+            if self.port == target_port and self.sock is not None:
+                last_sock[id(self)] = self.sock
+            return res
+
+        def spy_getresponse(self, *args, **kwargs):
+            resp = orig_getresponse(self, *args, **kwargs)
+            if self.port == target_port and id(self) in last_sock:
+                captured.append((resp, last_sock[id(self)]))
+            return resp
+
+        def spy_finish(self, request, client_address):
+            try:
+                return orig_finish(self, request, client_address)
+            finally:
+                handler_done.set()
+
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", spy_connect)
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", spy_getresponse)
+        monkeypatch.setattr(_RouteHTTPServer, "finish_request", spy_finish)
+
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            if target_side == "backend":
+                s0, _, _, _ = _request(route.base_url, token=route.local_token)
+                assert s0 == 200
+                assert route.using_backend is True
+                captured.clear()
+                handler_done.clear()
+
+            status, _, body, _ = _request(
+                route.base_url,
+                path="/v1/models",
+                method=method,
+                token=route.local_token,
+                body=None,
+            )
+            assert status == status_code
+            assert body == b""
+            assert handler_done.wait(timeout=5.0)
+            assert len(captured) == 1
+            resp, sock = captured[0]
+            assert resp.will_close is True
+            assert resp.isclosed() is True
+            assert sock.fileno() == -1
+
+
+@pytest.mark.parametrize(
+    ("target_side", "framing"),
+    [
+        ("gateway", "content_length"),
+        ("gateway", "chunked"),
+        ("backend", "content_length"),
+        ("backend", "chunked"),
+    ],
+)
+def test_mid_stream_abort_closes_upstream_answer(
+    target_side: str,
+    framing: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    captured: list[tuple[http.client.HTTPResponse, socket.socket]] = []
+    last_sock: dict[int, socket.socket] = {}
+    handler_done = threading.Event()
+    orig_connect = http.client.HTTPConnection.connect
+    orig_getresponse = http.client.HTTPConnection.getresponse
+    orig_finish = _RouteHTTPServer.finish_request
+
+    def stalled_stream(
+        handler: BaseHTTPRequestHandler, call: RecordedCall, _idx: int
+    ) -> StubResponse | None:
+        if call.path.endswith("/prime"):
+            return StubResponse(status=200, body=b'{"primed":true}')
+        handler.send_response(200)
+        if framing == "content_length":
+            handler.send_header("content-type", "application/json")
+            handler.send_header("content-length", "100000")
+            handler.send_header("connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b'{"partial":true')
+        else:
+            handler.send_header("content-type", "text/event-stream")
+            handler.send_header("transfer-encoding", "chunked")
+            handler.send_header("connection", "close")
+            handler.end_headers()
+            piece = b"data: first\n\n"
+            handler.wfile.write(f"{len(piece):x}\r\n".encode("ascii") + piece + b"\r\n")
+        handler.wfile.flush()
+        release.wait(timeout=5.0)
+        handler.close_connection = True
+        return None
+
+    def gw_reply(
+        handler: BaseHTTPRequestHandler, call: RecordedCall, idx: int
+    ) -> StubResponse | None:
+        if target_side == "backend":
+            return _error_response(401, "invalid_api_key")
+        return stalled_stream(handler, call, idx)
+
+    with (
+        StubServer(gw_reply) as gw,
+        StubServer(stalled_stream, base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        target_port = gw.port if target_side == "gateway" else be.port
+
+        def spy_connect(self):
+            res = orig_connect(self)
+            if self.port == target_port and self.sock is not None:
+                last_sock[id(self)] = self.sock
+            return res
+
+        def spy_getresponse(self, *args, **kwargs):
+            resp = orig_getresponse(self, *args, **kwargs)
+            if self.port == target_port and id(self) in last_sock:
+                captured.append((resp, last_sock[id(self)]))
+            return resp
+
+        def spy_finish(self, request, client_address):
+            try:
+                return orig_finish(self, request, client_address)
+            finally:
+                handler_done.set()
+
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", spy_connect)
+        monkeypatch.setattr(http.client.HTTPConnection, "getresponse", spy_getresponse)
+        monkeypatch.setattr(_RouteHTTPServer, "finish_request", spy_finish)
+
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            read_timeout=0.15,
+        ) as route:
+            try:
+                if target_side == "backend":
+                    s0, _, _, _ = _request(
+                        route.base_url, path="/v1/prime", token=route.local_token
+                    )
+                    assert s0 == 200
+                    assert route.using_backend is True
+                    captured.clear()
+                    handler_done.clear()
+
+                with pytest.raises((httpx.RemoteProtocolError, httpx.ReadError)):
+                    httpx.post(
+                        f"{route.base_url}/v1/messages",
+                        content=b"{}",
+                        headers={"Authorization": f"Bearer {route.local_token}"},
+                        timeout=5.0,
+                    )
+                assert handler_done.wait(timeout=5.0)
+                assert len(captured) == 1
+                resp, sock = captured[0]
+                assert resp.will_close is True
+                assert resp.isclosed() is True
+                assert sock.fileno() == -1
+            finally:
+                release.set()
 
 
 def test_several_calls_refused_at_once_each_reach_backend_once() -> None:
@@ -1443,3 +1716,568 @@ def test_entrypoint_main_starts_and_closes_forwarder_and_calls_disable_dumpable(
         with pytest.raises(OSError):
             with socket.create_connection(("127.0.0.1", port), timeout=1.0):
                 pass
+
+
+# -- Compressed/binary error bodies & request hardening ------------------------------------------
+
+
+def test_gzipped_401_fails_over_and_gzipped_403_passes_through_decompressed_and_scrubbed() -> (
+    None
+):
+    def gw_reply(_h, _c, idx):
+        if idx == 1:
+            body = gzip.compress(
+                json.dumps(
+                    {
+                        "error": {
+                            "code": "content_blocked",
+                            "message": f"denied {GATEWAY_KEY}",
+                        }
+                    }
+                ).encode("utf-8")
+            )
+            return StubResponse(
+                status=403,
+                headers={
+                    "content-type": "application/json",
+                    "content-encoding": "gzip",
+                },
+                body=body,
+            )
+        body = gzip.compress(
+            json.dumps(
+                {"error": {"code": "invalid_api_key", "message": "revoked"}}
+            ).encode("utf-8")
+        )
+        return StubResponse(
+            status=401,
+            headers={
+                "content-type": "application/json",
+                "content-encoding": "gzip",
+            },
+            body=body,
+        )
+
+    with (
+        StubServer(gw_reply) as gw,
+        StubServer(
+            lambda _h, _c, _i: StubResponse(status=200, body=b'{"route":"be"}'),
+            base_path="/simulate/api/agent-reading-model",
+        ) as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            s1, h1, b1, _ = _request(route.base_url, token=route.local_token)
+            assert s1 == 403
+            assert "content-encoding" not in h1
+            assert GATEWAY_KEY.encode() not in b1
+            assert b"***" in b1
+            assert json.loads(b1)["error"]["code"] == "content_blocked"
+            assert route.using_backend is False
+            assert len(be.calls) == 0
+
+            s2, _, b2, _ = _request(route.base_url, token=route.local_token)
+            assert s2 == 200
+            assert b2 == b'{"route":"be"}'
+            assert route.using_backend is True
+            assert len(gw.calls) == 2
+            assert len(be.calls) == 1
+
+
+def test_non_utf8_deflate_corrupt_gzip_and_truncated_gzip_pass_through_without_corruption() -> (
+    None
+):
+    deflate_body = zlib.compress(
+        b'{"error":{"code":"bad_request","message":"invalid payload"}}'
+    )
+    corrupt_gzip = b"\xff\xfe\x80\x81not-valid-gzip"
+    truncated_header = b"\x1f\x8b\x08"
+    truncated_stream = gzip.compress(b'{"error":{"message":"truncated"}}')[:-6]
+    cases = [
+        ("deflate", deflate_body),
+        ("gzip", corrupt_gzip),
+        ("gzip", truncated_header),
+        ("gzip", truncated_stream),
+    ]
+
+    def gw_reply(_h, _c, idx):
+        encoding, payload = cases[idx - 1]
+        return StubResponse(
+            status=400,
+            headers={
+                "content-type": "application/json",
+                "content-encoding": encoding,
+            },
+            body=payload,
+        )
+
+    with (
+        StubServer(gw_reply) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            for encoding, expected_body in cases:
+                status, headers, got_body, _ = _request(
+                    route.base_url, token=route.local_token
+                )
+                assert status == 400
+                assert headers.get("content-encoding") == encoding
+                assert got_body == expected_body
+            assert zlib.decompress(deflate_body).startswith(b'{"error":')
+            assert len(be.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "raw_target",
+    [
+        b"/v1/\x80",
+        b"/v1/\x00",
+        b"/v1/\x01",
+        b"/v1/\x1f",
+        b"/v1/\x7f",
+    ],
+)
+def test_refuses_non_ascii_and_control_char_paths(
+    raw_target: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect_calls: list[int] = []
+    orig_connect = http.client.HTTPConnection.connect
+
+    def spy_connect(self):
+        connect_calls.append(self.port)
+        return orig_connect(self)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", spy_connect)
+
+    with (
+        StubServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            parsed = urlsplit(route.base_url)
+            raw_req = (
+                b"GET "
+                + raw_target
+                + b" HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{parsed.port}\r\n".encode("ascii")
+                + f"Authorization: Bearer {route.local_token}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+            )
+            with socket.create_connection(
+                ("127.0.0.1", parsed.port), timeout=5.0
+            ) as sock:
+                sock.sendall(raw_req)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            status_line = response.split(b"\r\n", 1)[0]
+            assert status_line.startswith(b"HTTP/1.1 400"), status_line
+            assert connect_calls == []
+            assert len(gw.calls) == 0
+            assert len(be.calls) == 0
+
+
+def test_http_0_9_request_returns_401_instead_of_dropping() -> None:
+    # Plain dict matches BaseHTTPRequestHandler's HTTP/0.9 headers on Python 3.12+.
+    assert _has_valid_bearer({}, "expected-token") is False
+
+    with (
+        StubServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            parsed = urlsplit(route.base_url)
+            with socket.create_connection(
+                ("127.0.0.1", parsed.port), timeout=5.0
+            ) as sock:
+                sock.sendall(b"GET /v1/messages\r\n")
+                sock.shutdown(socket.SHUT_WR)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            status_line = response.split(b"\r\n", 1)[0]
+            assert status_line.startswith(b"HTTP/1.1 401"), status_line
+            assert len(gw.calls) == 0
+            assert len(be.calls) == 0
+
+
+@pytest.mark.parametrize(
+    ("header_lines", "body_bytes"),
+    [
+        (("Transfer-Encoding: chunked", "Content-Length: 2"), b"2\r\nhi\r\n0\r\n\r\n"),
+        (("Transfer-Encoding:",), b""),
+        (("Transfer-Encoding: ,",), b""),
+        (("Transfer-Encoding: gzip",), b""),
+        (("Transfer-Encoding: gzip, chunked",), b"0\r\n\r\n"),
+        (("Content-Length: +5",), b"hello"),
+        (("Content-Length: 1_000",), b""),
+        (("Content-Length: -1",), b""),
+        (("Content-Length: abc",), b""),
+        (("Content-Length: 5", "Content-Length: 6"), b"hello"),
+    ],
+)
+def test_rejects_ambiguous_or_malformed_framing_headers(
+    header_lines: tuple[str, ...],
+    body_bytes: bytes,
+) -> None:
+    with (
+        StubServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            parsed = urlsplit(route.base_url)
+            extra = "".join(f"{line}\r\n" for line in header_lines).encode("ascii")
+            raw_req = (
+                b"POST /v1/messages HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{parsed.port}\r\n".encode("ascii")
+                + f"Authorization: Bearer {route.local_token}\r\n".encode("ascii")
+                + extra
+                + b"Connection: close\r\n\r\n"
+                + body_bytes
+            )
+            with socket.create_connection(
+                ("127.0.0.1", parsed.port), timeout=5.0
+            ) as sock:
+                sock.sendall(raw_req)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            status_line = response.split(b"\r\n", 1)[0]
+            assert status_line.startswith(b"HTTP/1.1 400"), status_line
+            assert len(gw.calls) == 0
+            assert len(be.calls) == 0
+
+
+@pytest.mark.parametrize(
+    "bad_header_line",
+    [
+        b"Bad Header: value\r\n",
+        b"X-\x80: value\r\n",
+        b"X-Test: val\x00ue\r\n",
+        b"X-Test: val\x80ue\r\n",
+    ],
+)
+def test_rejects_invalid_client_headers_with_400_before_opening_upstream(
+    bad_header_line: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect_calls: list[int] = []
+    orig_connect = http.client.HTTPConnection.connect
+
+    def spy_connect(self):
+        connect_calls.append(self.port)
+        return orig_connect(self)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", spy_connect)
+
+    with (
+        StubServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
+            parsed = urlsplit(route.base_url)
+            raw_req = (
+                b"GET /v1/messages HTTP/1.1\r\n"
+                + f"Host: 127.0.0.1:{parsed.port}\r\n".encode("ascii")
+                + f"Authorization: Bearer {route.local_token}\r\n".encode("ascii")
+                + bad_header_line
+                + b"Connection: close\r\n\r\n"
+            )
+            with socket.create_connection(
+                ("127.0.0.1", parsed.port), timeout=5.0
+            ) as sock:
+                sock.sendall(raw_req)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            status_line = response.split(b"\r\n", 1)[0]
+            assert status_line.startswith(b"HTTP/1.1 400"), status_line
+            assert connect_calls == []
+            assert len(gw.calls) == 0
+            assert len(be.calls) == 0
+
+
+def test_expect_100_continue_rejected_on_bad_auth_and_oversized_body() -> None:
+    with (
+        StubServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        with ModelRoute(
+            gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN, max_request_bytes=64
+        ) as route:
+            parsed = urlsplit(route.base_url)
+            # Unauthorized Expect: 100-continue -> 401 without 100 Continue
+            req_401 = (
+                f"POST /v1/messages HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{parsed.port}\r\n"
+                "Authorization: Bearer wrong-token\r\n"
+                "Expect: 100-continue\r\n"
+                "Content-Length: 10\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(
+                ("127.0.0.1", parsed.port), timeout=5.0
+            ) as sock:
+                sock.sendall(req_401)
+                resp_401 = b""
+                while chunk := sock.recv(4096):
+                    resp_401 += chunk
+            assert b"100 Continue" not in resp_401
+            assert resp_401.startswith(b"HTTP/1.1 401"), resp_401
+
+            # Oversized Expect: 100-continue -> 413 without 100 Continue
+            req_413 = (
+                f"POST /v1/messages HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{parsed.port}\r\n"
+                f"Authorization: Bearer {route.local_token}\r\n"
+                "Expect: 100-continue\r\n"
+                "Content-Length: 65\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(
+                ("127.0.0.1", parsed.port), timeout=5.0
+            ) as sock:
+                sock.sendall(req_413)
+                resp_413 = b""
+                while chunk := sock.recv(4096):
+                    resp_413 += chunk
+            assert b"100 Continue" not in resp_413
+            assert resp_413.startswith(b"HTTP/1.1 413"), resp_413
+            assert len(gw.calls) == 0
+            assert len(be.calls) == 0
+
+
+# -- Entrypoint fallback, cleanup, and span secret propagation -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_direct_url",
+    [
+        "gateway.example.test",
+        "https://gateway.example.test:notaport",
+        "https://gateway.example.test:99999",
+    ],
+)
+def test_start_model_route_malformed_url_falls_back_to_backend_without_leaking_keys(
+    bad_direct_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    backend_url = "https://backend.example.test/simulate/api/agent-reading-model"
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", backend_url)
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", BACKEND_TOKEN)
+    monkeypatch.setenv("AGENTCC_BASE_URL", backend_url)
+    monkeypatch.setenv("AGENTCC_API_KEY", BACKEND_TOKEN)
+
+    caplog.set_level(
+        logging.WARNING, logger="fi.alk.harness.hosted_authoring_entrypoint"
+    )
+    result = entrypoint.start_model_route(
+        {
+            DIRECT_GATEWAY_URL_ENV: bad_direct_url,
+            DIRECT_GATEWAY_API_KEY_ENV: GATEWAY_KEY,
+        }
+    )
+    assert result is None
+    assert os.environ["ALK_CLAUDE_GATEWAY_URL"] == backend_url
+    assert os.environ["ALK_CLAUDE_GATEWAY_API_KEY"] == BACKEND_TOKEN
+    assert os.environ["AGENTCC_BASE_URL"] == backend_url
+    assert os.environ["AGENTCC_API_KEY"] == BACKEND_TOKEN
+    assert "ValueError" in caplog.text
+    assert GATEWAY_KEY not in caplog.text
+    assert BACKEND_TOKEN not in caplog.text
+
+    # Also verify main() does not crash and keeps running on backend route.
+    saved_env = dict(os.environ)
+    secrets_file = tmp_path / "secrets.json"
+    sim_secrets_file = tmp_path / "simulator-secrets.json"
+    secrets_file.write_text("{}", encoding="utf-8")
+    sim_secrets_file.write_text(
+        json.dumps(
+            {
+                DIRECT_GATEWAY_URL_ENV: bad_direct_url,
+                DIRECT_GATEWAY_API_KEY_ENV: GATEWAY_KEY,
+                "ALK_CLAUDE_GATEWAY_URL": backend_url,
+                "ALK_CLAUDE_GATEWAY_API_KEY": BACKEND_TOKEN,
+                "AGENTCC_BASE_URL": backend_url,
+                "AGENTCC_API_KEY": BACKEND_TOKEN,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets_file)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", sim_secrets_file)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    monkeypatch.setattr(entrypoint, "disable_dumpable", lambda: True)
+
+    seen_backend: list[tuple[str, str]] = []
+
+    def fake_authoring(_argv, *, validate_runtime):
+        seen_backend.append(
+            (os.environ["AGENTCC_BASE_URL"], os.environ["AGENTCC_API_KEY"])
+        )
+        return 0
+
+    monkeypatch.setattr(entrypoint, "authoring_main", fake_authoring)
+    try:
+        assert entrypoint.main([]) == 0
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+    assert seen_backend == [(backend_url, BACKEND_TOKEN)]
+
+
+def test_start_model_route_bind_oserror_falls_back_to_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    backend_url = "https://backend.example.test/simulate/api/agent-reading-model"
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", backend_url)
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", BACKEND_TOKEN)
+    monkeypatch.setenv("AGENTCC_BASE_URL", backend_url)
+    monkeypatch.setenv("AGENTCC_API_KEY", BACKEND_TOKEN)
+
+    def broken_route(*_args, **_kwargs):
+        raise OSError("address unavailable")
+
+    monkeypatch.setattr(entrypoint, "ModelRoute", broken_route)
+    caplog.set_level(
+        logging.WARNING, logger="fi.alk.harness.hosted_authoring_entrypoint"
+    )
+    assert (
+        entrypoint.start_model_route(
+            {
+                DIRECT_GATEWAY_URL_ENV: "https://gateway.example.test",
+                DIRECT_GATEWAY_API_KEY_ENV: GATEWAY_KEY,
+            }
+        )
+        is None
+    )
+    assert os.environ["ALK_CLAUDE_GATEWAY_URL"] == backend_url
+    assert os.environ["ALK_CLAUDE_GATEWAY_API_KEY"] == BACKEND_TOKEN
+    assert os.environ["AGENTCC_BASE_URL"] == backend_url
+    assert os.environ["AGENTCC_API_KEY"] == BACKEND_TOKEN
+    assert "OSError" in caplog.text
+    assert GATEWAY_KEY not in caplog.text
+    assert BACKEND_TOKEN not in caplog.text
+
+
+def test_entrypoint_main_unlinks_adc_when_start_model_route_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved_env = dict(os.environ)
+    secrets_file = tmp_path / "secrets.json"
+    sim_secrets_file = tmp_path / "simulator-secrets.json"
+    adc_file = tmp_path / "creds" / "google.json"
+    secrets_file.write_text(
+        json.dumps(
+            {
+                "SIMULATOR_GOOGLE_APPLICATION_CREDENTIALS_JSON": json.dumps(
+                    {"project_id": "test-placeholder"}
+                )
+            }
+        ),
+        encoding="utf-8",
+    )
+    sim_secrets_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets_file)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", sim_secrets_file)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", adc_file)
+    monkeypatch.setattr(entrypoint, "disable_dumpable", lambda: True)
+
+    adc_existed_before_raise: list[bool] = []
+
+    def boom(_gateway_values):
+        adc_existed_before_raise.append(adc_file.is_file())
+        raise RuntimeError("unexpected startup error")
+
+    monkeypatch.setattr(entrypoint, "start_model_route", boom)
+    try:
+        with pytest.raises(RuntimeError, match="unexpected startup error"):
+            entrypoint.main([])
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+    assert adc_existed_before_raise == [True]
+    assert not adc_file.exists()
+
+
+def test_entrypoint_main_passes_local_token_and_route_keys_to_observability_begin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved_env = dict(os.environ)
+    secrets_file = tmp_path / "secrets.json"
+    sim_secrets_file = tmp_path / "simulator-secrets.json"
+    job_file = tmp_path / "job.json"
+    secrets_file.write_text("{}", encoding="utf-8")
+    job_file.write_text(
+        json.dumps(
+            {
+                "job_id": "job-span-token",
+                "run_id": "run-span-token",
+                "agent": {"connector": "auto"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with (
+        StubServer() as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+        sim_secrets_file.write_text(
+            json.dumps(
+                {
+                    DIRECT_GATEWAY_URL_ENV: gw.url,
+                    DIRECT_GATEWAY_API_KEY_ENV: GATEWAY_KEY,
+                    "ALK_CLAUDE_GATEWAY_URL": be.url,
+                    "ALK_CLAUDE_GATEWAY_API_KEY": BACKEND_TOKEN,
+                    "AGENTCC_BASE_URL": be.url,
+                    "AGENTCC_API_KEY": BACKEND_TOKEN,
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets_file)
+        monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", sim_secrets_file)
+        monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+        monkeypatch.setattr(entrypoint, "disable_dumpable", lambda: True)
+
+        begin_calls: list[dict[str, Any]] = []
+        observed_tokens: list[str] = []
+
+        def fake_begin(job_id, run_id, telemetry, *, secret_values=()):
+            begin_calls.append(
+                {
+                    "job_id": job_id,
+                    "run_id": run_id,
+                    "secret_values": tuple(secret_values),
+                }
+            )
+
+        def fake_authoring(_argv, *, validate_runtime):
+            observed_tokens.append(os.environ["ALK_CLAUDE_GATEWAY_API_KEY"])
+            return 0
+
+        monkeypatch.setattr(entrypoint.observability, "begin", fake_begin)
+        monkeypatch.setattr(entrypoint.observability, "stage", lambda *_a, **_k: None)
+        monkeypatch.setattr(entrypoint.observability, "end", lambda *_a, **_k: None)
+        monkeypatch.setattr(entrypoint, "authoring_main", fake_authoring)
+
+        try:
+            assert entrypoint.main([str(job_file)]) == 0
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+    assert len(begin_calls) == 1
+    assert begin_calls[0]["job_id"] == "job-span-token"
+    assert len(observed_tokens) == 1
+    local_token = observed_tokens[0]
+    assert local_token not in ("", GATEWAY_KEY, BACKEND_TOKEN)
+    secret_values = begin_calls[0]["secret_values"]
+    assert local_token in secret_values
+    assert GATEWAY_KEY in secret_values
+    assert BACKEND_TOKEN in secret_values
