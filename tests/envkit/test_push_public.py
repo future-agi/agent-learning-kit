@@ -180,6 +180,8 @@ def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENT_LEARNING_TELEMETRY",
         "ALK_TELEMETRY",
         "ALK_EXECUTION",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
         "HARNESS_PLATFORM_URL",
         "HARNESS_PLATFORM_WORKSPACE_ID",
         "FI_BASE_URL",
@@ -1175,8 +1177,8 @@ def test_push_private_does_not_send_hub_token_when_both_creds_set(
         tmp_path / "pkg_priv_with_hub_tok",
         include_pyproject=False,
     )
-    monkeypatch.setenv("FI_API_KEY", "priv-api-key-12345678")
-    monkeypatch.setenv("FI_SECRET_KEY", "priv-secret-key-87654321")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "priv-api-key-12345678")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "priv-secret-key-87654321")
     monkeypatch.setenv("ALK_HUB_TOKEN", _DEFAULT_HUB_TOKEN)
 
     with _FakeHubServer(

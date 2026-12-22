@@ -18,6 +18,7 @@ import pytest
 from fi.alk import release_registry
 from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
 from fi.alk.cli import main as cli_main
+from fi.alk.envkit import fork as envkit_fork
 from fi.alk.envkit import hub as envkit_hub
 from fi.alk.envkit.certify import (
     CERTIFICATE_FILENAME,
@@ -290,11 +291,28 @@ def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("FI_BASE_URL", raising=False)
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
-    monkeypatch.setenv("FI_API_KEY", "fork-api-key-12345678")
-    monkeypatch.setenv("FI_SECRET_KEY", "fork-secret-key-87654321")
+
+
+def _set_platform_env(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    *,
+    api_key: str = "fork-api-key-12345678",
+    secret_key: str = "fork-secret-key-87654321",
+) -> None:
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", base_url)
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", api_key)
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", secret_key)
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -972,7 +990,7 @@ attribution = "Parcel dataset by Data Corp (CC BY 4.0)"
     with _package_pull_server(
         packed.archive_path, packed.package_digest, "acme", "parcel-desk", "1.0.0"
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         exit_code = cli_main(
             [
                 "env",
@@ -1082,7 +1100,7 @@ def test_fork_remote_release_pair_pull_strips_held_out_scenarios_and_sub_goals(
             "/signed/public_suite.tar.gz": (200, pub_archive.read_bytes(), "application/gzip"),
         },
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         result = fork_package(
             "@acme/ticket-desk@1.0.0",
             fork_dir,
@@ -1112,7 +1130,7 @@ def test_fork_remote_release_pair_pull_strips_held_out_scenarios_and_sub_goals(
     with _package_pull_server(
         packed_rp.archive_path, packed_rp.package_digest, "acme", "ticket-desk", "1.0.0"
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         fork_package("@acme/ticket-desk@1.0.0", fork_from_pkg, overrides=[ForkOverride.TASKS])
 
     manifest_pkg = load_manifest(fork_from_pkg)
@@ -1144,7 +1162,7 @@ def test_fork_registry_local_only_telemetry_off_and_404_flag_off(
 
     # 1. --local-only refuses remote fork (before and after subcommand) with zero HTTP calls.
     with _FakePullHubServer(pull_status=200, pull_body_factory={}) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         assert (
             cli_main(["env", "--local-only", "fork", "@acme/parcel-desk@1.0.0", str(tmp_path / "f1")])
             == EXIT_BAD_INPUT
@@ -1160,7 +1178,7 @@ def test_fork_registry_local_only_telemetry_off_and_404_flag_off(
     # 2. AGENT_LEARNING_TELEMETRY=off refuses remote fork with zero HTTP calls.
     monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
     with _FakePullHubServer(pull_status=200, pull_body_factory={}) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         assert (
             cli_main(["env", "fork", "@acme/parcel-desk@1.0.0", str(tmp_path / "f3")])
             == EXIT_BAD_INPUT
@@ -1194,7 +1212,7 @@ def test_fork_registry_local_only_telemetry_off_and_404_flag_off(
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
     flag_off_dir = tmp_path / "flag_off_fork"
     with _FakePullHubServer(pull_status=404, pull_body_factory={"detail": "Not found."}) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         assert (
             cli_main(["env", "fork", "@acme/parcel-desk@1.0.0", str(flag_off_dir)])
             == EXIT_REJECTED
@@ -2972,6 +2990,21 @@ def test_audit_b1_certified_wheel_base_leaks_zero_suite_or_held_out_and_enforces
     suite_doc["digest"] = _benchmark_release_digest(suite_doc)
     suite_manifest_path.write_text(json.dumps(suite_doc, indent=2) + "\n", encoding="utf-8")
 
+    assert base_cert.releases.environment is not None
+    envkit_hub.record_pulled_package(
+        base_cert_out,
+        ref="@acme/parcel-desk@1.0.0",
+        handle="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        package_digest=base_pkg_digest,
+        source=PullSource.HUB,
+        environment_digest=base_cert.releases.environment,
+        suite_digest=suite_doc["digest"],
+        public_suite_digest=base_cert.releases.public_suite or "",
+        mutable=False,
+    )
+
     fork_dir = tmp_path / "b1_fork"
     _write(
         fork_dir,
@@ -3192,7 +3225,7 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
             "/signed/pub.tar.gz": (200, pub_bytes, "application/gzip"),
         },
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         pw_fork_res = fork_package("@acme/parcel-desk@1.0.0", pw_fork_dir, overrides=[ForkOverride.TASKS])
 
     assert pw_fork_res.kind is PackageKind.PYTHON_WHEEL
@@ -3236,7 +3269,7 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
             "/signed/p.tar.gz": (200, sa_pub_bytes, "application/gzip"),
         },
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         with pytest.raises(ForkLicenseError) as exc_sa:
             fork_package("@acme/ticket-desk@1.0.0", tmp_path / "b3_sa_mit", package_license="MIT")
         assert exc_sa.value.code == "license_fork_violation"
@@ -3287,7 +3320,7 @@ def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_li
             "/signed/p.tar.gz": (200, nolic_pub_arc.read_bytes(), "application/gzip"),
         },
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         with pytest.raises(ForkLicenseError) as exc_nolic:
             fork_package("@acme/ticket-desk@1.0.0", tmp_path / "b3_nolic_out", package_license="MIT")
         assert exc_nolic.value.code == "base_license_missing"
@@ -4126,7 +4159,7 @@ def test_cli_test_and_certify_ci_trust_pair_with_fork_and_pulled_base(
         "parcel-desk",
         "1.0.0",
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         assert (
             cli_main(
                 [
@@ -4692,6 +4725,919 @@ override = ["tasks"]
     assert release_cert_with_base.status is CertificationStatus.REJECTED
     assert release_cert_with_base.exit_code == EXIT_REJECTED
     assert release_cert_with_base.error_code == "license_fork_violation"
+
+
+def _unwritable_fork_state_home_cases(root: Path) -> list[tuple[str, Path]]:
+    root.mkdir(parents=True, exist_ok=True)
+    file_state_home = root / "state_home_as_file"
+    file_state_home.write_text("not a directory\n", encoding="utf-8")
+    cases: list[tuple[str, Path]] = [("regular_file", file_state_home)]
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        readonly_state_home = root / "state_home_readonly"
+        readonly_state_home.mkdir(parents=True, exist_ok=True)
+        readonly_state_home.chmod(0o500)
+        cases.append(("readonly_dir", readonly_state_home))
+    return cases
+
+
+def test_fork_trust_ledger_written_before_commit_fails_closed_and_handles_overwrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base_dir = _build_python_base(tmp_path / "fork_trust_order_base", name="@acme/parcel-desk")
+    packed_base = pack(base_dir, tmp_path / "fork_trust_order_packed")
+    reg_dir = tmp_path / "fork_trust_order_reg"
+    release_registry.publish_environment_release(
+        base_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_dir,
+        visibility="public",
+        metadata={"package_digest": packed_base.package_digest},
+    )
+
+    writable_ledger = tmp_path / "fork_writable_ledger.json"
+    unwritable_cases = _unwritable_fork_state_home_cases(tmp_path / "fork_unwritable_homes")
+    try:
+        # 1. Unwritable trust ledger refuses fork cleanly and never writes destination D.
+        for label, state_home in unwritable_cases:
+            monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+            cli_dest = tmp_path / f"fork_unwritable_cli_{label}"
+            exit_code = cli_main(
+                [
+                    "env",
+                    "fork",
+                    "@acme/parcel-desk@1.0.0",
+                    str(cli_dest),
+                    "--override",
+                    "tasks",
+                    "--registry",
+                    str(reg_dir),
+                ]
+            )
+            io_out = capsys.readouterr()
+            assert exit_code == EXIT_BAD_INPUT, f"stderr={io_out.err}"
+            assert "Traceback" not in io_out.err
+            assert envkit_hub.TRUST_LEDGER_ENV_VAR in io_out.err
+            _assert_actionable_error(io_out.err)
+            assert not cli_dest.exists()
+
+            monkeypatch.setenv("CI", "true")
+            assert cli_main(["env", "test", str(cli_dest)]) == EXIT_BAD_INPUT
+            _ = capsys.readouterr()
+
+            api_dest = tmp_path / f"fork_unwritable_api_{label}"
+            with pytest.raises(envkit_hub.HubError) as exc_unwritable:
+                fork_package(
+                    "@acme/parcel-desk@1.0.0",
+                    api_dest,
+                    overrides=["tasks"],
+                    registry_dir=reg_dir,
+                )
+            assert exc_unwritable.value.exit_code == EXIT_BAD_INPUT
+            assert exc_unwritable.value.code == "trust_ledger_unwritable"
+            assert not api_dest.exists()
+
+        # 2. Failure during `_commit_directory` leaves D recorded in ledger so verify_execution_trust fails closed.
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setenv(envkit_hub.TRUST_LEDGER_ENV_VAR, str(writable_ledger))
+
+        real_commit_directory = envkit_fork._commit_directory
+
+        def _abort_commit_before_write(*_args: Any, **_kwargs: Any) -> Any:
+            raise KeyboardInterrupt("simulated interrupt during fork commit")
+
+        aborted_dest = tmp_path / "fork_aborted_commit"
+        monkeypatch.setattr(envkit_fork, "_commit_directory", _abort_commit_before_write)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                fork_package(
+                    "@acme/parcel-desk@1.0.0",
+                    aborted_dest,
+                    overrides=["tasks"],
+                    registry_dir=reg_dir,
+                )
+        finally:
+            monkeypatch.setattr(envkit_fork, "_commit_directory", real_commit_directory)
+
+        assert not aborted_dest.exists()
+        assert envkit_hub.lookup_pulled_package(aborted_dest) is not None
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_aborted:
+            envkit_hub.verify_execution_trust(aborted_dest)
+        assert exc_aborted.value.code == "package_not_found"
+
+        # Interrupt right after files land in destination also fails closed in CI without --trust.
+        monkeypatch.delenv("CI", raising=False)
+
+        def _interrupt_after_commit(
+            staged_dir: Path,
+            destination: Path,
+            *,
+            overwrite: bool,
+        ) -> tuple[str, ...]:
+            real_commit_directory(staged_dir, destination, overwrite=overwrite)
+            raise KeyboardInterrupt("simulated interrupt right after fork commit")
+
+        interrupted_dest = tmp_path / "fork_interrupted_after_commit"
+        monkeypatch.setattr(envkit_fork, "_commit_directory", _interrupt_after_commit)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                fork_package(
+                    "@acme/parcel-desk@1.0.0",
+                    interrupted_dest,
+                    overrides=["tasks"],
+                    registry_dir=reg_dir,
+                )
+        finally:
+            monkeypatch.setattr(envkit_fork, "_commit_directory", real_commit_directory)
+
+        assert interrupted_dest.is_dir()
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_interrupted:
+            envkit_hub.verify_execution_trust(interrupted_dest)
+        assert exc_interrupted.value.code == "trust_required"
+        assert cli_main(["env", "test", str(interrupted_dest)]) == EXIT_BAD_INPUT
+        interrupted_err = capsys.readouterr().err
+        assert "--trust" in interrupted_err
+        _assert_actionable_error(interrupted_err)
+
+        # 3. `overwrite=True` on an existing non-matching directory records the NEW fork's digests.
+        monkeypatch.delenv("CI", raising=False)
+        overwrite_dest = tmp_path / "fork_overwrite_dest"
+        _write(overwrite_dest, "alk-env.toml", 'name = "@old/stale-fork"\n')
+        _write(overwrite_dest, "stale_only.txt", "stale pre-overwrite fork content\n")
+        old_tree_digest = envkit_hub._compute_directory_tree_digest(overwrite_dest)
+
+        fork_package(
+            "@acme/parcel-desk@1.0.0",
+            overwrite_dest,
+            overrides=["tasks"],
+            registry_dir=reg_dir,
+            overwrite=True,
+        )
+        new_tree_digest = envkit_hub._compute_directory_tree_digest(overwrite_dest)
+        new_manifest = load_manifest(overwrite_dest)
+        new_fork_digest = build_lock(select(overwrite_dest, new_manifest), new_manifest).digest
+        assert new_tree_digest != old_tree_digest
+        assert not (overwrite_dest / "stale_only.txt").exists()
+
+        overwrite_record = envkit_hub.lookup_pulled_package(overwrite_dest)
+        assert overwrite_record is not None
+        assert overwrite_record.mutable is True
+        assert overwrite_record.package_digest == new_fork_digest
+        assert overwrite_record.tree_digest == new_tree_digest
+        assert overwrite_record.tree_digest != old_tree_digest
+
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_overwrite_ci:
+            envkit_hub.verify_execution_trust(overwrite_dest)
+        assert exc_overwrite_ci.value.code == "trust_required"
+        assert (
+            envkit_hub.verify_execution_trust(overwrite_dest, trust=new_fork_digest)
+            == new_fork_digest
+        )
+    finally:
+        for label, state_home in unwritable_cases:
+            if label == "readonly_dir" and state_home.exists():
+                state_home.chmod(0o700)
+
+
+def _reseal_directory_manifest(
+    release_dir: Path,
+    manifest_name: str,
+    mutate: Any,
+) -> str:
+    from fi.alk.harness.releases import list_files
+
+    manifest_path = release_dir / manifest_name
+    document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutate(document)
+    document["files"] = [
+        record.model_dump() for record in list_files(release_dir, manifest_name)
+    ]
+    document.pop("digest", None)
+    new_digest = _benchmark_release_digest(document)
+    document["digest"] = new_digest
+    manifest_path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    return new_digest
+
+
+def test_resealed_forged_sealed_base_rejected_across_fork_certify_and_push(
+    tmp_path: Path,
+) -> None:
+    # 1. Release-pair CC-BY-SA-4.0 base copied, licence rewritten to MIT, and re-sealed with original package_digest.
+    rp_base_src, _ = _build_presealed_release_pair_base(
+        tmp_path / "forge_rp_src",
+        name="@acme/sa-ticket-desk",
+        package_license="CC-BY-SA-4.0",
+    )
+    rp_cert_dir = tmp_path / "forge_rp_cert"
+    rp_cert = certify_package(rp_base_src, output_dir=rp_cert_dir)
+    assert rp_cert.exit_code == EXIT_CERTIFIED
+    rp_pkg_digest = rp_cert.certificate["package"]["digest"]
+    rp_env_digest = rp_cert.releases.environment
+    rp_suite_digest = rp_cert.releases.suite
+    assert rp_env_digest is not None
+    assert rp_suite_digest is not None
+
+    forged_rp_dir = tmp_path / "forged_rp_mit_base"
+    shutil.copytree(rp_cert_dir, forged_rp_dir)
+
+    def _rewrite_rp_metadata_to_mit(doc: dict[str, Any]) -> None:
+        metadata = dict(doc.get("metadata") or {})
+        metadata["license"] = "MIT"
+        metadata["license_spdx"] = "MIT"
+        metadata["package_digest"] = rp_pkg_digest
+        doc["metadata"] = metadata
+
+    forged_rp_env_digest = _reseal_directory_manifest(
+        forged_rp_dir / "environment",
+        ENVIRONMENT_MANIFEST,
+        _rewrite_rp_metadata_to_mit,
+    )
+    assert forged_rp_env_digest != rp_env_digest
+
+    def _repoint_suite_to_forged_env(doc: dict[str, Any]) -> None:
+        doc["environment"] = dict(doc["environment"], digest=forged_rp_env_digest)
+        metadata = dict(doc.get("metadata") or {})
+        metadata["package_digest"] = rp_pkg_digest
+        doc["metadata"] = metadata
+
+    for suite_dirname in ("suite", "public_suite"):
+        if (forged_rp_dir / suite_dirname / SUITE_MANIFEST).is_file():
+            _reseal_directory_manifest(
+                forged_rp_dir / suite_dirname,
+                SUITE_MANIFEST,
+                _repoint_suite_to_forged_env,
+            )
+
+    mit_rp_fork = tmp_path / "mit_rp_fork"
+    check_source = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'mit-attempt' else 'missing'\n"
+    )
+    _write_ticket_scenario(
+        mit_rp_fork / "suite",
+        folder_name="mit_ticket",
+        scenario_key="mit-ticket",
+        ticket_id="T-300",
+        note="mit-attempt",
+        goal_name="mit_goal",
+        check_source=check_source,
+    )
+    _write(
+        mit_rp_fork / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("mit_goal", "Updated T-300", check_source, "T-300")
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    (mit_rp_fork / "suite" / SPLITS).write_bytes(dump_splits({"mit-ticket": "train"}))
+    _write(
+        mit_rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/laundered-rp-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Laundered RP fork"
+summary = "Attempts MIT fork against re-sealed CC-BY-SA base."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "MIT"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/sa-ticket-desk@1.0.0"
+digest = "{rp_pkg_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(mit_rp_fork, "NOTICE", "MIT attempt\n")
+
+    # 1a. Unregistered forged sealed directory is refused everywhere.
+    with pytest.raises(ForkError) as exc_unreg_mat:
+        apply_fork_overrides(
+            mit_rp_fork, base=forged_rp_dir, destination=tmp_path / "forged_rp_mat_unreg"
+        )
+    assert exc_unreg_mat.value.code == "base_digest_unverifiable"
+
+    with pytest.raises(ForkError) as exc_unreg_seal:
+        seal_fork(
+            mit_rp_fork, base=forged_rp_dir, output_dir=tmp_path / "forged_rp_seal_unreg"
+        )
+    assert exc_unreg_seal.value.code == "base_digest_unverifiable"
+
+    unreg_cert = certify_package(
+        mit_rp_fork, base=forged_rp_dir, output_dir=tmp_path / "forged_rp_cert_unreg"
+    )
+    assert unreg_cert.exit_code == EXIT_BAD_INPUT
+    assert unreg_cert.error_code == "base_digest_unverifiable"
+
+    with pytest.raises(envkit_hub.HubError) as exc_unreg_push:
+        envkit_hub.push_package(
+            mit_rp_fork,
+            base=forged_rp_dir,
+            registry_dir=tmp_path / "forged_rp_push_unreg",
+            yes=True,
+        )
+    assert exc_unreg_push.value.code == "base_digest_unverifiable"
+
+    # 1b. Mutable pull ledger entry is also refused.
+    envkit_hub.record_pulled_package(
+        forged_rp_dir,
+        ref="@acme/sa-ticket-desk@1.0.0",
+        handle="acme",
+        name="sa-ticket-desk",
+        version="1.0.0",
+        package_digest=rp_pkg_digest,
+        source=PullSource.HUB,
+        environment_digest=forged_rp_env_digest,
+        mutable=True,
+    )
+    with pytest.raises(ForkError) as exc_mutable:
+        apply_fork_overrides(
+            mit_rp_fork, base=forged_rp_dir, destination=tmp_path / "forged_rp_mat_mutable"
+        )
+    assert exc_mutable.value.code == "base_digest_unverifiable"
+
+    # 1c. Register the legitimate base as non-mutable, then re-seal in place with MIT: digest mismatch catches it.
+    legit_rp_copy = tmp_path / "legit_rp_recorded"
+    shutil.copytree(rp_cert_dir, legit_rp_copy)
+    envkit_hub.record_pulled_package(
+        legit_rp_copy,
+        ref="@acme/sa-ticket-desk@1.0.0",
+        handle="acme",
+        name="sa-ticket-desk",
+        version="1.0.0",
+        package_digest=rp_pkg_digest,
+        source=PullSource.HUB,
+        environment_digest=rp_env_digest,
+        suite_digest=rp_suite_digest,
+        mutable=False,
+    )
+    resealed_env_digest = _reseal_directory_manifest(
+        legit_rp_copy / "environment",
+        ENVIRONMENT_MANIFEST,
+        _rewrite_rp_metadata_to_mit,
+    )
+    for suite_dirname in ("suite", "public_suite"):
+        if (legit_rp_copy / suite_dirname / SUITE_MANIFEST).is_file():
+            _reseal_directory_manifest(
+                legit_rp_copy / suite_dirname,
+                SUITE_MANIFEST,
+                lambda doc: doc.__setitem__(
+                    "environment", dict(doc["environment"], digest=resealed_env_digest)
+                ),
+            )
+
+    with pytest.raises(ForkError) as exc_rec_mat:
+        apply_fork_overrides(
+            mit_rp_fork, base=legit_rp_copy, destination=tmp_path / "forged_rp_mat_rec"
+        )
+    assert exc_rec_mat.value.code == "base_digest_mismatch"
+
+    with pytest.raises(ForkError) as exc_rec_seal:
+        seal_fork(
+            mit_rp_fork, base=legit_rp_copy, output_dir=tmp_path / "forged_rp_seal_rec"
+        )
+    assert exc_rec_seal.value.code == "base_digest_mismatch"
+
+    rec_cert = certify_package(
+        mit_rp_fork, base=legit_rp_copy, output_dir=tmp_path / "forged_rp_cert_rec"
+    )
+    assert rec_cert.exit_code == EXIT_BAD_INPUT
+    assert rec_cert.error_code == "base_digest_mismatch"
+
+    with pytest.raises(envkit_hub.HubError) as exc_rec_push:
+        envkit_hub.push_package(
+            mit_rp_fork,
+            base=legit_rp_copy,
+            base_trust=rp_pkg_digest,
+            registry_dir=tmp_path / "forged_rp_push_rec",
+            yes=True,
+        )
+    assert exc_rec_push.value.code in {"trust_digest_mismatch", "base_digest_mismatch"}
+
+    # 1d. Deleting suite/ from a recorded base is refused so held-out splits cannot be stripped.
+    stripped_suite_rp = tmp_path / "stripped_suite_rp"
+    shutil.copytree(rp_cert_dir, stripped_suite_rp)
+    envkit_hub.record_pulled_package(
+        stripped_suite_rp,
+        ref="@acme/sa-ticket-desk@1.0.0",
+        handle="acme",
+        name="sa-ticket-desk",
+        version="1.0.0",
+        package_digest=rp_pkg_digest,
+        source=PullSource.HUB,
+        environment_digest=rp_env_digest,
+        suite_digest=rp_suite_digest,
+        mutable=False,
+    )
+    shutil.rmtree(stripped_suite_rp / "suite")
+    shutil.rmtree(stripped_suite_rp / "public_suite")
+    with pytest.raises(ForkError) as exc_missing_suite:
+        apply_fork_overrides(
+            mit_rp_fork,
+            base=stripped_suite_rp,
+            destination=tmp_path / "stripped_suite_mat",
+        )
+    assert exc_missing_suite.value.code == "base_digest_mismatch"
+
+    # 2. Python-wheel CC-BY-SA-4.0 base copied, embedded manifest + release metadata edited to MIT, and re-sealed.
+    pw_base_src = _build_python_base(
+        tmp_path / "forge_pw_src",
+        name="@acme/sa-parcel-desk",
+        package_license="CC-BY-SA-4.0",
+    )
+    pw_cert_dir = tmp_path / "forge_pw_cert"
+    pw_cert = certify_package(pw_base_src, output_dir=pw_cert_dir)
+    assert pw_cert.exit_code == EXIT_CERTIFIED
+    pw_pkg_digest = pw_cert.certificate["package"]["digest"]
+    pw_env_digest = pw_cert.releases.environment
+    pw_suite_digest = pw_cert.releases.suite
+    assert pw_env_digest is not None
+    assert pw_suite_digest is not None
+
+    forged_pw_dir = tmp_path / "forged_pw_mit_base"
+    shutil.copytree(pw_cert_dir, forged_pw_dir)
+    embedded_toml = forged_pw_dir / "environment" / WORLD / "package" / "alk-env.toml"
+    embedded_toml.write_text(
+        embedded_toml.read_text(encoding="utf-8").replace(
+            'package = "CC-BY-SA-4.0"',
+            'package = "MIT"',
+        ),
+        encoding="utf-8",
+    )
+
+    def _rewrite_pw_metadata_to_mit(doc: dict[str, Any]) -> None:
+        metadata = dict(doc.get("metadata") or {})
+        metadata["license"] = "MIT"
+        metadata["license_spdx"] = "MIT"
+        metadata["package_digest"] = pw_pkg_digest
+        doc["metadata"] = metadata
+
+    forged_pw_env_digest = _reseal_directory_manifest(
+        forged_pw_dir / "environment",
+        ENVIRONMENT_MANIFEST,
+        _rewrite_pw_metadata_to_mit,
+    )
+    assert forged_pw_env_digest != pw_env_digest
+    for suite_dirname in ("suite", "public_suite"):
+        if (forged_pw_dir / suite_dirname / SUITE_MANIFEST).is_file():
+            _reseal_directory_manifest(
+                forged_pw_dir / suite_dirname,
+                SUITE_MANIFEST,
+                lambda doc: doc.__setitem__(
+                    "environment", dict(doc["environment"], digest=forged_pw_env_digest)
+                ),
+            )
+
+    mit_pw_fork = tmp_path / "mit_pw_fork"
+    _write(
+        mit_pw_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/laundered-pw-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Laundered PW fork"
+summary = "Attempts MIT fork against re-sealed CC-BY-SA python_wheel base."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "MIT"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "mit_pw_pkg.tasks:ForkTasks"
+verifier = "mit_pw_pkg.verify:Held"
+reference = "mit_pw_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/sa-parcel-desk@1.0.0"
+digest = "{pw_pkg_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(mit_pw_fork, "NOTICE", "MIT attempt\n")
+    _write(mit_pw_fork, "src/mit_pw_pkg/__init__.py", "")
+    _write(mit_pw_fork, "src/mit_pw_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(mit_pw_fork, "src/mit_pw_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(ForkError) as exc_pw_unreg:
+        seal_fork(
+            mit_pw_fork, base=forged_pw_dir, output_dir=tmp_path / "forged_pw_seal_unreg"
+        )
+    assert exc_pw_unreg.value.code == "base_digest_unverifiable"
+
+    envkit_hub.record_pulled_package(
+        pw_cert_dir,
+        ref="@acme/sa-parcel-desk@1.0.0",
+        handle="acme",
+        name="sa-parcel-desk",
+        version="1.0.0",
+        package_digest=pw_pkg_digest,
+        source=PullSource.HUB,
+        environment_digest=pw_env_digest,
+        suite_digest=pw_suite_digest,
+        mutable=False,
+    )
+    # Re-sealed copy matched by package_digest in ledger still fails on environment_digest mismatch.
+    with pytest.raises(ForkError) as exc_pw_rec_copy:
+        seal_fork(
+            mit_pw_fork, base=forged_pw_dir, output_dir=tmp_path / "forged_pw_seal_copy"
+        )
+    assert exc_pw_rec_copy.value.code == "base_digest_mismatch"
+
+    pw_rec_cert = certify_package(
+        mit_pw_fork, base=forged_pw_dir, output_dir=tmp_path / "forged_pw_cert_copy"
+    )
+    assert pw_rec_cert.exit_code == EXIT_BAD_INPUT
+    assert pw_rec_cert.error_code == "base_digest_mismatch"
+
+
+def test_unreadable_base_tasks_fails_closed_unmeasured_and_dead_helper_removed(
+    tmp_path: Path,
+) -> None:
+    assert not hasattr(envkit_fork, "_check_python_wheel_fork_split_leak")
+
+    broken_base_dir = _build_python_base(tmp_path / "broken_tasks_base")
+    _write(
+        broken_base_dir,
+        "src/parcel_desk/held/tasks.py",
+        "raise RuntimeError('broken base task source')\n",
+    )
+    broken_packed = pack(broken_base_dir, tmp_path / "broken_tasks_packed")
+
+    leaky_tasks_source = (
+        _FORK_TASKS_SOURCE.replace('return {"train": 2, "test": 0}', 'return {"train": 1, "test": 0}')
+        .replace('id=f"fork-train-{index:03d}",', 'id="test-000",')
+    )
+    fork_dir = tmp_path / "broken_base_fork"
+    _write(
+        fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/broken-base-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Fork of unreadable base tasks"
+summary = "Must return UNMEASURED rather than passing with an empty held-out set."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "broken_fork_pkg.tasks:ForkTasks"
+verifier = "broken_fork_pkg.verify:Held"
+reference = "broken_fork_pkg.verify:Solve"
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{broken_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(fork_dir, "NOTICE", "Fork notice\n")
+    _write(fork_dir, "src/broken_fork_pkg/__init__.py", "")
+    _write(fork_dir, "src/broken_fork_pkg/tasks.py", leaky_tasks_source)
+    _write(fork_dir, "src/broken_fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(ForkError) as exc_mat:
+        apply_fork_overrides(
+            fork_dir, base=broken_base_dir, destination=tmp_path / "broken_base_mat"
+        )
+    assert exc_mat.value.exit_code == EXIT_UNMEASURED
+    assert exc_mat.value.code == "base_tasks_unmeasurable"
+
+    with pytest.raises(ForkError) as exc_seal:
+        seal_fork(
+            fork_dir, base=broken_base_dir, output_dir=tmp_path / "broken_base_seal_out"
+        )
+    assert exc_seal.value.exit_code == EXIT_UNMEASURED
+    assert exc_seal.value.code == "base_tasks_unmeasurable"
+
+    cert_result = certify_package(
+        fork_dir, base=broken_base_dir, output_dir=tmp_path / "broken_base_cert_out"
+    )
+    assert cert_result.status is CertificationStatus.UNMEASURED
+    assert cert_result.exit_code == EXIT_UNMEASURED
+    assert cert_result.error_code == "base_tasks_unmeasurable"
+
+    # Corrupt splits.json on a release_pair base also fails closed with UNMEASURED.
+    corrupt_rp_base, _ = _build_presealed_release_pair_base(tmp_path / "corrupt_splits_rp")
+    (corrupt_rp_base / "suite" / SPLITS).write_text("{not-valid-json", encoding="utf-8")
+    corrupt_rp_packed = pack(corrupt_rp_base, tmp_path / "corrupt_splits_rp_packed")
+    corrupt_rp_fork = tmp_path / "corrupt_splits_fork"
+    _write(
+        corrupt_rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/corrupt-splits-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Corrupt base splits fork"
+summary = "Verifies unreadable base splits.json fails closed."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{corrupt_rp_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(corrupt_rp_fork, "NOTICE", "Notice\n")
+    with pytest.raises(ForkError) as exc_splits:
+        apply_fork_overrides(
+            corrupt_rp_fork,
+            base=corrupt_rp_base,
+            destination=tmp_path / "corrupt_splits_mat",
+        )
+    assert exc_splits.value.exit_code == EXIT_UNMEASURED
+    assert exc_splits.value.code == "base_splits_unmeasurable"
+
+
+def test_fork_extension_sql_blocks_attach_detach_pragma_vacuum_and_writes_no_files(
+    tmp_path: Path,
+) -> None:
+    root_base, _ = _build_presealed_release_pair_base(tmp_path / "sql_root_base")
+    root_packed = pack(root_base, tmp_path / "sql_root_packed")
+
+    def _build_sql_fork(dest: Path, sql_filename: str, sql_body: str) -> Path:
+        _write(
+            dest,
+            TOOLS,
+            json.dumps(
+                [
+                    {
+                        "name": "tag_ticket",
+                        "description": "Attach a tag to a ticket.",
+                        "parameters": {
+                            "type": "object",
+                            "required": ["ticket_id", "tag"],
+                            "properties": {
+                                "ticket_id": {"type": "string"},
+                                "tag": {"type": "string"},
+                            },
+                        },
+                        "mutates_state": True,
+                    }
+                ],
+                indent=2,
+            )
+            + "\n",
+        )
+        _write(dest, sql_filename, sql_body)
+        _write(
+            dest,
+            "handlers/tag_ticket.py",
+            (
+                "def handle(arguments, db):\n"
+                "    tid = arguments['ticket_id']\n"
+                "    tag = arguments['tag']\n"
+                "    db.execute('INSERT OR REPLACE INTO ticket_tags (ticket_id, tag) VALUES (?, ?)', (tid, tag))\n"
+                "    return {'ticket_id': tid, 'tag': tag}\n"
+            ),
+        )
+        tag_check = (
+            "def check(world, calls, reference=None):\n"
+            "    tags = {row['ticket_id']: row['tag'] for row in world.state().get('ticket_tags', [])}\n"
+            "    return None if tags.get('T-300') == 'urgent' else 'tag missing'\n"
+        )
+        _write_ticket_scenario(
+            dest / "suite",
+            folder_name="sql_case",
+            scenario_key="sql-case",
+            ticket_id="T-300",
+            note="sql-note",
+            goal_name="sql_goal",
+            check_source=tag_check,
+            extra_solution_calls=[
+                {
+                    "tool": "tag_ticket",
+                    "arguments": {"ticket_id": "T-300", "tag": "urgent"},
+                    "environment_arguments": {},
+                }
+            ],
+        )
+        _write(
+            dest / "suite",
+            SUB_GOALS,
+            json.dumps(
+                {
+                    "sub_goals": [
+                        _sub_goal_entry("sql_goal", "Tag written.", tag_check, "T-300")
+                    ],
+                    "suite_evals": [],
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        (dest / "suite" / SPLITS).write_bytes(dump_splits({"sql-case": "train"}))
+        _write(
+            dest,
+            "alk-env.toml",
+            f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/sql-tools-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "SQL tools fork"
+summary = "Tests SQL sandboxing during fork materialization."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{root_packed.package_digest}"
+override = ["tasks", "tools"]
+""",
+        )
+        _write(dest, "NOTICE", "SQL fork notice\n")
+        return dest
+
+    planted_target = tmp_path / "planted_verdict.sqlite"
+    escaped_target = str(planted_target).replace("'", "''")
+    hostile_cases = [
+        (
+            "attach",
+            "world.sql",
+            f"ATTACH DATABASE '{escaped_target}' AS pwn;\nCREATE TABLE pwn.x (v TEXT);\n",
+        ),
+        (
+            "detach",
+            "world.sql",
+            "DETACH DATABASE main;\n",
+        ),
+        (
+            "pragma",
+            "world.sql",
+            "PRAGMA writable_schema = ON;\n",
+        ),
+        (
+            "vacuum",
+            "world.sql",
+            "VACUUM;\n",
+        ),
+        (
+            "vacuum_into",
+            "world.sql",
+            f"VACUUM INTO '{escaped_target}';\n",
+        ),
+        (
+            "comment_obfuscated_vacuum_into",
+            "world_extra.sql",
+            f"CREATE TABLE ticket_tags (ticket_id TEXT PRIMARY KEY, tag TEXT);\n/* harmless */VACUUM/*x*/INTO '{escaped_target}';\n",
+        ),
+        (
+            "line_comment_attach",
+            "world_extra.sql",
+            f"-- setup comment\nATTACH DATABASE '{escaped_target}' AS pwn;\n",
+        ),
+        (
+            "load_extension",
+            "world.sql",
+            "SELECT load_extension('/nonexistent/evil.so');\n",
+        ),
+    ]
+
+    for case_name, sql_filename, sql_body in hostile_cases:
+        hostile_fork = _build_sql_fork(
+            tmp_path / f"hostile_sql_{case_name}",
+            sql_filename,
+            sql_body,
+        )
+        with pytest.raises(ForkError) as exc_mat:
+            apply_fork_overrides(
+                hostile_fork,
+                base=root_base,
+                destination=tmp_path / f"hostile_mat_{case_name}",
+            )
+        assert exc_mat.value.code == "environment_extension_invalid"
+        assert exc_mat.value.exit_code == EXIT_REJECTED
+        assert not planted_target.exists()
+
+    # Also verify seal_fork, certify_package, and push_package reject hostile SQL with zero planted files.
+    vacuum_fork = tmp_path / "hostile_sql_comment_obfuscated_vacuum_into"
+    with pytest.raises(ForkError) as exc_seal:
+        seal_fork(
+            vacuum_fork, base=root_base, output_dir=tmp_path / "hostile_seal_out"
+        )
+    assert exc_seal.value.code == "environment_extension_invalid"
+    assert not planted_target.exists()
+
+    cert_hostile = certify_package(
+        vacuum_fork, base=root_base, output_dir=tmp_path / "hostile_cert_out"
+    )
+    assert cert_hostile.exit_code == EXIT_REJECTED
+    assert cert_hostile.error_code == "environment_extension_invalid"
+    assert not planted_target.exists()
+
+    with pytest.raises(envkit_hub.HubError) as exc_push:
+        envkit_hub.push_package(
+            vacuum_fork,
+            base=root_base,
+            registry_dir=tmp_path / "hostile_push_reg",
+            yes=True,
+        )
+    assert exc_push.value.code == "environment_extension_invalid"
+    assert not planted_target.exists()
+
+    # Legitimate DDL/DML + comments/string literals mentioning forbidden words still succeed.
+    legit_sql_fork = _build_sql_fork(
+        tmp_path / "legit_sql_fork",
+        "world_extra.sql",
+        (
+            "-- comment mentioning ATTACH DETACH PRAGMA VACUUM\n"
+            "/* block comment VACUUM INTO '/tmp/ignored' */\n"
+            "CREATE TABLE ticket_tags (ticket_id TEXT PRIMARY KEY, tag TEXT);\n"
+            "CREATE INDEX idx_ticket_tags_tag ON ticket_tags(tag);\n"
+            "INSERT INTO ticket_tags (ticket_id, tag) VALUES ('T-999', 'vacuum attach pragma');\n"
+        ),
+    )
+    legit_sealed = seal_fork(
+        legit_sql_fork,
+        base=root_base,
+        output_dir=tmp_path / "legit_sql_out",
+    )
+    assert legit_sealed.exit_code == EXIT_CERTIFIED
+    assert not planted_target.exists()
+
 
 
 

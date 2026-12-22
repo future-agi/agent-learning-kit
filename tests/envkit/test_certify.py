@@ -3264,3 +3264,48 @@ if __name__ == "__main__":
     assert c7_real.status is CheckStatus.FAILED
     assert c7_real.code == "splits_count_mismatch"
     assert not (real_out / "bundle").exists()
+
+
+def test_validate_base_package_fails_closed_unmeasured_on_unreadable_tasks(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.envkit.certify import _validate_base_package
+    from fi.alk.envkit.manifest import load_manifest
+
+    broken_base = _build_python_wheel_package(
+        tmp_path / "broken_base",
+        name="@acme/broken-base",
+        tasks_source="raise RuntimeError('base tasks import failed')\n",
+        train=1,
+        test=1,
+    )
+    packed_base = pack(broken_base, tmp_path / "broken_base_packed")
+
+    fork_dir = _build_python_wheel_package(
+        tmp_path / "fork_pkg",
+        name="@acme/fork-of-broken",
+        train=1,
+        test=0,
+        base_section=(
+            "\n[base]\n"
+            'ref = "@acme/broken-base@1.0.0"\n'
+            f'digest = "{packed_base.package_digest}"\n'
+            'override = ["tasks"]\n'
+        ),
+    )
+    fork_manifest = load_manifest(fork_dir)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    held_out, err_code, err_detail, err_exit = _validate_base_package(
+        fork_manifest,
+        broken_base,
+        scratch,
+        hosted=False,
+        environ=None,
+    )
+    assert held_out == frozenset()
+    assert err_exit == EXIT_UNMEASURED
+    assert err_code == "base_tasks_unmeasurable"
+    assert "entrypoints.tasks" in err_detail
+

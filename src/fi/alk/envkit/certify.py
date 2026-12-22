@@ -102,6 +102,7 @@ from .licenses import (
     validate_fork_licenses,
 )
 from .manifest import (
+    MANIFEST_FILENAME,
     EnvPackageManifest,
     ManifestError,
     PackageKind,
@@ -904,8 +905,19 @@ def _stage_package_source(
                 f"Package path must be a directory or archive: {package_path}",
             )
 
+        manifest_file = package_path / MANIFEST_FILENAME
+        if manifest_file.is_symlink():
+            raise SymlinkError(
+                f"Symlink is not allowed for {MANIFEST_FILENAME}",
+                path=MANIFEST_FILENAME,
+            )
         manifest = load_manifest(package_path)
         lock_file = package_path / LOCK_FILENAME
+        if lock_file.is_symlink():
+            raise SymlinkError(
+                f"Symlink is not allowed for {LOCK_FILENAME}",
+                path=LOCK_FILENAME,
+            )
         if lock_file.is_file():
             lock = verify_lock(package_path, expected_digest=expected_digest)
             selection = select(package_path, lock.manifest, exclude_paths=exclude_paths)
@@ -971,6 +983,207 @@ def _stage_package_source(
         return None, "package_read_error", str(exc)
 
 
+@dataclass(frozen=True)
+class _LoadedBasePackage:
+    staged: _StagedPackage
+    base_ref: str
+    base_suite_dir: Path | None
+    held_out_keys: frozenset[str]
+
+
+def _collect_base_held_out_keys(
+    *,
+    kind: PackageKind,
+    base_dir: Path,
+    base_manifest: EnvPackageManifest | None,
+    base_suite_dir: Path | None,
+    extra_held_out_ids: Sequence[str] = (),
+    hosted: bool,
+    environ: Mapping[str, str] | None,
+) -> tuple[frozenset[str], str, str, int]:
+    """Collect base held-out task IDs, failing closed with EXIT_UNMEASURED on load error."""
+    held_out: set[str] = {
+        key.strip()
+        for key in extra_held_out_ids
+        if isinstance(key, str) and key.strip()
+    }
+    has_suite_splits = False
+    if base_suite_dir is not None:
+        splits_path = base_suite_dir / SPLITS
+        if splits_path.exists() or splits_path.is_symlink():
+            try:
+                _split_map, historical_held_out = _read_split_assignments(base_suite_dir)
+            except (PublicSuiteError, ReleaseError, OSError, json.JSONDecodeError) as exc:
+                return (
+                    frozenset(),
+                    "base_splits_unmeasurable",
+                    f"Failed to read base held-out splits from {splits_path}: {exc}",
+                    EXIT_UNMEASURED,
+                )
+            held_out.update(historical_held_out)
+            has_suite_splits = True
+
+    if (
+        kind is PackageKind.PYTHON_WHEEL
+        and not has_suite_splits
+        and base_manifest is not None
+        and base_manifest.entrypoints is not None
+        and base_manifest.entrypoints.tasks is not None
+    ):
+        try:
+            with PackageHost.from_directory(
+                base_dir,
+                manifest=base_manifest,
+                hosted=hosted,
+                environ=environ,
+            ) as base_host:
+                with base_host.open_verifier() as base_verifier:
+                    base_splits = base_verifier.splits()
+                    for split_name in ("validation", "test"):
+                        for idx in range(base_splits.get(split_name, 0)):
+                            held_out.add(base_verifier.task(split_name, idx).id)
+        except IsolationError as exc:
+            return (
+                frozenset(),
+                "isolation_unavailable",
+                f"isolation_unavailable: {exc}",
+                EXIT_UNMEASURED,
+            )
+        except ChildTimeoutError as exc:
+            return (
+                frozenset(),
+                "task_load_timeout",
+                f"Timed out inspecting base held-out tasks: {exc}",
+                EXIT_UNMEASURED,
+            )
+        except (PackageHostError, PackageError, FileSelectionError, OSError) as exc:
+            return (
+                frozenset(),
+                "base_tasks_unmeasurable",
+                f"Cannot load base entrypoints.tasks ({base_manifest.entrypoints.tasks!r}) "
+                f"to verify held-out tasks: {exc}",
+                EXIT_UNMEASURED,
+            )
+
+    return frozenset(held_out), "", "", EXIT_CERTIFIED
+
+
+def _load_staged_base_package(
+    base_path: Path,
+    fork_manifest: EnvPackageManifest,
+    scratch: Path,
+    *,
+    validate_licenses: bool = True,
+    collect_held_out: bool = True,
+    extra_held_out_ids: Sequence[str] = (),
+    hosted: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[_LoadedBasePackage | None, str, str, int]:
+    """Load and verify a package-format ``--base`` (archive or manifest directory)."""
+    if fork_manifest.base is None:
+        return (
+            None,
+            "unexpected_base",
+            "--base was provided, but alk-env.toml declares no [base] table",
+            EXIT_BAD_INPUT,
+        )
+
+    if not base_path.exists():
+        return (
+            None,
+            "base_not_found",
+            f"Base package path not found: {base_path}",
+            EXIT_BAD_INPUT,
+        )
+
+    staged_base, err_code, err_detail = _stage_package_source(base_path, scratch)
+    if staged_base is None:
+        if (
+            base_path.is_dir()
+            and not (base_path / LOCK_FILENAME).is_file()
+            and err_code in ("withheld_glob_invalid", "entrypoint_missing")
+        ):
+            return (
+                None,
+                "base_digest_unverifiable",
+                f"Cannot cryptographically verify base package digest at {base_path} "
+                f"without {LOCK_FILENAME}: {err_detail}",
+                EXIT_BAD_INPUT,
+            )
+        if err_code == "package_unsafe_path":
+            mapped_code = "package_unsafe_path"
+        elif "digest mismatch" in err_detail.lower() or "hash mismatch" in err_detail.lower():
+            mapped_code = "base_digest_mismatch"
+        else:
+            mapped_code = f"base_{err_code}"
+        return None, mapped_code, f"Invalid base package: {err_detail}", EXIT_BAD_INPUT
+
+    base_ref = staged_base.manifest.ref.canonical
+    if base_ref != fork_manifest.base.ref:
+        return (
+            None,
+            "base_ref_mismatch",
+            f"Base package ref {base_ref!r} does not match manifest base.ref "
+            f"{fork_manifest.base.ref!r}",
+            EXIT_BAD_INPUT,
+        )
+    if staged_base.package_digest != fork_manifest.base.digest:
+        return (
+            None,
+            "base_digest_mismatch",
+            f"Base package digest {staged_base.package_digest} does not match "
+            f"manifest base.digest {fork_manifest.base.digest}",
+            EXIT_BAD_INPUT,
+        )
+
+    if validate_licenses:
+        try:
+            validate_fork_licenses(
+                base_package_license=staged_base.manifest.license.package,
+                fork_package_license=fork_manifest.license.package,
+                base_data_licenses=[
+                    entry.spdx for entry in staged_base.manifest.license.data
+                ],
+                fork_data_licenses=[
+                    entry.spdx for entry in fork_manifest.license.data
+                ],
+            )
+        except LicenseViolationError as exc:
+            return None, "license_fork_violation", str(exc), EXIT_REJECTED
+
+    base_suite_dir: Path | None = None
+    if staged_base.manifest.kind is PackageKind.RELEASE_PAIR and staged_base.manifest.release:
+        candidate_suite = staged_base.work_dir / staged_base.manifest.release.root / "suite"
+        if candidate_suite.is_dir():
+            base_suite_dir = candidate_suite
+
+    held_out_keys: frozenset[str] = frozenset()
+    if collect_held_out:
+        held_out_keys, held_code, held_detail, held_exit = _collect_base_held_out_keys(
+            kind=staged_base.manifest.kind,
+            base_dir=staged_base.work_dir,
+            base_manifest=staged_base.manifest,
+            base_suite_dir=base_suite_dir,
+            extra_held_out_ids=extra_held_out_ids,
+            hosted=hosted,
+            environ=environ,
+        )
+        if held_code:
+            return None, held_code, held_detail, held_exit
+
+    return (
+        _LoadedBasePackage(
+            staged=staged_base,
+            base_ref=base_ref,
+            base_suite_dir=base_suite_dir,
+            held_out_keys=held_out_keys,
+        ),
+        "",
+        "",
+        EXIT_CERTIFIED,
+    )
+
+
 def _validate_base_package(
     manifest: EnvPackageManifest,
     base_path: Path | None,
@@ -986,88 +1199,20 @@ def _validate_base_package(
     if base_path is None:
         return frozenset(), "", "", EXIT_CERTIFIED
 
-    if manifest.base is None:
-        return (
-            frozenset(),
-            "unexpected_base",
-            "--base was provided, but alk-env.toml declares no [base] table",
-            EXIT_BAD_INPUT,
-        )
-
     base_scratch = scratch / "base_pkg"
     base_scratch.mkdir(parents=True, exist_ok=True)
-    staged_base, err_code, err_detail = _stage_package_source(base_path, base_scratch)
-    if staged_base is None:
-        return (
-            frozenset(),
-            f"base_{err_code}",
-            f"Invalid base package: {err_detail}",
-            EXIT_BAD_INPUT,
-        )
-
-    base_ref = staged_base.manifest.ref.canonical
-    if base_ref != manifest.base.ref:
-        return (
-            frozenset(),
-            "base_ref_mismatch",
-            f"Base package ref {base_ref!r} does not match manifest base.ref {manifest.base.ref!r}",
-            EXIT_BAD_INPUT,
-        )
-    if staged_base.package_digest != manifest.base.digest:
-        return (
-            frozenset(),
-            "base_digest_mismatch",
-            f"Base package digest {staged_base.package_digest} does not match "
-            f"manifest base.digest {manifest.base.digest}",
-            EXIT_BAD_INPUT,
-        )
-
-    try:
-        validate_fork_licenses(
-            base_package_license=staged_base.manifest.license.package,
-            fork_package_license=manifest.license.package,
-            base_data_licenses=[entry.spdx for entry in staged_base.manifest.license.data],
-            fork_data_licenses=[entry.spdx for entry in manifest.license.data],
-        )
-    except LicenseViolationError as exc:
-        return frozenset(), "license_fork_violation", str(exc), EXIT_REJECTED
-
-    held_out_keys: set[str] = set()
-    if staged_base.manifest.kind is PackageKind.RELEASE_PAIR and staged_base.manifest.release:
-        base_release_root = staged_base.work_dir / staged_base.manifest.release.root
-        suite_dir = base_release_root / "suite"
-        if (suite_dir / SPLITS).is_file():
-            try:
-                _split_map, historical_held_out = _read_split_assignments(suite_dir)
-                held_out_keys.update(historical_held_out)
-            except (PublicSuiteError, ReleaseError, OSError, json.JSONDecodeError):
-                pass
-    elif (
-        staged_base.manifest.kind is PackageKind.PYTHON_WHEEL
-        and staged_base.manifest.entrypoints is not None
-        and staged_base.manifest.entrypoints.tasks is not None
-    ):
-        try:
-            with PackageHost.from_directory(
-                staged_base.work_dir,
-                manifest=staged_base.manifest,
-                hosted=hosted,
-                environ=environ,
-            ) as base_host:
-                with base_host.open_verifier() as base_verifier:
-                    base_splits = base_verifier.splits()
-                    for split_name in ("validation", "test"):
-                        for idx in range(base_splits.get(split_name, 0)):
-                            held_out_keys.add(base_verifier.task(split_name, idx).id)
-        except IsolationError as exc:
-            return frozenset(), "isolation_unavailable", str(exc), EXIT_UNMEASURED
-        except ChildTimeoutError as exc:
-            return frozenset(), "task_load_timeout", str(exc), EXIT_UNMEASURED
-        except (PackageHostError, PackageError, OSError):
-            # A pulled public base has no withheld tasks entrypoint; skip base held-out lookup.
-            pass
-
-    return frozenset(held_out_keys), "", "", EXIT_CERTIFIED
+    loaded_base, err_code, err_detail, err_exit = _load_staged_base_package(
+        base_path,
+        manifest,
+        base_scratch,
+        validate_licenses=True,
+        collect_held_out=True,
+        hosted=hosted,
+        environ=environ,
+    )
+    if loaded_base is None:
+        return frozenset(), err_code, err_detail, err_exit
+    return loaded_base.held_out_keys, "", "", EXIT_CERTIFIED
 
 
 def _check_license_policy(
@@ -1318,6 +1463,17 @@ class _RunContext:
         )
 
 
+def _format_sandbox_violation_detail(
+    roles: Sequence[str],
+    violations: Sequence[str],
+) -> str:
+    roles_label = ", ".join(dict.fromkeys(roles)) or "child"
+    sample = ", ".join(list(dict.fromkeys(violations))[:5])
+    if sample:
+        return f"Isolated {roles_label} child violated sandbox policy: {sample}"
+    return f"Isolated {roles_label} child violated sandbox policy"
+
+
 def _grade_runs_in_verifier(
     host: PackageHost,
     runs: Sequence[FinishedRun | None],
@@ -1447,8 +1603,19 @@ def _run_python_wheel_checks_c2_c3(
     except (IsolationError, PackageHostError) as exc:
         return _infra_error("isolation_unavailable", str(exc))
 
+    nop_sandbox_violations = host.sandbox_violations
+    nop_sandbox_roles = host.sandbox_violation_roles
     nop_lingering = host.lingering_processes_detected
     ref_lingering = False
+    ref_sandbox_violations: list[str] = []
+
+    def _collect_reference_signals(ref_child: ReferenceChild) -> None:
+        nonlocal ref_lingering
+        if ref_child.lingering_processes_detected:
+            ref_lingering = True
+        for item in ref_child.sandbox_violations:
+            if item not in ref_sandbox_violations:
+                ref_sandbox_violations.append(item)
 
     nop_passed_list: list[bool | None] = []
     for idx, outcome in enumerate(nop_outcomes):
@@ -1483,8 +1650,7 @@ def _run_python_wheel_checks_c2_c3(
                     if reference is None or not reference.is_alive:
                         if reference is not None:
                             reference.close()
-                            if reference.lingering_processes_detected:
-                                ref_lingering = True
+                            _collect_reference_signals(reference)
                         reference = ReferenceChild(
                             mode=host.isolation_mode,
                             payload=host.payload,
@@ -1524,10 +1690,10 @@ def _run_python_wheel_checks_c2_c3(
                         reference.solve(task, _forward_tool_call)
                     except (PackageChildError, ChildTimeoutError) as exc:
                         ref_error = str(exc)
+                        _collect_reference_signals(reference)
                         if not reference.is_alive:
                             reference.close()
-                            if reference.lingering_processes_detected:
-                                ref_lingering = True
+                            _collect_reference_signals(reference)
                             reference = None
 
                     if world.is_alive:
@@ -1556,16 +1722,14 @@ def _run_python_wheel_checks_c2_c3(
                         world = None
                     if reference is not None and not reference.is_alive:
                         reference.close()
-                        if reference.lingering_processes_detected:
-                            ref_lingering = True
+                        _collect_reference_signals(reference)
                         reference = None
                 except PackageHostError as exc:
                     return _infra_error("isolation_unavailable", str(exc))
         finally:
             if reference is not None:
                 reference.close()
-                if reference.lingering_processes_detected:
-                    ref_lingering = True
+                _collect_reference_signals(reference)
             if world is not None:
                 world.close()
 
@@ -1637,7 +1801,16 @@ def _run_python_wheel_checks_c2_c3(
     flaky = [item for item in outcomes if item.verdict == "flaky"]
     unavailable = [item for item in outcomes if item.verdict == "unavailable"]
 
-    if nop_lingering:
+    if nop_sandbox_violations:
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.FAILED,
+            "sandbox_violation",
+            _format_sandbox_violation_detail(
+                nop_sandbox_roles, nop_sandbox_violations
+            ),
+        )
+    elif nop_lingering:
         c3 = CheckResult(
             CheckId.C3,
             CheckStatus.FAILED,
@@ -1670,7 +1843,20 @@ def _run_python_wheel_checks_c2_c3(
             f"{total_checked} of {total_checked} tasks failed nop as expected",
         )
 
-    if host.lingering_processes_detected or ref_lingering:
+    all_sandbox_violations = list(
+        dict.fromkeys([*host.sandbox_violations, *ref_sandbox_violations])
+    )
+    if all_sandbox_violations:
+        sandbox_roles = list(host.sandbox_violation_roles)
+        if ref_sandbox_violations and "reference" not in sandbox_roles:
+            sandbox_roles.append("reference")
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.FAILED,
+            "sandbox_violation",
+            _format_sandbox_violation_detail(sandbox_roles, all_sandbox_violations),
+        )
+    elif host.lingering_processes_detected or ref_lingering:
         lingering_sources = list(host.lingering_roles)
         if ref_lingering and "reference" not in lingering_sources:
             lingering_sources.append("reference")
@@ -2633,6 +2819,19 @@ def _certify_python_wheel(
                 checks=[c1],
             )
         except PackageChildError as exc:
+            if exc.code == "sandbox_violation" or host.sandbox_violations_detected:
+                detail = _format_sandbox_violation_detail(
+                    host.sandbox_violation_roles or ("world",),
+                    host.sandbox_violations or (str(exc),),
+                )
+                c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "sandbox_violation", detail)
+                return ctx.fail(
+                    CertificationStatus.REJECTED,
+                    EXIT_REJECTED,
+                    "sandbox_violation",
+                    detail,
+                    checks=[c1],
+                )
             code = (
                 "world_imports_withheld"
                 if exc.exception_type in {"ModuleNotFoundError", "ImportError", "FileNotFoundError"}
@@ -2649,6 +2848,20 @@ def _certify_python_wheel(
                 EXIT_UNMEASURED,
                 "isolation_unavailable",
                 str(exc),
+                checks=[c1],
+            )
+
+        if host.sandbox_violations_detected:
+            detail = _format_sandbox_violation_detail(
+                host.sandbox_violation_roles,
+                host.sandbox_violations,
+            )
+            c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "sandbox_violation", detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                "sandbox_violation",
+                detail,
                 checks=[c1],
             )
 
@@ -2747,6 +2960,19 @@ def _certify_python_wheel(
                 checks=[c1],
             )
         except PackageChildError as exc:
+            if exc.code == "sandbox_violation" or host.sandbox_violations_detected:
+                detail = _format_sandbox_violation_detail(
+                    host.sandbox_violation_roles or ("verifier",),
+                    host.sandbox_violations or (str(exc),),
+                )
+                c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "sandbox_violation", detail)
+                return ctx.fail(
+                    CertificationStatus.REJECTED,
+                    EXIT_REJECTED,
+                    "sandbox_violation",
+                    detail,
+                    checks=[c1, c7],
+                )
             c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "task_load_failed", str(exc))
             return ctx.fail(
                 CertificationStatus.REJECTED,
@@ -2762,6 +2988,20 @@ def _certify_python_wheel(
                 "isolation_unavailable",
                 str(exc),
                 checks=[c1],
+            )
+
+        if host.sandbox_violations_detected:
+            detail = _format_sandbox_violation_detail(
+                host.sandbox_violation_roles,
+                host.sandbox_violations,
+            )
+            c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "sandbox_violation", detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                "sandbox_violation",
+                detail,
+                checks=[c1, c7],
             )
 
         if host.lingering_processes_detected:
@@ -2996,7 +3236,17 @@ def _certify_python_wheel(
                 and sealed_first.public_suite_archive_sha256
                 == sealed_second.public_suite_archive_sha256
             )
-            if host.lingering_processes_detected:
+            if host.sandbox_violations_detected:
+                c6 = CheckResult(
+                    CheckId.C6,
+                    CheckStatus.FAILED,
+                    "sandbox_violation",
+                    _format_sandbox_violation_detail(
+                        host.sandbox_violation_roles,
+                        host.sandbox_violations,
+                    ),
+                )
+            elif host.lingering_processes_detected:
                 c6 = CheckResult(
                     CheckId.C6,
                     CheckStatus.FAILED,

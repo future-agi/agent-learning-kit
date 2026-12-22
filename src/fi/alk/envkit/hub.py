@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -57,6 +58,10 @@ from fi.alk.harness.releases import (
     _verify_files,
     load_environment_release,
     load_suite_release,
+)
+from fi.alk.harness.secrets import (
+    RUNTIME_CONFIGURATION_NAMES_ENV,
+    is_hosted_or_sandbox_process,
 )
 from fi.alk.harness.submit_secrets import SecretPlan
 
@@ -817,25 +822,19 @@ def _is_loopback_url(url: str) -> bool:
     return hostname in {"127.0.0.1", "localhost", "::1"}
 
 
-def _resolve_base_url(
-    base_url: str | None,
-    environ: Mapping[str, str],
-) -> str:
-    resolved = (
-        base_url
-        or environ.get(harness_platform.BASE_URL[0])
-        or environ.get(harness_platform.BASE_URL[1])
-        or "https://api.futureagi.com"
-    ).strip()
-    parsed = urlsplit(resolved)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise HubError(
-            f"invalid platform base URL {resolved!r}.",
-            "set HARNESS_PLATFORM_URL or FI_BASE_URL to a valid http(s) URL.",
-            exit_code=EXIT_BAD_INPUT,
-            code="invalid_base_url",
-        )
-    return resolved.rstrip("/")
+_DEFAULT_PLATFORM_BASE_URL: Final[str] = "https://api.futureagi.com"
+_PLATFORM_CREDENTIAL_LOCK = threading.Lock()
+_ENV_MISSING: Final[object] = object()
+_PLATFORM_CREDENTIAL_ENV_VARS: Final[tuple[str, ...]] = (
+    *harness_platform.BASE_URL,
+    *harness_platform.API_KEY,
+    *harness_platform.SECRET_KEY,
+)
+_PLATFORM_RESOLVE_ENV_VARS: Final[tuple[str, ...]] = (
+    *_PLATFORM_CREDENTIAL_ENV_VARS,
+    "ALK_HOSTED_EXECUTION",
+    RUNTIME_CONFIGURATION_NAMES_ENV,
+)
 
 
 def _excluded_repository_env_names(environ: Mapping[str, str]) -> set[str]:
@@ -858,6 +857,56 @@ def _is_malformed_header_token(raw_token: str) -> bool:
         char.isspace() or ord(char) < 0x21 or ord(char) > 0x7E
         for char in raw_token
     )
+
+
+def _validate_platform_base_url(resolved_url: str) -> str:
+    try:
+        parsed = urlsplit(resolved_url)
+    except ValueError:
+        parsed = None
+    if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HubError(
+            f"invalid platform base URL {resolved_url!r}.",
+            f"set {harness_platform.BASE_URL[0]} or {harness_platform.BASE_URL[1]} to a valid http(s) URL.",
+            exit_code=EXIT_BAD_INPUT,
+            code="invalid_base_url",
+        )
+    return resolved_url.rstrip("/")
+
+
+def _resolve_public_base_url(
+    base_url: str | None,
+    environ: Mapping[str, str],
+) -> str:
+    excluded = _excluded_repository_env_names(environ)
+    hosted_process = is_hosted_or_sandbox_process(environ)
+    platform_url_name, fi_url_name = harness_platform.BASE_URL
+    platform_url = (
+        "" if platform_url_name in excluded else environ.get(platform_url_name, "").strip()
+    )
+    fi_url = "" if fi_url_name in excluded else environ.get(fi_url_name, "").strip()
+
+    explicit_base_url = (base_url or "").strip()
+    if explicit_base_url:
+        resolved_url = explicit_base_url
+    elif platform_url:
+        resolved_url = platform_url
+    elif hosted_process:
+        resolved_url = ""
+    elif fi_url:
+        resolved_url = fi_url
+    else:
+        resolved_url = _DEFAULT_PLATFORM_BASE_URL
+
+    if not resolved_url:
+        raise HubError(
+            f"missing Future AGI platform URL ({platform_url_name}).",
+            f"export {platform_url_name} (or pass '--base-url URL' / '--registry DIR').",
+            exit_code=EXIT_BAD_INPUT,
+            code="missing_credentials",
+        )
+
+    return _validate_platform_base_url(resolved_url)
 
 
 def _resolve_hub_token(environ: Mapping[str, str]) -> str:
@@ -918,30 +967,84 @@ def _hub_token_headers(hub_token: str) -> dict[str, str]:
     )
 
 
-def _resolve_platform_keys(
+def _resolve_platform_credentials(
+    base_url: str | None,
     environ: Mapping[str, str],
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     excluded = _excluded_repository_env_names(environ)
-    api_key = ""
-    secret_key = ""
-    for api_name, secret_name in zip(
-        _mode.PLATFORM_KEY_NAMES[::2],
-        _mode.PLATFORM_KEY_NAMES[1::2],
-        strict=True,
-    ):
-        cand_api = "" if api_name in excluded else environ.get(api_name, "").strip()
-        cand_secret = "" if secret_name in excluded else environ.get(secret_name, "").strip()
-        if cand_api or cand_secret:
-            api_key, secret_key = cand_api, cand_secret
-            break
+    excluded_credential_vars = excluded.intersection(_PLATFORM_CREDENTIAL_ENV_VARS)
+
+    with _PLATFORM_CREDENTIAL_LOCK:
+        if environ is os.environ and not excluded_credential_vars:
+            env_url, api_key, secret_key = harness_platform._platform_credentials()
+        else:
+            saved: dict[str, str | object] = {}
+            try:
+                for name in _PLATFORM_RESOLVE_ENV_VARS:
+                    saved[name] = os.environ.get(name, _ENV_MISSING)
+                    if name in excluded_credential_vars or name not in environ:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = environ[name]
+                env_url, api_key, secret_key = harness_platform._platform_credentials()
+            finally:
+                for name, previous in saved.items():
+                    if previous is _ENV_MISSING:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = str(previous)
+
+    platform_family_active = is_hosted_or_sandbox_process(environ) or any(
+        name not in excluded_credential_vars and bool(environ.get(name, "").strip())
+        for name in (
+            harness_platform.BASE_URL[0],
+            harness_platform.API_KEY[0],
+            harness_platform.SECRET_KEY[0],
+        )
+    )
+
+    explicit_base_url = (base_url or "").strip()
+    if explicit_base_url:
+        resolved_url = explicit_base_url
+    elif env_url:
+        resolved_url = env_url
+    elif platform_family_active:
+        resolved_url = ""
+    else:
+        resolved_url = _DEFAULT_PLATFORM_BASE_URL
+
+    if resolved_url:
+        resolved_url = _validate_platform_base_url(resolved_url)
+
     if not api_key or not secret_key:
+        if platform_family_active:
+            key_names = (
+                f"{harness_platform.API_KEY[0]} and {harness_platform.SECRET_KEY[0]}"
+            )
+            raise HubError(
+                f"missing Future AGI platform credentials ({key_names}).",
+                f"export {harness_platform.BASE_URL[0]}, {harness_platform.API_KEY[0]}, and "
+                f"{harness_platform.SECRET_KEY[0]} (or use '--registry DIR').",
+                exit_code=EXIT_BAD_INPUT,
+                code="missing_credentials",
+            )
+        key_names = f"{harness_platform.API_KEY[1]} and {harness_platform.SECRET_KEY[1]}"
         raise HubError(
-            "missing Future AGI platform credentials (FI_API_KEY and FI_SECRET_KEY).",
-            "export FI_API_KEY and FI_SECRET_KEY (or publish locally with '--registry DIR').",
+            f"missing Future AGI platform credentials ({key_names}).",
+            f"export {key_names} (or use '--registry DIR').",
             exit_code=EXIT_BAD_INPUT,
             code="missing_credentials",
         )
-    return api_key, secret_key
+
+    if not resolved_url:
+        raise HubError(
+            f"missing Future AGI platform URL ({harness_platform.BASE_URL[0]}).",
+            f"export {harness_platform.BASE_URL[0]} (or pass '--base-url URL' / '--registry DIR').",
+            exit_code=EXIT_BAD_INPUT,
+            code="missing_credentials",
+        )
+
+    return resolved_url, api_key, secret_key
 
 
 def _platform_headers(
@@ -1575,14 +1678,22 @@ def _write_trust_ledger_record(
     active_env = os.environ if environ is None else environ
     ledger_file = _resolve_trust_ledger_path(ledger_path, active_env)
     normalized_dest = str(Path(record.destination).expanduser().resolve())
-    with _file_lock(ledger_file.parent / ".pulled_packages.lock", exclusive=True):
-        existing = _load_trust_ledger_unlocked(ledger_file)
-        existing[normalized_dest] = record
-        payload = {
-            "schema_version": TRUST_LEDGER_SCHEMA_VERSION,
-            "packages": {key: existing[key].to_dict() for key in sorted(existing)},
-        }
-        _write_json_atomic(ledger_file, payload, prefix=".pulled-packages-")
+    try:
+        with _file_lock(ledger_file.parent / ".pulled_packages.lock", exclusive=True):
+            existing = _load_trust_ledger_unlocked(ledger_file)
+            existing[normalized_dest] = record
+            payload = {
+                "schema_version": TRUST_LEDGER_SCHEMA_VERSION,
+                "packages": {key: existing[key].to_dict() for key in sorted(existing)},
+            }
+            _write_json_atomic(ledger_file, payload, prefix=".pulled-packages-")
+    except OSError as exc:
+        raise HubError(
+            f"could not write execution trust ledger {ledger_file}: {exc}",
+            f"ensure {ledger_file.parent} is writable or set {TRUST_LEDGER_ENV_VAR} to a writable path.",
+            exit_code=EXIT_BAD_INPUT,
+            code="trust_ledger_unwritable",
+        ) from exc
     return ledger_file
 
 
@@ -1615,6 +1726,7 @@ def record_pulled_package(
     locked: bool | None = None,
     tree_digest: str = "",
     mutable: bool = False,
+    staging_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> PulledPackageRecord:
@@ -1633,24 +1745,29 @@ def record_pulled_package(
             raise ValueError(f"invalid {field_name}: {field_value!r}")
 
     resolved_dest = Path(destination).expanduser().resolve()
+    inspect_dir = (
+        Path(staging_dir).expanduser().resolve()
+        if staging_dir is not None
+        else resolved_dest
+    )
     pull_source = source if isinstance(source, PullSource) else PullSource(str(source))
-    lock_file = resolved_dest / LOCK_FILENAME
+    lock_file = inspect_dir / LOCK_FILENAME
     effective_locked = (
         bool(locked)
         if locked is not None
-        else (resolved_dest.is_dir() and lock_file.is_file() and not lock_file.is_symlink())
+        else (inspect_dir.is_dir() and lock_file.is_file() and not lock_file.is_symlink())
     )
     effective_tree_digest = tree_digest
     if (
         not effective_tree_digest
-        and resolved_dest.is_dir()
+        and inspect_dir.is_dir()
         and not effective_locked
         and (
-            (resolved_dest / MANIFEST_FILENAME).is_file()
-            or not (resolved_dest / "environment" / ENVIRONMENT_MANIFEST).is_file()
+            (inspect_dir / MANIFEST_FILENAME).is_file()
+            or not (inspect_dir / "environment" / ENVIRONMENT_MANIFEST).is_file()
         )
     ):
-        effective_tree_digest = _compute_directory_tree_digest(resolved_dest)
+        effective_tree_digest = _compute_directory_tree_digest(inspect_dir)
 
     record = PulledPackageRecord(
         ref=ref,
@@ -4263,6 +4380,9 @@ def push_package(
     allow_network = not (local_only or kill_switch_active)
     offline_code = "local_only" if local_only else "telemetry_off"
 
+    resolved_base_url = ""
+    api_key = ""
+    secret_key = ""
     if is_remote:
         if resolved_visibility not in (PushVisibility.PRIVATE, PushVisibility.PUBLIC):
             raise HubError(
@@ -4301,6 +4421,14 @@ def push_package(
         ledger_path=ledger_path,
         environ=active_env,
     )
+
+    if is_remote:
+        if resolved_visibility is PushVisibility.PUBLIC:
+            resolved_base_url = _resolve_public_base_url(base_url, active_env)
+        else:
+            resolved_base_url, api_key, secret_key = _resolve_platform_credentials(
+                base_url, active_env
+            )
 
     with tempfile.TemporaryDirectory(prefix="alk-env-push-") as push_tmp:
         scratch = Path(push_tmp)
@@ -4567,12 +4695,6 @@ def push_package(
                 release=release_manifest,
                 local_certificate=cert_result.certificate,
             )
-
-        resolved_base_url = _resolve_base_url(base_url, active_env)
-        api_key = ""
-        secret_key = ""
-        if resolved_visibility is PushVisibility.PRIVATE:
-            api_key, secret_key = _resolve_platform_keys(active_env)
 
         archive_entries = sorted(
             [
@@ -5117,8 +5239,9 @@ def _pull_from_hub(
     max_archive_bytes: int,
     max_unpacked_bytes: int | None,
 ) -> PullResult:
-    resolved_base_url = _resolve_base_url(base_url, environ)
-    api_key, secret_key = _resolve_platform_keys(environ)
+    resolved_base_url, api_key, secret_key = _resolve_platform_credentials(
+        base_url, environ
+    )
     secret_plan = _auth_secret_plan(api_key, secret_key)
 
     if destination is not None:
@@ -5254,7 +5377,6 @@ def _pull_from_hub(
     package_download = downloads.get("package")
     release_metadata: Mapping[str, Any] | None = None
     manifest_root: Path | None = None
-    is_locked_package = False
 
     with tempfile.TemporaryDirectory(prefix="alk-env-pull-") as pull_tmp:
         scratch = Path(pull_tmp)
@@ -5325,15 +5447,30 @@ def _pull_from_hub(
 
             unpacked_entries: dict[str, bytes] = dict(loaded.files)
             unpacked_entries[LOCK_FILENAME] = serialize_lock(loaded.lock)
+            verified_package_digest = loaded.package_digest
+            manifest_obj = loaded.manifest
+            manifest_root = final_destination
+            record_pulled_package(
+                final_destination,
+                ref=resolved_ref.canonical,
+                handle=resolved_ref.handle,
+                name=resolved_ref.name,
+                version=resolved_ref.version,
+                package_digest=verified_package_digest,
+                archive_sha256=verified_archive_sha,
+                source=PullSource.HUB,
+                environment_digest=environment_digest,
+                public_suite_digest=public_suite_digest,
+                suite_digest=suite_digest,
+                locked=True,
+                ledger_path=ledger_path,
+                environ=environ,
+            )
             files_unpacked = _commit_entries_atomically(
                 unpacked_entries,
                 raw_destination,
                 overwrite=overwrite,
             )
-            verified_package_digest = loaded.package_digest
-            manifest_obj = loaded.manifest
-            manifest_root = final_destination
-            is_locked_package = True
         else:
             env_download = downloads.get("environment")
             pub_suite_download = downloads.get("public_suite")
@@ -5599,6 +5736,23 @@ def _pull_from_hub(
             for rel_path, content in pub_entries.items():
                 combined_entries[f"suite/{rel_path}"] = content
 
+            record_pulled_package(
+                final_destination,
+                ref=resolved_ref.canonical,
+                handle=resolved_ref.handle,
+                name=resolved_ref.name,
+                version=resolved_ref.version,
+                package_digest=verified_package_digest,
+                archive_sha256=verified_archive_sha,
+                source=PullSource.HUB,
+                environment_digest=environment_digest,
+                public_suite_digest=public_suite_digest,
+                suite_digest=suite_digest,
+                locked=False,
+                staging_dir=verify_root,
+                ledger_path=ledger_path,
+                environ=environ,
+            )
             files_unpacked = _commit_entries_atomically(
                 combined_entries,
                 raw_destination,
@@ -5628,23 +5782,6 @@ def _pull_from_hub(
             file_count=len(files_unpacked),
             visibility=str(body.get("visibility") or "private"),
         )
-
-    record_pulled_package(
-        final_destination,
-        ref=resolved_ref.canonical,
-        handle=resolved_ref.handle,
-        name=resolved_ref.name,
-        version=resolved_ref.version,
-        package_digest=verified_package_digest,
-        archive_sha256=verified_archive_sha,
-        source=PullSource.HUB,
-        environment_digest=environment_digest,
-        public_suite_digest=public_suite_digest,
-        suite_digest=suite_digest,
-        locked=is_locked_package,
-        ledger_path=ledger_path,
-        environ=environ,
-    )
 
     return PullResult(
         status="pulled",
@@ -5862,6 +5999,35 @@ def _pull_from_registry(
         raw_destination = Path.cwd() / resolved_ref.name
 
     final_destination = _validate_destination_ready(raw_destination, overwrite=overwrite)
+    with tempfile.TemporaryDirectory(prefix="alk-env-reg-pull-") as reg_tmp:
+        staged_unpacked = Path(reg_tmp) / "unpacked"
+        _write_entries_to_directory(verified_entries, staged_unpacked)
+        if manifest_obj is None:
+            manifest_obj = _load_manifest_if_present(staged_unpacked)
+        inspected = _inspect_target_for_trust(staged_unpacked)
+        recorded_package_digest = (
+            verified_package_digest
+            if is_locked_package
+            else (inspected.package_digest or verified_package_digest)
+        )
+        record_pulled_package(
+            final_destination,
+            ref=resolved_ref.canonical,
+            handle=resolved_ref.handle,
+            name=resolved_ref.name,
+            version=resolved_ref.version,
+            package_digest=recorded_package_digest,
+            archive_sha256=verified_archive_sha,
+            source=PullSource.REGISTRY,
+            environment_digest=inspected.environment_digest,
+            public_suite_digest=inspected.public_suite_digest,
+            locked=is_locked_package,
+            tree_digest=inspected.tree_digest,
+            staging_dir=staged_unpacked,
+            ledger_path=ledger_path,
+            environ=environ,
+        )
+
     files_unpacked = _commit_entries_atomically(
         verified_entries,
         raw_destination,
@@ -5890,36 +6056,10 @@ def _pull_from_registry(
             "installed_at": release_registry._now_iso(),
         }
 
-    if manifest_obj is None:
-        manifest_obj = _load_manifest_if_present(final_destination)
     license_package, license_data, license_notice = _extract_pull_licenses(
         manifest=manifest_obj,
         manifest_root=final_destination if manifest_obj is not None else None,
         release_metadata=metadata if isinstance(metadata, Mapping) else None,
-    )
-
-    inspected = _inspect_target_for_trust(final_destination)
-    recorded_package_digest = (
-        verified_package_digest
-        if is_locked_package
-        else (inspected.package_digest or verified_package_digest)
-    )
-
-    record_pulled_package(
-        final_destination,
-        ref=resolved_ref.canonical,
-        handle=resolved_ref.handle,
-        name=resolved_ref.name,
-        version=resolved_ref.version,
-        package_digest=recorded_package_digest,
-        archive_sha256=verified_archive_sha,
-        source=PullSource.REGISTRY,
-        environment_digest=inspected.environment_digest,
-        public_suite_digest=inspected.public_suite_digest,
-        locked=is_locked_package,
-        tree_digest=inspected.tree_digest,
-        ledger_path=ledger_path,
-        environ=environ,
     )
 
     return PullResult(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import errno
 import importlib
 import inspect
 import json
@@ -26,9 +27,38 @@ from typing import Any, Final, TextIO
 HARD_MAX_UNPACKED_BYTES: Final[int] = 64 * 1024 * 1024
 _CLONE_NEWPID: Final[int] = 0x20000000
 _PR_SET_PDEATHSIG: Final[int] = 1
+_PR_SET_CHILD_SUBREAPER: Final[int] = 36
 _MS_NOSUID: Final[int] = 2
 _MS_NODEV: Final[int] = 4
 _MS_NOEXEC: Final[int] = 8
+_SANDBOX_VIOLATION_ERRNOS: Final[frozenset[int]] = frozenset(
+    {
+        errno.EACCES,
+        errno.EROFS,
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+        errno.EHOSTUNREACH,
+    }
+)
+_MAX_SANDBOX_VIOLATIONS: Final[int] = 32
+_NETWORK_AUDIT_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "socket.connect",
+        "socket.bind",
+        "socket.sendto",
+        "socket.getaddrinfo",
+    }
+)
+_FORBIDDEN_READ_ROOTS: Final[tuple[str, ...]] = ("/work", "/run")
+_NAMESPACE_FORBIDDEN_READ_ROOTS: Final[tuple[str, ...]] = ("/work", "/run", "/home")
+_WRITE_MODE_CHARS: Final[frozenset[str]] = frozenset({"w", "a", "x", "+"})
+_WRITE_OPEN_FLAGS: Final[int] = (
+    getattr(os, "O_WRONLY", 1)
+    | getattr(os, "O_RDWR", 2)
+    | getattr(os, "O_CREAT", 0)
+    | getattr(os, "O_TRUNC", 0)
+    | getattr(os, "O_APPEND", 0)
+)
 _NATIVE_EXT_SUFFIXES: Final[tuple[str, ...]] = (".so", ".pyd", ".dylib", ".dll")
 _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"})
 _UNTRUSTED_ERRORS: Final[tuple[type[BaseException], ...]] = (
@@ -368,11 +398,295 @@ def _err(
     message: str,
     *,
     exception_type: str | None = None,
+    sandbox_violations: list[str] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"ok": False, "code": code, "error": message}
     if exception_type is not None:
         payload["exception_type"] = exception_type
+    if sandbox_violations:
+        payload["sandbox_violations"] = list(sandbox_violations)
     return payload
+
+
+def _path_is_within(path: str, root: str) -> bool:
+    if root == "/":
+        return True
+    clean_root = root.rstrip("/")
+    return path == clean_root or path.startswith(clean_root + "/")
+
+
+def _path_targets_other_proc_pid(path: str, current_pid: int) -> bool:
+    if not path.startswith("/proc/"):
+        return False
+    head, _, _ = path[6:].partition("/")
+    return head.isdigit() and int(head) != current_pid
+
+
+def _normalize_audit_path(
+    raw_path: Any,
+    *,
+    abspath_fn: Callable[[str], str],
+    realpath_fn: Callable[[str], str],
+    fsdecode_fn: Callable[[Any], str],
+) -> tuple[str, str] | None:
+    if raw_path is None or isinstance(raw_path, int):
+        return None
+    try:
+        decoded = fsdecode_fn(raw_path)
+    except (TypeError, ValueError):
+        return None
+    if not decoded:
+        return None
+    lexical = abspath_fn(decoded)
+    try:
+        resolved = realpath_fn(decoded)
+    except OSError:
+        resolved = lexical
+    return lexical, resolved
+
+
+def _check_audit_event(
+    event: str,
+    args: tuple[Any, ...],
+    *,
+    allowed_write_roots: tuple[str, ...],
+    allowed_write_files: frozenset[str],
+    namespace_mode: bool,
+    current_pid: int,
+    abspath_fn: Callable[[str], str] = os.path.abspath,
+    realpath_fn: Callable[[str], str] = os.path.realpath,
+    fsdecode_fn: Callable[[Any], str] = os.fsdecode,
+) -> str | None:
+    if event in _NETWORK_AUDIT_EVENTS:
+        return f"network:{event}"
+    if event == "socket.sendmsg":
+        if len(args) >= 2 and args[1] is not None:
+            return f"network:{event}"
+        return None
+
+    forbidden_read_roots = (
+        _NAMESPACE_FORBIDDEN_READ_ROOTS if namespace_mode else _FORBIDDEN_READ_ROOTS
+    )
+
+    def _check_read_path(raw: Any, *, none_means_cwd: bool = False) -> str | None:
+        candidate = "." if (raw is None and none_means_cwd) else raw
+        normalized = _normalize_audit_path(
+            candidate,
+            abspath_fn=abspath_fn,
+            realpath_fn=realpath_fn,
+            fsdecode_fn=fsdecode_fn,
+        )
+        if normalized is None:
+            return None
+        for path_str in normalized:
+            for root in forbidden_read_roots:
+                if _path_is_within(path_str, root):
+                    return f"read:{path_str}"
+            if _path_targets_other_proc_pid(path_str, current_pid):
+                return f"read:{path_str}"
+        return None
+
+    def _check_write_path(raw: Any, *, dir_fd: Any = None) -> str | None:
+        if isinstance(raw, int):
+            return None
+        normalized = _normalize_audit_path(
+            raw,
+            abspath_fn=abspath_fn,
+            realpath_fn=realpath_fn,
+            fsdecode_fn=fsdecode_fn,
+        )
+        if normalized is None:
+            return None
+        lexical, resolved = normalized
+        if isinstance(dir_fd, int) and not isinstance(dir_fd, bool) and dir_fd >= 0:
+            try:
+                decoded = fsdecode_fn(raw)
+            except (TypeError, ValueError):
+                decoded = ""
+            if not decoded.startswith("/"):
+                return f"write:{lexical}"
+        for path_str in (lexical, resolved):
+            if path_str in allowed_write_files:
+                continue
+            if not any(_path_is_within(path_str, root) for root in allowed_write_roots):
+                return f"write:{path_str}"
+        return None
+
+    if event == "open":
+        if not args:
+            return None
+        raw_path = args[0]
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 else 0
+        is_write = (
+            isinstance(mode, str) and any(char in _WRITE_MODE_CHARS for char in mode)
+        ) or (
+            isinstance(flags, int)
+            and not isinstance(flags, bool)
+            and (flags & _WRITE_OPEN_FLAGS) != 0
+        )
+        if is_write:
+            return _check_write_path(raw_path)
+        return _check_read_path(raw_path)
+
+    if event in ("os.listdir", "os.scandir"):
+        raw_path = args[0] if args else None
+        return _check_read_path(raw_path, none_means_cwd=True)
+
+    if event in ("os.mkdir", "os.chmod"):
+        if not args:
+            return None
+        dir_fd = args[2] if len(args) > 2 else None
+        return _check_write_path(args[0], dir_fd=dir_fd)
+
+    if event in ("os.remove", "os.unlink", "os.rmdir"):
+        if not args:
+            return None
+        dir_fd = args[1] if len(args) > 1 else None
+        return _check_write_path(args[0], dir_fd=dir_fd)
+
+    if event == "os.truncate":
+        if not args:
+            return None
+        return _check_write_path(args[0])
+
+    if event in ("os.rename", "os.link"):
+        if len(args) < 2:
+            return None
+        src_dir_fd = args[2] if len(args) > 2 else None
+        dst_dir_fd = args[3] if len(args) > 3 else None
+        return _check_write_path(args[0], dir_fd=src_dir_fd) or _check_write_path(
+            args[1], dir_fd=dst_dir_fd
+        )
+
+    if event == "os.symlink":
+        if len(args) < 2:
+            return None
+        dst_dir_fd = args[2] if len(args) > 2 else None
+        return _check_write_path(args[1], dir_fd=dst_dir_fd)
+
+    return None
+
+
+def _install_sandbox_audit_hook(
+    package_root: Path,
+) -> tuple[
+    Callable[[bool], None],
+    Callable[[bool], None],
+    Callable[[], list[str]],
+    Callable[[str], None],
+]:
+    abspath_fn = os.path.abspath
+    realpath_fn = os.path.realpath
+    fsdecode_fn = os.fsdecode
+    getpid_fn = os.getpid
+
+    roots_set: set[str] = set()
+    for base_path in (str(package_root), tempfile.gettempdir(), "/tmp"):
+        roots_set.add(abspath_fn(base_path))
+        try:
+            roots_set.add(realpath_fn(base_path))
+        except OSError:
+            pass
+    allowed_write_roots = tuple(sorted(roots_set))
+
+    files_set = {"/dev/null"}
+    try:
+        files_set.add(realpath_fn("/dev/null"))
+    except OSError:
+        pass
+    allowed_write_files = frozenset(files_set)
+
+    armed = False
+    namespace_mode = False
+    in_hook = False
+    violations: list[str] = []
+
+    def _record(detail: str) -> None:
+        if len(violations) < _MAX_SANDBOX_VIOLATIONS and detail not in violations:
+            violations.append(detail)
+
+    def _hook(event: str, args: tuple[Any, ...]) -> None:
+        nonlocal in_hook
+        if not armed or in_hook:
+            return
+        in_hook = True
+        try:
+            violation = _check_audit_event(
+                event,
+                args,
+                allowed_write_roots=allowed_write_roots,
+                allowed_write_files=allowed_write_files,
+                namespace_mode=namespace_mode,
+                current_pid=getpid_fn(),
+                abspath_fn=abspath_fn,
+                realpath_fn=realpath_fn,
+                fsdecode_fn=fsdecode_fn,
+            )
+            if violation is not None:
+                _record(violation)
+        finally:
+            in_hook = False
+
+    def _set_armed(value: bool) -> None:
+        nonlocal armed
+        armed = value
+
+    def _set_namespace_mode(value: bool) -> None:
+        nonlocal namespace_mode
+        namespace_mode = value
+
+    def _drain() -> list[str]:
+        if not violations:
+            return []
+        drained = list(violations)
+        violations.clear()
+        return drained
+
+    sys.addaudithook(_hook)
+    return _set_armed, _set_namespace_mode, _drain, _record
+
+
+def _reap_zombies() -> None:
+    while True:
+        try:
+            reaped_pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if reaped_pid <= 0:
+            break
+
+
+def _configure_process_isolation() -> dict[str, Any]:
+    session_isolated = False
+    try:
+        os.setsid()
+        session_isolated = True
+    except OSError:
+        try:
+            if os.getpgrp() != os.getpid():
+                os.setpgid(0, 0)
+            session_isolated = os.getpgrp() == os.getpid()
+        except OSError:
+            session_isolated = False
+
+    subreaper = False
+    if sys.platform == "linux":
+        try:
+            libc = _load_libc()
+            ctypes.set_errno(0)
+            subreaper = libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+        except (OSError, AttributeError):
+            subreaper = False
+
+    pgid = os.getpgrp()
+    sid = os.getsid(0) if hasattr(os, "getsid") else pgid
+    return {
+        "pgid": pgid,
+        "sid": sid,
+        "session_isolated": session_isolated,
+        "subreaper": subreaper,
+    }
 
 
 def _load_libc() -> ctypes.CDLL:
@@ -455,6 +769,14 @@ class _ChildSession:
         package_root: Path,
         proto_in: TextIO,
         proto_out: TextIO,
+        audit_monitor: tuple[
+            Callable[[bool], None],
+            Callable[[bool], None],
+            Callable[[], list[str]],
+            Callable[[str], None],
+        ]
+        | None = None,
+        process_isolation: Mapping[str, Any] | None = None,
     ) -> None:
         self.package_root = package_root.resolve()
         self.proto_in = proto_in
@@ -466,7 +788,43 @@ class _ChildSession:
         self.total_unpacked_bytes: int = 0
         self.initialized: bool = False
         self.closed: bool = False
+        self._awaiting_terminate: bool = False
         self.pid_namespace_entered: bool = False
+        self._process_isolation: dict[str, Any] = (
+            dict(process_isolation) if process_isolation is not None else {}
+        )
+
+        if audit_monitor is None:
+            fallback_violations: list[str] = []
+
+            def _noop_bool(_value: bool) -> None:
+                return None
+
+            def _fallback_record(detail: str) -> None:
+                if (
+                    len(fallback_violations) < _MAX_SANDBOX_VIOLATIONS
+                    and detail not in fallback_violations
+                ):
+                    fallback_violations.append(detail)
+
+            def _fallback_drain() -> list[str]:
+                if not fallback_violations:
+                    return []
+                drained = list(fallback_violations)
+                fallback_violations.clear()
+                return drained
+
+            self._audit_set_armed: Callable[[bool], None] = _noop_bool
+            self._audit_set_namespace_mode: Callable[[bool], None] = _noop_bool
+            self._audit_drain: Callable[[], list[str]] = _fallback_drain
+            self._audit_record: Callable[[str], None] = _fallback_record
+        else:
+            (
+                self._audit_set_armed,
+                self._audit_set_namespace_mode,
+                self._audit_drain,
+                self._audit_record,
+            ) = audit_monitor
 
         # World role state
         self.world: Any = None
@@ -484,6 +842,19 @@ class _ChildSession:
 
         # Reference role state
         self.reference: Any = None
+
+    def _record_os_sandbox_error(self, exc: BaseException) -> None:
+        if isinstance(exc, OSError) and exc.errno in _SANDBOX_VIOLATION_ERRNOS:
+            self._audit_record(f"os_error:errno={exc.errno}")
+
+    def _attach_sandbox_violations(
+        self,
+        reply: dict[str, Any],
+        violations: list[str],
+    ) -> dict[str, Any]:
+        if violations:
+            reply["sandbox_violations"] = violations
+        return reply
 
     def send(self, message: dict[str, Any]) -> None:
         self.proto_out.write(json.dumps(message, allow_nan=False) + "\n")
@@ -574,6 +945,7 @@ class _ChildSession:
                 go_read_fd=go_read_fd,
             )
             self.pid_namespace_entered = True
+            self._audit_set_namespace_mode(True)
             return None
 
         os.close(sync_read_fd)
@@ -858,20 +1230,28 @@ class _ChildSession:
             if path_str not in sys.path:
                 sys.path.insert(0, path_str)
 
+        self._audit_set_armed(True)
         try:
             if self.role == _ROLE_WORLD:
-                return self._init_world_role()
-            if self.role == _ROLE_VERIFIER:
-                return self._init_verifier_role()
-            return self._init_reference_role()
+                reply = self._init_world_role()
+            elif self.role == _ROLE_VERIFIER:
+                reply = self._init_verifier_role()
+            else:
+                reply = self._init_reference_role()
         except _UNTRUSTED_ERRORS as exc:
             if sys.is_finalizing():
                 raise
+            self._record_os_sandbox_error(exc)
+            violations = self._audit_drain()
             return _err(
-                "load_error",
+                "sandbox_violation" if violations else "load_error",
                 f"{type(exc).__name__}: {exc}",
                 exception_type=type(exc).__name__,
+                sandbox_violations=violations,
             )
+        finally:
+            self._audit_set_armed(False)
+        return self._attach_sandbox_violations(reply, self._audit_drain())
 
     def _init_world_role(self) -> dict[str, Any]:
         assert self.contracts is not None
@@ -1156,14 +1536,20 @@ class _ChildSession:
                 raise ValueError("tool name must be a non-empty string")
             if not _is_plain_json(kwargs):
                 raise ValueError("tool arguments must be plain JSON")
-            self.send(
-                {
+            self._audit_set_armed(False)
+            try:
+                callback_msg: dict[str, Any] = {
                     "callback": "tool_call",
                     "name": tool_name,
                     "arguments": kwargs,
                 }
-            )
-            reply = self.receive()
+                pending_violations = self._audit_drain()
+                if pending_violations:
+                    callback_msg["sandbox_violations"] = pending_violations
+                self.send(callback_msg)
+                reply = self.receive()
+            finally:
+                self._audit_set_armed(True)
             if reply is None:
                 raise EOFError("parent closed connection during reference tool call")
             if not reply.get("ok"):
@@ -1173,46 +1559,35 @@ class _ChildSession:
         self.reference.solve(task, call_tool)
         return _ok()
 
-    def _lingering_namespace_pids(self) -> list[int]:
-        if not self.pid_namespace_entered:
-            return []
-        while True:
-            try:
-                reaped_pid, _ = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                break
-            if reaped_pid <= 0:
-                break
-        try:
-            entries = os.listdir("/proc")
-        except OSError:
-            return []
-        current_pid = os.getpid()
-        return sorted(
-            int(entry)
-            for entry in entries
-            if entry.isdigit() and int(entry) != current_pid
-        )
-
     def _handle_close(self) -> dict[str, Any]:
-        self._close_persona()
-        if self.world is not None:
-            try:
-                self.world.close()
-            except _UNTRUSTED_ERRORS:
-                pass
-            self.world = None
-        lingering_pids = self._lingering_namespace_pids()
+        self._audit_set_armed(True)
+        try:
+            self._close_persona()
+            if self.world is not None:
+                try:
+                    self.world.close()
+                except _UNTRUSTED_ERRORS as exc:
+                    self._record_os_sandbox_error(exc)
+                self.world = None
+        finally:
+            self._audit_set_armed(False)
+        violations = self._audit_drain()
+        _reap_zombies()
         self._cleanup_files()
-        self.closed = True
-        if lingering_pids:
-            return _ok(lingering_pids=lingering_pids)
-        return _ok()
+        self._awaiting_terminate = True
+        if violations:
+            return _ok(awaiting_exit=True, sandbox_violations=violations)
+        return _ok(awaiting_exit=True)
 
     def dispatch(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         op = msg.get("op")
         if not isinstance(op, str):
             return _err("protocol_error", "missing string op")
+        if op == "terminate":
+            self.closed = True
+            return None
+        if self._awaiting_terminate:
+            return _err("protocol_error", f"op {op!r} after close")
         if op == "close":
             return self._handle_close()
         if op == "enter_pid_namespace":
@@ -1225,24 +1600,36 @@ class _ChildSession:
             return self._handle_init_finish()
         if not self.initialized:
             return _err("protocol_error", f"op {op!r} before init_finish")
+        self._audit_set_armed(True)
         try:
             if self.role == _ROLE_WORLD:
-                return self._handle_world_op(op, msg)
-            if self.role == _ROLE_VERIFIER:
-                return self._handle_verifier_op(op, msg)
-            return self._handle_reference_op(op, msg)
+                reply = self._handle_world_op(op, msg)
+            elif self.role == _ROLE_VERIFIER:
+                reply = self._handle_verifier_op(op, msg)
+            else:
+                reply = self._handle_reference_op(op, msg)
         except _UNTRUSTED_ERRORS as exc:
             if sys.is_finalizing():
                 raise
-            code = "verifier_raised" if self.role == _ROLE_VERIFIER else "package_error"
+            self._record_os_sandbox_error(exc)
+            violations = self._audit_drain()
+            code = (
+                "sandbox_violation"
+                if violations
+                else ("verifier_raised" if self.role == _ROLE_VERIFIER else "package_error")
+            )
             return _err(
                 code,
                 f"{type(exc).__name__}: {exc}",
                 exception_type=type(exc).__name__,
+                sandbox_violations=violations,
             )
+        finally:
+            self._audit_set_armed(False)
+        return self._attach_sandbox_violations(reply, self._audit_drain())
 
     def run(self) -> None:
-        self.send({"ready": True, "pid": os.getpid()})
+        self.send({"ready": True, "pid": os.getpid(), **self._process_isolation})
         try:
             while not self.closed:
                 msg = self.receive()
@@ -1273,6 +1660,9 @@ class _ChildSession:
 
 
 def main() -> None:
+    sys.dont_write_bytecode = True
+    process_isolation = _configure_process_isolation()
+
     proto_in_fd = os.dup(0)
     proto_out_fd = os.dup(1)
     devnull_fd = os.open(os.devnull, os.O_RDONLY)
@@ -1288,10 +1678,13 @@ def main() -> None:
     sys.stdout = sys.stderr
 
     package_root = Path(tempfile.mkdtemp(prefix="alk_pkg_", dir="/tmp"))
+    audit_monitor = _install_sandbox_audit_hook(package_root)
     session = _ChildSession(
         package_root=package_root,
         proto_in=proto_in,
         proto_out=proto_out,
+        audit_monitor=audit_monitor,
+        process_isolation=process_isolation,
     )
     session.run()
 
