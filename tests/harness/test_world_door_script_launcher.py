@@ -116,6 +116,41 @@ def test_wrap_bound_script_preserves_shell_expansions_redirections_and_skips_pyt
     env_pp = ["env", "PYTHONPATH=src", "python", "src/agent.py"]
     assert wrap_bound_script_for_door(env_pp, bound) == env_pp
 
+    # Shell python flags that ignore PYTHONPATH (-E, -I, -uE) stay unwrapped.
+    for isolated in (
+        ["sh", "-c", "python -E src/agent.py"],
+        ["sh", "-c", "python -I src/agent.py"],
+        ["sh", "-c", "python -uE src/agent.py"],
+        ["sh", "-c", "unset PYTHONPATH; python src/agent.py"],
+        ["sh", "-c", "env -u PYTHONPATH python src/agent.py"],
+        ["sh", "-c", 'env "PYTHONPATH=src" python src/agent.py'],
+        ["sh", "-c", "env -i PATH=/usr/bin python src/agent.py"],
+        ["env", "--unset=PYTHONPATH", "python", "src/agent.py"],
+        ["env", "-i", "PATH=/usr/bin", "python", "src/agent.py"],
+        ["env", "--ignore-environment", "python", "src/agent.py"],
+    ):
+        assert wrap_bound_script_for_door(isolated, bound) == isolated
+
+    # Comments, echo strings, and heredocs are skipped while real starts are wrapped.
+    echo_cmd = 'echo "python src/agent.py" && python src/agent.py'
+    assert wrap_bound_script_for_door(["sh", "-c", echo_cmd], bound) == [
+        "sh",
+        "-c",
+        f'echo "python src/agent.py" && python -m {DOOR_SCRIPT_LAUNCHER} src/agent.py',
+    ]
+    comment_cmd = "# python src/agent.py\npython src/agent.py"
+    assert wrap_bound_script_for_door(["sh", "-c", comment_cmd], bound) == [
+        "sh",
+        "-c",
+        f"# python src/agent.py\npython -m {DOOR_SCRIPT_LAUNCHER} src/agent.py",
+    ]
+    heredoc_cmd = "cat <<EOF\npython src/agent.py\nEOF\npython src/agent.py"
+    assert wrap_bound_script_for_door(["sh", "-c", heredoc_cmd], bound) == [
+        "sh",
+        "-c",
+        f"cat <<EOF\npython src/agent.py\nEOF\npython -m {DOOR_SCRIPT_LAUNCHER} src/agent.py",
+    ]
+
 
 def test_run_bound_script_as_module_unchanged_for_nested_and_reserved() -> None:
     assert run_bound_script_as_module(
@@ -368,3 +403,74 @@ def test_launcher_routes_under_mcp_mode_without_exiting(tmp_path: Path) -> None:
     mcp_calls = [body for path, body in recorder.events if path == "/mcp"]
     assert len(mcp_calls) == 1
     assert mcp_calls[0]["params"]["name"] == "fetch_ticket"
+
+
+def test_launcher_propagates_script_binding_to_spawned_worker_child(
+    tmp_path: Path,
+) -> None:
+    """A child process spawned by the script (e.g. uvicorn reload/workers) still records /begin & /end."""
+    app_dir = tmp_path / "src"
+    app_dir.mkdir()
+    bootstrap_dir = str(Path(bootstrap_mod.__file__).resolve().parent)
+
+    # Child installs the hook via sitecustomize (mirroring hosted runtime) and imports `agent` by bare alias.
+    site_dir = tmp_path / "site_hook"
+    site_dir.mkdir()
+    (site_dir / "sitecustomize.py").write_text(
+        "import in_process_door_bootstrap\n"
+        "in_process_door_bootstrap.install()\n",
+        encoding="utf-8",
+    )
+
+    script = app_dir / "agent.py"
+    script.write_text(
+        "import json\n"
+        "import subprocess\n"
+        "import sys\n"
+        "\n"
+        "def fetch_ticket(ticket_id: str) -> dict:\n"
+        "    return {'id': ticket_id, 'child': True}\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    child = subprocess.run(\n"
+        "        [\n"
+        "            sys.executable,\n"
+        "            '-c',\n"
+        "            'import json, sys; sys.path.insert(0, sys.argv[1]); import agent; print(json.dumps(agent.fetch_ticket(\"T-CHILD\")))',\n"
+        "            str(sys.path[0]),\n"
+        "        ],\n"
+        "        capture_output=True,\n"
+        "        text=True,\n"
+        "        check=True,\n"
+        "    )\n"
+        "    print(child.stdout.strip())\n",
+        encoding="utf-8",
+    )
+
+    recorder = _DoorRecorder()
+    try:
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join([str(site_dir), bootstrap_dir]),
+            "ALK_WORLD_DOOR_URL": recorder.url,
+            "ALK_WORLD_DOOR_BINDINGS": json.dumps(_bound("src.agent")),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", DOOR_SCRIPT_LAUNCHER, "src/agent.py"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        recorder.close()
+
+    assert json.loads(proc.stdout.strip()) == {"id": "T-CHILD", "child": True}
+    paths = [path for path, _ in recorder.events]
+    assert "/begin" in paths
+    assert "/end" in paths
+    begin_payload = next(body for path, body in recorder.events if path == "/begin")
+    assert begin_payload["name"] == "fetch_ticket"
+    assert begin_payload["arguments"] == {"ticket_id": "T-CHILD"}

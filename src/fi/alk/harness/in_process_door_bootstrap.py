@@ -43,6 +43,53 @@ _TIMEOUT_SECONDS = 35.0
 # Longest a worker's run is given to end once cancelled; one still running is not stopped.
 _CANCEL_SECONDS = 5.0
 _CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
+_SCRIPT_FILES_ENV = "ALK_WORLD_DOOR_SCRIPT_FILES"
+
+
+def _load_script_files_env() -> dict[Path, dict[str, str]]:
+    """Script files registered by a parent launcher process (for reload/worker children)."""
+    raw = os.environ.get(_SCRIPT_FILES_ENV, "")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    result: dict[Path, dict[str, str]] = {}
+    for file_str, targets in parsed.items():
+        if not isinstance(file_str, str) or not isinstance(targets, dict):
+            continue
+        clean_targets = {
+            k: v
+            for k, v in targets.items()
+            if isinstance(k, str) and isinstance(v, str) and k and v
+        }
+        if not clean_targets:
+            continue
+        try:
+            result[Path(file_str).resolve()] = clean_targets
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return result
+
+
+def _persist_script_file_env(file_path: Path, targets: dict[str, str]) -> None:
+    """Propagate a bound script's file->targets map to child processes (e.g. uvicorn reload/workers)."""
+    existing: dict[str, dict[str, str]] = {}
+    raw = os.environ.get(_SCRIPT_FILES_ENV, "")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if isinstance(k, str) and isinstance(v, dict):
+                        existing[k] = dict(v)
+        except ValueError:
+            pass
+    existing[str(file_path)] = dict(targets)
+    os.environ[_SCRIPT_FILES_ENV] = json.dumps(existing)
 
 
 def _current_call_execution_id() -> str | None:
@@ -527,13 +574,18 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
         self.tails: dict[str, list[str]] = {}
         for module in modules:
             self.tails.setdefault(module.rpartition(".")[2], []).append(module)
-        self.script_files: dict[Path, dict[str, str]] = {}
+        self.script_files: dict[Path, dict[str, str]] = _load_script_files_env()
+        for script_file in self.script_files:
+            self.tails.setdefault(script_file.stem, [])
 
     def register_script_file(self, file_path: Path, targets: dict[str, str]) -> None:
         try:
-            self.script_files[file_path.resolve()] = dict(targets)
+            resolved = file_path.resolve()
         except (OSError, RuntimeError, ValueError):
-            pass
+            return
+        self.script_files[resolved] = dict(targets)
+        self.tails.setdefault(resolved.stem, [])
+        _persist_script_file_env(resolved, targets)
 
     def _bound_by_file(self, fullname: str, spec: Any) -> dict[str, str] | None:
         """The targets of the bound module whose file `spec` loads as `fullname`, a
@@ -559,6 +611,8 @@ class _DoorFinder(importlib.abc.MetaPathFinder):
             (ROUTE == "mcp" or self.script_files)
             and fullname.rpartition(".")[2] in self.tails
         ):
+            # Loaded as it is, the bound module's file would run its tools' own
+            # bodies against the agent's backend: it gets the door on them too.
             spec = importlib.machinery.PathFinder.find_spec(fullname, path)
             if ROUTE == "mcp":
                 targets = self._bound_by_file(fullname, spec)

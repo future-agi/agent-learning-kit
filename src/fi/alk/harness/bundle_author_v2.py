@@ -5783,21 +5783,141 @@ def _python_bound_script_index(
     return None
 
 
-_DOOR_SHELL_PYTHONPATH_RE = re.compile(r"(?:^|[\s;&|])PYTHONPATH=")
+_DOOR_SHELL_ENV_CLEAR_RE = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:\S*/)?env(?:\s+(?:--[a-z-]+(?:=\S+)?|-[A-Za-z0-9]+|-|[A-Za-z_][A-Za-z0-9_]*=\S+))*"
+)
 _DOOR_SHELL_SCRIPT_RE = re.compile(
-    r"(?<![^\s'\"])((?:\S*/)?python[0-9.]*(?:\s+(?:-[A-Za-z]+|-[WQX]\s+\S+))*)\s+(?P<script>[^\s'\"]+\.py)(?=[\s'\"]|$)"
+    r"(?P<prefix>(?:\S*/)?python[0-9.]*(?:\s+(?:-[BObPdqsuv]+|-[WQX]\s+\S+))*)\s+(?P<script>[^\s'\"#;&|)]+\.py)(?=[\s'\"#;&|)]|$)"
 )
 
 
 def _command_overrides_pythonpath(parts: Sequence[str], script_idx: int) -> bool:
-    """True when the command replaces or unsets PYTHONPATH before invoking Python."""
-    for token in parts[:script_idx]:
-        if token.startswith("PYTHONPATH="):
+    """True when the command replaces, unsets, or clears PYTHONPATH before invoking Python."""
+    in_env = False
+    for i, token in enumerate(parts[:script_idx]):
+        if "PYTHONPATH" in token:
             return True
-    for i in range(max(0, script_idx - 1)):
-        if parts[i] in {"-u", "--unset"} and parts[i + 1] == "PYTHONPATH":
+        if token in {"-u", "--unset"} and i + 1 < script_idx and parts[i + 1] == "PYTHONPATH":
             return True
+        if Path(token).name == "env":
+            in_env = True
+            continue
+        if in_env:
+            if token in {"-i", "--ignore-environment", "-"} or (
+                token.startswith("-") and not token.startswith("--") and "i" in token[1:]
+            ):
+                return True
+            if _INTERPRETER.fullmatch(Path(token).name):
+                in_env = False
     return False
+
+
+def _shell_clears_environment(shell_cmd: str) -> bool:
+    """True when a shell command invokes ``env`` with ``-i``, ``--ignore-environment``, or ``-``."""
+    for match in _DOOR_SHELL_ENV_CLEAR_RE.finditer(shell_cmd):
+        tokens = match.group(0).lstrip(";&|(\n ").split()
+        for token in tokens[1:]:
+            if token in {"-i", "--ignore-environment", "-"} or (
+                token.startswith("-") and not token.startswith("--") and "i" in token[1:]
+            ):
+                return True
+    return False
+
+
+def _shell_command_script_insert_offset(
+    shell_cmd: str, bound: list[dict[str, str]], folder: str
+) -> int | None:
+    """Return the character offset of the bound ``.py`` script inside an executable
+    command position of ``shell_cmd``, skipping comments, quotes, and heredocs."""
+    length = len(shell_cmd)
+    i = 0
+    in_single = False
+    in_double = False
+    in_heredoc_delim: str | None = None
+    at_command_start = True
+
+    while i < length:
+        ch = shell_cmd[i]
+
+        if in_heredoc_delim is not None:
+            nl = shell_cmd.find("\n", i)
+            line_end = length if nl == -1 else nl
+            if shell_cmd[i:line_end].strip() == in_heredoc_delim:
+                in_heredoc_delim = None
+                at_command_start = True
+            i = line_end + 1 if nl != -1 else length
+            continue
+
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "\\" and i + 1 < length:
+            i += 2
+            at_command_start = False
+            continue
+        if ch == "'":
+            in_single = True
+            at_command_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            at_command_start = False
+            i += 1
+            continue
+        if ch == "#":
+            nl = shell_cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            at_command_start = True
+            continue
+        if ch == "<" and shell_cmd[i : i + 2] == "<<" and not shell_cmd[i : i + 3] == "<<<":
+            rest = shell_cmd[i + 2 :].lstrip("-\t ")
+            delim_match = re.match(r"['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", rest)
+            nl = shell_cmd.find("\n", i)
+            if delim_match and nl != -1:
+                in_heredoc_delim = delim_match.group(1)
+                i = nl + 1
+                continue
+        if ch in ";\n|&(":
+            at_command_start = True
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+
+        if at_command_start:
+            # Allow leading `exec`, `env [VAR=VAL ...]`, or `VAR=VAL` prefixes before python.
+            lead = shell_cmd[i:]
+            lead_match = re.match(
+                r"(?:(?:exec|command)\s+|(?:\S*/)?env\s+|(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+))",
+                lead,
+            )
+            if lead_match:
+                i += lead_match.end()
+                continue
+            py_match = _DOOR_SHELL_SCRIPT_RE.match(lead)
+            if py_match:
+                script_tok = py_match.group("script")
+                if _bound_files([script_tok], bound, folder):
+                    return i + py_match.start("script")
+            at_command_start = False
+        i += 1
+    return None
 
 
 def wrap_bound_script_for_door(
@@ -5830,18 +5950,16 @@ def wrap_bound_script_for_door(
         shell_cmd = parts[2]
         if f"-m {DOOR_SCRIPT_LAUNCHER}" in shell_cmd:
             return command
-        if _DOOR_SHELL_PYTHONPATH_RE.search(shell_cmd):
+        if "PYTHONPATH" in shell_cmd or _shell_clears_environment(shell_cmd):
             return command
-        for match in _DOOR_SHELL_SCRIPT_RE.finditer(shell_cmd):
-            script_tok = match.group("script")
-            if _bound_files([script_tok], bound, folder):
-                insert_at = match.start("script")
-                rewritten = (
-                    shell_cmd[:insert_at]
-                    + f"-m {DOOR_SCRIPT_LAUNCHER} "
-                    + shell_cmd[insert_at:]
-                )
-                return [*head, *parts[:2], rewritten, *parts[3:]]
+        insert_at = _shell_command_script_insert_offset(shell_cmd, bound, folder)
+        if insert_at is not None:
+            rewritten = (
+                shell_cmd[:insert_at]
+                + f"-m {DOOR_SCRIPT_LAUNCHER} "
+                + shell_cmd[insert_at:]
+            )
+            return [*head, *parts[:2], rewritten, *parts[3:]]
     return command
 
 
