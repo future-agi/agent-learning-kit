@@ -47,13 +47,8 @@ PAYLOAD = {
     "tools": [{"name": "t0", "args": ["x"]}],
 }
 CONTRACT = AgentContract.model_validate(PAYLOAD).model_dump(mode="json")
-REFUSAL = {
-    "content": [{"type": "text", "text": "Not accepted: the child said so."}],
-    "is_error": True,
-}
-SCAN_LATE = (
-    "not checked in time: the folder's checks are still running; submit it once, alone"
-)
+REFUSAL = {"content": [{"type": "text", "text": "Not accepted: the child said so."}], "is_error": True}
+SCAN_LATE = "not checked in time: the folder's checks are still running; submit it once, alone"
 SAVE_LATE = "not checked in time: submit it once, alone"
 CUT = ScanAnswer([], frozenset({"deadline"}))
 FOUND = ScanAnswer(["playwright"], frozenset())
@@ -78,20 +73,11 @@ def _stage(name: str, problems=(), asked=(), held=None) -> list[Any]:
 
 SCAN = ["send", {"kind": "scan", "found": ["playwright"], "cut": []}]
 INSTRUMENTATION = ["send", {"kind": "instrumentation", "value": "traceai"}]
-DONE = [
-    "send",
-    {"kind": "done", "contract": CONTRACT, "response": None, "asked": [], "held": {}},
-]
+DONE = ["send", {"kind": "done", "contract": CONTRACT, "response": None, "asked": [], "held": {}}]
 GOOD_SAVE = [*(_stage(name) for name in STAGES), DONE]
 FAILED_SCAN = [
     "send",
-    {
-        "kind": "failed",
-        "part": "scan",
-        "error": "OSError",
-        "message": "boom",
-        "trace": "trace",
-    },
+    {"kind": "failed", "part": "scan", "error": "OSError", "message": "boom", "trace": "trace"},
 ]
 FAILED_INSTRUMENTATION = [
     "send",
@@ -105,13 +91,7 @@ FAILED_INSTRUMENTATION = [
 ]
 FAILED_SAVE = [
     "send",
-    {
-        "kind": "failed",
-        "part": "save",
-        "error": "KeyError",
-        "message": "'x'",
-        "trace": "trace",
-    },
+    {"kind": "failed", "part": "save", "error": "KeyError", "message": "'x'", "trace": "trace"},
 ]
 NEXT_CHILD_LINE = [
     "send",
@@ -132,9 +112,7 @@ DEFAULTS: dict[str, list[list[list[Any]]]] = {
 }
 
 
-def _step(
-    conn: Connection, rid: int | None, step: list[Any], kept: list[bytes]
-) -> None:
+def _step(conn: Connection, rid: int | None, step: list[Any], kept: list[bytes]) -> None:
     op, arg = step
     if op == "sleep":
         time.sleep(arg)
@@ -166,9 +144,7 @@ def _fake_child(plan: dict[str, Any], conn: Connection) -> None:
     index = 0
     while True:
         try:
-            fd = os.open(
-                folder / f"child-{index}", os.O_CREAT | os.O_EXCL | os.O_WRONLY
-            )
+            fd = os.open(folder / f"child-{index}", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
         except FileExistsError:
             index += 1
@@ -202,11 +178,7 @@ def _checker(
     folder = tmp_path / "fake"
     folder.mkdir()
     checker = SaveChecker(
-        scan_root=tmp_path,
-        source_root=tmp_path,
-        subfolder=None,
-        mode="child",
-        stand_in=stand_in,
+        scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="child", stand_in=stand_in
     )
     checker._target = functools.partial(
         _fake_child, {"folder": str(folder), "children": list(children) or [{}]}
@@ -268,13 +240,11 @@ async def _idle(checker: SaveChecker) -> None:
     """Waits for a ready child with nothing in it, as after a restart."""
     checker.start()
     await _until(
-        lambda: (
-            checker._child is not None
-            and checker._child.ready
-            and checker._child.request is None
-            and checker._child.killed is None
-            and not checker._child.gone
-        )
+        lambda: checker._child is not None
+        and checker._child.ready
+        and checker._child.request is None
+        and checker._child.killed is None
+        and not checker._child.gone
     )
 
 
@@ -303,9 +273,7 @@ def _text(result: Any) -> str:
 
 def _readers() -> int:
     return sum(
-        1
-        for thread in threading.enumerate()
-        if thread.name == "save-checker-reader" and thread.is_alive()
+        1 for thread in threading.enumerate() if thread.name == "save-checker-reader" and thread.is_alive()
     )
 
 
@@ -326,9 +294,7 @@ def thread_checks(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         calls.append(kwargs)
         return AgentContract.model_validate(CONTRACT)
 
-    def scanned(
-        scan_root: Any, subfolder: Any, reached: Any = None
-    ) -> tuple[list[str], frozenset[str]]:
+    def scanned(scan_root: Any, subfolder: Any, reached: Any = None) -> tuple[list[str], frozenset[str]]:
         calls.append({"scan": scan_root})
         return ["in-thread"], frozenset()
 
@@ -343,19 +309,13 @@ def thread_checks(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 def test_a_save_waits_for_both_parts_and_a_message_for_another_request_is_dropped(
     tmp_path: Path,
 ) -> None:
-    stale_stage = [
-        "send",
-        {**_stage("contract", ["stale"], ["stale"])[1], "id": 10_000},
-    ]
+    stale_stage = ["send", {**_stage("contract", ["stale"], ["stale"])[1], "id": 10_000}]
     checker, folder = _checker(
         tmp_path,
         {
             "session": [
                 [
-                    [
-                        "send",
-                        {"id": 10_000, "kind": "scan", "found": ["stale"], "cut": []},
-                    ],
+                    ["send", {"id": 10_000, "kind": "scan", "found": ["stale"], "cut": []}],
                     SCAN,
                     ["sleep", 0.5],
                     INSTRUMENTATION,
@@ -384,9 +344,7 @@ def test_a_save_waits_for_both_parts_and_a_message_for_another_request_is_droppe
 def test_a_save_past_its_deadline_kills_the_child_and_a_new_one_starts(
     tmp_path: Path, warnings: pytest.LogCaptureFixture
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"save": [[_stage("contract"), ["sleep", 60]]]}, {}
-    )
+    checker, folder = _checker(tmp_path, {"save": [[_stage("contract"), ["sleep", 60]]]}, {})
 
     async def main() -> Any:
         await _scan(checker)
@@ -398,9 +356,7 @@ def test_a_save_past_its_deadline_kills_the_child_and_a_new_one_starts(
     first = _pids(folder)[0]
     assert _eventually(lambda: _gone(first))
     assert _eventually(
-        lambda: (
-            (child := checker._child) is not None and child.pid != first and child.ready
-        )
+        lambda: (child := checker._child) is not None and child.pid != first and child.ready
     )
     assert len(_pids(folder)) == 2
     # The trial passed and the cache is complete: the new child gets neither again.
@@ -441,9 +397,7 @@ def test_the_session_job_cut_at_its_bound_is_cached_and_not_run_again(
 def test_a_death_during_the_session_job_keeps_what_answered_and_asks_again(
     tmp_path: Path, warnings: pytest.LogCaptureFixture
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"session": [[INSTRUMENTATION, ["die", 3]]]}, {}
-    )
+    checker, folder = _checker(tmp_path, {"session": [[INSTRUMENTATION, ["die", 3]]]}, {})
 
     async def main() -> tuple[Any, int, Any]:
         scanned = await _scan(checker)
@@ -489,21 +443,14 @@ def test_two_failed_instrumentation_parts_then_saves_go_on_with_it_unknown(
 
     first, second = asyncio.run(main())
 
-    assert (first.part, first.error, first.message) == (
-        "instrumentation",
-        "RuntimeError",
-        "boom",
-    )
+    assert (first.part, first.error, first.message) == ("instrumentation", "RuntimeError", "boom")
     assert isinstance(second, Saved)
     # Sent again to the same child after the first failure; left unknown after the second.
     assert _kinds(folder, 0) == ["trial", "session", "session", "save"]
     assert _requests(folder, 0)[3]["instrumentation"] is None
     assert len(_pids(folder)) == 1
     # The type alone at ERROR: the message and trace can quote the customer's paths.
-    assert (
-        "save checker: instrumentation failed in the child: RuntimeError\n"
-        in warnings.text
-    )
+    assert "save checker: instrumentation failed in the child: RuntimeError\n" in warnings.text
     assert "boom" not in warnings.text
     assert "the session's instrumentation failed twice" in warnings.text
 
@@ -523,12 +470,8 @@ def test_a_part_failure_that_lands_while_a_call_scans_is_that_calls_to_report(
         await _until(lambda: checker._failures["instrumentation"] == 1)
         with pytest.raises(SessionChecksFailed) as first:
             await checker.check(
-                dict(PAYLOAD),
-                require_setup_contract=False,
-                asked=set(),
-                held={},
-                deadline=deadline,
-                seen=seen,
+                dict(PAYLOAD), require_setup_contract=False, asked=set(), held={},
+                deadline=deadline, seen=seen,
             )
         return first.value, await _save(checker)
 
@@ -540,17 +483,10 @@ def test_a_part_failure_that_lands_while_a_call_scans_is_that_calls_to_report(
     assert _requests(folder, 0)[3]["instrumentation"] is None
 
 
-def test_two_calls_in_one_message_after_a_first_failure_send_one_session(
-    tmp_path: Path,
-) -> None:
+def test_two_calls_in_one_message_after_a_first_failure_send_one_session(tmp_path: Path) -> None:
     checker, folder = _checker(
         tmp_path,
-        {
-            "session": [
-                [SCAN, FAILED_INSTRUMENTATION],
-                [["sleep", 0.3], SCAN, INSTRUMENTATION],
-            ]
-        },
+        {"session": [[SCAN, FAILED_INSTRUMENTATION], [["sleep", 0.3], SCAN, INSTRUMENTATION]]},
     )
 
     async def main() -> list[Any]:
@@ -565,9 +501,7 @@ def test_two_calls_in_one_message_after_a_first_failure_send_one_session(
     assert checker.ran_in_child == 2
 
 
-def test_a_failed_scan_is_sent_again_and_an_answer_after_a_cut_is_dropped(
-    tmp_path: Path,
-) -> None:
+def test_a_failed_scan_is_sent_again_and_an_answer_after_a_cut_is_dropped(tmp_path: Path) -> None:
     checker, folder = _checker(
         tmp_path, {"session": [[FAILED_SCAN, INSTRUMENTATION], [FAILED_SCAN, SCAN]]}
     )
@@ -588,13 +522,9 @@ def test_a_failed_scan_is_sent_again_and_an_answer_after_a_cut_is_dropped(
 
 
 def test_deaths_in_a_row_never_move_the_checks_into_this_process(
-    tmp_path: Path,
-    warnings: pytest.LogCaptureFixture,
-    thread_checks: list[dict[str, Any]],
+    tmp_path: Path, warnings: pytest.LogCaptureFixture, thread_checks: list[dict[str, Any]]
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"save": [[["die", 7]]]}, stand_in="tests.fake_stand_in"
-    )
+    checker, folder = _checker(tmp_path, {"save": [[["die", 7]]]}, stand_in="tests.fake_stand_in")
 
     async def main() -> list[Any]:
         results: list[Any] = []
@@ -630,9 +560,7 @@ def test_a_watchdog_killed_save_is_not_run_in_this_process_and_the_parent_does_n
 ) -> None:
     # Dileep's repro: a save whose checks allocate far past the cap and sleep. The child goes
     # again and again; the parent stays as small as it was.
-    checker, folder = _checker(
-        tmp_path, {"save": [[["grow", 400 * MIB], ["sleep", 60]]]}
-    )
+    checker, folder = _checker(tmp_path, {"save": [[["grow", 400 * MIB], ["sleep", 60]]]})
 
     async def main() -> tuple[list[Any], int, int]:
         await _scan(checker)
@@ -646,13 +574,7 @@ def test_a_watchdog_killed_save_is_not_run_in_this_process_and_the_parent_does_n
                 results.append(await _save(checker))
             except SaveChecksFailed as failed:
                 results.append(failed)
-            await _until(
-                lambda: (
-                    checker._child is None
-                    or checker._child.ready
-                    or checker._thread_reason is not None
-                )
-            )
+            await _until(lambda: checker._child is None or checker._child.ready or checker._thread_reason is not None)
         return results, before, save_checker._rss(os.getpid()) or 0
 
     results, before, after = asyncio.run(main())
@@ -685,15 +607,10 @@ def test_a_child_that_cannot_start_still_moves_the_checks_into_this_process(
     assert scanned == ScanAnswer(["in-thread"], frozenset())
     assert isinstance(saved, Saved)
     assert checker.ran_in_child == 0
-    assert (
-        "running the checks in this process: the child could not start (OSError)"
-        in warnings.text
-    )
+    assert "running the checks in this process: the child could not start (OSError)" in warnings.text
 
 
-def test_deaths_are_in_a_row_only_while_no_save_answers_between_them(
-    tmp_path: Path,
-) -> None:
+def test_deaths_are_in_a_row_only_while_no_save_answers_between_them(tmp_path: Path) -> None:
     # Dies, answers, dies: two deaths in the session, but never two in a row. Without the reset
     # in the `done` branch the third save would leave `_deaths == 2`.
     checker, folder = _checker(
@@ -704,11 +621,7 @@ def test_deaths_are_in_a_row_only_while_no_save_answers_between_them(
     )
 
     async def main() -> tuple[list[Any], int]:
-        first, second, third = (
-            await _save(checker),
-            await _save(checker),
-            await _save(checker),
-        )
+        first, second, third = await _save(checker), await _save(checker), await _save(checker)
         deaths = checker._deaths
         # The next save still runs in the child.
         return [first, second, third, await _save(checker)], deaths
@@ -738,9 +651,7 @@ def test_a_child_that_cannot_start_logs_its_traceback_at_warning(
     checker.start()
 
     assert _eventually(lambda: checker._thread_reason is not None)
-    started = [
-        r for r in caplog.records if "the child could not start" in r.getMessage()
-    ]
+    started = [r for r in caplog.records if "the child could not start" in r.getMessage()]
     # pytest's handler formats the record and keeps the traceback as `exc_text`.
     warned = [
         r
@@ -748,9 +659,7 @@ def test_a_child_that_cannot_start_logs_its_traceback_at_warning(
         if r.levelno == logging.WARNING and (r.exc_info or r.exc_text)
     ]
     assert len(warned) == 1
-    assert "OSError: no forkserver" in (
-        warned[0].exc_text or "".join(str(warned[0].exc_info))
-    )
+    assert "OSError: no forkserver" in (warned[0].exc_text or "".join(str(warned[0].exc_info)))
     # Not logged twice: nothing at DEBUG carries the traceback any more.
     assert [r for r in started if r.levelno == logging.DEBUG] == []
 
@@ -779,9 +688,7 @@ def test_deadline_kills_in_a_row_stay_in_the_child(
     assert "the child ended" not in warnings.text
 
 
-def test_a_save_whose_child_dies_answers_with_the_problems_that_arrived(
-    tmp_path: Path,
-) -> None:
+def test_a_save_whose_child_dies_answers_with_the_problems_that_arrived(tmp_path: Path) -> None:
     checker, folder = _checker(
         tmp_path,
         {
@@ -828,9 +735,7 @@ def test_a_restart_leaves_one_reader_thread(tmp_path: Path) -> None:
 def test_a_stage_exception_fails_the_call_and_is_not_a_death(
     tmp_path: Path, warnings: pytest.LogCaptureFixture
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"save": [[_stage("contract"), FAILED_SAVE], GOOD_SAVE]}
-    )
+    checker, folder = _checker(tmp_path, {"save": [[_stage("contract"), FAILED_SAVE], GOOD_SAVE]})
 
     async def main() -> tuple[SaveChecksFailed, Any]:
         with pytest.raises(SaveChecksFailed) as failed:
@@ -863,9 +768,7 @@ def test_a_kill_while_the_child_logs_and_the_next_childs_lines_arrive(
 
     assert isinstance(cut, NotInTime)
     assert isinstance(saved, Saved)
-    lines = [
-        record.getMessage() for record in warnings.records if record.name == FAKE_LOGGER
-    ]
+    lines = [record.getMessage() for record in warnings.records if record.name == FAKE_LOGGER]
     assert "flood" in lines
     assert "the next child is up" in lines
 
@@ -873,9 +776,7 @@ def test_a_kill_while_the_child_logs_and_the_next_childs_lines_arrive(
 def test_the_watchdog_kills_a_child_that_grows_past_its_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings: pytest.LogCaptureFixture
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"save": [[["grow", 300 * MIB], ["sleep", 60]]]}, {}
-    )
+    checker, folder = _checker(tmp_path, {"save": [[["grow", 300 * MIB], ["sleep", 60]]]}, {})
 
     async def main() -> Any:
         await _scan(checker)
@@ -894,9 +795,7 @@ def test_the_watchdog_kills_a_child_that_grows_past_its_cap(
 def test_the_cache_written_after_its_loop_closed_is_found_on_a_new_loop(
     tmp_path: Path, warnings: pytest.LogCaptureFixture
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"session": [[["sleep", 1.0], SCAN, INSTRUMENTATION]]}
-    )
+    checker, folder = _checker(tmp_path, {"session": [[["sleep", 1.0], SCAN, INSTRUMENTATION]]})
 
     async def early() -> Any:
         await _up(checker)
@@ -908,10 +807,7 @@ def test_the_cache_written_after_its_loop_closed_is_found_on_a_new_loop(
 
     # A scan in this process would find nothing in an empty folder, so this is the child's answer.
     assert asyncio.run(_scan(checker)) == FOUND
-    assert (
-        "save checker: a call from a second event loop runs in this process"
-        in warnings.text
-    )
+    assert "save checker: a call from a second event loop runs in this process" in warnings.text
 
 
 @pytest.mark.parametrize(
@@ -960,21 +856,15 @@ def test_rss_bytes_reads_a_statm_line_and_a_ps_line() -> None:
 
 
 def test_ci_runs_this_file() -> None:
-    workflows = (
-        Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
-    )
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
     assert "tests/harness/test_save_checker.py" in workflows.read_text(encoding="utf-8")
 
 
 # -- what SaveChecker promises submit_contract ------------------------------------------------
 
 
-def test_a_scan_not_in_time_kills_nothing_and_the_session_job_runs_once(
-    tmp_path: Path,
-) -> None:
-    checker, folder = _checker(
-        tmp_path, {"session": [[["sleep", 3.0], SCAN, INSTRUMENTATION]]}
-    )
+def test_a_scan_not_in_time_kills_nothing_and_the_session_job_runs_once(tmp_path: Path) -> None:
+    checker, folder = _checker(tmp_path, {"session": [[["sleep", 3.0], SCAN, INSTRUMENTATION]]})
 
     async def main() -> list[Any]:
         await _up(checker)
@@ -992,23 +882,11 @@ def test_a_scan_not_in_time_kills_nothing_and_the_session_job_runs_once(
     assert _kinds(folder, 0) == ["trial", "session"]
 
 
-def test_a_save_cut_in_any_stage_saves_nothing_and_changes_nothing(
-    tmp_path: Path,
-) -> None:
+def test_a_save_cut_in_any_stage_saves_nothing_and_changes_nothing(tmp_path: Path) -> None:
     # The stages that answered set `asked` and `held` with no problem, as the prompt copy's
     # confirmed quote does: a cut applies none of it.
     children = [
-        {
-            "save": [
-                [
-                    *(
-                        _stage(name, (), ["model"], {"prompt-quote-confirmed": "c"})
-                        for name in STAGES[:at]
-                    ),
-                    ["sleep", 60],
-                ]
-            ]
-        }
+        {"save": [[*(_stage(name, (), ["model"], {"prompt-quote-confirmed": "c"}) for name in STAGES[:at]), ["sleep", 60]]]}
         for at in range(5)
     ]
     checker, folder = _checker(tmp_path, *children, {})
@@ -1031,16 +909,9 @@ def test_a_save_cut_in_any_stage_saves_nothing_and_changes_nothing(
 
 
 @pytest.mark.parametrize("at", range(1, len(STAGES)))
-def test_a_save_cut_after_a_problem_answers_that_problem(
-    tmp_path: Path, at: int
-) -> None:
+def test_a_save_cut_after_a_problem_answers_that_problem(tmp_path: Path, at: int) -> None:
     arrived = [
-        _stage(
-            STAGES[0],
-            ["model-unconfirmed: the model isn't cited"],
-            ["model"],
-            {"prompt-quote": "q"},
-        ),
+        _stage(STAGES[0], ["model-unconfirmed: the model isn't cited"], ["model"], {"prompt-quote": "q"}),
         *(_stage(name, (), ["model"], {"prompt-quote": "q"}) for name in STAGES[1:at]),
     ]
     checker, folder = _checker(tmp_path, {"save": [[*arrived, ["sleep", 60]]]}, {})
@@ -1060,10 +931,7 @@ def test_a_save_cut_after_a_problem_answers_that_problem(
 
 def test_a_save_in_time_is_saved_or_refused_as_done_says(tmp_path: Path) -> None:
     refused = [
-        *(
-            _stage(name, ["prompt-quote: not found"] if name == "prompt_copy" else ())
-            for name in STAGES
-        ),
+        *(_stage(name, ["prompt-quote: not found"] if name == "prompt_copy" else ()) for name in STAGES),
         [
             "send",
             {
@@ -1089,9 +957,7 @@ def test_a_save_in_time_is_saved_or_refused_as_done_says(tmp_path: Path) -> None
 
     (first, snapshot), second = asyncio.run(main())
 
-    assert isinstance(first, Saved) and first.contract == AgentContract.model_validate(
-        CONTRACT
-    )
+    assert isinstance(first, Saved) and first.contract == AgentContract.model_validate(CONTRACT)
     assert snapshot == ({"tools", "model"}, {"prompt-quote": "q1", "confirmed": "c"})
     assert isinstance(second, Refused) and second.response == REFUSAL
     assert asked == {"tools", "model", "prompt-quote"}
@@ -1100,9 +966,7 @@ def test_a_save_in_time_is_saved_or_refused_as_done_says(tmp_path: Path) -> None
 
 
 def test_a_call_on_a_second_loop_runs_in_this_process_and_kills_nothing(
-    tmp_path: Path,
-    warnings: pytest.LogCaptureFixture,
-    thread_checks: list[dict[str, Any]],
+    tmp_path: Path, warnings: pytest.LogCaptureFixture, thread_checks: list[dict[str, Any]]
 ) -> None:
     checker, folder = _checker(tmp_path, {})
 
@@ -1117,9 +981,7 @@ def test_a_call_on_a_second_loop_runs_in_this_process_and_kills_nothing(
     assert all(isinstance(result, Saved) for result in later)
     assert checker.ran_in_child == 1
     assert [call["instrumentation"] for call in thread_checks] == ["traceai", "traceai"]
-    assert (
-        warnings.text.count("a call from a second event loop runs in this process") == 1
-    )
+    assert warnings.text.count("a call from a second event loop runs in this process") == 1
     assert len(_pids(folder)) == 1 and not _gone(_pids(folder)[0])
 
 
@@ -1206,9 +1068,7 @@ def test_close_during_start_stops_what_start_started(tmp_path: Path) -> None:
 
 
 def test_a_closed_checker_answers_in_this_process(
-    tmp_path: Path,
-    warnings: pytest.LogCaptureFixture,
-    thread_checks: list[dict[str, Any]],
+    tmp_path: Path, warnings: pytest.LogCaptureFixture, thread_checks: list[dict[str, Any]]
 ) -> None:
     checker, folder = _checker(tmp_path, {})
     assert asyncio.run(_scan(checker)) == FOUND
@@ -1226,10 +1086,7 @@ def test_a_closed_checker_answers_in_this_process(
     assert isinstance(saved, Saved)
     assert checker.ran_in_child == 0
     assert thread_checks and thread_checks[-1]["instrumentation"] == "traceai"
-    assert (
-        warnings.text.count("save checker: closed; running the checks in this process")
-        == 1
-    )
+    assert warnings.text.count("save checker: closed; running the checks in this process") == 1
     assert len(_pids(folder)) == 1
 
 
@@ -1238,20 +1095,7 @@ def test_a_stand_in_that_fails_raises_and_never_falls_back(
 ) -> None:
     checker, folder = _checker(
         tmp_path,
-        {
-            "stand_in": [
-                [
-                    [
-                        "send",
-                        {
-                            "kind": "stand_in",
-                            "ok": False,
-                            "detail": "ModuleNotFoundError: x",
-                        },
-                    ]
-                ]
-            ]
-        },
+        {"stand_in": [[["send", {"kind": "stand_in", "ok": False, "detail": "ModuleNotFoundError: x"}]]]},
         stand_in="tests.missing_stand_in",
     )
 
@@ -1271,9 +1115,7 @@ def test_a_stand_in_that_fails_raises_and_never_falls_back(
 
 
 def test_a_job_with_no_roots_starts_no_child() -> None:
-    checker = SaveChecker(
-        scan_root=None, source_root=None, subfolder=None, mode="child"
-    )
+    checker = SaveChecker(scan_root=None, source_root=None, subfolder=None, mode="child")
     checker.start()
 
     assert checker.pids == [] and checker._start_thread is None
@@ -1292,9 +1134,7 @@ def test_a_child_never_up_after_a_passed_trial_is_a_death_and_replaced(
     from fi.alk.harness import save_checker
 
     monkeypatch.setattr(save_checker, "START_SECONDS", 0.5)
-    checker, folder = _checker(
-        tmp_path, {"save": [[["sleep", 60]]]}, {"up": [["sleep", 60]]}, {}
-    )
+    checker, folder = _checker(tmp_path, {"save": [[["sleep", 60]]]}, {"up": [["sleep", 60]]}, {})
 
     async def main() -> tuple[Any, Any]:
         await _scan(checker)
@@ -1313,9 +1153,7 @@ def test_a_child_never_up_after_a_passed_trial_is_a_death_and_replaced(
 def test_a_save_whose_deadline_passed_on_the_lock_is_not_sent(
     tmp_path: Path, warnings: pytest.LogCaptureFixture
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"save": [[*(_stage(name) for name in STAGES), DONE]]}
-    )
+    checker, folder = _checker(tmp_path, {"save": [[*(_stage(name) for name in STAGES), DONE]]})
 
     async def main() -> tuple[Any, Any]:
         await _scan(checker)
@@ -1338,9 +1176,7 @@ def test_a_save_whose_deadline_passed_on_the_lock_is_not_sent(
     assert len(_pids(folder)) == 1
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11), reason="3.10 keeps wait_for, which can swallow it"
-)
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="3.10 keeps wait_for, which can swallow it")
 def test_a_cancel_in_the_same_tick_as_the_answer_still_cancels() -> None:
     from fi.alk.harness import save_checker
 
@@ -1362,9 +1198,7 @@ def test_a_cancel_in_the_same_tick_as_the_answer_still_cancels() -> None:
 
 
 def test_a_session_answer_after_an_idle_death_does_not_reset_the_death_count(
-    tmp_path: Path,
-    warnings: pytest.LogCaptureFixture,
-    thread_checks: list[dict[str, Any]],
+    tmp_path: Path, warnings: pytest.LogCaptureFixture, thread_checks: list[dict[str, Any]]
 ) -> None:
     # A part fails, the idle child then dies, and the next child answers the session again
     # before it dies in a save too: only a save's answer resets the count, so the next save's
@@ -1378,9 +1212,7 @@ def test_a_session_answer_after_an_idle_death_does_not_reset_the_death_count(
     async def main() -> tuple[Any, Any]:
         # No call waits on the failed part, so nothing sends the session again before the death.
         await _up(checker)
-        await _until(
-            lambda: checker._failures["instrumentation"] == 1 and checker._deaths == 1
-        )
+        await _until(lambda: checker._failures["instrumentation"] == 1 and checker._deaths == 1)
         cut = await _save(checker)
         with pytest.raises(SaveChecksFailed) as worn:
             await _save(checker)
@@ -1419,9 +1251,7 @@ def test_three_deaths_in_the_session_job_end_the_scan_too(
     assert thread_checks == []
 
 
-def test_the_message_for_a_child_that_keeps_ending_does_not_blame_the_saves_checks() -> (
-    None
-):
+def test_the_message_for_a_child_that_keeps_ending_does_not_blame_the_saves_checks() -> None:
     # Idle deaths, a replacement that never comes up and session-job deaths count too.
     message = str(ChildKeepsEnding(3))
 
@@ -1432,9 +1262,7 @@ def test_the_message_for_a_child_that_keeps_ending_does_not_blame_the_saves_chec
 def test_a_call_waiting_when_the_checker_closes_runs_in_this_process(
     tmp_path: Path, thread_checks: list[dict[str, Any]]
 ) -> None:
-    checker, folder = _checker(
-        tmp_path, {"session": [[["sleep", 5.0], SCAN, INSTRUMENTATION]]}
-    )
+    checker, folder = _checker(tmp_path, {"session": [[["sleep", 5.0], SCAN, INSTRUMENTATION]]})
 
     async def main() -> Any:
         await _up(checker)
@@ -1462,9 +1290,7 @@ def test_thread_fallback_scan_returns_not_in_time_when_deadline_passes(
         return ["in-thread"], frozenset()
 
     monkeypatch.setattr(tools, "_tools_in_agent_folder", slow_scan)
-    checker = SaveChecker(
-        scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread"
-    )
+    checker = SaveChecker(scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread")
 
     try:
         result = asyncio.run(_scan(checker, seconds=0.05))
@@ -1488,9 +1314,7 @@ def test_thread_fallback_check_returns_not_in_time_when_deadline_passes(
         return AgentContract.model_validate(CONTRACT)
 
     monkeypatch.setattr(tools, "_checked_contract", slow_check)
-    checker = SaveChecker(
-        scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread"
-    )
+    checker = SaveChecker(scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread")
 
     try:
         result = asyncio.run(_save(checker, seconds=0.05))
@@ -1500,8 +1324,6 @@ def test_thread_fallback_check_returns_not_in_time_when_deadline_passes(
     assert isinstance(result, NotInTime)
     assert "not checked in time" in result.response["content"][0]["text"]
     assert "save checker: the save's deadline passed in" in warnings.text
-
-
 def test_thread_fallback_caches_slow_instrumentation_across_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warnings: pytest.LogCaptureFixture
 ) -> None:
@@ -1525,9 +1347,7 @@ def test_thread_fallback_caches_slow_instrumentation_across_retries(
 
     monkeypatch.setattr(instrumentation_evidence, "detect_instrumentation", slow_detect)
     monkeypatch.setattr(tools, "_checked_contract", fast_check)
-    checker = SaveChecker(
-        scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread"
-    )
+    checker = SaveChecker(scan_root=tmp_path, source_root=tmp_path, subfolder=None, mode="thread")
 
     async def main() -> tuple[Any, Any]:
         try:
@@ -1546,6 +1366,5 @@ def test_thread_fallback_caches_slow_instrumentation_across_retries(
     assert "not checked in time" in first.response["content"][0]["text"]
     assert isinstance(second, Saved)
     assert isinstance(third, Saved)
-    # Instrumentation computed once per session and reused on every later save.
     assert calls == 1
     assert seen_instrumentation == ["traceai", "traceai"]

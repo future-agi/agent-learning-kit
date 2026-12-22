@@ -934,6 +934,8 @@ def test_a_line_search_with_no_room_left_is_a_cut(tmp_path, monkeypatch):
     repo = _padded(tmp_path / "source", **{"common/util.py": "import playwright\n"})
     assert browser_scan(repo, "agents/a") == ([], frozenset({"import_walk"}))
     # The patched limit lives in this process, so the save's checks run here too.
+    from fi.alk.harness import save_checker
+    monkeypatch.setattr(save_checker, "SAVE_DEADLINE", 30.0)
     answer = _submitter(tmp_path / "out", repo, "agents/a", save_checks="thread")(_reading("chat"))
     assert _text(answer) == _look(_CUT_CHAT.format(claimed="chat"))
     assert decide("chat", [], looked_again=False, cut=frozenset({"import_walk"})) == "second_look"
