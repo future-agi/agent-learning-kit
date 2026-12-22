@@ -381,6 +381,7 @@ def restore(
     if into is None:
         attached_postgres = bool(
             named == "postgres"
+            and not (root / "schema.sql").exists()
             and environment is not None
             and environment.running
             and (
