@@ -319,6 +319,7 @@ class PulledPackageRecord:
     public_suite_digest: str = ""
     locked: bool = False
     tree_digest: str = ""
+    mutable: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -338,6 +339,8 @@ class PulledPackageRecord:
         }
         if self.tree_digest:
             payload["tree_digest"] = self.tree_digest
+        if self.mutable:
+            payload["mutable"] = True
         return payload
 
     @classmethod
@@ -358,6 +361,7 @@ class PulledPackageRecord:
         public_suite_digest = str(raw.get("public_suite_digest") or "")
         tree_digest = str(raw.get("tree_digest") or "")
         locked = bool(raw.get("locked", False))
+        mutable = bool(raw.get("mutable", False))
         if not _is_valid_digest(package_digest):
             raise ValueError(f"invalid package_digest in trust ledger: {package_digest!r}")
         for field_name, field_value in (
@@ -385,6 +389,7 @@ class PulledPackageRecord:
             public_suite_digest=public_suite_digest,
             locked=locked,
             tree_digest=tree_digest,
+            mutable=mutable,
         )
 
 
@@ -1458,6 +1463,7 @@ def record_pulled_package(
     suite_digest: str = "",
     locked: bool | None = None,
     tree_digest: str = "",
+    mutable: bool = False,
     ledger_path: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> PulledPackageRecord:
@@ -1507,6 +1513,7 @@ def record_pulled_package(
         public_suite_digest=public_suite_digest,
         locked=effective_locked,
         tree_digest=effective_tree_digest,
+        mutable=bool(mutable),
     )
     _write_trust_ledger_record(record, ledger_path=ledger_path, environ=environ)
     return record
@@ -1666,58 +1673,81 @@ def verify_execution_trust(
             exit_code=EXIT_BAD_INPUT,
             code="trust_digest_mismatch",
         )
-    if inspection.package_digest:
-        if not secrets.compare_digest(inspection.package_digest, record.package_digest):
+    if record.mutable:
+        if not inspection.exists:
             raise HubError(
-                f"on-disk digest of pulled package {record.ref} ({inspection.package_digest}) "
-                f"does not match recorded digest {record.package_digest}.",
-                f"the pulled package was modified on disk; re-pull {record.ref} cleanly.",
+                f"package path not found: {target_path}",
+                "verify the package path and try again.",
                 exit_code=EXIT_BAD_INPUT,
-                code="trust_digest_mismatch",
+                code="package_not_found",
             )
-    elif record.tree_digest:
-        actual_tree = inspection.tree_digest or _compute_directory_tree_digest(
-            inspection.resolved_path
-        )
-        if not secrets.compare_digest(actual_tree, record.tree_digest):
+        if inspection.package_digest:
+            verified_digest = inspection.package_digest
+        elif inspection.tree_digest:
+            verified_digest = inspection.tree_digest
+        elif inspection.resolved_path.is_dir():
+            verified_digest = _compute_directory_tree_digest(inspection.resolved_path)
+        else:
             raise HubError(
-                f"pulled package {record.ref} was modified on disk after pull.",
-                f"re-pull {record.ref} cleanly before executing.",
+                f"could not compute on-disk digest of forked package from {record.ref}.",
+                "verify the fork directory contents and try again.",
                 exit_code=EXIT_BAD_INPUT,
                 code="trust_digest_mismatch",
             )
     else:
-        raise HubError(
-            f"could not verify on-disk integrity of pulled package {record.ref}.",
-            f"re-pull {record.ref} cleanly before executing.",
-            exit_code=EXIT_BAD_INPUT,
-            code="trust_digest_mismatch",
-        )
+        if inspection.package_digest:
+            if not secrets.compare_digest(inspection.package_digest, record.package_digest):
+                raise HubError(
+                    f"on-disk digest of pulled package {record.ref} ({inspection.package_digest}) "
+                    f"does not match recorded digest {record.package_digest}.",
+                    f"the pulled package was modified on disk; re-pull {record.ref} cleanly.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="trust_digest_mismatch",
+                )
+        elif record.tree_digest:
+            actual_tree = inspection.tree_digest or _compute_directory_tree_digest(
+                inspection.resolved_path
+            )
+            if not secrets.compare_digest(actual_tree, record.tree_digest):
+                raise HubError(
+                    f"pulled package {record.ref} was modified on disk after pull.",
+                    f"re-pull {record.ref} cleanly before executing.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="trust_digest_mismatch",
+                )
+        else:
+            raise HubError(
+                f"could not verify on-disk integrity of pulled package {record.ref}.",
+                f"re-pull {record.ref} cleanly before executing.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
 
-    if (
-        record.environment_digest
-        and inspection.environment_digest
-        and not secrets.compare_digest(inspection.environment_digest, record.environment_digest)
-    ):
-        raise HubError(
-            f"on-disk environment digest of pulled package {record.ref} does not match recorded digest.",
-            f"re-pull {record.ref} cleanly before executing.",
-            exit_code=EXIT_BAD_INPUT,
-            code="trust_digest_mismatch",
-        )
-    if (
-        record.public_suite_digest
-        and inspection.public_suite_digest
-        and not secrets.compare_digest(inspection.public_suite_digest, record.public_suite_digest)
-    ):
-        raise HubError(
-            f"on-disk public suite digest of pulled package {record.ref} does not match recorded digest.",
-            f"re-pull {record.ref} cleanly before executing.",
-            exit_code=EXIT_BAD_INPUT,
-            code="trust_digest_mismatch",
-        )
+        if (
+            record.environment_digest
+            and inspection.environment_digest
+            and not secrets.compare_digest(inspection.environment_digest, record.environment_digest)
+        ):
+            raise HubError(
+                f"on-disk environment digest of pulled package {record.ref} does not match recorded digest.",
+                f"re-pull {record.ref} cleanly before executing.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
+        if (
+            record.public_suite_digest
+            and inspection.public_suite_digest
+            and not secrets.compare_digest(inspection.public_suite_digest, record.public_suite_digest)
+        ):
+            raise HubError(
+                f"on-disk public suite digest of pulled package {record.ref} does not match recorded digest.",
+                f"re-pull {record.ref} cleanly before executing.",
+                exit_code=EXIT_BAD_INPUT,
+                code="trust_digest_mismatch",
+            )
 
-    verified_digest = inspection.package_digest or record.package_digest
+        verified_digest = inspection.package_digest or record.package_digest
+
     if trust is not None:
         if secrets.compare_digest(trust, verified_digest):
             return trust
@@ -1743,10 +1773,17 @@ def verify_execution_trust(
             code="trust_required",
         )
 
-    prompt_text = (
-        f"This runs code from @{record.handle}/{record.name} on your machine, "
-        "with access to your files and network. Continue? [y/N] "
-    )
+    if record.mutable:
+        prompt_text = (
+            f"This runs code forked from @{record.handle}/{record.name} "
+            f"({verified_digest}) on your machine, "
+            "with access to your files and network. Continue? [y/N] "
+        )
+    else:
+        prompt_text = (
+            f"This runs code from @{record.handle}/{record.name} on your machine, "
+            "with access to your files and network. Continue? [y/N] "
+        )
     reader = input if prompt_fn is None else prompt_fn
     try:
         answer = reader(prompt_text).strip().lower()
