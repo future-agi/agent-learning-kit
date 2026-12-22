@@ -94,6 +94,9 @@ DEFAULT_VERIFY_TIMEOUT_SECONDS: Final[float] = 60.0
 _CHILD_SCRIPT_PATH: Final[Path] = Path(__file__).with_name("child.py")
 _FILE_CHUNK_BYTES: Final[int] = 512 * 1024
 _GRACEFUL_CLOSE_TIMEOUT_SECONDS: Final[float] = 2.0
+_SUPERVISOR_TERM_TIMEOUT_SECONDS: Final[float] = 5.0
+_INIT_EXIT_TIMEOUT_SECONDS: Final[float] = 5.0
+_INIT_POLL_INTERVAL_SECONDS: Final[float] = 0.02
 _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"})
 _FAULT_MODE_SET: Final[frozenset[str]] = frozenset(FAULT_MODES)
 _EVIDENCE_KEYS: Final[frozenset[str]] = frozenset(
@@ -713,6 +716,34 @@ class EpisodeResult:
     reference_error: str | None = None
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    # Reap if reparented to this process (e.g. host running as subreaper/PID 1).
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_pid_dead(pid: int, *, timeout: float) -> bool:
+    if not _is_pid_alive(pid):
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        time.sleep(_INIT_POLL_INTERVAL_SECONDS)
+        if not _is_pid_alive(pid):
+            return True
+    return not _is_pid_alive(pid)
+
+
 class _ManagedChild:
     """Shared JSON-lines transport over ``handler_host._Child``."""
 
@@ -738,6 +769,7 @@ class _ManagedChild:
         self._child: handler_host._Child | None = None
         self._process: subprocess.Popen[bytes] | None = None
         self._pid: int | None = None
+        self._namespace_init_pid: int | None = None
         self._init_reply: dict[str, Any] = {}
         self._ready_received: bool = False
 
@@ -757,6 +789,8 @@ class _ManagedChild:
                     f"Isolated {role.value} child failed startup handshake: {ready!r}"
                 )
             self._ready_received = True
+            if mode is IsolationMode.NAMESPACE:
+                self._namespace_init_pid = self._enter_pid_namespace(deadline)
             self._transfer_and_init(
                 files=files,
                 entrypoints=entrypoints,
@@ -774,6 +808,10 @@ class _ManagedChild:
     @property
     def pid(self) -> int | None:
         return self._pid
+
+    @property
+    def namespace_init_pid(self) -> int | None:
+        return self._namespace_init_pid
 
     @property
     def started_at(self) -> float:
@@ -827,6 +865,37 @@ class _ManagedChild:
             if self._child is not None and self._child.process.poll() is not None:
                 self.close()
             raise
+
+    def _enter_pid_namespace(self, deadline: float) -> int:
+        try:
+            self._send_raw({"op": "enter_pid_namespace"})
+            reply = self._receive_raw(deadline)
+        except PackageHostError as exc:
+            raise IsolationError(
+                f"Isolated {self.role.value} child failed to enter PID namespace: {exc}"
+            ) from exc
+        if reply.get("ok") is not True:
+            detail = reply.get("error") or reply
+            raise IsolationError(
+                f"Isolated {self.role.value} child refused PID namespace isolation: {detail}"
+            )
+        child_pid = reply.get("pid")
+        init_pid = reply.get("init_pid")
+        if (
+            type(child_pid) is not int
+            or child_pid != 1
+            or reply.get("pid_namespace") is not True
+            or reply.get("proc_mounted") is not True
+            or type(init_pid) is not int
+            or init_pid <= 0
+            or init_pid == os.getpid()
+            or init_pid == self._pid
+        ):
+            raise IsolationError(
+                f"Isolated {self.role.value} child returned invalid PID namespace "
+                f"handshake: {reply!r}"
+            )
+        return init_pid
 
     def _transfer_and_init(
         self,
@@ -922,18 +991,49 @@ class _ManagedChild:
         child = self._child
         if child is None:
             return
-        if child.process.poll() is None:
-            try:
-                child.send({"op": "close"})
-                child.receive(time.monotonic() + _GRACEFUL_CLOSE_TIMEOUT_SECONDS)
-            except (handler_host.HandlerHostError, handler_host.HandlerTimeout, OSError):
-                pass
-        child.close()
-        # Guarantee the OS process has completely terminated before recording closed_at.
-        if child.process.poll() is None:
-            child.process.kill()
-            child.process.wait()
-        self._child = None
+        try:
+            graceful_timed_out = False
+            if self._ready_received and child.process.poll() is None:
+                try:
+                    child.send({"op": "close"})
+                    child.receive(time.monotonic() + _GRACEFUL_CLOSE_TIMEOUT_SECONDS)
+                except handler_host.HandlerTimeout:
+                    graceful_timed_out = True
+                except (handler_host.HandlerHostError, OSError):
+                    pass
+                if not graceful_timed_out and child.process.poll() is None:
+                    try:
+                        child.process.wait(timeout=_GRACEFUL_CLOSE_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if child.process.poll() is None:
+                # Signal the outer supervisor with SIGTERM first so it kills PID 1
+                # and waits until the entire PID namespace is reaped.
+                try:
+                    child.process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    child.process.wait(timeout=_SUPERVISOR_TERM_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+            child.close()
+            if child.process.poll() is None:
+                child.process.kill()
+                child.process.wait()
+        finally:
+            self._child = None
+
+        if self._namespace_init_pid is not None:
+            if not _wait_pid_dead(
+                self._namespace_init_pid,
+                timeout=_INIT_EXIT_TIMEOUT_SECONDS,
+            ):
+                raise LifecycleError(
+                    f"Isolated {self.role.value} child PID namespace init "
+                    f"(pid {self._namespace_init_pid}) is still alive after close"
+                )
+
         self._closed_at = time.monotonic()
         if self._on_close is not None:
             self._on_close(self)
@@ -1147,7 +1247,13 @@ class VerifierChild(_ManagedChild):
         world_child: WorldChild | None = None,
         on_close: Callable[[_ManagedChild], None] | None = None,
     ) -> None:
-        if world_child is not None and world_child.is_alive:
+        if world_child is not None and (
+            world_child.is_alive
+            or (
+                world_child.namespace_init_pid is not None
+                and _is_pid_alive(world_child.namespace_init_pid)
+            )
+        ):
             raise LifecycleError(
                 "Cannot start verifier child while world child is still alive; "
                 "close the world child first"
@@ -1374,6 +1480,8 @@ class PackageHost:
         self._verifier_child: VerifierChild | None = None
         self._reference_child: ReferenceChild | None = None
         self._last_world_process: subprocess.Popen[bytes] | None = None
+        self._last_world_init_pid: int | None = None
+        self._last_reference_init_pid: int | None = None
         self._last_world_closed_at: float | None = None
         self._last_verifier_started_at: float | None = None
 
@@ -1492,10 +1600,24 @@ class PackageHost:
             raise LifecycleError(
                 "Previous world child OS process has not terminated yet"
             )
+        if (
+            self._last_world_init_pid is not None
+            and _is_pid_alive(self._last_world_init_pid)
+        ):
+            raise LifecycleError(
+                "Previous world child PID namespace init process has not terminated yet"
+            )
         if self._reference_child is not None and self._reference_child.is_alive:
             raise LifecycleError(
                 "Cannot start verifier child while reference child is still alive; "
                 "close the reference child first"
+            )
+        if (
+            self._last_reference_init_pid is not None
+            and _is_pid_alive(self._last_reference_init_pid)
+        ):
+            raise LifecycleError(
+                "Previous reference child PID namespace init process has not terminated yet"
             )
 
     def open_world(
@@ -1523,6 +1645,7 @@ class PackageHost:
         )
         self._world_child = world
         self._last_world_process = world.process
+        self._last_world_init_pid = world.namespace_init_pid
         return world
 
     def close_world(self) -> None:
@@ -1659,6 +1782,7 @@ class PackageHost:
                 on_close=self._on_reference_closed,
             )
             self._reference_child = reference
+            self._last_reference_init_pid = reference.namespace_init_pid
             try:
 
                 def _forward_tool_call(

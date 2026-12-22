@@ -7,12 +7,14 @@ Imports strictly Python standard library modules only and stays well under 100 K
 from __future__ import annotations
 
 import base64
+import ctypes
 import importlib
 import inspect
 import json
 import math
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import types
@@ -22,6 +24,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Final, TextIO
 
 HARD_MAX_UNPACKED_BYTES: Final[int] = 64 * 1024 * 1024
+_CLONE_NEWPID: Final[int] = 0x20000000
+_PR_SET_PDEATHSIG: Final[int] = 1
+_MS_NOSUID: Final[int] = 2
+_MS_NODEV: Final[int] = 4
+_MS_NOEXEC: Final[int] = 8
 _NATIVE_EXT_SUFFIXES: Final[tuple[str, ...]] = (".so", ".pyd", ".dylib", ".dll")
 _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"})
 _UNTRUSTED_ERRORS: Final[tuple[type[BaseException], ...]] = (
@@ -368,6 +375,79 @@ def _err(
     return payload
 
 
+def _load_libc() -> ctypes.CDLL:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.unshare.argtypes = [ctypes.c_int]
+    libc.unshare.restype = ctypes.c_int
+    libc.prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    libc.prctl.restype = ctypes.c_int
+    libc.mount.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+    ]
+    libc.mount.restype = ctypes.c_int
+    return libc
+
+
+def _read_exact_fd(fd: int, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        try:
+            chunk = os.read(fd, remaining)
+        except InterruptedError:
+            continue
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_all_fd(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        try:
+            chunk = os.read(fd, 4096)
+        except InterruptedError:
+            continue
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        try:
+            count = os.write(fd, view[written:])
+        except InterruptedError:
+            continue
+        written += count
+
+
+def _reap_child_pid(child_pid: int) -> int:
+    while True:
+        try:
+            _, wait_status = os.waitpid(child_pid, 0)
+            return wait_status
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return 0
+
+
 class _ChildSession:
     def __init__(
         self,
@@ -386,6 +466,7 @@ class _ChildSession:
         self.total_unpacked_bytes: int = 0
         self.initialized: bool = False
         self.closed: bool = False
+        self.pid_namespace_entered: bool = False
 
         # World role state
         self.world: Any = None
@@ -427,6 +508,254 @@ class _ChildSession:
             except _UNTRUSTED_ERRORS:
                 pass
             self.persona = None
+
+    def _handle_enter_pid_namespace(self) -> dict[str, Any] | None:
+        if self.role is not None or self.initialized:
+            return _err(
+                "protocol_error",
+                "enter_pid_namespace must be called before init_begin",
+            )
+        if self.pid_namespace_entered:
+            return _err("protocol_error", "enter_pid_namespace already called")
+        if sys.platform != "linux":
+            return _err(
+                "unsupported_platform",
+                f"PID namespace isolation requires Linux, got {sys.platform!r}",
+            )
+
+        try:
+            libc = _load_libc()
+        except (OSError, AttributeError) as exc:
+            return _err("pid_namespace_error", f"failed to load libc syscalls: {exc}")
+
+        ctypes.set_errno(0)
+        if libc.unshare(_CLONE_NEWPID) != 0:
+            err_num = ctypes.get_errno()
+            return _err(
+                "pid_namespace_error",
+                f"unshare(CLONE_NEWPID) failed: {os.strerror(err_num)} (errno={err_num})",
+            )
+
+        sync_read_fd, sync_write_fd = os.pipe()
+        status_read_fd, status_write_fd = os.pipe()
+        go_read_fd, go_write_fd = os.pipe()
+
+        self.proto_out.flush()
+        sys.stderr.flush()
+
+        try:
+            child_pid = os.fork()
+        except OSError as exc:
+            for fd in (
+                sync_read_fd,
+                sync_write_fd,
+                status_read_fd,
+                status_write_fd,
+                go_read_fd,
+                go_write_fd,
+            ):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return _err(
+                "pid_namespace_error",
+                f"fork() into PID namespace failed: {exc}",
+            )
+
+        if child_pid == 0:
+            os.close(sync_write_fd)
+            os.close(status_read_fd)
+            os.close(go_write_fd)
+            self._run_pid_namespace_init_setup(
+                libc=libc,
+                sync_read_fd=sync_read_fd,
+                status_write_fd=status_write_fd,
+                go_read_fd=go_read_fd,
+            )
+            self.pid_namespace_entered = True
+            return None
+
+        os.close(sync_read_fd)
+        os.close(status_write_fd)
+        os.close(go_read_fd)
+        return self._supervise_pid_namespace_init(
+            child_pid=child_pid,
+            sync_write_fd=sync_write_fd,
+            status_read_fd=status_read_fd,
+            go_write_fd=go_write_fd,
+        )
+
+    def _run_pid_namespace_init_setup(
+        self,
+        *,
+        libc: ctypes.CDLL,
+        sync_read_fd: int,
+        status_write_fd: int,
+        go_read_fd: int,
+    ) -> None:
+        try:
+            ctypes.set_errno(0)
+            if libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+                err_num = ctypes.get_errno()
+                raise OSError(
+                    err_num,
+                    f"prctl(PR_SET_PDEATHSIG) failed: {os.strerror(err_num)} (errno={err_num})",
+                )
+            sync_byte = _read_exact_fd(sync_read_fd, 1)
+            os.close(sync_read_fd)
+            sync_read_fd = -1
+            if sync_byte != b"1":
+                os.close(status_write_fd)
+                os.close(go_read_fd)
+                os._exit(1)
+
+            current_pid = os.getpid()
+            if current_pid != 1:
+                raise RuntimeError(
+                    f"expected PID 1 inside child PID namespace, got {current_pid}"
+                )
+
+            ctypes.set_errno(0)
+            mount_flags = _MS_NOSUID | _MS_NODEV | _MS_NOEXEC
+            if libc.mount(b"proc", b"/proc", b"proc", mount_flags, None) != 0:
+                err_num = ctypes.get_errno()
+                raise OSError(
+                    err_num,
+                    f"mount('proc', '/proc', 'proc') failed: {os.strerror(err_num)} (errno={err_num})",
+                )
+
+            _write_all_fd(
+                status_write_fd,
+                json.dumps(
+                    {"ok": True, "pid": current_pid, "proc_mounted": True}
+                ).encode("utf-8"),
+            )
+            os.close(status_write_fd)
+            status_write_fd = -1
+
+            go_byte = _read_exact_fd(go_read_fd, 1)
+            os.close(go_read_fd)
+            go_read_fd = -1
+            if go_byte != b"1":
+                os._exit(1)
+        except BaseException as exc:
+            if sync_read_fd >= 0:
+                try:
+                    os.close(sync_read_fd)
+                except OSError:
+                    pass
+            if status_write_fd >= 0:
+                try:
+                    _write_all_fd(
+                        status_write_fd,
+                        json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"),
+                    )
+                except OSError:
+                    pass
+                try:
+                    os.close(status_write_fd)
+                except OSError:
+                    pass
+            if go_read_fd >= 0:
+                try:
+                    os.close(go_read_fd)
+                except OSError:
+                    pass
+            os._exit(1)
+
+    def _supervise_pid_namespace_init(
+        self,
+        *,
+        child_pid: int,
+        sync_write_fd: int,
+        status_read_fd: int,
+        go_write_fd: int,
+    ) -> dict[str, Any]:
+        def _forward_kill(_signum: int, _frame: Any) -> None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        signal.signal(signal.SIGTERM, _forward_kill)
+
+        try:
+            _write_all_fd(sync_write_fd, b"1")
+        except OSError:
+            pass
+        finally:
+            os.close(sync_write_fd)
+
+        raw_status = _read_all_fd(status_read_fd)
+        os.close(status_read_fd)
+
+        parsed_status: dict[str, Any] | None = None
+        if raw_status:
+            try:
+                decoded = json.loads(raw_status.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    parsed_status = decoded
+            except (UnicodeDecodeError, ValueError):
+                parsed_status = None
+
+        if (
+            parsed_status is None
+            or parsed_status.get("ok") is not True
+            or parsed_status.get("pid") != 1
+            or parsed_status.get("proc_mounted") is not True
+        ):
+            try:
+                os.close(go_write_fd)
+            except OSError:
+                pass
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            _reap_child_pid(child_pid)
+            self.closed = True
+            detail = (
+                str(parsed_status.get("error"))
+                if parsed_status and parsed_status.get("error")
+                else "PID namespace init failed before handshake"
+            )
+            return _err("pid_namespace_error", detail)
+
+        self.send(
+            _ok(
+                pid=1,
+                init_pid=child_pid,
+                pid_namespace=True,
+                proc_mounted=True,
+            )
+        )
+        try:
+            self.proto_in.close()
+        except OSError:
+            pass
+        try:
+            self.proto_out.close()
+        except OSError:
+            pass
+
+        try:
+            _write_all_fd(go_write_fd, b"1")
+        except OSError:
+            pass
+        finally:
+            os.close(go_write_fd)
+
+        # Kernel zap_pid_ns_processes() reaps all namespace descendants before waitpid returns.
+        wait_status = _reap_child_pid(child_pid)
+        self._cleanup_files()
+        if os.WIFEXITED(wait_status):
+            exit_code = os.WEXITSTATUS(wait_status)
+        elif os.WIFSIGNALED(wait_status):
+            exit_code = 128 + os.WTERMSIG(wait_status)
+        else:
+            exit_code = 1
+        os._exit(exit_code)
 
     def _handle_init_begin(self, msg: dict[str, Any]) -> dict[str, Any]:
         if self.role is not None:
@@ -856,12 +1185,14 @@ class _ChildSession:
         self.closed = True
         return _ok()
 
-    def dispatch(self, msg: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         op = msg.get("op")
         if not isinstance(op, str):
             return _err("protocol_error", "missing string op")
         if op == "close":
             return self._handle_close()
+        if op == "enter_pid_namespace":
+            return self._handle_enter_pid_namespace()
         if op == "init_begin":
             return self._handle_init_begin(msg)
         if op == "init_files":
@@ -894,7 +1225,8 @@ class _ChildSession:
                 if msg is None:
                     break
                 reply = self.dispatch(msg)
-                self.send(reply)
+                if reply is not None:
+                    self.send(reply)
         finally:
             self._close_persona()
             if self.world is not None:
@@ -904,6 +1236,16 @@ class _ChildSession:
                     pass
                 self.world = None
             self._cleanup_files()
+            if self.pid_namespace_entered:
+                try:
+                    self.proto_out.flush()
+                except OSError:
+                    pass
+                try:
+                    sys.stderr.flush()
+                except OSError:
+                    pass
+                os._exit(0)
 
 
 def main() -> None:

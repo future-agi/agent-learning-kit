@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import io
 import json
 import os
 import socket
@@ -19,6 +20,7 @@ import pytest
 from pydantic import Field
 
 from fi.alk.envkit import child as child_module
+from fi.alk.envkit import host as host_module
 from fi.alk.envkit.host import (
     MAX_CHILD_SOURCE_BYTES,
     MAX_UNPACKED_PACKAGE_BYTES,
@@ -32,6 +34,7 @@ from fi.alk.envkit.host import (
     PackagePayload,
     ToolInvocationError,
     VerificationOutcome,
+    _ManagedChild,
     child_program_source,
     contracts_module_source,
     resolve_isolation_mode,
@@ -1038,13 +1041,450 @@ def test_child_enforces_64_mib_unpacked_limit_and_path_safety_directly() -> None
         raw_child.close()
 
 
+# --- PID namespace lifecycle & host unit tests --------------------------------------
+
+
+class _FakeProcess:
+    def __init__(
+        self,
+        *,
+        pid: int,
+        events: list[str],
+        exit_on_close_wait: bool = True,
+        exit_on_terminate: bool = True,
+    ) -> None:
+        self.pid = pid
+        self._events = events
+        self._exit_on_close_wait = exit_on_close_wait
+        self._exit_on_terminate = exit_on_terminate
+        self._returncode: int | None = None
+        self._terminated: bool = False
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def terminate(self) -> None:
+        self._events.append("terminate")
+        self._terminated = True
+
+    def kill(self) -> None:
+        self._events.append("kill")
+        self._returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._returncode is not None:
+            return self._returncode
+        if self._terminated:
+            self._events.append("wait_after_terminate")
+            if self._exit_on_terminate:
+                self._returncode = 137
+                return self._returncode
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+        self._events.append("wait_graceful")
+        if self._exit_on_close_wait:
+            self._returncode = 0
+            return self._returncode
+        raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+
+
+class _FakeRawChild:
+    def __init__(
+        self,
+        *,
+        pid: int,
+        replies: list[dict[str, Any] | BaseException],
+        events: list[str],
+        exit_on_close_wait: bool = True,
+        exit_on_terminate: bool = True,
+    ) -> None:
+        self.process = _FakeProcess(
+            pid=pid,
+            events=events,
+            exit_on_close_wait=exit_on_close_wait,
+            exit_on_terminate=exit_on_terminate,
+        )
+        self._replies = list(replies)
+        self._events = events
+        self.sent_messages: list[dict[str, Any]] = []
+        self.closed = False
+
+    def send(self, message: dict[str, Any]) -> None:
+        self.sent_messages.append(message)
+        self._events.append(f"send:{message.get('op')}")
+
+    def receive(self, deadline: float) -> dict[str, Any]:
+        del deadline
+        if not self._replies:
+            raise handler_host.HandlerHostError("unexpected EOF in fake child")
+        item = self._replies.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self) -> None:
+        self.closed = True
+        self._events.append("child_close")
+        if self.process.poll() is None:
+            self.process.kill()
+
+
+def test_namespace_managed_child_enters_pid_namespace_and_tracks_init_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    supervisor_pid = os.getpid() + 1000
+    init_pid = os.getpid() + 2000
+    fake_raw = _FakeRawChild(
+        pid=supervisor_pid,
+        replies=[
+            {"ready": True, "pid": supervisor_pid},
+            {
+                "ok": True,
+                "pid": 1,
+                "init_pid": init_pid,
+                "pid_namespace": True,
+                "proc_mounted": True,
+            },
+            {"ok": True},
+            {"ok": True, "tools": []},
+            {"ok": True},
+        ],
+        events=events,
+    )
+    monkeypatch.setattr(handler_host, "_Child", lambda *_args, **_kwargs: fake_raw)
+    monkeypatch.setattr(host_module, "_is_pid_alive", lambda _pid: False)
+
+    managed = _ManagedChild(
+        role=ChildRole.WORLD,
+        mode=IsolationMode.NAMESPACE,
+        files={},
+        entrypoints={"world": "pkg.world:W"},
+        max_unpacked_bytes=1024,
+        tmp_size="1m",
+        startup_timeout=5.0,
+        default_timeout=5.0,
+    )
+    try:
+        assert [msg["op"] for msg in fake_raw.sent_messages] == [
+            "enter_pid_namespace",
+            "init_begin",
+            "init_finish",
+        ]
+        assert managed.namespace_init_pid == init_pid
+    finally:
+        managed.close()
+
+    assert managed.closed_at is not None
+    assert "wait_graceful" in events
+    assert "terminate" not in events
+    assert "kill" not in events
+    assert events.index("send:close") < events.index("wait_graceful")
+    assert events.index("wait_graceful") < events.index("child_close")
+
+
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        {"ok": False, "code": "pid_namespace_error", "error": "mount /proc EPERM"},
+        {"ok": True, "pid": 2, "init_pid": 999991, "pid_namespace": True, "proc_mounted": True},
+        {"ok": True, "pid": True, "init_pid": 999991, "pid_namespace": True, "proc_mounted": True},
+        {"ok": True, "pid": 1, "init_pid": 999991, "pid_namespace": False, "proc_mounted": True},
+        {"ok": True, "pid": 1, "init_pid": 999991, "pid_namespace": True, "proc_mounted": False},
+        {"ok": True, "pid": 1, "init_pid": 0, "pid_namespace": True, "proc_mounted": True},
+        {"ok": True, "pid": 1, "init_pid": -5, "pid_namespace": True, "proc_mounted": True},
+        {"ok": True, "pid": 1, "init_pid": True, "pid_namespace": True, "proc_mounted": True},
+        {"ok": True, "pid": 1, "init_pid": "999991", "pid_namespace": True, "proc_mounted": True},
+        "same_as_host_pid",
+        "same_as_supervisor_pid",
+        handler_host.HandlerHostError("broken pipe"),
+        handler_host.HandlerTimeout("timed out"),
+    ],
+)
+def test_namespace_managed_child_fails_closed_on_bad_enter_pid_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_reply: Any,
+) -> None:
+    events: list[str] = []
+    supervisor_pid = os.getpid() + 1000
+    resolved_reply: dict[str, Any] | BaseException
+    if bad_reply == "same_as_host_pid":
+        resolved_reply = {
+            "ok": True,
+            "pid": 1,
+            "init_pid": os.getpid(),
+            "pid_namespace": True,
+            "proc_mounted": True,
+        }
+    elif bad_reply == "same_as_supervisor_pid":
+        resolved_reply = {
+            "ok": True,
+            "pid": 1,
+            "init_pid": supervisor_pid,
+            "pid_namespace": True,
+            "proc_mounted": True,
+        }
+    else:
+        resolved_reply = bad_reply
+
+    fake_raw = _FakeRawChild(
+        pid=supervisor_pid,
+        replies=[
+            {"ready": True, "pid": supervisor_pid},
+            resolved_reply,
+            {"ok": True},
+        ],
+        events=events,
+    )
+    monkeypatch.setattr(handler_host, "_Child", lambda *_args, **_kwargs: fake_raw)
+
+    with pytest.raises(IsolationError):
+        _ManagedChild(
+            role=ChildRole.WORLD,
+            mode=IsolationMode.NAMESPACE,
+            files={},
+            entrypoints={"world": "pkg.world:W"},
+            max_unpacked_bytes=1024,
+            tmp_size="1m",
+            startup_timeout=5.0,
+            default_timeout=5.0,
+        )
+
+    assert fake_raw.closed is True
+    sent_ops = [msg["op"] for msg in fake_raw.sent_messages]
+    assert sent_ops[0] == "enter_pid_namespace"
+    assert "init_begin" not in sent_ops
+
+
+def test_managed_child_close_uses_sigterm_before_sigkill_and_verifies_init_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    supervisor_pid = os.getpid() + 1000
+    init_pid = os.getpid() + 2000
+    fake_raw = _FakeRawChild(
+        pid=supervisor_pid,
+        replies=[
+            {"ready": True, "pid": supervisor_pid},
+            {
+                "ok": True,
+                "pid": 1,
+                "init_pid": init_pid,
+                "pid_namespace": True,
+                "proc_mounted": True,
+            },
+            {"ok": True},
+            {"ok": True, "tools": []},
+            handler_host.HandlerTimeout("world.close hung"),
+        ],
+        events=events,
+        exit_on_close_wait=False,
+        exit_on_terminate=True,
+    )
+    monkeypatch.setattr(handler_host, "_Child", lambda *_args, **_kwargs: fake_raw)
+
+    kill_probes: list[tuple[int, int]] = []
+    closed_at_during_probe: list[float | None] = []
+    managed_ref: list[_ManagedChild] = []
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        kill_probes.append((pid, sig))
+        events.append(f"probe:{pid}")
+        if managed_ref:
+            closed_at_during_probe.append(managed_ref[0].closed_at)
+        if len(kill_probes) == 1:
+            raise PermissionError("still alive under subuid")
+        raise ProcessLookupError("reaped")
+
+    monkeypatch.setattr(os, "kill", _fake_kill)
+    monkeypatch.setattr(host_module, "_INIT_POLL_INTERVAL_SECONDS", 0.001)
+
+    managed = _ManagedChild(
+        role=ChildRole.WORLD,
+        mode=IsolationMode.NAMESPACE,
+        files={},
+        entrypoints={"world": "pkg.world:W"},
+        max_unpacked_bytes=1024,
+        tmp_size="1m",
+        startup_timeout=5.0,
+        default_timeout=5.0,
+    )
+    managed_ref.append(managed)
+
+    managed.close()
+
+    assert managed.closed_at is not None
+    assert closed_at_during_probe == [None, None]
+    assert kill_probes == [(init_pid, 0), (init_pid, 0)]
+    assert "terminate" in events
+    assert "kill" not in events
+    assert events.index("send:close") < events.index("terminate")
+    assert events.index("terminate") < events.index("wait_after_terminate")
+    assert events.index("wait_after_terminate") < events.index("child_close")
+    assert events.index("child_close") < events.index(f"probe:{init_pid}")
+
+
+def test_managed_child_close_raises_lifecycle_error_if_init_still_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    supervisor_pid = os.getpid() + 1000
+    init_pid = os.getpid() + 2000
+    fake_raw = _FakeRawChild(
+        pid=supervisor_pid,
+        replies=[
+            {"ready": True, "pid": supervisor_pid},
+            {
+                "ok": True,
+                "pid": 1,
+                "init_pid": init_pid,
+                "pid_namespace": True,
+                "proc_mounted": True,
+            },
+            {"ok": True},
+            {"ok": True, "tools": []},
+            handler_host.HandlerTimeout("world.close hung"),
+        ],
+        events=events,
+        exit_on_close_wait=False,
+        exit_on_terminate=False,
+    )
+    monkeypatch.setattr(handler_host, "_Child", lambda *_args, **_kwargs: fake_raw)
+    monkeypatch.setattr(host_module, "_INIT_EXIT_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr(host_module, "_INIT_POLL_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(host_module, "_is_pid_alive", lambda pid: pid == init_pid)
+
+    managed = _ManagedChild(
+        role=ChildRole.WORLD,
+        mode=IsolationMode.NAMESPACE,
+        files={},
+        entrypoints={"world": "pkg.world:W"},
+        max_unpacked_bytes=1024,
+        tmp_size="1m",
+        startup_timeout=5.0,
+        default_timeout=5.0,
+    )
+
+    with pytest.raises(LifecycleError):
+        managed.close()
+
+    assert managed.closed_at is None
+    assert "terminate" in events
+    assert "kill" in events
+    assert events.index("terminate") < events.index("kill")
+
+
+def test_assert_world_dead_refuses_verifier_while_last_world_init_pid_alive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    pkg_dir = _build_parcel_package(tmp_path / "pkg")
+    task = Task(id="train-000", split="train", prompt="test", data={}, private={})
+    run = FinishedRun(task=task, state={}, calls=(), messages=())
+
+    with PackageHost.from_directory(pkg_dir, hosted=False) as host:
+        orphan_init_pid = os.getpid() + 3000
+        host._last_world_init_pid = orphan_init_pid
+
+        def _still_alive(pid: int, sig: int) -> None:
+            if pid == orphan_init_pid and sig == 0:
+                return None
+            raise ProcessLookupError
+
+        monkeypatch.setattr(os, "kill", _still_alive)
+        with pytest.raises(LifecycleError):
+            host.open_verifier()
+        with pytest.raises(LifecycleError):
+            host.verify_episode(run)
+
+        def _alive_other_uid(pid: int, sig: int) -> None:
+            if pid == orphan_init_pid and sig == 0:
+                raise PermissionError("owned by subordinate uid")
+            raise ProcessLookupError
+
+        monkeypatch.setattr(os, "kill", _alive_other_uid)
+        with pytest.raises(LifecycleError):
+            host.open_verifier()
+
+        def _gone(pid: int, sig: int) -> None:
+            raise ProcessLookupError
+
+        monkeypatch.setattr(os, "kill", _gone)
+        host._assert_world_dead()
+
+
+def test_child_enter_pid_namespace_refused_after_init_and_on_non_linux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = child_module._ChildSession(
+        package_root=tmp_path / "pkg_root",
+        proto_in=io.StringIO(""),
+        proto_out=io.StringIO(),
+    )
+    monkeypatch.setattr(child_module.sys, "platform", "darwin")
+    non_linux_reply = session.dispatch({"op": "enter_pid_namespace"})
+    assert non_linux_reply is not None
+    assert non_linux_reply["ok"] is False
+    assert non_linux_reply["code"] == "unsupported_platform"
+
+    raw_child = handler_host._Child("process", program=child_program_source())
+    try:
+        deadline = time.monotonic() + 30.0
+        assert raw_child.receive(deadline).get("ready") is True
+        raw_child.send(
+            {
+                "op": "init_begin",
+                "role": ChildRole.WORLD.value,
+                "max_unpacked_bytes": MAX_UNPACKED_PACKAGE_BYTES,
+                "entrypoints": {"world": "parcel_desk.world:ParcelDesk"},
+                "contracts_source": contracts_module_source(),
+            }
+        )
+        assert raw_child.receive(deadline)["ok"] is True
+        raw_child.send({"op": "enter_pid_namespace"})
+        late_reply = raw_child.receive(deadline)
+        assert late_reply["ok"] is False
+        assert late_reply["code"] == "protocol_error"
+    finally:
+        raw_child.close()
+
+
 # --- Linux namespace proof (runs in throwaway container on Ubuntu 24.04 VM) ----------
+
+
+def _find_pids_with_cmdline_marker(marker: str) -> list[int]:
+    encoded_marker = marker.encode("utf-8")
+    matches: list[int] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            cmdline = Path(f"/proc/{entry}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if encoded_marker in cmdline:
+            matches.append(int(entry))
+    return sorted(matches)
+
+
+def _wait_for_cmdline_marker(marker: str, *, timeout: float = 5.0) -> list[int]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = _find_pids_with_cmdline_marker(marker)
+        if found:
+            return found
+        time.sleep(0.05)
+    return []
 
 
 def _run_direct_namespace_test(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    host_parent_pid = os.getpid()
+    assert host_parent_pid > 1, "container test must run with --init so host PID != 1"
+
     monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
     monkeypatch.setenv("ALK_HANDLER_ISOLATION", "namespace")
     monkeypatch.setenv("ALK_ENVKIT_PARENT_CANARY", "ns-parent-secret")
@@ -1084,11 +1524,22 @@ def _run_direct_namespace_test(
 
     ns_world_source = _WORLD_SOURCE + f"""
 
+import sys as _sys
+import time as _time
 from typing import Annotated as _Annotated
 from pydantic import Field as _Field
 
 
 class NsProbeWorld(ParcelDesk):
+    def reset(self, task: Task, seed: int) -> None:
+        super().reset(task, seed)
+        self._hang_on_close = False
+
+    def close(self) -> None:
+        if getattr(self, "_hang_on_close", False):
+            _time.sleep(60)
+        super().close()
+
     @tool
     def bounded_probe(self, count: _Annotated[int, _Field(ge=1, le=100)]) -> dict:
         \"\"\"Bounded numeric parameter schema check in Linux namespace mode.\"\"\"
@@ -1096,7 +1547,7 @@ class NsProbeWorld(ParcelDesk):
 
     @tool
     def probe_namespace(self) -> dict:
-        \"\"\"Probe Linux user, mount, and network namespace confinement.\"\"\"
+        \"\"\"Probe Linux user, mount, PID, and network namespace confinement.\"\"\"
         import socket as _socket
 
         base = self.inspect_sandbox()
@@ -1124,6 +1575,16 @@ class NsProbeWorld(ParcelDesk):
                 break
         uid_fields = Path("/proc/self/uid_map").read_text(encoding="utf-8").strip().split()
         outer_uid = int(uid_fields[1]) if len(uid_fields) >= 2 else None
+
+        host_parent_proc_error = None
+        try:
+            os.stat("/proc/{host_parent_pid}")
+        except OSError as exc:
+            host_parent_proc_error = type(exc).__name__
+
+        proc_numeric_entries = sorted(
+            entry for entry in os.listdir("/proc") if entry.isdigit()
+        )
         return {{
             **base,
             "work_entries": work_entries,
@@ -1131,7 +1592,41 @@ class NsProbeWorld(ParcelDesk):
             "loopback_error": loopback_error,
             "no_new_privs": no_new_privs,
             "outer_uid": outer_uid,
+            "host_parent_proc_error": host_parent_proc_error,
+            "proc_numeric_entries": proc_numeric_entries,
         }}
+
+    @tool(writes=True)
+    def spawn_detached_sleeper(self, marker: str) -> dict:
+        \"\"\"Start a detached sleeping grandchild via double-fork and setsid.\"\"\"
+        first_pid = os.fork()
+        if first_pid == 0:
+            os.setsid()
+            second_pid = os.fork()
+            if second_pid == 0:
+                devnull_fd = os.open(os.devnull, os.O_RDWR)
+                for stdio_fd in (0, 1, 2):
+                    os.dup2(devnull_fd, stdio_fd)
+                if devnull_fd > 2:
+                    os.close(devnull_fd)
+                os.closerange(3, 1024)
+                os.execv(
+                    _sys.executable,
+                    [
+                        _sys.executable,
+                        "-c",
+                        f"import time; time.sleep(60)  # {{marker}}",
+                    ],
+                )
+            os._exit(0)
+        os.waitpid(first_pid, 0)
+        return {{"spawned": True, "marker": marker}}
+
+    @tool(writes=True)
+    def arm_hang_on_close(self) -> dict:
+        \"\"\"Cause World.close() to hang so graceful shutdown times out.\"\"\"
+        self._hang_on_close = True
+        return {{"armed": True}}
 """
     pkg_dir = _build_parcel_package(tmp_path / "ns_pkg", world_source=ns_world_source)
     manifest_path = pkg_dir / "alk-env.toml"
@@ -1154,12 +1649,21 @@ class NsProbeWorld(ParcelDesk):
             assert host.isolation_mode is IsolationMode.NAMESPACE
             task = host.load_task("train", 0)
 
+            # 1. Namespace confinement + private /proc + detached grandchild (normal close).
             world = host.open_world()
+            assert world.namespace_init_pid is not None
+            assert world.namespace_init_pid != world.pid
+            assert world.namespace_init_pid != host_parent_pid
+            world_init_pid = world.namespace_init_pid
+
             ns_tools = {spec.name: spec for spec in world.reset(task, seed=9)}
             bounded_props = ns_tools["bounded_probe"].parameters["properties"]["count"]
             assert bounded_props["minimum"] == 1
             assert bounded_props["maximum"] == 100
             probe = world.call_tool("probe_namespace", {})
+            assert probe["pid"] == 1
+            assert probe["host_parent_proc_error"] == "FileNotFoundError"
+            assert probe["proc_numeric_entries"] == ["1"]
             assert probe["seen_private"] == {}
             assert probe["held_import_error"] == "ModuleNotFoundError"
             assert probe["harness_import_error"] == "ModuleNotFoundError"
@@ -1171,7 +1675,14 @@ class NsProbeWorld(ParcelDesk):
             assert probe["outer_uid"] != os.getuid()
             assert accepted == []
 
-            # Solve task via tool call, verify lifecycle refuses early verifier.
+            normal_marker = f"alk-detached-normal-{host_parent_pid}-{int(time.time() * 1000)}"
+            spawn_reply = world.call_tool(
+                "spawn_detached_sleeper", {"marker": normal_marker}
+            )
+            assert spawn_reply == {"spawned": True, "marker": normal_marker}
+            grandchild_pids = _wait_for_cmdline_marker(normal_marker)
+            assert len(grandchild_pids) == 1
+
             world.call_tool(
                 "reroute",
                 {
@@ -1199,6 +1710,13 @@ class NsProbeWorld(ParcelDesk):
 
             host.close_world()
             assert not world.is_alive
+            with pytest.raises(ProcessLookupError):
+                os.kill(world_init_pid, 0)
+            for grandchild_pid in grandchild_pids:
+                with pytest.raises(ProcessLookupError):
+                    os.kill(grandchild_pid, 0)
+            assert _find_pids_with_cmdline_marker(normal_marker) == []
+
             outcome = host.verify_episode(finished_run)
             assert host.last_verifier_started_at is not None
             assert host.last_world_closed_at is not None
@@ -1206,6 +1724,57 @@ class NsProbeWorld(ParcelDesk):
             assert outcome.grading_status is GradingStatus.GRADED
             assert outcome.passed is True
             assert outcome.reward == 1.0
+
+            # 2. Detached grandchild + hung World.close() (forced kill tears down PID namespace).
+            hung_world = host.open_world()
+            assert hung_world.namespace_init_pid is not None
+            hung_init_pid = hung_world.namespace_init_pid
+            hung_world.reset(task, seed=11)
+
+            hung_marker = f"alk-detached-hung-{host_parent_pid}-{int(time.time() * 1000)}"
+            hung_world.call_tool("spawn_detached_sleeper", {"marker": hung_marker})
+            hung_grandchild_pids = _wait_for_cmdline_marker(hung_marker)
+            assert len(hung_grandchild_pids) == 1
+
+            hung_world.call_tool("arm_hang_on_close", {})
+            hung_world.call_tool(
+                "reroute",
+                {
+                    "parcel_id": task.private["id"],
+                    "address": task.private["address"],
+                },
+            )
+            hung_run = FinishedRun(
+                task=task,
+                state=hung_world.state(),
+                calls=(
+                    ToolCall(
+                        name="reroute",
+                        arguments={
+                            "parcel_id": task.private["id"],
+                            "address": task.private["address"],
+                        },
+                    ),
+                ),
+                messages=(),
+            )
+
+            host.close_world()
+            assert not hung_world.is_alive
+            with pytest.raises(ProcessLookupError):
+                os.kill(hung_init_pid, 0)
+            for grandchild_pid in hung_grandchild_pids:
+                with pytest.raises(ProcessLookupError):
+                    os.kill(grandchild_pid, 0)
+            assert _find_pids_with_cmdline_marker(hung_marker) == []
+
+            hung_outcome = host.verify_episode(hung_run)
+            assert host.last_verifier_started_at is not None
+            assert host.last_world_closed_at is not None
+            assert host.last_verifier_started_at >= host.last_world_closed_at
+            assert hung_outcome.grading_status is GradingStatus.GRADED
+            assert hung_outcome.passed is True
+            assert hung_outcome.reward == 1.0
     finally:
         listener.close()
         thread.join(timeout=3.0)
@@ -1239,6 +1808,7 @@ def _run_namespace_test_in_container() -> None:
             "docker",
             "run",
             "--rm",
+            "--init",
             "--name",
             container_name,
             "--cap-drop=ALL",
@@ -1247,6 +1817,8 @@ def _run_namespace_test_in_container() -> None:
             "--cap-add=SETGID",
             "--security-opt",
             "apparmor=unconfined",
+            "--security-opt",
+            "systempaths=unconfined",
             "-v",
             f"{REPO_ROOT}:/opt/alk:ro",
             "-e",
