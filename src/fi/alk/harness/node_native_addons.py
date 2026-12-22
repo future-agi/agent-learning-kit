@@ -64,7 +64,7 @@ _YARN_HEADER_RE = re.compile(r'^(?:"?(@?[^@"\s,:]+)@)')
 
 
 class NodeNativeAddonError(ValueError):
-    """Raised when a Node project depends on native addons under ``--ignore-scripts``."""
+    """Raised when a Node project needs native addons under ``--ignore-scripts``."""
 
 
 def _package_name_from_npm_path(pkg_path: str, entry: Mapping[str, Any]) -> str:
@@ -160,7 +160,11 @@ def _scan_npm_lock(text: str) -> set[str]:
     return found
 
 
-def _scan_pnpm_lock(text: str) -> set[str]:
+def _scan_pnpm_lock(
+    text: str,
+    *,
+    dev_or_opt_only: set[str],
+) -> set[str]:
     found: set[str] = set()
     try:
         doc = yaml.safe_load(text)
@@ -181,7 +185,7 @@ def _scan_pnpm_lock(text: str) -> set[str]:
         if entry.get("optional") is True or entry.get("dev") is True:
             continue
         pkg = _package_name_from_pnpm_key(str(key))
-        if not pkg:
+        if not pkg or pkg in dev_or_opt_only:
             continue
         if pkg in KNOWN_NATIVE_ADDON_PACKAGES:
             found.add(pkg)
@@ -202,7 +206,7 @@ def _scan_yarn_lock(
 ) -> set[str]:
     found: set[str] = set()
     for raw_line in text.splitlines():
-        if not raw_line or raw_line[0] in (" ", "	", "#"):
+        if not raw_line or raw_line[0] in (" ", "\t", "#"):
             continue
         if not raw_line.rstrip().endswith(":"):
             continue
@@ -223,7 +227,7 @@ def detect_node_native_addons(
     lock_manager: str = "npm",
     source: Path | None = None,
 ) -> list[str]:
-    """Return sorted runtime package names that require native addon install scripts."""
+    """Return sorted runtime package names needing native addon install scripts."""
     found: set[str] = set()
     runtime_deps: set[str] = set()
     dev_or_opt_deps: set[str] = set()
@@ -249,7 +253,10 @@ def detect_node_native_addons(
             if lock_manager == "npm":
                 found |= _scan_npm_lock(text)
             elif lock_manager == "pnpm":
-                found |= _scan_pnpm_lock(text)
+                found |= _scan_pnpm_lock(
+                    text,
+                    dev_or_opt_only=dev_or_opt_deps - runtime_deps,
+                )
             elif lock_manager == "yarn":
                 found |= _scan_yarn_lock(
                     text,
@@ -277,7 +284,8 @@ def ensure_no_node_native_addons(
         return
     names = ", ".join(found)
     raise NodeNativeAddonError(
-        "runtime_node_native_addon_unsupported: Node dependencies require native addon "
-        f"install scripts ({names}), which are disabled under --ignore-scripts; replace "
-        "them with pure-JS alternatives or package the agent with a Dockerfile/Compose runtime"
+        "runtime_node_native_addon_unsupported: Node dependencies require native "
+        f"addon install scripts ({names}), which are disabled under "
+        "--ignore-scripts; replace them with pure-JS alternatives or package the "
+        "agent with a Dockerfile/Compose runtime"
     )

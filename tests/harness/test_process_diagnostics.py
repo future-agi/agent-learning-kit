@@ -1467,7 +1467,9 @@ def test_node_native_addon_refused_from_unlocked_manifest(tmp_path: Path) -> Non
         ),
         encoding="utf-8",
     )
-    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_native_addon_unsupported"
+    ) as exc:
         _plan_node_process(
             src,
             name="agent",
@@ -1516,7 +1518,9 @@ def test_node_native_addon_refused_from_package_lock_with_custom_and_known(
         ),
         encoding="utf-8",
     )
-    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_native_addon_unsupported"
+    ) as exc:
         _plan_node_process(
             src,
             name="agent",
@@ -1611,6 +1615,14 @@ def test_node_native_addon_refused_in_pnpm_and_yarn_lockfiles(tmp_path: Path) ->
             lock_manager="pnpm",
             source=tmp_path,
         )
+
+    # pnpm v9 omits dev: true on lockfile entries; dev-only addons must not trip.
+    ensure_no_node_native_addons(
+        [{"dependencies": {}, "devDependencies": {"custom-addon": "^1.0.0"}}],
+        lock_path=pnpm_lock,
+        lock_manager="pnpm",
+        source=tmp_path,
+    )
 
     yarn_lock = tmp_path / "yarn.lock"
     yarn_lock.write_text(
