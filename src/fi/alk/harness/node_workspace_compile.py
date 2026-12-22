@@ -1132,6 +1132,8 @@ def plan_node_workspace_compile(
         ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, *expected_dist_paths]
     )
     return steps, required_files
+
+
 def plan_node_package_compile(
     pkg_dir: Path,
     pkg_manifest: dict[str, Any],

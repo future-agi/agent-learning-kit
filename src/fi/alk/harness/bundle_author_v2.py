@@ -3478,7 +3478,7 @@ def _node_missing_startup_targets(
     run_command: Sequence[str],
     manifest: dict[str, Any],
 ) -> list[str]:
-    """Return in-package Node startup targets referenced by ``command`` that do not yet exist."""
+    """Return missing in-package Node startup targets referenced by ``command``."""
     node_argv: Sequence[str] | None = None
     if run_command[:1] == ["node"]:
         node_argv = run_command
