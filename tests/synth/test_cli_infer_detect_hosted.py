@@ -775,6 +775,26 @@ def test_hosted_entrypoint_procedural_wordle_e2e_deterministic_and_zero_gt(
         ).decode("utf-8", errors="ignore")
     assert secret_hex not in suite_blob
 
+    # Verify packaged environment_release.tar.gz + suite_release.tar.gz round-trip through
+    # StatefulGameRunner.from_sealed_release() and actually open + grade an episode!
+    from fi.alk.bench.runners.game import StatefulGameRunner
+
+    loaded_runner = StatefulGameRunner.from_sealed_release(
+        env_tar,
+        suite_archive=suite_tar,
+        load_verifier=True,
+    )
+    loaded_tasks = loaded_runner.list_tasks(split=None)
+    assert len(loaded_tasks) == 6
+    ep = loaded_runner.open_episode(loaded_tasks[0])
+    try:
+        assert "Wordle" in ep.get_prompt()
+        ep.call_tool("guess", {"word": "crane"})
+        verdict = ep.grade()
+        assert verdict["grading_status"] == "graded"
+    finally:
+        ep.close()
+
 
 def test_procedural_packaging_fails_closed_on_unverified_solver_status(tmp_path: Path) -> None:
     from dataclasses import replace

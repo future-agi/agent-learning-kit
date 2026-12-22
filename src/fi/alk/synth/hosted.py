@@ -284,16 +284,25 @@ def _package_procedural_harness_release(
         scen_folder = f"scenarios/{task_id}"
         scen_path = f"{scen_folder}/scenario.json"
         if scen_path not in suite_files:
-            suite_files[scen_path] = _canonical_json_bytes(
-                {
-                    "key": task_id,
-                    "name": f"{proc_sealed.domain} {task_id}",
-                    "domain": proc_sealed.domain,
-                    "split": raw_split,
-                    "difficulty": tier,
-                    "world_runtime": proc_sealed.world_runtime,
-                }
-            )
+            # Preserve the real agent-visible scenario payload from env_files (which includes
+            # task_id, prompt, split, etc. with zero held-out targets) so from_sealed_release()
+            # loads cleanly when scanning both env_root and suite_root.
+            scen_payload: dict[str, Any] = {}
+            if scen_path in raw_env_files:
+                try:
+                    loaded_scen = json.loads(raw_env_files[scen_path].decode("utf-8"))
+                    if isinstance(loaded_scen, dict):
+                        scen_payload = dict(loaded_scen)
+                except (ValueError, UnicodeDecodeError):
+                    scen_payload = {}
+            scen_payload.setdefault("task_id", task_id)
+            scen_payload.setdefault("key", task_id)
+            scen_payload.setdefault("name", f"{proc_sealed.domain} {task_id}")
+            scen_payload.setdefault("domain", proc_sealed.domain)
+            scen_payload.setdefault("split", raw_split)
+            scen_payload.setdefault("difficulty", tier)
+            scen_payload.setdefault("world_runtime", proc_sealed.world_runtime)
+            suite_files[scen_path] = _canonical_json_bytes(scen_payload)
         scenarios_manifest.append(
             {
                 "key": task_id,
