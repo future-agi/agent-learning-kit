@@ -129,3 +129,37 @@ def test_classify_non_turn_cap_incomplete_keeps_standard_message(tmp_path: Path)
 def test_explicit_call_limit_env_parses_higher_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, "500")
     assert agent_reading.call_limit_setting() == 500
+
+
+def test_classify_handles_stage_without_spec_stub(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    output.mkdir()
+    stage = SimpleNamespace(
+        done=[StageDone(outcome="success", is_error=False, turns=1)],
+        forbidden_models=lambda: set(),
+    )
+    assert classify(SimpleNamespace(), tmp_path, output, stage, None) == EXIT_REFUSED
+    failure = json.loads((output / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["message"] == "The model finished without saving the agent's description."
+    assert failure["details"] == {"outcome": "success", "turns": 1}
+
+
+@pytest.mark.parametrize("raw_limit", [None, 0, False])
+def test_classify_turn_cap_falls_back_when_max_turns_missing_or_non_positive(
+    tmp_path: Path, raw_limit: object
+) -> None:
+    output = tmp_path / "out"
+    output.mkdir()
+    stage = SimpleNamespace(
+        done=[StageDone(outcome="error_max_turns", is_error=True, turns=10)],
+        spec=SimpleNamespace(max_turns=raw_limit),
+        forbidden_models=lambda: set(),
+    )
+    assert classify(SimpleNamespace(), tmp_path, output, stage, None) == EXIT_REFUSED
+    failure = json.loads((output / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == AGENT_READING_INCOMPLETE
+    assert failure["message"] == (
+        "We stopped reading this agent because it reached the turn limit "
+        "without saving the agent's description."
+    )
+    assert "max_turns" not in failure["details"]

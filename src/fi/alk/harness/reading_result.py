@@ -179,12 +179,19 @@ def classify(
         (done for done in reversed(stage.done) if done.outcome == READ_LOOP), None
     )
     turn_cap_hit = last_outcome in {"max_turns", "error_max_turns"}
-    max_turns_cap = int(stage.spec.max_turns)
+    raw_max_turns = getattr(getattr(stage, "spec", None), "max_turns", None)
+    max_turns_cap = (
+        int(raw_max_turns)
+        if isinstance(raw_max_turns, int)
+        and not isinstance(raw_max_turns, bool)
+        and raw_max_turns > 0
+        else None
+    )
     details: dict[str, Any] = {
         "outcome": last_outcome,
         "turns": sum(int(done.turns or 0) for done in stage.done),
     }
-    if turn_cap_hit:
+    if turn_cap_hit and max_turns_cap is not None:
         details["max_turns"] = max_turns_cap
     if read_loop_done is not None and read_loop_done.errors:
         details["reasons"] = list(read_loop_done.errors)
@@ -194,10 +201,16 @@ def classify(
             "lines without saving the agent's description."
         )
     elif turn_cap_hit:
-        message = (
-            f"We stopped reading this agent because it reached the {max_turns_cap}-turn "
-            "limit without saving the agent's description."
-        )
+        if max_turns_cap is not None:
+            message = (
+                f"We stopped reading this agent because it reached the {max_turns_cap}-turn "
+                "limit without saving the agent's description."
+            )
+        else:
+            message = (
+                "We stopped reading this agent because it reached the turn limit "
+                "without saving the agent's description."
+            )
     else:
         message = "The model finished without saving the agent's description."
     write_reading_failure(
