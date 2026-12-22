@@ -124,6 +124,7 @@ class ProvisionedEnvironment:
     overrides: dict[str, str] = field(default_factory=dict)
     internal_overrides: dict[str, str] = field(default_factory=dict)
     service_endpoints: list[dict[str, Any]] = field(default_factory=list)
+    inferred_service_ports: dict[str, list[int]] = field(default_factory=dict)
     runtime_services: list[str] = field(default_factory=list)
     runtime_container: str = ""
     runtime_trace_volume: str = ""
@@ -1155,6 +1156,7 @@ def _write_port_override(
     generated Compose override makes isolation universal while leaving container ports intact.
     """
     services: list[tuple[str, list[dict[str, Any]], bool]] = []
+    inferred_ports: dict[str, list[int]] = {}
     bind_host = os.environ.get("ALK_DOCKER_BIND_HOST", "").strip() or (
         "127.0.0.1" if _published_host() == "127.0.0.1" else "0.0.0.0"
     )
@@ -1164,6 +1166,7 @@ def _write_port_override(
         # ephemeral port range before the selected environment even starts.
         if not _service_starts_by_default(service):
             continue
+        has_network_mode = bool(str(service.get("network_mode") or "").strip())
         ports: list[dict[str, Any]] = []
         seen_targets: set[tuple[int, str]] = set()
         for item in service.get("ports") or []:
@@ -1186,10 +1189,11 @@ def _write_port_override(
                     "protocol": protocol,
                 }
             )
-        if not ports and bind_host == "127.0.0.1":
+        if not ports and bind_host == "127.0.0.1" and not has_network_mode:
             # Local loopback runs also need reachability for services that only declare
             # `expose:` or omit `ports:` altogether (for example internal Postgres/Redis stores).
-            # Never publish internal stores when bind_host is non-loopback (e.g. 0.0.0.0).
+            # Never publish internal stores when bind_host is non-loopback (e.g. 0.0.0.0) or
+            # when `network_mode` is configured (Compose rejects `ports:` with `network_mode`).
             for entry in service.get("expose") or []:
                 rendered = str(entry).strip()
                 port_part, _, proto_part = rendered.partition("/")
@@ -1208,12 +1212,14 @@ def _write_port_override(
                         "protocol": protocol,
                     }
                 )
-        if not ports and bind_host == "127.0.0.1":
+        if not ports and bind_host == "127.0.0.1" and not has_network_mode:
             image = str(service.get("image") or "").strip()
+            inferred_targets: list[int] = []
             for target in default_ports_for(name, image) if image else ():
                 if (target, "tcp") in seen_targets:
                     continue
                 seen_targets.add((target, "tcp"))
+                inferred_targets.append(target)
                 ports.append(
                     {
                         "target": target,
@@ -1222,9 +1228,12 @@ def _write_port_override(
                         "protocol": "tcp",
                     }
                 )
+            if inferred_targets:
+                inferred_ports[name] = inferred_targets
         fixed_container_name = bool(str(service.get("container_name") or "").strip())
         if ports or fixed_container_name:
             services.append((name, ports, fixed_container_name))
+    environment.inferred_service_ports = inferred_ports
     reset_env_files = _missing_env_file_services(Path(environment.compose_file))
     if not services and not reset_env_files:
         return
@@ -1415,6 +1424,7 @@ def _service_endpoints(
     for service_name in environment.services:
         service = config["services"][service_name]
         image = str(service.get("image") or "")
+        inferred_targets = set(environment.inferred_service_ports.get(service_name, ()))
         for port in service.get("ports") or []:
             target = int(port.get("target") or 0)
             if not target:
@@ -1429,22 +1439,23 @@ def _service_endpoints(
                     raise
                 host_port = configured_host_port
             profile = profile_for(service_name, image, target)
-            records.append(
-                {
-                    "service": service_name,
-                    "kind": profile.kind,
-                    "protocol": profile.protocol,
-                    "container_port": target,
-                    "host_port": host_port,
-                    "configured_host_port": configured_host_port,
-                    "external_address": address(
-                        profile.protocol, _published_host(), host_port
-                    ),
-                    "internal_address": address(profile.protocol, service_name, target),
-                    "configuration_names": list(profile.configuration_names),
-                    "readiness_path": profile.readiness_path,
-                }
-            )
+            record: dict[str, Any] = {
+                "service": service_name,
+                "kind": profile.kind,
+                "protocol": profile.protocol,
+                "container_port": target,
+                "host_port": host_port,
+                "configured_host_port": configured_host_port,
+                "external_address": address(
+                    profile.protocol, _published_host(), host_port
+                ),
+                "internal_address": address(profile.protocol, service_name, target),
+                "configuration_names": list(profile.configuration_names),
+                "readiness_path": profile.readiness_path,
+            }
+            if target in inferred_targets:
+                record["inferred"] = True
+            records.append(record)
     return records
 
 
@@ -1495,6 +1506,8 @@ def _wait_for_endpoints(
     """Require stable protocol readiness, not merely a briefly-open container port."""
     indexed: dict[tuple[str, int], dict[str, Any]] = {}
     for item in endpoints:
+        if item.get("inferred"):
+            continue
         probe = dict(item)
         if use_internal:
             probe["host_port"] = int(item["container_port"])
@@ -1535,17 +1548,23 @@ def _wait_for_environment_endpoints(
     stability_seconds: float = 2.0,
 ) -> None:
     """Probe over the runner's private network when the runner is containerized."""
+    # Inferred-only endpoints (for portless stores published automatically on loopback)
+    # stay in service_endpoints for discovery/overrides, but are excluded from active
+    # HTTP/protocol readiness gating so default-TLS stores do not block provisioning.
+    probe_endpoints = [
+        item for item in environment.service_endpoints if not item.get("inferred")
+    ]
     internal = bool(os.environ.get("ALK_RUNNER_CONTAINER", "").strip())
     if internal and environment.services:
         _attach_runner_network(environment)
         _wait_for_endpoints(
-            environment.service_endpoints,
+            probe_endpoints,
             timeout,
             stability_seconds,
             use_internal=True,
         )
         return
-    _wait_for_endpoints(environment.service_endpoints, timeout, stability_seconds)
+    _wait_for_endpoints(probe_endpoints, timeout, stability_seconds)
 
 
 def _overrides(
