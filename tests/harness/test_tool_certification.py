@@ -1482,3 +1482,122 @@ def test_fastmcp_method_registered_tools_certify_runtime_only_while_plain_helper
         cls_contract, tmp_path / "bundle4", external_provider=False, source=cls_scoped
     )
     assert all(row.availability is ToolAvailability.REJECTED for row in cls_report.tools)
+
+
+def test_fastmcp_registrar_method_callable_certifies_registered_tools_and_rejects_bogus(
+    tmp_path: Path,
+) -> None:
+    """Reproduces live job 18d8ca93 (ZhouhaoJiang/fastapi-with-fatmcp-agent): world author emits
+    callable='SimpleMCPServer._register_tools' (the enclosing registration method) for each nested
+    @self.mcp.tool() tool. Registered tools certify RUNTIME_ONLY; unregistered or bogus names stay
+    REJECTED."""
+    from fi.alk.harness.build import blockers
+
+    source = tmp_path / "source"
+    pkg = source / "app" / "mcp_server"
+    pkg.mkdir(parents=True)
+    (source / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "base.py").write_text(
+        "from fastmcp import FastMCP\n"
+        "class BaseMCPServer:\n"
+        "    def __init__(self, name='demo'):\n"
+        "        self.mcp = FastMCP(name)\n",
+        encoding="utf-8",
+    )
+    (pkg / "simple.py").write_text(
+        "from app.mcp_server.base import BaseMCPServer\n"
+        "class SimpleMCPServer(BaseMCPServer):\n"
+        "    def _register_tools(self):\n"
+        "        @self.mcp.tool()\n"
+        "        def add(a: int, b: int) -> int:\n"
+        "            return a + b\n"
+        "        @self.mcp.tool()\n"
+        "        def greet(name: str) -> str:\n"
+        "            return name\n"
+        "        @self.mcp.tool(name='custom_search')\n"
+        "        def _search_impl(q: str) -> str:\n"
+        "            return q\n"
+        "        def plain_helper(x: int) -> int:\n"
+        "            return x\n"
+        "    def _other_method(self):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+
+    contract = AgentContract.model_validate(
+        {
+            "agent": "fastmcp-registrar",
+            "real_use_cases": ["add and greet"],
+            "tools": [
+                {"name": "add", "args": ["a", "b"]},
+                {"name": "greet", "args": ["name"]},
+                {"name": "custom_search", "args": ["q"]},
+                {"name": "bogus_tool", "args": []},
+                {"name": "plain_helper", "args": ["x"]},
+                {"name": "wrong_method", "args": ["a", "b"]},
+                {"name": "class_only", "args": ["a", "b"]},
+            ],
+            "tool_entrypoints": [
+                {
+                    "tool": "add",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "greet",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "custom_search",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "bogus_tool",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "plain_helper",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._register_tools",
+                },
+                {
+                    "tool": "wrong_method",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer._other_method",
+                },
+                {
+                    "tool": "class_only",
+                    "mode": "unreachable",
+                    "module": "app.mcp_server.simple",
+                    "callable": "SimpleMCPServer",
+                },
+            ],
+        }
+    )
+
+    report = certify_tool_inventory(
+        contract, tmp_path / "bundle", external_provider=False, source=source
+    )
+    by_tool = {row.tool: row for row in report.tools}
+    for ok_tool in ("add", "greet", "custom_search"):
+        assert by_tool[ok_tool].availability is ToolAvailability.RUNTIME_ONLY
+        assert by_tool[ok_tool].implementation_validated is False
+    for bad_tool in ("bogus_tool", "plain_helper", "wrong_method", "class_only"):
+        assert by_tool[bad_tool].availability is ToolAvailability.REJECTED
+        assert by_tool[bad_tool].reason == "tool has no runnable implementation seam"
+
+    problems = blockers(contract, source_root=str(source))
+    for ok_tool in ("add", "greet", "custom_search"):
+        assert all(not p.startswith(f"{ok_tool}:") for p in problems)
+    for bad_tool in ("bogus_tool", "plain_helper", "wrong_method", "class_only"):
+        assert any(p.startswith(f"{bad_tool}:") for p in problems)

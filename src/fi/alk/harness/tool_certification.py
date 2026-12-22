@@ -628,10 +628,13 @@ def _walk_scoped_functions(
     node: ast.AST,
     scope: tuple[str, ...] = (),
     enclosing_class_scope: tuple[str, ...] | None = None,
+    *,
+    parent_is_function: bool = False,
 ) -> list[
     tuple[
         tuple[str, ...],
         tuple[str, ...] | None,
+        bool,
         ast.FunctionDef | ast.AsyncFunctionDef,
     ]
 ]:
@@ -639,27 +642,45 @@ def _walk_scoped_functions(
         tuple[
             tuple[str, ...],
             tuple[str, ...] | None,
+            bool,
             ast.FunctionDef | ast.AsyncFunctionDef,
         ]
     ] = []
     for child in ast.iter_child_nodes(node):
         if isinstance(child, ast.ClassDef):
             cls_scope = (*scope, child.name)
-            found.extend(_walk_scoped_functions(child, cls_scope, cls_scope))
+            found.extend(
+                _walk_scoped_functions(
+                    child, cls_scope, cls_scope, parent_is_function=False
+                )
+            )
         elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             child_scope = (*scope, child.name)
-            found.append((child_scope, enclosing_class_scope, child))
+            found.append((child_scope, enclosing_class_scope, parent_is_function, child))
             found.extend(
-                _walk_scoped_functions(child, child_scope, enclosing_class_scope)
+                _walk_scoped_functions(
+                    child,
+                    child_scope,
+                    enclosing_class_scope,
+                    parent_is_function=True,
+                )
             )
         else:
-            found.extend(_walk_scoped_functions(child, scope, enclosing_class_scope))
+            found.extend(
+                _walk_scoped_functions(
+                    child,
+                    scope,
+                    enclosing_class_scope,
+                    parent_is_function=parent_is_function,
+                )
+            )
     return found
 
 
 def mcp_framework_tool(entry: Any, source: Path) -> bool:
     """Whether the source defines a proven MCP/FastMCP ``@<mcp>.tool()`` function matching ``entry``
-    (including inside a class method or registration helper) for an ``unreachable`` tool entry."""
+    (either naming the decorated function directly or naming its direct enclosing registration
+    function/method such as ``SimpleMCPServer._register_tools``) for an ``unreachable`` entry."""
     from .python_source import parsed, read_module
 
     if entry.mode not in {"", "unreachable"} or not entry.module or not entry.callable:
@@ -683,10 +704,16 @@ def mcp_framework_tool(entry: Any, source: Path) -> bool:
         _collect_mcp_server_bindings(tree)
     )
     inherited_cache: dict[tuple[str, ...], set[str]] = {}
-    for scope, enclosing_class_scope, fn in _walk_scoped_functions(tree):
-        if fn.name != func_name:
-            continue
-        if len(callable_parts) > 1 and scope[-len(callable_parts) :] != callable_parts:
+    for scope, enclosing_class_scope, parent_is_function, fn in _walk_scoped_functions(
+        tree
+    ):
+        direct_match = fn.name == func_name and (
+            len(callable_parts) == 1 or scope[-len(callable_parts) :] == callable_parts
+        )
+        enclosing_registrar_match = (
+            parent_is_function and scope[:-1] == callable_parts
+        )
+        if not (direct_match or enclosing_registrar_match):
             continue
         inherited_attrs: set[str] = set()
         if enclosing_class_scope is not None:
