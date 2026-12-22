@@ -2823,3 +2823,324 @@ def test_cli_trust_gate_expected_digest_mutable_ledger_base_trust_release_instal
     assert pulled_base_res.package_digest
 
 
+def _build_release_pair_package_tree(
+    root: Path,
+    *,
+    name: str = "@acme/ticket-desk",
+    withheld_globs: list[str] | None = None,
+    extra_files: dict[str, str] | None = None,
+) -> Path:
+    built = _build_sealed_release_pair_archives(root / "_build")
+    pkg_dir = root / "pkg"
+    shutil.copytree(root / "_build" / "environment", pkg_dir / "environment")
+    shutil.copytree(root / "_build" / "full_suite", pkg_dir / "suite")
+    withheld_toml = json.dumps(withheld_globs or [])
+    _write(
+        pkg_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "{name}"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket Desk"
+summary = "Support ticket desk environment."
+domain = "customer_support"
+modalities = ["text", "tool"]
+withheld = {withheld_toml}
+answer_exposure = "withheld"
+
+[license]
+package = "MIT"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+""",
+    )
+    for rel_path, content in (extra_files or {}).items():
+        _write(pkg_dir, rel_path, content)
+    assert built["environment_digest"].startswith("sha256:")
+    return pkg_dir
+
+
+def test_pull_from_registry_aligns_trust_digest_for_release_publish_and_stripped_withheld(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. `alk release publish` (metadata={}, no alk-env.lock.json) with alk-env.toml.
+    rp_plain = _build_release_pair_package_tree(tmp_path / "rp_plain", name="@acme/plain-desk")
+    reg_plain = tmp_path / "reg_plain"
+    release_registry.publish_environment_release(
+        rp_plain,
+        owner="acme",
+        name="plain-desk",
+        version="1.0.0",
+        registry_dir=reg_plain,
+        visibility="public",
+    )
+    pulled_plain = tmp_path / "pulled_plain"
+    plain_res = envkit_hub.pull_package(
+        "@acme/plain-desk@1.0.0", pulled_plain, registry_dir=reg_plain
+    )
+    assert plain_res.package_digest != plain_res.archive_sha256
+    assert (
+        envkit_hub.verify_execution_trust(
+            pulled_plain, interactive=True, prompt_fn=lambda _p: "y"
+        )
+        == plain_res.package_digest
+    )
+    monkeypatch.setenv("CI", "true")
+    assert (
+        envkit_hub.verify_execution_trust(pulled_plain, trust=plain_res.package_digest)
+        == plain_res.package_digest
+    )
+    _write(pulled_plain, "tamper.txt", "modified")
+    with pytest.raises(envkit_hub.HubError) as exc_plain_tamper:
+        envkit_hub.verify_execution_trust(pulled_plain, trust=plain_res.package_digest)
+    assert exc_plain_tamper.value.code == "trust_digest_mismatch"
+
+    # 2a. release_pair with explicit withheld=[...] stripped on registry push.
+    monkeypatch.delenv("CI", raising=False)
+    rp_withheld = _build_release_pair_package_tree(
+        tmp_path / "rp_withheld",
+        name="@acme/withheld-desk",
+        withheld_globs=["secret_hint.txt"],
+        extra_files={"secret_hint.txt": "private hint"},
+    )
+    reg_withheld = tmp_path / "reg_withheld"
+    envkit_hub.push_package(
+        rp_withheld,
+        registry_dir=reg_withheld,
+        visibility=envkit_hub.PushVisibility.PUBLIC,
+        yes=True,
+    )
+    pulled_withheld = tmp_path / "pulled_withheld"
+    withheld_res = envkit_hub.pull_package(
+        "@acme/withheld-desk@1.0.0", pulled_withheld, registry_dir=reg_withheld
+    )
+    assert not (pulled_withheld / "secret_hint.txt").exists()
+    withheld_record = envkit_hub.lookup_pulled_package(pulled_withheld)
+    assert withheld_record is not None
+    assert withheld_record.tree_digest.startswith("sha256:")
+    assert (
+        envkit_hub.verify_execution_trust(
+            pulled_withheld, interactive=True, prompt_fn=lambda _p: "y"
+        )
+        == withheld_res.package_digest
+    )
+    monkeypatch.setenv("CI", "true")
+    assert (
+        envkit_hub.verify_execution_trust(pulled_withheld, trust=withheld_res.package_digest)
+        == withheld_res.package_digest
+    )
+    _write(pulled_withheld, "tamper.txt", "modified")
+    with pytest.raises(envkit_hub.HubError) as exc_withheld_tamper:
+        envkit_hub.verify_execution_trust(pulled_withheld, trust=withheld_res.package_digest)
+    assert exc_withheld_tamper.value.code == "trust_digest_mismatch"
+
+    # 2b. release_pair with always-withheld solution/* stripped on registry push (withheld=[]).
+    monkeypatch.delenv("CI", raising=False)
+    rp_solution = _build_release_pair_package_tree(
+        tmp_path / "rp_solution",
+        name="@acme/solution-desk",
+        extra_files={"solution/answer.txt": "hidden answer"},
+    )
+    reg_solution = tmp_path / "reg_solution"
+    envkit_hub.push_package(
+        rp_solution,
+        registry_dir=reg_solution,
+        visibility=envkit_hub.PushVisibility.PUBLIC,
+        yes=True,
+    )
+    pulled_solution = tmp_path / "pulled_solution"
+    solution_res = envkit_hub.pull_package(
+        "@acme/solution-desk@1.0.0", pulled_solution, registry_dir=reg_solution
+    )
+    assert not (pulled_solution / "solution").exists()
+    assert (
+        envkit_hub.verify_execution_trust(
+            pulled_solution, interactive=True, prompt_fn=lambda _p: "y"
+        )
+        == solution_res.package_digest
+    )
+    monkeypatch.setenv("CI", "true")
+    assert (
+        envkit_hub.verify_execution_trust(pulled_solution, trust=solution_res.package_digest)
+        == solution_res.package_digest
+    )
+    _write(pulled_solution, "tamper.txt", "modified")
+    with pytest.raises(envkit_hub.HubError) as exc_solution_tamper:
+        envkit_hub.verify_execution_trust(pulled_solution, trust=solution_res.package_digest)
+    assert exc_solution_tamper.value.code == "trust_digest_mismatch"
+
+
+def test_verify_execution_trust_pair_handles_ci_fork_and_pulled_base_and_rejects_tamper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CI", "true")
+
+    base_src = _build_release_pair_package_tree(tmp_path / "pair_base_src", name="@other/base-desk")
+    other_src = _build_release_pair_package_tree(tmp_path / "pair_other_src", name="@other/other-desk")
+    reg_dir = tmp_path / "pair_reg"
+    for src, slug in ((base_src, "base-desk"), (other_src, "other-desk")):
+        release_registry.publish_environment_release(
+            src,
+            owner="other",
+            name=slug,
+            version="1.0.0",
+            registry_dir=reg_dir,
+            visibility="public",
+        )
+
+    pulled_base = tmp_path / "pulled_base"
+    base_res = envkit_hub.pull_package("@other/base-desk@1.0.0", pulled_base, registry_dir=reg_dir)
+    pulled_other = tmp_path / "pulled_other"
+    other_res = envkit_hub.pull_package("@other/other-desk@1.0.0", pulled_other, registry_dir=reg_dir)
+
+    fork_dir = tmp_path / "fork_workspace"
+    shutil.copytree(pulled_base, fork_dir)
+    fork_toml = (fork_dir / "alk-env.toml").read_text(encoding="utf-8")
+    fork_toml = fork_toml.replace('name = "@other/base-desk"', 'name = "@me/fork-desk"')
+    fork_toml += (
+        '\n[base]\nref = "@other/base-desk@1.0.0"\n'
+        f'digest = "{base_res.package_digest}"\noverride = ["tasks"]\n'
+    )
+    (fork_dir / "alk-env.toml").write_text(fork_toml, encoding="utf-8")
+    fork_manifest = load_manifest(fork_dir)
+    fork_digest = build_lock(select(fork_dir, fork_manifest), fork_manifest).digest
+    envkit_hub.record_pulled_package(
+        fork_dir,
+        ref="@other/base-desk@1.0.0",
+        handle="other",
+        name="base-desk",
+        version="1.0.0",
+        package_digest=fork_digest,
+        source=envkit_hub.PullSource.REGISTRY,
+        locked=False,
+        mutable=True,
+    )
+
+    # Neither --trust nor --base-trust in CI -> fails closed.
+    with pytest.raises(envkit_hub.HubError) as exc_none:
+        envkit_hub.verify_execution_trust_pair(fork_dir, base_path=pulled_base)
+    assert exc_none.value.code == "trust_required"
+
+    # --base-trust without --base -> fails closed.
+    with pytest.raises(envkit_hub.HubError) as exc_no_base:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir, trust=fork_digest, base_trust=base_res.package_digest
+        )
+    assert exc_no_base.value.code == "invalid_arguments"
+
+    # Explicit --trust on fork accepts matching pinned [base].digest for unmodified pulled base.
+    assert (
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir, base_path=pulled_base, trust=fork_digest
+        )
+        == fork_digest
+    )
+
+    # Explicit --trust + --base-trust also succeeds.
+    assert (
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir,
+            base_path=pulled_base,
+            trust=fork_digest,
+            base_trust=base_res.package_digest,
+        )
+        == fork_digest
+    )
+
+    # Different unmodified pulled base whose digest != [base].digest is refused without --base-trust.
+    with pytest.raises(envkit_hub.HubError) as exc_wrong_base:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir, base_path=pulled_other, trust=fork_digest
+        )
+    assert exc_wrong_base.value.code == "trust_digest_mismatch"
+    assert other_res.package_digest != base_res.package_digest
+
+    # Tampered pulled base is ALWAYS refused (both with --trust alone and with --base-trust).
+    _write(pulled_base, "tamper.txt", "tampered")
+    with pytest.raises(envkit_hub.HubError) as exc_tamper_pinned:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir, base_path=pulled_base, trust=fork_digest
+        )
+    assert exc_tamper_pinned.value.code == "trust_digest_mismatch"
+    with pytest.raises(envkit_hub.HubError) as exc_tamper_explicit:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir,
+            base_path=pulled_base,
+            trust=fork_digest,
+            base_trust=base_res.package_digest,
+        )
+    assert exc_tamper_explicit.value.code == "trust_digest_mismatch"
+
+    # Invalid --trust and --base-trust digests fail fast with invalid_trust_digest.
+    with pytest.raises(envkit_hub.HubError) as exc_bad_trust:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir, base_path=pulled_other, trust="not-a-digest"
+        )
+    assert exc_bad_trust.value.code == "invalid_trust_digest"
+    with pytest.raises(envkit_hub.HubError) as exc_bad_base_trust:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir,
+            base_path=pulled_other,
+            trust=fork_digest,
+            base_trust="not-a-digest",
+        )
+    assert exc_bad_base_trust.value.code == "invalid_trust_digest"
+
+    # Packed archive fork extracts pinned [base].digest for unmodified pulled base.
+    pulled_base_clean = tmp_path / "pulled_base_clean"
+    clean_base_res = envkit_hub.pull_package(
+        "@other/base-desk@1.0.0", pulled_base_clean, registry_dir=reg_dir
+    )
+    packed_fork = pack(fork_dir, tmp_path / "packed_fork_archive")
+    assert (
+        envkit_hub.verify_execution_trust_pair(
+            packed_fork.archive_path,
+            base_path=pulled_base_clean,
+            trust=packed_fork.package_digest,
+        )
+        == packed_fork.package_digest
+    )
+    assert clean_base_res.package_digest == base_res.package_digest
+
+    # Interactive mode prompts for both target and base when neither trust flag is supplied.
+    monkeypatch.delenv("CI", raising=False)
+    prompts_seen: list[str] = []
+
+    def _accept_all(prompt_text: str) -> str:
+        prompts_seen.append(prompt_text)
+        return "y"
+
+    assert (
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir,
+            base_path=pulled_base_clean,
+            interactive=True,
+            prompt_fn=_accept_all,
+        )
+        == fork_digest
+    )
+    assert len(prompts_seen) == 2
+
+    responses = iter(["y", "n"])
+    with pytest.raises(envkit_hub.HubError) as exc_decline_base:
+        envkit_hub.verify_execution_trust_pair(
+            fork_dir,
+            base_path=pulled_base_clean,
+            interactive=True,
+            prompt_fn=lambda _p: next(responses),
+        )
+    assert exc_decline_base.value.code == "trust_declined"
+
+
+
+
