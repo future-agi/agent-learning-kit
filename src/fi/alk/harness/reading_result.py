@@ -178,22 +178,33 @@ def classify(
     read_loop_done = next(
         (done for done in reversed(stage.done) if done.outcome == READ_LOOP), None
     )
+    turn_cap_hit = last_outcome in {"max_turns", "error_max_turns"}
+    max_turns_cap = int(stage.spec.max_turns)
     details: dict[str, Any] = {
         "outcome": last_outcome,
         "turns": sum(int(done.turns or 0) for done in stage.done),
     }
+    if turn_cap_hit:
+        details["max_turns"] = max_turns_cap
     if read_loop_done is not None and read_loop_done.errors:
         details["reasons"] = list(read_loop_done.errors)
+    if read_loop_done is not None:
+        message = (
+            "We stopped reading this agent because the model kept re-reading the same file "
+            "lines without saving the agent's description."
+        )
+    elif turn_cap_hit:
+        message = (
+            f"We stopped reading this agent because it reached the {max_turns_cap}-turn "
+            "limit without saving the agent's description."
+        )
+    else:
+        message = "The model finished without saving the agent's description."
     write_reading_failure(
         reading_failure(
             FailureDomain.INFRASTRUCTURE,
             AGENT_READING_INCOMPLETE,
-            (
-                "We stopped reading this agent because the model kept re-reading the same file "
-                "lines without saving the agent's description."
-                if read_loop_done is not None
-                else "The model finished without saving the agent's description."
-            ),
+            message,
             retryable=False,
             details=details,
         ),

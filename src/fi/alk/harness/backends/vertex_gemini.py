@@ -347,6 +347,7 @@ def _forget_old_reads(
 
 
 REREAD_COVERED = 0.8
+REREADS_BEFORE_ESCALATE = 3
 REREADS_BEFORE_STOP = 10
 _READ_ONLY_TOOLS = frozenset({"Read", "Glob", "Grep"})
 _StatFingerprint = tuple[int, int, int, int, int]
@@ -606,6 +607,11 @@ class _GeminiRereads:
                 f" Re-read {count}/{REREADS_BEFORE_STOP}: "
                 f"at {REREADS_BEFORE_STOP} this session is stopped."
             )
+            if REREADS_BEFORE_ESCALATE <= count < REREADS_BEFORE_STOP:
+                reason += (
+                    " Stop re-reading files you already have in context "
+                    "and call your submission tool now."
+                )
             if count >= REREADS_BEFORE_STOP:
                 self.stopped = (
                     f"stopped after {count} redundant re-reads of lines "
