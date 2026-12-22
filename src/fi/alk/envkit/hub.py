@@ -51,6 +51,7 @@ from fi.alk.harness.releases import (
     SUITE_MANIFEST,
     SUITE_RELEASE_SCHEMA,
     BundleFileV2,
+    HandlerMode,
     ReleaseError,
     _benchmark_release_digest,
     _verify_files,
@@ -122,6 +123,7 @@ from .refs import EnvRef, RefError, parse_ref, parse_semver
 
 __all__ = [
     "DEPENDENCY_WHEELS_SUBDIR",
+    "HUB_TOKEN_ENV_VAR",
     "PULL_ENDPOINT_TEMPLATE",
     "REQUIREMENTS_LOCK_FILENAME",
     "SUBMISSIONS_ENDPOINT",
@@ -135,7 +137,9 @@ __all__ = [
     "PullSource",
     "PulledPackageRecord",
     "PushResult",
+    "PushStatus",
     "PushVisibility",
+    "ReviewStatus",
     "SubmissionStatus",
     "WheelLicenseReport",
     "WheelLicenseStatus",
@@ -156,6 +160,7 @@ __all__ = [
 
 SUBMISSIONS_ENDPOINT: Final[str] = "/simulate/api/hub/submissions/"
 PULL_ENDPOINT_TEMPLATE: Final[str] = "/simulate/api/hub/environments/{handle}/{name}/pull/"
+HUB_TOKEN_ENV_VAR: Final[str] = "ALK_HUB_TOKEN"
 TRUST_LEDGER_ENV_VAR: Final[str] = "ALK_ENV_TRUST_LEDGER"
 TRUST_LEDGER_SCHEMA_VERSION: Final[str] = "futureagi.env-trust-ledger.v1"
 REQUIREMENTS_LOCK_FILENAME: Final[str] = "requirements.lock"
@@ -176,6 +181,28 @@ _ENTRY_NOT_FOUND_CODES: Final[frozenset[str]] = frozenset(
 _FEATURE_DISABLED_CODES: Final[frozenset[str]] = frozenset(
     {"feature_not_enabled", "feature_disabled", "not_enabled"}
 )
+_PRIVATE_NAME_CONFLICT_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "name_exists_privately",
+        "private_entry_exists",
+        "private_name_conflict",
+        "entry_exists_privately",
+        "visibility_conflict",
+        "entry_visibility_conflict",
+        "cannot_make_public",
+    }
+)
+_ORG_KEY_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "org_key_not_allowed",
+        "organization_key_not_allowed",
+        "system_key_not_allowed",
+        "hub_token_required",
+        "auth_method_not_allowed",
+    }
+)
+_SPDX_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*", re.ASCII)
+_UMBRELLA_OSI_CLASSIFIER: Final[str] = "license :: osi approved"
 _BUILD_ENV_EXACT: Final[frozenset[str]] = frozenset(
     {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "VIRTUAL_ENV", "SYSTEMROOT"}
 )
@@ -245,6 +272,41 @@ class SubmissionStatus(str, Enum):
     CERTIFYING = "certifying"
     CERTIFIED = "certified"
     REJECTED = "rejected"
+
+
+class PushStatus(str, Enum):
+    CERTIFIED = "certified"
+    WAITING_FOR_REVIEW = "waiting_for_review"
+    REJECTED = "rejected"
+    PUBLISHED = "published"
+
+
+class ReviewStatus(str, Enum):
+    PENDING = "pending"
+    WAITING = "waiting"
+    WAITING_FOR_REVIEW = "waiting_for_review"
+    PENDING_REVIEW = "pending_review"
+    IN_REVIEW = "in_review"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    NOT_REQUIRED = "not_required"
+
+
+_WAITING_REVIEW_STATUSES: Final[frozenset[ReviewStatus]] = frozenset(
+    {
+        ReviewStatus.PENDING,
+        ReviewStatus.WAITING,
+        ReviewStatus.WAITING_FOR_REVIEW,
+        ReviewStatus.PENDING_REVIEW,
+        ReviewStatus.IN_REVIEW,
+    }
+)
+_APPROVED_REVIEW_STATUSES: Final[frozenset[ReviewStatus]] = frozenset(
+    {
+        ReviewStatus.APPROVED,
+        ReviewStatus.NOT_REQUIRED,
+    }
+)
 
 
 class WheelLicenseStatus(str, Enum):
@@ -776,14 +838,90 @@ def _resolve_base_url(
     return resolved.rstrip("/")
 
 
-def _resolve_platform_keys(
-    environ: Mapping[str, str],
-) -> tuple[str, str]:
-    excluded = {
+def _excluded_repository_env_names(environ: Mapping[str, str]) -> set[str]:
+    return {
         name.strip()
         for name in environ.get("ALK_REPOSITORY_ENV_NAMES", "").split(",")
         if name.strip()
     }
+
+
+def _any_platform_key_set(environ: Mapping[str, str], excluded: set[str]) -> bool:
+    return any(
+        name not in excluded and bool(environ.get(name, "").strip())
+        for name in _mode.PLATFORM_KEY_NAMES
+    )
+
+
+def _is_malformed_header_token(raw_token: str) -> bool:
+    return any(
+        char.isspace() or ord(char) < 0x21 or ord(char) > 0x7E
+        for char in raw_token
+    )
+
+
+def _resolve_hub_token(environ: Mapping[str, str]) -> str:
+    excluded = _excluded_repository_env_names(environ)
+    token_excluded = HUB_TOKEN_ENV_VAR in excluded
+    raw_token = None if token_excluded else environ.get(HUB_TOKEN_ENV_VAR)
+
+    if raw_token is not None and raw_token != "":
+        has_control = any(ord(char) < 0x20 or ord(char) == 0x7F for char in raw_token)
+        if has_control or raw_token.strip() != "":
+            if _is_malformed_header_token(raw_token):
+                raise HubError(
+                    f"{HUB_TOKEN_ENV_VAR} is malformed (must not contain whitespace, "
+                    "newlines, or control characters).",
+                    f"export only the raw omega_hub Hub token in {HUB_TOKEN_ENV_VAR} "
+                    "and re-run 'alk env push --public'.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="invalid_hub_token",
+                )
+            return raw_token
+
+    if _any_platform_key_set(environ, excluded):
+        raise HubError(
+            "organization API keys cannot be used for public push because an organization "
+            "key acts as the organization's first user; public push requires an omega_hub "
+            f"Hub token in {HUB_TOKEN_ENV_VAR}.",
+            f"create an omega_hub Hub token, run 'export {HUB_TOKEN_ENV_VAR}=<token>', "
+            "and re-run 'alk env push --public'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="org_key_not_allowed",
+        )
+
+    if token_excluded and environ.get(HUB_TOKEN_ENV_VAR, "").strip():
+        raise HubError(
+            f"{HUB_TOKEN_ENV_VAR} came from the repository environment and cannot be used "
+            "for public push.",
+            f"export your omega_hub Hub token directly in your shell "
+            f"('export {HUB_TOKEN_ENV_VAR}=<token>') and re-run 'alk env push --public'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="missing_hub_token",
+        )
+
+    raise HubError(
+        f"public push requires an omega_hub Hub token in {HUB_TOKEN_ENV_VAR}.",
+        f"create an omega_hub Hub token, run 'export {HUB_TOKEN_ENV_VAR}=<token>', "
+        "and re-run 'alk env push --public' (or publish locally with '--registry DIR').",
+        exit_code=EXIT_BAD_INPUT,
+        code="missing_hub_token",
+    )
+
+
+def _hub_token_headers(hub_token: str) -> dict[str, str]:
+    return with_alk_user_agent(
+        {
+            "Authorization": f"Bearer {hub_token}",
+            "Accept": "application/json",
+        }
+    )
+
+
+def _resolve_platform_keys(
+    environ: Mapping[str, str],
+) -> tuple[str, str]:
+    excluded = _excluded_repository_env_names(environ)
     api_key = ""
     secret_key = ""
     for api_name, secret_name in zip(
@@ -883,12 +1021,20 @@ def _classify_404_is_feature_disabled(http_err: _HubHttpError) -> bool:
     return True
 
 
-def _auth_secret_plan(api_key: str, secret_key: str) -> SecretPlan:
-    return SecretPlan(
-        values={"FI_API_KEY": api_key, "FI_SECRET_KEY": secret_key},
-        files={},
-        skipped=[],
-    )
+def _auth_secret_plan(
+    api_key: str = "",
+    secret_key: str = "",
+    *,
+    hub_token: str = "",
+) -> SecretPlan:
+    values: dict[str, str] = {}
+    if api_key:
+        values["FI_API_KEY"] = api_key
+    if secret_key:
+        values["FI_SECRET_KEY"] = secret_key
+    if hub_token:
+        values[HUB_TOKEN_ENV_VAR] = hub_token
+    return SecretPlan(values=values, files={}, skipped=[])
 
 
 def _extract_error_from_response(response: httpx.Response) -> _HubHttpError:
@@ -2160,17 +2306,48 @@ def validate_pure_python_wheel(
     return uncompressed_total
 
 
-def inspect_wheel_license(wheel_path: Path) -> WheelLicenseReport:
-    """Read wheel ``.dist-info/METADATA`` and classify its declared licence."""
-    metadata_bytes: bytes | None = None
-    with zipfile.ZipFile(wheel_path, mode="r") as archive:
-        for info in archive.infolist():
-            parts = PurePosixPath(info.filename).parts
-            if len(parts) == 2 and parts[0].endswith(".dist-info") and parts[1] == "METADATA":
-                metadata_bytes = archive.read(info)
-                break
+def _extract_metadata_license_candidates(metadata_bytes: bytes) -> list[str]:
+    headers = BytesParser(policy=email_default_policy).parsebytes(metadata_bytes)
+    candidates: list[str] = []
+    for field_name in ("License-Expression", "License"):
+        for raw_value in headers.get_all(field_name, []):
+            cleaned = " ".join(str(raw_value).split()).strip()
+            if cleaned and cleaned.upper() not in _UNSPECIFIED_LICENSES:
+                candidates.append(cleaned)
 
-    if metadata_bytes is None:
+    for raw_classifier in headers.get_all("Classifier", []):
+        stripped = str(raw_classifier).strip()
+        lowered = stripped.lower()
+        mapped = _OSI_CLASSIFIER_SPDX.get(lowered)
+        if mapped:
+            candidates.append(mapped)
+        elif lowered.startswith("license ::") and lowered != _UMBRELLA_OSI_CLASSIFIER:
+            candidates.append(stripped)
+    return candidates
+
+
+def inspect_wheel_license(wheel_path: Path) -> WheelLicenseReport:
+    """Read wheel ``.dist-info/METADATA`` and classify its declared licence fail-closed."""
+    metadata_blobs: list[bytes] = []
+    try:
+        with zipfile.ZipFile(wheel_path, mode="r") as archive:
+            for info in archive.infolist():
+                parts = PurePosixPath(info.filename).parts
+                if (
+                    len(parts) == 2
+                    and parts[0].endswith(".dist-info")
+                    and parts[1] == "METADATA"
+                ):
+                    metadata_blobs.append(archive.read(info))
+    except (zipfile.BadZipFile, OSError):
+        return WheelLicenseReport(
+            wheel_name=wheel_path.name,
+            status=WheelLicenseStatus.UNLISTED,
+            declared_license="",
+            warning=f"bundled wheel {wheel_path.name!r} could not be read for licence metadata",
+        )
+
+    if not metadata_blobs:
         return WheelLicenseReport(
             wheel_name=wheel_path.name,
             status=WheelLicenseStatus.UNLISTED,
@@ -2180,19 +2357,13 @@ def inspect_wheel_license(wheel_path: Path) -> WheelLicenseReport:
             ),
         )
 
-    headers = BytesParser(policy=email_default_policy).parsebytes(metadata_bytes)
     candidates: list[str] = []
-    for field_name in ("License-Expression", "License"):
-        raw_value = headers.get(field_name)
-        if raw_value is not None:
-            cleaned = " ".join(str(raw_value).split()).strip()
-            if cleaned and cleaned.upper() not in _UNSPECIFIED_LICENSES:
-                candidates.append(cleaned)
-
-    for classifier in headers.get_all("Classifier", []):
-        mapped = _OSI_CLASSIFIER_SPDX.get(str(classifier).strip().lower())
-        if mapped:
-            candidates.append(mapped)
+    missing_in_any_metadata = False
+    for blob in metadata_blobs:
+        blob_candidates = _extract_metadata_license_candidates(blob)
+        if not blob_candidates:
+            missing_in_any_metadata = True
+        candidates.extend(blob_candidates)
 
     if not candidates:
         return WheelLicenseReport(
@@ -2204,32 +2375,141 @@ def inspect_wheel_license(wheel_path: Path) -> WheelLicenseReport:
             ),
         )
 
-    for spdx in candidates:
-        rule = LICENSE_TABLE.get(spdx)
-        if rule is not None:
-            if rule.hosting in (HostingPolicy.HOSTED, HostingPolicy.PRIVATE):
-                return WheelLicenseReport(
-                    wheel_name=wheel_path.name,
-                    status=WheelLicenseStatus.ALLOWED,
-                    declared_license=spdx,
-                    hosting=rule.hosting,
-                )
-            return WheelLicenseReport(
-                wheel_name=wheel_path.name,
-                status=WheelLicenseStatus.REFUSED,
-                declared_license=spdx,
-                hosting=rule.hosting,
-            )
+    refused_hit: tuple[str, HostingPolicy] | None = None
+    unlisted_candidate: str | None = None
+    private_candidate: str | None = None
+    hosted_candidate: str | None = None
 
-    primary = candidates[0]
+    for candidate in candidates:
+        rule = LICENSE_TABLE.get(candidate)
+        if rule is not None:
+            if rule.hosting is HostingPolicy.REFUSED:
+                refused_hit = (candidate, HostingPolicy.REFUSED)
+            elif rule.hosting is HostingPolicy.BYO_ONLY:
+                if refused_hit is None or refused_hit[1] is not HostingPolicy.REFUSED:
+                    refused_hit = (candidate, HostingPolicy.BYO_ONLY)
+            elif rule.hosting is HostingPolicy.PRIVATE:
+                if private_candidate is None:
+                    private_candidate = candidate
+            elif hosted_candidate is None:
+                hosted_candidate = candidate
+            continue
+
+        # Compound expressions or free text: check for explicitly refused/byo_only tokens.
+        token_refused: tuple[str, HostingPolicy] | None = None
+        for token in _SPDX_TOKEN_RE.findall(candidate):
+            token_rule = LICENSE_TABLE.get(token)
+            if token_rule is None:
+                continue
+            if token_rule.hosting is HostingPolicy.REFUSED:
+                token_refused = (token, HostingPolicy.REFUSED)
+                break
+            if token_rule.hosting is HostingPolicy.BYO_ONLY and token_refused is None:
+                token_refused = (token, HostingPolicy.BYO_ONLY)
+
+        if token_refused is not None:
+            if refused_hit is None or (
+                token_refused[1] is HostingPolicy.REFUSED
+                and refused_hit[1] is not HostingPolicy.REFUSED
+            ):
+                refused_hit = token_refused
+        elif unlisted_candidate is None:
+            unlisted_candidate = candidate
+
+    if refused_hit is not None:
+        return WheelLicenseReport(
+            wheel_name=wheel_path.name,
+            status=WheelLicenseStatus.REFUSED,
+            declared_license=refused_hit[0],
+            hosting=refused_hit[1],
+        )
+
+    if unlisted_candidate is not None:
+        return WheelLicenseReport(
+            wheel_name=wheel_path.name,
+            status=WheelLicenseStatus.UNLISTED,
+            declared_license=unlisted_candidate,
+            warning=(
+                f"bundled wheel {wheel_path.name!r} declares unlisted licence {unlisted_candidate!r}"
+            ),
+        )
+
+    if missing_in_any_metadata or len(metadata_blobs) > 1:
+        return WheelLicenseReport(
+            wheel_name=wheel_path.name,
+            status=WheelLicenseStatus.UNLISTED,
+            declared_license="",
+            warning=(
+                f"bundled wheel {wheel_path.name!r} has ambiguous or incomplete .dist-info/METADATA"
+            ),
+        )
+
+    if private_candidate is not None:
+        return WheelLicenseReport(
+            wheel_name=wheel_path.name,
+            status=WheelLicenseStatus.ALLOWED,
+            declared_license=private_candidate,
+            hosting=HostingPolicy.PRIVATE,
+        )
+
+    assert hosted_candidate is not None
     return WheelLicenseReport(
         wheel_name=wheel_path.name,
-        status=WheelLicenseStatus.UNLISTED,
-        declared_license=primary,
-        warning=(
-            f"bundled wheel {wheel_path.name!r} declares unlisted licence {primary!r}"
-        ),
+        status=WheelLicenseStatus.ALLOWED,
+        declared_license=hosted_candidate,
+        hosting=HostingPolicy.HOSTED,
     )
+
+
+def _enforce_wheel_license(
+    wheel_path: Path,
+    *,
+    visibility: PushVisibility,
+    role: str,
+) -> str | None:
+    license_report = inspect_wheel_license(wheel_path)
+    if license_report.status is WheelLicenseStatus.REFUSED:
+        error_code = (
+            "license_byo_only"
+            if license_report.hosting is HostingPolicy.BYO_ONLY
+            else "license_unverified"
+        )
+        raise HubError(
+            f"bundled {role} wheel {wheel_path.name!r} has disallowed licence "
+            f"{license_report.declared_license!r} for push.",
+            "replace or update the wheel with a hosted-compatible SPDX licence.",
+            exit_code=EXIT_BAD_INPUT,
+            code=error_code,
+        )
+    if (
+        license_report.status is WheelLicenseStatus.ALLOWED
+        and visibility is PushVisibility.PUBLIC
+        and license_report.hosting is not HostingPolicy.HOSTED
+    ):
+        hosting_label = (
+            license_report.hosting.value if license_report.hosting is not None else "non-hosted"
+        )
+        raise HubError(
+            f"bundled {role} wheel {wheel_path.name!r} declares licence "
+            f"{license_report.declared_license!r} ({hosting_label}), which is not allowed for public push.",
+            "use a hosted-compatible SPDX licence in wheel metadata or push privately.",
+            exit_code=EXIT_BAD_INPUT,
+            code="license_unverified",
+        )
+    if (
+        license_report.status is WheelLicenseStatus.UNLISTED
+        and visibility is PushVisibility.PUBLIC
+    ):
+        declared = license_report.declared_license or "unspecified"
+        raise HubError(
+            f"bundled {role} wheel {wheel_path.name!r} has unlisted or missing licence metadata "
+            f"({declared}), which is not allowed for public push.",
+            "declare a hosted-compatible SPDX licence in wheel metadata (e.g. pyproject.toml [project].license) "
+            "or push privately.",
+            exit_code=EXIT_BAD_INPUT,
+            code="license_unverified",
+        )
+    return license_report.warning
 
 
 def _download_wheels_with_pip(
@@ -2431,33 +2711,13 @@ def _bundle_locked_dependencies(
                 )
 
             validate_pure_python_wheel(candidate, max_unpacked_bytes=max_unpacked_bytes)
-            license_report = inspect_wheel_license(candidate)
-            if license_report.status is WheelLicenseStatus.REFUSED:
-                error_code = (
-                    "license_byo_only"
-                    if license_report.hosting is HostingPolicy.BYO_ONLY
-                    else "license_unverified"
-                )
-                raise HubError(
-                    f"bundled dependency wheel {candidate.name!r} has disallowed licence "
-                    f"{license_report.declared_license!r} for push.",
-                    "replace the dependency with a hosted-compatible pure-Python package.",
-                    exit_code=EXIT_BAD_INPUT,
-                    code=error_code,
-                )
-            if (
-                license_report.status is WheelLicenseStatus.UNLISTED
-                and visibility is PushVisibility.PUBLIC
-            ):
-                raise HubError(
-                    f"bundled dependency wheel {candidate.name!r} has unlisted or missing licence "
-                    f"({license_report.declared_license or 'unspecified'}) which is not allowed for public push.",
-                    "use dependencies with listed SPDX licences or push with private visibility.",
-                    exit_code=EXIT_BAD_INPUT,
-                    code="license_unverified",
-                )
-            if license_report.warning is not None:
-                warnings.append(license_report.warning)
+            wheel_warning = _enforce_wheel_license(
+                candidate,
+                visibility=visibility,
+                role="dependency",
+            )
+            if wheel_warning is not None:
+                warnings.append(wheel_warning)
 
             matched_keys.add((dist_name, dist_version))
             dest_wheel = deps_dest_dir / candidate.name
@@ -3087,6 +3347,14 @@ def _stage_package_for_push(
             dest = staged_dir / decision.path
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(decision.source_path, dest)
+            if visibility is PushVisibility.PUBLIC and decision.path.lower().endswith(".whl"):
+                wheel_warning = _enforce_wheel_license(
+                    dest,
+                    visibility=visibility,
+                    role="bundled",
+                )
+                if wheel_warning is not None:
+                    warnings.append(wheel_warning)
         return warnings
 
     unpacked_limit = (
@@ -3196,6 +3464,14 @@ def _stage_package_for_push(
             exit_code=EXIT_BAD_INPUT,
             code="wheel_not_supported",
         )
+
+    pkg_wheel_warning = _enforce_wheel_license(
+        target_wheel,
+        visibility=visibility,
+        role="package",
+    )
+    if pkg_wheel_warning is not None:
+        warnings.append(pkg_wheel_warning)
 
     if requirements_lock_path.is_file():
         bundled_deps_dir = source_root / DEPENDENCY_WHEELS_SUBDIR
@@ -3392,24 +3668,106 @@ def _extract_hosted_rejection_reason(
     return "hosted certification rejected the package"
 
 
+def _is_private_name_conflict(
+    http_err: _HubHttpError,
+    *,
+    visibility: PushVisibility,
+) -> bool:
+    if visibility is not PushVisibility.PUBLIC or http_err.status_code not in (400, 409):
+        return False
+    err_code = (getattr(http_err, "code", "") or "").strip().lower()
+    if err_code in _PRIVATE_NAME_CONFLICT_CODES:
+        return True
+    if http_err.status_code == 409 and err_code != "version_exists":
+        raw_msg = (
+            str(http_err.body.get("message") or "").strip().lower()
+            if isinstance(getattr(http_err, "body", None), Mapping)
+            else ""
+        )
+        if "private" in raw_msg and any(
+            keyword in raw_msg
+            for keyword in ("entry", "name", "exist", "public", "visibility")
+        ):
+            return True
+    return False
+
+
+def _is_org_key_auth_refusal(
+    http_err: _HubHttpError,
+    *,
+    visibility: PushVisibility,
+) -> bool:
+    if visibility is not PushVisibility.PUBLIC or http_err.status_code not in (401, 403):
+        return False
+    err_code = (getattr(http_err, "code", "") or "").strip().lower()
+    if err_code in _ORG_KEY_REFUSAL_CODES:
+        return True
+    raw_msg = (
+        str(http_err.body.get("message") or "").strip().lower()
+        if isinstance(getattr(http_err, "body", None), Mapping)
+        else ""
+    )
+    return any(
+        phrase in raw_msg
+        for phrase in (
+            "organization key",
+            "organization api key",
+            "org key",
+            "system key",
+            "hubtoken",
+            "hub token",
+        )
+    )
+
+
+def _classify_public_review_status(submission: Mapping[str, Any]) -> ReviewStatus:
+    raw_review = submission.get("review_status")
+    if not isinstance(raw_review, str) or not raw_review.strip():
+        raw_review = submission.get("review_state")
+    if isinstance(raw_review, str) and raw_review.strip():
+        normalized = raw_review.strip().lower()
+        try:
+            parsed = ReviewStatus(normalized)
+        except ValueError:
+            if any(token in normalized for token in ("wait", "pending", "review")):
+                return ReviewStatus.WAITING_FOR_REVIEW
+            return ReviewStatus.APPROVED
+        if parsed in _WAITING_REVIEW_STATUSES:
+            return ReviewStatus.WAITING_FOR_REVIEW
+        if parsed is ReviewStatus.REJECTED:
+            return ReviewStatus.REJECTED
+        if parsed in _APPROVED_REVIEW_STATUSES:
+            return ReviewStatus.APPROVED
+
+    if "published_at" in submission and submission.get("published_at") is None:
+        return ReviewStatus.WAITING_FOR_REVIEW
+    return ReviewStatus.APPROVED
+
+
 def _upload_and_wait_submission(
     *,
     packed: PackedPackage,
     manifest: EnvPackageManifest,
     visibility: PushVisibility,
     base_url: str,
-    api_key: str,
-    secret_key: str,
+    api_key: str = "",
+    secret_key: str = "",
+    hub_token: str = "",
     environ: Mapping[str, str],
     files_sent: tuple[str, ...],
     warnings: tuple[str, ...],
     local_certificate: Mapping[str, Any],
 ) -> PushResult:
-    secret_plan = _auth_secret_plan(api_key, secret_key)
+    if visibility is PushVisibility.PUBLIC:
+        secret_plan = _auth_secret_plan(hub_token=hub_token)
+        headers = _hub_token_headers(hub_token)
+    else:
+        secret_plan = _auth_secret_plan(api_key, secret_key)
+        headers = _platform_headers(api_key, secret_key, environ)
     declared_secrets = tuple(
         value for value in secret_plan.values.values() if isinstance(value, str) and value
     )
-    headers = _platform_headers(api_key, secret_key, environ)
+    push_cmd = "alk env push --public" if visibility is PushVisibility.PUBLIC else "alk env push"
     submissions_url = f"{base_url}{SUBMISSIONS_ENDPOINT}"
     timeout = httpx.Timeout(harness_submit.BUNDLE_UPLOAD_TIMEOUT, connect=30.0)
 
@@ -3439,6 +3797,14 @@ def _upload_and_wait_submission(
             if response.status_code == 404:
                 http_err = _extract_error_from_response(response)
                 if _classify_404_is_feature_disabled(http_err):
+                    if visibility is PushVisibility.PUBLIC:
+                        raise HubError(
+                            "public community publishing is not enabled for this deployment (HTTP 404).",
+                            "ask your deployment administrator to enable ENV_HUB_PUBLIC_PUBLISH "
+                            "or publish locally with '--registry DIR'.",
+                            exit_code=EXIT_REJECTED,
+                            code="feature_not_enabled",
+                        )
                     raise HubError(
                         "private registry is not enabled for this deployment (HTTP 404).",
                         "ask your deployment administrator to enable ENV_HUB_PRIVATE_PUBLISH "
@@ -3446,28 +3812,58 @@ def _upload_and_wait_submission(
                         exit_code=EXIT_REJECTED,
                         code="feature_not_enabled",
                     )
-                reason = harness_submit._platform_reason(http_err, secret_plan)
+                reason = _redact_text_with_secrets(
+                    harness_submit._platform_reason(http_err, secret_plan),
+                    declared_secrets,
+                )
                 err_code = (getattr(http_err, "code", "") or "").strip().lower() or "not_found"
                 raise HubError(
                     f"hub submission failed: {reason or 'HTTP 404'}",
-                    "verify the publisher handle and organization access, or publish locally with '--registry DIR'.",
+                    "verify the publisher handle and access permissions, or publish locally with '--registry DIR'.",
                     exit_code=EXIT_REJECTED,
                     code=err_code,
                 )
             if response.status_code < 200 or response.status_code >= 300:
                 http_err = _extract_error_from_response(response)
-                reason = harness_submit._platform_reason(http_err, secret_plan)
-                detail = reason or f"HTTP {response.status_code}"
-                next_step = (
-                    "bump 'version' in alk-env.toml and re-run 'alk env push'."
-                    if response.status_code == 409
-                    else "fix the reported issue and re-run 'alk env push'."
+                reason = _redact_text_with_secrets(
+                    harness_submit._platform_reason(http_err, secret_plan),
+                    declared_secrets,
                 )
+                detail = reason or f"HTTP {response.status_code}"
+                err_code = (getattr(http_err, "code", "") or "").strip().lower()
+                if _is_org_key_auth_refusal(http_err, visibility=visibility):
+                    raise HubError(
+                        f"organization API keys cannot be used for public push ({detail}); "
+                        f"use an omega_hub Hub token in {HUB_TOKEN_ENV_VAR}.",
+                        f"create an omega_hub Hub token, export {HUB_TOKEN_ENV_VAR}, "
+                        "and re-run 'alk env push --public'.",
+                        exit_code=EXIT_REJECTED,
+                        code=err_code or "org_key_not_allowed",
+                    )
+                if _is_private_name_conflict(http_err, visibility=visibility):
+                    raise HubError(
+                        f"{manifest.name} already exists privately; a public push needs a "
+                        f"different name ({detail}).",
+                        f"choose a different 'name' in {MANIFEST_FILENAME} and re-run '{push_cmd}'.",
+                        exit_code=EXIT_REJECTED,
+                        code=err_code or "name_exists_privately",
+                    )
+                if response.status_code == 409:
+                    next_step = (
+                        f"bump 'version' in {MANIFEST_FILENAME} and re-run '{push_cmd}'."
+                    )
+                elif visibility is PushVisibility.PUBLIC and response.status_code == 401:
+                    next_step = (
+                        f"verify or rotate your omega_hub Hub token in {HUB_TOKEN_ENV_VAR} "
+                        "and re-run 'alk env push --public'."
+                    )
+                else:
+                    next_step = f"fix the reported issue and re-run '{push_cmd}'."
                 raise HubError(
                     f"hub submission failed: {detail}",
                     next_step,
                     exit_code=EXIT_REJECTED,
-                    code=getattr(http_err, "code", "") or f"http_{response.status_code}",
+                    code=err_code or f"http_{response.status_code}",
                 )
 
             try:
@@ -3496,7 +3892,10 @@ def _upload_and_wait_submission(
     except HubError:
         raise
     except _HubHttpError as exc:
-        reason = harness_submit._platform_reason(exc, secret_plan)
+        reason = _redact_text_with_secrets(
+            harness_submit._platform_reason(exc, secret_plan),
+            declared_secrets,
+        )
         raise HubError(
             f"hosted certification polling failed: {reason or f'HTTP {exc.status_code}'}",
             "check submission status on the platform and try again.",
@@ -3522,9 +3921,12 @@ def _upload_and_wait_submission(
     submission_body = _redact_json_value(terminal_document["submission"], declared_secrets)
     terminal_state = terminal_document["status"]["state"]
     if terminal_state != "completed":
-        reason = _extract_hosted_rejection_reason(submission_body, secret_plan)
+        reason = _redact_text_with_secrets(
+            _extract_hosted_rejection_reason(submission_body, secret_plan),
+            declared_secrets,
+        )
         rejected_result = PushResult(
-            status=SubmissionStatus.REJECTED.value,
+            status=PushStatus.REJECTED.value,
             ref=manifest.ref.canonical,
             version=manifest.version,
             visibility=visibility.value,
@@ -3544,8 +3946,57 @@ def _upload_and_wait_submission(
             payload=rejected_result.to_dict(),
         )
 
+    if visibility is PushVisibility.PUBLIC:
+        review_outcome = _classify_public_review_status(submission_body)
+        if review_outcome is ReviewStatus.REJECTED:
+            raw_note = submission_body.get("review_note")
+            note_text = (
+                _redact_text_with_secrets(str(raw_note), declared_secrets).strip()
+                if isinstance(raw_note, str) and raw_note.strip()
+                else ""
+            )
+            reason = note_text or _redact_text_with_secrets(
+                _extract_hosted_rejection_reason(submission_body, secret_plan),
+                declared_secrets,
+            )
+            rejected_result = PushResult(
+                status=PushStatus.REJECTED.value,
+                ref=manifest.ref.canonical,
+                version=manifest.version,
+                visibility=visibility.value,
+                package_digest=packed.package_digest,
+                archive_sha256=packed.archive_sha256,
+                files_sent=files_sent,
+                warnings=warnings,
+                submission_id=submission_id,
+                submission=submission_body,
+                local_certificate=local_certificate,
+            )
+            raise HubError(
+                f"public review rejected {manifest.ref.canonical}: {reason}",
+                f"address the review feedback, bump 'version' in {MANIFEST_FILENAME}, "
+                "and re-run 'alk env push --public'.",
+                exit_code=EXIT_REJECTED,
+                code="review_rejected",
+                payload=rejected_result.to_dict(),
+            )
+        if review_outcome is ReviewStatus.WAITING_FOR_REVIEW:
+            return PushResult(
+                status=PushStatus.WAITING_FOR_REVIEW.value,
+                ref=manifest.ref.canonical,
+                version=manifest.version,
+                visibility=visibility.value,
+                package_digest=packed.package_digest,
+                archive_sha256=packed.archive_sha256,
+                files_sent=files_sent,
+                warnings=warnings,
+                submission_id=submission_id,
+                submission=submission_body,
+                local_certificate=local_certificate,
+            )
+
     return PushResult(
-        status=SubmissionStatus.CERTIFIED.value,
+        status=PushStatus.CERTIFIED.value,
         ref=manifest.ref.canonical,
         version=manifest.version,
         visibility=visibility.value,
@@ -3660,6 +4111,125 @@ def _local_cert_failure_detail(result: CertificationResult) -> str:
     return result.error_detail or f"local certification ended with status '{result.status.value}'"
 
 
+def _check_public_agent_free(
+    source_root: Path,
+    manifest: EnvPackageManifest,
+    *,
+    visibility: PushVisibility,
+) -> None:
+    if visibility is not PushVisibility.PUBLIC:
+        return
+    if manifest.kind is PackageKind.BUNDLE_V2:
+        raise HubError(
+            "bundle_v2 packages contain agent source and cannot be pushed with public visibility.",
+            "push bundle_v2 packages privately (or with team/org visibility) instead.",
+            exit_code=EXIT_BAD_INPUT,
+            code="package_contains_agent",
+        )
+    if manifest.kind is not PackageKind.RELEASE_PAIR or manifest.release is None:
+        return
+
+    resolved_root = source_root.resolve()
+    release_root = (resolved_root / manifest.release.root).resolve()
+    if release_root != resolved_root and resolved_root not in release_root.parents:
+        raise HubError(
+            f"[release].root {manifest.release.root!r} escapes the package directory.",
+            "set [release].root inside the package and run 'alk env doctor'.",
+            exit_code=EXIT_BAD_INPUT,
+            code="manifest_invalid",
+        )
+
+    manifest_candidates = (
+        release_root / "environment" / ENVIRONMENT_MANIFEST,
+        release_root / ENVIRONMENT_MANIFEST,
+        release_root / "environment.json",
+        release_root / "environment" / "environment.json",
+    )
+    for candidate in manifest_candidates:
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        rel_label = candidate.relative_to(resolved_root).as_posix()
+        if raw.get("source") is not None:
+            raise HubError(
+                f"release_pair manifest {rel_label!r} declares an agent 'source' reference, "
+                "which is not allowed for public push.",
+                "remove agent source references from the environment release or push privately.",
+                exit_code=EXIT_BAD_INPUT,
+                code="package_contains_agent",
+            )
+        raw_handlers = raw.get("handlers")
+        has_customer_source = False
+        if isinstance(raw_handlers, Mapping):
+            has_customer_source = any(
+                entry == HandlerMode.CUSTOMER_SOURCE.value
+                or (
+                    isinstance(entry, Mapping)
+                    and entry.get("mode") == HandlerMode.CUSTOMER_SOURCE.value
+                )
+                for entry in raw_handlers.values()
+            )
+        elif isinstance(raw_handlers, list):
+            has_customer_source = any(
+                entry == HandlerMode.CUSTOMER_SOURCE.value
+                or (
+                    isinstance(entry, Mapping)
+                    and entry.get("mode") == HandlerMode.CUSTOMER_SOURCE.value
+                )
+                for entry in raw_handlers
+            )
+        if has_customer_source:
+            raise HubError(
+                f"release_pair manifest {rel_label!r} declares '{HandlerMode.CUSTOMER_SOURCE.value}' "
+                "handlers, which are not allowed for public push.",
+                "remove customer_source handlers from the environment release or push privately.",
+                exit_code=EXIT_BAD_INPUT,
+                code="package_contains_agent",
+            )
+
+    for world_meta in (
+        release_root / "environment" / "world" / "world.json",
+        release_root / "world" / "world.json",
+    ):
+        if world_meta.is_symlink() or not world_meta.is_file():
+            continue
+        try:
+            raw_world = json.loads(world_meta.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(raw_world, Mapping) and raw_world.get("source_root"):
+            rel_label = world_meta.relative_to(resolved_root).as_posix()
+            raise HubError(
+                f"release_pair world metadata {rel_label!r} declares 'source_root', "
+                "which is not allowed for public push.",
+                "remove agent source references from the world snapshot or push privately.",
+                exit_code=EXIT_BAD_INPUT,
+                code="package_contains_agent",
+            )
+
+
+def _resolve_push_visibility(
+    *,
+    visibility: PushVisibility | None,
+    public: bool,
+) -> PushVisibility:
+    if visibility is None:
+        return PushVisibility.PUBLIC if public else PushVisibility.PRIVATE
+    if public and visibility is not PushVisibility.PUBLIC:
+        raise HubError(
+            f"cannot combine '--public' with '--visibility {visibility.value}'.",
+            "pass either '--public' or '--visibility ...', not both.",
+            exit_code=EXIT_BAD_INPUT,
+            code="invalid_arguments",
+        )
+    return visibility
+
+
 def push_package(
     source: str | Path = ".",
     *,
@@ -3667,7 +4237,8 @@ def push_package(
     yes: bool = False,
     local_only: bool = False,
     registry_dir: str | Path | None = None,
-    visibility: PushVisibility = PushVisibility.PRIVATE,
+    visibility: PushVisibility | None = None,
+    public: bool = False,
     org: str | None = None,
     team: str | None = None,
     base: str | Path | None = None,
@@ -3684,18 +4255,20 @@ def push_package(
     wheel_builder: Callable[[Path, Path], Path] | None = None,
     wheel_downloader: Callable[[Path, Path], Sequence[Path]] | None = None,
 ) -> PushResult:
-    """Build, certify locally, confirm, and publish an environment package privately or to a folder registry."""
+    """Build, certify locally, confirm, and publish an environment package to the Hub or a folder registry."""
     active_env = os.environ if environ is None else environ
+    resolved_visibility = _resolve_push_visibility(visibility=visibility, public=public)
     is_remote = registry_dir is None
     kill_switch_active = _mode.kill_switch_set(active_env)
     allow_network = not (local_only or kill_switch_active)
     offline_code = "local_only" if local_only else "telemetry_off"
 
     if is_remote:
-        if visibility is not PushVisibility.PRIVATE:
+        if resolved_visibility not in (PushVisibility.PRIVATE, PushVisibility.PUBLIC):
             raise HubError(
-                f"remote visibility {visibility.value!r} is not enabled for private push.",
-                "push privately (default) or specify '--registry DIR' for folder-registry visibility.",
+                f"remote visibility {resolved_visibility.value!r} is not supported for Hub push.",
+                "push privately (default), publicly with '--public', or specify '--registry DIR' "
+                "for folder-registry visibility.",
                 exit_code=EXIT_BAD_INPUT,
                 code="visibility_not_supported",
             )
@@ -3757,7 +4330,12 @@ def push_package(
             ) from exc
 
         _verify_expected_ref(manifest, expected_ref)
-        license_decision = _check_push_license(manifest, visibility=visibility)
+        _check_public_agent_free(source_root, manifest, visibility=resolved_visibility)
+        license_decision = _check_push_license(manifest, visibility=resolved_visibility)
+
+        resolved_hub_token = ""
+        if is_remote and resolved_visibility is PushVisibility.PUBLIC:
+            resolved_hub_token = _resolve_hub_token(active_env)
 
         if manifest.base is not None and base_path is None:
             raise HubError(
@@ -3819,7 +4397,8 @@ def push_package(
 
             source_root = materialized.destination
             manifest = materialized.manifest
-            license_decision = _check_push_license(manifest, visibility=visibility)
+            _check_public_agent_free(source_root, manifest, visibility=resolved_visibility)
+            license_decision = _check_push_license(manifest, visibility=resolved_visibility)
             fork_base_held_out_keys = tuple(sorted(materialized.base_held_out_keys))
             preserve_rp_env = manifest.kind is PackageKind.RELEASE_PAIR
             fork_prematerialized = True
@@ -3834,7 +4413,7 @@ def push_package(
             wheel_builder=wheel_builder,
             wheel_downloader=wheel_downloader,
             max_unpacked_bytes=max_unpacked_bytes,
-            visibility=visibility,
+            visibility=resolved_visibility,
             allow_network=allow_network,
             offline_code=offline_code,
             environ=active_env,
@@ -3933,6 +4512,22 @@ def push_package(
                 yes=yes,
                 interactive=interactive,
             )
+            registry_metadata: dict[str, Any] = {
+                "package_digest": packed.package_digest,
+                "kind": manifest.kind.value,
+                "hosting": license_decision.hosting.value,
+                "license_spdx": manifest.license.package,
+            }
+            notice_text = _read_manifest_notice_text(staged_dir, manifest.license.notice)
+            if not notice_text:
+                default_notice = staged_dir / "NOTICE"
+                if default_notice.is_file() and not default_notice.is_symlink():
+                    try:
+                        notice_text = default_notice.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        notice_text = ""
+            if notice_text:
+                registry_metadata["license_notice"] = notice_text
             try:
                 release_manifest = release_registry.publish_environment_release(
                     staged_dir,
@@ -3940,14 +4535,10 @@ def push_package(
                     name=manifest.package_name,
                     version=manifest.version,
                     registry_dir=registry_dir,
-                    visibility=visibility.value,
+                    visibility=resolved_visibility.value,
                     org=org,
                     team=team,
-                    metadata={
-                        "package_digest": packed.package_digest,
-                        "kind": manifest.kind.value,
-                        "hosting": license_decision.hosting.value,
-                    },
+                    metadata=registry_metadata,
                 )
             except FileExistsError as exc:
                 raise HubError(
@@ -3965,10 +4556,10 @@ def push_package(
                 ) from exc
 
             return PushResult(
-                status="published",
+                status=PushStatus.PUBLISHED.value,
                 ref=manifest.ref.canonical,
                 version=manifest.version,
-                visibility=visibility.value,
+                visibility=resolved_visibility.value,
                 package_digest=packed.package_digest,
                 archive_sha256=f"sha256:{release_manifest['sha256']}",
                 files_sent=tuple(path for path, _ in registry_files),
@@ -3978,7 +4569,10 @@ def push_package(
             )
 
         resolved_base_url = _resolve_base_url(base_url, active_env)
-        api_key, secret_key = _resolve_platform_keys(active_env)
+        api_key = ""
+        secret_key = ""
+        if resolved_visibility is PushVisibility.PRIVATE:
+            api_key, secret_key = _resolve_platform_keys(active_env)
 
         archive_entries = sorted(
             [
@@ -3987,7 +4581,7 @@ def push_package(
             ],
             key=lambda item: item[0],
         )
-        destination_label = f"{visibility.value} -> {resolved_base_url}"
+        destination_label = f"{resolved_visibility.value} -> {resolved_base_url}"
         _print_files_to_send(
             manifest,
             destination_label,
@@ -4004,10 +4598,11 @@ def push_package(
         return _upload_and_wait_submission(
             packed=packed,
             manifest=manifest,
-            visibility=visibility,
+            visibility=resolved_visibility,
             base_url=resolved_base_url,
             api_key=api_key,
             secret_key=secret_key,
+            hub_token=resolved_hub_token,
             environ=active_env,
             files_sent=tuple(path for path, _ in archive_entries),
             warnings=tuple(warnings),
@@ -5479,7 +6074,9 @@ def _resolve_push_targets(targets: Sequence[str]) -> tuple[str | None, str]:
 
 def _cmd_push(parsed: argparse.Namespace) -> int:
     expected_ref, source = _resolve_push_targets(parsed.targets)
-    visibility = PushVisibility(parsed.visibility)
+    visibility = (
+        PushVisibility(parsed.visibility) if parsed.visibility is not None else None
+    )
     try:
         result = push_package(
             source,
@@ -5488,6 +6085,7 @@ def _cmd_push(parsed: argparse.Namespace) -> int:
             local_only=bool(getattr(parsed, "local_only", False)),
             registry_dir=parsed.registry,
             visibility=visibility,
+            public=bool(getattr(parsed, "public", False)),
             org=parsed.org,
             team=parsed.team,
             base=parsed.base,
@@ -5503,10 +6101,17 @@ def _cmd_push(parsed: argparse.Namespace) -> int:
 
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
     if result.submission_id is not None:
-        print(
-            f"alk env push: {result.status} {result.ref} (submission {result.submission_id}).",
-            file=sys.stderr,
-        )
+        if result.status == PushStatus.WAITING_FOR_REVIEW.value:
+            print(
+                f"alk env push: certified {result.ref} — waiting for review "
+                f"(submission {result.submission_id}).",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"alk env push: {result.status} {result.ref} (submission {result.submission_id}).",
+                file=sys.stderr,
+            )
     else:
         print(
             f"alk env push: published {result.ref} to folder registry {parsed.registry}.",
@@ -5552,7 +6157,7 @@ def register_cli_subcommands(
     """Register Hub subcommands (``push`` and ``pull``) on ``alk env``."""
     p_push = subparsers.add_parser(
         HubCommand.PUSH.value,
-        help="Build, certify locally, and push an environment package privately or to a folder registry.",
+        help="Build, certify locally, and push an environment package privately, publicly, or to a folder registry.",
     )
     add_local_only(p_push, is_subparser=True)
     p_push.add_argument(
@@ -5568,6 +6173,11 @@ def register_cli_subcommands(
         help="Skip the interactive upload confirmation prompt (for CI).",
     )
     p_push.add_argument(
+        "--public",
+        action="store_true",
+        help=f"Push publicly to the community Hub (requires an omega_hub Hub token in {HUB_TOKEN_ENV_VAR}).",
+    )
+    p_push.add_argument(
         "--registry",
         default=None,
         help="Publish to a local folder registry directory instead of the remote Hub.",
@@ -5575,8 +6185,8 @@ def register_cli_subcommands(
     p_push.add_argument(
         "--visibility",
         choices=[item.value for item in PushVisibility],
-        default=PushVisibility.PRIVATE.value,
-        help="Visibility scope (private for remote push; private/team/org/public for --registry).",
+        default=None,
+        help="Visibility scope (private or public for remote push; private/team/org/public for --registry).",
     )
     p_push.add_argument(
         "--org",
