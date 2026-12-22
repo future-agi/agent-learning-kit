@@ -90,13 +90,11 @@ def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     wrong place.
     """
     world = args[0] if args else None
-    result = None
-    if getattr(world, "isolated", False):
-        from .world.handler_host import isolation_mode, run_authored
+    from .world.handler_host import execution_mode, run_authored
 
-        if mode := isolation_mode():
-            result = run_authored(source, world, kind=entry, name=name, mode=mode)
-    if result is None:
+    if mode := execution_mode(world):
+        result = run_authored(source, world, kind=entry, name=name, mode=mode)
+    else:
         result = evaluate_authored(source, world, kind=entry, name=name)
     return Outcome(result.ok, result.said, result.broken)
 
