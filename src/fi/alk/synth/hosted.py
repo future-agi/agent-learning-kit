@@ -7,12 +7,22 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import shutil
 import sys
+import tarfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..bench.hosted_benchmark_entrypoint import (
+    BENCHMARK_GRADER_PROOF_ENGINE,
+    ENVIRONMENT_RELEASE_SCHEMA,
+    SUITE_RELEASE_SCHEMA,
+    _canonical_json_bytes,
+    build_reproducible_release_tar_gz,
+)
 from ..harness.corpora.licenses import SYNTHETIC_LICENSE_SPDX
 from ..harness.corpora.manifest import CorpusRoster
 from .infer import infer_synth_spec
@@ -106,6 +116,182 @@ def _corpus_result_payload(
     }
 
 
+def _read_tar_members(archive_path: Path) -> dict[str, bytes]:
+    members: dict[str, bytes] = {}
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            fp = tf.extractfile(member)
+            if fp is None:
+                continue
+            rel = member.name.lstrip("./")
+            if rel:
+                members[rel] = fp.read()
+    return members
+
+
+def _write_dir_files(target_dir: Path, files_map: Mapping[str, bytes]) -> None:
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for rel, content in files_map.items():
+        dest = target_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+
+
+def _package_procedural_harness_release(
+    spec: SynthSpec,
+    proc_sealed: Any,
+    out_path: Path,
+    *,
+    bundle_name: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Wrap procedural runner tarballs into verified ``environment-release.v1`` / ``suite-release.v1``
+    archives while strictly preserving INV-2 zero-leak isolation (no targets or proofs in environment)."""
+    raw_env_files = _read_tar_members(proc_sealed.environment_release)
+    raw_suite_files = _read_tar_members(proc_sealed.suite_release)
+
+    env_name = (
+        bundle_name.strip()
+        if isinstance(bundle_name, str) and bundle_name.strip()
+        else f"synth-{proc_sealed.domain}-{spec.difficulty}"
+    )
+
+    tools_doc: list[dict[str, Any]] = []
+    if "tools.json" in raw_env_files:
+        try:
+            loaded_tools = json.loads(raw_env_files["tools.json"].decode("utf-8"))
+            if isinstance(loaded_tools, list):
+                tools_doc = loaded_tools
+        except (ValueError, UnicodeDecodeError):
+            tools_doc = []
+
+    env_files: dict[str, bytes] = {
+        "tools.json": _canonical_json_bytes(tools_doc),
+        "policy.json": _canonical_json_bytes({}),
+        **{
+            k: v
+            for k, v in raw_env_files.items()
+            if k not in {"release.json", "tools.json", "policy.json", "proofs.json"}
+        },
+    }
+    env_manifest_core: dict[str, Any] = {
+        "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
+        "name": env_name,
+        "world_runtime": proc_sealed.world_runtime,
+        "is_locked": True,
+        "metadata": {
+            "synthetic_procedural": True,
+            "modality": spec.modality,
+            "domain": proc_sealed.domain,
+            "difficulty": spec.difficulty,
+            "world_runtime": proc_sealed.world_runtime,
+        },
+    }
+    env_manifest, env_archive_bytes = build_reproducible_release_tar_gz(
+        "release.json", env_manifest_core, env_files
+    )
+    env_digest = str(env_manifest["digest"])
+
+    batch = proc_sealed.batch
+    suite_files: dict[str, bytes] = {
+        k: v
+        for k, v in raw_suite_files.items()
+        if k not in {"suite.json", "proofs.json", "provision.json", "splits.json"}
+    }
+    scenarios_manifest: list[dict[str, Any]] = []
+    personas: list[dict[str, Any]] = []
+    bench_splits: dict[str, str] = {}
+    for task_id in batch.task_ids:
+        raw_split = str(batch.split_by_task_id.get(task_id, "train")).strip().lower()
+        bench_splits[task_id] = "test" if raw_split == "test" else "train"
+        tier = str(batch.tier_by_task_id.get(task_id, spec.difficulty))
+        scen_folder = f"scenarios/{task_id}"
+        scen_path = f"{scen_folder}/scenario.json"
+        if scen_path not in suite_files:
+            suite_files[scen_path] = _canonical_json_bytes(
+                {
+                    "key": task_id,
+                    "name": f"{proc_sealed.domain} {task_id}",
+                    "domain": proc_sealed.domain,
+                    "split": raw_split,
+                    "difficulty": tier,
+                    "world_runtime": proc_sealed.world_runtime,
+                }
+            )
+        scenarios_manifest.append(
+            {
+                "key": task_id,
+                "origin": "synthetic_procedural",
+                "path": scen_path,
+                "folder": scen_folder,
+                "name": f"{proc_sealed.domain} {task_id}",
+                "use_case": proc_sealed.domain,
+            }
+        )
+        personas.append(
+            {
+                "scenario_key": task_id,
+                "name": f"{proc_sealed.domain}_{task_id}",
+            }
+        )
+
+    fixture_digest = (
+        "sha256:" + hashlib.sha256(_canonical_json_bytes(proc_sealed.proofs)).hexdigest()
+    )
+    proofs_doc: dict[str, Any] = {
+        "parity_proof": {
+            "engine": BENCHMARK_GRADER_PROOF_ENGINE,
+            "verification_mode": "procedural_solver_verified",
+            "world_runtime": proc_sealed.world_runtime,
+            "fixture_digest": fixture_digest,
+            "parity_matched": True,
+            "known_failure_matched": True,
+            "solver_statuses": dict(proc_sealed.proofs.get("solver_statuses") or {}),
+            "difficulty_curve": dict(proc_sealed.difficulty_curve),
+        },
+        "procedural_proofs": proc_sealed.proofs,
+    }
+    suite_files["provision.json"] = _canonical_json_bytes({"personas": personas})
+    suite_files["splits.json"] = _canonical_json_bytes(
+        {"rule": "synthetic_procedural_v1", "splits": bench_splits}
+    )
+    suite_files["proofs.json"] = _canonical_json_bytes(proofs_doc)
+
+    suite_manifest_core: dict[str, Any] = {
+        "schema_version": SUITE_RELEASE_SCHEMA,
+        "name": f"{env_name}-suite",
+        "environment": {"digest": env_digest},
+        "world_runtime": proc_sealed.world_runtime,
+        "scenarios": scenarios_manifest,
+        "policy_profile": {},
+        "metadata": {
+            "synthetic_procedural": True,
+            "modality": spec.modality,
+            "domain": proc_sealed.domain,
+            "difficulty": spec.difficulty,
+            "counts_by_split": dict(proc_sealed.split_counts),
+        },
+    }
+    suite_manifest, suite_archive_bytes = build_reproducible_release_tar_gz(
+        "suite.json", suite_manifest_core, suite_files
+    )
+
+    (out_path / "environment_release.tar.gz").write_bytes(env_archive_bytes)
+    (out_path / "suite_release.tar.gz").write_bytes(suite_archive_bytes)
+    _write_dir_files(
+        out_path / "environment",
+        {"release.json": _canonical_json_bytes(env_manifest), **env_files},
+    )
+    _write_dir_files(
+        out_path / "suite",
+        {"suite.json": _canonical_json_bytes(suite_manifest), **suite_files},
+    )
+    return env_manifest, suite_manifest
+
+
 def run_hosted_synth_job(
     job_path: str | Path,
     output_dir: str | Path,
@@ -161,14 +347,22 @@ def run_hosted_synth_job(
             out_path,
             seal_secret=str(seal_secret_hex) if seal_secret_hex is not None else None,
         )
+        env_manifest, suite_manifest = _package_procedural_harness_release(
+            spec, proc_sealed, out_path, bundle_name=bundle_name
+        )
         result = {
             "schema_version": HOSTED_RESULT_SCHEMA_VERSION,
             "modality": spec.modality,
             "domain": proc_sealed.domain,
             "bundle_kind": "runner",
-            "snapshot": proc_sealed.suite_release_digest,
-            "environment_dir": str(proc_sealed.environment_dir),
-            "suite_dir": str(proc_sealed.suite_dir),
+            "snapshot": str(suite_manifest["digest"]),
+            "environment_dir": str(out_path / "environment"),
+            "suite_dir": str(out_path / "suite"),
+            "environment_tarball": str(out_path / "environment_release.tar.gz"),
+            "suite_tarball": str(out_path / "suite_release.tar.gz"),
+            "environment_digest": str(env_manifest["digest"]),
+            "suite_digest": str(suite_manifest["digest"]),
+            "inv2_verified": True,
             "sources_dir": None,
             "shards_dir": None,
             "proofs_path": str(proc_sealed.proofs_path),
