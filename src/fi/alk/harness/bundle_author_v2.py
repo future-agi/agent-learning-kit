@@ -5738,7 +5738,7 @@ DOOR_SCRIPT_LAUNCHER = "in_process_door_bootstrap"
 
 
 def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
-    """Index of the ``.py`` script argument passed to ``-m in_process_door_bootstrap``, or None."""
+    """Index of the ``.py`` script argument passed to ``-m in_process_door_bootstrap``."""
     for index in range(len(parts) - 2):
         if (
             parts[index] == "-m"
@@ -5752,7 +5752,7 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
 def _python_bound_script_index(
     parts: Sequence[str], bound: list[dict[str, str]], folder: str
 ) -> int | None:
-    """Index of a bound ``.py`` script started directly by a Python interpreter in ``parts``."""
+    """Index of a bound ``.py`` script started directly by a Python interpreter."""
     for index, part in enumerate(parts[:-1]):
         if not _INTERPRETER.fullmatch(Path(part).name):
             continue
@@ -5764,10 +5764,17 @@ def _python_bound_script_index(
             if token in _PYTHON_VALUE_FLAGS:
                 cursor += 2
                 continue
-            if any(token.startswith(flag) and len(token) > len(flag) for flag in _PYTHON_VALUE_FLAGS):
+            if any(
+                token.startswith(flag) and len(token) > len(flag)
+                for flag in _PYTHON_VALUE_FLAGS
+            ):
                 cursor += 1
                 continue
-            if token.startswith("-") and len(token) > 1 and all(ch in _PYTHON_FLAGS for ch in token[1:]):
+            if (
+                token.startswith("-")
+                and len(token) > 1
+                and all(ch in _PYTHON_FLAGS for ch in token[1:])
+            ):
                 cursor += 1
                 continue
             if token.endswith(".py") and _bound_files([token], bound, folder):
@@ -5781,8 +5788,8 @@ def wrap_bound_script_for_door(
     bound: list[dict[str, str]],
     environment: dict[str, str] | None = None,
 ) -> list[str]:
-    """Wrap a script-started bound agent as ``python -m in_process_door_bootstrap <script.py> ...``
-    so the world door decorates bound tools before execution while preserving ``__main__``."""
+    """Wrap a script-started bound agent with ``-m in_process_door_bootstrap``
+    so the world door decorates bound tools while preserving ``__main__``."""
     _ = environment
     command = list(command)
     if not bound:
@@ -5800,7 +5807,9 @@ def wrap_bound_script_for_door(
             DOOR_SCRIPT_LAUNCHER,
             *parts[script_idx:],
         ]
-    if _runs_shell_command(parts) and not any(p in parts[2] for p in _SHELL_PUNCTUATION):
+    if _runs_shell_command(parts) and not any(
+        p in parts[2] for p in _SHELL_PUNCTUATION
+    ):
         try:
             split = shlex.split(parts[2])
         except ValueError:

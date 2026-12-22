@@ -829,7 +829,7 @@ def _announce() -> None:
         pass
 
 
-def install() -> bool:
+def install(*, check_main_script: bool = True) -> bool:
     """Put the door in front of the bound tools; False when there is no door or nothing to bind."""
     if not URL:
         return False
@@ -844,7 +844,7 @@ def install() -> bool:
     # The folders above the working directory, for a module named from one; each is
     # read only for a name no nearer folder finds (`_names_file`).
     above = _working_parents()
-    if ROUTE == "mcp":
+    if ROUTE == "mcp" and check_main_script:
         started = module_started_from_file(
             modules, script, *_naming_tiers(roots, sys.path, above)
         )
@@ -904,7 +904,9 @@ def run_script(argv: list[str] | None = None) -> None:
     """
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
-        sys.stderr.write("usage: python -m in_process_door_bootstrap <script.py> [args...]\n")
+        sys.stderr.write(
+            "usage: python -m in_process_door_bootstrap <script.py> [args...]\n"
+        )
         sys.stderr.flush()
         raise SystemExit(2)
     script = args[0]
@@ -912,11 +914,9 @@ def run_script(argv: list[str] | None = None) -> None:
     script_dir = str(script_path.parent)
     sys.argv = [script, *args[1:]]
     if not getattr(sys.flags, "safe_path", 0):
-        if not sys.path:
+        if not sys.path or sys.path[0] != script_dir:
             sys.path.insert(0, script_dir)
-        elif sys.path[0] != script_dir:
-            sys.path.insert(0, script_dir)
-    install()
+    install(check_main_script=False)
     modules = bindings()
     targets = _targets_for_script(script_path, modules)
     if not targets:
@@ -939,8 +939,11 @@ def run_script(argv: list[str] | None = None) -> None:
     main_mod.__dict__[DECORATOR] = door
     sys.modules["__main__"] = main_mod
     code = compile(tree, str(script_path), "exec")
-    exec(code, main_mod.__dict__)  # noqa: S102 - the script's own code, decorated with the world door
-    remaining = {path: tool for path, tool in targets.items() if path not in decorated}
+    # Run the script's own AST with the world door decorator applied.
+    exec(code, main_mod.__dict__)  # noqa: S102
+    remaining = {
+        path: tool for path, tool in targets.items() if path not in decorated
+    }
     if remaining:
         _patch_attributes(main_mod, remaining)
 

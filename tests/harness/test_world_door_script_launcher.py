@@ -22,12 +22,16 @@ from fi.alk.harness.compose_plan import ComposePlan, SourceProcess
 from fi.alk.harness.job_spec import ToolEntrypoint
 
 
-def _bound(module: str, name: str = "fetch_ticket", callable_path: str = "fetch_ticket") -> list[dict[str, str]]:
+def _bound(
+    module: str,
+    name: str = "fetch_ticket",
+    callable_path: str = "fetch_ticket",
+) -> list[dict[str, str]]:
     return [{"name": name, "module": module, "callable": callable_path}]
 
 
 class _DoorRecorder:
-    """Minimal local HTTP server recording `/begin` and `/end` door events."""
+    """Minimal local HTTP server recording `/begin`, `/end`, and `/mcp` door calls."""
 
     def __init__(self) -> None:
         self.events: list[tuple[str, dict]] = []
@@ -36,9 +40,23 @@ class _DoorRecorder:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                body = (
+                    json.loads(self.rfile.read(length).decode("utf-8"))
+                    if length
+                    else {}
+                )
                 recorder.events.append((self.path, body))
-                payload = json.dumps({"call_id": f"call-{len(recorder.events)}"}).encode("utf-8")
+                if self.path == "/mcp":
+                    args = body.get("params", {}).get("arguments", {})
+                    text = json.dumps({"routed": True, "args": args})
+                    response_obj = {
+                        "jsonrpc": "2.0",
+                        "id": body.get("id", 1),
+                        "result": {"content": [{"type": "text", "text": text}]},
+                    }
+                else:
+                    response_obj = {"call_id": f"call-{len(recorder.events)}"}
+                payload = json.dumps(response_obj).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
@@ -50,7 +68,9 @@ class _DoorRecorder:
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True
+        )
         self._thread.start()
 
     def close(self) -> None:
@@ -60,7 +80,9 @@ class _DoorRecorder:
 
 def test_wrap_bound_script_for_door_rewrites_nested_and_flagged_scripts() -> None:
     bound = _bound("src.agent")
-    assert wrap_bound_script_for_door(["python", "src/agent.py", "--mode", "fast"], bound) == [
+    assert wrap_bound_script_for_door(
+        ["python", "src/agent.py", "--mode", "fast"], bound
+    ) == [
         "python",
         "-m",
         DOOR_SCRIPT_LAUNCHER,
@@ -82,7 +104,9 @@ def test_wrap_bound_script_for_door_rewrites_nested_and_flagged_scripts() -> Non
 
 def test_wrap_bound_script_for_door_rewrites_shell_wrapped_script() -> None:
     bound = _bound("src.agent")
-    result = wrap_bound_script_for_door(["sh", "-c", "python -u src/agent.py --port 8080"], bound)
+    result = wrap_bound_script_for_door(
+        ["sh", "-c", "python -u src/agent.py --port 8080"], bound
+    )
     assert result == [
         "sh",
         "-c",
@@ -91,7 +115,9 @@ def test_wrap_bound_script_for_door_rewrites_shell_wrapped_script() -> None:
 
 
 def test_run_bound_script_as_module_unchanged_for_nested_and_reserved() -> None:
-    assert run_bound_script_as_module(["python", "src/agent.py"], _bound("src.agent")) == [
+    assert run_bound_script_as_module(
+        ["python", "src/agent.py"], _bound("src.agent")
+    ) == [
         "python",
         "src/agent.py",
     ]
@@ -137,7 +163,9 @@ def test_launcher_records_door_events_and_preserves_main_argv_and_sibling_import
 ) -> None:
     app_dir = tmp_path / "src"
     app_dir.mkdir()
-    (app_dir / "helper_mod.py").write_text("VALUE = 'from-sibling'\n", encoding="utf-8")
+    (app_dir / "helper_mod.py").write_text(
+        "VALUE = 'from-sibling'\n", encoding="utf-8"
+    )
     script = app_dir / "agent.py"
     script.write_text(
         "import json\n"
@@ -190,3 +218,50 @@ def test_launcher_records_door_events_and_preserves_main_argv_and_sibling_import
     assert "/end" in paths
     begin_payload = next(body for path, body in recorder.events if path == "/begin")
     assert begin_payload["tool"] == "fetch_ticket"
+
+
+def test_launcher_routes_under_mcp_mode_without_exiting(tmp_path: Path) -> None:
+    app_dir = tmp_path / "src"
+    app_dir.mkdir()
+    script = app_dir / "agent.py"
+    script.write_text(
+        "import json\n"
+        "import sys\n"
+        "\n"
+        "def fetch_ticket(ticket_id: str) -> dict:\n"
+        "    raise AssertionError('local tool body must not run under mcp route')\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    res = fetch_ticket(sys.argv[1])\n"
+        "    print(json.dumps({'name': __name__, 'res': res}))\n",
+        encoding="utf-8",
+    )
+
+    recorder = _DoorRecorder()
+    try:
+        bootstrap_dir = str(Path(bootstrap_mod.__file__).resolve().parent)
+        env = {
+            **os.environ,
+            "PYTHONPATH": bootstrap_dir,
+            "ALK_WORLD_DOOR_URL": recorder.url,
+            "ALK_WORLD_DOOR_ROUTE": "mcp",
+            "ALK_WORLD_DOOR_BINDINGS": json.dumps(_bound("src.agent")),
+        }
+        proc = subprocess.run(
+            [sys.executable, "-m", DOOR_SCRIPT_LAUNCHER, "src/agent.py", "T-99"],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    finally:
+        recorder.close()
+
+    output = json.loads(proc.stdout.strip())
+    assert output["name"] == "__main__"
+    assert output["res"] == {"routed": True, "args": {"ticket_id": "T-99"}}
+    mcp_calls = [body for path, body in recorder.events if path == "/mcp"]
+    assert len(mcp_calls) == 1
+    assert mcp_calls[0]["params"]["name"] == "fetch_ticket"
