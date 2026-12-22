@@ -6,6 +6,9 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
 from fi.alk.harness.catalogue import Catalogue, SubGoal, load_catalogue, save_catalogue
 from fi.alk.harness.contract import AgentContract, ToolSpec
 from fi.alk.harness.design import tools as tools_module
@@ -169,6 +172,37 @@ def test_catalogue_named_invalidates_cache_when_sub_goal_is_replaced_same_length
     ).read_text(encoding="utf-8")
     assert "return None" in check_text
     assert "return 'v1'" not in check_text
+
+
+_NAMES = ("a", "b", "c")
+_OPS = st.tuples(
+    st.sampled_from(("setitem", "slice", "rename", "swap")),
+    st.integers(0, 7),
+    st.sampled_from(_NAMES),
+)
+
+
+@settings(max_examples=300, deadline=None, derandomize=True)
+@given(st.lists(_OPS, max_size=30))
+def test_catalogue_named_tracks_in_place_same_length_mutations(ops) -> None:
+    catalogue = Catalogue(
+        sub_goals=[SubGoal(name="a"), SubGoal(name="b"), SubGoal(name="a")]
+    )
+    goals = catalogue.sub_goals  # one list object for the whole run, len fixed at 3
+    for step, (op, i, name) in enumerate(ops):
+        catalogue.named("a")  # warm the cache before every mutation
+        j = i % len(goals)
+        if op == "setitem":
+            goals[j] = SubGoal(name=name, what=str(step))
+        elif op == "slice":
+            goals[:] = [SubGoal(name=name, what=str(step)), *goals[1:]]
+        elif op == "rename":
+            goals[j].name = name
+        else:
+            goals[0], goals[j] = goals[j], goals[0]
+        assert catalogue.sub_goals is goals and len(goals) == 3
+        for n in _NAMES:  # oracle: first match, the setdefault semantics
+            assert catalogue.named(n) is next((g for g in goals if g.name == n), None)
 
 
 def test_check_design_guidance_and_short_circuit_on_repeated_unchanged_refusals(
