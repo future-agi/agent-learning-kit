@@ -70,7 +70,7 @@ from .secrets import (
     target_provider_aliases,
     tool_credential_name,
 )
-from .service_catalog import address, profile_for
+from .service_catalog import address, default_ports_for, profile_for
 from .source_discovery import parse_schema_from_entries
 
 logger = logging.getLogger(__name__)
@@ -124,6 +124,8 @@ class ProvisionedEnvironment:
     overrides: dict[str, str] = field(default_factory=dict)
     internal_overrides: dict[str, str] = field(default_factory=dict)
     service_endpoints: list[dict[str, Any]] = field(default_factory=list)
+    inferred_service_ports: dict[str, list[int]] = field(default_factory=dict)
+    image_inferred_service_ports: dict[str, list[int]] = field(default_factory=dict)
     runtime_services: list[str] = field(default_factory=list)
     runtime_container: str = ""
     runtime_trace_volume: str = ""
@@ -1093,7 +1095,12 @@ def _service_container_ports(service: dict[str, Any]) -> set[int]:
     return ports
 
 
-def _runtime_services(config: dict[str, Any], contract: Any | None = None) -> list[str]:
+def _runtime_services(
+    config: dict[str, Any],
+    contract: Any | None = None,
+    *,
+    auto_published_ports: dict[str, list[int]] | None = None,
+) -> list[str]:
     """Opt-in services that identify the submitted agent/worker runtime.
 
     Compose profiles are also commonly used for pgAdmin, dashboards and debugging tools. Treating
@@ -1123,10 +1130,12 @@ def _runtime_services(config: dict[str, Any], contract: Any | None = None) -> li
     interface_port = _runtime_interface_port(contract)
     if interface_port is None:
         return []
+    ignored = auto_published_ports or {}
     candidates = sorted(
         name
         for name, service in config["services"].items()
-        if interface_port in _service_container_ports(service)
+        if interface_port
+        in (_service_container_ports(service) - set(ignored.get(name, ())))
     )
     if len(candidates) > 1:
         raise ProvisionError(
@@ -1155,6 +1164,8 @@ def _write_port_override(
     generated Compose override makes isolation universal while leaving container ports intact.
     """
     services: list[tuple[str, list[dict[str, Any]], bool]] = []
+    inferred_ports: dict[str, list[int]] = {}
+    image_inferred_ports: dict[str, list[int]] = {}
     bind_host = os.environ.get("ALK_DOCKER_BIND_HOST", "").strip() or (
         "127.0.0.1" if _published_host() == "127.0.0.1" else "0.0.0.0"
     )
@@ -1164,11 +1175,15 @@ def _write_port_override(
         # ephemeral port range before the selected environment even starts.
         if not _service_starts_by_default(service):
             continue
+        has_network_mode = bool(str(service.get("network_mode") or "").strip())
         ports: list[dict[str, Any]] = []
+        seen_targets: set[tuple[int, str]] = set()
         for item in service.get("ports") or []:
             target = int(item.get("target") or 0)
             if not target:
                 continue
+            protocol = str(item.get("protocol") or "tcp")
+            seen_targets.add((target, protocol))
             # Every published port, a variable one too: Docker picks the host port on the kit's
             # bind host, and _published_port reads it back. A fixed 0.0.0.0:2375 beside a
             # variable port on the same target can't slip through.
@@ -1180,12 +1195,60 @@ def _write_port_override(
                     # supposedly free port races concurrent worlds.
                     "published": "0",
                     "host_ip": bind_host,
-                    "protocol": str(item.get("protocol") or "tcp"),
+                    "protocol": protocol,
                 }
             )
+        auto_targets: list[int] = []
+        if not ports and bind_host == "127.0.0.1" and not has_network_mode:
+            # Local loopback runs also need reachability for services that only declare
+            # `expose:` or omit `ports:` altogether (for example internal Postgres/Redis stores).
+            # Never publish internal stores when bind_host is non-loopback (e.g. 0.0.0.0) or
+            # when `network_mode` is configured (Compose rejects `ports:` with `network_mode`).
+            for entry in service.get("expose") or []:
+                rendered = str(entry).strip()
+                port_part, _, proto_part = rendered.partition("/")
+                if not port_part.isdigit():
+                    continue
+                target = int(port_part)
+                protocol = proto_part.strip().lower() or "tcp"
+                if (target, protocol) in seen_targets:
+                    continue
+                seen_targets.add((target, protocol))
+                auto_targets.append(target)
+                ports.append(
+                    {
+                        "target": target,
+                        "published": "0",
+                        "host_ip": "127.0.0.1",
+                        "protocol": protocol,
+                    }
+                )
+        image_targets: list[int] = []
+        if not ports and bind_host == "127.0.0.1" and not has_network_mode:
+            image = str(service.get("image") or "").strip()
+            for target in default_ports_for(name, image) if image else ():
+                if (target, "tcp") in seen_targets:
+                    continue
+                seen_targets.add((target, "tcp"))
+                auto_targets.append(target)
+                image_targets.append(target)
+                ports.append(
+                    {
+                        "target": target,
+                        "published": "0",
+                        "host_ip": "127.0.0.1",
+                        "protocol": "tcp",
+                    }
+                )
+        if auto_targets:
+            inferred_ports[name] = auto_targets
+        if image_targets:
+            image_inferred_ports[name] = image_targets
         fixed_container_name = bool(str(service.get("container_name") or "").strip())
         if ports or fixed_container_name:
             services.append((name, ports, fixed_container_name))
+    environment.inferred_service_ports = inferred_ports
+    environment.image_inferred_service_ports = image_inferred_ports
     reset_env_files = _missing_env_file_services(Path(environment.compose_file))
     if not services and not reset_env_files:
         return
@@ -1376,36 +1439,44 @@ def _service_endpoints(
     for service_name in environment.services:
         service = config["services"][service_name]
         image = str(service.get("image") or "")
+        inferred_targets = set(environment.inferred_service_ports.get(service_name, ()))
         for port in service.get("ports") or []:
             target = int(port.get("target") or 0)
             if not target:
                 continue
             configured_host_port = int(port.get("published") or 0)
+            is_auto_published = target in inferred_targets
             try:
                 host_port = _published_port(environment, service_name, target)
             except ProvisionError:
+                # Harness-added ports (from `expose:` or store-image inference) are best-effort:
+                # an exited init job, internal-only network, or UDP-only expose has no TCP
+                # mapping and must be dropped rather than failing provisioning.
+                if is_auto_published:
+                    continue
                 # Primarily useful for provider adapters and dry-run validation. A real started
                 # Compose project normally resolves through ``compose port``.
                 if not configured_host_port:
                     raise
                 host_port = configured_host_port
             profile = profile_for(service_name, image, target)
-            records.append(
-                {
-                    "service": service_name,
-                    "kind": profile.kind,
-                    "protocol": profile.protocol,
-                    "container_port": target,
-                    "host_port": host_port,
-                    "configured_host_port": configured_host_port,
-                    "external_address": address(
-                        profile.protocol, _published_host(), host_port
-                    ),
-                    "internal_address": address(profile.protocol, service_name, target),
-                    "configuration_names": list(profile.configuration_names),
-                    "readiness_path": profile.readiness_path,
-                }
-            )
+            record: dict[str, Any] = {
+                "service": service_name,
+                "kind": profile.kind,
+                "protocol": profile.protocol,
+                "container_port": target,
+                "host_port": host_port,
+                "configured_host_port": configured_host_port,
+                "external_address": address(
+                    profile.protocol, _published_host(), host_port
+                ),
+                "internal_address": address(profile.protocol, service_name, target),
+                "configuration_names": list(profile.configuration_names),
+                "readiness_path": profile.readiness_path,
+            }
+            if target in inferred_targets:
+                record["inferred"] = True
+            records.append(record)
     return records
 
 
@@ -1456,6 +1527,8 @@ def _wait_for_endpoints(
     """Require stable protocol readiness, not merely a briefly-open container port."""
     indexed: dict[tuple[str, int], dict[str, Any]] = {}
     for item in endpoints:
+        if item.get("inferred"):
+            continue
         probe = dict(item)
         if use_internal:
             probe["host_port"] = int(item["container_port"])
@@ -1496,17 +1569,59 @@ def _wait_for_environment_endpoints(
     stability_seconds: float = 2.0,
 ) -> None:
     """Probe over the runner's private network when the runner is containerized."""
+    # Inferred-only endpoints (for portless stores published automatically on loopback)
+    # stay in service_endpoints for discovery/overrides, but are excluded from active
+    # HTTP/protocol readiness gating so default-TLS stores do not block provisioning.
+    probe_endpoints = [
+        item for item in environment.service_endpoints if not item.get("inferred")
+    ]
     internal = bool(os.environ.get("ALK_RUNNER_CONTAINER", "").strip())
     if internal and environment.services:
         _attach_runner_network(environment)
         _wait_for_endpoints(
-            environment.service_endpoints,
+            probe_endpoints,
             timeout,
             stability_seconds,
             use_internal=True,
         )
         return
-    _wait_for_endpoints(environment.service_endpoints, timeout, stability_seconds)
+    _wait_for_endpoints(probe_endpoints, timeout, stability_seconds)
+
+
+def _match_url_endpoint(
+    endpoints: list[dict[str, Any]],
+    parsed_url: Any,
+    default_port: int,
+    expected_target: int | None,
+) -> dict[str, Any] | None:
+    """Resolve the endpoint for a URL setting without cross-wiring multiple stores."""
+    matches = [
+        item
+        for item in endpoints
+        if item["host_port"] == default_port
+        or item["configured_host_port"] == default_port
+        or item["container_port"] == default_port
+        or (expected_target is not None and item["container_port"] == expected_target)
+    ]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    url_host = (parsed_url.hostname or "").strip().lower()
+    if url_host:
+        by_service = [
+            item
+            for item in matches
+            if str(item.get("service") or "").strip().lower() == url_host
+        ]
+        if len(by_service) == 1:
+            return by_service[0]
+    explicit = [item for item in matches if not item.get("inferred")]
+    if len(explicit) == 1:
+        return explicit[0]
+    if any(item.get("inferred") for item in matches):
+        return None
+    return matches[0]
 
 
 _DEFAULT_SCHEME_PORTS: dict[str, int] = {
@@ -1613,26 +1728,27 @@ def _overrides(
             # adapter; one malformed/specialized declaration must not abort environment creation.
             continue
         expected_target = declared.get(default_port)
-        match = next(
-            (
-                item
-                for item in endpoints
-                if item["host_port"] == default_port
-                or item["configured_host_port"] == default_port
-                or item["container_port"] == default_port
-                or (
-                    expected_target is not None
-                    and item["container_port"] == expected_target
-                )
-            ),
-            None,
-        )
+        match = _match_url_endpoint(endpoints, parsed, default_port, expected_target)
         if match is None:
             continue
         answers[variable] = _replace_endpoint(
             default, _published_host(), int(match["host_port"])
         )
+    inferred_name_counts: dict[str, int] = {}
     for endpoint in endpoints:
+        if not endpoint.get("inferred"):
+            continue
+        kind = str(endpoint["kind"]).upper().replace("-", "_")
+        for candidate in set(endpoint["configuration_names"]) | {
+            f"{kind}_HOST",
+            f"{kind}_PORT",
+        }:
+            inferred_name_counts[candidate] = inferred_name_counts.get(candidate, 0) + 1
+    ordered_endpoints = [
+        *[ep for ep in endpoints if not ep.get("inferred")],
+        *[ep for ep in endpoints if ep.get("inferred")],
+    ]
+    for endpoint in ordered_endpoints:
         kind = str(endpoint["kind"]).upper().replace("-", "_")
         candidates = set(endpoint["configuration_names"]) | {
             f"{kind}_HOST",
@@ -1640,6 +1756,8 @@ def _overrides(
         }
         for variable in sorted(names & candidates):
             if variable in answers:
+                continue
+            if endpoint.get("inferred") and inferred_name_counts.get(variable, 0) > 1:
                 continue
             if variable.endswith("_HOST"):
                 value = _published_host()
@@ -1661,12 +1779,45 @@ def _overrides(
     return answers
 
 
+def _runtime_declared_env(
+    environment: ProvisionedEnvironment, config: dict[str, Any]
+) -> dict[str, str]:
+    """Non-empty env vars already supplied to the run or declared on runtime services.
+
+    ``docker compose config`` folds ``env_file`` entries into each service's rendered
+    ``environment``, so reading raw ``env_file`` paths from disk is unnecessary.
+    """
+    declared: dict[str, str] = {
+        key: val for key, val in _runtime_values(environment).items() if val.strip()
+    }
+    services = config.get("services")
+    if not isinstance(services, dict):
+        return declared
+    for service_name in environment.runtime_services:
+        service = services.get(service_name)
+        if not isinstance(service, dict):
+            continue
+        raw_env = service.get("environment")
+        if isinstance(raw_env, dict):
+            for key, val in raw_env.items():
+                if val is not None and str(val).strip():
+                    declared[str(key)] = str(val)
+        elif isinstance(raw_env, list):
+            for entry in raw_env:
+                if isinstance(entry, str) and "=" in entry:
+                    key, val = entry.split("=", 1)
+                    if val.strip():
+                        declared[key] = val
+    return declared
+
+
 def _internal_overrides(
     environment: ProvisionedEnvironment, config: dict[str, Any]
 ) -> dict[str, str]:
     """The same inferred endpoints, addressed from another Compose container."""
     endpoints = environment.service_endpoints or _service_endpoints(environment, config)
     declared = _declared_port_targets(Path(environment.compose_file))
+    runtime_env = _runtime_declared_env(environment, config)
     answers: dict[str, str] = {}
     for variable, default in _url_settings(Path(environment.source)):
         parsed = urlsplit(default)
@@ -1677,27 +1828,22 @@ def _internal_overrides(
         except ValueError:
             continue
         expected_target = declared.get(default_port)
-        match = next(
-            (
-                item
-                for item in endpoints
-                if item["host_port"] == default_port
-                or item["configured_host_port"] == default_port
-                or item["container_port"] == default_port
-                or (
-                    expected_target is not None
-                    and item["container_port"] == expected_target
-                )
-            ),
-            None,
+        match = _match_url_endpoint(endpoints, parsed, default_port, expected_target)
+        if match is None:
+            continue
+        if match.get("inferred") and runtime_env.get(variable, "").strip():
+            continue
+        answers[variable] = _replace_endpoint(
+            default, str(match["service"]), int(match["container_port"])
         )
-        if match is not None:
-            answers[variable] = _replace_endpoint(
-                default, str(match["service"]), int(match["container_port"])
-            )
     external = _overrides(environment, config)
     by_name: dict[str, dict[str, Any]] = {}
     for endpoint in endpoints:
+        # Never overwrite Compose container env vars (e.g. DATABASE_URL with a specific
+        # store host or REDIS_URL carrying --requirepass credentials) from an
+        # auto-published loopback endpoint.
+        if endpoint.get("inferred"):
+            continue
         for name in endpoint["configuration_names"]:
             by_name[name] = endpoint
         kind = str(endpoint["kind"]).upper().replace("-", "_")
@@ -2685,7 +2831,9 @@ def provision(
             _validate_compose_security(
                 config, source=_source_roots(existing), project=existing.project
             )
-            existing.runtime_services = _runtime_services(config, contract)
+            existing.runtime_services = _runtime_services(
+                config, contract, auto_published_ports=existing.image_inferred_service_ports
+            )
             existing.services = _started_services(config, existing.runtime_services)
             existing.service_endpoints = _service_endpoints(existing, config)
             _wait_for_environment_endpoints(existing)
@@ -2741,7 +2889,9 @@ def provision(
         _validate_compose_security(
             config, source=_source_roots(environment), project=environment.project
         )
-    environment.runtime_services = _runtime_services(config, contract)
+    environment.runtime_services = _runtime_services(
+        config, contract, auto_published_ports=environment.image_inferred_service_ports
+    )
     environment.services = _started_services(config, environment.runtime_services)
     if not environment.services and len(environment.runtime_services) != 1:
         raise ProvisionError(
@@ -2782,13 +2932,21 @@ def provision(
             # Reusing the same published port cannot recover a Docker/host forwarding failure.
             # Re-render both interpolated and fixed port mappings before the second boot.
             config = _refresh_compose_ports(destination, environment)
-            environment.runtime_services = _runtime_services(config, contract)
+            environment.runtime_services = _runtime_services(
+                config,
+                contract,
+                auto_published_ports=environment.image_inferred_service_ports,
+            )
             environment.services = _started_services(
                 config, environment.runtime_services
             )
             _start_managed_services(environment, environment.services, build=False)
             config = _config(environment)
-            environment.runtime_services = _runtime_services(config, contract)
+            environment.runtime_services = _runtime_services(
+                config,
+                contract,
+                auto_published_ports=environment.image_inferred_service_ports,
+            )
             environment.services = _started_services(
                 config, environment.runtime_services
             )
@@ -2869,7 +3027,9 @@ def reset(destination: str | Path) -> ProvisionedEnvironment:
     recorded_runtime = [
         name for name in environment.runtime_services if name in config["services"]
     ]
-    environment.runtime_services = recorded_runtime or _runtime_services(config)
+    environment.runtime_services = recorded_runtime or _runtime_services(
+        config, auto_published_ports=environment.image_inferred_service_ports
+    )
     environment.services = _started_services(config, environment.runtime_services)
     environment.service_endpoints = _service_endpoints(environment, config)
     _wait_for_environment_endpoints(environment)
