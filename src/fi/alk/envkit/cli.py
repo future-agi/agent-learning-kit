@@ -31,7 +31,7 @@ from fi.alk.harness.releases import (
 )
 from fi.alk.harness.world import handler_host
 
-from . import hub
+from . import fork, hub
 from .certify import (
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
@@ -846,6 +846,22 @@ def _cmd_doctor(parsed: argparse.Namespace) -> int:
     return 0
 
 
+def _is_fork_package_dir(target_path: Path) -> bool:
+    if not target_path.is_dir():
+        return False
+    manifest_file = target_path / MANIFEST_FILENAME
+    if manifest_file.is_symlink() or not manifest_file.is_file():
+        return False
+    try:
+        manifest = load_manifest(manifest_file)
+    except (ManifestError, ValidationError, OSError):
+        return False
+    return manifest.base is not None and manifest.kind in (
+        PackageKind.PYTHON_WHEEL,
+        PackageKind.RELEASE_PAIR,
+    )
+
+
 def _cmd_test(parsed: argparse.Namespace) -> int:
     target_path = Path(parsed.dir).expanduser()
     if not target_path.exists():
@@ -855,11 +871,18 @@ def _cmd_test(parsed: argparse.Namespace) -> int:
         )
     hub.verify_execution_trust(target_path, trust=getattr(parsed, "trust", None))
 
-    result = test_package(
-        target_path,
-        task_id=parsed.task,
-        base=parsed.base,
-    )
+    if parsed.base is not None and _is_fork_package_dir(target_path):
+        result = fork.test_fork(
+            target_path,
+            base=Path(parsed.base).expanduser(),
+            task_id=parsed.task,
+        )
+    else:
+        result = test_package(
+            target_path,
+            task_id=parsed.task,
+            base=parsed.base,
+        )
     print(json.dumps(result.certificate, indent=2, sort_keys=True))
 
     if result.exit_code != EXIT_CERTIFIED:
@@ -978,6 +1001,25 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
         if parsed.out is not None
         else default_certify_output_dir(target_path, base_path=base_path)
     )
+
+    if base_path is not None and _is_fork_package_dir(target_path):
+        try:
+            sealed = fork.seal_fork(
+                target_path,
+                base=base_path,
+                output_dir=output_dir,
+            )
+        except fork.ForkError as exc:
+            if exc.payload is not None:
+                print(json.dumps(exc.payload, indent=2, sort_keys=True))
+            raise
+        print(json.dumps(sealed.certificate, indent=2, sort_keys=True))
+        print(
+            f"alk env certify: certified ({sealed.sample.checked}/{sealed.sample.total} tasks). "
+            f"Outputs written to {sealed.output_dir}.",
+            file=sys.stderr,
+        )
+        return EXIT_CERTIFIED
 
     result = certify_package(
         target_path,
@@ -1263,6 +1305,7 @@ def _build_env_parser() -> _EnvArgumentParser:
     )
 
     hub.register_cli_subcommands(sub, _add_local_only)
+    fork.register_cli_subcommands(sub, _add_local_only)
 
     return parser
 
@@ -1285,7 +1328,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_error(
             "alk env",
             "no subcommand specified.",
-            "run 'alk env --help' to see available commands (init, doctor, test, certify, serve, list, push).",
+            "run 'alk env --help' to see available commands (init, doctor, test, certify, serve, list, push, pull, fork).",
         )
         return EXIT_BAD_INPUT
 
@@ -1301,9 +1344,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         hub_exit = hub.dispatch_cli_subcommand(parsed.subcommand, parsed)
         if hub_exit is not None:
             return hub_exit
+        fork_exit = fork.dispatch_cli_subcommand(parsed.subcommand, parsed)
+        if fork_exit is not None:
+            return fork_exit
         subcommand = EnvCommand(parsed.subcommand)
         return handlers[subcommand](parsed)
-    except (EnvCliError, hub.HubError) as exc:
+    except (EnvCliError, hub.HubError, fork.ForkError) as exc:
         _emit_error(f"alk env {parsed.subcommand}", exc.what, exc.next_step)
         return exc.exit_code
     except (IsolationError, handler_host.HandlerHostError) as exc:

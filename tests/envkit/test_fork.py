@@ -1,0 +1,2778 @@
+"""Tests for `alk env fork`, `[base]` override materialization, and fork sealing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fi.alk import release_registry
+from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
+from fi.alk.cli import main as cli_main
+from fi.alk.envkit.certify import (
+    CERTIFICATE_FILENAME,
+    ENVIRONMENT_RELEASE_ARCHIVE,
+    EXIT_BAD_INPUT,
+    EXIT_CERTIFIED,
+    EXIT_REJECTED,
+    PREVIEW_FILENAME,
+    PUBLIC_SUITE_RELEASE_ARCHIVE,
+    SUITE_RELEASE_ARCHIVE,
+    certify_package,
+)
+from fi.alk.envkit.files import select
+from fi.alk.envkit.fork import (
+    ForkError,
+    ForkLineageMode,
+    apply_fork_overrides,
+    fork_package,
+    materialize_fork,
+    seal_fork,
+)
+from fi.alk.envkit.hub import PullSource
+from fi.alk.envkit.licenses import LicenseViolationError
+from fi.alk.envkit.manifest import (
+    DataLicenseEntry,
+    ForkOverride,
+    PackageKind,
+    load_manifest,
+)
+from fi.alk.envkit.package import pack, verify_lock
+from fi.alk.envkit.views import public_suite
+from fi.alk.harness.releases import (
+    ENVIRONMENT_MANIFEST,
+    POLICY,
+    SCENARIOS,
+    SPLITS,
+    SUB_GOALS,
+    SUITE_MANIFEST,
+    TOOLS,
+    WORLD,
+    WORLD_IMPLEMENTATION,
+    _benchmark_release_digest,
+    load_environment_release,
+    load_suite_release,
+    load_tools,
+    seal_environment_release,
+    seal_suite_release,
+    world_tool_specs,
+)
+from fi.alk.harness.suite_splits import dump_splits
+from fi.alk.harness.world.runtime import GeneratedWorld
+from fi.alk.harness.world.snapshot import save as save_world
+
+_PARCEL_WORLD_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Task, World, tool
+
+
+class ParcelDesk(World):
+    def reset(self, task: Task, seed: int) -> None:
+        self.parcels = {one["id"]: dict(one) for one in task.data["parcels"]}
+        self.flags: dict[str, str] = {}
+
+    @tool
+    def find_parcel(self, parcel_id: str) -> dict:
+        \"\"\"Look up one parcel by id.\"\"\"
+        return self.parcels.get(parcel_id) or {"error": "no such parcel"}
+
+    @tool(writes=True)
+    def reroute(self, parcel_id: str, address: str) -> dict:
+        \"\"\"Send a parcel to another address. Delivered parcels cannot move.\"\"\"
+        parcel = self.parcels.get(parcel_id)
+        if parcel is None or parcel["status"] == "delivered":
+            return {"error": "cannot reroute"}
+        parcel["address"] = address
+        return parcel
+
+    def state(self) -> dict:
+        return {"parcels": self.parcels, "flags": self.flags}
+"""
+
+_ALT_WORLD_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Task, World, tool
+
+
+class VaultWorld(World):
+    def reset(self, task: Task, seed: int) -> None:
+        self.vault = dict(task.data["vault"])
+
+    @tool(writes=True)
+    def set_code(self, slot: str, code: str) -> dict:
+        \"\"\"Update a vault slot code.\"\"\"
+        self.vault[slot] = code
+        return {"slot": slot, "code": code}
+
+    def state(self) -> dict:
+        return {"vault": self.vault}
+"""
+
+_PARCEL_BASE_TASKS_SOURCE = """\
+from __future__ import annotations
+
+import random
+
+from fi.alk.extensions import Task, TaskSource
+
+
+class Tasks(TaskSource):
+    def splits(self) -> dict[str, int]:
+        return {"train": 2, "test": 1}
+
+    def task(self, split: str, index: int) -> Task:
+        rng = random.Random(f"{split}:{index}")
+        parcels = [
+            {
+                "id": f"P{number}",
+                "status": "moving",
+                "address": f"{rng.randint(1, 99)} Oak Road",
+            }
+            for number in range(3)
+        ]
+        target = parcels[0]["id"]
+        offset = 100 if split == "train" else 500
+        address = f"{offset + index} Elm Street"
+        expected = {
+            one["id"]: ({**one, "address": address} if one["id"] == target else one)
+            for one in parcels
+        }
+        return Task(
+            id=f"{split}-{index:03d}",
+            split=split,
+            prompt=f"Please send parcel {target} to {address}.",
+            data={"parcels": parcels},
+            private={
+                "expected": expected,
+                "id": target,
+                "address": address,
+                "secret_marker": f"HELD-FORK-SECRET-{split.upper()}-{index:04d}",
+            },
+        )
+"""
+
+_PARCEL_BASE_VERIFY_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Evidence, EvidenceVerifier, FinishedRun, Reference, Task
+
+
+class Held(EvidenceVerifier):
+    def verify(self, run: FinishedRun) -> Evidence:
+        want = run.task.private["expected"]
+        return Evidence(passed=run.state["parcels"] == want, world_state=run.state)
+
+
+class Solve(Reference):
+    def solve(self, task: Task, call) -> None:
+        call("reroute", parcel_id=task.private["id"], address=task.private["address"])
+"""
+
+_FORK_TASKS_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Task, TaskSource
+
+
+class ForkTasks(TaskSource):
+    def splits(self) -> dict[str, int]:
+        return {"train": 2, "test": 0}
+
+    def task(self, split: str, index: int) -> Task:
+        parcels = [
+            {"id": "P0", "status": "moving", "address": f"{10 + index} Pine Avenue"},
+            {"id": "P1", "status": "moving", "address": f"{20 + index} Maple Way"},
+        ]
+        address = f"{300 + index} Cedar Court"
+        expected = {
+            one["id"]: ({**one, "address": address} if one["id"] == "P0" else one)
+            for one in parcels
+        }
+        return Task(
+            id=f"fork-train-{index:03d}",
+            split=split,
+            prompt=f"Redirect parcel P0 to {address}.",
+            data={"parcels": parcels},
+            private={"expected": expected, "id": "P0", "address": address},
+        )
+"""
+
+_FORK_EVENTS_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Event, EventSource, Task
+
+
+class ForkEvents(EventSource):
+    def events(self, task: Task, seed: int) -> list[Event]:
+        return [Event(after_call=1, text="Dispatch confirmed address update.")]
+"""
+
+_FORK_PERSONA_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Persona
+
+
+class ForkPersona(Persona):
+    def opening(self) -> str:
+        return "Hello, I need help updating a parcel address."
+
+    def reply(self, agent_text: str) -> str:
+        return "Thanks for checking."
+"""
+
+_FORK_TOOL_PACK_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import ToolPack, tool
+
+
+class ExtraParcelTools(ToolPack):
+    @tool(writes=True)
+    def flag_parcel(self, parcel_id: str, label: str) -> dict:
+        \"\"\"Attach a routing flag to a parcel.\"\"\"
+        self.world.flags[parcel_id] = label
+        return {"parcel_id": parcel_id, "label": label}
+"""
+
+_FORK_TOOL_PACK_VERIFY_SOURCE = """\
+from __future__ import annotations
+
+from fi.alk.extensions import Evidence, EvidenceVerifier, FinishedRun, Reference, Task
+
+
+class FlagVerifier(EvidenceVerifier):
+    def verify(self, run: FinishedRun) -> Evidence:
+        ok_parcels = run.state["parcels"] == run.task.private["expected"]
+        ok_flag = run.state["flags"].get(run.task.private["id"]) == "priority"
+        return Evidence(passed=ok_parcels and ok_flag, world_state=run.state)
+
+
+class FlagSolver(Reference):
+    def solve(self, task: Task, call) -> None:
+        call("reroute", parcel_id=task.private["id"], address=task.private["address"])
+        call("flag_parcel", parcel_id=task.private["id"], label="priority")
+"""
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setenv("ALK_ENV_TRUST_LEDGER", str(tmp_path / "trust_ledger.json"))
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    monkeypatch.delenv("ALK_TELEMETRY", raising=False)
+    monkeypatch.delenv("ALK_EXECUTION", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    monkeypatch.delenv("FI_BASE_URL", raising=False)
+    monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
+    monkeypatch.setenv("FI_API_KEY", "fork-api-key-12345678")
+    monkeypatch.setenv("FI_SECRET_KEY", "fork-secret-key-87654321")
+
+
+def _write(root: Path, rel: str, text: str) -> Path:
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+def _sha256_prefixed(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _assert_actionable_error(stderr: str) -> None:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    assert len(lines) >= 2, f"Expected actionable error with Next step, got: {stderr!r}"
+    assert any(line.startswith("Next:") for line in lines), f"Missing 'Next:' in {stderr!r}"
+
+
+def _make_check_file(check_source: str) -> str:
+    from fi.alk.harness.catalogue import SubGoal
+    from fi.alk.harness.folder import check_file
+
+    return check_file(
+        SubGoal(name="placeholder", what="placeholder", check=check_source)
+    )
+
+
+def _tree_contains_text(root: Path, needle: str) -> bool:
+    for file_path in sorted(root.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if needle in file_path.read_text(encoding="utf-8", errors="ignore"):
+            return True
+    return False
+
+
+def _build_python_base(
+    root: Path,
+    *,
+    name: str = "@acme/parcel-desk",
+    version: str = "1.0.0",
+    pkg_module: str = "parcel_desk",
+    package_license: str = "Apache-2.0",
+    data_section: str = "",
+    notice_text: str = "Copyright Acme Corp\n",
+    init_source: str = "",
+) -> Path:
+    manifest_text = f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "{name}"
+version = "{version}"
+kind = "python_wheel"
+title = "Parcel desk"
+summary = "Reroute parcels without breaking delivery rules."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+withheld = ["src/{pkg_module}/held/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "{package_license}"
+holder = "Acme Corp"
+source_url = "https://acme.example/parcel-desk"
+notice = "NOTICE"
+{data_section}
+[entrypoints]
+world = "{pkg_module}.world:ParcelDesk"
+tasks = "{pkg_module}.held.tasks:Tasks"
+verifier = "{pkg_module}.held.verify:Held"
+reference = "{pkg_module}.held.verify:Solve"
+
+[splits]
+train = 2
+test = 1
+
+[limits]
+max_turns = 10
+call_timeout_seconds = 10
+memory_mb = 512
+"""
+    _write(root, "alk-env.toml", manifest_text)
+    _write(root, "NOTICE", notice_text)
+    _write(root, f"src/{pkg_module}/__init__.py", init_source)
+    _write(root, f"src/{pkg_module}/world.py", _PARCEL_WORLD_SOURCE)
+    _write(root, f"src/{pkg_module}/held/__init__.py", "")
+    _write(root, f"src/{pkg_module}/held/tasks.py", _PARCEL_BASE_TASKS_SOURCE)
+    _write(root, f"src/{pkg_module}/held/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+    return root
+
+
+def _write_ticket_scenario(
+    suite_dir: Path,
+    *,
+    folder_name: str,
+    scenario_key: str,
+    ticket_id: str,
+    note: str,
+    goal_name: str,
+    check_source: str,
+    extra_solution_calls: list[dict[str, Any]] | None = None,
+    persona_name: str = "Alex Rivera",
+) -> None:
+    folder = suite_dir / SCENARIOS / folder_name
+    (folder / "checks").mkdir(parents=True, exist_ok=True)
+    solution = [
+        {
+            "tool": "update_ticket",
+            "arguments": {"ticket_id": ticket_id, "note": note},
+            "environment_arguments": {},
+        },
+        *(extra_solution_calls or []),
+    ]
+    body = {
+        "name": folder_name,
+        "scenario_key": scenario_key,
+        "scenario_id": "",
+        "use_case": "tickets",
+        "branch": f"Update {ticket_id}",
+        "tests": f"Checks {ticket_id}",
+        "instruction": f"Update ticket {ticket_id}.",
+        "keywords": ["tickets"],
+        "persona": {
+            "name": persona_name,
+            "initial_message": f"Please update ticket {ticket_id}.",
+            "languages": ["English"],
+        },
+        "variables": {},
+        "fixture": {"origin": "seed"},
+        "solution": solution,
+        "alternatives": [],
+        "coverage": {},
+        "sub_goals": [goal_name],
+        "max_turns": 5,
+    }
+    (folder / "scenario.json").write_text(json.dumps(body, indent=2), encoding="utf-8")
+    (folder / "setup.py").write_text('def setup(world):\n    """No-op."""\n', encoding="utf-8")
+    (folder / "ready.py").write_text('def ready(world):\n    """Ready."""\n', encoding="utf-8")
+    (folder / "checks" / f"{goal_name}.py").write_text(
+        _make_check_file(check_source), encoding="utf-8"
+    )
+
+
+def _sub_goal_entry(name: str, what: str, check_source: str, ref: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "what": what,
+        "check": check_source,
+        "judged": "",
+        "output": "pass_fail",
+        "overlay": "",
+        "reference": ref,
+        "observed": "tickets",
+        "verifier": "code",
+        "comparison": "exact",
+        "scope": "final state",
+        "applicability": "always",
+    }
+
+
+def _build_presealed_release_pair_base(
+    root: Path,
+    *,
+    name: str = "@acme/ticket-desk",
+    version: str = "1.0.0",
+    package_license: str = "Apache-2.0",
+    data_section: str = "",
+    notice_text: str = "Copyright Acme Tickets\n",
+) -> tuple[Path, str]:
+    env_dir = root / "environment"
+    suite_dir = root / "suite"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    suite_dir.mkdir(parents=True, exist_ok=True)
+
+    tools = [
+        {
+            "name": "update_ticket",
+            "description": "Update a ticket note and status.",
+            "parameters": {
+                "type": "object",
+                "required": ["ticket_id", "note"],
+                "properties": {
+                    "ticket_id": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+            },
+            "mutates_state": True,
+        }
+    ]
+    policy = {
+        "rules": [
+            {
+                "id": "agent_updates_ticket",
+                "text": "Agent updates the requested ticket.",
+                "class": "agent_policy",
+            }
+        ]
+    }
+    (env_dir / TOOLS).write_text(json.dumps(tools, indent=2), encoding="utf-8")
+    (env_dir / POLICY).write_text(json.dumps(policy, indent=2), encoding="utf-8")
+
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "ticket_desk"
+    world.store.apply(
+        """
+        CREATE TABLE tickets (
+            ticket_id TEXT PRIMARY KEY,
+            note TEXT NOT NULL
+        );
+        INSERT INTO tickets (ticket_id, note) VALUES ('T-100', 'open');
+        INSERT INTO tickets (ticket_id, note) VALUES ('T-200', 'open');
+        INSERT INTO tickets (ticket_id, note) VALUES ('T-300', 'open');
+        """
+    )
+    world.handlers = {
+        "update_ticket": (
+            "def handle(arguments, db):\n"
+            "    tid = arguments['ticket_id']\n"
+            "    note = arguments['note']\n"
+            "    db.execute('UPDATE tickets SET note = ? WHERE ticket_id = ?', (note, tid))\n"
+            "    return {'ticket_id': tid, 'note': note}\n"
+        )
+    }
+    world.tools = world_tool_specs(env_dir)
+    save_world(
+        world,
+        env_dir / WORLD,
+        notes="Ticket desk world.",
+        sequences=[],
+        world_checks={},
+        implementation=WORLD_IMPLEMENTATION,
+    )
+    world.close()
+    env_release = seal_environment_release(env_dir, name="ticket_desk")
+
+    (suite_dir / "simulator_prompt.md").write_text(
+        "You are a customer contacting support about a ticket.\n\n"
+        "Your profile:\n{{ persona }}\n\nYour circumstance:\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+
+    train_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-100') == 'resolved-train' else 'T-100 not updated'\n"
+    )
+    test_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-200') == 'SECRET-HELD-OUT-ANSWER-999111' else 'T-200 not updated'\n"
+    )
+
+    _write_ticket_scenario(
+        suite_dir,
+        folder_name="train_ticket",
+        scenario_key="train-ticket",
+        ticket_id="T-100",
+        note="resolved-train",
+        goal_name="train_goal",
+        check_source=train_check,
+    )
+    _write_ticket_scenario(
+        suite_dir,
+        folder_name="test_ticket",
+        scenario_key="test-ticket",
+        ticket_id="T-200",
+        note="SECRET-HELD-OUT-ANSWER-999111",
+        goal_name="test_goal",
+        check_source=test_check,
+    )
+    (suite_dir / SUB_GOALS).write_text(
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("train_goal", "Ticket T-100 resolved.", train_check, "T-100"),
+                    _sub_goal_entry("test_goal", "Ticket T-200 resolved.", test_check, "T-200"),
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (suite_dir / SPLITS).write_bytes(
+        dump_splits({"train-ticket": "train", "test-ticket": "test"})
+    )
+    seal_suite_release(
+        suite_dir,
+        name="ticket_desk_base",
+        environment_root=env_dir,
+        policy_profile={},
+    )
+
+    manifest_text = f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "{name}"
+version = "{version}"
+kind = "release_pair"
+title = "Ticket desk"
+summary = "Resolve support tickets in a live SQLite world."
+domain = "customer_support"
+modalities = ["text", "tool"]
+withheld = ["suite/scenarios/test_ticket/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "{package_license}"
+holder = "Acme Corp"
+source_url = "https://acme.example/ticket-desk"
+notice = "NOTICE"
+{data_section}
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+
+[limits]
+max_turns = 10
+call_timeout_seconds = 10
+memory_mb = 512
+"""
+    _write(root, "alk-env.toml", manifest_text)
+    _write(root, "NOTICE", notice_text)
+    return root, env_release.digest
+
+
+def _build_designed_release_pair_base(root: Path) -> Path:
+    _write(
+        root,
+        "environment.json",
+        json.dumps(
+            {
+                "schema_version": "futureagi.designed-environment.v1",
+                "name": "ledger_desk",
+                "notes": "Designed ledger world.",
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        root,
+        "tools.json",
+        json.dumps(
+            [
+                {
+                    "name": "post_entry",
+                    "description": "Post an accounting entry.",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["entry_id", "status"],
+                        "properties": {
+                            "entry_id": {"type": "string"},
+                            "status": {"type": "string"},
+                        },
+                    },
+                    "mutates_state": True,
+                }
+            ],
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        root,
+        "policy.json",
+        json.dumps(
+            {
+                "rules": [
+                    {
+                        "id": "ledger_update",
+                        "text": "Agent updates ledger entries accurately.",
+                        "class": "agent_policy",
+                    }
+                ]
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        root,
+        "world.sql",
+        """\
+CREATE TABLE entries (
+    entry_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL
+);
+INSERT INTO entries (entry_id, status) VALUES ('E-1', 'pending');
+INSERT INTO entries (entry_id, status) VALUES ('E-2', 'pending');
+INSERT INTO entries (entry_id, status) VALUES ('E-3', 'pending');
+""",
+    )
+    _write(
+        root,
+        "handlers/post_entry.py",
+        """\
+def handle(arguments, db):
+    entry_id = arguments["entry_id"]
+    status = arguments["status"]
+    db.execute("UPDATE entries SET status = ? WHERE entry_id = ?", (status, entry_id))
+    return {"entry_id": entry_id, "status": status}
+""",
+    )
+
+    suite_dir = root / "suite"
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    _write(
+        suite_dir,
+        "simulator_prompt.md",
+        "You are an accounting operations customer contacting support about a ledger entry.\n\n"
+        "Your profile:\n{{ persona }}\n\nYour circumstance:\n{{ instruction }}\n",
+    )
+    _write(suite_dir, "policy_profile.json", "{}\n")
+
+    train_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['entry_id']: row['status'] for row in world.state().get('entries', [])}\n"
+        "    return None if rows.get('E-1') == 'posted' else 'E-1 not posted'\n"
+    )
+    test_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['entry_id']: row['status'] for row in world.state().get('entries', [])}\n"
+        "    return None if rows.get('E-2') == 'DESIGNED-HELD-SECRET-777' else 'E-2 not posted'\n"
+    )
+
+    for folder_name, key, entry_id, status, goal, check_src in (
+        ("train_entry", "train-entry", "E-1", "posted", "goal_train", train_check),
+        ("test_entry", "test-entry", "E-2", "DESIGNED-HELD-SECRET-777", "goal_test", test_check),
+    ):
+        folder = suite_dir / SCENARIOS / folder_name
+        (folder / "checks").mkdir(parents=True, exist_ok=True)
+        body = {
+            "name": folder_name,
+            "scenario_key": key,
+            "scenario_id": "",
+            "use_case": "ledger",
+            "branch": f"Post {entry_id}",
+            "tests": f"Checks {entry_id}",
+            "instruction": f"Post entry {entry_id}.",
+            "keywords": ["ledger"],
+            "persona": {
+                "name": "Sam Lee",
+                "initial_message": f"Please post {entry_id}.",
+                "languages": ["English"],
+            },
+            "variables": {},
+            "fixture": {"origin": "seed"},
+            "solution": [
+                {
+                    "tool": "post_entry",
+                    "arguments": {"entry_id": entry_id, "status": status},
+                    "environment_arguments": {},
+                }
+            ],
+            "alternatives": [],
+            "coverage": {},
+            "sub_goals": [goal],
+            "max_turns": 5,
+        }
+        (folder / "scenario.json").write_text(json.dumps(body, indent=2), encoding="utf-8")
+        (folder / "setup.py").write_text('def setup(world):\n    """No-op."""\n', encoding="utf-8")
+        (folder / "ready.py").write_text('def ready(world):\n    """Ready."""\n', encoding="utf-8")
+        (folder / "checks" / f"{goal}.py").write_text(
+            _make_check_file(check_src), encoding="utf-8"
+        )
+
+    _write(
+        suite_dir,
+        SUB_GOALS,
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("goal_train", "E-1 posted", train_check, "E-1"),
+                    _sub_goal_entry("goal_test", "E-2 posted", test_check, "E-2"),
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    (suite_dir / SPLITS).write_bytes(dump_splits({"train-entry": "train", "test-entry": "test"}))
+
+    _write(
+        root,
+        "alk-env.toml",
+        """\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@acme/ledger-desk"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ledger desk"
+summary = "Post ledger entries safely."
+domain = "finance"
+modalities = ["text", "tool"]
+withheld = ["suite/scenarios/test_entry/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+
+[limits]
+max_turns = 10
+call_timeout_seconds = 10
+memory_mb = 512
+""",
+    )
+    _write(root, "NOTICE", "Copyright Acme Ledger\n")
+    return root
+
+
+class _FakePullHubServer:
+    """Local ThreadingHTTPServer simulating the Hub pull endpoint and signed downloads."""
+
+    def __init__(
+        self,
+        *,
+        pull_status: int = 200,
+        pull_body_factory: Any = None,
+        downloads: dict[str, tuple[int, bytes, str]] | None = None,
+    ) -> None:
+        self.pull_status = pull_status
+        self.pull_body_factory = pull_body_factory
+        self.downloads: dict[str, tuple[int, bytes, str]] = dict(downloads or {})
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> _FakePullHubServer:
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                del format, args
+
+            def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_POST(self) -> None:  # noqa: N802
+                content_length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(content_length)
+                try:
+                    parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except ValueError:
+                    parsed_body = {}
+                with parent._lock:
+                    parent.requests.append(
+                        {"method": "POST", "path": self.path, "json": parsed_body}
+                    )
+                if callable(parent.pull_body_factory):
+                    status_code, payload = parent.pull_body_factory(
+                        parent.base_url, self.path, parsed_body
+                    )
+                else:
+                    status_code, payload = parent.pull_status, dict(parent.pull_body_factory or {})
+                self._send_json(status_code, payload)
+
+            def do_GET(self) -> None:  # noqa: N802
+                path_only = self.path.split("?", 1)[0]
+                with parent._lock:
+                    parent.requests.append({"method": "GET", "path": self.path})
+                entry = parent.downloads.get(path_only)
+                if entry is None:
+                    self._send_json(404, {"detail": "Signed object not found."})
+                    return
+                status_code, payload, content_type = entry
+                self.send_response(status_code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+
+def _package_pull_server(packed_archive: Path, packed_digest: str, handle: str, name: str, version: str) -> _FakePullHubServer:
+    archive_bytes = packed_archive.read_bytes()
+    archive_sha = _sha256_prefixed(archive_bytes)
+
+    def _factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": handle,
+                "name": name,
+                "version": version,
+                "package_digest": packed_digest,
+                "archive_sha256": archive_sha,
+                "downloads": {
+                    "package": {
+                        "url": f"{base_url}/signed/package.tar.gz",
+                        "sha256": archive_sha,
+                    }
+                },
+            },
+        )
+
+    return _FakePullHubServer(
+        pull_body_factory=_factory,
+        downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. `alk env fork` via remote pull (python_wheel & release_pair) and --registry
+# ---------------------------------------------------------------------------
+
+
+def test_fork_remote_python_wheel_generates_base_manifest_strips_withheld_and_executes_no_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    side_effect_marker = tmp_path / "base_imported.marker"
+    data_section = """
+[[license.data]]
+spdx = "CC-BY-4.0"
+holder = "Data Corp"
+source_url = "https://data.example/parcels"
+attribution = "Parcel dataset by Data Corp (CC BY 4.0)"
+"""
+    base_dir = _build_python_base(
+        tmp_path / "base_pkg",
+        data_section=data_section,
+        notice_text="Copyright Acme Corp\n",
+        init_source=(
+            "from pathlib import Path\n"
+            f"Path({str(side_effect_marker)!r}).write_text('imported', encoding='utf-8')\n"
+        ),
+    )
+    packed = pack(base_dir, tmp_path / "packed")
+    fork_dir = tmp_path / "my_fork"
+
+    with _package_pull_server(
+        packed.archive_path, packed.package_digest, "acme", "parcel-desk", "1.0.0"
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        exit_code = cli_main(
+            [
+                "env",
+                "fork",
+                "@acme/parcel-desk@1.0.0",
+                str(fork_dir),
+                "--name",
+                "@org/parcel-fork",
+                "--version",
+                "1.2.0",
+                "--override",
+                "tasks",
+                "--notice",
+                "Modifications Copyright Org Inc",
+            ]
+        )
+
+    assert exit_code == EXIT_CERTIFIED
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["status"] == "forked"
+    assert payload["ref"] == "@org/parcel-fork@1.2.0"
+    assert payload["base_ref"] == "@acme/parcel-desk@1.0.0"
+    assert payload["base_digest"] == packed.package_digest
+    assert payload["overrides"] == ["tasks"]
+    assert payload["pull_source"] == PullSource.HUB.value
+
+    # Never executed any code from the pulled base.
+    assert not side_effect_marker.exists()
+
+    # Clean [base] manifest with test = 0 and union of data licences & NOTICE.
+    fork_manifest = load_manifest(fork_dir)
+    assert fork_manifest.name == "@org/parcel-fork"
+    assert fork_manifest.version == "1.2.0"
+    assert fork_manifest.base is not None
+    assert fork_manifest.base.ref == "@acme/parcel-desk@1.0.0"
+    assert fork_manifest.base.digest == packed.package_digest
+    assert fork_manifest.base.override == [ForkOverride.TASKS]
+    assert fork_manifest.splits.test == 0
+    assert fork_manifest.splits.validation is None
+    assert [entry.spdx for entry in fork_manifest.license.data] == ["CC-BY-4.0"]
+    assert fork_manifest.license.notice == "NOTICE"
+
+    notice_contents = (fork_dir / "NOTICE").read_text(encoding="utf-8")
+    assert "Copyright Acme Corp" in notice_contents
+    assert "Modifications Copyright Org Inc" in notice_contents
+
+    # Zero base withheld files or held-out secrets survive in the fork directory.
+    assert not (fork_dir / "src" / "parcel_desk" / "held").exists()
+    assert not _tree_contains_text(fork_dir, "HELD-FORK-SECRET")
+    assert (fork_dir / "src" / "parcel_desk" / "world.py").is_file()
+    select(fork_dir, fork_manifest)
+
+
+def test_fork_remote_release_pair_pull_strips_held_out_scenarios_and_sub_goals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_dir, base_env_digest = _build_presealed_release_pair_base(tmp_path / "rp_base")
+    pub_dir = tmp_path / "rp_public_suite"
+    pub_result = public_suite(base_dir / "environment", base_dir / "suite", pub_dir)
+
+    env_archive = tmp_path / "env.tar.gz"
+    pub_archive = tmp_path / "pub.tar.gz"
+    env_payload = {
+        path.relative_to(base_dir / "environment").as_posix(): path.read_bytes()
+        for path in sorted((base_dir / "environment").rglob("*"))
+        if path.is_file()
+    }
+    pub_payload = {
+        path.relative_to(pub_dir).as_posix(): path.read_bytes()
+        for path in sorted(pub_dir.rglob("*"))
+        if path.is_file()
+    }
+    env_sha = _write_reproducible_tar_gz(env_archive, env_payload)
+    pub_sha = _write_reproducible_tar_gz(pub_archive, pub_payload)
+
+    def _rp_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "acme",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "environment_digest": base_env_digest,
+                "public_suite_digest": pub_result.digest,
+                "downloads": {
+                    "environment": {
+                        "url": f"{base_url}/signed/environment.tar.gz",
+                        "sha256": env_sha,
+                        "digest": base_env_digest,
+                    },
+                    "public_suite": {
+                        "url": f"{base_url}/signed/public_suite.tar.gz",
+                        "sha256": pub_sha,
+                        "digest": pub_result.digest,
+                    },
+                },
+            },
+        )
+
+    fork_dir = tmp_path / "rp_fork"
+    with _FakePullHubServer(
+        pull_body_factory=_rp_factory,
+        downloads={
+            "/signed/environment.tar.gz": (200, env_archive.read_bytes(), "application/gzip"),
+            "/signed/public_suite.tar.gz": (200, pub_archive.read_bytes(), "application/gzip"),
+        },
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        result = fork_package(
+            "@acme/ticket-desk@1.0.0",
+            fork_dir,
+            overrides=[ForkOverride.TASKS],
+            name="@org/ticket-fork",
+            package_license="Apache-2.0",
+        )
+
+    assert result.kind is PackageKind.RELEASE_PAIR
+    assert result.base_environment_digest == base_env_digest
+    manifest = load_manifest(fork_dir)
+    assert manifest.kind is PackageKind.RELEASE_PAIR
+    assert manifest.base is not None
+    assert manifest.base.ref == "@acme/ticket-desk@1.0.0"
+    assert manifest.base.override == [ForkOverride.TASKS]
+    assert manifest.splits.test == 0
+    assert manifest.splits.train == 1
+    assert load_environment_release(fork_dir / "environment").digest == base_env_digest
+    assert not (fork_dir / "suite" / SCENARIOS / "test_ticket").exists()
+    assert not _tree_contains_text(fork_dir, "SECRET-HELD-OUT-ANSWER-999111")
+    assert not _tree_contains_text(fork_dir, "test_goal")
+    assert not _tree_contains_text(fork_dir, "test-ticket")
+
+    # Also test remote package download that shipped full release_pair archive: withheld test stripped.
+    packed_rp = pack(base_dir, tmp_path / "rp_packed")
+    fork_from_pkg = tmp_path / "rp_fork_from_pkg"
+    with _package_pull_server(
+        packed_rp.archive_path, packed_rp.package_digest, "acme", "ticket-desk", "1.0.0"
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        fork_package("@acme/ticket-desk@1.0.0", fork_from_pkg, overrides=[ForkOverride.TASKS])
+
+    manifest_pkg = load_manifest(fork_from_pkg)
+    assert manifest_pkg.splits.test == 0
+    assert manifest_pkg.base is not None
+    assert manifest_pkg.base.digest == packed_rp.package_digest
+    assert not (fork_from_pkg / "suite" / SCENARIOS / "test_ticket").exists()
+    assert not _tree_contains_text(fork_from_pkg, "SECRET-HELD-OUT-ANSWER-999111")
+    assert not _tree_contains_text(fork_from_pkg, "test_goal")
+
+
+def test_fork_registry_local_only_telemetry_off_and_404_flag_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base_dir = _build_python_base(tmp_path / "reg_base")
+    packed = pack(base_dir, tmp_path / "reg_packed")
+    registry_dir = tmp_path / "registry"
+    release_registry.publish_environment_release(
+        base_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry_dir,
+        visibility="public",
+        metadata={"package_digest": packed.package_digest},
+    )
+
+    # 1. --local-only refuses remote fork (before and after subcommand) with zero HTTP calls.
+    with _FakePullHubServer(pull_status=200, pull_body_factory={}) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        assert (
+            cli_main(["env", "--local-only", "fork", "@acme/parcel-desk@1.0.0", str(tmp_path / "f1")])
+            == EXIT_BAD_INPUT
+        )
+        _assert_actionable_error(capsys.readouterr().err)
+        assert (
+            cli_main(["env", "fork", "@acme/parcel-desk@1.0.0", str(tmp_path / "f2"), "--local-only"])
+            == EXIT_BAD_INPUT
+        )
+        _assert_actionable_error(capsys.readouterr().err)
+        assert server.requests == []
+
+    # 2. AGENT_LEARNING_TELEMETRY=off refuses remote fork with zero HTTP calls.
+    monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
+    with _FakePullHubServer(pull_status=200, pull_body_factory={}) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        assert (
+            cli_main(["env", "fork", "@acme/parcel-desk@1.0.0", str(tmp_path / "f3")])
+            == EXIT_BAD_INPUT
+        )
+        _assert_actionable_error(capsys.readouterr().err)
+        assert server.requests == []
+
+    # 3. --registry DIR works completely offline even under --local-only + AGENT_LEARNING_TELEMETRY=off!
+    reg_fork_dir = tmp_path / "reg_fork"
+    assert (
+        cli_main(
+            [
+                "env",
+                "fork",
+                "@acme/parcel-desk@1.0.0",
+                str(reg_fork_dir),
+                "--registry",
+                str(registry_dir),
+                "--local-only",
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    reg_out = json.loads(capsys.readouterr().out)
+    assert reg_out["pull_source"] == PullSource.REGISTRY.value
+    assert reg_out["base_digest"] == packed.package_digest
+    assert load_manifest(reg_fork_dir).splits.test == 0
+    assert not (reg_fork_dir / "src" / "parcel_desk" / "held").exists()
+
+    # 4. 404 flag-OFF refuses cleanly with "not enabled for this deployment".
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    flag_off_dir = tmp_path / "flag_off_fork"
+    with _FakePullHubServer(pull_status=404, pull_body_factory={"detail": "Not found."}) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        assert (
+            cli_main(["env", "fork", "@acme/parcel-desk@1.0.0", str(flag_off_dir)])
+            == EXIT_REJECTED
+        )
+        err = capsys.readouterr().err
+        assert "not enabled for this deployment" in err
+        _assert_actionable_error(err)
+    assert not flag_off_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# 2. Licence compatibility (share-alike refusal, union of data licences & NOTICE)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("share_alike_license", ["CC-BY-SA-4.0", "ODbL-1.0"])
+def test_fork_refuses_share_alike_under_mit_and_preserves_data_and_notice_union(
+    tmp_path: Path,
+    share_alike_license: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_section = """
+[[license.data]]
+spdx = "CC-BY-4.0"
+holder = "Base Data Org"
+source_url = "https://base.example/data"
+attribution = "Base Data Org, CC BY 4.0"
+"""
+    base_dir = _build_python_base(
+        tmp_path / f"sa_base_{share_alike_license}",
+        package_license=share_alike_license,
+        data_section=data_section,
+        notice_text="Base Attribution Notice\n",
+    )
+    packed = pack(base_dir, tmp_path / f"sa_packed_{share_alike_license}")
+    registry_dir = tmp_path / f"sa_reg_{share_alike_license}"
+    release_registry.publish_environment_release(
+        base_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=registry_dir,
+        visibility="public",
+        metadata={"package_digest": packed.package_digest},
+    )
+
+    # Forking a share-alike base under MIT is REFUSED via API (LicenseViolationError + license_fork_violation).
+    bad_dir = tmp_path / f"bad_mit_{share_alike_license}"
+    with pytest.raises(LicenseViolationError) as exc_info:
+        fork_package(
+            "@acme/parcel-desk@1.0.0",
+            bad_dir,
+            package_license="MIT",
+            registry_dir=registry_dir,
+        )
+    assert isinstance(exc_info.value, ForkError)
+    assert exc_info.value.code == "license_fork_violation"
+    assert not bad_dir.exists()
+
+    # Also refused via CLI with actionable error.
+    assert (
+        cli_main(
+            [
+                "env",
+                "fork",
+                "@acme/parcel-desk@1.0.0",
+                str(bad_dir),
+                "--license",
+                "MIT",
+                "--registry",
+                str(registry_dir),
+            ]
+        )
+        == EXIT_REJECTED
+    )
+    _assert_actionable_error(capsys.readouterr().err)
+    assert not bad_dir.exists()
+
+    # Keeping the share-alike licence succeeds and computes deduplicated union of data licences + notices.
+    good_dir = tmp_path / f"good_sa_{share_alike_license}"
+    duplicate_base_entry = DataLicenseEntry(
+        spdx="CC-BY-4.0",
+        holder="Base Data Org",
+        source_url="https://base.example/data",
+        attribution="Base Data Org, CC BY 4.0",
+    )
+    extra_fork_entry = DataLicenseEntry(
+        spdx="ODC-By-1.0",
+        holder="Fork Data Org",
+        source_url="https://fork.example/data",
+        attribution="Fork Data Org, ODC-By 1.0",
+    )
+    fork_result = fork_package(
+        "@acme/parcel-desk@1.0.0",
+        good_dir,
+        package_license=share_alike_license,
+        data_licenses=[duplicate_base_entry, extra_fork_entry],
+        notice_text="Base Attribution Notice\n\nFork Attribution Notice\n",
+        registry_dir=registry_dir,
+    )
+    manifest = load_manifest(good_dir)
+    assert manifest.license.package == share_alike_license
+    assert [entry.spdx for entry in manifest.license.data] == ["CC-BY-4.0", "ODC-By-1.0"]
+    assert fork_result.data_licenses == ("CC-BY-4.0", "ODC-By-1.0")
+    notice = (good_dir / "NOTICE").read_text(encoding="utf-8")
+    assert notice.count("Base Attribution Notice") == 1
+    assert "Fork Attribution Notice" in notice
+
+    # Sealing a hand-edited fork that launders share-alike -> MIT is also refused.
+    launder_dir = tmp_path / f"launder_{share_alike_license}"
+    _write(
+        launder_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/launder-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Laundered fork"
+summary = "Attempts to relicense share-alike under MIT."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "MIT"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "fork_pkg.tasks:ForkTasks"
+verifier = "fork_pkg.verify:Held"
+reference = "fork_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(launder_dir, "NOTICE", "Fork notice\n")
+    _write(launder_dir, "src/fork_pkg/__init__.py", "")
+    _write(launder_dir, "src/fork_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(launder_dir, "src/fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(LicenseViolationError) as seal_exc:
+        seal_fork(launder_dir, base=base_dir, output_dir=tmp_path / f"launder_out_{share_alike_license}")
+    assert isinstance(seal_exc.value, ForkError)
+    assert seal_exc.value.code == "license_fork_violation"
+
+
+def test_fork_sealing_refuses_proprietary_to_mit_downgrade_and_merges_data_and_notice(
+    tmp_path: Path,
+) -> None:
+    data_section = """
+[[license.data]]
+spdx = "CC-BY-4.0"
+holder = "Upstream Holder"
+source_url = "https://upstream.example/data"
+attribution = "Upstream Holder, CC BY 4.0"
+"""
+    base_dir = _build_python_base(
+        tmp_path / "prop_base",
+        package_license="LicenseRef-Proprietary",
+        data_section=data_section,
+        notice_text="Upstream Proprietary Notice\n",
+    )
+    packed = pack(base_dir, tmp_path / "prop_packed")
+
+    downgrade_fork = tmp_path / "downgrade_fork"
+    _write(
+        downgrade_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/downgrade-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Downgrade fork"
+summary = "Tries to downgrade proprietary hosting to MIT."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "MIT"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "fork_pkg.tasks:ForkTasks"
+verifier = "fork_pkg.verify:Held"
+reference = "fork_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(downgrade_fork, "NOTICE", "Fork Notice\n")
+    _write(downgrade_fork, "src/fork_pkg/__init__.py", "")
+    _write(downgrade_fork, "src/fork_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(downgrade_fork, "src/fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(LicenseViolationError) as exc_info:
+        apply_fork_overrides(downgrade_fork, base=base_dir, destination=tmp_path / "downgrade_mat")
+    assert exc_info.value.code == "license_fork_violation"  # type: ignore[attr-defined]
+
+    # Valid proprietary fork with its own data licence gets union of base + fork data licences & NOTICE.
+    valid_fork = tmp_path / "valid_prop_fork"
+    _write(
+        valid_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/valid-prop-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Valid proprietary fork"
+summary = "Adds internal data."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "LicenseRef-Proprietary"
+notice = "NOTICE"
+
+[[license.data]]
+spdx = "ODC-By-1.0"
+holder = "Internal Team"
+source_url = "https://internal.example/data"
+attribution = "Internal Team, ODC-By 1.0"
+
+[entrypoints]
+tasks = "fork_pkg.tasks:ForkTasks"
+verifier = "fork_pkg.verify:Held"
+reference = "fork_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(valid_fork, "NOTICE", "Fork Proprietary Notice\n")
+    _write(valid_fork, "src/fork_pkg/__init__.py", "")
+    _write(valid_fork, "src/fork_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(valid_fork, "src/fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    mat_dir = tmp_path / "valid_prop_mat"
+    materialized = materialize_fork(valid_fork, base=base_dir, destination=mat_dir)
+    assert [entry.spdx for entry in materialized.manifest.license.data] == [
+        "CC-BY-4.0",
+        "ODC-By-1.0",
+    ]
+    merged_notice = (mat_dir / "NOTICE").read_text(encoding="utf-8")
+    assert "Upstream Proprietary Notice" in merged_notice
+    assert "Fork Proprietary Notice" in merged_notice
+
+
+# ---------------------------------------------------------------------------
+# 3. Tasks-only (and events/persona) forks keep exact environment_digest
+# ---------------------------------------------------------------------------
+
+
+def test_python_wheel_tasks_events_persona_fork_keeps_exact_environment_digest(
+    tmp_path: Path,
+) -> None:
+    base_dir = _build_python_base(tmp_path / "pw_base")
+    base_cert = certify_package(base_dir, output_dir=tmp_path / "pw_base_cert")
+    assert base_cert.exit_code == EXIT_CERTIFIED
+    base_env_digest = base_cert.releases.environment
+    assert base_env_digest
+    packed_base = pack(base_dir, tmp_path / "pw_base_packed")
+
+    # Sparse tasks-only fork (no world entrypoint or base world files in fork_dir).
+    fork_dir = tmp_path / "pw_tasks_fork"
+    _write(
+        fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/parcel-tasks-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel tasks fork"
+summary = "New train tasks on the base parcel world."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "fork_pkg.tasks:ForkTasks"
+verifier = "fork_pkg.verify:Held"
+reference = "fork_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed_base.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(fork_dir, "NOTICE", "Fork tasks notice\n")
+    _write(fork_dir, "src/fork_pkg/__init__.py", "")
+    _write(fork_dir, "src/fork_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(fork_dir, "src/fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    fork_out = tmp_path / "pw_tasks_fork_out"
+    sealed = seal_fork(fork_dir, base=base_dir, output_dir=fork_out)
+    assert sealed.lineage_mode is ForkLineageMode.PRESERVED
+    assert sealed.environment_digest == base_env_digest
+    assert sealed.certificate["releases"]["environment"] == base_env_digest
+    env_manifest = json.loads((fork_out / "environment" / ENVIRONMENT_MANIFEST).read_text(encoding="utf-8"))
+    assert env_manifest["digest"] == base_env_digest
+    assert _benchmark_release_digest(env_manifest) == base_env_digest
+    suite_manifest = json.loads((fork_out / "suite" / SUITE_MANIFEST).read_text(encoding="utf-8"))
+    assert suite_manifest["environment"]["digest"] == base_env_digest
+    pub_manifest = json.loads((fork_out / "public_suite" / SUITE_MANIFEST).read_text(encoding="utf-8"))
+    assert pub_manifest["environment"]["digest"] == base_env_digest
+    assert not _tree_contains_text(fork_out, "HELD-FORK-SECRET")
+
+    # Events + persona + tasks fork also keeps the exact same environment_digest.
+    ep_fork = tmp_path / "pw_events_persona_fork"
+    _write(
+        ep_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/parcel-ep-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel events and persona fork"
+summary = "Overrides tasks, events, and persona on the base world."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "ep_pkg.tasks:ForkTasks"
+verifier = "ep_pkg.verify:Held"
+reference = "ep_pkg.verify:Solve"
+events = "ep_pkg.events:ForkEvents"
+persona = "ep_pkg.persona:ForkPersona"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed_base.package_digest}"
+override = ["tasks", "events", "persona"]
+""",
+    )
+    _write(ep_fork, "NOTICE", "Events/persona fork notice\n")
+    _write(ep_fork, "src/ep_pkg/__init__.py", "")
+    _write(ep_fork, "src/ep_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(ep_fork, "src/ep_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+    _write(ep_fork, "src/ep_pkg/events.py", _FORK_EVENTS_SOURCE)
+    _write(ep_fork, "src/ep_pkg/persona.py", _FORK_PERSONA_SOURCE)
+
+    ep_out = tmp_path / "pw_ep_out"
+    sealed_ep = seal_fork(ep_fork, base=base_dir, output_dir=ep_out)
+    assert sealed_ep.lineage_mode is ForkLineageMode.PRESERVED
+    assert sealed_ep.environment_digest == base_env_digest
+
+
+def test_release_pair_tasks_and_persona_fork_keeps_exact_environment_digest(
+    tmp_path: Path,
+) -> None:
+    # 1. Presealed release_pair base.
+    base_dir, base_env_digest = _build_presealed_release_pair_base(tmp_path / "rp_base")
+    packed_base = pack(base_dir, tmp_path / "rp_base_packed")
+
+    fork_dir = tmp_path / "rp_tasks_fork"
+    suite_dir = fork_dir / "suite"
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    new_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'fork-resolved' else 'T-300 not updated'\n"
+    )
+    _write_ticket_scenario(
+        suite_dir,
+        folder_name="fork_ticket",
+        scenario_key="fork-ticket",
+        ticket_id="T-300",
+        note="fork-resolved",
+        goal_name="fork_goal",
+        check_source=new_check,
+        persona_name="Jordan Taylor",
+    )
+    _write(
+        suite_dir,
+        SUB_GOALS,
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("fork_goal", "Ticket T-300 resolved.", new_check, "T-300")
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    (suite_dir / SPLITS).write_bytes(dump_splits({"fork-ticket": "train"}))
+    _write(
+        fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/ticket-tasks-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket tasks fork"
+summary = "Adds a new train scenario on the base ticket world."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{packed_base.package_digest}"
+override = ["tasks", "persona"]
+""",
+    )
+    _write(fork_dir, "NOTICE", "Ticket fork notice\n")
+
+    fork_out = tmp_path / "rp_tasks_out"
+    sealed = seal_fork(fork_dir, base=base_dir, output_dir=fork_out)
+    assert sealed.lineage_mode is ForkLineageMode.PRESERVED
+    assert sealed.environment_digest == base_env_digest
+    assert load_environment_release(fork_out / "environment").digest == base_env_digest
+    assert load_suite_release(fork_out / "suite").environment.digest == base_env_digest
+    assert not _tree_contains_text(fork_out, "SECRET-HELD-OUT-ANSWER-999111")
+
+    # 2. Designed release_pair base: sealed fork environment_digest matches base_cert.releases.environment!
+    designed_base = _build_designed_release_pair_base(tmp_path / "designed_base")
+    designed_cert = certify_package(designed_base, output_dir=tmp_path / "designed_base_cert")
+    assert designed_cert.exit_code == EXIT_CERTIFIED
+    designed_env_digest = designed_cert.releases.environment
+    packed_designed = pack(designed_base, tmp_path / "designed_base_packed")
+
+    designed_fork = tmp_path / "designed_fork"
+    d_suite = designed_fork / "suite"
+    d_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['entry_id']: row['status'] for row in world.state().get('entries', [])}\n"
+        "    return None if rows.get('E-3') == 'fork-posted' else 'E-3 not posted'\n"
+    )
+    d_folder = d_suite / SCENARIOS / "fork_entry"
+    (d_folder / "checks").mkdir(parents=True, exist_ok=True)
+    (d_folder / "scenario.json").write_text(
+        json.dumps(
+            {
+                "name": "fork_entry",
+                "scenario_key": "fork-entry",
+                "scenario_id": "",
+                "use_case": "ledger",
+                "branch": "Post E-3",
+                "tests": "Checks E-3",
+                "instruction": "Post entry E-3.",
+                "keywords": ["ledger"],
+                "persona": {
+                    "name": "Sam Lee",
+                    "initial_message": "Please post E-3.",
+                    "languages": ["English"],
+                },
+                "variables": {},
+                "fixture": {"origin": "seed"},
+                "solution": [
+                    {
+                        "tool": "post_entry",
+                        "arguments": {"entry_id": "E-3", "status": "fork-posted"},
+                        "environment_arguments": {},
+                    }
+                ],
+                "alternatives": [],
+                "coverage": {},
+                "sub_goals": ["goal_fork"],
+                "max_turns": 5,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (d_folder / "setup.py").write_text('def setup(world):\n    """No-op."""\n', encoding="utf-8")
+    (d_folder / "ready.py").write_text('def ready(world):\n    """Ready."""\n', encoding="utf-8")
+    (d_folder / "checks" / "goal_fork.py").write_text(
+        _make_check_file(d_check), encoding="utf-8"
+    )
+    _write(
+        d_suite,
+        SUB_GOALS,
+        json.dumps(
+            {"sub_goals": [_sub_goal_entry("goal_fork", "E-3 posted", d_check, "E-3")], "suite_evals": []},
+            indent=2,
+        )
+        + "\n",
+    )
+    (d_suite / SPLITS).write_bytes(dump_splits({"fork-entry": "train"}))
+    _write(
+        designed_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/ledger-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ledger fork"
+summary = "New train entry on designed base."
+domain = "finance"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ledger-desk@1.0.0"
+digest = "{packed_designed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(designed_fork, "NOTICE", "Ledger fork notice\n")
+
+    designed_fork_out = tmp_path / "designed_fork_out"
+    sealed_designed = seal_fork(designed_fork, base=designed_base, output_dir=designed_fork_out)
+    assert sealed_designed.lineage_mode is ForkLineageMode.PRESERVED
+    assert sealed_designed.environment_digest == designed_env_digest
+    assert not _tree_contains_text(designed_fork_out, "DESIGNED-HELD-SECRET-777")
+
+
+# ---------------------------------------------------------------------------
+# 4. Base test task cannot become a fork train task (`fork_split_leak`)
+# ---------------------------------------------------------------------------
+
+
+def test_base_test_task_into_train_refused_with_fork_split_leak_both_kinds(
+    tmp_path: Path,
+) -> None:
+    # 1. python_wheel: base test task ID is "test-000".
+    pw_base = _build_python_base(tmp_path / "pw_leak_base")
+    pw_packed = pack(pw_base, tmp_path / "pw_leak_packed")
+
+    pw_fork = tmp_path / "pw_leak_fork"
+    leak_tasks = _FORK_TASKS_SOURCE.replace(
+        'id=f"fork-train-{index:03d}",',
+        'id="test-000" if index == 0 else f"fork-train-{index:03d}",',
+    )
+    _write(
+        pw_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/pw-leak-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Leak fork"
+summary = "Tries to turn a base test task into a train task."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "leak_pkg.tasks:ForkTasks"
+verifier = "leak_pkg.verify:Held"
+reference = "leak_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(pw_fork, "NOTICE", "Leak fork\n")
+    _write(pw_fork, "src/leak_pkg/__init__.py", "")
+    _write(pw_fork, "src/leak_pkg/tasks.py", leak_tasks)
+    _write(pw_fork, "src/leak_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(ForkError) as pw_exc:
+        seal_fork(pw_fork, base=pw_base, output_dir=tmp_path / "pw_leak_out")
+    assert pw_exc.value.code == "fork_split_leak"
+    assert pw_exc.value.exit_code == EXIT_REJECTED
+
+    # 2. release_pair: base test scenario key is "test-ticket".
+    rp_base, _ = _build_presealed_release_pair_base(tmp_path / "rp_leak_base")
+    rp_packed = pack(rp_base, tmp_path / "rp_leak_packed")
+
+    rp_fork = tmp_path / "rp_leak_fork"
+    rp_suite = rp_fork / "suite"
+    check_src = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'done' else 'not done'\n"
+    )
+    _write_ticket_scenario(
+        rp_suite,
+        folder_name="stolen_test",
+        scenario_key="test-ticket",
+        ticket_id="T-300",
+        note="done",
+        goal_name="stolen_goal",
+        check_source=check_src,
+    )
+    _write(
+        rp_suite,
+        SUB_GOALS,
+        json.dumps(
+            {"sub_goals": [_sub_goal_entry("stolen_goal", "T-300 done", check_src, "T-300")], "suite_evals": []},
+            indent=2,
+        )
+        + "\n",
+    )
+    (rp_suite / SPLITS).write_bytes(dump_splits({"test-ticket": "train"}))
+    _write(
+        rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/rp-leak-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "RP leak fork"
+summary = "Tries to turn a base test scenario into a train task."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(rp_fork, "NOTICE", "RP leak fork\n")
+
+    with pytest.raises(ForkError) as rp_exc:
+        seal_fork(rp_fork, base=rp_base, output_dir=tmp_path / "rp_leak_out")
+    assert rp_exc.value.code == "fork_split_leak"
+    assert rp_exc.value.exit_code == EXIT_REJECTED
+
+
+# ---------------------------------------------------------------------------
+# 5. `tools` override: ToolPack on python_wheel, `extends` + fork-of-fork `derived_from` on release_pair
+# ---------------------------------------------------------------------------
+
+
+def test_python_wheel_tools_override_merges_tool_pack_on_base_world(
+    tmp_path: Path,
+) -> None:
+    base_dir = _build_python_base(tmp_path / "tp_base")
+    base_cert = certify_package(base_dir, output_dir=tmp_path / "tp_base_cert")
+    packed_base = pack(base_dir, tmp_path / "tp_base_packed")
+
+    fork_dir = tmp_path / "tp_fork"
+    _write(
+        fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/parcel-tools-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel tools fork"
+summary = "Adds ExtraParcelTools ToolPack on top of base ParcelDesk world."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "tp_pkg.tasks:ForkTasks"
+tools = ["tp_pkg.tools:ExtraParcelTools"]
+verifier = "tp_pkg.verify:FlagVerifier"
+reference = "tp_pkg.verify:FlagSolver"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed_base.package_digest}"
+override = ["tasks", "tools"]
+""",
+    )
+    _write(fork_dir, "NOTICE", "ToolPack fork notice\n")
+    _write(fork_dir, "src/tp_pkg/__init__.py", "")
+    _write(fork_dir, "src/tp_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(fork_dir, "src/tp_pkg/tools.py", _FORK_TOOL_PACK_SOURCE)
+    _write(fork_dir, "src/tp_pkg/verify.py", _FORK_TOOL_PACK_VERIFY_SOURCE)
+
+    fork_out = tmp_path / "tp_fork_out"
+    sealed = seal_fork(fork_dir, base=base_dir, output_dir=fork_out)
+    assert sealed.lineage_mode is ForkLineageMode.TOOL_PACK
+    assert sealed.environment_digest != base_cert.releases.environment
+    tools_json = json.loads((fork_out / "environment" / TOOLS).read_text(encoding="utf-8"))
+    tool_names = {entry["name"] for entry in tools_json}
+    assert {"find_parcel", "reroute", "flag_parcel"} <= tool_names
+
+
+def test_release_pair_tools_override_extends_and_fork_of_fork_uses_derived_from(
+    tmp_path: Path,
+) -> None:
+    root_base, root_env_digest = _build_presealed_release_pair_base(tmp_path / "ext_root")
+    root_packed = pack(root_base, tmp_path / "ext_root_packed")
+
+    # Level 1 fork: adds additive tool `tag_ticket` and additive table `ticket_tags` -> uses `extends`!
+    fork1 = tmp_path / "ext_fork1"
+    _write(
+        fork1,
+        TOOLS,
+        json.dumps(
+            [
+                {
+                    "name": "tag_ticket",
+                    "description": "Attach a tag to a ticket.",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["ticket_id", "tag"],
+                        "properties": {
+                            "ticket_id": {"type": "string"},
+                            "tag": {"type": "string"},
+                        },
+                    },
+                    "mutates_state": True,
+                }
+            ],
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        fork1,
+        "world.sql",
+        "CREATE TABLE ticket_tags (ticket_id TEXT PRIMARY KEY, tag TEXT NOT NULL);\n",
+    )
+    _write(
+        fork1,
+        "handlers/tag_ticket.py",
+        (
+            "def handle(arguments, db):\n"
+            "    tid = arguments['ticket_id']\n"
+            "    tag = arguments['tag']\n"
+            "    db.execute('INSERT OR REPLACE INTO ticket_tags (ticket_id, tag) VALUES (?, ?)', (tid, tag))\n"
+            "    return {'ticket_id': tid, 'tag': tag}\n"
+        ),
+    )
+    tag_check = (
+        "def check(world, calls, reference=None):\n"
+        "    tickets = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    tags = {row['ticket_id']: row['tag'] for row in world.state().get('ticket_tags', [])}\n"
+        "    ok = tickets.get('T-300') == 'tagged-note' and tags.get('T-300') == 'urgent'\n"
+        "    return None if ok else 'ticket or tag missing'\n"
+    )
+    _write_ticket_scenario(
+        fork1 / "suite",
+        folder_name="tag_ticket_case",
+        scenario_key="tag-ticket-case",
+        ticket_id="T-300",
+        note="tagged-note",
+        goal_name="tag_goal",
+        check_source=tag_check,
+        extra_solution_calls=[
+            {
+                "tool": "tag_ticket",
+                "arguments": {"ticket_id": "T-300", "tag": "urgent"},
+                "environment_arguments": {},
+            }
+        ],
+    )
+    _write(
+        fork1 / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {"sub_goals": [_sub_goal_entry("tag_goal", "Ticket tagged.", tag_check, "T-300")], "suite_evals": []},
+            indent=2,
+        )
+        + "\n",
+    )
+    (fork1 / "suite" / SPLITS).write_bytes(dump_splits({"tag-ticket-case": "train"}))
+    _write(
+        fork1,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/ticket-tools-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket tools fork"
+summary = "Extends ticket desk with tag_ticket."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{root_packed.package_digest}"
+override = ["tasks", "tools"]
+""",
+    )
+    _write(fork1, "NOTICE", "Level 1 fork notice\n")
+
+    fork1_out = tmp_path / "ext_fork1_out"
+    fork1_mat = tmp_path / "ext_fork1_mat"
+    sealed1 = seal_fork(
+        fork1,
+        base=root_base,
+        output_dir=fork1_out,
+        materialized_dir=fork1_mat,
+    )
+    assert sealed1.lineage_mode is ForkLineageMode.EXTENDS
+    env1 = load_environment_release(fork1_out / "environment", parent_root=root_base / "environment")
+    assert env1.extends is not None
+    assert env1.extends.digest == root_env_digest
+    assert {tool.name for tool in load_tools(fork1_out / "environment")} == {
+        "update_ticket",
+        "tag_ticket",
+    }
+
+    # Redefining an existing base tool is refused!
+    bad_ext = tmp_path / "bad_ext"
+    shutil.copytree(fork1, bad_ext)
+    _write(
+        bad_ext,
+        TOOLS,
+        json.dumps(
+            [
+                {
+                    "name": "update_ticket",
+                    "description": "MUTATED DESCRIPTION",
+                    "parameters": {"type": "object", "properties": {}},
+                    "mutates_state": False,
+                }
+            ],
+            indent=2,
+        )
+        + "\n",
+    )
+    with pytest.raises(ForkError) as bad_ext_exc:
+        seal_fork(bad_ext, base=root_base, output_dir=tmp_path / "bad_ext_out")
+    assert bad_ext_exc.value.code == "environment_extension_invalid"
+
+    # Level 2 fork (fork-of-a-fork): extends is 1-level max, so uses `derived_from` instead!
+    fork1_mat_lock = verify_lock(fork1_mat)
+    fork2 = tmp_path / "ext_fork2"
+    _write(
+        fork2,
+        TOOLS,
+        json.dumps(
+            [
+                {
+                    "name": "archive_ticket",
+                    "description": "Archive a ticket.",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["ticket_id"],
+                        "properties": {"ticket_id": {"type": "string"}},
+                    },
+                    "mutates_state": True,
+                }
+            ],
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        fork2,
+        "world.sql",
+        "CREATE TABLE archived_tickets (ticket_id TEXT PRIMARY KEY);\n",
+    )
+    _write(
+        fork2,
+        "handlers/archive_ticket.py",
+        (
+            "def handle(arguments, db):\n"
+            "    tid = arguments['ticket_id']\n"
+            "    db.execute('INSERT OR REPLACE INTO archived_tickets (ticket_id) VALUES (?)', (tid,))\n"
+            "    return {'ticket_id': tid, 'archived': True}\n"
+        ),
+    )
+    arch_check = (
+        "def check(world, calls, reference=None):\n"
+        "    archived = {row['ticket_id'] for row in world.state().get('archived_tickets', [])}\n"
+        "    return None if 'T-300' in archived else 'T-300 not archived'\n"
+    )
+    _write_ticket_scenario(
+        fork2 / "suite",
+        folder_name="archive_case",
+        scenario_key="archive-case",
+        ticket_id="T-300",
+        note="closing",
+        goal_name="archive_goal",
+        check_source=arch_check,
+        extra_solution_calls=[
+            {
+                "tool": "archive_ticket",
+                "arguments": {"ticket_id": "T-300"},
+                "environment_arguments": {},
+            }
+        ],
+    )
+    _write(
+        fork2 / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {"sub_goals": [_sub_goal_entry("archive_goal", "Ticket archived.", arch_check, "T-300")], "suite_evals": []},
+            indent=2,
+        )
+        + "\n",
+    )
+    (fork2 / "suite" / SPLITS).write_bytes(dump_splits({"archive-case": "train"}))
+    _write(
+        fork2,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/ticket-tools-fork-two"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket tools fork level 2"
+summary = "Second-level fork adds archive_ticket using derived_from."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@org/ticket-tools-fork@1.0.0"
+digest = "{fork1_mat_lock.digest}"
+override = ["tasks", "tools"]
+""",
+    )
+    _write(fork2, "NOTICE", "Level 2 fork notice\n")
+
+    fork2_out = tmp_path / "ext_fork2_out"
+    sealed2 = seal_fork(fork2, base=fork1_mat, output_dir=fork2_out)
+    assert sealed2.lineage_mode is ForkLineageMode.DERIVED_FROM
+    env2 = load_environment_release(fork2_out / "environment")
+    assert env2.extends is None
+    assert env2.provenance.derived_from == fork1_mat_lock.digest
+    assert {tool.name for tool in load_tools(fork2_out / "environment")} == {
+        "update_ticket",
+        "tag_ticket",
+        "archive_ticket",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. `verifier` and `world` overrides (plus undeclared world override refusal)
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_and_world_overrides_both_kinds(tmp_path: Path) -> None:
+    # 1. release_pair `verifier` override replaces sub-goals/checks & keeps exact environment_digest.
+    rp_base, rp_env_digest = _build_presealed_release_pair_base(tmp_path / "ver_rp_base")
+    rp_packed = pack(rp_base, tmp_path / "ver_rp_packed")
+
+    ver_rp_fork = tmp_path / "ver_rp_fork"
+    strict_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    ok = len(calls) >= 1 and rows.get('T-100') == 'resolved-train' and rows.get('T-200') == 'open'\n"
+        "    return None if ok else 'strict check failed'\n"
+    )
+    _write(
+        ver_rp_fork / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {
+                "sub_goals": [
+                    _sub_goal_entry("train_goal", "Strict T-100 resolution.", strict_check, "T-100")
+                ],
+                "suite_evals": [],
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
+        ver_rp_fork / "suite" / SCENARIOS / "train_ticket" / "checks",
+        "train_goal.py",
+        _make_check_file(strict_check),
+    )
+    _write(
+        ver_rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/ticket-verifier-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket verifier fork"
+summary = "Tightens sub-goal verifier on base train task."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_packed.package_digest}"
+override = ["verifier"]
+""",
+    )
+    _write(ver_rp_fork, "NOTICE", "Verifier fork notice\n")
+
+    ver_rp_out = tmp_path / "ver_rp_out"
+    sealed_ver_rp = seal_fork(ver_rp_fork, base=rp_base, output_dir=ver_rp_out)
+    assert sealed_ver_rp.lineage_mode is ForkLineageMode.PRESERVED
+    assert sealed_ver_rp.environment_digest == rp_env_digest
+    assert "strict check failed" in (
+        ver_rp_out / "suite" / SCENARIOS / "train_ticket" / "checks" / "train_goal.py"
+    ).read_text(encoding="utf-8")
+
+    # 2. release_pair `world` override produces a new root with derived_from=<base digest>.
+    world_rp_fork = tmp_path / "world_rp_fork"
+    _build_designed_release_pair_base(world_rp_fork)
+    _write(
+        world_rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/ticket-world-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Ticket world replacement"
+summary = "Replaces the base world completely."
+domain = "finance"
+modalities = ["text", "tool"]
+withheld = ["suite/scenarios/test_entry/**"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 1
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_packed.package_digest}"
+override = ["world", "tasks"]
+""",
+    )
+    world_rp_out = tmp_path / "world_rp_out"
+    sealed_world_rp = seal_fork(world_rp_fork, base=rp_base, output_dir=world_rp_out)
+    assert sealed_world_rp.lineage_mode is ForkLineageMode.DERIVED_FROM
+    world_rp_env = load_environment_release(world_rp_out / "environment")
+    assert world_rp_env.extends is None
+    assert world_rp_env.provenance.derived_from == rp_packed.package_digest
+    assert world_rp_env.digest != rp_env_digest
+
+    # 3. python_wheel `verifier` override replaces EvidenceVerifier & keeps exact environment_digest.
+    pw_base = _build_python_base(tmp_path / "pw_w_base")
+    pw_base_cert = certify_package(pw_base, output_dir=tmp_path / "pw_w_base_cert")
+    pw_packed = pack(pw_base, tmp_path / "pw_w_packed")
+
+    pw_ver_fork = tmp_path / "pw_ver_fork"
+    _write(
+        pw_ver_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/parcel-verifier-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Parcel verifier fork"
+summary = "Replaces EvidenceVerifier while keeping base world."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "ver_pkg.tasks:ForkTasks"
+verifier = "ver_pkg.verify:StrictVerifier"
+reference = "ver_pkg.verify:StrictSolver"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks", "verifier"]
+""",
+    )
+    _write(pw_ver_fork, "NOTICE", "Python verifier fork notice\n")
+    _write(pw_ver_fork, "src/ver_pkg/__init__.py", "")
+    _write(pw_ver_fork, "src/ver_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(
+        pw_ver_fork,
+        "src/ver_pkg/verify.py",
+        """\
+from fi.alk.extensions import Evidence, EvidenceVerifier, Reference
+
+class StrictVerifier(EvidenceVerifier):
+    def verify(self, run):
+        called_reroute = any(call.name == "reroute" for call in run.calls)
+        ok = called_reroute and run.state["parcels"] == run.task.private["expected"]
+        return Evidence(passed=ok, world_state=run.state)
+
+class StrictSolver(Reference):
+    def solve(self, task, call):
+        call("reroute", parcel_id=task.private["id"], address=task.private["address"])
+""",
+    )
+    pw_ver_out = tmp_path / "pw_ver_out"
+    sealed_pw_ver = seal_fork(pw_ver_fork, base=pw_base, output_dir=pw_ver_out)
+    assert sealed_pw_ver.lineage_mode is ForkLineageMode.PRESERVED
+    assert sealed_pw_ver.environment_digest == pw_base_cert.releases.environment
+
+    # 4. python_wheel `world` override produces new environment with derived_from=<base digest>.
+
+    pw_world_fork = tmp_path / "pw_world_fork"
+    _write(
+        pw_world_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/vault-world-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Vault world fork"
+summary = "Replaces world with VaultWorld."
+domain = "security"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+world = "vault_pkg.world:VaultWorld"
+tasks = "vault_pkg.tasks:VaultTasks"
+verifier = "vault_pkg.verify:VaultVerifier"
+reference = "vault_pkg.verify:VaultSolver"
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["world", "tasks", "verifier"]
+""",
+    )
+    _write(pw_world_fork, "NOTICE", "Vault fork notice\n")
+    _write(pw_world_fork, "src/vault_pkg/__init__.py", "")
+    _write(pw_world_fork, "src/vault_pkg/world.py", _ALT_WORLD_SOURCE)
+    _write(
+        pw_world_fork,
+        "src/vault_pkg/tasks.py",
+        """\
+from fi.alk.extensions import Task, TaskSource
+
+class VaultTasks(TaskSource):
+    def splits(self):
+        return {"train": 1, "test": 0}
+
+    def task(self, split, index):
+        return Task(
+            id=f"vault-{index}",
+            split=split,
+            prompt="Set slot A to alpha-99.",
+            data={"vault": {"A": "init"}},
+            private={"slot": "A", "code": "alpha-99"},
+        )
+""",
+    )
+    _write(
+        pw_world_fork,
+        "src/vault_pkg/verify.py",
+        """\
+from fi.alk.extensions import Evidence, EvidenceVerifier, Reference
+
+class VaultVerifier(EvidenceVerifier):
+    def verify(self, run):
+        ok = run.state["vault"].get(run.task.private["slot"]) == run.task.private["code"]
+        return Evidence(passed=ok, world_state=run.state)
+
+class VaultSolver(Reference):
+    def solve(self, task, call):
+        call("set_code", slot=task.private["slot"], code=task.private["code"])
+""",
+    )
+
+    pw_world_out = tmp_path / "pw_world_out"
+    sealed_pw_world = seal_fork(pw_world_fork, base=pw_base, output_dir=pw_world_out)
+    assert sealed_pw_world.lineage_mode is ForkLineageMode.DERIVED_FROM
+    assert sealed_pw_world.environment_digest != pw_base_cert.releases.environment
+    pw_env_manifest = json.loads(
+        (pw_world_out / "environment" / ENVIRONMENT_MANIFEST).read_text(encoding="utf-8")
+    )
+    assert pw_env_manifest["provenance"]["derived_from"] == pw_packed.package_digest
+
+    # 4. Undeclared world override (modifying base world.py without `world` in override) is refused!
+    sneaky_fork = tmp_path / "sneaky_world_fork"
+    _write(
+        sneaky_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/sneaky-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Sneaky fork"
+summary = "Modifies base world file without declaring world override."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "sneaky_pkg.tasks:ForkTasks"
+verifier = "sneaky_pkg.verify:Held"
+reference = "sneaky_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(sneaky_fork, "NOTICE", "Sneaky\n")
+    _write(sneaky_fork, "src/parcel_desk/world.py", _ALT_WORLD_SOURCE)
+    _write(sneaky_fork, "src/sneaky_pkg/__init__.py", "")
+    _write(sneaky_fork, "src/sneaky_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(sneaky_fork, "src/sneaky_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(ForkError) as sneaky_exc:
+        apply_fork_overrides(sneaky_fork, base=pw_base, destination=tmp_path / "sneaky_mat")
+    assert sneaky_exc.value.code == "undeclared_world_override"
+
+
+# ---------------------------------------------------------------------------
+# 7. Sealing copies base in: self-contained output survives deleting base dir
+# ---------------------------------------------------------------------------
+
+
+def test_sealing_copies_base_in_and_survives_deleting_base_directory(
+    tmp_path: Path,
+) -> None:
+    # 1. python_wheel
+    pw_base = _build_python_base(tmp_path / "del_pw_base")
+    pw_packed = pack(pw_base, tmp_path / "del_pw_packed")
+    pw_fork = tmp_path / "del_pw_fork"
+    _write(
+        pw_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/standalone-pw-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Standalone wheel fork"
+summary = "Must survive base deletion."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "solo_pkg.tasks:ForkTasks"
+verifier = "solo_pkg.verify:Held"
+reference = "solo_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(pw_fork, "NOTICE", "Standalone fork notice\n")
+    _write(pw_fork, "src/solo_pkg/__init__.py", "")
+    _write(pw_fork, "src/solo_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(pw_fork, "src/solo_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    pw_out = tmp_path / "del_pw_out"
+    pw_mat = tmp_path / "del_pw_mat"
+    seal_fork(pw_fork, base=pw_base, output_dir=pw_out, materialized_dir=pw_mat)
+
+    # Delete the base directory completely!
+    shutil.rmtree(pw_base)
+    assert not pw_base.exists()
+
+    # Sealed artifacts and self-contained materialized package remain valid, loadable, and certifiable!
+    assert (pw_mat / "src" / "parcel_desk" / "world.py").is_file()
+    assert not (pw_mat / "src" / "parcel_desk" / "held").exists()
+    assert not _tree_contains_text(pw_mat, "HELD-FORK-SECRET")
+    assert not _tree_contains_text(pw_out, "HELD-FORK-SECRET")
+    verify_lock(pw_mat)
+    recert_pw = certify_package(pw_mat, output_dir=tmp_path / "recert_pw")
+    assert recert_pw.exit_code == EXIT_CERTIFIED
+
+    # 2. release_pair
+    rp_base, rp_env_digest = _build_presealed_release_pair_base(tmp_path / "del_rp_base")
+    rp_packed = pack(rp_base, tmp_path / "del_rp_packed")
+    rp_fork = tmp_path / "del_rp_fork"
+    rp_check = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'solo-ok' else 'T-300 missing'\n"
+    )
+    _write_ticket_scenario(
+        rp_fork / "suite",
+        folder_name="solo_ticket",
+        scenario_key="solo-ticket",
+        ticket_id="T-300",
+        note="solo-ok",
+        goal_name="solo_goal",
+        check_source=rp_check,
+    )
+    _write(
+        rp_fork / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {"sub_goals": [_sub_goal_entry("solo_goal", "Solo ticket", rp_check, "T-300")], "suite_evals": []},
+            indent=2,
+        )
+        + "\n",
+    )
+    (rp_fork / "suite" / SPLITS).write_bytes(dump_splits({"solo-ticket": "train"}))
+    _write(
+        rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/standalone-rp-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Standalone release pair fork"
+summary = "Must survive base deletion."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(rp_fork, "NOTICE", "Solo RP fork notice\n")
+
+    rp_out = tmp_path / "del_rp_out"
+    rp_mat = tmp_path / "del_rp_mat"
+    seal_fork(rp_fork, base=rp_base, output_dir=rp_out, materialized_dir=rp_mat)
+
+    # Delete the base directory completely!
+    shutil.rmtree(rp_base)
+    assert not rp_base.exists()
+
+    assert load_environment_release(rp_out / "environment").digest == rp_env_digest
+    assert load_suite_release(rp_out / "suite").environment.digest == rp_env_digest
+    assert not _tree_contains_text(rp_out, "SECRET-HELD-OUT-ANSWER-999111")
+    assert not _tree_contains_text(rp_mat, "SECRET-HELD-OUT-ANSWER-999111")
+    verify_lock(rp_mat)
+    recert_rp = certify_package(rp_mat, output_dir=tmp_path / "recert_rp")
+    assert recert_rp.exit_code == EXIT_CERTIFIED
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI round trip (Flow F3): `alk env fork` -> `alk env test --base` -> `alk env certify --base`
+# ---------------------------------------------------------------------------
+
+
+def test_cli_flow_f3_fork_test_certify_round_trip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        cli_main(["env", "fork", "--help"])
+    assert caught.value.code == 0
+    help_text = capsys.readouterr().out
+    for option in ("--override", "--name", "--version", "--license", "--registry", "--local-only"):
+        assert option in help_text
+
+    # Publish a presealed release_pair base to a local folder registry.
+    base_dir, base_env_digest = _build_presealed_release_pair_base(tmp_path / "f3_base")
+    packed_base = pack(base_dir, tmp_path / "f3_base_packed")
+    registry_dir = tmp_path / "f3_registry"
+    release_registry.publish_environment_release(
+        base_dir,
+        owner="acme",
+        name="ticket-desk",
+        version="1.0.0",
+        registry_dir=registry_dir,
+        visibility="public",
+        metadata={"package_digest": packed_base.package_digest},
+    )
+
+    # Step 1: `alk env fork`
+    fork_dir = tmp_path / "f3_fork"
+    assert (
+        cli_main(
+            [
+                "env",
+                "fork",
+                "@acme/ticket-desk@1.0.0",
+                str(fork_dir),
+                "--registry",
+                str(registry_dir),
+                "--name",
+                "@org/f3-ticket-fork",
+                "--override",
+                "tasks",
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    fork_payload = json.loads(capsys.readouterr().out)
+    assert fork_payload["ref"] == "@org/f3-ticket-fork@1.0.0"
+    assert load_manifest(fork_dir).splits.test == 0
+
+    # Step 2: `alk env test --base`
+    assert (
+        cli_main(["env", "test", str(fork_dir), "--base", str(base_dir)])
+        == EXIT_CERTIFIED
+    )
+    test_payload = json.loads(capsys.readouterr().out)
+    assert test_payload["status"] == "certified"
+
+    # Step 3: `alk env certify --base --out` keeps exact base environment_digest!
+    cert_out = tmp_path / "f3_cert_out"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(fork_dir),
+                "--base",
+                str(base_dir),
+                "--out",
+                str(cert_out),
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    cert_payload = json.loads(capsys.readouterr().out)
+    assert cert_payload["status"] == "certified"
+    assert cert_payload["releases"]["environment"] == base_env_digest
+    for artifact in (
+        CERTIFICATE_FILENAME,
+        PREVIEW_FILENAME,
+        ENVIRONMENT_RELEASE_ARCHIVE,
+        SUITE_RELEASE_ARCHIVE,
+        PUBLIC_SUITE_RELEASE_ARCHIVE,
+    ):
+        assert (cert_out / artifact).is_file()
