@@ -12,6 +12,11 @@ from typing import Any
 
 import pytest
 from fi.alk.harness import scan_document as sd
+from fi.alk.harness.agent_scan import (
+    _deeper_subfolders,
+    _detect_code_project,
+    _enrich_rows_static,
+)
 from fi.alk.harness.scan_document import (
     ENV_NAMES_KEPT,
     Row,
@@ -22,6 +27,7 @@ from fi.alk.harness.scan_document import (
     wire_problems,
     write_agents_json,
 )
+from fi.alk.harness.scan_walk import Candidate
 
 FIXTURE = Path(__file__).parent / "fixtures" / "agent_scan_e07d56fcd.json"
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -186,6 +192,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "required_env_choices",
         "entry_options",
         "instrumentation",
+        "code_project",
         "tools",
         "tool_names",
         "prompt",
@@ -1153,3 +1160,336 @@ def test_estimates_tools_counted_and_tools_validation_in_wire_problems() -> None
     nul_prompt = json.loads(json.dumps(document))
     nul_prompt["agents"][0]["prompt"] = {"prompt_text": "bad\x00prompt"}
     assert "agents[0].prompt.prompt_text.null_byte" in wire_problems(nul_prompt)
+
+
+def _make_code_project_row(code_project: str | None = None) -> Row:
+    candidate = Candidate(
+        entry="agent.py",
+        subfolder="",
+        sign="framework",
+        side=False,
+        builds=("langgraph",),
+        build_may_stop="",
+        partial=False,
+        env_names=("OPENAI_API_KEY",),
+        tools=1,
+        prompt_files=1,
+        evidence=(),
+    )
+    return Row(
+        candidate=candidate,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+        instrumentation="traceai",
+        code_project=code_project,
+    )
+
+
+def test_detects_python_register_project_name(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        'from fi_instrumentation import register\nregister(project_name="billing-agent")\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "billing-agent"
+
+
+def test_detects_python_register_env_default_and_prefers_env_file(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agent.py").write_text(
+        "import os\n"
+        "from fi_instrumentation import register\n"
+        'register(project_name=os.getenv("FI_PROJECT_NAME", "default-proj"))\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "default-proj"
+
+    (tmp_path / ".env.example").write_text(
+        "FI_PROJECT_NAME=env-configured-proj\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "env-configured-proj"
+
+
+def test_detects_js_register_project_name_and_ignores_placeholders(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env.example").write_text(
+        "FI_PROJECT_NAME=your-project-name\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") is None
+
+    (tmp_path / "index.ts").write_text(
+        'register({ projectName: "ts-support-agent" });\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "") == "ts-support-agent"
+
+
+def test_subfolder_scoping_avoids_sibling_agent_project(tmp_path: Path) -> None:
+    (tmp_path / "agents" / "billing").mkdir(parents=True)
+    (tmp_path / "agents" / "support").mkdir(parents=True)
+    (tmp_path / "agents" / "billing" / "main.py").write_text(
+        'register(project_name="billing-only")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "support" / "main.py").write_text(
+        'register(project_name="support-only")\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(tmp_path, "agents/billing") == "billing-only"
+    assert _detect_code_project(tmp_path, "agents/support") == "support-only"
+
+
+def test_wire_row_and_schema_validate_code_project() -> None:
+    agent_with = sd._wire_row(
+        _make_code_project_row("support-prod"), name="support", shares=False
+    )
+    assert agent_with["code_project"] == "support-prod"
+
+    agent_without = sd._wire_row(
+        _make_code_project_row(None), name="support", shares=False
+    )
+    assert "code_project" not in agent_without
+
+    doc = {
+        "schema_version": sd.SCHEMA_VERSION,
+        "status": "found",
+        "commit_sha": "a" * 40,
+        "agents": [agent_with],
+        "truncated": False,
+        "error": None,
+    }
+    assert wire_problems(doc) == []
+
+    nul_doc = json.loads(json.dumps(doc))
+    nul_doc["agents"][0]["code_project"] = "bad\x00proj"
+    assert "agents[0].code_project.null_byte" in wire_problems(nul_doc)
+
+    long_doc = json.loads(json.dumps(doc))
+    long_doc["agents"][0]["code_project"] = "x" * 201
+    assert "agents[0].code_project.too_long" in wire_problems(long_doc)
+
+
+def test_nested_non_root_subfolder_excludes_deeper_agent_project(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "agents" / "billing").mkdir(parents=True)
+    (tmp_path / "agents" / "billing" / "main.py").write_text(
+        'register(project_name="billing-nested")\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "agents" / "main.py").write_text(
+        "def run():\n    return 1\n",
+        encoding="utf-8",
+    )
+    all_subs = frozenset({"agents", "agents/billing"})
+    deeper = _deeper_subfolders("agents", "agents/main.py", all_subs)
+    assert deeper == ("billing",)
+    assert _detect_code_project(tmp_path, "agents", deeper) is None
+
+
+@pytest.mark.parametrize(
+    ("label", "source"),
+    [
+        (
+            "template_mid_interp",
+            "register({ projectName: `support-${process.env.STAGE}-agent` });\n",
+        ),
+        (
+            "string_concat",
+            'register({ projectName: "billing-" + env });\n',
+        ),
+        (
+            "trailing_line_comment",
+            'const ok = 1; // register({ projectName: "trailing-comment" });\n',
+        ),
+        (
+            "block_and_jsdoc_comment",
+            '/**\n * register({ projectName: "jsdoc-example" })\n */\n'
+            '/* register({ projectName: "block-comment" }); */\n',
+        ),
+    ],
+)
+def test_js_code_project_rejects_template_concat_and_comments(
+    tmp_path: Path, label: str, source: str
+) -> None:
+    case_dir = tmp_path / label
+    case_dir.mkdir()
+    (case_dir / "ignored.ts").write_text(source, encoding="utf-8")
+    assert _detect_code_project(case_dir, "") is None
+
+
+def test_js_code_project_env_fallback_and_url_string_preserved(tmp_path: Path) -> None:
+    env_dir = tmp_path / "env_fallback"
+    env_dir.mkdir()
+    (env_dir / "fallback.js").write_text(
+        'const url = "https://example.com"; // comment\n'
+        'const p = process.env.FI_PROJECT_NAME ?? "js-env-fallback";\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(env_dir, "") == "js-env-fallback"
+
+    # // and /* inside string literals on the same line BEFORE projectName must stay intact.
+    dq_dir = tmp_path / "dq_url_block_marker"
+    dq_dir.mkdir()
+    (dq_dir / "agent.ts").write_text(
+        'register({ endpoint: "https://x/*", projectName: "p" });\n',
+        encoding="utf-8",
+    )
+    assert _detect_code_project(dq_dir, "") == "p"
+
+    sq_dir = tmp_path / "sq_url_line_marker"
+    sq_dir.mkdir()
+    (sq_dir / "agent.ts").write_text(
+        "register({ endpoint: 'https://x//y', projectName: 'p2' });\n",
+        encoding="utf-8",
+    )
+    assert _detect_code_project(sq_dir, "") == "p2"
+
+
+def test_enrich_rows_static_clamps_and_skips_code_project_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import agent_scan, static_tools_prompts
+
+    # 1. Advancing clock inside row enrichment clamps budget_seconds to
+    #    min(row_budget, enrich_deadline - clock()).
+    now = [0.0]
+    recorded: list[float | None] = []
+
+    def _advancing_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        now[0] += 2.2
+        return ([], [])
+
+    def _stub_detect(*_args: Any, **kwargs: Any) -> str | None:
+        recorded.append(kwargs.get("budget_seconds"))
+        return "clamped-proj"
+
+    monkeypatch.setattr(
+        static_tools_prompts, "extract_tools_and_prompts", _advancing_extract
+    )
+    monkeypatch.setattr(agent_scan, "_detect_code_project", _stub_detect)
+
+    # remaining = 5.0 - 0.0 = 5.0 -> total_budget = 3.0 -> enrich_deadline = 3.0.
+    # With 2 rows, row_budget = 1.5; after now advances to 2.2, remaining = 0.8 <= row_budget.
+    scan = agent_scan._Scan(upload=False, source=tmp_path, deadline=5.0)
+    row1 = _make_code_project_row(None)
+    row2 = replace(row1, candidate=replace(row1.candidate, entry="agent2.py"))
+    enriched = _enrich_rows_static(
+        scan,
+        [row1, row2],
+        orig_subfolders={"agent.py": "", "agent2.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: now[0],
+    )
+    assert len(recorded) == 1
+    assert recorded[0] is not None
+    assert recorded[0] <= 1.5
+    assert recorded[0] == pytest.approx(0.8)
+    assert enriched[0].code_project == "clamped-proj"
+
+    # 2. When enrichment budget is already exhausted (remaining <= 0.0),
+    #    _detect_code_project is not called at all.
+    now[0] = 0.0
+    recorded.clear()
+
+    def _exhausting_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        now[0] += 3.5
+        return ([], [])
+
+    monkeypatch.setattr(
+        static_tools_prompts, "extract_tools_and_prompts", _exhausting_extract
+    )
+    enriched_exhausted = _enrich_rows_static(
+        scan,
+        [_make_code_project_row(None)],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: now[0],
+    )
+    assert recorded == []
+    assert enriched_exhausted[0].code_project is None
+
+
+def test_code_project_guards_value_error_enrichment_exception_and_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import agent_scan
+
+    # 1. ast.parse ValueError is caught cleanly.
+    def _raise_value_error(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("source code string cannot contain null bytes")
+
+    monkeypatch.setattr(agent_scan.ast, "parse", _raise_value_error)
+    assert agent_scan._scan_python_code_project("x = 1\n") == (None, None)
+    monkeypatch.undo()
+
+    # 2. Deadline clamping stops scanning before reading later files.
+    repo = tmp_path / "deadline_repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "b.py").write_text(
+        'register(project_name="after-deadline")\n', encoding="utf-8"
+    )
+    ticks = iter([0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0])
+    assert (
+        _detect_code_project(
+            repo, "", clock=lambda: next(ticks, 2.0), budget_seconds=1.0
+        )
+        is None
+    )
+
+    # 3. Unexpected exception inside _detect_code_project does not abort _enrich_rows_static.
+    def _raise_runtime(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("detector boom")
+
+    monkeypatch.setattr(agent_scan, "_detect_code_project", _raise_runtime)
+    scan = agent_scan._Scan(upload=False, source=repo, deadline=100.0)
+    enriched = _enrich_rows_static(
+        scan,
+        [_make_code_project_row(None)],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+    assert len(enriched) == 1
+    assert enriched[0].code_project is None
+
+
+def test_code_project_skips_symlinks_and_handles_null_byte_python(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.py"
+    outside.write_text('register(project_name="escaped")\n', encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "link.py").symlink_to(outside)
+    (repo / "corrupt.py").write_bytes(b"x = 1\x00\n")
+    assert _detect_code_project(repo, "") is None
+
+
+def test_end_to_end_scan_emits_code_project_in_agents_json(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text(
+        'from fi_instrumentation import register\nregister(project_name="e2e-proj")\n',
+        encoding="utf-8",
+    )
+    from fi.alk.harness.agent_scan import _Scan
+
+    scan = _Scan(upload=False, source=tmp_path, deadline=100.0)
+    row = _make_code_project_row(None)
+    enriched = _enrich_rows_static(
+        scan,
+        [row],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+    _, body, dropped = _finish(enriched)
+    assert dropped is False
+    out_file = write_agents_json(tmp_path / "out", body)
+    written = json.loads(out_file.read_text(encoding="utf-8"))
+    assert written["agents"][0]["code_project"] == "e2e-proj"
+    assert wire_problems(written) == []
