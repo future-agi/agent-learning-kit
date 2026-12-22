@@ -1900,3 +1900,252 @@ def test_node_native_addon_scopes_pnpm_and_yarn_to_launched_runtime_deps(
         control=True,
         needs_secrets=False,
     )
+
+
+def test_node_plan_yarn_berry_refuses_native_addons_and_respects_optional_meta_and_workspaces(
+    tmp_path: Path,
+) -> None:
+    """Yarn 2+ lockfiles parse @npm: headers, skip dependenciesMeta optional deps, and scope workspaces."""
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _plan_node_process
+
+    # 1. Yarn 4 lockfile with old bcrypt / better-sqlite3 / isolated-vm / transitive checkpoint is refused.
+    for case_name, deps, lock_body, expected_pkg in [
+        (
+            "bcrypt-old",
+            {"bcrypt": "5.1.1"},
+            '__metadata:\n  version: 8\n\n'
+            '"bcrypt@npm:5.1.1":\n'
+            '  version: 5.1.1\n'
+            '  resolution: "bcrypt@npm:5.1.1"\n',
+            "bcrypt",
+        ),
+        (
+            "better-sqlite3-11",
+            {"better-sqlite3": "^11.10.0"},
+            '__metadata:\n  version: 8\n\n'
+            '"better-sqlite3@npm:^11.10.0":\n'
+            '  version: 11.10.0\n'
+            '  resolution: "better-sqlite3@npm:11.10.0"\n',
+            "better-sqlite3",
+        ),
+        (
+            "isolated-vm-old",
+            {"isolated-vm": "6.1.0"},
+            '__metadata:\n  version: 8\n\n'
+            '"isolated-vm@npm:6.1.0":\n'
+            '  version: 6.1.0\n'
+            '  resolution: "isolated-vm@npm:6.1.0"\n',
+            "isolated-vm",
+        ),
+        (
+            "transitive-checkpoint",
+            {"@langchain/langgraph-checkpoint-sqlite": "^0.1.5"},
+            '__metadata:\n  version: 8\n\n'
+            '"@langchain/langgraph-checkpoint-sqlite@npm:^0.1.5":\n'
+            '  version: 0.1.5\n'
+            '  resolution: "@langchain/langgraph-checkpoint-sqlite@npm:0.1.5"\n'
+            '  dependencies:\n'
+            '    better-sqlite3: "npm:^11.10.0"\n\n'
+            '"better-sqlite3@npm:^11.10.0":\n'
+            '  version: 11.10.0\n'
+            '  resolution: "better-sqlite3@npm:11.10.0"\n',
+            "better-sqlite3",
+        ),
+    ]:
+        proj = tmp_path / f"yarn4_{case_name}"
+        proj.mkdir()
+        (proj / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+        (proj / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": case_name,
+                    "packageManager": "yarn@4.5.3",
+                    "dependencies": deps,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (proj / "yarn.lock").write_text(lock_body, encoding="utf-8")
+        with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+            _plan_node_process(
+                proj,
+                name="agent",
+                root=proj,
+                run_override=["node", "index.js"],
+                control=True,
+                needs_secrets=False,
+            )
+        assert expected_pkg in str(exc.value)
+
+    # 2. Yarn 4 runtime dep on @vscode/vsce 3.2.1 with keytar marked optional in dependenciesMeta plans cleanly.
+    vsce_proj = tmp_path / "yarn4_vsce_optional_meta"
+    vsce_proj.mkdir()
+    (vsce_proj / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (vsce_proj / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "vsce-agent",
+                "packageManager": "yarn@4.5.3",
+                "dependencies": {"@vscode/vsce": "^3.2.1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (vsce_proj / "yarn.lock").write_text(
+        '__metadata:\n'
+        '  version: 8\n\n'
+        '"@vscode/vsce@npm:^3.2.1":\n'
+        '  version: 3.2.1\n'
+        '  resolution: "@vscode/vsce@npm:3.2.1"\n'
+        '  dependencies:\n'
+        '    keytar: "npm:^7.9.0"\n'
+        '    ms: "npm:^2.1.3"\n'
+        '  dependenciesMeta:\n'
+        '    keytar:\n'
+        '      optional: true\n\n'
+        '"keytar@npm:^7.9.0":\n'
+        '  version: 7.9.0\n'
+        '  resolution: "keytar@npm:7.9.0"\n\n'
+        '"ms@npm:^2.1.3":\n'
+        '  version: 2.1.3\n'
+        '  resolution: "ms@npm:2.1.3"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        vsce_proj,
+        name="agent",
+        root=vsce_proj,
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 3. Yarn 4 workspace: sibling lib has sqlite3 ONLY in devDependencies (included in its yarn.lock entry) -> plans cleanly.
+    y4_ws = tmp_path / "yarn4_ws_sibling_devdep"
+    (y4_ws / "packages" / "agent").mkdir(parents=True)
+    (y4_ws / "packages" / "lib").mkdir(parents=True)
+    (y4_ws / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "mono",
+                "private": True,
+                "packageManager": "yarn@4.5.3",
+                "workspaces": ["packages/*"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4_ws / "packages" / "agent" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@mono/agent",
+                "dependencies": {"@mono/lib": "workspace:^"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4_ws / "packages" / "agent" / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y4_ws / "packages" / "lib" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@mono/lib",
+                "dependencies": {"ms": "^2.1.3"},
+                "devDependencies": {"sqlite3": "^5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (y4_ws / "yarn.lock").write_text(
+        '__metadata:\n'
+        '  version: 8\n\n'
+        '"@mono/agent@workspace:packages/agent":\n'
+        '  version: 0.0.0-use.local\n'
+        '  resolution: "@mono/agent@workspace:packages/agent"\n'
+        '  dependencies:\n'
+        '    "@mono/lib": "workspace:^"\n\n'
+        '"@mono/lib@workspace:packages/lib":\n'
+        '  version: 0.0.0-use.local\n'
+        '  resolution: "@mono/lib@workspace:packages/lib"\n'
+        '  dependencies:\n'
+        '    ms: "npm:^2.1.3"\n'
+        '    sqlite3: "npm:^5.1.7"\n\n'
+        '"ms@npm:^2.1.3":\n'
+        '  version: 2.1.3\n'
+        '  resolution: "ms@npm:2.1.3"\n\n'
+        '"sqlite3@npm:^5.1.7":\n'
+        '  version: 5.1.7\n'
+        '  resolution: "sqlite3@npm:5.1.7"\n',
+        encoding="utf-8",
+    )
+    _plan_node_process(
+        y4_ws,
+        name="agent",
+        root=y4_ws / "packages" / "agent",
+        run_override=["node", "index.js"],
+        control=True,
+        needs_secrets=False,
+    )
+
+    # 4. Yarn 1 workspace: sibling lib with runtime sqlite3 dependency is refused via sibling package.json.
+    y1_ws = tmp_path / "yarn1_ws_sibling_runtime"
+    (y1_ws / "packages" / "agent").mkdir(parents=True)
+    (y1_ws / "packages" / "lib").mkdir(parents=True)
+    (y1_ws / "package.json").write_text(
+        json.dumps({"name": "mono-v1", "private": True, "workspaces": ["packages/*"]}),
+        encoding="utf-8",
+    )
+    (y1_ws / "packages" / "agent" / "package.json").write_text(
+        json.dumps({"name": "@mono/agent", "dependencies": {"@mono/lib": "1.0.0"}}),
+        encoding="utf-8",
+    )
+    (y1_ws / "packages" / "agent" / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (y1_ws / "packages" / "lib" / "package.json").write_text(
+        json.dumps({"name": "@mono/lib", "version": "1.0.0", "dependencies": {"sqlite3": "^5.1.7"}}),
+        encoding="utf-8",
+    )
+    (y1_ws / "yarn.lock").write_text(
+        '"sqlite3@^5.1.7":\n  version "5.1.7"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+        _plan_node_process(
+            y1_ws,
+            name="agent",
+            root=y1_ws / "packages" / "agent",
+            run_override=["node", "index.js"],
+            control=True,
+            needs_secrets=False,
+        )
+    assert "sqlite3" in str(exc.value)
+
+    # 5. npm: alias ("db": "npm:sqlite3@5.1.7") is refused under Yarn 4 and Yarn 1.
+    alias_proj = tmp_path / "yarn4_npm_alias"
+    alias_proj.mkdir()
+    (alias_proj / "index.js").write_text("console.log(1);\n", encoding="utf-8")
+    (alias_proj / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "alias-agent",
+                "packageManager": "yarn@4.5.3",
+                "dependencies": {"db": "npm:sqlite3@5.1.7"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (alias_proj / "yarn.lock").write_text(
+        '__metadata:\n  version: 8\n\n'
+        '"db@npm:sqlite3@5.1.7":\n'
+        '  version: 5.1.7\n'
+        '  resolution: "sqlite3@npm:5.1.7"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(BundleAuthorError, match="runtime_node_native_addon_unsupported") as exc:
+        _plan_node_process(
+            alias_proj,
+            name="agent",
+            root=alias_proj,
+            run_override=["node", "index.js"],
+            control=True,
+            needs_secrets=False,
+        )
+    assert "sqlite3" in str(exc.value)
