@@ -1,0 +1,6 @@
+order_id,status,amount
+ORD-101,paid,125.50
+ORD-102,refunded,40.00
+ORD-103,paid,84.25
+ORD-104,paid,190.25
+ORD-105,refunded,15.00
