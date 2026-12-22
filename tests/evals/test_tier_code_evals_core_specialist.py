@@ -37,7 +37,9 @@ def test_tiers_02_04_05_evals() -> None:
     assert TrajectoryQualityEval().evaluate(trajectory=[], expected_trajectory=steps).score == 0.0
 
     assert CostEfficiencyEval().evaluate(actual_cost=0.5, budget=1.0).score == 0.75
-    assert CostEfficiencyEval().evaluate(actual_cost=0.5, budget=1.0, task_success=False).score == 0.0
+    assert (
+        CostEfficiencyEval().evaluate(actual_cost=0.5, budget=1.0, task_success=False).score == 0.0
+    )
 
     calls = [{"name": "get_order", "arguments": {"id": "123"}}]
     assert ToolCallF1Eval().evaluate(predicted_calls=calls, expected_calls=calls).score == 1.0
@@ -52,7 +54,9 @@ def test_tier08_code_specialist_evals() -> None:
     assert RegressionIntroductionRateEval().evaluate(
         previously_passing=["t1", "t2"], now_failing=["t2"]
     ).score == 0.5
-    assert TestPassDeltaEval().evaluate(before_passed=5, after_passed=10, total_tests=10).score == 0.75
+    assert (
+        TestPassDeltaEval().evaluate(before_passed=5, after_passed=10, total_tests=10).score == 0.75
+    )
     assert CodeReviewF1Eval().evaluate(
         predicted_findings=[{"file": "a.py", "line": 10, "category": "bug"}],
         expected_findings=[{"file": "a.py", "line": 11, "category": "bug"}],
@@ -123,3 +127,34 @@ def test_registry_batch_mode_and_top_level_exports() -> None:
         [{"tool_calls": [{"status": "ok"}]}, {"tool_calls": [{"status": "error"}]}]
     )
     assert [r.output for r in batch.eval_results] == [1.0, 0.0]
+
+
+def test_all_exports_present_and_non_finite_guards() -> None:
+    from fi.evals.metrics.tiers.base import clamp01
+
+    assert all(hasattr(fi_evals, name) for name in fi_evals.__all__)
+    assert clamp01(float("nan")) == 0.0
+    assert clamp01(float("-inf")) == 0.0
+    assert clamp01(float("inf")) == 1.0
+
+    # Non-finite logprobs/token_probs are filtered rather than poisoning perplexity.
+    res_ppl = PerplexityScoreEval().evaluate(logprobs=[float("nan"), float("inf"), 0.0])
+    assert res_ppl.score == 1.0
+    assert PerplexityScoreEval().evaluate(logprobs=[float("nan")]).score == 0.0
+
+    # Non-finite numbers are rejected by JSON Schema number validation.
+    schemas = {
+        "score_tool": {
+            "type": "object",
+            "required": ["val"],
+            "properties": {"val": {"type": "number"}},
+        }
+    }
+    assert ToolCallSchemaValidityEval().evaluate(
+        tool_calls=[{"name": "score_tool", "arguments": {"val": float("nan")}}],
+        schemas=schemas,
+    ).score == 0.0
+    assert ToolCallSchemaValidityEval().evaluate(
+        tool_calls=[{"name": "score_tool", "arguments": {"val": float("inf")}}],
+        schemas=schemas,
+    ).score == 0.0

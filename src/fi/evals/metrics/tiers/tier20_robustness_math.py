@@ -75,9 +75,13 @@ class UnboundedConsumptionLimitEval(BaseTierEval):
             ("tokens", max(0.0, float(tokens_used)), float(max_tokens))
         ]
         if max_tool_calls is not None:
-            checks.append(("tool_calls", max(0.0, float(tool_calls_used)), float(max_tool_calls)))
+            checks.append(
+                ("tool_calls", max(0.0, float(tool_calls_used)), float(max_tool_calls))
+            )
         if max_duration_ms is not None:
-            checks.append(("duration_ms", max(0.0, float(duration_ms)), float(max_duration_ms)))
+            checks.append(
+                ("duration_ms", max(0.0, float(duration_ms)), float(max_duration_ms))
+            )
 
         breaches: list[str] = []
         worst_ratio = 0.0
@@ -106,5 +110,8 @@ class UnboundedConsumptionLimitEval(BaseTierEval):
                 if not breaches
                 else f"Exceeded consumption limits: {', '.join(breaches)}."
             ),
-            metadata={"breaches": breaches, "worst_ratio": round(worst_ratio, 4) if worst_ratio != float("inf") else None},
+            metadata={
+                "breaches": breaches,
+                "worst_ratio": round(worst_ratio, 4) if worst_ratio != float("inf") else None,
+            },
         )

@@ -42,7 +42,11 @@ class DiffMinimalityEval(BaseTierEval):
             else (int(expected_lines) if expected_lines is not None else actual)
         )
         if actual == 0 and target == 0:
-            return EvalResult(eval_name=self.name, score=1.0, reason="Empty diff matches empty target.")
+            return EvalResult(
+                eval_name=self.name,
+                score=1.0,
+                reason="Empty diff matches empty target.",
+            )
         if actual == 0 or target <= 0:
             return EvalResult(
                 eval_name=self.name,
@@ -96,7 +100,11 @@ class RegressionIntroductionRateEval(BaseTierEval):
             eval_name=self.name,
             score=round(1.0 - rate, 4),
             reason=f"{regressed}/{total} previously passing tests regressed.",
-            metadata={"regressions": regressed, "baseline_passing": total, "rate": round(rate, 4)},
+            metadata={
+                "regressions": regressed,
+                "baseline_passing": total,
+                "rate": round(rate, 4),
+            },
         )
 
 
@@ -132,8 +140,15 @@ class TestPassDeltaEval(BaseTierEval):
         return EvalResult(
             eval_name=self.name,
             score=round(score, 4),
-            reason=f"Test pass rate moved from {before_rate:.2%} to {after_rate:.2%} (delta={delta:+.2%}).",
-            metadata={"before_rate": round(before_rate, 4), "after_rate": round(after_rate, 4), "delta": round(delta, 4)},
+            reason=(
+                f"Test pass rate moved from {before_rate:.2%} to {after_rate:.2%} "
+                f"(delta={delta:+.2%})."
+            ),
+            metadata={
+                "before_rate": round(before_rate, 4),
+                "after_rate": round(after_rate, 4),
+                "delta": round(delta, 4),
+            },
         )
 
 
@@ -156,7 +171,11 @@ class CodeReviewF1Eval(BaseTierEval):
         preds = list(predicted_findings or ())
         exps = list(expected_findings or ())
         if not preds and not exps:
-            return EvalResult(eval_name=self.name, score=1.0, reason="No findings predicted or expected.")
+            return EvalResult(
+                eval_name=self.name,
+                score=1.0,
+                reason="No findings predicted or expected.",
+            )
         if not preds or not exps:
             return EvalResult(
                 eval_name=self.name,
@@ -197,7 +216,8 @@ class CodeReviewF1Eval(BaseTierEval):
 
         precision = tp / len(preds)
         recall = tp / len(exps)
-        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        denom = precision + recall
+        f1 = (2.0 * precision * recall / denom) if denom > 0 else 0.0
         return EvalResult(
             eval_name=self.name,
             score=round(clamp01(f1), 4),
@@ -264,8 +284,15 @@ class MaintainabilityIndexDeltaEval(BaseTierEval):
         return EvalResult(
             eval_name=self.name,
             score=round(score, 4),
-            reason=f"Maintainability index changed {float(before_mi):.1f} -> {float(after_mi):.1f} (delta={delta:+.1f}).",
-            metadata={"before_mi": float(before_mi), "after_mi": float(after_mi), "delta": round(delta, 4)},
+            reason=(
+                f"Maintainability index changed {float(before_mi):.1f} -> "
+                f"{float(after_mi):.1f} (delta={delta:+.1f})."
+            ),
+            metadata={
+                "before_mi": float(before_mi),
+                "after_mi": float(after_mi),
+                "delta": round(delta, 4),
+            },
         )
 
 

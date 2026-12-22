@@ -28,13 +28,20 @@ class PerplexityScoreEval(BaseTierEval):
         _ = kwargs
         lps: list[float] = []
         if logprobs is not None:
-            lps = [float(x) for x in logprobs if x is not None and not isinstance(x, bool)]
+            for x in logprobs:
+                if x is None or isinstance(x, bool):
+                    continue
+                xf = float(x)
+                if math.isfinite(xf):
+                    lps.append(xf)
         elif token_probs is not None:
             for p in token_probs:
                 if p is None or isinstance(p, bool):
                     continue
-                pf = max(1e-12, min(1.0, float(p)))
-                lps.append(math.log(pf))
+                pf = float(p)
+                if not math.isfinite(pf):
+                    continue
+                lps.append(math.log(max(1e-12, min(1.0, pf))))
         if not lps:
             return EvalResult(
                 eval_name=self.name,

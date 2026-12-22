@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from abc import abstractmethod
 from typing import Any, Dict, List, Optional, Union, overload
@@ -20,8 +21,13 @@ class TierEvalInput(BaseMetricInput):
 
 
 def clamp01(value: float) -> float:
-    """Clamp a float to the closed unit interval ``[0.0, 1.0]``."""
-    return max(0.0, min(1.0, float(value)))
+    """Clamp a float to ``[0.0, 1.0]``, mapping NaN/-inf to 0.0 and +inf to 1.0."""
+    num = float(value)
+    if math.isnan(num):
+        return 0.0
+    if math.isinf(num):
+        return 1.0 if num > 0.0 else 0.0
+    return max(0.0, min(1.0, num))
 
 
 class BaseTierEval(BaseMetric[TierEvalInput]):

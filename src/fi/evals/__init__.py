@@ -92,6 +92,7 @@ from .streaming import (  # noqa: E402, F401
 # ---------------------------------------------------------------------------
 from .metrics.tiers import (  # noqa: E402, F401
     BaseTierEval,
+    TierEvalInput,
     TIER_EVAL_CLASSES,
     TrajectoryQualityEval,
     CostEfficiencyEval,

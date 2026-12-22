@@ -310,5 +310,9 @@ class TrajectoryLengthRatioEval(BaseTierEval):
             eval_name=self.name,
             score=round(score, 4),
             reason=f"Length ratio={ratio:.2f} ({actual} actual / {optimal} optimal).",
-            metadata={"actual_length": actual, "optimal_length": optimal, "ratio": round(ratio, 4)},
+            metadata={
+                "actual_length": actual,
+                "optimal_length": optimal,
+                "ratio": round(ratio, 4),
+            },
         )

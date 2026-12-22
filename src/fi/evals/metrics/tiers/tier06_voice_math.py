@@ -19,7 +19,7 @@ from ...local.voice.math import (
 from .base import BaseTierEval, clamp01
 
 _REPROMPT_RE = re.compile(
-    r"(sorry|pardon|repeat|say that again|didn't catch|did not catch|could you clarify)",
+    r"\b(sorry|pardon|repeat|say that again|didn\'t catch|did not catch|could you clarify)\b",
     re.IGNORECASE,
 )
 
@@ -438,7 +438,11 @@ class ConsistencyIndexEval(BaseTierEval):
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
-        vals = [float(s) for s in (scores or ()) if s is not None and not isinstance(s, bool)]
+        vals = [
+            float(s)
+            for s in (scores or ())
+            if s is not None and not isinstance(s, bool) and math.isfinite(float(s))
+        ]
         if len(vals) <= 1:
             return EvalResult(
                 eval_name=self.name,
@@ -454,6 +458,9 @@ class ConsistencyIndexEval(BaseTierEval):
         return EvalResult(
             eval_name=self.name,
             score=round(consistency, 4),
-            reason=f"Consistency={consistency:.2f} (mean={mean:.2f}, std={std:.3f}, n={len(vals)}).",
+            reason=(
+                f"Consistency={consistency:.2f} "
+                f"(mean={mean:.2f}, std={std:.3f}, n={len(vals)})."
+            ),
             metadata={"count": len(vals), "mean": round(mean, 4), "std": round(std, 4)},
         )

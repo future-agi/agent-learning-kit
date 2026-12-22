@@ -63,7 +63,10 @@ def test_tier06_voice_evals_happy_and_edge_cases() -> None:
         sessions=[{"contained": True}, {"escalated": True}]
     ).score == 0.5
     assert FirstContactResolutionEval().evaluate(
-        sessions=[{"resolved": True, "repeat_contact": False}, {"resolved": True, "repeat_contact": True}]
+        sessions=[
+            {"resolved": True, "repeat_contact": False},
+            {"resolved": True, "repeat_contact": True},
+        ]
     ).score == 0.5
 
     long_text = " ".join(["word"] * 150)
@@ -131,3 +134,16 @@ def test_tier09_simulation_evals_happy_and_edge_cases() -> None:
     assert EscalationRateUnderStressEval().evaluate(
         stress_runs=[{"escalated": False}, {"escalated": True}]
     ).score == 0.5
+
+
+def test_reprompt_word_boundaries_and_consistency_non_finite() -> None:
+    tx = [
+        {"role": "assistant", "text": "Pardon?"},
+        {"role": "assistant", "text": "Could you clarify?"},
+        {"role": "assistant", "text": "Confirmed, your order is scheduled."},
+    ]
+    res = RepromptRateEval().evaluate(transcript=tx)
+    assert res.score == round(1.0 - (2 / 3), 4)
+
+    res_nan = ConsistencyIndexEval().evaluate(scores=[0.9, float("nan"), float("inf"), 0.9])
+    assert res_nan.score == 1.0

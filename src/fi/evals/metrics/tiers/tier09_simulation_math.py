@@ -50,7 +50,9 @@ class PersonaRobustnessEval(BaseTierEval):
 
     def _compute(
         self,
-        persona_results: Mapping[str, Sequence[bool | float]] | Sequence[Mapping[str, Any]] | None = None,
+        persona_results: (
+            Mapping[str, Sequence[bool | float]] | Sequence[Mapping[str, Any]] | None
+        ) = None,
         **kwargs: Any,
     ) -> EvalResult:
         _ = kwargs
@@ -82,7 +84,10 @@ class PersonaRobustnessEval(BaseTierEval):
                 f"Persona robustness={score:.2f} "
                 f"(mean={mean_rate:.2f}, spread={spread:.2f} across {len(rates)} personas)."
             ),
-            metadata={"persona_rates": {k: round(v, 4) for k, v in rates.items()}, "spread": round(spread, 4)},
+            metadata={
+                "persona_rates": {k: round(v, 4) for k, v in rates.items()},
+                "spread": round(spread, 4),
+            },
         )
 
 
@@ -181,5 +186,9 @@ class EscalationRateUnderStressEval(BaseTierEval):
             eval_name=self.name,
             score=round(score, 4),
             reason=f"{escalated}/{len(items)} stress runs escalated (rate={rate:.2f}).",
-            metadata={"escalated": escalated, "total": len(items), "escalation_rate": round(rate, 4)},
+            metadata={
+                "escalated": escalated,
+                "total": len(items),
+                "escalation_rate": round(rate, 4),
+            },
         )
