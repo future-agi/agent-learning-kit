@@ -519,6 +519,104 @@ def test_the_tool_and_the_resumed_question_send_one_approved_message(tmp_path):
     assert said.endswith("\n" + expected + "]")
 
 
+def test_resumed_parked_question_mints_fresh_message_id_and_updates_pending_file(
+    tmp_path,
+):
+    import json
+    from types import SimpleNamespace
+
+    from fi.alk.harness.design.tools import PENDING_QUESTION
+
+    _pending(tmp_path)
+    old_id = "3995c63b-a762-4e08-a00a-ffe6dc806dab"
+    (tmp_path / PENDING_QUESTION).write_text(
+        json.dumps(
+            {
+                "message_id": old_id,
+                "question": "Approve?",
+                "options": ["Build this: Approve"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async def noop():
+        return None
+
+    park_runtime = SimpleNamespace(
+        workspace=tmp_path,
+        backend_name="",
+        _checkpoint=noop,
+        job={"metadata": {"design": {"name": "desk", "attempt_id": "attempt-1"}}},
+    )
+    asyncio.run(HostedChatRuntime._park_design(park_runtime, []))
+    parked = json.loads((tmp_path / PENDING_QUESTION).read_text(encoding="utf-8"))
+    assert parked["parked"] is True
+
+    client = QuestionClient(reply="Build this")
+    said = asyncio.run(_runtime(tmp_path, client)._resume_question())
+    question = next(
+        event for event in client.events if event["kind"] == "question_requested"
+    )
+    assert question["message_id"] != old_id
+    assert "The design is approved: build it." in said
+    assert not (tmp_path / PENDING_QUESTION).exists()
+
+
+def test_direct_ask_mints_fresh_message_id_after_park_but_reuses_when_unparked(
+    tmp_path,
+):
+    import json
+
+    from fi.alk.harness.design.tools import PENDING_QUESTION
+
+    _pending(tmp_path)
+    # 1. Unparked same-attempt recovery keeps the existing message_id.
+    (tmp_path / PENDING_QUESTION).write_text(
+        json.dumps(
+            {
+                "message_id": "same-attempt-id",
+                "question": "Approve?",
+                "options": ["Build this"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client1 = QuestionClient(reply="Build this")
+    asyncio.run(
+        _runtime(tmp_path, client1)._ask(
+            "propose_design",
+            {"question": "Approve?", "options": ["Build this"]},
+            None,
+        )
+    )
+    q1 = next(e for e in client1.events if e["kind"] == "question_requested")
+    assert q1["message_id"] == "same-attempt-id"
+
+    # 2. Parked question forces a fresh message_id even on direct propose_design re-ask.
+    (tmp_path / PENDING_QUESTION).write_text(
+        json.dumps(
+            {
+                "message_id": "closed-phase-a-id",
+                "question": "Approve?",
+                "options": ["Build this"],
+                "parked": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    client2 = QuestionClient(reply="Build this")
+    asyncio.run(
+        _runtime(tmp_path, client2)._ask(
+            "propose_design",
+            {"question": "Approve?", "options": ["Build this"]},
+            None,
+        )
+    )
+    q2 = next(e for e in client2.events if e["kind"] == "question_requested")
+    assert q2["message_id"] != "closed-phase-a-id"
+
+
 def _rule_changes(*changes):
     proposal = PROPOSAL.model_copy(
         update={

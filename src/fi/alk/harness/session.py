@@ -635,6 +635,7 @@ class Stage:
                         "turns": received.turns,
                         "cost_usd": received.cost_usd,
                         "error": turn.error,
+                        "api_error_status": received.api_error_status,
                         "models": sorted(received.models),
                         "unexpected_model": sorted(unexpected),
                     },

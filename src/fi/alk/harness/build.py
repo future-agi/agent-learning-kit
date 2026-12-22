@@ -104,6 +104,7 @@ def blockers(
                 from .tool_certification import (
                     adk_agent_tool_lookup,
                     framework_coordination,
+                    mcp_framework_tool,
                     traced_framework_tool,
                 )
 
@@ -117,6 +118,9 @@ def blockers(
                     continue
                 if entry is not None and traced_framework_tool(entry, source_path):
                     # The agent runs it; bundle_author_v2's source bindings trace its calls.
+                    continue
+                if entry is not None and mcp_framework_tool(entry, source_path):
+                    # Registered on an MCP/FastMCP server inside a method/factory; observed at runtime.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "
