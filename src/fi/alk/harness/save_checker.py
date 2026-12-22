@@ -69,7 +69,9 @@ WATCH_CAP = 1024 * 1024 * 1024
 
 STAGES = ("contract", "tool_evidence", "prompt_copy", "model", "runtime")
 _PARTS = ("scan", "instrumentation")
-_SCAN_LATE = "not checked in time: the folder's checks are still running; submit it once, alone"
+_SCAN_LATE = (
+    "not checked in time: the folder's checks are still running; submit it once, alone"
+)
 _SAVE_LATE = "not checked in time: submit it once, alone"
 _GONE: dict[str, Any] = {"id": None, "kind": "gone"}
 
@@ -108,7 +110,10 @@ class ChildKeepsEnding(SaveChecksFailed):
             f"The save-checks child kept ending {deaths} times in a row. "
             "Nothing was saved, and this reading can't save a contract.",
         )
-        self.error, self.message = "ChildKeepsEnding", f"the child ended {deaths} times in a row"
+        self.error, self.message = (
+            "ChildKeepsEnding",
+            f"the child ended {deaths} times in a row",
+        )
         self.deaths = deaths
 
 
@@ -158,7 +163,9 @@ async def _by(awaitable: Any, deadline: float) -> Any:
     if sys.version_info >= (3, 11):
         async with asyncio.timeout_at(deadline):
             return await awaitable
-    return await asyncio.wait_for(awaitable, max(deadline - asyncio.get_running_loop().time(), 0.0))
+    return await asyncio.wait_for(
+        awaitable, max(deadline - asyncio.get_running_loop().time(), 0.0)
+    )
 
 
 def _log_failed(part: str, message: dict[str, Any]) -> None:
@@ -166,12 +173,15 @@ def _log_failed(part: str, message: dict[str, Any]) -> None:
     # masking doesn't hide, so they go to DEBUG.
     logger.error("save checker: %s failed in the child: %s", part, message.get("error"))
     logger.debug(
-        "save checker: %s failed in the child: %s\n%s", part, message.get("message"), message.get("trace")
+        "save checker: %s failed in the child: %s\n%s",
+        part,
+        message.get("message"),
+        message.get("trace"),
     )
 
 
 def default_mode() -> Mode:
-    """"thread" when ALK_SAVE_CHECKS == "thread" or forkserver isn't available; else "child"."""
+    """ "thread" when ALK_SAVE_CHECKS == "thread" or forkserver isn't available; else "child"."""
     if os.environ.get("ALK_SAVE_CHECKS") == "thread":
         return "thread"
     if "forkserver" not in multiprocessing.get_all_start_methods():
@@ -284,7 +294,11 @@ class SaveChecker:
         mode: Mode | None = None,
         stand_in: str | None = None,
     ) -> None:
-        self._scan_root, self._source_root, self._subfolder = scan_root, source_root, subfolder
+        self._scan_root, self._source_root, self._subfolder = (
+            scan_root,
+            source_root,
+            subfolder,
+        )
         self._mode: Mode = mode or default_mode()
         self._stand_in = stand_in
         self.ran_in_child = 0
@@ -300,7 +314,9 @@ class SaveChecker:
         self._instrumentation_unknown = False
         self._failures = {part: 0 for part in _PARTS}
         self._failure: dict[str, tuple[str, str]] = {}
-        self._watchers: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+        self._watchers: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+        ] = []
         self._child: _Child | None = None
         self._session: _Session | None = None
         self._ids = itertools.count(1)
@@ -316,8 +332,11 @@ class SaveChecker:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock: asyncio.Lock | None = None
         self._warned: set[str] = set()
-        # Thread mode's own scan, one shared task per loop, as the contract tool kept it.
-        self._thread_task: asyncio.Future[tuple[list[str], frozenset[str]]] | None = None
+        # Thread mode's own scan and instrumentation, one shared task per loop.
+        self._thread_task: asyncio.Future[tuple[list[str], frozenset[str]]] | None = (
+            None
+        )
+        self._thread_instrumentation_task: asyncio.Future[str] | None = None
         self._reach: list[Path] = []
         self._scanned_here = False
         wanted = scan_root is not None or source_root is not None
@@ -349,12 +368,17 @@ class SaveChecker:
             return await self._thread_scan(deadline=deadline)
         self.start()
         seen = self.failures_seen() if seen is None else seen
-        answer = await self._until(lambda: self._scan_ready(seen), deadline, session=True)
+        answer = await self._until(
+            lambda: self._scan_ready(seen), deadline, session=True
+        )
         if isinstance(answer, _Thread):
             self._note_closed()
             return await self._thread_scan(deadline=deadline)
         if answer is None:
-            logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
+            logger.warning(
+                "save checker: the save's deadline passed in %s; nothing saved",
+                "session",
+            )
             return NotInTime(_late(_SCAN_LATE))
         return answer
 
@@ -374,18 +398,33 @@ class SaveChecker:
         loop = asyncio.get_running_loop()
         if self._in_thread(loop):
             return await self._thread_check(
-                payload, require_setup_contract, provider_owned_tools, asked, held, deadline=deadline
+                payload,
+                require_setup_contract,
+                provider_owned_tools,
+                asked,
+                held,
+                deadline=deadline,
             )
         self.start()
         seen = self.failures_seen() if seen is None else seen
-        parts = await self._until(lambda: self._parts_ready(seen), deadline, session=True)
+        parts = await self._until(
+            lambda: self._parts_ready(seen), deadline, session=True
+        )
         if isinstance(parts, _Thread):
             self._note_closed()
             return await self._thread_check(
-                payload, require_setup_contract, provider_owned_tools, asked, held, deadline=deadline
+                payload,
+                require_setup_contract,
+                provider_owned_tools,
+                asked,
+                held,
+                deadline=deadline,
             )
         if parts is None:
-            logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
+            logger.warning(
+                "save checker: the save's deadline passed in %s; nothing saved",
+                "session",
+            )
             return NotInTime(_late(_SAVE_LATE))
         lock = self._lock
         assert lock is not None
@@ -393,26 +432,38 @@ class SaveChecker:
             await _by(lock.acquire(), deadline)
         except asyncio.TimeoutError:
             logger.warning(
-                "save checker: the save's deadline passed in %s; nothing saved", ", ".join(STAGES)
+                "save checker: the save's deadline passed in %s; nothing saved",
+                ", ".join(STAGES),
             )
             return NotInTime(_late(_SAVE_LATE))
         if loop.time() >= deadline:
             # The lock came with no time left: sending would only get a healthy child killed.
             lock.release()
             logger.warning(
-                "save checker: the save's deadline passed in %s; nothing saved", ", ".join(STAGES)
+                "save checker: the save's deadline passed in %s; nothing saved",
+                ", ".join(STAGES),
             )
             return NotInTime(_late(_SAVE_LATE))
         try:
             result = await self._save(
-                payload, require_setup_contract, provider_owned_tools, asked, held, deadline
+                payload,
+                require_setup_contract,
+                provider_owned_tools,
+                asked,
+                held,
+                deadline,
             )
         finally:
             lock.release()
         if isinstance(result, _Thread):
             self._note_closed()
             return await self._thread_check(
-                payload, require_setup_contract, provider_owned_tools, asked, held, deadline=deadline
+                payload,
+                require_setup_contract,
+                provider_owned_tools,
+                asked,
+                held,
+                deadline=deadline,
             )
         return result
 
@@ -427,7 +478,9 @@ class SaveChecker:
             if session is not None and session.timer is not None:
                 session.timer.cancel()
         except Exception:
-            logger.warning("save checker: closing could not read its state", exc_info=True)
+            logger.warning(
+                "save checker: closing could not read its state", exc_info=True
+            )
         try:
             if child is not None:
                 self._kill(child, "close", restart=False)
@@ -438,7 +491,9 @@ class SaveChecker:
                 # A start still running sees the close and kills what it started.
                 thread.join(JOIN_SECONDS)
         except Exception:
-            logger.warning("save checker: the start thread could not be joined", exc_info=True)
+            logger.warning(
+                "save checker: the start thread could not be joined", exc_info=True
+            )
         try:
             with self._cache_lock:
                 last = self._child
@@ -449,7 +504,9 @@ class SaveChecker:
         try:
             self._notify()
         except Exception:
-            logger.warning("save checker: waiting calls could not be woken", exc_info=True)
+            logger.warning(
+                "save checker: waiting calls could not be woken", exc_info=True
+            )
 
     # -- which path a call takes -----------------------------------------------------------
 
@@ -470,14 +527,17 @@ class SaveChecker:
         elif self._loop is not loop:
             # The child serves one loop; another loop's call keeps today's in-process path.
             self._warn_once(
-                "other loop", "save checker: a call from a second event loop runs in this process"
+                "other loop",
+                "save checker: a call from a second event loop runs in this process",
             )
             return True
         return False
 
     def _note_closed(self) -> None:
         if self._closed:
-            self._warn_once("closed", "save checker: closed; running the checks in this process")
+            self._warn_once(
+                "closed", "save checker: closed; running the checks in this process"
+            )
 
     def _warn_once(self, key: str, text: str) -> None:
         with self._cache_lock:
@@ -511,7 +571,10 @@ class SaveChecker:
         ):
             scan = asyncio.ensure_future(
                 asyncio.to_thread(
-                    tools._tools_in_agent_folder, self._scan_root, self._subfolder, self._reach
+                    tools._tools_in_agent_folder,
+                    self._scan_root,
+                    self._subfolder,
+                    self._reach,
                 )
             )
             self._thread_task = scan
@@ -519,10 +582,79 @@ class SaveChecker:
         try:
             found, cut = await _by(asyncio.shield(scan), deadline)
         except asyncio.TimeoutError:
-            logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
+            logger.warning(
+                "save checker: the save's deadline passed in %s; nothing saved",
+                "session",
+            )
             return NotInTime(_late(_SCAN_LATE))
         self._scanned_here = True
         return ScanAnswer(found, cut)
+
+    def _detect_thread_instrumentation(self) -> str:
+        """Compute instrumentation in thread mode using the same calls as ``save_child._session_job``."""
+        if self._source_root is None:
+            return "none"
+        from . import agent_type_check, instrumentation_evidence, source_folder
+
+        if not self._subfolder:
+            return instrumentation_evidence.detect_instrumentation(self._source_root)
+        try:
+            folder = source_folder.agent_folder(self._source_root, self._subfolder)
+            # Mirror save_child._session_job: reuse this process's reach only when a
+            # completed scan walked the same root; otherwise walk the subfolder afresh.
+            reached = (
+                list(self._reach)
+                if self._scanned_here
+                and self._scan_root is not None
+                and self._scan_root == self._source_root
+                else agent_type_check.code_the_agent_reaches(
+                    self._source_root, self._subfolder
+                )
+            )
+        except source_folder.SubfolderNotFound:
+            # The save refuses the folder itself; instrumentation has nothing to read.
+            return "none"
+        return instrumentation_evidence.detect_instrumentation(folder, reached)
+
+    async def _thread_instrumentation(self, *, deadline: float) -> str | None:
+        with self._cache_lock:
+            cached = self._instrumentation
+        if cached is not None:
+            return cached
+        loop = asyncio.get_running_loop()
+        task = self._thread_instrumentation_task
+        if (
+            task is None
+            or task.get_loop() is not loop
+            or (task.done() and (task.cancelled() or task.exception() is not None))
+        ):
+            task = asyncio.ensure_future(
+                asyncio.to_thread(self._detect_thread_instrumentation)
+            )
+
+            def _store(done: asyncio.Future[str]) -> None:
+                if done.cancelled() or done.exception() is not None:
+                    return
+                value = done.result()
+                with self._cache_lock:
+                    if self._instrumentation is None:
+                        self._instrumentation = value
+
+            task.add_done_callback(_store)
+            self._thread_instrumentation_task = task
+        # Shielded: one save timing out or cancelled must not discard the in-flight scan.
+        try:
+            value = await _by(asyncio.shield(task), deadline)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "save checker: the save's deadline passed in %s; nothing saved",
+                "session",
+            )
+            return None
+        with self._cache_lock:
+            if self._instrumentation is None:
+                self._instrumentation = value
+        return value
 
     async def _thread_check(
         self,
@@ -538,6 +670,10 @@ class SaveChecker:
 
         with self._cache_lock:
             instrumentation = self._instrumentation
+        if instrumentation is None and self._source_root is not None:
+            instrumentation = await self._thread_instrumentation(deadline=deadline)
+            if instrumentation is None:
+                return NotInTime(_late(_SAVE_LATE))
         extra: dict[str, Any] = {}
         if instrumentation is not None:
             extra["instrumentation"] = instrumentation
@@ -562,7 +698,8 @@ class SaveChecker:
             )
         except asyncio.TimeoutError:
             logger.warning(
-                "save checker: the save's deadline passed in %s; nothing saved", ", ".join(STAGES)
+                "save checker: the save's deadline passed in %s; nothing saved",
+                ", ".join(STAGES),
             )
             return NotInTime(_late(_SAVE_LATE))
         if isinstance(checked, dict):
@@ -630,7 +767,9 @@ class SaveChecker:
             return child
         return None
 
-    async def _until(self, condition: Callable[[], Any], deadline: float, *, session: bool = False) -> Any:
+    async def _until(
+        self, condition: Callable[[], Any], deadline: float, *, session: bool = False
+    ) -> Any:
         """``condition()``'s first answer that isn't None, or None once ``deadline`` passes."""
         loop = asyncio.get_running_loop()
         while True:
@@ -786,7 +925,9 @@ class SaveChecker:
             with self._cache_lock:
                 self._deaths = 0
             _log_failed("save", message)
-            raise SaveChecksFailed(str(message.get("error")), str(message.get("message")))
+            raise SaveChecksFailed(
+                str(message.get("error")), str(message.get("message"))
+            )
         if kind == "cut":
             logger.warning(
                 "save checker: the save's deadline passed in %s; nothing saved",
@@ -799,7 +940,11 @@ class SaveChecker:
 
             asked.update(last.get("asked") or [])
             held.update(last.get("held") or {})
-            arrived = sorted(payload) if isinstance(payload, dict) else [type(payload).__name__]
+            arrived = (
+                sorted(payload)
+                if isinstance(payload, dict)
+                else [type(payload).__name__]
+            )
             return Refused(_problems(problems, arrived))
         return NotInTime(_late(_SAVE_LATE))
 
@@ -883,7 +1028,9 @@ class SaveChecker:
             try:
                 child.process.kill()
             except Exception:
-                logger.warning("save checker: the child could not be killed", exc_info=True)
+                logger.warning(
+                    "save checker: the child could not be killed", exc_info=True
+                )
             self._spawn(self._replace, child)
         self._notify()
 
@@ -893,7 +1040,11 @@ class SaveChecker:
         cut_now = False
         with self._cache_lock:
             session = self._session
-            if session is None or session.child is not child or message.get("id") != session.id:
+            if (
+                session is None
+                or session.child is not child
+                or message.get("id") != session.id
+            ):
                 return
             session.pending.discard(part)
             if kind == "failed":
@@ -909,7 +1060,8 @@ class SaveChecker:
                         )
             elif part == "scan" and self._scan is None:
                 self._scan = ScanAnswer(
-                    list(message.get("found") or []), frozenset(message.get("cut") or [])
+                    list(message.get("found") or []),
+                    frozenset(message.get("cut") or []),
                 )
             elif part == "instrumentation" and not self._has("instrumentation"):
                 self._instrumentation = str(message.get("value"))
@@ -922,14 +1074,19 @@ class SaveChecker:
         if kind == "failed":
             _log_failed(part, message)
         if cut_now:
-            logger.warning("save checker: the session's %s failed twice; it counts as cut", part)
+            logger.warning(
+                "save checker: the session's %s failed twice; it counts as cut", part
+            )
         self._notify()
 
     # -- the child's life ------------------------------------------------------------------
 
     def _spawn(self, work: Callable[..., None], *args: Any) -> None:
         thread = threading.Thread(
-            target=self._guarded, args=(work, *args), name="save-checker-start", daemon=True
+            target=self._guarded,
+            args=(work, *args),
+            name="save-checker-start",
+            daemon=True,
         )
         with self._cache_lock:
             self._start_thread = thread
@@ -1000,13 +1157,17 @@ class SaveChecker:
             # One that is still alive is ended first. After a passed trial it counts as a death,
             # as the watchdog's kills do, so a child that never comes up can't hold the session.
             self._kill(child, "start" if self._trial_passed else "trial", restart=False)
-            self._lost(child, f"the child wasn't up within {START_SECONDS:g} s, or ended first")
+            self._lost(
+                child, f"the child wasn't up within {START_SECONDS:g} s, or ended first"
+            )
             return
         since = time.monotonic()
         if not self._trial_passed:
             answer = self._ask(child, {"kind": "trial"}, since + TRIAL_SECONDS)
             if answer is None:
-                self._lost(child, f"the trial did not answer within {TRIAL_SECONDS:g} s")
+                self._lost(
+                    child, f"the trial did not answer within {TRIAL_SECONDS:g} s"
+                )
                 return
             if answer.get("kind") != "trial":
                 self._lost(child, "the child ended before the trial answered")
@@ -1025,7 +1186,9 @@ class SaveChecker:
                 self._lost(child, "the child ended before the stand-in answered")
                 return
             if answer is None or not answer.get("ok"):
-                detail = "no answer in time" if answer is None else str(answer.get("detail"))
+                detail = (
+                    "no answer in time" if answer is None else str(answer.get("detail"))
+                )
                 with self._cache_lock:
                     self._stand_in_error = (self._stand_in, detail)
                 self._kill(child, "stand_in", restart=False)
@@ -1063,7 +1226,9 @@ class SaveChecker:
                 if self._closed or (until is not None and time.monotonic() > until):
                     return _GONE
 
-    def _ask(self, child: _Child, request: dict[str, Any], until: float) -> dict[str, Any] | None:
+    def _ask(
+        self, child: _Child, request: dict[str, Any], until: float
+    ) -> dict[str, Any] | None:
         rid = next(self._ids)
         with self._cache_lock:
             if child.gone or child.killed is not None:
@@ -1075,7 +1240,9 @@ class SaveChecker:
             self._send(child, {"id": rid, **request})
             while True:
                 try:
-                    message = child.inbox.get(timeout=max(until - time.monotonic(), 0.0))
+                    message = child.inbox.get(
+                        timeout=max(until - time.monotonic(), 0.0)
+                    )
                 except queue.Empty:
                     break
                 if message.get("kind") == "gone" or message.get("id") == rid:
@@ -1107,7 +1274,10 @@ class SaveChecker:
             try:
                 self._dispatch(child, message)
             except Exception:
-                logger.error("save checker: a message from the child could not be handled", exc_info=True)
+                logger.error(
+                    "save checker: a message from the child could not be handled",
+                    exc_info=True,
+                )
         self._gone(child)
 
     def _dispatch(self, child: _Child, message: Any) -> None:
@@ -1138,7 +1308,9 @@ class SaveChecker:
         text = str(message.get("message", ""))
         if message.get("trace"):
             text += "\n" + str(message["trace"])
-        record = target.makeRecord(name, level, "(save checker child)", 0, text, None, None)
+        record = target.makeRecord(
+            name, level, "(save checker child)", 0, text, None, None
+        )
         # Masked here too: the child's logger may be one this process never set a filter on.
         MaskSecrets().filter(record)
         target.handle(record)
@@ -1184,7 +1356,10 @@ class SaveChecker:
             )
         self._notify()
         if deaths >= DEATHS:
-            logger.error("save checker: the child ended %d times in a row; the saves now fail", deaths)
+            logger.error(
+                "save checker: the child ended %d times in a row; the saves now fail",
+                deaths,
+            )
             self._spawn(self._reap, child)
         else:
             self._spawn(self._replace, child)
@@ -1215,7 +1390,9 @@ class SaveChecker:
         # The old reader ends before the new one starts, so one reader reads at a time.
         self._reap(old)
         with self._cache_lock:
-            stop = self._gave_way() or self._stand_in_error is not None or self._worn_out
+            stop = (
+                self._gave_way() or self._stand_in_error is not None or self._worn_out
+            )
         if not stop:
             self._launch()
 
@@ -1261,7 +1438,11 @@ class SaveChecker:
     def _watch(self, child: _Child) -> None:
         while not child.stop.wait(WATCH_INTERVAL):
             with self._cache_lock:
-                busy = child.request is not None and child.killed is None and not child.gone
+                busy = (
+                    child.request is not None
+                    and child.killed is None
+                    and not child.gone
+                )
             if not busy:
                 continue
             rss = _rss(child.pid)
