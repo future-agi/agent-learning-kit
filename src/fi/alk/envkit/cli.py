@@ -303,6 +303,8 @@ def _load_release_pair_releases(
 
 def _load_python_wheel_releases(
     package_dir: Path,
+    *,
+    expected_digest: str | None = None,
 ) -> tuple[Any, Callable[[], None]]:
     backend = _try_load_python_wheel_serve_backend()
     if backend is None:
@@ -318,7 +320,11 @@ def _load_python_wheel_releases(
     cert_out = scratch_root / "certified"
     bundle_root = scratch_root / "bundle"
     try:
-        result = certify_package(package_dir, output_dir=cert_out)
+        result = certify_package(
+            package_dir,
+            output_dir=cert_out,
+            expected_digest=expected_digest,
+        )
         if result.exit_code != EXIT_CERTIFIED:
             what, next_step = _certify_failure_message(
                 result, str(package_dir), is_test=False
@@ -362,6 +368,8 @@ def build_serve_app(
     *,
     host: str = LOOPBACK_HOST,
     port: int = DEFAULT_SERVE_PORT,
+    expected_digest: str | None = None,
+    trust: str | None = None,
 ) -> ServeHandle:
     """Build the local loopback FastAPI app backed by ``ors_router``."""
     if host != LOOPBACK_HOST:
@@ -375,6 +383,11 @@ def build_serve_app(
             f"invalid port {port}; port must be between 1 and 65535.",
             f"pass a port between 1 and 65535 (default {DEFAULT_SERVE_PORT}).",
         )
+    if expected_digest is not None and trust is not None and expected_digest != trust:
+        raise EnvCliError(
+            "conflicting expected_digest and trust digests provided to build_serve_app.",
+            "pass one matching sha256:<hex> digest.",
+        )
 
     target_dir = Path(package_dir).expanduser()
     if not target_dir.is_dir():
@@ -382,6 +395,9 @@ def build_serve_app(
             f"package directory not found: {package_dir}",
             "pass an existing environment directory or run 'alk env init <dir>' first.",
         )
+
+    effective_trust = expected_digest if expected_digest is not None else trust
+    verified_digest = hub.verify_execution_trust(target_dir, trust=effective_trust)
 
     manifest_path = target_dir / MANIFEST_FILENAME
     if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -443,7 +459,10 @@ def build_serve_app(
             isolation_mode=isolation_mode,
         )
     else:
-        releases, cleanup = _load_python_wheel_releases(target_dir)
+        releases, cleanup = _load_python_wheel_releases(
+            target_dir,
+            expected_digest=verified_digest,
+        )
 
     api_key, secret_key = generate_throwaway_key_pair()
     sessions = SessionStore()
@@ -577,6 +596,15 @@ def _certify_failure_message(
         ),
         "output_dir_invalid": (
             f"pass a valid directory path with 'alk env certify {target_label} --out DIR'."
+        ),
+        "base_required": (
+            f"pass '--base <base_path>' to 'alk env {command_name} {target_label}'."
+        ),
+        "license_fork_violation": (
+            f"keep a base-compatible licence in alk-env.toml and re-run 'alk env {command_name} {target_label}'."
+        ),
+        "fork_split_leak": (
+            f"remove base held-out task IDs from the fork train split and re-run 'alk env {command_name} {target_label}'."
         ),
     }
     next_step = next_steps.get(
@@ -846,20 +874,23 @@ def _cmd_doctor(parsed: argparse.Namespace) -> int:
     return 0
 
 
-def _is_fork_package_dir(target_path: Path) -> bool:
-    if not target_path.is_dir():
-        return False
-    manifest_file = target_path / MANIFEST_FILENAME
-    if manifest_file.is_symlink() or not manifest_file.is_file():
-        return False
-    try:
-        manifest = load_manifest(manifest_file)
-    except (ManifestError, ValidationError, OSError):
-        return False
-    return manifest.base is not None and manifest.kind in (
-        PackageKind.PYTHON_WHEEL,
-        PackageKind.RELEASE_PAIR,
-    )
+def _verify_cli_execution_trust(
+    target_path: Path,
+    *,
+    base_path: Path | None,
+    trust: str | None,
+) -> str | None:
+    if base_path is None:
+        return hub.verify_execution_trust(target_path, trust=trust)
+    target_pulled = hub.lookup_pulled_package(target_path)
+    base_pulled = hub.lookup_pulled_package(base_path)
+    if target_pulled is None and base_pulled is not None:
+        verified_target = hub.verify_execution_trust(target_path, trust=None)
+        hub.verify_execution_trust(base_path, trust=trust)
+        return verified_target
+    verified_target = hub.verify_execution_trust(target_path, trust=trust)
+    hub.verify_execution_trust(base_path, trust=None)
+    return verified_target
 
 
 def _cmd_test(parsed: argparse.Namespace) -> int:
@@ -869,20 +900,19 @@ def _cmd_test(parsed: argparse.Namespace) -> int:
             f"package path not found: {parsed.dir}",
             "check the path or run 'alk env init <dir>' to create an environment package.",
         )
-    hub.verify_execution_trust(target_path, trust=getattr(parsed, "trust", None))
+    base_path = Path(parsed.base).expanduser() if parsed.base is not None else None
+    verified_digest = _verify_cli_execution_trust(
+        target_path,
+        base_path=base_path,
+        trust=getattr(parsed, "trust", None),
+    )
 
-    if parsed.base is not None and _is_fork_package_dir(target_path):
-        result = fork.test_fork(
-            target_path,
-            base=Path(parsed.base).expanduser(),
-            task_id=parsed.task,
-        )
-    else:
-        result = test_package(
-            target_path,
-            task_id=parsed.task,
-            base=parsed.base,
-        )
+    result = test_package(
+        target_path,
+        task_id=parsed.task,
+        base=base_path,
+        expected_digest=verified_digest,
+    )
     print(json.dumps(result.certificate, indent=2, sort_keys=True))
 
     if result.exit_code != EXIT_CERTIFIED:
@@ -993,38 +1023,24 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
             f"package path not found: {parsed.dir}",
             "check the path or run 'alk env init <dir>' to create an environment package.",
         )
-    hub.verify_execution_trust(target_path, trust=getattr(parsed, "trust", None))
-
     base_path = Path(parsed.base).expanduser() if parsed.base is not None else None
+    verified_digest = _verify_cli_execution_trust(
+        target_path,
+        base_path=base_path,
+        trust=getattr(parsed, "trust", None),
+    )
+
     output_dir = (
         Path(parsed.out).expanduser()
         if parsed.out is not None
         else default_certify_output_dir(target_path, base_path=base_path)
     )
 
-    if base_path is not None and _is_fork_package_dir(target_path):
-        try:
-            sealed = fork.seal_fork(
-                target_path,
-                base=base_path,
-                output_dir=output_dir,
-            )
-        except fork.ForkError as exc:
-            if exc.payload is not None:
-                print(json.dumps(exc.payload, indent=2, sort_keys=True))
-            raise
-        print(json.dumps(sealed.certificate, indent=2, sort_keys=True))
-        print(
-            f"alk env certify: certified ({sealed.sample.checked}/{sealed.sample.total} tasks). "
-            f"Outputs written to {sealed.output_dir}.",
-            file=sys.stderr,
-        )
-        return EXIT_CERTIFIED
-
     result = certify_package(
         target_path,
         output_dir=output_dir,
         base=base_path,
+        expected_digest=verified_digest,
     )
     print(json.dumps(result.certificate, indent=2, sort_keys=True))
 
@@ -1045,14 +1061,16 @@ def _cmd_certify(parsed: argparse.Namespace) -> int:
 
 
 def _cmd_serve(parsed: argparse.Namespace) -> int:
-    hub.verify_execution_trust(
-        Path(parsed.dir).expanduser(),
+    target_path = Path(parsed.dir).expanduser()
+    verified_digest = hub.verify_execution_trust(
+        target_path,
         trust=getattr(parsed, "trust", None),
     )
     handle = build_serve_app(
         parsed.dir,
         host=parsed.host,
         port=parsed.port,
+        expected_digest=verified_digest,
     )
     try:
         envs_label = ", ".join(handle.environments) or "environment"
@@ -1136,6 +1154,7 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
         )
 
     pulled_entries: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
     if parsed.install_dir is not None:
         install_path = Path(parsed.install_dir).expanduser()
         if install_path.exists() and not install_path.is_dir():
@@ -1144,7 +1163,20 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
                 "pass a directory path to '--install-dir DIR' or omit '--install-dir'.",
             )
         if install_path.is_dir():
-            pulled_entries = release_registry.list_installed_environments(install_path)
+            for item in release_registry.list_installed_environments(install_path):
+                pulled_entries.append(item)
+                raw_path = item.get("install_path")
+                if isinstance(raw_path, str) and raw_path:
+                    seen_paths.add(str(Path(raw_path).expanduser().resolve()))
+
+    for record in hub.list_pulled_packages():
+        resolved_dest = str(Path(record.destination).expanduser().resolve())
+        if resolved_dest in seen_paths:
+            continue
+        seen_paths.add(resolved_dest)
+        entry = record.to_dict()
+        entry.setdefault("install_path", record.destination)
+        pulled_entries.append(entry)
 
     payload = {
         "installed": installed_packages,
@@ -1458,6 +1490,21 @@ def release_registry_cli(args: Sequence[str]) -> int:
                 viewer_owner=parsed.viewer_owner,
                 viewer_org=parsed.org,
                 viewer_team=parsed.team,
+            )
+            install_path = Path(payload["install_path"])
+            inspected = hub._inspect_target_for_trust(install_path)
+            archive_sha = f"sha256:{payload['sha256']}"
+            hub.record_pulled_package(
+                install_path,
+                ref=f"@{payload['owner']}/{payload['name']}@{payload['version']}",
+                handle=str(payload["owner"]),
+                name=str(payload["name"]),
+                version=str(payload["version"]),
+                package_digest=inspected.package_digest or archive_sha,
+                archive_sha256=archive_sha,
+                source=hub.PullSource.REGISTRY,
+                environment_digest=inspected.environment_digest,
+                public_suite_digest=inspected.public_suite_digest,
             )
         elif parsed.subcommand == "installed":
             payload = {

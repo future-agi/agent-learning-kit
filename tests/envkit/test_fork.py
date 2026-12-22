@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import sqlite3
+import tarfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,26 +18,33 @@ import pytest
 from fi.alk import release_registry
 from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
 from fi.alk.cli import main as cli_main
+from fi.alk.envkit import hub as envkit_hub
 from fi.alk.envkit.certify import (
     CERTIFICATE_FILENAME,
     ENVIRONMENT_RELEASE_ARCHIVE,
     EXIT_BAD_INPUT,
     EXIT_CERTIFIED,
     EXIT_REJECTED,
+    EXIT_UNMEASURED,
     PREVIEW_FILENAME,
     PUBLIC_SUITE_RELEASE_ARCHIVE,
     SUITE_RELEASE_ARCHIVE,
     certify_package,
+    test_package,
 )
 from fi.alk.envkit.files import select
 from fi.alk.envkit.fork import (
     ForkError,
+    ForkLicenseError,
     ForkLineageMode,
     apply_fork_overrides,
     fork_package,
     materialize_fork,
     seal_fork,
+    test_fork,
 )
+from fi.alk.envkit.host import IsolationError, PackageHost, PackagePayload
+from fi.alk.extensions.contracts import Task
 from fi.alk.envkit.hub import PullSource
 from fi.alk.envkit.licenses import LicenseViolationError
 from fi.alk.envkit.manifest import (
@@ -43,8 +53,9 @@ from fi.alk.envkit.manifest import (
     PackageKind,
     load_manifest,
 )
-from fi.alk.envkit.package import pack, verify_lock
-from fi.alk.envkit.views import public_suite
+from fi.alk.envkit.package import LOCK_FILENAME, build_lock, pack, verify_lock
+from fi.alk.envkit.views import PublicSuiteError, extract_train_only_suite, public_suite
+from fi.alk.harness import env_certify
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
     POLICY,
@@ -510,7 +521,11 @@ def _build_presealed_release_pair_base(
         implementation=WORLD_IMPLEMENTATION,
     )
     world.close()
-    env_release = seal_environment_release(env_dir, name="ticket_desk")
+    env_release = seal_environment_release(
+        env_dir,
+        name="ticket_desk",
+        metadata={"license_spdx": package_license},
+    )
 
     (suite_dir / "simulator_prompt.md").write_text(
         "You are a customer contacting support about a ticket.\n\n"
@@ -1389,7 +1404,62 @@ override = ["tasks"]
         apply_fork_overrides(downgrade_fork, base=base_dir, destination=tmp_path / "downgrade_mat")
     assert exc_info.value.code == "license_fork_violation"  # type: ignore[attr-defined]
 
-    # Valid proprietary fork with its own data licence gets union of base + fork data licences & NOTICE.
+    # Stripping a base data licence from fork alk-env.toml is refused with license_fork_violation (M4).
+    stripped_data_fork = tmp_path / "stripped_data_fork"
+    _write(
+        stripped_data_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/stripped-data-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Stripped data fork"
+summary = "Attempts to drop base data licence."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "LicenseRef-Proprietary"
+notice = "NOTICE"
+
+[[license.data]]
+spdx = "ODC-By-1.0"
+holder = "Internal Team"
+source_url = "https://internal.example/data"
+attribution = "Internal Team, ODC-By 1.0"
+
+[entrypoints]
+tasks = "fork_pkg.tasks:ForkTasks"
+verifier = "fork_pkg.verify:Held"
+reference = "fork_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(stripped_data_fork, "NOTICE", "Fork Proprietary Notice\n")
+    _write(stripped_data_fork, "src/fork_pkg/__init__.py", "")
+    _write(stripped_data_fork, "src/fork_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(stripped_data_fork, "src/fork_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(LicenseViolationError) as strip_exc:
+        apply_fork_overrides(
+            stripped_data_fork,
+            base=base_dir,
+            destination=tmp_path / "stripped_data_mat",
+        )
+    assert strip_exc.value.code == "license_fork_violation"  # type: ignore[attr-defined]
+
+    # Valid proprietary fork keeping base data licence + adding its own gets deduplicated union & NOTICE.
     valid_fork = tmp_path / "valid_prop_fork"
     _write(
         valid_fork,
@@ -1409,6 +1479,12 @@ answer_exposure = "withheld"
 [license]
 package = "LicenseRef-Proprietary"
 notice = "NOTICE"
+
+[[license.data]]
+spdx = "CC-BY-4.0"
+holder = "Upstream Holder"
+source_url = "https://upstream.example/data"
+attribution = "Upstream Holder, CC BY 4.0"
 
 [[license.data]]
 spdx = "ODC-By-1.0"
@@ -1564,8 +1640,49 @@ override = ["tasks", "events", "persona"]
 
     ep_out = tmp_path / "pw_ep_out"
     sealed_ep = seal_fork(ep_fork, base=base_dir, output_dir=ep_out)
-    assert sealed_ep.lineage_mode is ForkLineageMode.PRESERVED
-    assert sealed_ep.environment_digest == base_env_digest
+    assert sealed_ep.lineage_mode is ForkLineageMode.DERIVED_FROM
+    assert sealed_ep.environment_digest != base_env_digest
+    ep_env_manifest = json.loads(
+        (ep_out / "environment" / ENVIRONMENT_MANIFEST).read_text(encoding="utf-8")
+    )
+    assert ep_env_manifest["provenance"]["derived_from"] == packed_base.package_digest
+    # Overridden events & persona code + world_config entrypoints must survive in environment_release.tar.gz!
+    with tarfile.open(ep_out / ENVIRONMENT_RELEASE_ARCHIVE, mode="r:gz") as env_tar:
+        member_names = set(env_tar.getnames())
+        assert "world/package/src/ep_pkg/events.py" in member_names
+        assert "world/package/src/ep_pkg/persona.py" in member_names
+        world_cfg_f = env_tar.extractfile("world/world_config.json")
+        assert world_cfg_f is not None
+        world_cfg = json.loads(world_cfg_f.read().decode("utf-8"))
+        assert world_cfg["entrypoints"]["events"] == "ep_pkg.events:ForkEvents"
+        assert world_cfg["entrypoints"]["persona"] == "ep_pkg.persona:ForkPersona"
+    # Boot the sealed environment's package directly from environment_release.tar.gz and verify persona & events run!
+    with tarfile.open(ep_out / ENVIRONMENT_RELEASE_ARCHIVE, mode="r:gz") as env_tar:
+        sealed_world_files: dict[str, bytes] = {}
+        for member in env_tar.getmembers():
+            if member.isfile() and member.name.startswith("world/package/"):
+                extracted_f = env_tar.extractfile(member)
+                assert extracted_f is not None
+                sealed_world_files[member.name.removeprefix("world/package/")] = extracted_f.read()
+    sealed_manifest = load_manifest(ep_out / "environment" / WORLD / "package")
+    ep_payload = PackagePayload(
+        manifest=sealed_manifest,
+        world_files=sealed_world_files,
+        verifier_files=sealed_world_files,
+    )
+    with PackageHost(ep_payload) as ep_host:
+        with ep_host.open_world() as ep_world:
+            assert ep_world.persona_opening() == "Hello, I need help updating a parcel address."
+            assert ep_world.persona_reply("Working on it.") == "Thanks for checking."
+            dummy_task = Task(
+                id="ep-check",
+                split="train",
+                prompt="check",
+                data={"parcels": [{"id": "P0", "status": "moving", "address": "1 A"}]},
+                private={},
+            )
+            evts = ep_world.events(dummy_task, seed=0)
+            assert [e.text for e in evts] == ["Dispatch confirmed address update."]
 
 
 def test_release_pair_tasks_and_persona_fork_keeps_exact_environment_digest(
@@ -2080,6 +2197,13 @@ override = ["tasks", "tools"]
         "update_ticket",
         "tag_ticket",
     }
+    # M4: test_fork on an extended release_pair passes AND recertifying fork1_mat preserves `extends` & digest!
+    assert test_fork(fork1, base=root_base).exit_code == EXIT_CERTIFIED
+    recert_ext_out = tmp_path / "ext_fork1_recert"
+    recert_ext = certify_package(fork1_mat, output_dir=recert_ext_out)
+    assert recert_ext.exit_code == EXIT_CERTIFIED
+    assert recert_ext.releases.environment == env1.digest
+    assert load_environment_release(recert_ext_out / "environment").extends is not None
 
     # Redefining an existing base tool is refused!
     bad_ext = tmp_path / "bad_ext"
@@ -2741,9 +2865,20 @@ def test_cli_flow_f3_fork_test_certify_round_trip(
     assert fork_payload["ref"] == "@org/f3-ticket-fork@1.0.0"
     assert load_manifest(fork_dir).splits.test == 0
 
-    # Step 2: `alk env test --base`
+    # Step 2: `alk env test --base` enforces execution trust gate on forked workspace (B6).
     assert (
         cli_main(["env", "test", str(fork_dir), "--base", str(base_dir)])
+        == EXIT_BAD_INPUT
+    )
+    trust_err = capsys.readouterr().err
+    assert "--trust" in trust_err
+    _assert_actionable_error(trust_err)
+
+    fork_digest = build_lock(select(fork_dir, load_manifest(fork_dir)), load_manifest(fork_dir)).digest
+    assert (
+        cli_main(
+            ["env", "test", str(fork_dir), "--base", str(base_dir), "--trust", fork_digest]
+        )
         == EXIT_CERTIFIED
     )
     test_payload = json.loads(capsys.readouterr().out)
@@ -2761,6 +2896,8 @@ def test_cli_flow_f3_fork_test_certify_round_trip(
                 str(base_dir),
                 "--out",
                 str(cert_out),
+                "--trust",
+                fork_digest,
             ]
         )
         == EXIT_CERTIFIED
@@ -2776,3 +2913,863 @@ def test_cli_flow_f3_fork_test_certify_round_trip(
         PUBLIC_SUITE_RELEASE_ARCHIVE,
     ):
         assert (cert_out / artifact).is_file()
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit regression tests (AK-32 B1-B7, M1-M6, m1-m4)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_b1_certified_wheel_base_leaks_zero_suite_or_held_out_and_enforces_historical_splits(
+    tmp_path: Path,
+) -> None:
+    base_dir = _build_python_base(tmp_path / "b1_base", notice_text="Base Wheel Notice\n")
+    base_cert_out = tmp_path / "b1_base_cert"
+    base_cert = certify_package(base_dir, output_dir=base_cert_out)
+    assert base_cert.exit_code == EXIT_CERTIFIED
+    base_pkg_digest = base_cert.certificate["package"]["digest"]
+
+    # Record a historical held-out key in base_cert_out/suite/splits.json (and re-seal digest).
+    splits_path = base_cert_out / "suite" / SPLITS
+    splits_doc = json.loads(splits_path.read_text(encoding="utf-8"))
+    splits_doc["splits"]["hist-test-999"] = "test"
+    splits_path.write_text(json.dumps(splits_doc, indent=2) + "\n", encoding="utf-8")
+    suite_manifest_path = base_cert_out / "suite" / SUITE_MANIFEST
+    suite_doc = json.loads(suite_manifest_path.read_text(encoding="utf-8"))
+    from fi.alk.harness.releases import list_files
+
+    suite_doc["files"] = [r.model_dump() for r in list_files(base_cert_out / "suite", SUITE_MANIFEST)]
+    suite_doc.pop("digest", None)
+    suite_doc["digest"] = _benchmark_release_digest(suite_doc)
+    suite_manifest_path.write_text(json.dumps(suite_doc, indent=2) + "\n", encoding="utf-8")
+
+    fork_dir = tmp_path / "b1_fork"
+    _write(
+        fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/b1-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "B1 certified base fork"
+summary = "Forks from a certified python_wheel output directory."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "b1_pkg.tasks:ForkTasks"
+verifier = "b1_pkg.verify:Held"
+reference = "b1_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{base_pkg_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(fork_dir, "NOTICE", "Fork B1 Notice\n")
+    _write(fork_dir, "src/b1_pkg/__init__.py", "")
+    _write(fork_dir, "src/b1_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(fork_dir, "src/b1_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    mat_dir = tmp_path / "b1_mat"
+    mat = apply_fork_overrides(fork_dir, base=base_cert_out, destination=mat_dir)
+    # Zero suite/public_suite/archives/certificates leaked from certified base; src/ and NOTICE came from pkg_inside!
+    assert (mat_dir / "src" / "parcel_desk" / "world.py").is_file()
+    assert not (mat_dir / "environment").exists()
+    assert not (mat_dir / "suite").exists()
+    assert not (mat_dir / "public_suite").exists()
+    assert not (mat_dir / SUITE_RELEASE_ARCHIVE).exists()
+    assert not (mat_dir / CERTIFICATE_FILENAME).exists()
+    assert not _tree_contains_text(mat_dir, "HELD-FORK-SECRET")
+    merged_notice = (mat_dir / "NOTICE").read_text(encoding="utf-8")
+    assert "Base Wheel Notice" in merged_notice
+    assert "Fork B1 Notice" in merged_notice
+    assert "test-000" in mat.base_held_out_keys
+    assert "hist-test-999" in mat.base_held_out_keys
+
+    # Historical held-out key referenced in train prompt fails C5/C4/C8 (M3)!
+    leak_prompt_fork = tmp_path / "b1_hist_leak_fork"
+    shutil.copytree(fork_dir, leak_prompt_fork)
+    leak_tasks_src = _FORK_TASKS_SOURCE.replace(
+        'prompt=f"Redirect parcel P0 to {address}.",',
+        'prompt=f"Related to hist-test-999: redirect parcel P0 to {address}.",',
+    )
+    assert "hist-test-999" in leak_tasks_src
+    _write(leak_prompt_fork, "src/b1_pkg/tasks.py", leak_tasks_src)
+    leak_res = certify_package(leak_prompt_fork, base=base_cert_out, output_dir=tmp_path / "b1_hist_out")
+    assert leak_res.exit_code == EXIT_REJECTED
+    assert leak_res.error_code == "withheld_leak"
+
+
+def test_audit_b2_tampered_and_unverifiable_base_dirs_fail_closed(tmp_path: Path) -> None:
+    base_dir = _build_python_base(tmp_path / "b2_base")
+    packed = pack(base_dir, tmp_path / "b2_packed")
+
+    fork_dir = tmp_path / "b2_fork"
+    _write(
+        fork_dir,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/b2-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "B2 fork"
+summary = "Tests fail-closed base digest verification."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "b2_pkg.tasks:ForkTasks"
+verifier = "b2_pkg.verify:Held"
+reference = "b2_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(fork_dir, "NOTICE", "B2 notice\n")
+    _write(fork_dir, "src/b2_pkg/__init__.py", "")
+    _write(fork_dir, "src/b2_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(fork_dir, "src/b2_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    # 1. Tampered base directory missing alk-env.lock.json and a withheld file -> base_digest_unverifiable.
+    stripped_base = tmp_path / "b2_stripped_base"
+    shutil.copytree(base_dir, stripped_base)
+    shutil.rmtree(stripped_base / "src" / "parcel_desk" / "held")
+    (stripped_base / "src" / "parcel_desk" / "world.py").write_text("# tampered\n", encoding="utf-8")
+    assert not (stripped_base / LOCK_FILENAME).exists()
+    with pytest.raises(ForkError) as exc_unver:
+        apply_fork_overrides(fork_dir, base=stripped_base, destination=tmp_path / "b2_mat1")
+    assert exc_unver.value.code == "base_digest_unverifiable"
+
+    # 2. Certified base directory with tampered world.py inside environment/ -> base_digest_mismatch.
+    base_cert_out = tmp_path / "b2_base_cert"
+    certify_package(base_dir, output_dir=base_cert_out)
+    tampered_world = base_cert_out / "environment" / WORLD / "package" / "src" / "parcel_desk" / "world.py"
+    tampered_world.write_text(tampered_world.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    with pytest.raises(ForkError) as exc_tamper:
+        apply_fork_overrides(fork_dir, base=base_cert_out, destination=tmp_path / "b2_mat2")
+    assert exc_tamper.value.code == "base_digest_mismatch"
+
+    # 3. Sealed release_pair base missing package_digest and suite -> base_digest_unverifiable (no fallback!).
+    rp_base, _ = _build_presealed_release_pair_base(tmp_path / "b2_rp_base")
+    env_only_base = tmp_path / "b2_env_only"
+    shutil.copytree(rp_base / "environment", env_only_base / "environment")
+    rp_fork = tmp_path / "b2_rp_fork"
+    _write(
+        rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/b2-rp-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "B2 RP fork"
+summary = "Tests sealed base without verifiable package digest."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "sha256:{"a" * 64}"
+override = ["tasks"]
+""",
+    )
+    _write(rp_fork, "NOTICE", "B2 RP\n")
+    with pytest.raises(ForkError) as exc_env_only:
+        apply_fork_overrides(rp_fork, base=env_only_base, destination=tmp_path / "b2_mat3")
+    assert exc_env_only.value.code == "base_digest_unverifiable"
+
+
+def test_audit_b3_hub_env_public_suite_wheel_pull_and_share_alike_and_missing_license(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Remote Hub pull of a certified python_wheel returning downloads.environment + downloads.public_suite.
+    pw_base = _build_python_base(tmp_path / "b3_pw_base", package_license="Apache-2.0")
+    pw_cert_out = tmp_path / "b3_pw_cert"
+    pw_cert = certify_package(pw_base, output_dir=pw_cert_out)
+    assert pw_cert.exit_code == EXIT_CERTIFIED
+    # Verify certify.py wrote license_spdx into environment/release.json metadata!
+    pw_env_meta = json.loads((pw_cert_out / "environment" / ENVIRONMENT_MANIFEST).read_text(encoding="utf-8"))["metadata"]
+    assert pw_env_meta["license_spdx"] == "Apache-2.0"
+    assert "license_notice" in pw_env_meta
+
+    env_bytes = (pw_cert_out / ENVIRONMENT_RELEASE_ARCHIVE).read_bytes()
+    pub_bytes = (pw_cert_out / PUBLIC_SUITE_RELEASE_ARCHIVE).read_bytes()
+    env_sha = _sha256_prefixed(env_bytes)
+    pub_sha = _sha256_prefixed(pub_bytes)
+
+    def _pw_hub_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "acme",
+                "name": "parcel-desk",
+                "version": "1.0.0",
+                "package_digest": pw_cert.certificate["package"]["digest"],
+                "environment_digest": pw_cert.releases.environment,
+                "public_suite_digest": pw_cert.releases.public_suite,
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/env.tar.gz", "sha256": env_sha},
+                    "public_suite": {"url": f"{base_url}/signed/pub.tar.gz", "sha256": pub_sha},
+                },
+            },
+        )
+
+    pw_fork_dir = tmp_path / "b3_pw_fork"
+    with _FakePullHubServer(
+        pull_body_factory=_pw_hub_factory,
+        downloads={
+            "/signed/env.tar.gz": (200, env_bytes, "application/gzip"),
+            "/signed/pub.tar.gz": (200, pub_bytes, "application/gzip"),
+        },
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        pw_fork_res = fork_package("@acme/parcel-desk@1.0.0", pw_fork_dir, overrides=[ForkOverride.TASKS])
+
+    assert pw_fork_res.kind is PackageKind.PYTHON_WHEEL
+    assert (pw_fork_dir / "src" / "parcel_desk" / "world.py").is_file()
+    assert not (pw_fork_dir / "environment").exists()
+    assert not (pw_fork_dir / "suite").exists()
+    assert not _tree_contains_text(pw_fork_dir, "HELD-FORK-SECRET")
+
+    # 2. Remote Hub pull of share-alike (CC-BY-SA-4.0) release_pair via downloads.environment + public_suite
+    #    forked under --license MIT is REFUSED with license_fork_violation!
+    sa_rp_base, _ = _build_presealed_release_pair_base(
+        tmp_path / "b3_sa_rp", package_license="CC-BY-SA-4.0"
+    )
+    sa_cert_out = tmp_path / "b3_sa_cert"
+    sa_cert = certify_package(sa_rp_base, output_dir=sa_cert_out)
+    assert sa_cert.exit_code == EXIT_CERTIFIED
+    sa_env_bytes = (sa_cert_out / ENVIRONMENT_RELEASE_ARCHIVE).read_bytes()
+    sa_pub_bytes = (sa_cert_out / PUBLIC_SUITE_RELEASE_ARCHIVE).read_bytes()
+
+    def _sa_rp_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "acme",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "package_digest": sa_cert.certificate["package"]["digest"],
+                "environment_digest": sa_cert.releases.environment,
+                "public_suite_digest": sa_cert.releases.public_suite,
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": _sha256_prefixed(sa_env_bytes)},
+                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": _sha256_prefixed(sa_pub_bytes)},
+                },
+            },
+        )
+
+    with _FakePullHubServer(
+        pull_body_factory=_sa_rp_factory,
+        downloads={
+            "/signed/e.tar.gz": (200, sa_env_bytes, "application/gzip"),
+            "/signed/p.tar.gz": (200, sa_pub_bytes, "application/gzip"),
+        },
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        with pytest.raises(ForkLicenseError) as exc_sa:
+            fork_package("@acme/ticket-desk@1.0.0", tmp_path / "b3_sa_mit", package_license="MIT")
+        assert exc_sa.value.code == "license_fork_violation"
+
+    # 3. Missing licence metadata on Hub release_pair pull fails closed with base_license_missing!
+    nolic_dir = tmp_path / "b3_nolic_env"
+    shutil.copytree(sa_rp_base / "environment", nolic_dir)
+    (nolic_dir / ENVIRONMENT_MANIFEST).unlink()
+    nolic_env = seal_environment_release(nolic_dir, name="ticket_desk", metadata={})
+    nolic_suite = tmp_path / "b3_nolic_suite"
+    shutil.copytree(sa_rp_base / "suite", nolic_suite)
+    for gen in (SUITE_MANIFEST, "proofs.json", "provision.json"):
+        (nolic_suite / gen).unlink(missing_ok=True)
+    seal_suite_release(nolic_suite, name="ticket_desk_base", environment_root=nolic_dir, policy_profile={})
+    nolic_pub = tmp_path / "b3_nolic_pub"
+    nolic_pub_res = public_suite(nolic_dir, nolic_suite, nolic_pub)
+    nolic_env_arc = tmp_path / "nolic_env.tar.gz"
+    nolic_pub_arc = tmp_path / "nolic_pub.tar.gz"
+    nolic_env_sha = _write_reproducible_tar_gz(
+        nolic_env_arc,
+        {p.relative_to(nolic_dir).as_posix(): p.read_bytes() for p in sorted(nolic_dir.rglob("*")) if p.is_file()},
+    )
+    nolic_pub_sha = _write_reproducible_tar_gz(
+        nolic_pub_arc,
+        {p.relative_to(nolic_pub).as_posix(): p.read_bytes() for p in sorted(nolic_pub.rglob("*")) if p.is_file()},
+    )
+
+    def _nolic_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "handle": "acme",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "environment_digest": nolic_env.digest,
+                "public_suite_digest": nolic_pub_res.digest,
+                "downloads": {
+                    "environment": {"url": f"{base_url}/signed/e.tar.gz", "sha256": nolic_env_sha},
+                    "public_suite": {"url": f"{base_url}/signed/p.tar.gz", "sha256": nolic_pub_sha},
+                },
+            },
+        )
+
+    with _FakePullHubServer(
+        pull_body_factory=_nolic_factory,
+        downloads={
+            "/signed/e.tar.gz": (200, nolic_env_arc.read_bytes(), "application/gzip"),
+            "/signed/p.tar.gz": (200, nolic_pub_arc.read_bytes(), "application/gzip"),
+        },
+    ) as server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        with pytest.raises(ForkLicenseError) as exc_nolic:
+            fork_package("@acme/ticket-desk@1.0.0", tmp_path / "b3_nolic_out", package_license="MIT")
+        assert exc_nolic.value.code == "base_license_missing"
+
+
+def test_audit_b4_hosted_env_certify_direct_certify_archive_cli_and_base_required(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Sparse python_wheel fork certified via hosted `env_certify.main`, `certify_package`, and packed .tar.gz CLI!
+    pw_base = _build_python_base(tmp_path / "b4_pw_base")
+    pw_base_cert = certify_package(pw_base, output_dir=tmp_path / "b4_pw_base_cert")
+    pw_packed = pack(pw_base, tmp_path / "b4_pw_packed")
+
+    pw_fork = tmp_path / "b4_pw_fork"
+    _write(
+        pw_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/b4-pw-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "B4 sparse wheel fork"
+summary = "Sparse wheel fork certified via unified path."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "b4_pkg.tasks:ForkTasks"
+verifier = "b4_pkg.verify:Held"
+reference = "b4_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(pw_fork, "NOTICE", "B4 notice\n")
+    _write(pw_fork, "src/b4_pkg/__init__.py", "")
+    _write(pw_fork, "src/b4_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(pw_fork, "src/b4_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    # Unmaterialized [base] fork without --base fails clearly with base_required!
+    no_base_res = certify_package(pw_fork, output_dir=tmp_path / "b4_no_base_out")
+    assert no_base_res.exit_code == EXIT_BAD_INPUT
+    assert no_base_res.error_code == "base_required"
+
+    # Direct `certify_package(pw_fork, base=pw_base)` preserves exact environment_digest!
+    direct_out = tmp_path / "b4_direct_pw_out"
+    direct_res = certify_package(pw_fork, base=pw_base, output_dir=direct_out)
+    assert direct_res.exit_code == EXIT_CERTIFIED
+    assert direct_res.releases.environment == pw_base_cert.releases.environment
+
+    # Hosted entrypoint `python -m fi.alk.harness.env_certify --package P --base B --output O`!
+    hosted_out = tmp_path / "b4_hosted_pw_out"
+    assert (
+        env_certify.main(
+            ["--package", str(pw_fork), "--base", str(pw_base), "--output", str(hosted_out)]
+        )
+        == EXIT_CERTIFIED
+    )
+    hosted_cert = json.loads(capsys.readouterr().out)
+    assert hosted_cert["releases"]["environment"] == pw_base_cert.releases.environment
+
+    # Packed .tar.gz fork archive works with `alk env test --base` AND `alk env certify --base`!
+    packed_fork = pack(pw_fork, tmp_path / "b4_fork_packed")
+    assert (
+        cli_main(["env", "test", str(packed_fork.archive_path), "--base", str(pw_base)])
+        == EXIT_CERTIFIED
+    )
+    _ = capsys.readouterr()
+    arc_out = tmp_path / "b4_arc_cert_out"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(packed_fork.archive_path),
+                "--base",
+                str(pw_base),
+                "--out",
+                str(arc_out),
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    arc_cert = json.loads(capsys.readouterr().out)
+    assert arc_cert["releases"]["environment"] == pw_base_cert.releases.environment
+
+    # 2. Sparse release_pair fork certified via `env_certify.main` and `certify_package`, plus M5 lock parity!
+    rp_base, rp_env_digest = _build_presealed_release_pair_base(tmp_path / "b4_rp_base")
+    rp_packed = pack(rp_base, tmp_path / "b4_rp_packed")
+    rp_fork = tmp_path / "b4_rp_fork"
+    check_src = (
+        "def check(world, calls, reference=None):\n"
+        "    rows = {row['ticket_id']: row['note'] for row in world.state().get('tickets', [])}\n"
+        "    return None if rows.get('T-300') == 'b4-ok' else 'T-300 missing'\n"
+    )
+    _write_ticket_scenario(
+        rp_fork / "suite",
+        folder_name="b4_ticket",
+        scenario_key="b4-ticket",
+        ticket_id="T-300",
+        note="b4-ok",
+        goal_name="b4_goal",
+        check_source=check_src,
+    )
+    _write(
+        rp_fork / "suite",
+        SUB_GOALS,
+        json.dumps(
+            {"sub_goals": [_sub_goal_entry("b4_goal", "B4 ticket", check_src, "T-300")], "suite_evals": []},
+            indent=2,
+        )
+        + "\n",
+    )
+    (rp_fork / "suite" / SPLITS).write_bytes(dump_splits({"b4-ticket": "train"}))
+    _write(
+        rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/b4-rp-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "B4 sparse RP fork"
+summary = "Sparse release_pair fork certified via unified path."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(rp_fork, "NOTICE", "B4 RP notice\n")
+
+    rp_no_base = certify_package(rp_fork, output_dir=tmp_path / "b4_rp_no_base")
+    assert rp_no_base.exit_code == EXIT_BAD_INPUT
+    assert rp_no_base.error_code == "base_required"
+
+    rp_hosted_out = tmp_path / "b4_rp_hosted_out"
+    assert (
+        env_certify.main(
+            ["--package", str(rp_fork), "--base", str(rp_base), "--output", str(rp_hosted_out)]
+        )
+        == EXIT_CERTIFIED
+    )
+    rp_hosted_cert = json.loads(capsys.readouterr().out)
+    assert rp_hosted_cert["releases"]["environment"] == rp_env_digest
+
+    # M5: materialized_dir/alk-env.lock.json matches certificate["package"]["digest"] & SealForkResult.package_digest!
+    rp_mat = tmp_path / "b4_rp_mat"
+    sealed_rp = seal_fork(rp_fork, base=rp_base, output_dir=tmp_path / "b4_rp_seal_out", materialized_dir=rp_mat)
+    assert verify_lock(rp_mat).digest == sealed_rp.package_digest
+    assert sealed_rp.certificate["package"]["digest"] == sealed_rp.package_digest
+
+
+def test_audit_b6_b7_m1_m2_m3_m4_and_minors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. B7: Undeclared edit to base helper module (src/parcel_desk/__init__.py) without world override is refused!
+    pw_base = _build_python_base(tmp_path / "m_pw_base")
+    pw_packed = pack(pw_base, tmp_path / "m_pw_packed")
+    helper_edit_fork = tmp_path / "m_helper_fork"
+    _write(
+        helper_edit_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/helper-edit-fork"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Helper edit fork"
+summary = "Edits base __init__.py without world override."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "h_pkg.tasks:ForkTasks"
+verifier = "h_pkg.verify:Held"
+reference = "h_pkg.verify:Solve"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(helper_edit_fork, "NOTICE", "Helper edit\n")
+    _write(helper_edit_fork, "src/parcel_desk/__init__.py", "TAMPERED_HELPER = True\n")
+    _write(helper_edit_fork, "src/h_pkg/__init__.py", "")
+    _write(helper_edit_fork, "src/h_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    _write(helper_edit_fork, "src/h_pkg/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+
+    with pytest.raises(ForkError) as exc_helper:
+        apply_fork_overrides(helper_edit_fork, base=pw_base, destination=tmp_path / "m_helper_mat")
+    assert exc_helper.value.code == "undeclared_world_override"
+
+    # 2. M1: Symlinks in release_pair fork (tools.json, suite/scenarios/*) are refused before reading!
+    rp_base, _ = _build_presealed_release_pair_base(tmp_path / "m1_rp_base")
+    rp_packed = pack(rp_base, tmp_path / "m1_rp_packed")
+    sym_rp_fork = tmp_path / "m1_sym_rp_fork"
+    _write(
+        sym_rp_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/m1-sym-fork"
+version = "1.0.0"
+kind = "release_pair"
+title = "Symlink RP fork"
+summary = "Attempts symlink escape."
+domain = "customer_support"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[release]
+root = "."
+
+[splits]
+train = 1
+test = 0
+
+[base]
+ref = "@acme/ticket-desk@1.0.0"
+digest = "{rp_packed.package_digest}"
+override = ["tasks", "tools"]
+""",
+    )
+    _write(sym_rp_fork, "NOTICE", "Sym\n")
+    outside_secret = tmp_path / "outside.json"
+    outside_secret.write_text("[]\n", encoding="utf-8")
+    os.symlink(outside_secret, sym_rp_fork / TOOLS)
+    with pytest.raises(ForkError) as exc_sym:
+        apply_fork_overrides(sym_rp_fork, base=rp_base, destination=tmp_path / "m1_sym_mat")
+    assert exc_sym.value.code == "package_unsafe_path"
+
+    # 3. M2: Missing splits.json fails closed; policy_profile.json held-out sub-goals are narrowed!
+    no_splits_suite = tmp_path / "m2_no_splits_suite"
+    shutil.copytree(rp_base / "suite", no_splits_suite)
+    (no_splits_suite / SPLITS).unlink()
+    with pytest.raises(PublicSuiteError):
+        extract_train_only_suite(no_splits_suite, tmp_path / "m2_no_splits_out")
+
+    profile_suite = tmp_path / "m2_profile_suite"
+    shutil.copytree(rp_base / "suite", profile_suite)
+    (profile_suite / "policy_profile.json").write_text(
+        json.dumps(
+            {
+                "parameters": {},
+                "scored_agent_rules": {
+                    "agent_updates_ticket": ["train_goal", "test_goal"],
+                    "secret_only_rule": ["test_goal"],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    extracted_dir = tmp_path / "m2_profile_out"
+    extract_train_only_suite(profile_suite, extracted_dir)
+    narrowed_profile = json.loads((extracted_dir / "policy_profile.json").read_text(encoding="utf-8"))
+    assert narrowed_profile["scored_agent_rules"] == {"agent_updates_ticket": ["train_goal"]}
+    assert not _tree_contains_text(extracted_dir, "test_goal")
+
+    # 4. M3: IsolationError in base held-out lookup is NOT swallowed!
+    def _boom_host(*_args: Any, **_kwargs: Any) -> Any:
+        raise IsolationError("namespace unavailable")
+
+    valid_pw_fork = tmp_path / "m3_pw_fork"
+    shutil.copytree(helper_edit_fork, valid_pw_fork)
+    (valid_pw_fork / "src" / "parcel_desk" / "__init__.py").unlink()
+    with monkeypatch.context() as mp:
+        mp.setattr("fi.alk.envkit.fork.PackageHost.from_directory", _boom_host)
+        with pytest.raises(ForkError) as exc_iso:
+            apply_fork_overrides(valid_pw_fork, base=pw_base, destination=tmp_path / "m3_mat")
+        assert exc_iso.value.code == "isolation_unavailable"
+        assert exc_iso.value.exit_code == EXIT_UNMEASURED
+
+    # 5. M4: test_fork checks required entrypoints AND preserves `extends` on extended release_pair!
+    missing_ver_fork = tmp_path / "m4_missing_ver"
+    _write(
+        missing_ver_fork,
+        "alk-env.toml",
+        f"""\
+schema = "futureagi.env-package.v1"
+api = "1"
+name = "@org/m4-missing-ver"
+version = "1.0.0"
+kind = "python_wheel"
+title = "Missing verifier fork"
+summary = "Omits verifier entrypoint."
+domain = "operations_simulation"
+modalities = ["text", "tool"]
+answer_exposure = "withheld"
+
+[license]
+package = "Apache-2.0"
+notice = "NOTICE"
+
+[entrypoints]
+tasks = "h_pkg.tasks:ForkTasks"
+
+[splits]
+train = 2
+test = 0
+
+[base]
+ref = "@acme/parcel-desk@1.0.0"
+digest = "{pw_packed.package_digest}"
+override = ["tasks"]
+""",
+    )
+    _write(missing_ver_fork, "NOTICE", "Missing verifier\n")
+    _write(missing_ver_fork, "src/h_pkg/__init__.py", "")
+    _write(missing_ver_fork, "src/h_pkg/tasks.py", _FORK_TASKS_SOURCE)
+    res_missing_ver = test_fork(missing_ver_fork, base=pw_base)
+    assert res_missing_ver.exit_code == EXIT_BAD_INPUT
+    assert res_missing_ver.error_code == "fork_verifier_required"
+
+    # 6. m1: Invalid --title raises ForkError(code="manifest_invalid"), not raw Pydantic ValidationError!
+    reg_m = tmp_path / "m_reg"
+    release_registry.publish_environment_release(
+        pw_base,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_m,
+        visibility="public",
+        metadata={"package_digest": pw_packed.package_digest},
+    )
+    with pytest.raises(ForkError) as exc_m1:
+        fork_package(
+            "@acme/parcel-desk@1.0.0",
+            tmp_path / "m1_bad_title",
+            title="<script>alert(1)</script>",
+            registry_dir=reg_m,
+        )
+    assert exc_m1.value.code == "manifest_invalid"
+    assert exc_m1.value.exit_code == EXIT_BAD_INPUT
+
+    # 7. m2: Inline license.notice text writes "NOTICE" instead of creating a file named after the text!
+    inline_notice_fork = tmp_path / "m2_inline_notice"
+    shutil.copytree(valid_pw_fork, inline_notice_fork)
+    (inline_notice_fork / "NOTICE").unlink()
+    toml_inline = (inline_notice_fork / "alk-env.toml").read_text(encoding="utf-8").replace(
+        'notice = "NOTICE"', 'notice = "Copyright 2026 Inline Notice Corp"'
+    )
+    (inline_notice_fork / "alk-env.toml").write_text(toml_inline, encoding="utf-8")
+    inline_mat = tmp_path / "m2_inline_mat"
+    apply_fork_overrides(inline_notice_fork, base=pw_base, destination=inline_mat)
+    assert not (inline_mat / "Copyright 2026 Inline Notice Corp").exists()
+    assert (inline_mat / "NOTICE").is_file()
+    assert "Copyright 2026 Inline Notice Corp" in (inline_mat / "NOTICE").read_text(encoding="utf-8")
+
+    # 8. m3: SQLite table name with embedded double quote is safely escaped in _refresh_world_snapshot_metadata!
+    from fi.alk.envkit.fork import _refresh_world_snapshot_metadata
+
+    quoted_env = tmp_path / "m3_quoted_env"
+    shutil.copytree(rp_base / "environment", quoted_env)
+    conn = sqlite3.connect(quoted_env / WORLD / "world.sqlite")
+    try:
+        with conn:
+            conn.execute('CREATE TABLE "weird""table" (id INTEGER PRIMARY KEY)')
+            conn.execute('INSERT INTO "weird""table" (id) VALUES (1)')
+    finally:
+        conn.close()
+    _refresh_world_snapshot_metadata(quoted_env)
+    snap_manifest = json.loads((quoted_env / WORLD / "manifest.json").read_text(encoding="utf-8"))
+    assert snap_manifest["tables"]['weird"table'] == 1
+
+    # 9. B6 + M6 #12 + m4: CLI Flow F3 round trip for python_wheel (with trust gate on edited fork + pulled --base + push)!
+    pw_f3_fork = tmp_path / "pw_f3_fork"
+    assert (
+        cli_main(
+            [
+                "env",
+                "fork",
+                "@acme/parcel-desk@1.0.0",
+                str(pw_f3_fork),
+                "--registry",
+                str(reg_m),
+                "--name",
+                "@org/pw-f3-fork",
+                "--override",
+                "tasks",
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    fork_io = capsys.readouterr()
+    assert "entrypoints.verifier" in fork_io.err
+    assert "entrypoints.reference" in fork_io.err
+
+    # Unedited fork fails trust gate without --trust!
+    initial_digest = build_lock(select(pw_f3_fork, load_manifest(pw_f3_fork)), load_manifest(pw_f3_fork)).digest
+    assert cli_main(["env", "test", str(pw_f3_fork), "--base", str(pw_base)]) == EXIT_BAD_INPUT
+    _ = capsys.readouterr()
+
+    # Edit fork to add real tasks, verifier, and reference; stale initial_digest is rejected, current digest succeeds!
+    _write(pw_f3_fork, "src/pw_f3_fork/tasks.py", _FORK_TASKS_SOURCE)
+    _write(pw_f3_fork, "src/pw_f3_fork/verify.py", _PARCEL_BASE_VERIFY_SOURCE)
+    edited_toml = (
+        (pw_f3_fork / "alk-env.toml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'tasks = "pw_f3_fork.tasks:ForkTasks"',
+            'tasks = "pw_f3_fork.tasks:ForkTasks"\nverifier = "pw_f3_fork.verify:Held"\nreference = "pw_f3_fork.verify:Solve"',
+        )
+        .replace("train = 1\ntest = 0", "train = 2\ntest = 0")
+    )
+    (pw_f3_fork / "alk-env.toml").write_text(edited_toml, encoding="utf-8")
+
+    # Stale --trust is refused!
+    assert (
+        cli_main(["env", "test", str(pw_f3_fork), "--base", str(pw_base), "--trust", initial_digest])
+        == EXIT_BAD_INPUT
+    )
+    _ = capsys.readouterr()
+
+    current_digest = build_lock(select(pw_f3_fork, load_manifest(pw_f3_fork)), load_manifest(pw_f3_fork)).digest
+    assert current_digest != initial_digest
+    assert (
+        cli_main(["env", "test", str(pw_f3_fork), "--base", str(pw_base), "--trust", current_digest])
+        == EXIT_CERTIFIED
+    )
+    _ = capsys.readouterr()
+
+    pw_f3_out = tmp_path / "pw_f3_cert_out"
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(pw_f3_fork),
+                "--base",
+                str(pw_base),
+                "--out",
+                str(pw_f3_out),
+                "--trust",
+                current_digest,
+            ]
+        )
+        == EXIT_CERTIFIED
+    )
+    pw_f3_cert = json.loads(capsys.readouterr().out)
+    assert pw_f3_cert["status"] == "certified"
+
+    # Push the forked workspace into a local folder registry with --trust!
+    push_reg = tmp_path / "pw_f3_push_reg"
+    push_res = envkit_hub.push_package(
+        pw_f3_fork,
+        base=pw_base,
+        registry_dir=push_reg,
+        yes=True,
+        trust=current_digest,
+    )
+    assert push_res.status == "published"
+
+    # Pulling a base and passing it as --base to `alk env test` enforces trust gate on --base too!
+    pulled_base_dir = tmp_path / "pulled_b6_base"
+    envkit_hub.pull_package("@acme/parcel-desk@1.0.0", pulled_base_dir, registry_dir=reg_m)
+    assert (
+        cli_main(["env", "test", str(valid_pw_fork), "--base", str(pulled_base_dir)])
+        == EXIT_BAD_INPUT
+    )
+    base_trust_err = capsys.readouterr().err
+    assert "--trust" in base_trust_err
+    _assert_actionable_error(base_trust_err)
+

@@ -32,6 +32,7 @@ from fi.alk.harness.releases import (
     TOOLS,
     WORLD,
     PolicyProfile,
+    ReleaseError,
     ScenarioOrigin,
     SuiteReleaseV1,
     SuiteScenario,
@@ -49,6 +50,12 @@ from fi.alk.harness.world.snapshot import restore
 from fi.alk.splits import TRAIN
 from fi.alk.splits import category as split_category
 
+from .files import (
+    SKIPPED_DIR_NAMES,
+    SKIPPED_FILE_NAMES,
+    SKIPPED_FILE_SUFFIXES,
+    _is_appledouble,
+)
 from .manifest import AnswerExposure, EnvModality
 
 __all__ = [
@@ -65,6 +72,7 @@ __all__ = [
     "CatalogPreview",
     "CatalogWithheld",
     "EnvPreview",
+    "ExtractedTrainSuite",
     "LeakHit",
     "LeakKind",
     "LeakScanResult",
@@ -81,6 +89,7 @@ __all__ = [
     "build_python_wheel_preview",
     "build_release_pair_preview",
     "build_withheld_summary",
+    "extract_train_only_suite",
     "public_suite",
     "scan_directory_for_leaks",
     "scan_texts_for_leaks",
@@ -104,6 +113,7 @@ CATALOG_PREVIEW_FIELDS: Final[frozenset[str]] = frozenset({"tasks"})
 ENV_PREVIEW_FIELDS: Final[frozenset[str]] = frozenset({"tasks", "withheld"})
 
 _ACTORS_FILENAME: Final[str] = "actors.json"
+_POLICY_PROFILE_FILENAME: Final[str] = "policy_profile.json"
 _SHORT_KEY_BOUNDARY_LEN: Final[int] = 6
 _MIN_HEX_NEEDLE_LEN: Final[int] = 4
 _MAX_NESTED_JSON_DEPTH: Final[int] = 4
@@ -168,6 +178,20 @@ class LeakScanResult:
     checked_keys: int
     checked_answers: int
     not_checked_answers: int
+
+
+@dataclass(frozen=True)
+class ExtractedTrainSuite:
+    train_keys: tuple[str, ...]
+    held_out_keys: tuple[str, ...]
+    all_held_out_keys: tuple[str, ...]
+    all_held_out_answers: tuple[str, ...]
+    kept_sub_goals: tuple[str, ...]
+    dropped_sub_goals: tuple[str, ...]
+    narrowed_policy_profile: PolicyProfile | None
+    train_entries: tuple[SuiteScenario, ...]
+    held_out_entries: tuple[SuiteScenario, ...]
+    not_checked_answers: int = 0
 
 
 @dataclass(frozen=True)
@@ -637,6 +661,11 @@ def _iter_nested_strings(value: Any) -> Iterable[str]:
 
 
 def _read_split_assignments(suite_root: Path) -> tuple[dict[str, str], set[str]]:
+    splits_path = suite_root / SPLITS
+    if splits_path.is_symlink():
+        raise PublicSuiteError(
+            f"Symlink is not allowed for {SPLITS} in suite {suite_root}"
+        )
     declared = read_splits(suite_root)
     if declared is None:
         raise PublicSuiteError(
@@ -646,7 +675,7 @@ def _read_split_assignments(suite_root: Path) -> tuple[dict[str, str], set[str]]
     historical_held_out: set[str] = {
         key for key, split_name in split_map.items() if split_name != TRAIN
     }
-    raw = json.loads((suite_root / SPLITS).read_text(encoding="utf-8"))
+    raw = json.loads(splits_path.read_text(encoding="utf-8"))
     raw_assignments = raw.get("assignments")
     if isinstance(raw_assignments, Mapping):
         for key, split_name in raw_assignments.items():
@@ -738,21 +767,33 @@ def _extract_suite_held_out_answers(
     return tuple(extracted)
 
 
-def _copy_dir_no_symlinks(source: Path, destination: Path) -> None:
+def _copy_dir_no_symlinks(
+    source: Path,
+    destination: Path,
+    *,
+    skip_junk: bool = False,
+) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for item in sorted(source.iterdir(), key=lambda entry: entry.name):
         if item.is_symlink():
             raise PublicSuiteError(
-                f"Symlink is not allowed while building public suite: {item}"
+                f"Symlink is not allowed while copying directory: {item}"
             )
-        target = destination / item.name
         if item.is_dir():
-            _copy_dir_no_symlinks(item, target)
+            if skip_junk and item.name in SKIPPED_DIR_NAMES:
+                continue
+            _copy_dir_no_symlinks(item, destination / item.name, skip_junk=skip_junk)
         elif item.is_file():
-            shutil.copyfile(item, target)
+            if skip_junk and (
+                item.name in SKIPPED_FILE_NAMES
+                or item.name.endswith(SKIPPED_FILE_SUFFIXES)
+                or _is_appledouble(item)
+            ):
+                continue
+            shutil.copyfile(item, destination / item.name)
         else:
             raise PublicSuiteError(
-                f"Unsupported non-regular file while building public suite: {item}"
+                f"Unsupported non-regular file while copying directory: {item}"
             )
 
 
@@ -843,6 +884,248 @@ def _filter_actors_file(
         )
 
 
+def _load_suite_policy_profile(
+    suite_root: Path,
+    full_suite: SuiteReleaseV1 | None,
+) -> PolicyProfile | None:
+    if full_suite is not None:
+        return full_suite.policy_profile
+    profile_path = suite_root / _POLICY_PROFILE_FILENAME
+    if profile_path.is_symlink():
+        raise PublicSuiteError(
+            f"Symlink is not allowed for {_POLICY_PROFILE_FILENAME}: {profile_path}"
+        )
+    if profile_path.is_file():
+        return PolicyProfile.model_validate(
+            json.loads(profile_path.read_text(encoding="utf-8"))
+        )
+    manifest_path = suite_root / SUITE_MANIFEST
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        raw_suite = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(raw_suite, Mapping) and isinstance(
+            raw_suite.get("policy_profile"), Mapping
+        ):
+            return PolicyProfile.model_validate(raw_suite["policy_profile"])
+    return None
+
+
+def extract_train_only_suite(
+    full_suite_root: str | Path,
+    destination: str | Path,
+    *,
+    full_suite: SuiteReleaseV1 | None = None,
+    environment_root: str | Path | None = None,
+    held_out_keys: Sequence[str] = (),
+    held_out_answers: Sequence[str] = (),
+    min_answer_length: int = MIN_LEAK_ANSWER_LENGTH,
+    require_train: bool = True,
+    write_policy_profile: bool = True,
+    scan_leaks: bool = True,
+) -> ExtractedTrainSuite:
+    """Copy ONLY train scenarios, narrowed sub-goals/actors/policy profile, and scan for leaks."""
+    resolved_full = Path(full_suite_root).resolve()
+    resolved_dest = Path(destination).resolve()
+    resolved_dest.mkdir(parents=True, exist_ok=True)
+
+    split_map, historical_held_out = _read_split_assignments(resolved_full)
+
+    if full_suite is not None:
+        sorted_entries = sorted(
+            full_suite.scenarios, key=lambda entry: (entry.path, entry.key)
+        )
+    else:
+        scenarios_src = resolved_full / SCENARIOS
+        if scenarios_src.is_symlink():
+            raise PublicSuiteError(
+                f"Symlink is not allowed for {SCENARIOS}: {scenarios_src}"
+            )
+        discovered: list[SuiteScenario] = []
+        if scenarios_src.is_dir():
+            for folder in sorted(scenarios_src.iterdir(), key=lambda entry: entry.name):
+                if folder.is_symlink():
+                    raise PublicSuiteError(
+                        f"Symlink scenario directory is not allowed: {folder}"
+                    )
+                if not folder.is_dir():
+                    continue
+                scenario = read_folder(resolved_full, folder.name)
+                if scenario is None:
+                    continue
+                discovered.append(
+                    SuiteScenario(
+                        key=scenario.scenario_key,
+                        path=f"{SCENARIOS}/{folder.name}",
+                        origin=ScenarioOrigin.BASE,
+                    )
+                )
+        sorted_entries = sorted(discovered, key=lambda entry: (entry.path, entry.key))
+
+    train_entries = [
+        entry for entry in sorted_entries if split_map.get(entry.key) == TRAIN
+    ]
+    held_out_entries = [
+        entry for entry in sorted_entries if split_map.get(entry.key) != TRAIN
+    ]
+    if require_train and not train_entries:
+        raise PublicSuiteError(
+            "Full suite contains no train tasks; cannot build a train-only public suite"
+        )
+
+    all_held_out_keys = tuple(
+        sorted(
+            historical_held_out
+            | {entry.key for entry in held_out_entries}
+            | {Path(entry.path).name for entry in held_out_entries}
+            | {
+                key.strip()
+                for key in held_out_keys
+                if isinstance(key, str) and key.strip()
+            }
+        )
+    )
+
+    extracted_answers: tuple[str, ...] = ()
+    if environment_root is not None and held_out_entries:
+        resolved_env = Path(environment_root).resolve()
+        try:
+            extracted_answers = _extract_suite_held_out_answers(
+                resolved_env, resolved_full, held_out_entries
+            )
+        except (ReleaseError, OSError):
+            if full_suite is not None:
+                raise
+    all_held_out_answers = tuple(
+        dict.fromkeys([*extracted_answers, *held_out_answers])
+    )
+
+    for entry in train_entries:
+        _copy_dir_no_symlinks(
+            resolved_full / entry.path,
+            resolved_dest / entry.path,
+            skip_junk=(full_suite is None),
+        )
+
+    simulator_source = resolved_full / SIMULATOR
+    if simulator_source.is_symlink():
+        raise PublicSuiteError(f"Symlink is not allowed for {SIMULATOR}: {simulator_source}")
+    if simulator_source.is_file():
+        shutil.copyfile(simulator_source, resolved_dest / SIMULATOR)
+
+    train_scenarios = []
+    referenced_actor_ids: set[str] = set()
+    for entry in train_entries:
+        scenario = read_folder(resolved_dest, Path(entry.path).name)
+        if scenario is None:
+            raise PublicSuiteError(
+                f"Copied train scenario missing scenario.json: {entry.path}"
+            )
+        train_scenarios.append(scenario)
+        for actor in getattr(scenario, "actors", None) or ():
+            actor_id = getattr(actor, "id", None)
+            if actor_id:
+                referenced_actor_ids.add(str(actor_id))
+        starts_with = getattr(scenario, "starts_with", None)
+        if starts_with is not None and getattr(starts_with, "actor", None):
+            referenced_actor_ids.add(str(starts_with.actor))
+
+    actors_source = resolved_full / _ACTORS_FILENAME
+    if actors_source.is_symlink():
+        raise PublicSuiteError(
+            f"Symlink is not allowed for {_ACTORS_FILENAME}: {actors_source}"
+        )
+    if actors_source.is_file():
+        _filter_actors_file(
+            actors_source, resolved_dest / _ACTORS_FILENAME, referenced_actor_ids
+        )
+
+    train_sub_goal_names = {
+        goal_name
+        for scenario in train_scenarios
+        for goal_name in scenario.sub_goals
+    }
+    sub_goals_source = resolved_full / SUB_GOALS
+    if sub_goals_source.is_symlink():
+        raise PublicSuiteError(
+            f"Symlink is not allowed for {SUB_GOALS}: {sub_goals_source}"
+        )
+    kept_sub_goals: tuple[str, ...] = ()
+    dropped_sub_goals: tuple[str, ...] = ()
+    kept_sub_goal_set: set[str] = set()
+    if sub_goals_source.is_file():
+        raw_catalogue = json.loads(sub_goals_source.read_text(encoding="utf-8"))
+        raw_sub_goals = raw_catalogue.get("sub_goals") or []
+        kept_entries = [
+            goal
+            for goal in raw_sub_goals
+            if isinstance(goal, Mapping) and goal.get("name") in train_sub_goal_names
+        ]
+        kept_sub_goals = tuple(str(goal["name"]) for goal in kept_entries)
+        kept_sub_goal_set = set(kept_sub_goals)
+        dropped_sub_goals = tuple(
+            str(goal["name"])
+            for goal in raw_sub_goals
+            if isinstance(goal, Mapping)
+            and isinstance(goal.get("name"), str)
+            and goal["name"] not in kept_sub_goal_set
+        )
+        filtered_catalogue = dict(raw_catalogue)
+        filtered_catalogue["sub_goals"] = kept_entries
+        (resolved_dest / SUB_GOALS).write_text(
+            json.dumps(filtered_catalogue, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    elif full_suite is not None:
+        raise PublicSuiteError(f"Full suite at {resolved_full} is missing {SUB_GOALS}")
+
+    if train_entries:
+        train_splits = {entry.key: TRAIN for entry in train_entries}
+        (resolved_dest / SPLITS).write_bytes(dump_splits(train_splits))
+
+    source_profile = _load_suite_policy_profile(resolved_full, full_suite)
+    narrowed_profile: PolicyProfile | None = None
+    if source_profile is not None:
+        narrowed_profile = _narrow_policy_profile(
+            source_profile,
+            [scenario.sub_goals for scenario in train_scenarios],
+            kept_sub_goal_set,
+        )
+        if write_policy_profile:
+            (resolved_dest / _POLICY_PROFILE_FILENAME).write_text(
+                json.dumps(
+                    narrowed_profile.model_dump(mode="json"),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+    not_checked = 0
+    if scan_leaks:
+        scan = scan_directory_for_leaks(
+            resolved_dest,
+            held_out_keys=all_held_out_keys,
+            held_out_answers=all_held_out_answers,
+            min_answer_length=min_answer_length,
+        )
+        if scan.hits:
+            raise PublicSuiteLeakError(scan.hits)
+        not_checked = scan.not_checked_answers
+
+    return ExtractedTrainSuite(
+        train_keys=tuple(entry.key for entry in train_entries),
+        held_out_keys=tuple(sorted(entry.key for entry in held_out_entries)),
+        all_held_out_keys=all_held_out_keys,
+        all_held_out_answers=all_held_out_answers,
+        kept_sub_goals=kept_sub_goals,
+        dropped_sub_goals=dropped_sub_goals,
+        narrowed_policy_profile=narrowed_profile,
+        train_entries=tuple(train_entries),
+        held_out_entries=tuple(held_out_entries),
+        not_checked_answers=not_checked,
+    )
+
+
 def public_suite(
     environment_root: str | Path,
     full_suite_root: str | Path,
@@ -890,34 +1173,6 @@ def public_suite(
             f"does not match environment release {environment.digest}"
         )
 
-    split_map, historical_held_out = _read_split_assignments(resolved_full)
-    sorted_entries = sorted(
-        full_suite.scenarios, key=lambda entry: (entry.path, entry.key)
-    )
-    train_entries = [
-        entry for entry in sorted_entries if split_map.get(entry.key) == TRAIN
-    ]
-    held_out_entries = [
-        entry for entry in sorted_entries if split_map.get(entry.key) != TRAIN
-    ]
-    if not train_entries:
-        raise PublicSuiteError(
-            "Full suite contains no train tasks; cannot build a train-only public suite"
-        )
-
-    all_held_out_keys = sorted(
-        historical_held_out
-        | {entry.key for entry in held_out_entries}
-        | {Path(entry.path).name for entry in held_out_entries}
-        | {key.strip() for key in held_out_keys if isinstance(key, str) and key.strip()}
-    )
-    extracted_answers = _extract_suite_held_out_answers(
-        resolved_env, resolved_full, held_out_entries
-    )
-    all_held_out_answers = tuple(
-        dict.fromkeys([*extracted_answers, *held_out_answers])
-    )
-
     public_name = (
         name
         if name is not None
@@ -931,84 +1186,27 @@ def public_suite(
     with tempfile.TemporaryDirectory(prefix="alk-public-suite-") as scratch_dir:
         staging = Path(scratch_dir)
 
-        # Step 1: Copy train scenario folders only.
-        for entry in train_entries:
-            _copy_dir_no_symlinks(resolved_full / entry.path, staging / entry.path)
-        simulator_source = resolved_full / SIMULATOR
-        if simulator_source.is_file():
-            shutil.copyfile(simulator_source, staging / SIMULATOR)
-
-        # Step 2: Keep only the sub-goals named by the copied train scenarios.
-        train_scenarios = []
-        referenced_actor_ids: set[str] = set()
-        for entry in train_entries:
-            scenario = read_folder(staging, Path(entry.path).name)
-            if scenario is None:
-                raise PublicSuiteError(
-                    f"Copied train scenario missing scenario.json: {entry.path}"
-                )
-            train_scenarios.append(scenario)
-            for actor in getattr(scenario, "actors", None) or ():
-                actor_id = getattr(actor, "id", None)
-                if actor_id:
-                    referenced_actor_ids.add(str(actor_id))
-            starts_with = getattr(scenario, "starts_with", None)
-            if starts_with is not None and getattr(starts_with, "actor", None):
-                referenced_actor_ids.add(str(starts_with.actor))
-
-        actors_source = resolved_full / _ACTORS_FILENAME
-        if actors_source.is_file():
-            _filter_actors_file(
-                actors_source, staging / _ACTORS_FILENAME, referenced_actor_ids
-            )
-
-        train_sub_goal_names = {
-            goal_name
-            for scenario in train_scenarios
-            for goal_name in scenario.sub_goals
-        }
-        raw_catalogue = json.loads(
-            (resolved_full / SUB_GOALS).read_text(encoding="utf-8")
+        extracted = extract_train_only_suite(
+            resolved_full,
+            staging,
+            full_suite=full_suite,
+            environment_root=resolved_env,
+            held_out_keys=held_out_keys,
+            held_out_answers=held_out_answers,
+            min_answer_length=min_answer_length,
+            require_train=True,
+            write_policy_profile=False,
+            scan_leaks=False,
         )
-        raw_sub_goals = raw_catalogue.get("sub_goals") or []
-        kept_entries = [
-            goal
-            for goal in raw_sub_goals
-            if isinstance(goal, Mapping) and goal.get("name") in train_sub_goal_names
-        ]
-        kept_sub_goals = tuple(str(goal["name"]) for goal in kept_entries)
-        kept_sub_goal_set = set(kept_sub_goals)
-        dropped_sub_goals = tuple(
-            str(goal["name"])
-            for goal in raw_sub_goals
-            if isinstance(goal, Mapping)
-            and isinstance(goal.get("name"), str)
-            and goal["name"] not in kept_sub_goal_set
-        )
-        filtered_catalogue = dict(raw_catalogue)
-        filtered_catalogue["sub_goals"] = kept_entries
-        (staging / SUB_GOALS).write_text(
-            json.dumps(filtered_catalogue, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        assert extracted.narrowed_policy_profile is not None
 
-        # Step 3: Write train-only splits.json and narrow the policy profile.
-        train_splits = {entry.key: TRAIN for entry in train_entries}
-        (staging / SPLITS).write_bytes(dump_splits(train_splits))
-        narrowed_profile = _narrow_policy_profile(
-            full_suite.policy_profile,
-            [scenario.sub_goals for scenario in train_scenarios],
-            kept_sub_goal_set,
-        )
-
-        # Step 4: Seal as a root suite with derived_from=<full suite digest>, never parent.
         public_scenarios = [
             SuiteScenario(
                 key=entry.key,
                 path=entry.path,
                 origin=ScenarioOrigin.BASE,
             )
-            for entry in train_entries
+            for entry in extracted.train_entries
         ]
         sealed = seal_suite_release(
             staging,
@@ -1016,7 +1214,7 @@ def public_suite(
             environment_root=resolved_env,
             scenarios=public_scenarios,
             parent_root=None,
-            policy_profile=narrowed_profile,
+            policy_profile=extracted.narrowed_policy_profile,
             derived_from=full_suite.digest,
             metadata=metadata,
             postgres_dsn=postgres_dsn,
@@ -1031,11 +1229,10 @@ def public_suite(
                 "Public suite provenance.derived_from does not match full suite digest"
             )
 
-        # Step 5: Scan every output file for held-out keys and answers before committing.
         scan = scan_directory_for_leaks(
             staging,
-            held_out_keys=all_held_out_keys,
-            held_out_answers=all_held_out_answers,
+            held_out_keys=extracted.all_held_out_keys,
+            held_out_answers=extracted.all_held_out_answers,
             min_answer_length=min_answer_length,
         )
         if scan.hits:
@@ -1047,10 +1244,10 @@ def public_suite(
         release=sealed,
         destination=resolved_dest,
         source_suite_digest=full_suite.digest,
-        train_keys=tuple(entry.key for entry in train_entries),
-        held_out_keys=tuple(sorted(entry.key for entry in held_out_entries)),
-        kept_sub_goals=kept_sub_goals,
-        dropped_sub_goals=dropped_sub_goals,
+        train_keys=extracted.train_keys,
+        held_out_keys=extracted.held_out_keys,
+        kept_sub_goals=extracted.kept_sub_goals,
+        dropped_sub_goals=extracted.dropped_sub_goals,
         not_checked_answers=scan.not_checked_answers,
     )
 

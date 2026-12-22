@@ -126,7 +126,10 @@ from .views import (
     PreviewValidationError,
     PublicSuiteError,
     PublicSuiteLeakError,
+    _commit_staged_directory,
+    _copy_dir_no_symlinks,
     _extract_suite_held_out_answers,
+    _read_split_assignments,
     build_python_wheel_preview,
     build_release_pair_preview,
     public_suite,
@@ -1035,13 +1038,10 @@ def _validate_base_package(
         suite_dir = base_release_root / "suite"
         if (suite_dir / SPLITS).is_file():
             try:
-                parsed = read_splits(suite_dir)
-            except ReleaseError:
-                parsed = None
-            if parsed is not None:
-                held_out_keys.update(
-                    key for key, split_name in parsed[1].items() if split_name != TRAIN
-                )
+                _split_map, historical_held_out = _read_split_assignments(suite_dir)
+                held_out_keys.update(historical_held_out)
+            except (PublicSuiteError, ReleaseError, OSError, json.JSONDecodeError):
+                pass
     elif (
         staged_base.manifest.kind is PackageKind.PYTHON_WHEEL
         and staged_base.manifest.entrypoints is not None
@@ -1059,6 +1059,10 @@ def _validate_base_package(
                     for split_name in ("validation", "test"):
                         for idx in range(base_splits.get(split_name, 0)):
                             held_out_keys.add(base_verifier.task(split_name, idx).id)
+        except IsolationError as exc:
+            return frozenset(), "isolation_unavailable", str(exc), EXIT_UNMEASURED
+        except ChildTimeoutError as exc:
+            return frozenset(), "task_load_timeout", str(exc), EXIT_UNMEASURED
         except (PackageHostError, PackageError, OSError):
             # A pulled public base has no withheld tasks entrypoint; skip base held-out lookup.
             pass
@@ -1751,6 +1755,8 @@ def _run_python_wheel_c5(
     all_tasks: Sequence[Task],
     outcomes: Sequence[_WheelTaskOutcome],
     world_tools: Sequence[ToolSpec],
+    *,
+    base_held_out_keys: frozenset[str] = frozenset(),
 ) -> tuple[CheckResult, int]:
     """Check C5 for ``python_wheel``: no held-out text in prompts, tool text, data, or first observations."""
     short_answers_seen: set[str] = set()
@@ -1783,7 +1789,10 @@ def _run_python_wheel_c5(
                 spec.returns, sort_keys=True, ensure_ascii=False
             )
 
-    held_out_keys = [task.id for task in all_tasks if task.split != TRAIN]
+    held_out_keys = sorted(
+        {task.id for task in all_tasks if task.split != TRAIN}
+        | set(base_held_out_keys)
+    )
     held_out_private_strings: list[str] = []
     all_private_strings: list[str] = []
     for task in all_tasks:
@@ -2013,27 +2022,58 @@ def _run_python_wheel_c5(
     )
 
 
-def _seal_python_wheel_releases(
-    staged: _StagedPackage,
+def _license_release_metadata(
+    manifest: EnvPackageManifest,
+    package_root: Path,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {"license_spdx": manifest.license.package}
+    if manifest.license.data:
+        meta["data_licenses"] = [
+            entry.model_dump(mode="json") for entry in manifest.license.data
+        ]
+    notice_text = ""
+    notice_field = manifest.license.notice
+    if notice_field and notice_field.strip():
+        cleaned = notice_field.strip()
+        parts = PurePosixPath(cleaned).parts
+        if (
+            not cleaned.startswith("/")
+            and "\\" not in cleaned
+            and parts
+            and ".." not in parts
+            and cleaned != "."
+        ):
+            candidate = package_root / cleaned
+            if candidate.is_file() and not candidate.is_symlink():
+                notice_text = candidate.read_text(encoding="utf-8")
+            else:
+                notice_text = cleaned
+        else:
+            notice_text = cleaned
+    else:
+        default_notice = package_root / "NOTICE"
+        if default_notice.is_file() and not default_notice.is_symlink():
+            notice_text = default_notice.read_text(encoding="utf-8")
+    if notice_text:
+        meta["license_notice"] = notice_text
+    return meta
+
+
+def _seal_python_wheel_environment(
     *,
-    all_tasks: Sequence[Task],
-    outcomes: Sequence[_WheelTaskOutcome],
+    manifest: EnvPackageManifest,
+    package_digest: str,
+    environment_files: Sequence[tuple[str, bytes]],
     world_tools: Sequence[ToolSpec],
     license_decision: LicenseDecision,
-    sample: SampleSummary,
-    reference_runs: int,
-    target_root: Path,
-) -> _SealedReleaseDirs:
-    """Seal deterministic environment, full suite, and train-only public suite releases."""
-    manifest = staged.manifest
+    package_root: Path,
+    env_dir: Path,
+) -> str:
+    """Seal the world-safe environment release for a ``python_wheel`` package."""
     assert manifest.entrypoints is not None
     env_slug = _slug_name(manifest.package_name)
-    env_dir = target_root / "environment"
-    suite_dir = target_root / "suite"
     env_dir.mkdir(parents=True, exist_ok=True)
-    suite_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Environment release: world-safe files only, ZERO withheld files.
     tools_payload = [spec.model_dump(mode="json") for spec in world_tools]
     (env_dir / TOOLS).write_text(
         json.dumps(tools_payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
@@ -2053,7 +2093,7 @@ def _seal_python_wheel_releases(
     world_config = {
         "entrypoints": world_entrypoints,
         "limits": manifest.limits.model_dump(mode="json"),
-        "package_digest": staged.package_digest,
+        "package_digest": package_digest,
         "package_name": manifest.name,
         "package_version": manifest.version,
         "world_runtime": ENV_PACKAGE_WORLD_RUNTIME,
@@ -2063,10 +2103,10 @@ def _seal_python_wheel_releases(
         encoding="utf-8",
     )
     pkg_dest = world_dir / "package"
-    for decision in staged.selection.environment_files:
-        dest = pkg_dest / decision.path
+    for rel_path, content in sorted(environment_files):
+        dest = pkg_dest / rel_path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(decision.source_path, dest)
+        dest.write_bytes(content)
 
     env_manifest_raw: dict[str, Any] = {
         "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
@@ -2086,11 +2126,12 @@ def _seal_python_wheel_releases(
             "runtime_kind": RuntimeKind.ENV_PACKAGE_WORLD.value,
             "package_name": manifest.name,
             "package_version": manifest.version,
-            "package_digest": staged.package_digest,
+            "package_digest": package_digest,
             "domain": manifest.domain.value,
             "modalities": [item.value for item in manifest.modalities],
             "hosting": license_decision.hosting.value,
             "answer_exposure": manifest.answer_exposure.value,
+            **_license_release_metadata(manifest, package_root),
         },
     }
     env_digest = _benchmark_release_digest(env_manifest_raw)
@@ -2099,6 +2140,55 @@ def _seal_python_wheel_releases(
         json.dumps(env_manifest_raw, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    return env_digest
+
+
+def _seal_python_wheel_releases(
+    staged: _StagedPackage,
+    *,
+    all_tasks: Sequence[Task],
+    outcomes: Sequence[_WheelTaskOutcome],
+    world_tools: Sequence[ToolSpec],
+    license_decision: LicenseDecision,
+    sample: SampleSummary,
+    reference_runs: int,
+    target_root: Path,
+    preserved_environment_dir: Path | None = None,
+) -> _SealedReleaseDirs:
+    """Seal deterministic environment, full suite, and train-only public suite releases."""
+    manifest = staged.manifest
+    assert manifest.entrypoints is not None
+    env_dir = target_root / "environment"
+    suite_dir = target_root / "suite"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    suite_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Environment release: preserved base env or world-safe files only, ZERO withheld files.
+    if preserved_environment_dir is not None:
+        from . import hub as envkit_hub
+
+        _copy_dir_no_symlinks(preserved_environment_dir, env_dir)
+        verified_env = envkit_hub._verify_sealed_release_dir(
+            env_dir,
+            ENVIRONMENT_MANIFEST,
+            expected_schema=ENVIRONMENT_RELEASE_SCHEMA,
+            is_suite=False,
+            exit_code=EXIT_BAD_INPUT,
+        )
+        env_digest = verified_env.digest
+    else:
+        env_digest = _seal_python_wheel_environment(
+            manifest=manifest,
+            package_digest=staged.package_digest,
+            environment_files=[
+                (decision.path, decision.source_path.read_bytes())
+                for decision in staged.selection.environment_files
+            ],
+            world_tools=world_tools,
+            license_decision=license_decision,
+            package_root=staged.work_dir,
+            env_dir=env_dir,
+        )
     env_archive = target_root / ENVIRONMENT_RELEASE_ARCHIVE
     env_archive_sha = _archive_directory(env_dir, env_archive)
 
@@ -2447,6 +2537,8 @@ def _certify_python_wheel(
     environ: Mapping[str, str] | None,
     test_mode: bool,
     task_id: str | None,
+    preserved_environment_dir: Path | None = None,
+    world_files_override: Mapping[str, bytes] | None = None,
 ) -> CertificationResult:
     manifest = staged.manifest
     ctx = _RunContext(
@@ -2464,8 +2556,29 @@ def _certify_python_wheel(
             CertificationStatus.REJECTED, EXIT_REJECTED, wheel_err_code, wheel_err_detail
         )
 
+    effective_world_files = world_files_override
+    if effective_world_files is None and preserved_environment_dir is not None:
+        preserved_pkg_dir = preserved_environment_dir / WORLD / "package"
+        if preserved_pkg_dir.is_dir():
+            effective_world_files = {
+                path.relative_to(preserved_pkg_dir).as_posix(): path.read_bytes()
+                for path in sorted(preserved_pkg_dir.rglob("*"))
+                if path.is_file() and not path.is_symlink()
+            }
+
     try:
-        payload = PackagePayload.from_directory(staged.work_dir, manifest=manifest)
+        if effective_world_files is not None:
+            verifier_files = {
+                decision.path: decision.source_path.read_bytes()
+                for decision in staged.selection.suite_files
+            }
+            payload = PackagePayload(
+                manifest=manifest,
+                world_files=effective_world_files,
+                verifier_files=verifier_files,
+            )
+        else:
+            payload = PackagePayload.from_directory(staged.work_dir, manifest=manifest)
         host = PackageHost(payload, hosted=hosted, environ=environ)
     except IsolationError as exc:
         return ctx.fail(
@@ -2734,10 +2847,19 @@ def _certify_python_wheel(
             )
 
         # C5: Leak check across prompts, tools, data, and first observations.
-        c5, short_answers = _run_python_wheel_c5(staged, all_tasks, outcomes, world_tools)
+        c5, short_answers = _run_python_wheel_c5(
+            staged,
+            all_tasks,
+            outcomes,
+            world_tools,
+            base_held_out_keys=base_held_out_keys,
+        )
 
         _, all_unchanged_world_strings = _collect_unchanged_world_strings(outcomes)
-        held_out_keys = [item.id for item in all_tasks if item.split != TRAIN]
+        held_out_keys = sorted(
+            {item.id for item in all_tasks if item.split != TRAIN}
+            | set(base_held_out_keys)
+        )
         held_out_answers = [
             cleaned
             for item in all_tasks
@@ -2778,6 +2900,7 @@ def _certify_python_wheel(
                 modalities=manifest.modalities,
                 category=manifest.domain.value,
                 answer_exposure=manifest.answer_exposure,
+                extra_held_out_keys=held_out_keys,
                 extra_held_out_answers=held_out_answers,
                 min_answer_length=MIN_LEAK_ANSWER_LENGTH,
             )
@@ -2816,6 +2939,7 @@ def _certify_python_wheel(
             sample=sample_summary,
             reference_runs=reference_runs,
             target_root=scratch / "seal_1",
+            preserved_environment_dir=preserved_environment_dir,
         )
         c4 = _check_withheld_absent(
             staged,
@@ -2860,6 +2984,7 @@ def _certify_python_wheel(
                 sample=sample_summary,
                 reference_runs=reference_runs,
                 target_root=scratch / "seal_2",
+                preserved_environment_dir=preserved_environment_dir,
             )
             digests_equal = (
                 sealed_first.environment_digest == sealed_second.environment_digest
@@ -2921,6 +3046,8 @@ def _seal_release_pair_once(
     package_digest: str,
     target_root: Path,
     postgres_dsn: str | None,
+    preserve_environment: bool = False,
+    package_root: Path | None = None,
 ) -> tuple[_SealedReleaseDirs | None, str, str, int]:
     """Build/reseal environment, full suite, and public suite for a ``release_pair`` package."""
     env_dest = target_root / "environment"
@@ -2928,20 +3055,21 @@ def _seal_release_pair_once(
     pub_dest = target_root / "public_suite"
 
     is_designed_source = (
-        (release_root / designed.SPEC).is_file()
+        not preserve_environment
+        and (release_root / designed.SPEC).is_file()
         and (release_root / designed.SUITE).is_dir()
     )
-    is_presealed = (
-        (release_root / "environment" / ENVIRONMENT_MANIFEST).is_file()
-        and (release_root / "suite" / SUITE_MANIFEST).is_file()
-    )
+    has_sealed_env = (release_root / "environment" / ENVIRONMENT_MANIFEST).is_file()
+    has_suite_dir = (release_root / "suite").is_dir()
+    is_presealed = has_sealed_env and (release_root / "suite" / SUITE_MANIFEST).is_file()
+    is_env_sealed_suite_unsealed = has_sealed_env and has_suite_dir and not is_presealed
 
-    if not is_designed_source and not is_presealed:
+    if not is_designed_source and not is_presealed and not is_env_sealed_suite_unsealed:
         return (
             None,
             "release_pair_invalid",
             f"Release root {release_root} must contain either designed source "
-            f"(environment.json + suite/) or environment/release.json + suite/suite.json",
+            f"(environment.json + suite/) or environment/release.json + suite/",
             EXIT_BAD_INPUT,
         )
 
@@ -2950,6 +3078,10 @@ def _seal_release_pair_once(
         "package_name": manifest.name,
         "package_version": manifest.version,
         "package_digest": package_digest,
+    }
+    env_metadata = {
+        **pkg_metadata,
+        **_license_release_metadata(manifest, package_root or release_root),
     }
 
     try:
@@ -2960,7 +3092,7 @@ def _seal_release_pair_once(
                 env_dest,
                 name=built_env.name,
                 derived_from=built_env.provenance.derived_from,
-                metadata={**built_env.metadata, **pkg_metadata},
+                metadata={**built_env.metadata, **env_metadata},
             )
             suite_src = release_root / designed.SUITE
             shutil.copytree(
@@ -3003,51 +3135,72 @@ def _seal_release_pair_once(
                 )
 
             loaded_env = load_environment_release(env_src)
-            shutil.copytree(env_src, env_dest)
-            (env_dest / ENVIRONMENT_MANIFEST).unlink(missing_ok=True)
-            env_release = seal_environment_release(
-                env_dest,
-                name=loaded_env.name,
-                derived_from=loaded_env.provenance.derived_from,
-                metadata={**loaded_env.metadata, **pkg_metadata},
-            )
+            _copy_dir_no_symlinks(env_src, env_dest)
+            if preserve_environment or loaded_env.extends is not None:
+                env_release = load_environment_release(env_dest)
+            else:
+                (env_dest / ENVIRONMENT_MANIFEST).unlink(missing_ok=True)
+                env_release = seal_environment_release(
+                    env_dest,
+                    name=loaded_env.name,
+                    derived_from=loaded_env.provenance.derived_from,
+                    metadata={**loaded_env.metadata, **env_metadata},
+                )
 
-            raw_suite = json.loads(
-                (suite_src / SUITE_MANIFEST).read_text(encoding="utf-8")
-            )
-            shutil.copytree(suite_src, suite_dest)
-            # Strip uploaded manifests/proofs so sealing always proves every scenario afresh.
-            for generated_name in (SUITE_MANIFEST, PROOFS, PROVISION):
-                (suite_dest / generated_name).unlink(missing_ok=True)
-
-            raw_profile = raw_suite.get("policy_profile") or {}
-            profile = PolicyProfile.model_validate(raw_profile)
-            raw_scenarios = raw_suite.get("scenarios") or []
-            scenarios = [
-                SuiteScenario.model_validate(entry) for entry in raw_scenarios
-            ] or None
-            existing_suite_meta = (
-                dict(raw_suite.get("metadata") or {})
-                if isinstance(raw_suite.get("metadata"), Mapping)
-                else {}
-            )
-            suite_name = str(raw_suite.get("name") or f"{loaded_env.name}_base")
-            derived_from = (
-                (raw_suite.get("provenance") or {}).get("derived_from")
-                if isinstance(raw_suite.get("provenance"), Mapping)
-                else None
-            )
-            suite_release = seal_suite_release(
-                suite_dest,
-                name=suite_name,
-                environment_root=env_dest,
-                scenarios=scenarios,
-                policy_profile=profile,
-                derived_from=derived_from
-                or (manifest.base.digest if manifest.base else None),
-                metadata={**existing_suite_meta, **pkg_metadata},
-                postgres_dsn=postgres_dsn,
-            )
+            _copy_dir_no_symlinks(suite_src, suite_dest)
+            if is_presealed:
+                raw_suite = json.loads(
+                    (suite_src / SUITE_MANIFEST).read_text(encoding="utf-8")
+                )
+                for generated_name in (SUITE_MANIFEST, PROOFS, PROVISION):
+                    (suite_dest / generated_name).unlink(missing_ok=True)
+                raw_profile = raw_suite.get("policy_profile") or {}
+                profile = PolicyProfile.model_validate(raw_profile)
+                raw_scenarios = raw_suite.get("scenarios") or []
+                scenarios = [
+                    SuiteScenario.model_validate(entry) for entry in raw_scenarios
+                ] or None
+                existing_suite_meta = (
+                    dict(raw_suite.get("metadata") or {})
+                    if isinstance(raw_suite.get("metadata"), Mapping)
+                    else {}
+                )
+                suite_name = str(raw_suite.get("name") or f"{loaded_env.name}_base")
+                derived_from = (
+                    (raw_suite.get("provenance") or {}).get("derived_from")
+                    if isinstance(raw_suite.get("provenance"), Mapping)
+                    else None
+                )
+                suite_release = seal_suite_release(
+                    suite_dest,
+                    name=suite_name,
+                    environment_root=env_dest,
+                    scenarios=scenarios,
+                    policy_profile=profile,
+                    derived_from=derived_from
+                    or (manifest.base.digest if manifest.base else None),
+                    metadata={**existing_suite_meta, **pkg_metadata},
+                    postgres_dsn=postgres_dsn,
+                )
+            else:
+                for generated_name in (SUITE_MANIFEST, PROOFS, PROVISION):
+                    (suite_dest / generated_name).unlink(missing_ok=True)
+                profile_path = suite_dest / designed.POLICY_PROFILE
+                raw_profile = (
+                    json.loads(profile_path.read_text(encoding="utf-8"))
+                    if profile_path.is_file()
+                    else {}
+                )
+                profile_path.unlink(missing_ok=True)
+                suite_release = seal_suite_release(
+                    suite_dest,
+                    name=_slug_name(manifest.package_name, suffix="_base"),
+                    environment_root=env_dest,
+                    policy_profile=PolicyProfile.model_validate(raw_profile),
+                    derived_from=manifest.base.digest if manifest.base else None,
+                    metadata=pkg_metadata,
+                    postgres_dsn=postgres_dsn,
+                )
     except handler_host.HandlerHostError as exc:
         return None, "isolation_unavailable", str(exc), EXIT_UNMEASURED
     except ReleaseError as exc:
@@ -3126,6 +3279,7 @@ def _certify_release_pair(
     environ: Mapping[str, str] | None,
     test_mode: bool,
     task_id: str | None,
+    preserve_environment: bool = False,
 ) -> CertificationResult:
     manifest = staged.manifest
     assert manifest.release is not None
@@ -3156,6 +3310,8 @@ def _certify_release_pair(
             package_digest=staged.package_digest,
             target_root=scratch / "rp_seal_1",
             postgres_dsn=postgres_dsn,
+            preserve_environment=preserve_environment,
+            package_root=staged.work_dir,
         )
         if sealed_first is None:
             if err_exit == EXIT_UNMEASURED:
@@ -3428,9 +3584,10 @@ def _certify_release_pair(
         # C5: leaks.py token matcher over sampled scenarios + tool text + held-out answer check.
         catalogue = load_catalogue(sealed_first.suite_dir)
         world_root = sealed_first.environment_dir / WORLD
-        held_out_keys = [
-            key for key, split_name in split_map.items() if split_name != TRAIN
-        ]
+        held_out_keys = sorted(
+            {key for key, split_name in split_map.items() if split_name != TRAIN}
+            | set(base_held_out_keys)
+        )
         held_out_entries = [
             entry
             for entry in suite_release.scenarios
@@ -3454,12 +3611,22 @@ def _certify_release_pair(
                     actors = raw_actors["actors"]
 
             scenario_leak_hits: list[str] = []
+            train_prompt_texts: dict[str, str] = {}
             entry_by_key = {entry.key: entry for entry in suite_release.scenarios}
             for key in sampled_keys:
                 entry = entry_by_key[key]
                 scenario = read_folder(sealed_first.suite_dir, Path(entry.path).name)
                 if scenario is None:
                     continue
+                if split_map.get(key) == TRAIN:
+                    opening = (
+                        scenario.persona.initial_message
+                        if scenario.persona is not None
+                        else ""
+                    )
+                    train_prompt_texts[f"train[{key}].instruction"] = (
+                        f"{scenario.instruction or ''}\n{opening or ''}"
+                    )
                 found = scan_scenario_leaks(
                     scenario,
                     catalogue,
@@ -3501,12 +3668,15 @@ def _certify_release_pair(
             if len(answer) < MIN_LEAK_ANSWER_LENGTH
         )
 
-        tool_texts = {
-            f"tool:{tool.name}": f"{tool.description}\n{json.dumps(tool.parameters, sort_keys=True)}"
-            for tool in env_tools
+        scan_surface = {
+            **{
+                f"tool:{tool.name}": f"{tool.description}\n{json.dumps(tool.parameters, sort_keys=True)}"
+                for tool in env_tools
+            },
+            **train_prompt_texts,
         }
         tool_scan = scan_texts_for_leaks(
-            tool_texts,
+            scan_surface,
             held_out_keys=held_out_keys,
             held_out_answers=held_out_answers,
             min_answer_length=MIN_LEAK_ANSWER_LENGTH,
@@ -3559,6 +3729,7 @@ def _certify_release_pair(
                 sealed_first.suite_dir,
                 answer_exposure=manifest.answer_exposure,
                 modalities=manifest.modalities,
+                extra_held_out_keys=sorted(base_held_out_keys),
                 min_answer_length=MIN_LEAK_ANSWER_LENGTH,
             )
             c8 = CheckResult(
@@ -3593,6 +3764,8 @@ def _certify_release_pair(
             package_digest=staged.package_digest,
             target_root=scratch / "rp_seal_2",
             postgres_dsn=postgres_dsn,
+            preserve_environment=preserve_environment,
+            package_root=staged.work_dir,
         )
         if sealed_second is None:
             c6 = CheckResult(
@@ -4176,7 +4349,11 @@ def _summarize_checks(
 ) -> tuple[CertificationStatus, int, str, str]:
     failed = [check for check in checks if check.status is CheckStatus.FAILED]
     if failed:
-        first = failed[0]
+        split_leak = next(
+            (check for check in failed if check.code == "fork_split_leak"),
+            None,
+        )
+        first = split_leak if split_leak is not None else failed[0]
         return (
             CertificationStatus.REJECTED,
             EXIT_REJECTED,
@@ -4209,6 +4386,9 @@ def _run_certification(
     bundle_certifier: Callable[[list[str]], int] | None,
     test_mode: bool,
     task_id: str | None,
+    extra_base_held_out_ids: Sequence[str] = (),
+    materialized_out: Path | None = None,
+    fork_meta_out: dict[str, Any] | None = None,
 ) -> CertificationResult:
     effective_hosted = bool(hosted) or is_hosted_or_sandbox_process(environ)
     package_path = Path(package)
@@ -4319,24 +4499,18 @@ def _run_certification(
                 write_output=not test_mode,
             )
 
-        base_held_out, base_code, base_detail, base_exit = _validate_base_package(
-            staged.manifest,
-            base_path,
-            scratch,
-            hosted=effective_hosted,
-            environ=environ,
-        )
-        if base_code:
-            base_status = (
-                CertificationStatus.BAD_INPUT
-                if base_exit == EXIT_BAD_INPUT
-                else CertificationStatus.REJECTED
-            )
+        base_held_out: frozenset[str] = frozenset()
+        preserved_pw_env_dir: Path | None = None
+        preserved_pw_world_files: Mapping[str, bytes] | None = None
+        preserve_rp_env = False
+        mat_dir_ready: Path | None = None
+
+        if staged.manifest.base is None and base_path is not None:
             return _error_result(
-                status=base_status,
-                exit_code=base_exit,
-                error_code=base_code,
-                error_detail=base_detail,
+                status=CertificationStatus.BAD_INPUT,
+                exit_code=EXIT_BAD_INPUT,
+                error_code="unexpected_base",
+                error_detail="--base was provided, but alk-env.toml declares no [base] table",
                 manifest=staged.manifest,
                 package_digest=staged.package_digest,
                 hosting=license_decision.hosting.value,
@@ -4345,9 +4519,229 @@ def _run_certification(
                 write_output=not test_mode,
             )
 
+        if staged.manifest.base is not None and base_path is None:
+            unmat_detail = ""
+            if staged.manifest.kind is PackageKind.PYTHON_WHEEL:
+                ep = staged.manifest.entrypoints
+                missing_ep = [
+                    field
+                    for field in ("world", "tasks", "verifier", "reference")
+                    if ep is None or getattr(ep, field) is None
+                ]
+                if missing_ep:
+                    unmat_detail = (
+                        f"Package declares [base] ({staged.manifest.base.ref}) and is missing "
+                        f"materialized entrypoint(s): {', '.join(missing_ep)}; pass --base <path>"
+                    )
+            elif staged.manifest.kind is PackageKind.RELEASE_PAIR and staged.manifest.release:
+                rel_root = staged.work_dir / staged.manifest.release.root
+                has_env = (rel_root / "environment" / ENVIRONMENT_MANIFEST).is_file()
+                has_designed = (
+                    (rel_root / designed.SPEC).is_file()
+                    and (rel_root / designed.SUITE).is_dir()
+                )
+                has_unmerged_ext = (
+                    (rel_root / TOOLS).is_file()
+                    or (rel_root / "handlers").is_dir()
+                )
+                if (not has_env and not has_designed) or (has_env and has_unmerged_ext):
+                    unmat_detail = (
+                        f"Package declares [base] ({staged.manifest.base.ref}) without "
+                        "materialized release files; pass --base <path>"
+                    )
+                elif has_env:
+                    try:
+                        raw_env_doc = json.loads(
+                            (rel_root / "environment" / ENVIRONMENT_MANIFEST).read_text(
+                                encoding="utf-8"
+                            )
+                        )
+                    except (OSError, json.JSONDecodeError):
+                        raw_env_doc = {}
+                    env_meta = (
+                        raw_env_doc.get("metadata")
+                        if isinstance(raw_env_doc, Mapping)
+                        else {}
+                    )
+                    if isinstance(env_meta, Mapping):
+                        base_lic = env_meta.get("license_spdx") or env_meta.get("license")
+                        raw_base_data = env_meta.get("data_licenses") or ()
+                        base_data_spdx = [
+                            str(item["spdx"])
+                            for item in raw_base_data
+                            if isinstance(item, Mapping) and isinstance(item.get("spdx"), str)
+                        ]
+                        if isinstance(base_lic, str) and base_lic.strip():
+                            try:
+                                validate_fork_licenses(
+                                    base_package_license=base_lic.strip(),
+                                    fork_package_license=staged.manifest.license.package,
+                                    base_data_licenses=base_data_spdx,
+                                    fork_data_licenses=[
+                                        entry.spdx for entry in staged.manifest.license.data
+                                    ],
+                                )
+                            except LicenseViolationError as exc:
+                                return _error_result(
+                                    status=CertificationStatus.REJECTED,
+                                    exit_code=EXIT_REJECTED,
+                                    error_code="license_fork_violation",
+                                    error_detail=str(exc),
+                                    manifest=staged.manifest,
+                                    package_digest=staged.package_digest,
+                                    hosting=license_decision.hosting.value,
+                                    output_dir=out_path,
+                                    environ=environ,
+                                    write_output=not test_mode,
+                                )
+            if unmat_detail:
+                return _error_result(
+                    status=CertificationStatus.BAD_INPUT,
+                    exit_code=EXIT_BAD_INPUT,
+                    error_code="base_required",
+                    error_detail=unmat_detail,
+                    manifest=staged.manifest,
+                    package_digest=staged.package_digest,
+                    hosting=license_decision.hosting.value,
+                    output_dir=out_path,
+                    environ=environ,
+                    write_output=not test_mode,
+                )
+
+        if (
+            staged.manifest.base is not None
+            and base_path is not None
+            and staged.manifest.kind in (PackageKind.PYTHON_WHEEL, PackageKind.RELEASE_PAIR)
+        ):
+            from . import fork as envkit_fork
+
+            mat_dir = scratch / "fork_materialized"
+            preserved_out = None if test_mode else (scratch / "fork_preserved_env")
+            try:
+                (
+                    materialized,
+                    preserved_pw_env_dir,
+                    preserved_pw_world_files,
+                ) = envkit_fork._materialize_fork_for_certification(
+                    staged.work_dir,
+                    base_path,
+                    mat_dir,
+                    preserved_env_dir=preserved_out,
+                    base_held_out_ids=extra_base_held_out_ids,
+                    hosted=effective_hosted,
+                    environ=environ,
+                )
+            except envkit_fork.ForkError as exc:
+                fork_status = (
+                    CertificationStatus.BAD_INPUT
+                    if exc.exit_code == EXIT_BAD_INPUT
+                    else (
+                        CertificationStatus.UNMEASURED
+                        if exc.exit_code == EXIT_UNMEASURED
+                        else CertificationStatus.REJECTED
+                    )
+                )
+                return _error_result(
+                    status=fork_status,
+                    exit_code=exc.exit_code,
+                    error_code=exc.code or "fork_invalid",
+                    error_detail=exc.what,
+                    manifest=staged.manifest,
+                    package_digest=staged.package_digest,
+                    hosting=license_decision.hosting.value,
+                    output_dir=out_path,
+                    environ=environ,
+                    write_output=not test_mode,
+                )
+
+            if materialized.manifest.kind is PackageKind.PYTHON_WHEEL:
+                assert materialized.manifest.entrypoints is not None
+                for required_field in ("tasks", "verifier", "reference"):
+                    if getattr(materialized.manifest.entrypoints, required_field) is None:
+                        return _error_result(
+                            status=CertificationStatus.BAD_INPUT,
+                            exit_code=EXIT_BAD_INPUT,
+                            error_code=f"fork_{required_field}_required",
+                            error_detail=(
+                                f"fork is missing entrypoints.{required_field}; "
+                                f"a fork never inherits its base's withheld {required_field}."
+                            ),
+                            manifest=materialized.manifest,
+                            package_digest=materialized.package_digest,
+                            hosting=license_decision.hosting.value,
+                            output_dir=out_path,
+                            environ=environ,
+                            write_output=not test_mode,
+                        )
+
+            license_decision, lic_code, lic_detail = _check_license_policy(
+                materialized.manifest,
+                hosted=effective_hosted,
+                enforce_certify_gate=not test_mode,
+            )
+            if lic_code:
+                return _error_result(
+                    status=CertificationStatus.REJECTED,
+                    exit_code=EXIT_REJECTED,
+                    error_code=lic_code,
+                    error_detail=lic_detail,
+                    manifest=materialized.manifest,
+                    package_digest=materialized.package_digest,
+                    hosting=license_decision.hosting.value,
+                    output_dir=out_path,
+                    environ=environ,
+                    write_output=not test_mode,
+                )
+
+            mat_selection = select(mat_dir, materialized.manifest)
+            staged = _StagedPackage(
+                manifest=materialized.manifest,
+                package_digest=materialized.package_digest,
+                selection=mat_selection,
+                work_dir=mat_dir,
+            )
+            base_held_out = materialized.base_held_out_keys
+            preserve_rp_env = materialized.manifest.kind is PackageKind.RELEASE_PAIR
+            mat_dir_ready = mat_dir
+            if fork_meta_out is not None:
+                fork_meta_out["lineage_mode"] = materialized.lineage_mode
+                fork_meta_out["base_ref"] = materialized.base_ref
+                fork_meta_out["base_digest"] = materialized.base_digest
+                fork_meta_out["package_digest"] = materialized.package_digest
+        elif base_path is not None:
+            base_held_out, base_code, base_detail, base_exit = _validate_base_package(
+                staged.manifest,
+                base_path,
+                scratch,
+                hosted=effective_hosted,
+                environ=environ,
+            )
+            if base_code:
+                base_status = (
+                    CertificationStatus.BAD_INPUT
+                    if base_exit == EXIT_BAD_INPUT
+                    else (
+                        CertificationStatus.UNMEASURED
+                        if base_exit == EXIT_UNMEASURED
+                        else CertificationStatus.REJECTED
+                    )
+                )
+                return _error_result(
+                    status=base_status,
+                    exit_code=base_exit,
+                    error_code=base_code,
+                    error_detail=base_detail,
+                    manifest=staged.manifest,
+                    package_digest=staged.package_digest,
+                    hosting=license_decision.hosting.value,
+                    output_dir=out_path,
+                    environ=environ,
+                    write_output=not test_mode,
+                )
+
         kind = staged.manifest.kind
         if kind is PackageKind.PYTHON_WHEEL:
-            return _certify_python_wheel(
+            cert_res = _certify_python_wheel(
                 staged,
                 license_decision=license_decision,
                 base_held_out_keys=base_held_out,
@@ -4359,9 +4753,11 @@ def _run_certification(
                 environ=environ,
                 test_mode=test_mode,
                 task_id=task_id,
+                preserved_environment_dir=preserved_pw_env_dir,
+                world_files_override=preserved_pw_world_files,
             )
-        if kind is PackageKind.RELEASE_PAIR:
-            return _certify_release_pair(
+        elif kind is PackageKind.RELEASE_PAIR:
+            cert_res = _certify_release_pair(
                 staged,
                 license_decision=license_decision,
                 base_held_out_keys=base_held_out,
@@ -4374,9 +4770,10 @@ def _run_certification(
                 environ=environ,
                 test_mode=test_mode,
                 task_id=task_id,
+                preserve_environment=preserve_rp_env,
             )
-        if kind is PackageKind.BUNDLE_V2:
-            return _certify_bundle_v2(
+        elif kind is PackageKind.BUNDLE_V2:
+            cert_res = _certify_bundle_v2(
                 staged,
                 license_decision=license_decision,
                 output_dir=out_path,
@@ -4386,21 +4783,32 @@ def _run_certification(
                 test_mode=test_mode,
                 bundle_certifier=bundle_certifier,
             )
-        if kind is PackageKind.HARBOR:
-            return _certify_harbor(
+        elif kind is PackageKind.HARBOR:
+            cert_res = _certify_harbor(
                 staged,
                 license_decision=license_decision,
                 output_dir=out_path,
                 environ=environ,
                 test_mode=test_mode,
             )
-        return _certify_corpus(
-            staged,
-            license_decision=license_decision,
-            output_dir=out_path,
-            environ=environ,
-            test_mode=test_mode,
-        )
+        else:
+            cert_res = _certify_corpus(
+                staged,
+                license_decision=license_decision,
+                output_dir=out_path,
+                environ=environ,
+                test_mode=test_mode,
+            )
+
+        if (
+            not test_mode
+            and cert_res.status is CertificationStatus.CERTIFIED
+            and materialized_out is not None
+            and mat_dir_ready is not None
+        ):
+            _commit_staged_directory(mat_dir_ready, materialized_out, overwrite=True)
+
+        return cert_res
 
 
 def certify_package(
@@ -4441,6 +4849,7 @@ def test_package(
     max_tasks: int = DEFAULT_TEST_MAX_TASKS,
     reference_runs: int = 1,
     environ: Mapping[str, str] | None = None,
+    expected_digest: str | None = None,
     bundle_certifier: Callable[[list[str]], int] | None = None,
 ) -> CertificationResult:
     """Run fast local checks C1 to C5 on up to ``max_tasks`` tasks without writing to disk."""
@@ -4453,7 +4862,7 @@ def test_package(
         reference_runs=reference_runs,
         postgres_dsn=None,
         environ=environ,
-        expected_digest=None,
+        expected_digest=expected_digest,
         bundle_certifier=bundle_certifier,
         test_mode=True,
         task_id=task_id,
