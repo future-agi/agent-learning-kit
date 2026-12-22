@@ -2595,7 +2595,7 @@ test = {test_count}
 def _add_historical_held_out_key_to_certified_suite(
     cert_out_dir: Path,
     historical_key: str,
-) -> None:
+) -> str:
     from fi.alk.harness.releases import (
         SPLITS,
         SUITE_MANIFEST,
@@ -2615,8 +2615,10 @@ def _add_historical_held_out_key_to_certified_suite(
         for record in list_files(cert_out_dir / "suite", SUITE_MANIFEST)
     ]
     suite_doc.pop("digest", None)
-    suite_doc["digest"] = _benchmark_release_digest(suite_doc)
+    suite_digest = _benchmark_release_digest(suite_doc)
+    suite_doc["digest"] = suite_digest
     suite_manifest_path.write_text(json.dumps(suite_doc, indent=2) + "\n", encoding="utf-8")
+    return suite_digest
 
 
 def _write_release_pair_fork_suite(
@@ -2731,7 +2733,21 @@ def test_push_with_base_rejects_held_out_leaks_and_preserves_env_digest_both_kin
     pw_base_digest = pw_base_cert.certificate["package"]["digest"]
     pw_base_env_digest = pw_base_cert.releases.environment
     assert pw_base_env_digest is not None
-    _add_historical_held_out_key_to_certified_suite(pw_base_cert_out, "hist-pw-test-999")
+    pw_base_suite_digest = _add_historical_held_out_key_to_certified_suite(
+        pw_base_cert_out, "hist-pw-test-999"
+    )
+    envkit_hub.record_pulled_package(
+        pw_base_cert_out,
+        ref="@acme/parcel-desk@1.0.0",
+        handle="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        package_digest=pw_base_digest,
+        source=envkit_hub.PullSource.HUB,
+        environment_digest=pw_base_env_digest,
+        suite_digest=pw_base_suite_digest,
+        mutable=False,
+    )
 
     def _make_pw_fork(
         dest: Path,
@@ -2803,6 +2819,7 @@ override = ["tasks"]
     pw_push_res = envkit_hub.push_package(
         pw_clean_fork,
         base=pw_base_cert_out,
+        base_trust=pw_base_digest,
         registry_dir=pw_clean_reg,
         visibility=envkit_hub.PushVisibility.PUBLIC,
         yes=True,
@@ -2821,6 +2838,7 @@ override = ["tasks"]
         envkit_hub.push_package(
             pw_leak_prompt,
             base=pw_base_cert_out,
+            base_trust=pw_base_digest,
             registry_dir=pw_leak_reg,
             visibility=envkit_hub.PushVisibility.PUBLIC,
             yes=True,
@@ -2838,6 +2856,7 @@ override = ["tasks"]
         envkit_hub.push_package(
             pw_leak_hist,
             base=pw_base_cert_out,
+            base_trust=pw_base_digest,
             registry_dir=pw_leak_reg,
             visibility=envkit_hub.PushVisibility.PUBLIC,
             yes=True,
@@ -2852,6 +2871,7 @@ override = ["tasks"]
         envkit_hub.push_package(
             pw_no_ref,
             base=pw_base_cert_out,
+            base_trust=pw_base_digest,
             registry_dir=pw_leak_reg,
             yes=True,
         )
@@ -2866,7 +2886,21 @@ override = ["tasks"]
     rp_base_digest = rp_base_cert.certificate["package"]["digest"]
     rp_base_env_digest = rp_base_cert.releases.environment
     assert rp_base_env_digest is not None
-    _add_historical_held_out_key_to_certified_suite(rp_base_cert_out, "hist-rp-test-999")
+    rp_base_suite_digest = _add_historical_held_out_key_to_certified_suite(
+        rp_base_cert_out, "hist-rp-test-999"
+    )
+    envkit_hub.record_pulled_package(
+        rp_base_cert_out,
+        ref="@acme/ticket-desk@1.0.0",
+        handle="acme",
+        name="ticket-desk",
+        version="1.0.0",
+        package_digest=rp_base_digest,
+        source=envkit_hub.PullSource.HUB,
+        environment_digest=rp_base_env_digest,
+        suite_digest=rp_base_suite_digest,
+        mutable=False,
+    )
 
     def _make_rp_fork(dest: Path, *, train_instruction: str) -> Path:
         _write(
@@ -2916,6 +2950,7 @@ override = ["tasks"]
     rp_push_res = envkit_hub.push_package(
         rp_clean_fork,
         base=rp_base_cert_out,
+        base_trust=rp_base_digest,
         registry_dir=rp_clean_reg,
         visibility=envkit_hub.PushVisibility.PUBLIC,
         yes=True,
@@ -2934,6 +2969,7 @@ override = ["tasks"]
             envkit_hub.push_package(
                 rp_leak_fork,
                 base=rp_base_cert_out,
+                base_trust=rp_base_digest,
                 registry_dir=rp_leak_reg,
                 visibility=envkit_hub.PushVisibility.PUBLIC,
                 yes=True,
