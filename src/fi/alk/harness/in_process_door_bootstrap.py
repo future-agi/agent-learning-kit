@@ -17,9 +17,11 @@ import importlib.machinery
 import inspect
 import json
 import os
+import runpy
 import sys
 import threading
 import time
+import types
 import typing
 from pathlib import Path
 from typing import Any
@@ -864,8 +866,84 @@ def install() -> bool:
                     f"the world's door cannot reach {', '.join(sorted(missed))}",
                     name=name,
                 )
-    sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
+    if not any(isinstance(finder, _DoorFinder) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
     stop_workers(workers())
     if ROUTE == "mcp":
         _announce()
     return True
+
+
+def _targets_for_script(
+    script_path: Path, modules: dict[str, dict[str, str]]
+) -> dict[str, str]:
+    """The bound tool targets for a script executed directly by file path."""
+    if not modules:
+        return {}
+    try:
+        resolved = script_path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    roots = list(dict.fromkeys((_absolute(""), _absolute(str(resolved.parent)))))
+    above = _working_parents()
+    tiers = _naming_tiers(roots, sys.path, above)
+    targets: dict[str, str] = {}
+    for module, mod_targets in modules.items():
+        if _names_file(module, resolved, tiers):
+            targets.update(mod_targets)
+    return targets
+
+
+def run_script(argv: list[str] | None = None) -> None:
+    """Run a Python script as ``__main__`` with the world door installed in front of it.
+
+    Invoked via ``python -m in_process_door_bootstrap <script.py> [args...]``.
+    Preserves ``__main__`` semantics, ``sys.argv``, and script-directory ``sys.path[0]``
+    while AST-decorating bound tools before execution so framework decorators capture
+    the door-wrapped callables.
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        sys.stderr.write("usage: python -m in_process_door_bootstrap <script.py> [args...]\n")
+        sys.stderr.flush()
+        raise SystemExit(2)
+    script = args[0]
+    script_path = Path(script).resolve()
+    script_dir = str(script_path.parent)
+    sys.argv = [script, *args[1:]]
+    if not getattr(sys.flags, "safe_path", 0):
+        if not sys.path:
+            sys.path.insert(0, script_dir)
+        elif sys.path[0] != script_dir:
+            sys.path.insert(0, script_dir)
+    install()
+    modules = bindings()
+    targets = _targets_for_script(script_path, modules)
+    if not targets:
+        runpy.run_path(str(script_path), run_name="__main__")
+        return
+    source = script_path.read_text(encoding="utf-8")
+    tree, decorated = _decorate(source, targets)
+    if ROUTE == "mcp" and decorated != set(targets):
+        missed = ", ".join(sorted(set(targets) - decorated))
+        raise ImportError(f"the world's door cannot reach {missed}", name="__main__")
+    if tree is None:
+        runpy.run_path(str(script_path), run_name="__main__")
+        return
+    main_mod = types.ModuleType("__main__")
+    main_mod.__file__ = str(script_path)
+    main_mod.__package__ = None
+    main_mod.__loader__ = None
+    main_mod.__spec__ = None
+    main_mod.__builtins__ = builtins
+    main_mod.__dict__[DECORATOR] = door
+    sys.modules["__main__"] = main_mod
+    code = compile(tree, str(script_path), "exec")
+    exec(code, main_mod.__dict__)  # noqa: S102 - the script's own code, decorated with the world door
+    remaining = {path: tool for path, tool in targets.items() if path not in decorated}
+    if remaining:
+        _patch_attributes(main_mod, remaining)
+
+
+if __name__ == "__main__":
+    run_script()

@@ -5734,6 +5734,89 @@ def run_bound_script_as_module(
 
 
 DOOR_UNREACHED_SCRIPT = "the agent is started as a script, so the world's door cannot reach the tools it defines"
+DOOR_SCRIPT_LAUNCHER = "in_process_door_bootstrap"
+
+
+def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
+    """Index of the ``.py`` script argument passed to ``-m in_process_door_bootstrap``, or None."""
+    for index in range(len(parts) - 2):
+        if (
+            parts[index] == "-m"
+            and parts[index + 1] == DOOR_SCRIPT_LAUNCHER
+            and parts[index + 2].endswith(".py")
+        ):
+            return index + 2
+    return None
+
+
+def _python_bound_script_index(
+    parts: Sequence[str], bound: list[dict[str, str]], folder: str
+) -> int | None:
+    """Index of a bound ``.py`` script started directly by a Python interpreter in ``parts``."""
+    for index, part in enumerate(parts[:-1]):
+        if not _INTERPRETER.fullmatch(Path(part).name):
+            continue
+        cursor = index + 1
+        while cursor < len(parts):
+            token = parts[cursor]
+            if token == "-m" or token == "-c":
+                break
+            if token in _PYTHON_VALUE_FLAGS:
+                cursor += 2
+                continue
+            if any(token.startswith(flag) and len(token) > len(flag) for flag in _PYTHON_VALUE_FLAGS):
+                cursor += 1
+                continue
+            if token.startswith("-") and len(token) > 1 and all(ch in _PYTHON_FLAGS for ch in token[1:]):
+                cursor += 1
+                continue
+            if token.endswith(".py") and _bound_files([token], bound, folder):
+                return cursor
+            break
+    return None
+
+
+def wrap_bound_script_for_door(
+    command: list[str],
+    bound: list[dict[str, str]],
+    environment: dict[str, str] | None = None,
+) -> list[str]:
+    """Wrap a script-started bound agent as ``python -m in_process_door_bootstrap <script.py> ...``
+    so the world door decorates bound tools before execution while preserving ``__main__``."""
+    _ = environment
+    command = list(command)
+    if not bound:
+        return command
+    parts, folder = _unwrapped_start(command)
+    head = command[: len(command) - len(parts)]
+    if _launcher_wrapped_script_index(parts) is not None:
+        return command
+    script_idx = _python_bound_script_index(parts, bound, folder)
+    if script_idx is not None:
+        return [
+            *head,
+            *parts[:script_idx],
+            "-m",
+            DOOR_SCRIPT_LAUNCHER,
+            *parts[script_idx:],
+        ]
+    if _runs_shell_command(parts) and not any(p in parts[2] for p in _SHELL_PUNCTUATION):
+        try:
+            split = shlex.split(parts[2])
+        except ValueError:
+            return command
+        if _launcher_wrapped_script_index(split) is not None:
+            return command
+        shell_idx = _python_bound_script_index(split, bound, folder)
+        if shell_idx is not None:
+            rewritten = [
+                *split[:shell_idx],
+                "-m",
+                DOOR_SCRIPT_LAUNCHER,
+                *split[shell_idx:],
+            ]
+            return [*head, *parts[:2], shlex.join(rewritten), *parts[3:]]
+    return command
 
 
 def _unwrapped_start(command: Sequence[str]) -> tuple[list[str], str]:
@@ -5996,6 +6079,9 @@ def _modules_started_as_scripts(
             split = parts[2].split()
         # The shell's own arguments follow its command string: `"$@"` runs them.
         parts = [*parts[:2], *split, *parts[3:]]
+    wrapped = _launcher_wrapped_script_index(parts)
+    if wrapped is not None:
+        parts = [*parts[:wrapped], *parts[wrapped + 1 :]]
     return _bound_files(parts, bound, folder)
 
 
@@ -6408,6 +6494,10 @@ def with_in_process_door(
             run = run_bound_script_as_module(
                 process.run_command, bound, process.environment
             )
+            if run == list(process.run_command):
+                run = wrap_bound_script_for_door(
+                    run, bound, process.environment
+                )
             process = process.model_copy(
                 update={
                     "environment": environment,
