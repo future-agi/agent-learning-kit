@@ -609,7 +609,7 @@ def test_inferred_url_default_does_not_overwrite_compose_credentialed_store(
     assert external["REDIS_URL"] == "redis://127.0.0.1:46379/0"
 
 
-def test_inferred_url_default_does_not_overwrite_runtime_env_file(
+def test_inferred_url_default_does_not_overwrite_rendered_env_file_or_crash_on_latin1(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
@@ -620,8 +620,53 @@ def test_inferred_url_default_does_not_overwrite_runtime_env_file(
         "DATABASE_URL=postgresql://user:password@localhost:5432/mydb\n",
         encoding="utf-8",
     )
-    (tmp_path / ".env.agent").write_text(
-        "DATABASE_URL=postgresql://app:secret@db:5432/orders\n",
+    # Non-UTF-8 (Latin-1) comment in env_file must not crash provisioning.
+    (tmp_path / "agent.env").write_bytes(
+        b"# cl\xe9 locale\nDATABASE_URL=postgresql://app:secret@db:5432/orders\n"
+    )
+    env.service_endpoints = [
+        {
+            "service": "db",
+            "kind": "postgres",
+            "protocol": "postgresql",
+            "container_port": 5432,
+            "host_port": 45432,
+            "configured_host_port": 0,
+            "external_address": "postgresql://127.0.0.1:45432",
+            "internal_address": "postgresql://db:5432",
+            "configuration_names": ["DATABASE_URL"],
+            "readiness_path": "",
+            "inferred": True,
+        },
+    ]
+    # `docker compose config` folds env_file entries into rendered `environment`.
+    config = {
+        "services": {
+            "db": {"image": "postgres:16-alpine"},
+            "agent": {
+                "env_file": ["agent.env"],
+                "environment": {
+                    "DATABASE_URL": "postgresql://app:secret@db:5432/orders",
+                },
+            },
+        }
+    }
+
+    internal = _internal_overrides(env, config)
+    assert "DATABASE_URL" not in internal
+
+
+def test_inferred_url_default_does_not_overwrite_supplied_runtime_value(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.delenv("ALK_DOCKER_BIND_HOST", raising=False)
+    monkeypatch.delenv("ALK_DOCKER_PUBLISHED_HOST", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://app:secret@db:5432/orders")
+    env = _make_env(tmp_path)
+    env.runtime_services = ["agent"]
+    env.runtime_configuration_names = ["DATABASE_URL"]
+    (tmp_path / ".env.example").write_text(
+        "DATABASE_URL=postgresql://user:password@localhost:5432/mydb\n",
         encoding="utf-8",
     )
     env.service_endpoints = [
@@ -642,7 +687,7 @@ def test_inferred_url_default_does_not_overwrite_runtime_env_file(
     config = {
         "services": {
             "db": {"image": "postgres:16-alpine"},
-            "agent": {"env_file": [".env.agent"]},
+            "agent": {"environment": {}},
         }
     }
 

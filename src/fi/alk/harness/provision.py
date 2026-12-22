@@ -1685,52 +1685,24 @@ def _overrides(
     return answers
 
 
-def _read_env_file_values(path: Path) -> dict[str, str]:
-    """Read non-empty ``KEY=VALUE`` assignments from a Compose ``env_file``."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-    values: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
-            val = val[1:-1]
-        if key and val.strip():
-            values[key] = val
-    return values
-
-
 def _runtime_declared_env(
     environment: ProvisionedEnvironment, config: dict[str, Any]
 ) -> dict[str, str]:
-    """Non-empty env vars already declared on the runtime services via Compose
-    ``environment`` or ``env_file``."""
+    """Non-empty env vars already supplied to the run or declared on runtime services.
+
+    ``docker compose config`` folds ``env_file`` entries into each service's rendered
+    ``environment``, so reading raw ``env_file`` paths from disk is unnecessary.
+    """
+    declared: dict[str, str] = {
+        key: val for key, val in _runtime_values(environment).items() if val.strip()
+    }
     services = config.get("services")
     if not isinstance(services, dict):
-        return {}
-    compose_dir = Path(environment.compose_file).parent
-    recorded_env_files = config.get(_ENV_FILES_KEY)
-    declared: dict[str, str] = {}
+        return declared
     for service_name in environment.runtime_services:
         service = services.get(service_name)
         if not isinstance(service, dict):
             continue
-        env_paths = list(_env_file_paths(service.get("env_file")))
-        if isinstance(recorded_env_files, dict):
-            for extra in recorded_env_files.get(service_name) or ():
-                if isinstance(extra, str) and extra not in env_paths:
-                    env_paths.append(extra)
-        for rel_path in env_paths:
-            candidate = Path(rel_path)
-            if not candidate.is_absolute():
-                candidate = compose_dir / candidate
-            declared.update(_read_env_file_values(candidate))
         raw_env = service.get("environment")
         if isinstance(raw_env, dict):
             for key, val in raw_env.items():
