@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import json
 import sqlite3
@@ -579,6 +580,13 @@ def test_corpus_episode_field_matches_redacted_on_test_and_blind(tmp_path: Path)
         ce_test = ws_test["corpus_episode"]
         assert ce_test["reference_redacted"] is True
         assert "reference" not in ce_test
+        assert isinstance(ce_test["media_artifact_id"], str)
+        served_test_media = from_wire(ep_test.blocks)[0]
+        assert isinstance(served_test_media, Media)
+        assert ce_test["media_artifact_id"] == (
+            f"sha256:{hashlib.sha256(served_test_media.data).hexdigest()}"
+        )
+        assert ce_test["media_mime"] == served_test_media.mime_type
         assert ce_test["field_matches"]
         for fm in ce_test["field_matches"]:
             assert set(fm.keys()) == {"field", "matched"}

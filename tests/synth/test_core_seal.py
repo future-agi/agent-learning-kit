@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import struct
@@ -20,6 +21,7 @@ from fi.alk.harness.corpora import (
     CorpusLicense,
     CorpusReleases,
     get_adapter,
+    hosted_media_uploader_for,
     is_corpus_bundle,
     load_corpus_suite,
     validate_license,
@@ -796,3 +798,158 @@ def test_corpus_episode_world_state_emitted_on_train_val_and_redacted_on_test(
         assert "Invoice #" not in json.dumps(ws_test)
     finally:
         releases.close()
+
+
+def test_corpus_episode_emits_media_artifact_id_and_invokes_uploader_for_image_and_audio(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.outbound import ArtifactKind
+
+    # 1. Image OCR corpus with hosted_media_uploader_for wrapping an async OutboundAdapter stub.
+    ocr_spec = SynthSpec(modality="ocr_document", domain="invoice", count=10, seed=3031)
+    ocr_rows = _build_ocr_rows(ocr_spec, count=10)
+    ocr_rows_dir = tmp_path / "ocr_rows"
+    ocr_bundle = tmp_path / "ocr_bundle"
+    write_synth_parquet(ocr_rows, ocr_rows_dir)
+    ocr_sealed = seal_synthetic_corpus(ocr_spec, ocr_rows_dir, ocr_bundle)
+
+    async_uploads: list[tuple[ArtifactKind, str | None, str, int]] = []
+
+    class _FakeOutboundAdapter:
+        async def upload_artifact(
+            self,
+            data: bytes,
+            *,
+            kind: ArtifactKind,
+            scenario_key: str | None = None,
+        ) -> str:
+            digest = hashlib.sha256(data).hexdigest()
+            async_uploads.append((kind, scenario_key, digest, len(data)))
+            return f"sha256:{digest}"
+
+    ocr_releases = CorpusReleases(
+        [(ocr_bundle / "environment", ocr_bundle / "suite")],
+        access=CorpusAccess(root=ocr_bundle),
+        verify_hosted_license=True,
+        media_uploader=hosted_media_uploader_for(_FakeOutboundAdapter()),
+    )
+    try:
+        for split in ("train", "test"):
+            ep = ocr_releases.open_episode(ocr_sealed.suite.name, split=split, index=0, task=None)
+            served = from_wire(ep.blocks)[0]
+            assert isinstance(served, Media) and served.kind == "image"
+            expected_digest = hashlib.sha256(served.data).hexdigest()
+            expected_id = f"sha256:{expected_digest}"
+
+            door_artifact = ep.door.served_media_artifact()  # type: ignore[union-attr]
+            assert door_artifact is not None
+            assert door_artifact.data == served.data
+            assert door_artifact.sha256 == expected_digest
+            assert door_artifact.artifact_id == expected_id
+            assert door_artifact.mime_type == served.mime_type
+
+            ep.set_answer("Invoice #1000 Total $42.00")
+            dec = ocr_releases.grade(ep)
+            assert dec.provenance is not None
+            ce = dec.provenance["world_state"]["corpus_episode"]
+            assert ce["media_artifact_id"] == expected_id
+            assert ce["media_mime"] == served.mime_type
+            assert ce["media_ref"].startswith(f"{ocr_sealed.document.snapshot}:")
+            if split == "test":
+                assert ce["reference_redacted"] is True
+                assert "reference" not in ce
+            else:
+                assert ce["reference_redacted"] is False
+                assert "reference" in ce
+
+        assert len(async_uploads) == 2
+        assert all(kind is ArtifactKind.SCREENSHOT for kind, *_ in async_uploads)
+    finally:
+        ocr_releases.close()
+
+    # 2. Speech ASR corpus verifies RECORDING_COMBINED upload + media_artifact_id on audio WAV.
+    asr_spec = SynthSpec(
+        modality="speech_asr",
+        domain="clinic_asr",
+        count=8,
+        seed=3032,
+        tts_backend="kokoro_onnx",
+    )
+    asr_rows = _build_asr_rows(asr_spec, count=8)
+    asr_rows_dir = tmp_path / "asr_rows"
+    asr_bundle = tmp_path / "asr_bundle"
+    write_synth_parquet(asr_rows, asr_rows_dir)
+    asr_sealed = seal_synthetic_corpus(asr_spec, asr_rows_dir, asr_bundle)
+
+    sync_uploads: list[tuple[str, str, str | None, str]] = []
+
+    def _recording_uploader(
+        data: bytes,
+        *,
+        kind: str,
+        mime_type: str,
+        scenario_key: str | None = None,
+    ) -> str:
+        digest = hashlib.sha256(data).hexdigest()
+        sync_uploads.append((kind, mime_type, scenario_key, digest))
+        return f"sha256:{digest}"
+
+    asr_releases = CorpusReleases(
+        [(asr_bundle / "environment", asr_bundle / "suite")],
+        access=CorpusAccess(root=asr_bundle),
+        verify_hosted_license=True,
+        media_uploader=_recording_uploader,
+    )
+    try:
+        ep_audio = asr_releases.open_episode(asr_sealed.suite.name, split="test", index=0, task=None)
+        served_audio = from_wire(ep_audio.blocks)[0]
+        assert isinstance(served_audio, Media) and served_audio.kind == "audio"
+        expected_audio_sha = hashlib.sha256(served_audio.data).hexdigest()
+
+        ep_audio.set_answer("confirm appointment")
+        dec_audio = asr_releases.grade(ep_audio)
+        assert dec_audio.provenance is not None
+        ce_audio = dec_audio.provenance["world_state"]["corpus_episode"]
+        assert ce_audio["media_kind"] == "audio"
+        assert ce_audio["media_mime"] == "audio/wav"
+        assert ce_audio["media_artifact_id"] == f"sha256:{expected_audio_sha}"
+        assert ce_audio["reference_redacted"] is True
+        assert "reference" not in ce_audio
+
+        assert len(sync_uploads) == 1
+        up_kind, up_mime, up_key, up_sha = sync_uploads[0]
+        assert up_kind == "recording_combined"
+        assert up_mime == "audio/wav"
+        assert up_key == ep_audio.door.handle  # type: ignore[union-attr]
+        assert ".test." in up_key
+        assert up_sha == expected_audio_sha
+    finally:
+        asr_releases.close()
+
+    # 3. Uploader errors never fail grading and never leak exception text into provenance.
+    def _failing_uploader(
+        data: bytes, *, kind: str, mime_type: str, scenario_key: str | None = None
+    ) -> str | None:
+        raise RuntimeError("UPLOAD_BACKEND_SECRET_ERR_42")
+
+    failing_releases = CorpusReleases(
+        [(ocr_bundle / "environment", ocr_bundle / "suite")],
+        access=CorpusAccess(root=ocr_bundle),
+        verify_hosted_license=True,
+        media_uploader=_failing_uploader,
+    )
+    try:
+        ep_fail = failing_releases.open_episode(
+            ocr_sealed.suite.name, split="test", index=0, task=None
+        )
+        served_fail = from_wire(ep_fail.blocks)[0]
+        assert isinstance(served_fail, Media)
+        expected_fail_id = f"sha256:{hashlib.sha256(served_fail.data).hexdigest()}"
+        ep_fail.set_answer("guess")
+        dec_fail = failing_releases.grade(ep_fail)
+        assert dec_fail.status is not Status.ERRORED
+        assert dec_fail.provenance is not None
+        assert dec_fail.provenance["world_state"]["corpus_episode"]["media_artifact_id"] == expected_fail_id
+        assert "UPLOAD_BACKEND_SECRET_ERR_42" not in json.dumps(dec_fail.provenance)
+    finally:
+        failing_releases.close()
