@@ -2801,25 +2801,25 @@ def test_cli_trust_gate_expected_digest_mutable_ledger_base_trust_release_instal
     )
     assert "--trust" in capsys.readouterr().err
 
-    # 4. `alk env list` merges `hub.list_pulled_packages()` (both without and deduplicated with `--install-dir`)!
+    # 4. `alk env list` merges `hub.list_pulled_packages()` and scopes to `--install-dir` when provided.
+    pulled_inside = install_dir / "pulled_inside"
+    envkit_hub.pull_package(
+        "@stranger/parcel-desk@1.0.0", pulled_inside, registry_dir=reg_dir
+    )
+
     assert cli_main(["env", "list"]) == 0
     list_no_dir = json.loads(capsys.readouterr().out)
     pulled_dests = {Path(item["install_path"]).resolve() for item in list_no_dir["pulled"]}
     assert pulled_base.resolve() in pulled_dests
     assert installed_path.resolve() in pulled_dests
+    assert pulled_inside.resolve() in pulled_dests
 
     assert cli_main(["env", "list", "--install-dir", str(install_dir)]) == 0
     list_with_dir = json.loads(capsys.readouterr().out)
-    matching_installed = [
-        item
-        for item in list_with_dir["pulled"]
-        if Path(item["install_path"]).resolve() == installed_path.resolve()
-    ]
-    assert len(matching_installed) == 1
-    assert any(
-        Path(item["install_path"]).resolve() == pulled_base.resolve()
-        for item in list_with_dir["pulled"]
-    )
+    with_dir_dests = [Path(item["install_path"]).resolve() for item in list_with_dir["pulled"]]
+    assert with_dir_dests.count(installed_path.resolve()) == 1
+    assert pulled_inside.resolve() in with_dir_dests
+    assert pulled_base.resolve() not in with_dir_dests
     assert pulled_base_res.package_digest
 
 

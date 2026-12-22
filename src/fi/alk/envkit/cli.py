@@ -1153,6 +1153,8 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
 
     pulled_entries: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    resolved_install_dir: Path | None = None
+    include_ledger_records = True
     if parsed.install_dir is not None:
         install_path = Path(parsed.install_dir).expanduser()
         if install_path.exists() and not install_path.is_dir():
@@ -1161,20 +1163,36 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
                 "pass a directory path to '--install-dir DIR' or omit '--install-dir'.",
             )
         if install_path.is_dir():
+            resolved_install_dir = install_path.resolve()
             for item in release_registry.list_installed_environments(install_path):
                 pulled_entries.append(item)
                 raw_path = item.get("install_path")
                 if isinstance(raw_path, str) and raw_path:
                     seen_paths.add(str(Path(raw_path).expanduser().resolve()))
+        else:
+            include_ledger_records = False
 
-    for record in hub.list_pulled_packages():
-        resolved_dest = str(Path(record.destination).expanduser().resolve())
-        if resolved_dest in seen_paths:
-            continue
-        seen_paths.add(resolved_dest)
-        entry = record.to_dict()
-        entry.setdefault("install_path", record.destination)
-        pulled_entries.append(entry)
+    if include_ledger_records:
+        for record in hub.list_pulled_packages():
+            destination_path = Path(record.destination).expanduser()
+            try:
+                if not destination_path.exists():
+                    continue
+                resolved_destination = destination_path.resolve()
+            except OSError:
+                continue
+            if (
+                resolved_install_dir is not None
+                and not resolved_destination.is_relative_to(resolved_install_dir)
+            ):
+                continue
+            resolved_destination_key = str(resolved_destination)
+            if resolved_destination_key in seen_paths:
+                continue
+            seen_paths.add(resolved_destination_key)
+            entry = record.to_dict()
+            entry.setdefault("install_path", record.destination)
+            pulled_entries.append(entry)
 
     payload = {
         "installed": installed_packages,
