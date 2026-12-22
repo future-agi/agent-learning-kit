@@ -41,7 +41,7 @@ def clean_utf8_text(value: str) -> str:
         value.encode("utf-8")
         return value
     except UnicodeEncodeError:
-        return value.encode("utf-8", errors="replace").decode("utf-8")
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value)
 
 
 def non_empty_str(value: object) -> str | None:
