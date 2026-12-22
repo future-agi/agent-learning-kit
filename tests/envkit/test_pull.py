@@ -27,6 +27,7 @@ from fi.alk.envkit.certify import (
     EXIT_CERTIFIED,
     EXIT_REJECTED,
     certify_package,
+    test_package,
 )
 from fi.alk.envkit.files import select
 from fi.alk.envkit.manifest import load_manifest
@@ -2317,17 +2318,24 @@ test = 0
         envkit_hub.pull_package("@stranger/ticket-desk@1.0.0", pulled_rp, base_url=server.base_url)
 
     monkeypatch.setattr("sys.stdin", _NonInteractiveStdin(""))
-    # Untampered pulled release_pair passes trust gate and boots build_serve_app.
+    # Direct build_serve_app on a pulled package enforces trust gate (B2) and verifies expected_digest (B1).
+    with pytest.raises(envkit_hub.HubError) as exc_serve_direct:
+        envkit_cli.build_serve_app(pulled_rp)
+    assert exc_serve_direct.value.code == "trust_required"
+
     assert envkit_hub.verify_execution_trust(pulled_rp, trust=packed_rp.package_digest) == packed_rp.package_digest
-    serve_handle = envkit_cli.build_serve_app(pulled_rp)
+    serve_handle = envkit_cli.build_serve_app(pulled_rp, expected_digest=packed_rp.package_digest)
     try:
         assert serve_handle.environments == ("ticket_desk",)
     finally:
         serve_handle.close()
 
-    # Editing a handler file in pulled release_pair causes `alk env serve --trust <old>` to fail closed.
+    # Editing a handler file in pulled release_pair causes BOTH direct build_serve_app and CLI serve to fail closed.
     handler_file = pulled_rp / "handlers" / "update_ticket.py"
     handler_file.write_text(handler_file.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+    with pytest.raises(envkit_hub.HubError) as exc_serve_tamper:
+        envkit_cli.build_serve_app(pulled_rp, expected_digest=packed_rp.package_digest)
+    assert exc_serve_tamper.value.code == "trust_digest_mismatch"
     assert cli_main(["env", "serve", str(pulled_rp), "--trust", packed_rp.package_digest]) == EXIT_BAD_INPUT
     serve_err = capsys.readouterr().err
     assert "modified" in serve_err.lower() or "integrity" in serve_err.lower() or "checksum" in serve_err.lower()
@@ -2639,4 +2647,179 @@ def test_pull_registry_locked_tamper_symlinks_atomic_overwrite_install_dir_and_m
     assert "topsecret" not in sanitized
     assert "secret" not in sanitized
     assert sanitized == "https://cdn.example.com:8443/signed/pkg.tar.gz"
+
+
+def test_cli_trust_gate_expected_digest_mutable_ledger_base_trust_release_install_and_env_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("sys.stdin", _NonInteractiveStdin(""))
+
+    # 1. test_package enforces expected_digest (AK-31 B1) and CLI forwards verified_digest.
+    local_pkg = _build_python_package_tree(tmp_path / "local_pkg")
+    local_manifest = load_manifest(local_pkg)
+    local_digest = build_lock(select(local_pkg, local_manifest), local_manifest).digest
+
+    bad_digest_res = test_package(local_pkg, expected_digest=f"sha256:{'0' * 64}")
+    assert bad_digest_res.exit_code == EXIT_BAD_INPUT
+    assert bad_digest_res.error_code == "package_integrity_error"
+    assert test_package(local_pkg, expected_digest=local_digest).exit_code == EXIT_CERTIFIED
+
+    # Spy on test_package & certify_package via CLI to confirm verified_digest is forwarded as expected_digest.
+    seen_expected: list[str | None] = []
+    real_test_package = envkit_cli.test_package
+
+    def _spy_test_package(*args: Any, **kwargs: Any) -> Any:
+        seen_expected.append(kwargs.get("expected_digest"))
+        return real_test_package(*args, **kwargs)
+
+    monkeypatch.setattr(envkit_cli, "test_package", _spy_test_package)
+    assert cli_main(["env", "test", str(local_pkg), "--trust", local_digest]) == EXIT_CERTIFIED
+    _ = capsys.readouterr()
+    assert seen_expected == [local_digest]
+    monkeypatch.setattr(envkit_cli, "test_package", real_test_package)
+
+    # 2. Mutable trust ledger records (for forked workspaces): allow edits, require current digest or interactive y.
+    fork_ws = _build_python_package_tree(tmp_path / "mutable_fork_ws", name="@org/fork-ws")
+    ws_manifest = load_manifest(fork_ws)
+    d0 = build_lock(select(fork_ws, ws_manifest), ws_manifest).digest
+    envkit_hub.record_pulled_package(
+        fork_ws,
+        ref="@stranger/origin-env@1.0.0",
+        handle="stranger",
+        name="origin-env",
+        version="1.0.0",
+        package_digest=d0,
+        source=envkit_hub.PullSource.HUB,
+        locked=False,
+        mutable=True,
+    )
+    # Edit the mutable workspace on disk -> new digest d1.
+    world_file = fork_ws / "src" / "parcel_desk" / "world.py"
+    world_file.write_text(world_file.read_text(encoding="utf-8") + "\n# user edit\n", encoding="utf-8")
+    d1 = build_lock(select(fork_ws, ws_manifest), ws_manifest).digest
+    assert d1 != d0
+
+    # Stale --trust d0 is rejected; omitting --trust is rejected; --trust d1 succeeds!
+    with pytest.raises(envkit_hub.HubError) as exc_stale:
+        envkit_hub.verify_execution_trust(fork_ws, trust=d0)
+    assert exc_stale.value.code == "trust_digest_mismatch"
+    with pytest.raises(envkit_hub.HubError) as exc_req:
+        envkit_hub.verify_execution_trust(fork_ws)
+    assert exc_req.value.code == "trust_required"
+    assert envkit_hub.verify_execution_trust(fork_ws, trust=d1) == d1
+
+    # Interactive prompt on mutable record shows pulled origin AND current digest d1!
+    prompts_seen: list[str] = []
+
+    def _accept(prompt: str) -> str:
+        prompts_seen.append(prompt)
+        return "y"
+
+    assert envkit_hub.verify_execution_trust(fork_ws, interactive=True, prompt_fn=_accept) == d1
+    assert len(prompts_seen) == 1
+    assert "@stranger/origin-env" in prompts_seen[0]
+    assert d1 in prompts_seen[0]
+
+    # Non-mutable record still fails closed on tamper even with new digest!
+    imm_ws = _build_python_package_tree(tmp_path / "immutable_ws", name="@stranger/imm-env")
+    imm_manifest = load_manifest(imm_ws)
+    imm_d0 = build_lock(select(imm_ws, imm_manifest), imm_manifest).digest
+    envkit_hub.record_pulled_package(
+        imm_ws,
+        ref="@stranger/imm-env@1.0.0",
+        handle="stranger",
+        name="imm-env",
+        version="1.0.0",
+        package_digest=imm_d0,
+        source=envkit_hub.PullSource.HUB,
+        locked=False,
+        mutable=False,
+    )
+    imm_world = imm_ws / "src" / "parcel_desk" / "world.py"
+    imm_world.write_text(imm_world.read_text(encoding="utf-8") + "\n# tamper\n", encoding="utf-8")
+    imm_d1 = build_lock(select(imm_ws, imm_manifest), imm_manifest).digest
+    with pytest.raises(envkit_hub.HubError) as exc_imm:
+        envkit_hub.verify_execution_trust(imm_ws, trust=imm_d1)
+    assert exc_imm.value.code == "trust_digest_mismatch"
+
+    # 3. `alk release install` records into trust ledger, and `alk env test` / `certify` enforce `--base` trust gate!
+    reg_dir = tmp_path / "trust_reg"
+    packed_base = pack(local_pkg, tmp_path / "packed_base")
+    release_registry.publish_environment_release(
+        local_pkg,
+        owner="stranger",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_dir,
+        visibility="public",
+        metadata={"package_digest": packed_base.package_digest},
+    )
+    install_dir = tmp_path / "rel_install_dir"
+    assert (
+        cli_main(
+            [
+                "release",
+                "install",
+                "@stranger/parcel-desk@1.0.0",
+                "--registry",
+                str(reg_dir),
+                "--install-dir",
+                str(install_dir),
+            ]
+        )
+        == 0
+    )
+    rel_install_payload = json.loads(capsys.readouterr().out)
+    installed_path = Path(rel_install_payload["install_path"])
+    assert envkit_hub.lookup_pulled_package(installed_path) is not None
+    with pytest.raises(envkit_hub.HubError) as exc_rel_trust:
+        envkit_hub.verify_execution_trust(installed_path)
+    assert exc_rel_trust.value.code == "trust_required"
+
+    # Passing a pulled --base directory to `alk env test` / `alk env certify` without --trust is refused!
+    pulled_base = tmp_path / "pulled_base_cli"
+    pulled_base_res = envkit_hub.pull_package(
+        "@stranger/parcel-desk@1.0.0", pulled_base, registry_dir=reg_dir
+    )
+    assert cli_main(["env", "test", str(local_pkg), "--base", str(pulled_base)]) == EXIT_BAD_INPUT
+    assert "--trust" in capsys.readouterr().err
+    assert (
+        cli_main(
+            [
+                "env",
+                "certify",
+                str(local_pkg),
+                "--base",
+                str(pulled_base),
+                "--out",
+                str(tmp_path / "cert_base_trust_out"),
+            ]
+        )
+        == EXIT_BAD_INPUT
+    )
+    assert "--trust" in capsys.readouterr().err
+
+    # 4. `alk env list` merges `hub.list_pulled_packages()` (both without and deduplicated with `--install-dir`)!
+    assert cli_main(["env", "list"]) == 0
+    list_no_dir = json.loads(capsys.readouterr().out)
+    pulled_dests = {Path(item["install_path"]).resolve() for item in list_no_dir["pulled"]}
+    assert pulled_base.resolve() in pulled_dests
+    assert installed_path.resolve() in pulled_dests
+
+    assert cli_main(["env", "list", "--install-dir", str(install_dir)]) == 0
+    list_with_dir = json.loads(capsys.readouterr().out)
+    matching_installed = [
+        item
+        for item in list_with_dir["pulled"]
+        if Path(item["install_path"]).resolve() == installed_path.resolve()
+    ]
+    assert len(matching_installed) == 1
+    assert any(
+        Path(item["install_path"]).resolve() == pulled_base.resolve()
+        for item in list_with_dir["pulled"]
+    )
+    assert pulled_base_res.package_digest
+
 
