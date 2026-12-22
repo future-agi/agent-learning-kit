@@ -18,6 +18,7 @@ import pytest
 from fi.alk import release_registry
 from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz
 from fi.alk.cli import main as cli_main
+from fi.alk.envkit import fork as envkit_fork
 from fi.alk.envkit import hub as envkit_hub
 from fi.alk.envkit.certify import (
     CERTIFICATE_FILENAME,
@@ -4692,6 +4693,188 @@ override = ["tasks"]
     assert release_cert_with_base.status is CertificationStatus.REJECTED
     assert release_cert_with_base.exit_code == EXIT_REJECTED
     assert release_cert_with_base.error_code == "license_fork_violation"
+
+
+def _unwritable_fork_state_home_cases(root: Path) -> list[tuple[str, Path]]:
+    root.mkdir(parents=True, exist_ok=True)
+    file_state_home = root / "state_home_as_file"
+    file_state_home.write_text("not a directory\n", encoding="utf-8")
+    cases: list[tuple[str, Path]] = [("regular_file", file_state_home)]
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        readonly_state_home = root / "state_home_readonly"
+        readonly_state_home.mkdir(parents=True, exist_ok=True)
+        readonly_state_home.chmod(0o500)
+        cases.append(("readonly_dir", readonly_state_home))
+    return cases
+
+
+def test_fork_trust_ledger_written_before_commit_fails_closed_and_handles_overwrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base_dir = _build_python_base(tmp_path / "fork_trust_order_base", name="@acme/parcel-desk")
+    packed_base = pack(base_dir, tmp_path / "fork_trust_order_packed")
+    reg_dir = tmp_path / "fork_trust_order_reg"
+    release_registry.publish_environment_release(
+        base_dir,
+        owner="acme",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_dir,
+        visibility="public",
+        metadata={"package_digest": packed_base.package_digest},
+    )
+
+    writable_ledger = tmp_path / "fork_writable_ledger.json"
+    unwritable_cases = _unwritable_fork_state_home_cases(tmp_path / "fork_unwritable_homes")
+    try:
+        # 1. Unwritable trust ledger refuses fork cleanly and never writes destination D.
+        for label, state_home in unwritable_cases:
+            monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+            cli_dest = tmp_path / f"fork_unwritable_cli_{label}"
+            exit_code = cli_main(
+                [
+                    "env",
+                    "fork",
+                    "@acme/parcel-desk@1.0.0",
+                    str(cli_dest),
+                    "--override",
+                    "tasks",
+                    "--registry",
+                    str(reg_dir),
+                ]
+            )
+            io_out = capsys.readouterr()
+            assert exit_code == EXIT_BAD_INPUT, f"stderr={io_out.err}"
+            assert "Traceback" not in io_out.err
+            assert envkit_hub.TRUST_LEDGER_ENV_VAR in io_out.err
+            _assert_actionable_error(io_out.err)
+            assert not cli_dest.exists()
+
+            monkeypatch.setenv("CI", "true")
+            assert cli_main(["env", "test", str(cli_dest)]) == EXIT_BAD_INPUT
+            _ = capsys.readouterr()
+
+            api_dest = tmp_path / f"fork_unwritable_api_{label}"
+            with pytest.raises(envkit_hub.HubError) as exc_unwritable:
+                fork_package(
+                    "@acme/parcel-desk@1.0.0",
+                    api_dest,
+                    overrides=["tasks"],
+                    registry_dir=reg_dir,
+                )
+            assert exc_unwritable.value.exit_code == EXIT_BAD_INPUT
+            assert exc_unwritable.value.code == "trust_ledger_unwritable"
+            assert not api_dest.exists()
+
+        # 2. Failure during `_commit_directory` leaves D recorded in ledger so verify_execution_trust fails closed.
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setenv(envkit_hub.TRUST_LEDGER_ENV_VAR, str(writable_ledger))
+
+        real_commit_directory = envkit_fork._commit_directory
+
+        def _abort_commit_before_write(*_args: Any, **_kwargs: Any) -> Any:
+            raise KeyboardInterrupt("simulated interrupt during fork commit")
+
+        aborted_dest = tmp_path / "fork_aborted_commit"
+        monkeypatch.setattr(envkit_fork, "_commit_directory", _abort_commit_before_write)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                fork_package(
+                    "@acme/parcel-desk@1.0.0",
+                    aborted_dest,
+                    overrides=["tasks"],
+                    registry_dir=reg_dir,
+                )
+        finally:
+            monkeypatch.setattr(envkit_fork, "_commit_directory", real_commit_directory)
+
+        assert not aborted_dest.exists()
+        assert envkit_hub.lookup_pulled_package(aborted_dest) is not None
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_aborted:
+            envkit_hub.verify_execution_trust(aborted_dest)
+        assert exc_aborted.value.code == "package_not_found"
+
+        # Interrupt right after files land in destination also fails closed in CI without --trust.
+        monkeypatch.delenv("CI", raising=False)
+
+        def _interrupt_after_commit(
+            staged_dir: Path,
+            destination: Path,
+            *,
+            overwrite: bool,
+        ) -> tuple[str, ...]:
+            real_commit_directory(staged_dir, destination, overwrite=overwrite)
+            raise KeyboardInterrupt("simulated interrupt right after fork commit")
+
+        interrupted_dest = tmp_path / "fork_interrupted_after_commit"
+        monkeypatch.setattr(envkit_fork, "_commit_directory", _interrupt_after_commit)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                fork_package(
+                    "@acme/parcel-desk@1.0.0",
+                    interrupted_dest,
+                    overrides=["tasks"],
+                    registry_dir=reg_dir,
+                )
+        finally:
+            monkeypatch.setattr(envkit_fork, "_commit_directory", real_commit_directory)
+
+        assert interrupted_dest.is_dir()
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_interrupted:
+            envkit_hub.verify_execution_trust(interrupted_dest)
+        assert exc_interrupted.value.code == "trust_required"
+        assert cli_main(["env", "test", str(interrupted_dest)]) == EXIT_BAD_INPUT
+        interrupted_err = capsys.readouterr().err
+        assert "--trust" in interrupted_err
+        _assert_actionable_error(interrupted_err)
+
+        # 3. `overwrite=True` on an existing non-matching directory records the NEW fork's digests.
+        monkeypatch.delenv("CI", raising=False)
+        overwrite_dest = tmp_path / "fork_overwrite_dest"
+        _write(overwrite_dest, "alk-env.toml", 'name = "@old/stale-fork"\n')
+        _write(overwrite_dest, "stale_only.txt", "stale pre-overwrite fork content\n")
+        old_tree_digest = envkit_hub._compute_directory_tree_digest(overwrite_dest)
+
+        fork_package(
+            "@acme/parcel-desk@1.0.0",
+            overwrite_dest,
+            overrides=["tasks"],
+            registry_dir=reg_dir,
+            overwrite=True,
+        )
+        new_tree_digest = envkit_hub._compute_directory_tree_digest(overwrite_dest)
+        new_manifest = load_manifest(overwrite_dest)
+        new_fork_digest = build_lock(select(overwrite_dest, new_manifest), new_manifest).digest
+        assert new_tree_digest != old_tree_digest
+        assert not (overwrite_dest / "stale_only.txt").exists()
+
+        overwrite_record = envkit_hub.lookup_pulled_package(overwrite_dest)
+        assert overwrite_record is not None
+        assert overwrite_record.mutable is True
+        assert overwrite_record.package_digest == new_fork_digest
+        assert overwrite_record.tree_digest == new_tree_digest
+        assert overwrite_record.tree_digest != old_tree_digest
+
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_overwrite_ci:
+            envkit_hub.verify_execution_trust(overwrite_dest)
+        assert exc_overwrite_ci.value.code == "trust_required"
+        assert (
+            envkit_hub.verify_execution_trust(overwrite_dest, trust=new_fork_digest)
+            == new_fork_digest
+        )
+    finally:
+        for label, state_home in unwritable_cases:
+            if label == "readonly_dir" and state_home.exists():
+                state_home.chmod(0o700)
 
 
 

@@ -3142,5 +3142,381 @@ def test_verify_execution_trust_pair_handles_ci_fork_and_pulled_base_and_rejects
     assert exc_decline_base.value.code == "trust_declined"
 
 
+def _unwritable_state_home_cases(root: Path) -> list[tuple[str, Path]]:
+    root.mkdir(parents=True, exist_ok=True)
+    file_state_home = root / "state_home_as_file"
+    file_state_home.write_text("not a directory\n", encoding="utf-8")
+    cases: list[tuple[str, Path]] = [("regular_file", file_state_home)]
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        readonly_state_home = root / "state_home_readonly"
+        readonly_state_home.mkdir(parents=True, exist_ok=True)
+        readonly_state_home.chmod(0o500)
+        cases.append(("readonly_dir", readonly_state_home))
+    return cases
+
+
+def test_pull_trust_ledger_written_before_commit_fails_closed_on_unwritable_ledger_and_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("sys.stdin", _NonInteractiveStdin(""))
+    writable_ledger = tmp_path / "writable_trust_ledger.json"
+
+    src_pkg = _build_python_package_tree(tmp_path / "src_pkg_fail_closed", name="@stranger/parcel-desk")
+    packed = pack(src_pkg, tmp_path / "packed_fail_closed")
+    archive_bytes = packed.archive_path.read_bytes()
+
+    built_rp = _build_sealed_release_pair_archives(tmp_path / "rp_fail_closed")
+
+    def _rp_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "ref": "@futureagi/ticket-desk@1.0.0",
+                "handle": "futureagi",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "package_digest": "",
+                "archive_sha256": built_rp["env_archive_sha"],
+                "environment_digest": built_rp["environment_digest"],
+                "suite_digest": built_rp["suite_digest"],
+                "public_suite_digest": built_rp["public_suite_digest"],
+                "expires_at": "2026-12-22T09:00:00Z",
+                "downloads": {
+                    "environment": {
+                        "url": f"{base_url}/signed/environment.tar.gz",
+                        "sha256": built_rp["env_archive_sha"],
+                        "digest": built_rp["environment_digest"],
+                    },
+                    "public_suite": {
+                        "url": f"{base_url}/signed/public_suite.tar.gz",
+                        "sha256": built_rp["pub_archive_sha"],
+                        "digest": built_rp["public_suite_digest"],
+                    },
+                },
+            },
+        )
+
+    reg_dir = tmp_path / "reg_fail_closed"
+    release_registry.publish_environment_release(
+        src_pkg,
+        owner="stranger",
+        name="parcel-desk",
+        version="1.0.0",
+        registry_dir=reg_dir,
+        visibility="public",
+        metadata={"package_digest": packed.package_digest},
+    )
+
+    unwritable_cases = _unwritable_state_home_cases(tmp_path / "unwritable_homes")
+    try:
+        # 1. Remote pull (`downloads.package`) with unwritable ledger dir and post-commit interrupt.
+        with _FakePullHubServer(
+            pull_body_factory=_package_pull_response_factory(
+                handle="stranger",
+                name="parcel-desk",
+                version="1.0.0",
+                package_digest=packed.package_digest,
+                archive_sha256=packed.archive_sha256,
+            ),
+            downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
+        ) as pkg_server:
+            monkeypatch.setenv("HARNESS_PLATFORM_URL", pkg_server.base_url)
+
+            for label, state_home in unwritable_cases:
+                monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
+                monkeypatch.delenv("CI", raising=False)
+                monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+                cli_dest = tmp_path / f"remote_pkg_cli_{label}"
+                exit_code = cli_main(["env", "pull", "@stranger/parcel-desk@1.0.0", str(cli_dest)])
+                io_out = capsys.readouterr()
+                assert exit_code == EXIT_BAD_INPUT, f"stderr={io_out.err}"
+                assert "Traceback" not in io_out.err
+                assert envkit_hub.TRUST_LEDGER_ENV_VAR in io_out.err
+                _assert_actionable_error(io_out.err)
+                assert not cli_dest.exists()
+
+                monkeypatch.setenv("CI", "true")
+                assert cli_main(["env", "test", str(cli_dest)]) == EXIT_BAD_INPUT
+                _ = capsys.readouterr()
+
+                api_dest = tmp_path / f"remote_pkg_api_{label}"
+                with pytest.raises(envkit_hub.HubError) as exc_unwritable:
+                    envkit_hub.pull_package("@stranger/parcel-desk@1.0.0", api_dest)
+                assert exc_unwritable.value.exit_code == EXIT_BAD_INPUT
+                assert exc_unwritable.value.code == "trust_ledger_unwritable"
+                assert not api_dest.exists()
+
+            monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv(envkit_hub.TRUST_LEDGER_ENV_VAR, str(writable_ledger))
+
+            real_extract_licenses = envkit_hub._extract_pull_licenses
+
+            def _raise_interrupt(*_args: Any, **_kwargs: Any) -> Any:
+                raise KeyboardInterrupt("simulated interrupt after commit")
+
+            pkg_interrupt_dest = tmp_path / "remote_pkg_interrupt"
+            monkeypatch.setattr(envkit_hub, "_extract_pull_licenses", _raise_interrupt)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    envkit_hub.pull_package("@stranger/parcel-desk@1.0.0", pkg_interrupt_dest)
+            finally:
+                monkeypatch.setattr(envkit_hub, "_extract_pull_licenses", real_extract_licenses)
+
+            assert pkg_interrupt_dest.is_dir()
+            monkeypatch.setenv("CI", "true")
+            with pytest.raises(envkit_hub.HubError) as exc_pkg_trust:
+                envkit_hub.verify_execution_trust(pkg_interrupt_dest)
+            assert exc_pkg_trust.value.code == "trust_required"
+            assert cli_main(["env", "test", str(pkg_interrupt_dest)]) == EXIT_BAD_INPUT
+            pkg_test_err = capsys.readouterr().err
+            assert "--trust" in pkg_test_err
+            _assert_actionable_error(pkg_test_err)
+
+        # 2. Remote pull (`downloads.environment` + `downloads.public_suite`) with unwritable ledger and interrupt.
+        with _FakePullHubServer(
+            pull_body_factory=_rp_factory,
+            downloads={
+                "/signed/environment.tar.gz": (200, built_rp["env_archive_bytes"], "application/gzip"),
+                "/signed/public_suite.tar.gz": (200, built_rp["pub_archive_bytes"], "application/gzip"),
+            },
+        ) as rp_server:
+            monkeypatch.setenv("HARNESS_PLATFORM_URL", rp_server.base_url)
+
+            for label, state_home in unwritable_cases:
+                monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
+                monkeypatch.delenv("CI", raising=False)
+                monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+                rp_cli_dest = tmp_path / f"remote_rp_cli_{label}"
+                exit_code = cli_main(["env", "pull", "@futureagi/ticket-desk@1.0.0", str(rp_cli_dest)])
+                io_out = capsys.readouterr()
+                assert exit_code == EXIT_BAD_INPUT, f"stderr={io_out.err}"
+                assert "Traceback" not in io_out.err
+                assert envkit_hub.TRUST_LEDGER_ENV_VAR in io_out.err
+                _assert_actionable_error(io_out.err)
+                assert not rp_cli_dest.exists()
+
+                monkeypatch.setenv("CI", "true")
+                assert cli_main(["env", "test", str(rp_cli_dest)]) == EXIT_BAD_INPUT
+                _ = capsys.readouterr()
+
+                rp_api_dest = tmp_path / f"remote_rp_api_{label}"
+                with pytest.raises(envkit_hub.HubError) as exc_rp_unwritable:
+                    envkit_hub.pull_package("@futureagi/ticket-desk@1.0.0", rp_api_dest)
+                assert exc_rp_unwritable.value.exit_code == EXIT_BAD_INPUT
+                assert exc_rp_unwritable.value.code == "trust_ledger_unwritable"
+                assert not rp_api_dest.exists()
+
+            monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv(envkit_hub.TRUST_LEDGER_ENV_VAR, str(writable_ledger))
+
+            real_extract_licenses = envkit_hub._extract_pull_licenses
+            rp_interrupt_dest = tmp_path / "remote_rp_interrupt"
+            monkeypatch.setattr(envkit_hub, "_extract_pull_licenses", _raise_interrupt)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    envkit_hub.pull_package("@futureagi/ticket-desk@1.0.0", rp_interrupt_dest)
+            finally:
+                monkeypatch.setattr(envkit_hub, "_extract_pull_licenses", real_extract_licenses)
+
+            assert rp_interrupt_dest.is_dir()
+            monkeypatch.setenv("CI", "true")
+            with pytest.raises(envkit_hub.HubError) as exc_rp_trust:
+                envkit_hub.verify_execution_trust(rp_interrupt_dest)
+            assert exc_rp_trust.value.code == "trust_required"
+            assert cli_main(["env", "test", str(rp_interrupt_dest)]) == EXIT_BAD_INPUT
+            rp_test_err = capsys.readouterr().err
+            assert "--trust" in rp_test_err
+            _assert_actionable_error(rp_test_err)
+
+        # 3. Local folder registry pull (`_pull_from_registry`) with unwritable ledger and interrupt.
+        for label, state_home in unwritable_cases:
+            monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+            reg_cli_dest = tmp_path / f"reg_cli_{label}"
+            exit_code = cli_main(
+                [
+                    "env",
+                    "pull",
+                    "@stranger/parcel-desk@1.0.0",
+                    str(reg_cli_dest),
+                    "--registry",
+                    str(reg_dir),
+                ]
+            )
+            io_out = capsys.readouterr()
+            assert exit_code == EXIT_BAD_INPUT, f"stderr={io_out.err}"
+            assert "Traceback" not in io_out.err
+            assert envkit_hub.TRUST_LEDGER_ENV_VAR in io_out.err
+            _assert_actionable_error(io_out.err)
+            assert not reg_cli_dest.exists()
+
+            monkeypatch.setenv("CI", "true")
+            assert cli_main(["env", "test", str(reg_cli_dest)]) == EXIT_BAD_INPUT
+            _ = capsys.readouterr()
+
+            reg_api_dest = tmp_path / f"reg_api_{label}"
+            with pytest.raises(envkit_hub.HubError) as exc_reg_unwritable:
+                envkit_hub.pull_package(
+                    "@stranger/parcel-desk@1.0.0",
+                    reg_api_dest,
+                    registry_dir=reg_dir,
+                )
+            assert exc_reg_unwritable.value.exit_code == EXIT_BAD_INPUT
+            assert exc_reg_unwritable.value.code == "trust_ledger_unwritable"
+            assert not reg_api_dest.exists()
+
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setenv(envkit_hub.TRUST_LEDGER_ENV_VAR, str(writable_ledger))
+
+        real_record_installed = envkit_hub._record_installed_environment
+        reg_install_root = tmp_path / "reg_interrupt_install"
+        monkeypatch.setattr(envkit_hub, "_record_installed_environment", _raise_interrupt)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                envkit_hub.pull_package(
+                    "@stranger/parcel-desk@1.0.0",
+                    registry_dir=reg_dir,
+                    install_dir=reg_install_root,
+                )
+        finally:
+            monkeypatch.setattr(envkit_hub, "_record_installed_environment", real_record_installed)
+
+        reg_interrupt_dest = reg_install_root / "stranger" / "parcel-desk" / "1.0.0"
+        assert reg_interrupt_dest.is_dir()
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(envkit_hub.HubError) as exc_reg_trust:
+            envkit_hub.verify_execution_trust(reg_interrupt_dest)
+        assert exc_reg_trust.value.code == "trust_required"
+        assert cli_main(["env", "test", str(reg_interrupt_dest)]) == EXIT_BAD_INPUT
+        reg_test_err = capsys.readouterr().err
+        assert "--trust" in reg_test_err
+        _assert_actionable_error(reg_test_err)
+    finally:
+        for label, state_home in unwritable_cases:
+            if label == "readonly_dir" and state_home.exists():
+                state_home.chmod(0o700)
+
+
+def test_pull_overwrite_records_new_package_digests_not_overwritten_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Folder registry unlocked pull with overwrite=True hashes the NEW staged contents, not old dest.
+    rp_withheld = _build_release_pair_package_tree(
+        tmp_path / "overwrite_rp_src",
+        name="@acme/overwrite-desk",
+        withheld_globs=["held_notes.txt"],
+        extra_files={"held_notes.txt": "private hint"},
+    )
+    reg_dir = tmp_path / "overwrite_reg"
+    envkit_hub.push_package(
+        rp_withheld,
+        registry_dir=reg_dir,
+        visibility=envkit_hub.PushVisibility.PUBLIC,
+        yes=True,
+    )
+
+    reg_dest = tmp_path / "overwrite_reg_dest"
+    _write(reg_dest, "alk-env.toml", 'name = "@old/stale"\n')
+    _write(reg_dest, "stale_only.txt", "stale pre-overwrite content\n")
+    old_reg_tree_digest = envkit_hub._compute_directory_tree_digest(reg_dest)
+
+    reg_result = envkit_hub.pull_package(
+        "@acme/overwrite-desk@1.0.0",
+        reg_dest,
+        registry_dir=reg_dir,
+        overwrite=True,
+    )
+    new_reg_tree_digest = envkit_hub._compute_directory_tree_digest(reg_dest)
+    assert new_reg_tree_digest != old_reg_tree_digest
+    assert not (reg_dest / "stale_only.txt").exists()
+
+    reg_record = envkit_hub.lookup_pulled_package(reg_dest)
+    assert reg_record is not None
+    assert reg_record.package_digest == reg_result.package_digest
+    assert reg_record.tree_digest == new_reg_tree_digest
+    assert reg_record.tree_digest != old_reg_tree_digest
+
+    monkeypatch.setenv("CI", "true")
+    assert (
+        envkit_hub.verify_execution_trust(reg_dest, trust=reg_result.package_digest)
+        == reg_result.package_digest
+    )
+
+    # 2. Remote release-pair pull with overwrite=True over an old directory containing alk-env.toml.
+    monkeypatch.delenv("CI", raising=False)
+    built_rp = _build_sealed_release_pair_archives(tmp_path / "overwrite_remote_rp")
+
+    def _rp_factory(base_url: str, _path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return (
+            200,
+            {
+                "ref": "@futureagi/ticket-desk@1.0.0",
+                "handle": "futureagi",
+                "name": "ticket-desk",
+                "version": "1.0.0",
+                "package_digest": "",
+                "archive_sha256": built_rp["env_archive_sha"],
+                "environment_digest": built_rp["environment_digest"],
+                "suite_digest": built_rp["suite_digest"],
+                "public_suite_digest": built_rp["public_suite_digest"],
+                "expires_at": "2026-12-22T09:00:00Z",
+                "downloads": {
+                    "environment": {
+                        "url": f"{base_url}/signed/environment.tar.gz",
+                        "sha256": built_rp["env_archive_sha"],
+                        "digest": built_rp["environment_digest"],
+                    },
+                    "public_suite": {
+                        "url": f"{base_url}/signed/public_suite.tar.gz",
+                        "sha256": built_rp["pub_archive_sha"],
+                        "digest": built_rp["public_suite_digest"],
+                    },
+                },
+            },
+        )
+
+    rp_dest = tmp_path / "overwrite_remote_rp_dest"
+    _write(rp_dest, "alk-env.toml", 'name = "@old/stale-rp"\n')
+    _write(rp_dest, "stale_only.txt", "old release-pair content\n")
+
+    with _FakePullHubServer(
+        pull_body_factory=_rp_factory,
+        downloads={
+            "/signed/environment.tar.gz": (200, built_rp["env_archive_bytes"], "application/gzip"),
+            "/signed/public_suite.tar.gz": (200, built_rp["pub_archive_bytes"], "application/gzip"),
+        },
+    ) as rp_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", rp_server.base_url)
+        rp_result = envkit_hub.pull_package(
+            "@futureagi/ticket-desk@1.0.0",
+            rp_dest,
+            overwrite=True,
+        )
+
+    rp_record = envkit_hub.lookup_pulled_package(rp_dest)
+    assert rp_record is not None
+    assert rp_record.tree_digest == ""
+    assert rp_record.package_digest == rp_result.package_digest
+    assert rp_record.environment_digest == built_rp["environment_digest"]
+    assert rp_record.public_suite_digest == built_rp["public_suite_digest"]
+
+    monkeypatch.setenv("CI", "true")
+    assert (
+        envkit_hub.verify_execution_trust(rp_dest, trust=rp_result.package_digest)
+        == rp_result.package_digest
+    )
+
+
+
 
 

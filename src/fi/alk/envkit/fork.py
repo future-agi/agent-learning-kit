@@ -1263,9 +1263,6 @@ def fork_package(
                 code="fork_package_invalid",
             ) from exc
 
-        files_written = _commit_directory(
-            fork_stage, Path(destination), overwrite=overwrite
-        )
         hub.record_pulled_package(
             resolved_destination,
             ref=pull_result.ref,
@@ -1276,8 +1273,12 @@ def fork_package(
             source=pull_result.source,
             locked=False,
             mutable=True,
+            staging_dir=fork_stage,
             ledger_path=ledger_path,
             environ=environ,
+        )
+        files_written = _commit_directory(
+            fork_stage, Path(destination), overwrite=overwrite
         )
 
     return ForkResult(
