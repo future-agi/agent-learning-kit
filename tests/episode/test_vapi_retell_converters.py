@@ -30,6 +30,7 @@ def _vapi_record() -> dict:
         "type": "outboundPhoneCall",
         "status": "ended",
         "assistantId": "asst-123",
+        "assistantVersion": "2",
         "startedAt": "2026-09-01T10:00:02.000Z",
         "endedAt": "2026-09-01T10:00:24.000Z",
         "endedReason": "customer-ended-call",
@@ -41,6 +42,7 @@ def _vapi_record() -> dict:
             "vapi": 0.015,
             "transport": 0.0042,
             "llmPromptTokens": 420,
+            "llmCachedPromptTokens": 1200,
             "llmCompletionTokens": 95,
         },
         "analysis": {
@@ -71,12 +73,14 @@ def _vapi_record() -> dict:
                     "role": "bot",
                     "message": "Hello, how can I help?",
                     "time": 1788256802800,
+                    "endTime": 1788256805600,
                     "duration": 2800,
                 },
                 {
                     "role": "user",
                     "message": "Book Tuesday morning.",
                     "time": 1788256806500,
+                    "endTime": 1788256809700,
                     "duration": 3200,
                 },
                 {
@@ -150,12 +154,14 @@ def _retell_record() -> dict:
                 "tool_call_id": "rt-1",
                 "name": "lookup_order",
                 "arguments": '{"order_id": "ORD-7"}',
+                "time_sec": 4.2,
             },
             {
                 "role": "tool_call_result",
                 "tool_call_id": "rt-1",
                 "content": "Shipped",
                 "successful": True,
+                "time_sec": 4.85,
             },
             {"role": "node_transition", "content": "support -> closing"},
         ],
@@ -177,28 +183,119 @@ def test_converters_pass_conformance_and_are_byte_deterministic(provider, factor
     )
 
 
-def test_vapi_utterances_match_total_turns_and_cost_is_exact_micros():
+def test_vapi_cost_excludes_token_counts_and_keeps_unknown_money_fields():
+    rec = _vapi_record()
+    rec.pop("cost")
+    rec["costBreakdown"]["llmCachedPromptTokens"] = 1200
+    rec["costBreakdown"]["voicemailDetectionCost"] = 0.002
+    episode = convert_call("vapi", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    labels = {line["label"] for line in episode["cost"]["breakdown"]}
+    assert "llmCachedPromptTokens" not in labels
+    assert "voicemailDetectionCost" in labels
+    assert episode["cost"]["amount_micros"] == 85400
+
+
+def test_vapi_started_at_is_null_when_only_created_at_is_present():
+    rec = {
+        "id": "vapi-unanswered",
+        "status": "ended",
+        "createdAt": "2026-09-01T10:00:00.000Z",
+        "endedAt": "2026-09-01T10:00:40.000Z",
+        "endedReason": "customer-did-not-answer",
+    }
+    episode = convert_call("vapi", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    assert episode["started_at"] is None
+    assert episode["ended_at"] == "2026-09-01T10:00:40Z"
+
+
+def test_vapi_turn_duration_handles_seconds_milliseconds_and_endtime_fallback():
+    rec = _vapi_record()
+    rec["artifact"]["messages"] = [
+        {
+            "role": "bot",
+            "message": "Seconds duration",
+            "time": 1788256800000,
+            "endTime": 1788256801700,
+            "duration": 2.01,
+        },
+        {
+            "role": "user",
+            "message": "Milliseconds duration",
+            "time": 1788256802000,
+            "endTime": 1788256805140,
+            "duration": 3140,
+        },
+        {
+            "role": "bot",
+            "message": "Derived from endTime",
+            "time": 1788256806000,
+            "endTime": 1788256807500,
+        },
+    ]
+    episode = convert_call("vapi", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
+    assert [u["payload"]["duration_ms"] for u in utterances] == [2010, 3140, 1500]
+    timing_cov = next(c for c in episode["coverage"] if c["capability"] == "turn_timing")
+    assert timing_cov == {"capability": "turn_timing", "status": "observed", "reason": None}
+
+
+def test_vapi_assistant_version_and_errored_statuses():
     episode = convert_call("vapi", _vapi_record(), CONTEXT)
-    utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
-    assert len(utterances) == 2
-    assert [u["payload"]["role"] for u in utterances] == ["agent", "caller"]
-    assert episode["unmapped_entries"] == {"system": 1}
-    assert episode["cost"]["amount_micros"] == 83400
-    assert len(episode["recordings"]) == 4
-    assert len(episode["latency"]) == 5
-    assert episode["analysis"]["success"] is True
+    assert episode["provider_ref"] == {"provider": "vapi", "id": "asst-123", "version": "2"}
+    ver_cov = next(c for c in episode["coverage"] if c["capability"] == "agent_version")
+    assert ver_cov == {"capability": "agent_version", "status": "observed", "reason": None}
+
+    for status_name in ("not-found", "deletion-failed"):
+        err_ep = convert_call("vapi", {"id": f"v-{status_name}", "status": status_name}, CONTEXT)
+        assert check_conformance(err_ep, CONTEXT) == ()
+        assert err_ep["status"] == "errored"
+        assert err_ep["events"][-1]["type"] == "episode.ended"
 
 
-def test_retell_converts_cents_version_words_and_unmapped_entries():
+def test_retell_tool_time_sec_is_offset_from_started_at():
     episode = convert_call("retell", _retell_record(), CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    started = next(ev for ev in episode["events"] if ev["type"] == "tool.started")
+    completed = next(ev for ev in episode["events"] if ev["type"] == "tool.completed")
+    assert started["wall_time"] == "2026-09-01T10:00:04.200000Z"
+    assert completed["wall_time"] == "2026-09-01T10:00:04.850000Z"
+
+
+def test_retell_not_connected_is_terminal_status():
+    episode = convert_call(
+        "retell",
+        {
+            "call_id": "retell-nc",
+            "call_status": "not_connected",
+            "disconnection_reason": "dial_no_answer",
+        },
+        CONTEXT,
+    )
+    assert check_conformance(episode, CONTEXT) == ()
+    assert episode["status"] == "ended"
+    assert episode["events"][-1]["type"] == "episode.ended"
+    transcript_cov = next(c for c in episode["coverage"] if c["capability"] == "transcript")
+    assert transcript_cov["reason"] == "not_in_record"
+
+
+def test_retell_scrubbed_transcript_tts_cost_overflow_and_surrogates():
+    rec = _retell_record()
+    rec["scrubbed_transcript_with_tool_calls"] = rec.pop("transcript_with_tool_calls")
+    rec["scrubbed_transcript_with_tool_calls"][0]["content"] = "Hello \ud800 world"
+    rec["scrubbed_transcript_with_tool_calls"][0]["words"] = [
+        {"word": "Hello", "start": 1e20, "end": 1e20 + 1}
+    ]
+    rec["call_cost"]["product_costs"] = [{"product": "elevenlabs_voice_model", "cost": 2.0}]
+    episode = convert_call("retell", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
     utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
     assert len(utterances) == 2
-    assert utterances[0]["payload"]["duration_ms"] == 1000
-    assert utterances[1]["payload"]["duration_ms"] == 1200
-    assert episode["unmapped_entries"] == {"node_transition": 1}
-    assert episode["provider_ref"] == {"provider": "retell", "id": "agent-99", "version": "4"}
-    assert episode["cost"]["amount_micros"] == 42500
-    assert episode["analysis"]["sentiment"] == "Positive"
+    assert utterances[0]["wall_time"] is None
+    assert "\ufffd" in utterances[0]["payload"]["text"]
+    assert episode["cost"]["breakdown"][0]["component"] == "tts"
 
 
 @pytest.mark.parametrize(

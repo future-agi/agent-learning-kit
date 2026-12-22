@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Literal
@@ -22,18 +23,22 @@ from ..models import (
 )
 from ._common import (
     assemble_episode,
+    clean_utf8_text,
     finite_int_ms,
     non_empty_str,
     parse_bool_flag,
     parse_tool_arguments,
     sanitize_json_dict,
     sanitize_json_value,
+    version_to_str,
 )
 
 _VAPI_STATUS_MAP: dict[str, Literal["in_progress", "ended", "errored"]] = {
     "ended": "ended",
     "failed": "errored",
     "error": "errored",
+    "not-found": "errored",
+    "deletion-failed": "errored",
     "queued": "in_progress",
     "ringing": "in_progress",
     "in-progress": "in_progress",
@@ -77,18 +82,49 @@ def _vapi_status(
     return "ended" if ended_at is not None else "in_progress"
 
 
+def _vapi_turn_duration_ms(entry: Mapping[str, Any], wall_time: datetime | None) -> int | None:
+    end_time = parse_record_time(entry.get("endTime"))
+    span_ms: int | None = None
+    if wall_time is not None and end_time is not None:
+        diff_ms = (end_time - wall_time).total_seconds() * 1000.0
+        if math.isfinite(diff_ms) and diff_ms >= 0:
+            span_ms = int(round(diff_ms))
+
+    raw_dur = entry.get("duration")
+    if (
+        not isinstance(raw_dur, bool)
+        and isinstance(raw_dur, (int, float))
+        and (not isinstance(raw_dur, float) or math.isfinite(raw_dur))
+        and raw_dur >= 0
+    ):
+        if raw_dur == 0:
+            return 0
+        if span_ms is not None:
+            as_sec_ms = float(raw_dur) * 1000.0
+            as_ms = float(raw_dur)
+            if abs(as_sec_ms - span_ms) < abs(as_ms - span_ms):
+                return int(round(as_sec_ms))
+            return int(round(as_ms))
+        if isinstance(raw_dur, float):
+            return int(round(raw_dur * 1000.0))
+        return int(raw_dur)
+
+    return span_ms
+
+
 def _vapi_cost(record: Mapping[str, Any]) -> Cost | None:
     breakdown_raw = record.get("costBreakdown")
     breakdown: list[CostLine] = []
     if isinstance(breakdown_raw, Mapping):
         for key in sorted(breakdown_raw):
-            if key in ("total", "llmPromptTokens", "llmCompletionTokens", "ttsCharacters"):
+            key_str = str(key)
+            if key_str == "total" or key_str.endswith(("Tokens", "Characters")):
                 continue
             micros = money_to_micros(breakdown_raw[key], in_cents=False)
             if micros is None:
                 continue
-            component = _VAPI_COST_COMPONENTS.get(key, "other")
-            label = None if component != "other" else str(key)
+            component = _VAPI_COST_COMPONENTS.get(key_str, "other")
+            label = None if component != "other" else clean_utf8_text(key_str)
             tokens_in = None
             tokens_out = None
             if component == "llm":
@@ -198,17 +234,16 @@ def convert_vapi_call(record: Mapping[str, Any], context: ConvertContext) -> Voi
     artifact = record.get("artifact")
     artifact_map: Mapping[str, Any] = artifact if isinstance(artifact, Mapping) else {}
 
-    started_at = parse_record_time(record.get("startedAt")) or parse_record_time(
-        record.get("createdAt")
-    )
+    started_at = parse_record_time(record.get("startedAt"))
     ended_at = parse_record_time(record.get("endedAt"))
     status = _vapi_status(record, ended_at)
     if status == "in_progress":
         ended_at = None
 
     assistant_id = non_empty_str(record.get("assistantId"))
+    assistant_version = version_to_str(record.get("assistantVersion"))
     provider_ref = (
-        ProviderRef(provider="vapi", id=assistant_id, version=None)
+        ProviderRef(provider="vapi", id=assistant_id, version=assistant_version)
         if assistant_id is not None
         else None
     )
@@ -228,7 +263,7 @@ def convert_vapi_call(record: Mapping[str, Any], context: ConvertContext) -> Voi
                 unmapped["non_object"] = unmapped.get("non_object", 0) + 1
                 continue
             role = entry.get("role")
-            role_key = role if isinstance(role, str) and role else "unknown"
+            role_key = clean_utf8_text(role) if isinstance(role, str) and role else "unknown"
             wall_time = parse_record_time(entry.get("time"))
             raw_ref = f"artifact.messages[{idx}]"
 
@@ -239,12 +274,13 @@ def convert_vapi_call(record: Mapping[str, Any], context: ConvertContext) -> Voi
                 text_raw = entry.get("message")
                 if not isinstance(text_raw, str):
                     text_raw = entry.get("content") if isinstance(entry.get("content"), str) else ""
-                duration_ms = finite_int_ms(entry.get("duration"))
+                text = clean_utf8_text(text_raw)
+                duration_ms = _vapi_turn_duration_ms(entry, wall_time)
                 body_events.append(
                     (
                         "utterance",
                         wall_time,
-                        {"role": mapped_role, "text": text_raw, "duration_ms": duration_ms},
+                        {"role": mapped_role, "text": text, "duration_ms": duration_ms},
                         raw_ref,
                     )
                 )

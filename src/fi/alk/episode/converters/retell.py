@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import JsonValue
@@ -23,16 +23,20 @@ from ..models import (
 )
 from ._common import (
     assemble_episode,
+    clean_utf8_text,
     finite_int_ms,
     non_empty_str,
+    offset_wall_time,
     parse_bool_flag,
     parse_tool_arguments,
     sanitize_json_dict,
     sanitize_json_value,
+    version_to_str,
 )
 
 _RETELL_STATUS_MAP: dict[str, Literal["in_progress", "ended", "errored"]] = {
     "ended": "ended",
+    "not_connected": "ended",
     "error": "errored",
     "registered": "in_progress",
     "ongoing": "in_progress",
@@ -48,6 +52,13 @@ _RETELL_LATENCY_MAP: tuple[
     ("tts", "tts"),
     ("endpointing", "endpointing"),
     ("knowledge_base", "kb"),
+)
+
+_RETELL_TRANSCRIPT_FIELDS: tuple[str, ...] = (
+    "transcript_with_tool_calls",
+    "scrubbed_transcript_with_tool_calls",
+    "transcript_object",
+    "scrubbed_transcript_object",
 )
 
 
@@ -79,10 +90,10 @@ def _retell_cost_component(
     lowered = product.lower()
     if any(tok in lowered for tok in ("stt", "transcrib", "deepgram", "asr")):
         return "stt"
-    if any(tok in lowered for tok in ("llm", "gpt", "claude", "gemini", "model")):
-        return "llm"
     if any(tok in lowered for tok in ("tts", "elevenlabs", "cartesia", "voice", "playht")):
         return "tts"
+    if any(tok in lowered for tok in ("llm", "gpt", "claude", "gemini", "model")):
+        return "llm"
     if any(tok in lowered for tok in ("telephony", "twilio", "sip", "transport", "phone")):
         return "transport"
     if "retell" in lowered or "platform" in lowered:
@@ -228,12 +239,15 @@ def _word_timing(
     if not starts:
         return None, None
     first_start = starts[0]
-    wall_time = (
-        started_at + timedelta(seconds=first_start) if started_at is not None else None
-    )
+    wall_time = offset_wall_time(started_at, first_start)
     duration_ms = None
     if ends and ends[-1] >= first_start:
-        duration_ms = int(round((ends[-1] - first_start) * 1000))
+        span_ms = (ends[-1] - first_start) * 1000.0
+        if math.isfinite(span_ms):
+            try:
+                duration_ms = int(round(span_ms))
+            except (OverflowError, ValueError):
+                duration_ms = None
     return wall_time, duration_ms
 
 
@@ -249,23 +263,21 @@ def convert_retell_call(record: Mapping[str, Any], context: ConvertContext) -> V
         ended_at = None
 
     agent_id = non_empty_str(record.get("agent_id"))
-    raw_version = record.get("agent_version")
-    version_str: str | None = None
-    if isinstance(raw_version, str) and raw_version.strip():
-        version_str = raw_version.strip()
-    elif isinstance(raw_version, int) and not isinstance(raw_version, bool):
-        version_str = str(raw_version)
+    version_str = version_to_str(record.get("agent_version"))
     provider_ref = (
         ProviderRef(provider="retell", id=agent_id, version=version_str)
         if agent_id is not None
         else None
     )
 
-    entries_raw = record.get("transcript_with_tool_calls")
-    source_field = "transcript_with_tool_calls"
-    if not isinstance(entries_raw, list):
-        entries_raw = record.get("transcript_object")
-        source_field = "transcript_object"
+    entries_raw: Any = None
+    source_field = _RETELL_TRANSCRIPT_FIELDS[0]
+    for field_name in _RETELL_TRANSCRIPT_FIELDS:
+        candidate = record.get(field_name)
+        if isinstance(candidate, list):
+            entries_raw = candidate
+            source_field = field_name
+            break
 
     body_events: list[tuple[str, datetime | None, dict[str, JsonValue], str | None]] = []
     unmapped: dict[str, int] = {}
@@ -278,13 +290,13 @@ def convert_retell_call(record: Mapping[str, Any], context: ConvertContext) -> V
                 unmapped["non_object"] = unmapped.get("non_object", 0) + 1
                 continue
             role = entry.get("role")
-            role_key = role if isinstance(role, str) and role else "unknown"
+            role_key = clean_utf8_text(role) if isinstance(role, str) and role else "unknown"
             raw_ref = f"{source_field}[{idx}]"
 
             if role in ("agent", "user"):
                 mapped_role: Literal["agent", "caller"] = "agent" if role == "agent" else "caller"
                 text_raw = entry.get("content")
-                text = text_raw if isinstance(text_raw, str) else ""
+                text = clean_utf8_text(text_raw) if isinstance(text_raw, str) else ""
                 wall_time, duration_ms = _word_timing(entry, started_at)
                 body_events.append(
                     (
@@ -299,7 +311,7 @@ def convert_retell_call(record: Mapping[str, Any], context: ConvertContext) -> V
                 if call_id in started_tool_ids:
                     unmapped["duplicate_tool_call"] = unmapped.get("duplicate_tool_call", 0) + 1
                     continue
-                wall_time = parse_record_time(entry.get("time_sec"))
+                wall_time = offset_wall_time(started_at, entry.get("time_sec"))
                 started_tool_ids.add(call_id)
                 open_tool_ids.append(call_id)
                 body_events.append(
@@ -320,7 +332,7 @@ def convert_retell_call(record: Mapping[str, Any], context: ConvertContext) -> V
                     unmapped[role_key] = unmapped.get(role_key, 0) + 1
                     continue
                 open_tool_ids.remove(call_id)
-                wall_time = parse_record_time(entry.get("time_sec"))
+                wall_time = offset_wall_time(started_at, entry.get("time_sec"))
                 result_val = sanitize_json_value(entry.get("content"))
                 err_msg = non_empty_str(entry.get("error"))
                 failed = entry.get("successful") is False or err_msg is not None

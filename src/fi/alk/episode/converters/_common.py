@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from typing import Any, Literal
@@ -35,9 +35,26 @@ except PackageNotFoundError:  # pragma: no cover - source tree without install
     SDK_VERSION = "0.0.0+unknown"
 
 
+def clean_utf8_text(value: str) -> str:
+    """Replace lone UTF-16 surrogates so JSON serialization always succeeds."""
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def non_empty_str(value: object) -> str | None:
     if isinstance(value, str) and value.strip():
-        return value
+        return clean_utf8_text(value)
+    return None
+
+
+def version_to_str(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return clean_utf8_text(value.strip())
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
     return None
 
 
@@ -51,29 +68,44 @@ def finite_int_ms(value: object) -> int | None:
     return int(round(value))
 
 
+def offset_wall_time(started_at: datetime | None, offset_sec: object) -> datetime | None:
+    if started_at is None or isinstance(offset_sec, bool) or not isinstance(offset_sec, (int, float)):
+        return None
+    if isinstance(offset_sec, float) and not math.isfinite(offset_sec):
+        return None
+    if offset_sec < 0:
+        return None
+    try:
+        return started_at + timedelta(seconds=float(offset_sec))
+    except (OverflowError, ValueError):
+        return None
+
+
 def sanitize_json_value(value: object) -> JsonValue:
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return clean_utf8_text(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, Mapping):
-        return {str(k): sanitize_json_value(v) for k, v in value.items()}
+        return {clean_utf8_text(str(k)): sanitize_json_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [sanitize_json_value(item) for item in value]
-    return str(value)
+    return clean_utf8_text(str(value))
 
 
 def sanitize_json_dict(value: object) -> dict[str, JsonValue] | None:
     if not isinstance(value, Mapping):
         return None
-    return {str(k): sanitize_json_value(v) for k, v in value.items()}
+    return {clean_utf8_text(str(k)): sanitize_json_value(v) for k, v in value.items()}
 
 
 def parse_tool_arguments(raw: object) -> dict[str, JsonValue] | None:
     if isinstance(raw, Mapping):
         return sanitize_json_dict(raw)
     if isinstance(raw, str):
-        text = raw.strip()
+        text = clean_utf8_text(raw).strip()
         if not text:
             return None
         try:
@@ -154,7 +186,7 @@ def assemble_episode(
     )
 
     utterances = [ev for ev in events if ev.type == "utterance"]
-    unmapped = {k: v for k, v in sorted(unmapped_entries.items()) if v > 0}
+    unmapped = {clean_utf8_text(k): v for k, v in sorted(unmapped_entries.items()) if v > 0}
     analysis_set = analysis is not None and any(
         value is not None
         for value in (
