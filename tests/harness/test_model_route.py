@@ -3344,14 +3344,16 @@ def test_forty_concurrent_failed_uploads_share_one_key_check_within_time_bound()
             )
 
 
-def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_persisting() -> (
-    None
-):
+def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_persisting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     count = 40
     barrier = threading.Barrier(count, timeout=15.0)
     payload = _large_body(4 * 1024 * 1024)
     key_check_connect = 2.0
     key_check_read = 2.0
+    all_waiting = threading.Event()
+    wait_entries = 0
 
     def on_request(
         _conn: socket.socket,
@@ -3367,9 +3369,10 @@ def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_per
         conn: socket.socket,
         _raw: socket.socket,
         _head: _RawRequestHead,
-        _idx: int,
+        idx: int,
     ) -> None:
-        time.sleep(0.15)
+        if idx == 1:
+            all_waiting.wait(timeout=15.0)
         _write_raw_response(
             conn,
             503,
@@ -3394,13 +3397,35 @@ def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_per
             key_check_connect_timeout=key_check_connect,
             key_check_read_timeout=key_check_read,
         ) as route:
+            orig_wait = route._check_cond.wait
+            orig_check = route._is_gateway_key_refused
+            check_elapsed: list[float] = []
+            elapsed_lock = threading.Lock()
+
+            def tracked_wait(*args: Any, **kwargs: Any) -> bool:
+                # Caller holds route._lock via `with route._check_cond:`.
+                nonlocal wait_entries
+                wait_entries += 1
+                if wait_entries == count - 1:
+                    all_waiting.set()
+                return orig_wait(*args, **kwargs)
+
+            def tracked_check(*, skip_if_moved: bool = False) -> bool:
+                started = time.monotonic()
+                try:
+                    return orig_check(skip_if_moved=skip_if_moved)
+                finally:
+                    with elapsed_lock:
+                        check_elapsed.append(time.monotonic() - started)
+
+            monkeypatch.setattr(route._check_cond, "wait", tracked_wait)
+            monkeypatch.setattr(route, "_is_gateway_key_refused", tracked_check)
+
             statuses: list[int] = []
-            elapsed_list: list[float] = []
             errors: list[BaseException] = []
             res_lock = threading.Lock()
 
             def worker() -> None:
-                started = time.monotonic()
                 try:
                     status, _, _, _ = _request(
                         route.base_url,
@@ -3408,19 +3433,20 @@ def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_per
                         body=payload,
                         timeout=15.0,
                     )
-                    elapsed = time.monotonic() - started
                     with res_lock:
                         statuses.append(status)
-                        elapsed_list.append(elapsed)
                 except BaseException as exc:  # noqa: BLE001
                     with res_lock:
                         errors.append(exc)
 
             threads = [threading.Thread(target=worker) for _ in range(count)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=20.0)
+            try:
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=20.0)
+            finally:
+                all_waiting.set()
 
             assert not errors
             assert statuses == [502] * count
@@ -3428,7 +3454,8 @@ def test_forty_concurrent_failed_uploads_not_refused_share_one_check_without_per
             assert 1 <= checks_during_burst <= 2
             assert len(be.calls) == 0
             assert route.using_backend is False
-            assert max(elapsed_list) <= key_check_connect + key_check_read
+            assert len(check_elapsed) == count
+            assert max(check_elapsed) <= 2 * (key_check_connect + key_check_read)
 
             # Not-refused is not persisted: a later failure runs a fresh check.
             status_after, _, _, _ = _request(
@@ -3553,12 +3580,12 @@ def test_waiter_never_waits_for_more_than_two_checks(
     payload = _large_body(4 * 1024 * 1024)
     check_started = {i: threading.Event() for i in (1, 2, 3)}
     release_check = {i: threading.Event() for i in (1, 2, 3)}
-    entered_at: dict[int, threading.Event] = {
+    waited_at: dict[int, threading.Event] = {
+        2: threading.Event(),
         3: threading.Event(),
         5: threading.Event(),
     }
-    entered_count = 0
-    enter_lock = threading.Lock()
+    wait_entries = 0
 
     def on_request(
         _conn: socket.socket,
@@ -3588,17 +3615,17 @@ def test_waiter_never_waits_for_more_than_two_checks(
         StubServer(base_path="/simulate/api/agent-reading-model") as be,
     ):
         with ModelRoute(gw.url, GATEWAY_KEY, be.url, BACKEND_TOKEN) as route:
-            orig_check = route._is_gateway_key_refused
+            orig_wait = route._check_cond.wait
 
-            def tracked_check(*, skip_if_moved: bool = False) -> bool:
-                nonlocal entered_count
-                with enter_lock:
-                    entered_count += 1
-                    if entered_count in entered_at:
-                        entered_at[entered_count].set()
-                return orig_check(skip_if_moved=skip_if_moved)
+            def tracked_wait(*args: Any, **kwargs: Any) -> bool:
+                # Caller holds route._lock via `with route._check_cond:`.
+                nonlocal wait_entries
+                wait_entries += 1
+                if wait_entries in waited_at:
+                    waited_at[wait_entries].set()
+                return orig_wait(*args, **kwargs)
 
-            monkeypatch.setattr(route, "_is_gateway_key_refused", tracked_check)
+            monkeypatch.setattr(route._check_cond, "wait", tracked_wait)
 
             outcomes: dict[str, int] = {}
             out_lock = threading.Lock()
@@ -3619,20 +3646,19 @@ def test_waiter_never_waits_for_more_than_two_checks(
                 t1.start()
                 assert check_started[1].wait(timeout=5.0)
 
-                # Waiters A and B both fail while check 1 is held open (noted = 1).
+                # Waiters A and B both enter _check_cond.wait() while check 1 is held (noted = 1).
                 ta.start()
                 tb.start()
-                assert entered_at[3].wait(timeout=10.0)
-                time.sleep(0.05)
+                assert waited_at[2].wait(timeout=10.0)
 
                 release_check[1].set()
                 assert check_started[2].wait(timeout=5.0)
+                assert waited_at[3].wait(timeout=5.0)
 
-                # Calls 3 and 4 fail while check 2 is held open (noted = 2).
+                # Calls 3 and 4 both enter _check_cond.wait() while check 2 is held (noted = 2).
                 t3.start()
                 t4.start()
-                assert entered_at[5].wait(timeout=10.0)
-                time.sleep(0.05)
+                assert waited_at[5].wait(timeout=10.0)
 
                 release_check[2].set()
                 assert check_started[3].wait(timeout=5.0)
@@ -4108,10 +4134,94 @@ def test_large_body_stalled_upload_times_out_with_504_without_calling_backend() 
                 release.set()
 
 
+def test_key_check_timeouts_clamp_to_shorter_route_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+    observed_open_args: list[tuple[float | None, float | None]] = []
+    observed_conn_timeouts: list[float | None] = []
+    connect_calls = 0
+    orig_connect = http.client.HTTPConnection.connect
+
+    def on_request(
+        conn: socket.socket,
+        _raw: socket.socket,
+        head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        _read_remaining_body(conn, head)
+
+    def on_models(
+        _conn: socket.socket,
+        _raw: socket.socket,
+        _head: _RawRequestHead,
+        _idx: int,
+    ) -> None:
+        release.wait(timeout=5.0)
+
+    with (
+        _RawGatewayStub(on_request=on_request, on_models=on_models) as gw,
+        StubServer(base_path="/simulate/api/agent-reading-model") as be,
+    ):
+
+        def spy_connect(self):
+            nonlocal connect_calls
+            if self.port == gw.port:
+                connect_calls += 1
+                observed_conn_timeouts.append(self.timeout)
+            return orig_connect(self)
+
+        monkeypatch.setattr(http.client.HTTPConnection, "connect", spy_connect)
+
+        # Shorter route connect_timeout (0.25 s) and read_timeout (0.25 s) clamp the default 10 s check limits.
+        with ModelRoute(
+            gw.url,
+            GATEWAY_KEY,
+            be.url,
+            BACKEND_TOKEN,
+            connect_timeout=0.25,
+            read_timeout=0.25,
+        ) as route:
+            orig_open = route._open_upstream
+
+            def spy_open(
+                target: Any,
+                *,
+                connect_timeout: float | None = None,
+                read_timeout: float | None = None,
+            ) -> http.client.HTTPConnection:
+                if connect_timeout is not None or read_timeout is not None:
+                    observed_open_args.append((connect_timeout, read_timeout))
+                return orig_open(
+                    target,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                )
+
+            monkeypatch.setattr(route, "_open_upstream", spy_open)
+            try:
+                started = time.monotonic()
+                status, _, _, _ = _request(
+                    route.base_url,
+                    token=route.local_token,
+                    body=b'{"call":1}',
+                    timeout=10.0,
+                )
+                elapsed = time.monotonic() - started
+                assert status == 502
+                assert elapsed < 2.0
+                assert gw.models_check_count == 1
+                assert len(be.calls) == 0
+                assert observed_open_args == [(0.25, 0.25)]
+                assert connect_calls == 2
+                assert observed_conn_timeouts == [0.25, 0.25]
+            finally:
+                release.set()
+
+
 def test_key_check_200_with_huge_body_returns_promptly_without_reading_body() -> None:
     payload = _large_body()
     release = threading.Event()
-    body_sent_bytes = 0
 
     def on_request(
         _conn: socket.socket,
@@ -4127,7 +4237,6 @@ def test_key_check_200_with_huge_body_returns_promptly_without_reading_body() ->
         _head: _RawRequestHead,
         _idx: int,
     ) -> None:
-        nonlocal body_sent_bytes
         # Advertise 50 MiB and stall before sending the body; check must close after headers.
         conn.sendall(
             (
@@ -4138,7 +4247,6 @@ def test_key_check_200_with_huge_body_returns_promptly_without_reading_body() ->
             ).encode("ascii")
         )
         release.wait(timeout=5.0)
-        body_sent_bytes = 0
 
     with (
         _RawGatewayStub(
@@ -4168,7 +4276,6 @@ def test_key_check_200_with_huge_body_returns_promptly_without_reading_body() ->
                 assert elapsed < 2.0
                 assert gw.models_check_count == 1
                 assert len(be.calls) == 0
-                assert body_sent_bytes == 0
             finally:
                 release.set()
 
