@@ -1274,6 +1274,7 @@ def test_head_and_204_with_connection_close_close_upstream_answer(
                 s0, _, _, _ = _request(route.base_url, token=route.local_token)
                 assert s0 == 200
                 assert route.using_backend is True
+                assert handler_done.wait(timeout=5.0)
                 captured.clear()
                 handler_done.clear()
 
@@ -1389,6 +1390,7 @@ def test_mid_stream_abort_closes_upstream_answer(
                     )
                     assert s0 == 200
                     assert route.using_backend is True
+                    assert handler_done.wait(timeout=5.0)
                     captured.clear()
                     handler_done.clear()
 
@@ -2126,6 +2128,81 @@ def test_start_model_route_malformed_url_falls_back_to_backend_without_leaking_k
         os.environ.clear()
         os.environ.update(saved_env)
     assert seen_backend == [(backend_url, BACKEND_TOKEN)]
+
+
+@pytest.mark.parametrize(
+    "bad_direct_url",
+    [
+        "http://a..b:8080",
+        "http://bad host:8080",
+        f"http://{'a' * 64}.example:8080",
+    ],
+)
+def test_unconnectable_malformed_gateway_host_fails_over_to_backend_via_main(
+    bad_direct_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def backend_handler(
+        _handler: BaseHTTPRequestHandler, _call: RecordedCall, _index: int
+    ) -> StubResponse:
+        return StubResponse(body=b'{"ok":true,"via":"backend"}')
+
+    saved_env = dict(os.environ)
+    with StubServer(
+        backend_handler, base_path="/simulate/api/agent-reading-model"
+    ) as be:
+        backend_url = be.url
+        secrets_file = tmp_path / "secrets.json"
+        sim_secrets_file = tmp_path / "simulator-secrets.json"
+        secrets_file.write_text("{}", encoding="utf-8")
+        sim_secrets_file.write_text(
+            json.dumps(
+                {
+                    DIRECT_GATEWAY_URL_ENV: bad_direct_url,
+                    DIRECT_GATEWAY_API_KEY_ENV: GATEWAY_KEY,
+                    "ALK_CLAUDE_GATEWAY_URL": backend_url,
+                    "ALK_CLAUDE_GATEWAY_API_KEY": BACKEND_TOKEN,
+                    "AGENTCC_BASE_URL": backend_url,
+                    "AGENTCC_API_KEY": BACKEND_TOKEN,
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets_file)
+        monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", sim_secrets_file)
+        monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+        monkeypatch.setattr(entrypoint, "disable_dumpable", lambda: True)
+
+        observed: list[tuple[int, bytes]] = []
+
+        def fake_authoring(_argv, *, validate_runtime):
+            base = os.environ["AGENTCC_BASE_URL"]
+            tok = os.environ["AGENTCC_API_KEY"]
+            for _ in range(2):
+                status, _, body, _ = _request(base, token=tok)
+                observed.append((status, body))
+            return 0
+
+        monkeypatch.setattr(entrypoint, "authoring_main", fake_authoring)
+        try:
+            assert entrypoint.main([]) == 0
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+        assert observed == [
+            (200, b'{"ok":true,"via":"backend"}'),
+            (200, b'{"ok":true,"via":"backend"}'),
+        ]
+        assert len(be.calls) == 2
+        assert all(
+            c.path == "/simulate/api/agent-reading-model/v1/messages" for c in be.calls
+        )
+        assert all(
+            c.headers.get("authorization") == f"Bearer {BACKEND_TOKEN}"
+            for c in be.calls
+        )
 
 
 def test_start_model_route_bind_oserror_falls_back_to_backend(

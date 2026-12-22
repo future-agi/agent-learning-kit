@@ -880,7 +880,7 @@ def _make_handler(route: ModelRoute) -> type[BaseHTTPRequestHandler]:
             try:
                 try:
                     conn = route._open_upstream(route._gateway)
-                except (OSError, ssl.SSLError):
+                except (OSError, ssl.SSLError, ValueError, http.client.HTTPException):
                     failover_reason = "connect"
 
                 if failover_reason is None:
