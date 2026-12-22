@@ -1475,8 +1475,8 @@ def test_node_native_addon_refused_from_unlocked_manifest(tmp_path: Path) -> Non
             name="agent",
             root=src,
             run_override=["node", "server.js"],
-            control={},
-            needs_secrets=[],
+            control=True,
+            needs_secrets=False,
         )
     assert "better-sqlite3" in str(exc.value)
 
@@ -1526,8 +1526,8 @@ def test_node_native_addon_refused_from_package_lock_with_custom_and_known(
             name="agent",
             root=src,
             run_override=["node", "server.js"],
-            control={},
-            needs_secrets=[],
+            control=True,
+            needs_secrets=False,
         )
     msg = str(exc.value)
     assert "bcrypt" in msg
@@ -1586,8 +1586,8 @@ def test_node_native_addon_allows_optional_dev_and_non_native_install_scripts(
         name="agent",
         root=src,
         run_override=["node", "server.js"],
-        control={},
-        needs_secrets=[],
+        control=True,
+        needs_secrets=False,
     )
     assert any("--ignore-scripts" in cmd for cmd in planned.build_commands)
 
