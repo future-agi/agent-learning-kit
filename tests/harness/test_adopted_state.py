@@ -164,3 +164,171 @@ def test_write_and_read_shapes_round_trip(tmp_path: Path) -> None:
     path = adopted_state.write_shapes(tmp_path, shapes)
     assert path.name == adopted_state.SHAPES_FILE
     assert adopted_state.read_shapes(tmp_path) == shapes
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "def check(world, calls):\n"
+            "    return None if any(c.result for c in world.calls) else 'missing'\n",
+            True,
+        ),
+        (
+            "def check(world):\n"
+            "    return None if world.calls else 'no calls'\n",
+            True,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if any(c.name == 'book' and c.result for c in calls) else 'missing'\n",
+            True,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.events else 'no events'\n",
+            True,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.state()['orders'] else 'empty'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.get('orders', 'o1') else 'missing'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.read_only().state() else 'empty'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.records('orders') else 'empty'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if world.rows('orders') else 'empty'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if (world.calls and world.state()['orders']) else 'bad'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    alias = world\n"
+            "    return None if alias.calls else 'missing'\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return helper(world)\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None if getattr(world, 'calls') else 'missing'\n",
+            False,
+        ),
+        (
+            "def check(*args):\n"
+            "    return None\n",
+            False,
+        ),
+        (
+            "def check(world, calls):\n"
+            "    return None\n",
+            False,
+        ),
+        ("def check(world, calls):\n    return (\n", False),
+        ("", False),
+    ],
+)
+def test_is_call_only_check_classification(source: str, expected: bool) -> None:
+    assert adopted_state.is_call_only_check(source) is expected
+
+
+def test_excluded_scenarios_keeps_call_only_and_excludes_world_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness import catalogue as catalogue_mod
+    from fi.alk.harness import folder as folder_mod
+    from fi.alk.harness import prove as prove_mod
+
+    (tmp_path / catalogue_mod.CATALOGUE).write_text("{}", encoding="utf-8")
+    scenarios_dir = tmp_path / folder_mod.SCENARIOS
+    for name in ("s_call_only", "s_world_state", "s_mixed", "s_call_write"):
+        (scenarios_dir / name).mkdir(parents=True)
+
+    call_only_src = (
+        "def check(world, calls):\n"
+        "    return None if any(c.result for c in world.calls) else 'no call'\n"
+    )
+    world_state_src = (
+        "def check(world, calls):\n"
+        "    return None if world.state()['orders'] else 'no order'\n"
+    )
+
+    fake_scenarios = {
+        "s_call_only": SimpleNamespace(
+            scenario_key="s_call_only",
+            name="Call Only",
+            setup_code="",
+            sub_goals=["g_call"],
+        ),
+        "s_world_state": SimpleNamespace(
+            scenario_key="s_world_state",
+            name="World State",
+            setup_code="",
+            sub_goals=["g_state"],
+        ),
+        "s_mixed": SimpleNamespace(
+            scenario_key="s_mixed",
+            name="Mixed Checks",
+            setup_code="",
+            sub_goals=["g_call", "g_state"],
+        ),
+        "s_call_write": SimpleNamespace(
+            scenario_key="s_call_write",
+            name="Call Check With Write",
+            setup_code="world.put('orders', {'id': '1'})\n",
+            sub_goals=["g_call"],
+        ),
+    }
+    fake_checks = {
+        "s_call_only": [("g_call", call_only_src)],
+        "s_world_state": [("g_state", world_state_src)],
+        "s_mixed": [("g_call", call_only_src), ("g_state", world_state_src)],
+        "s_call_write": [("g_call", call_only_src)],
+    }
+
+    monkeypatch.setattr(catalogue_mod, "load_catalogue", lambda _root: {})
+    monkeypatch.setattr(folder_mod, "read_folder", lambda _root, name: fake_scenarios[name])
+    monkeypatch.setattr(prove_mod, "judged_only", lambda _scenario, _cat: False)
+    monkeypatch.setattr(
+        prove_mod,
+        "checks_for",
+        lambda scenario, _cat: fake_checks[scenario.scenario_key],
+    )
+
+    excluded = {
+        item.scenario_key: item
+        for item in adopted_state.excluded_scenarios(tmp_path, carried=("orders",))
+    }
+
+    assert "s_call_only" not in excluded
+    assert excluded["s_world_state"].code == adopted_state.CHECK_UNSUPPORTED
+    assert excluded["s_world_state"].checks == ("g_state",)
+    assert excluded["s_mixed"].code == adopted_state.CHECK_UNSUPPORTED
+    assert excluded["s_mixed"].checks == ("g_state",)
+    assert excluded["s_call_write"].code == adopted_state.WRITE_UNSUPPORTED
+    assert excluded["s_call_write"].checks == ()
+    assert excluded["s_call_write"].writes == ("orders",)

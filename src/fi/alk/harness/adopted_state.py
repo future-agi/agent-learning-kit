@@ -76,6 +76,12 @@ MAX_KEY_BYTES = 1024
 
 # The world handle's verbs that write a collection, named first by setup code.
 _WRITE_VERBS = frozenset({"put", "change", "drop"})
+# World handle attributes that expose only the recorded tool-call log (never world state).
+_CALL_ONLY_WORLD_ATTRS = frozenset({"calls", "events"})
+# Dynamic introspection/execution builtins that defeat static classification.
+_FORBIDDEN_DYNAMIC_NAMES = frozenset(
+    {"getattr", "vars", "dir", "eval", "exec", "globals", "locals", "breakpoint", "__import__"}
+)
 
 _log = logging.getLogger(__name__)
 
@@ -193,6 +199,88 @@ def setup_writes(source: str, carried: Collection[str]) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
+def is_call_only_check(source: str, *, entry: str = "check") -> bool:
+    """Conservatively classify whether check ``source`` reads only tool calls and never world state.
+
+    Returns ``True`` only when AST analysis proves that:
+    - ``source`` parses cleanly and defines a single top-level ``entry`` function with positional
+      parameters (no ``*args`` / ``**kwargs``);
+    - no dynamic introspection builtins (``getattr``, ``vars``, ``eval``, etc.) appear;
+    - every reference to the first parameter (``world``) is a direct attribute read of an allowed
+      call-log accessor (``world.calls`` or ``world.events``), never ``world.state()``,
+      ``world.get``, record/row readers, ``world.read_only()``, aliasing, or passing ``world`` to
+      a helper; and
+    - the check actually reads the ``calls`` parameter or ``world.calls`` / ``world.events``.
+
+    Any doubt fails closed and returns ``False`` (treated as a world-state check).
+    """
+    if not isinstance(source, str) or not source.strip():
+        return False
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+
+    matches = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == entry
+    ]
+    if len(matches) != 1:
+        return False
+    function = matches[0]
+    if function.args.vararg is not None or function.args.kwarg is not None:
+        return False
+    params = [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+    if not params:
+        return False
+    world_param = params[0]
+    calls_param = params[1] if len(params) >= 2 else ""
+
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(function):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    reads_calls = False
+    for node in ast.walk(function):
+        if node is not function and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            nested_args = [
+                arg.arg
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                )
+            ]
+            if node.args.vararg is not None:
+                nested_args.append(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                nested_args.append(node.args.kwarg.arg)
+            if world_param in nested_args:
+                return False
+
+        if not isinstance(node, ast.Name):
+            continue
+        if node.id in _FORBIDDEN_DYNAMIC_NAMES:
+            return False
+        if node.id == world_param:
+            if not isinstance(node.ctx, ast.Load):
+                return False
+            parent = parents.get(node)
+            if not (
+                isinstance(parent, ast.Attribute)
+                and parent.value is node
+                and parent.attr in _CALL_ONLY_WORLD_ATTRS
+            ):
+                return False
+            reads_calls = True
+        elif calls_param and node.id == calls_param and isinstance(node.ctx, ast.Load):
+            reads_calls = True
+
+    return reads_calls
+
+
 def excluded_scenarios(root: Path, carried: Collection[str] = ()) -> list[Exclusion]:
     """Every scenario under ``root`` with a code check, or whose setup writes one of the ``carried`` collections
     (`setup_writes`), in folder order.
@@ -241,7 +329,23 @@ def excluded_scenarios(root: Path, carried: Collection[str] = ()) -> list[Exclus
                 continue
             checks: tuple[str, ...] = ()
         else:
-            checks = tuple(name for name, _source in checks_for(scenario, catalogue))
+            code_checks = checks_for(scenario, catalogue)
+            known = {name for name, _source in code_checks}
+            stray = sorted(
+                name
+                for name in scenario.sub_goals
+                if name not in known and (folder / "checks" / f"{name}.py").is_file()
+            )
+            if stray:
+                raise AdoptedStateError(
+                    f"scenario {folder.name} has check files the catalogue does not settle in code "
+                    f"({', '.join(stray)}); save the scenario again"
+                )
+            checks = tuple(
+                name for name, source in code_checks if not is_call_only_check(source)
+            )
+            if not checks and not writes:
+                continue
         found.append(
             Exclusion(
                 scenario_key=scenario.scenario_key or folder.name,
