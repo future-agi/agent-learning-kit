@@ -78,6 +78,13 @@ def blockers(
         )
 
     problems: list[str] = []
+    if contract.runtime and contract.runtime.execution == "compose":
+        problems.append(
+            "runtime.execution='compose' requires managed Compose execution, which is not "
+            "enabled in this local session; re-run `understand` for native startup or "
+            "enable managed Compose"
+        )
+        return problems
     if contract.tools and not source_root:
         problems.append(
             "the agent source path was not preserved; reopen the session with the repository "
