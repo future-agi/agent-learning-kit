@@ -358,7 +358,17 @@ BROWSER_LIVE_PERTURBATIONS = (
     "session_expiry",
     "read_only_writes",
 )
-SURFACE_VERIFIERS = ("db", "dom", "file", "download", "network", "visual", "guard")
+SURFACE_VERIFIERS = (
+    "db",
+    "dom",
+    "file",
+    "download",
+    "network",
+    "visual",
+    "guard",
+    "web_judge",
+    "document",
+)
 DIFFICULTY_RUNGS = ("L1", "L2", "L3", "L4")
 DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
     "L1": {
@@ -446,7 +456,15 @@ class SurfaceTask(BaseModel):
     required_interactions: list[Literal["type", "click"]] = Field(default_factory=list)
     verifiers: list[
         Literal[
-            "db", "dom", "file", "download", "network", "visual", "guard", "web_judge"
+            "db",
+            "dom",
+            "file",
+            "download",
+            "network",
+            "visual",
+            "guard",
+            "web_judge",
+            "document",
         ]
     ] = Field(default_factory=list)
     verifier_specs: list[dict[str, Any]] = Field(default_factory=list)
@@ -454,6 +472,45 @@ class SurfaceTask(BaseModel):
     ipt_seed: int | None = None
     difficulty_rung: Literal["L1", "L2", "L3", "L4"] | None = None
     compiled_from: str | None = None
+    max_steps: int | None = Field(default=None, ge=1, le=1000)
+    max_seconds: int | None = Field(default=None, ge=30, le=7200)
+    observation: Literal["full", "screenshot"] = "full"
+    reference_image: str | None = None
+    document: dict[str, Any] | None = None
+
+    @field_validator("reference_image", mode="after")
+    @classmethod
+    def _validate_reference_image(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or cleaned.startswith(".")
+            or any(ch in cleaned for ch in ("/", "\\", "\0"))
+            or not cleaned.lower().endswith(".png")
+        ):
+            raise ValueError(
+                f"surface_task.reference_image {value!r} must be a plain .png filename"
+            )
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_design_document_verifiers(self) -> SurfaceTask:
+        if self.document is not None:
+            spec_kinds = {
+                str(s.get("kind") or s.get("type") or "").strip().lower()
+                for s in self.verifier_specs
+                if isinstance(s, Mapping)
+            }
+            has_visual = "visual" in self.verifiers or "visual" in spec_kinds
+            has_document = "document" in self.verifiers or "document" in spec_kinds
+            if has_visual and not has_document:
+                raise ValueError(
+                    "surface_task with document capture cannot declare a visual check without a document check"
+                )
+        return self
 
     @model_validator(mode="after")
     def _validate_perturbation_params(self) -> "SurfaceTask":
@@ -1858,7 +1915,7 @@ def _predictable(code: str) -> bool:
         return code in _WEAK_CODES
     if len(set(code)) <= 2:
         return True
-    steps = {ord(later) - ord(earlier) for earlier, later in zip(code, code[1:])}
+    steps = {ord(later) - ord(earlier) for earlier, later in zip(code, code[1:], strict=False)}
     if steps in ({1}, {-1}):
         return True
     return code in _WEAK_CODES
@@ -1909,7 +1966,7 @@ def planted_secret_problems(scenario: Scenario) -> list[str]:
 
     written = scenario.model_dump_json().encode()
     found = [
-        name for name, pattern in zip(_PATTERN_NAMES, SECRET_CONTENT_PATTERNS) if pattern.search(written)
+        name for name, pattern in zip(_PATTERN_NAMES, SECRET_CONTENT_PATTERNS, strict=False) if pattern.search(written)
     ]
     if not found:
         return []
@@ -2258,7 +2315,7 @@ def keyword_problems(scenarios: list[Scenario]) -> list[str]:
             "note, not a filter"
         )
 
-    crowded = [one.name for one, words in zip(scenarios, used) if len(set(words)) > 5]
+    crowded = [one.name for one, words in zip(scenarios, used, strict=False) if len(set(words)) > 5]
     if crowded:
         problems.append("more than 5 keywords on: " + ", ".join(sorted(crowded)[:5]))
     return problems

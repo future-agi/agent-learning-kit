@@ -234,7 +234,7 @@ def open_stage(
             # separately injected profile so the model can reconcile both sources of truth.
             f"{_provider_import_briefing() if source.kind != 'provider' else ''}"
             f"{_eval_catalogue_briefing(available_evals)}"
-            f"{runtime_capability_briefing() if require_setup_contract and source.kind in {'repo', 'github'} else ''}"
+            f"{runtime_capability_briefing() if source.kind in {'repo', 'github'} else ''}"
         ),
         cwd=source.workdir(),
         servers={

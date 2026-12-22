@@ -1243,6 +1243,7 @@ _SECTION_2E_MECHANICAL_CODES = frozenset(
         "resolved_secret_forbidden",
         "capability_slug_invalid",
         "process_name_invalid",  # §0/§2b v1.8: the process-`name` pattern rule.
+        "source_process_node_version_invalid",
     }
 )
 _SECTION_2E_CODES = _SECTION_2E_CONTRACT_RULE_CODES | _SECTION_2E_MECHANICAL_CODES
@@ -1367,6 +1368,7 @@ _SECTION_2F_CODES = frozenset(
         # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
         "host_engine_binary_missing",
         "policy_unsupported_sdk",
+        "policy_endpoint_missing",
     }
 )
 # `ProcessRuntimeError` also raises codes that are deliberately INTERNAL-only — each marks a

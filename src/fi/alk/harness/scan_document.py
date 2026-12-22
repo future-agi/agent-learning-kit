@@ -92,6 +92,7 @@ _OPTIONAL_AGENT_KEYS = (
     "required_env_choices",
     "entry_options",
     "instrumentation",
+    "code_project",
     "tools",
     "tool_names",
     "prompt",
@@ -192,6 +193,7 @@ class Row:
     required_env_choices: tuple[tuple[str, ...], ...] = ()
     entry_options: tuple[tuple[str, str], ...] = ()
     instrumentation: str = "none"
+    code_project: str | None = None
     tools: tuple[dict[str, Any], ...] | None = None
     tool_names: tuple[str, ...] | None = None
     prompt: dict[str, Any] | None = None
@@ -523,6 +525,8 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         payload["framework_version"] = row.framework_version
     if row.secondary_frameworks is not None:
         payload["secondary_frameworks"] = list(row.secondary_frameworks)
+    if row.code_project is not None:
+        payload["code_project"] = row.code_project
     return payload
 
 
@@ -888,6 +892,10 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
     if "instrumentation" in agent:
         problems += _choice_problems(
             agent["instrumentation"], f"{where}.instrumentation", _INSTRUMENTATIONS
+        )
+    if "code_project" in agent and agent["code_project"] is not None:
+        problems += _text_problems(
+            agent["code_project"], f"{where}.code_project", longest=200
         )
     if "entry_options" in agent:
         problems += _entry_options_problems(agent, where)

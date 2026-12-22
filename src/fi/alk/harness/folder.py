@@ -90,13 +90,11 @@ def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     wrong place.
     """
     world = args[0] if args else None
-    result = None
-    if getattr(world, "isolated", False):
-        from .world.handler_host import isolation_mode, run_authored
+    from .world.handler_host import execution_mode, run_authored
 
-        if mode := isolation_mode():
-            result = run_authored(source, world, kind=entry, name=name, mode=mode)
-    if result is None:
+    if mode := execution_mode(world):
+        result = run_authored(source, world, kind=entry, name=name, mode=mode)
+    else:
         result = evaluate_authored(source, world, kind=entry, name=name)
     return Outcome(result.ok, result.said, result.broken)
 
@@ -386,8 +384,13 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
             continue
         (root / "checks" / f"{name}.py").write_text(check_file(sub_goal), encoding="utf-8")
 
-    # Drop checks for sub-goals a rewrite removed.
-    wanted = {f"{name}.py" for name in scenario.sub_goals}
+    # Drop checks for sub-goals a rewrite removed or turned judged, while preserving
+    # existing check files whose sub-goal is absent from the provided catalogue.
+    wanted = {
+        f"{name}.py"
+        for name in scenario.sub_goals
+        if (sub_goal := catalogue.named(name)) is None or sub_goal.deterministic()
+    }
     for stale in (root / "checks").glob("*.py"):
         if stale.name not in wanted:
             stale.unlink()

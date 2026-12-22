@@ -96,6 +96,12 @@ SUBMISSION: frozenset[str] = frozenset(
         # The trainer endpoint the caller named for RL path B.
         "policy_endpoint_not_https",
         "policy_endpoint_not_public",
+        # The CLI harness plan the caller sent in metadata for RL path B multi-harness runs.
+        "cli_harness_assignments_empty",
+        "cli_harness_task_key_empty",
+        "cli_harness_assignments_empty_for_task",
+        "cli_harness_unknown",
+        "cli_harness_requires_policy_endpoint",
     }
 )
 

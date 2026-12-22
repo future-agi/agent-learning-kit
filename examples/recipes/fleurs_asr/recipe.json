@@ -1,0 +1,40 @@
+{
+  "byo_only": false,
+  "default_args": {
+    "learning_rate": 0.0002,
+    "lora": true,
+    "max_steps": 100,
+    "num_generations": 4
+  },
+  "default_model": "Qwen/Qwen2-Audio-7B-Instruct",
+  "entrypoint": "examples/recipes/fleurs_asr/recipe.py",
+  "environment": "fleurs_asr@v1",
+  "evaluation_only": false,
+  "hardware": {
+    "hf_jobs_flavor": "a100-large",
+    "hf_jobs_smoke_flavor": "cpu-basic",
+    "slurm_cpus_per_task": 8,
+    "slurm_gpus": 2,
+    "slurm_mem": "64G",
+    "slurm_partition": "gpu",
+    "timeout": "4h"
+  },
+  "image": "ghcr.io/future-agi/alk-trainer:latest",
+  "license": "CC-BY-4.0",
+  "module": "fleurs_asr",
+  "required_secrets": [
+    "FI_API_KEY",
+    "FI_SECRET_KEY",
+    "HF_TOKEN"
+  ],
+  "schema_version": "futureagi.training-recipe.v1",
+  "smoke_args": {
+    "device": "cpu",
+    "max_steps": 1,
+    "model": "HuggingFaceTB/SmolLM2-135M",
+    "num_generations": 2
+  },
+  "smoke_model": "HuggingFaceTB/SmolLM2-135M",
+  "title": "FLEURS Multilingual ASR",
+  "trainer": "grpo"
+}

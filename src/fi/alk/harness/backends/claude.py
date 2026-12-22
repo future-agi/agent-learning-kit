@@ -16,6 +16,7 @@ import dataclasses
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import warnings
@@ -438,8 +439,10 @@ class ClaudeSession:
         stopped_by_hook: list[bool] | None = None,
         calls: _CallCount | None = None,
         rereads: Rereads | None = None,
+        owned_config_dir: str | None = None,
     ) -> None:
         self._options = options
+        self._owned_config_dir = owned_config_dir
         self._calls = calls or _CallCount(0)
         self._rereads = rereads
         self._reported_model = reported_model
@@ -485,18 +488,24 @@ class ClaudeSession:
         await self._client.connect()
 
     async def stop(self) -> None:
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            try:
-                await asyncio.wait_for(
-                    client.disconnect(), timeout=_DISCONNECT_TIMEOUT_SECONDS
-                )
-            except (TimeoutError, asyncio.TimeoutError):
-                logger.warning(
-                    "Claude SDK client disconnect timed out after %.1fs; continuing teardown",
-                    _DISCONNECT_TIMEOUT_SECONDS,
-                )
+        try:
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                try:
+                    await asyncio.wait_for(
+                        client.disconnect(), timeout=_DISCONNECT_TIMEOUT_SECONDS
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    logger.warning(
+                        "Claude SDK client disconnect timed out after %.1fs; continuing teardown",
+                        _DISCONNECT_TIMEOUT_SECONDS,
+                    )
+        finally:
+            if self._owned_config_dir is not None:
+                owned_dir = self._owned_config_dir
+                self._owned_config_dir = None
+                shutil.rmtree(owned_dir, ignore_errors=True)
 
     async def send(self, message: str) -> None:
         if self._client is None:
@@ -912,6 +921,13 @@ class ClaudeBackend:
         reported = spec.model if gateway_wire_model(spec.model) != spec.model else None
         context = spec.conversation
         options = self._options(spec)
+        owned_config_dir: str | None = None
+        if not (
+            options.env.get("CLAUDE_CONFIG_DIR")
+            or os.environ.get("CLAUDE_CONFIG_DIR")
+        ):
+            owned_config_dir = tempfile.mkdtemp(prefix="alk-claude-config-")
+            options.env["CLAUDE_CONFIG_DIR"] = owned_config_dir
         calls = _CallCount(spec.call_budget)
         rereads = guard_rereads(options, call_of=calls.call_of)
         if spec.call_budget > 0:
@@ -931,6 +947,7 @@ class ClaudeBackend:
             stopped_by_hook=stopped_by_hook,
             calls=calls,
             rereads=rereads,
+            owned_config_dir=owned_config_dir,
         )
 
     def _options(self, spec: SessionSpec) -> ClaudeAgentOptions:
@@ -984,7 +1001,7 @@ class ClaudeBackend:
         # A whole skill with its references is one tool result; the default cap refuses it.
         environment.setdefault("MAX_MCP_OUTPUT_TOKENS", "60000")
         environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-        environment.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         environment.setdefault("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
         environment.setdefault("DISABLE_TELEMETRY", "1")
         environment.setdefault("DISABLE_ERROR_REPORTING", "1")

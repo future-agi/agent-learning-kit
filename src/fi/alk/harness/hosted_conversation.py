@@ -12,7 +12,7 @@ import sqlite3
 import tarfile
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -40,7 +40,6 @@ _INITIAL_BACKOFF_SECONDS = 0.25
 _MAX_BACKOFF_SECONDS = 5.0
 _CHECKPOINT_MAX_ATTEMPTS = 4
 _CHECKPOINT_SPOOL_BYTES = 16 * 1024 * 1024
-_CHECKPOINT_STREAM_CHUNK_BYTES = 256 * 1024
 _MAX_CHECKPOINT_ARCHIVE_BYTES = 256 * 1024 * 1024
 _MAX_EVENT_BATCH_SIZE = 100
 logger = logging.getLogger(__name__)
@@ -418,8 +417,10 @@ class ConversationClient:
                 and self._last_checkpoint_response is not None
             ):
                 return dict(self._last_checkpoint_response)
-            stream_upload = spooled is not None and isinstance(
-                self.transport, RequestsTransport
+            stream_upload = (
+                spooled is not None
+                and size > 0
+                and isinstance(self.transport, RequestsTransport)
             )
             if spooled is not None and not stream_upload:
                 spooled.seek(0)
@@ -430,8 +431,6 @@ class ConversationClient:
                 "X-Workspace-Digest": digest,
                 "X-Workspace-Size": str(size),
             }
-            if stream_upload:
-                headers["Content-Length"] = str(size)
             loop = asyncio.get_running_loop()
             deadline = loop.time() + _UNAVAILABLE_BUDGET_SECONDS
             attempt = 0
@@ -441,10 +440,14 @@ class ConversationClient:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise ConversationTransportError(last_error)
-                payload: bytes | Iterator[bytes]
+                payload: bytes | _FixedLengthStream
                 if stream_upload:
                     assert spooled is not None
-                    payload = _iter_spooled(spooled)
+                    # Wrap the seeked SpooledTemporaryFile with explicit __len__ and no fileno()
+                    # so requests computes Content-Length without forcing an in-memory spool onto
+                    # disk and without emitting Transfer-Encoding: chunked (RFC 9112 §6.1).
+                    spooled.seek(0)
+                    payload = _FixedLengthStream(spooled, size)
                 else:
                     assert body_bytes is not None
                     payload = body_bytes
@@ -958,18 +961,27 @@ class _CountingHashWriter:
         return "sha256:" + self._hash.hexdigest()
 
 
-def _iter_spooled(
-    spooled: tempfile.SpooledTemporaryFile[bytes],
-    *,
-    chunk_size: int = _CHECKPOINT_STREAM_CHUNK_BYTES,
-) -> Iterator[bytes]:
-    """Rewind and stream a spooled archive file in bounded chunks."""
-    spooled.seek(0)
-    while True:
-        chunk = spooled.read(chunk_size)
-        if not chunk:
-            break
-        yield chunk
+class _FixedLengthStream:
+    """Seekable fixed-length file wrapper without ``fileno()`` so ``requests.utils.super_len``
+    reads ``__len__`` directly without triggering ``SpooledTemporaryFile.rollover()``."""
+
+    def __init__(
+        self, stream: tempfile.SpooledTemporaryFile[bytes], size: int
+    ) -> None:
+        self._stream = stream
+        self._size = size
+
+    def __len__(self) -> int:
+        return self._size
+
+    def read(self, n: int = -1) -> bytes:
+        return self._stream.read(n)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._stream.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._stream.tell()
 
 
 def _workspace_archive_file(

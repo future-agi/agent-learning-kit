@@ -1274,13 +1274,18 @@ def _review_while_writing(
     """Run the source data review against the saved world while the harness writes scenarios.
 
     Best effort: whatever it does not finish, validation reviews exactly as before."""
-    from .authoring_runtime_validation import validate_once
+    from .authoring_runtime_validation import (
+        RuntimeValidationError,
+        early_readiness_refusal,
+        validate_once,
+    )
     from .contract import holds_no_business_state
     from .source_data_invariants import review_while_writing, world_digest
     from .understand import load as load_contract
     from .world.snapshot import saved as world_saved
 
     failures: dict[str, int] = {}
+    probed_worlds: set[str] = set()
     while not done.is_set():
         if not world_saved(output):
             time.sleep(5)
@@ -1328,14 +1333,31 @@ def _review_while_writing(
                         )
                     )
 
-                asyncio.run(
-                    validate_once(
-                        job.model_copy(update={"scenario_count": 0}),
-                        source,
-                        staging,
-                        review=review,
+                review._probe_readiness = world_key not in probed_worlds  # type: ignore[attr-defined]
+                try:
+                    asyncio.run(
+                        validate_once(
+                            job.model_copy(update={"scenario_count": 0}),
+                            source,
+                            staging,
+                            review=review,
+                        )
                     )
-                )
+                except RuntimeValidationError as exc:
+                    failure = early_readiness_refusal(
+                        exc, job=job, source=source, authoring=staging
+                    )
+                    if failure is not None:
+                        print(
+                            f"early runtime readiness failed ({failure.code}): "
+                            f"{failure.message}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        write_failure_file(failure, output)
+                        return
+                    raise
+                probed_worlds.add(world_key)
         except Exception as exc:  # noqa: BLE001 - validation reviews whatever this did not
             failures[world_key] = failures.get(world_key, 0) + 1
             note = output / "generic-harness" / "source-data-review-early-error.txt"

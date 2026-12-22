@@ -52,9 +52,20 @@ def schemas(server) -> dict[str, dict]:
 
     if isinstance(server, ToolServer):
         server = _sdk_server(server)
-    handler = server["instance"].request_handlers[mcp.ListToolsRequest]
-    listed = asyncio.run(handler(mcp.ListToolsRequest(method="tools/list"))).root.tools
-    return {one.name: one.inputSchema for one in listed}
+    inst = server["instance"]
+    get_handler = getattr(inst, "get_request_handler", None)
+    if get_handler is not None:
+        result = asyncio.run(get_handler("tools/list").handler(None, None))
+        listed = getattr(result, "root", result).tools
+    else:
+        handler = inst.request_handlers[mcp.ListToolsRequest]
+        listed = asyncio.run(
+            handler(mcp.ListToolsRequest(method="tools/list"))
+        ).root.tools
+    return {
+        one.name: getattr(one, "inputSchema", None) or getattr(one, "input_schema")
+        for one in listed
+    }
 
 
 @pytest.fixture()

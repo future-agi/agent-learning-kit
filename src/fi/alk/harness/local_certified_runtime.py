@@ -257,7 +257,7 @@ async def run_frozen_bundle(
     call_runner = None
     try:
         await pool.start()
-        scenarios = load_scenarios(active_bundle)
+        scenarios = load_scenarios(active_bundle, defer_execution=True)
         execution_manifest = job.metadata.get("execution_manifest")
         if isinstance(execution_manifest, list) and execution_manifest:
             scenarios = _scenarios_for_execution_manifest(scenarios, execution_manifest)
@@ -281,7 +281,10 @@ async def run_frozen_bundle(
             require_tool_workflow=job.require_tool_workflow,
             pinned_clock=_composed_from_release(active_bundle),
         )
-        result = await scheduler.run(scenarios)
+        from .world.handler_host import trusted_local_run
+
+        with trusted_local_run():
+            result = await scheduler.run(scenarios)
         summary = {
             "run_id": run_id,
             "aborted": dataclasses.asdict(result.aborted) if result.aborted else None,
