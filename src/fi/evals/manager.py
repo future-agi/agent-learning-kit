@@ -1016,3 +1016,19 @@ class EvalTemplateManager(APIKeyAuth):
             response_handler=_JsonResponseHandler,
         )
         return PlaygroundRunResponse.model_validate(raw)
+
+
+# ---------------------------------------------------------------------------
+# Agent LLM Tier Evaluation Registry
+# ---------------------------------------------------------------------------
+from fi.evals.llm.tiers import AGENT_TIER_EVAL_CLASSES, BaseAgentTierEval  # noqa: E402
+
+
+def list_agent_tier_evals() -> list[str]:
+    """Return sorted names of all registered Agent LLM tier evaluation classes."""
+    return sorted(AGENT_TIER_EVAL_CLASSES)
+
+
+def get_agent_tier_eval(name: str) -> type[BaseAgentTierEval] | None:
+    """Look up a registered Agent LLM tier evaluation class by slug name."""
+    return AGENT_TIER_EVAL_CLASSES.get(name.strip().lower())
