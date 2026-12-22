@@ -250,6 +250,7 @@ class SessionSpec:
     ask: Any = None
     gated: bool = True
     thinking: bool = False
+    effort: str | None = None
     # A ready-made permission callable that replaces the backend's own gate wholesale. One
     # stage (understand, interactive) passes its gate in fully built; backends without a
     # permission callback concept ignore it, which is safe because their gating is structural.

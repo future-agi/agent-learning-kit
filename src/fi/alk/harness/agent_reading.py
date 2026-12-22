@@ -21,6 +21,7 @@ from . import session
 from .agent_type_check import EXIT_REFUSED
 from .backends import READ_LOOP, CallBudgetSpent, StageDone
 from .cli import guidance_text
+from .config import reading_effort_for_model
 from .failure_file import FAILURE_FILE
 from .job import (
     FailureDomain,
@@ -462,6 +463,7 @@ async def _reading(
     # Unattended reading ends as soon as submit_contract saves cleanly, skipping an extra full-
     # context closing turn.
     opened.spec.extra_terminal_save_tools = frozenset({"mcp__contract__submit_contract"})
+    opened.spec.effort = reading_effort_for_model(opened.spec.model)
     reader = opened.spec.workers.get(READER)
     if reader is not None:
         reader.max_turns = READER_CALL_LIMIT
