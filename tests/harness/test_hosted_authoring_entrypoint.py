@@ -1055,3 +1055,60 @@ def test_authoring_normalizes_legacy_gateway_fi_observability_keys_for_span_mask
     (copy,) = sink.get_finished_spans()
     assert copy.resource.attributes["project_name"] == "hosted-harness-prod"
     assert copy.attributes["input.value"] == "a *** b *** c ***"
+
+
+def _early_job():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        scenario_count=2,
+        model_copy=lambda update: SimpleNamespace(**update),
+    )
+
+
+def _setup_stateful_authoring(tmp_path):
+    from fi.alk.harness.contract import AgentContract, DataStore
+
+    output = tmp_path / "authoring"
+    output.mkdir()
+    (output / "manifest.json").write_text("{}", encoding="utf-8")
+    contract = AgentContract(
+        modality="chat",
+        data_store=DataStore(kind="sqlite"),
+    )
+    (output / "contract.json").write_text(
+        contract.model_dump_json(), encoding="utf-8"
+    )
+    return output
+
+
+def test_early_review_workspace_is_traversable_by_the_agent_build_user(
+    tmp_path, monkeypatch
+):
+    """The agent build runs as a different OS user than the one that creates the
+    early review workspace, so that user needs search permission on the workspace
+    root to reach the runtime work directory beneath it, but must not be able to
+    list the root. The root is still removed afterwards."""
+    import stat
+    import threading
+
+    from fi.alk.harness import authoring_entrypoint as entry
+    from fi.alk.harness import authoring_runtime_validation as validation
+
+    output = _setup_stateful_authoring(tmp_path)
+    roots = []
+
+    async def record(job, source, staging, review=None):
+        root = staging.parent
+        assert root.parent == output.parent
+        roots.append((root, stat.S_IMODE(root.stat().st_mode)))
+
+    monkeypatch.setattr(validation, "validate_once", record)
+    entry._review_while_writing(_early_job(), tmp_path, output, threading.Event())
+
+    assert len(roots) == 1
+    root, mode = roots[0]
+    assert mode & stat.S_IXOTH, oct(mode)  # another user can pass through
+    assert not mode & stat.S_IROTH, oct(mode)  # but cannot list the root
+    assert not root.exists()
+    assert not list(tmp_path.glob("early-review-*"))
