@@ -6363,9 +6363,10 @@ def scenario_tools(
         "their own, and the interface and interaction levels come from the kind file you were "
         "given. Declare all eight even where one has a single level, so two suites for one agent "
         "can be compared.\n\n"
-        "`variations` is only for writing targeted variations of existing failing cases (such as "
-        "Epoch variation runs) in a growable suite session. Pass `variations=true` on each `aim_for` "
-        "call in a variation batch to relax grid-cell uniqueness and suite-share bounds on a narrow "
+        "`variations` is for writing targeted variations of existing failing cases (such as "
+        "Epoch variation runs) or concrete imported-evidence cases whose coverage cell is already "
+        "occupied, in a growable suite session. Pass `variations=true` on each `aim_for` "
+        "call in that batch to relax grid-cell uniqueness and suite-share bounds on a narrow "
         "grid while duplicate caller names, duplicate scenario keys, and verbatim duplicate "
         "prompts or openings remain blocked. Leaving it false or omitted restores ordinary gates.",
         schema(
@@ -6373,8 +6374,9 @@ def scenario_tools(
                 "count": int,
                 "variations": {
                     "type": "boolean",
-                    "description": "True only when writing targeted variations of existing failing "
-                    "cases in a growable session. Must be passed on each aim_for call in the batch; "
+                    "description": "True when writing targeted variations of existing failing "
+                    "cases or concrete imported-evidence cases on an occupied cell in a growable "
+                    "session. Must be passed on each aim_for call in the batch; "
                     "false or omitted restores ordinary grid-cell uniqueness and suite-share bounds. "
                     "Duplicate caller names, duplicate scenario keys, and verbatim duplicate prompts "
                     "or openings remain blocked.",

@@ -305,6 +305,8 @@ def open_stage(
                 if entry.mode in ("import", "construct")
             ]
         )
+        from .provision import redact_url_password
+
         environment_note = (
             "\n\n## Already provisioned from the agent's repository\n\n"
             f"Compose project: {provisioned.project}\n"
@@ -312,7 +314,7 @@ def open_stage(
             "Point the agent at these endpoints by changing only these settings:\n"
             + (
                 "\n".join(
-                    f"- {name}={value}"
+                    f"- {name}={redact_url_password(value)}"
                     for name, value in sorted(provisioned.overrides.items())
                 )
                 or (

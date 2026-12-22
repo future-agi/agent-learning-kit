@@ -3877,9 +3877,9 @@ def world_tools(
 
     @tool(
         "add_rule",
-        "Give the agent a hard rule its source did not state, when the operator asks for one. "
-        "The agent under test is told every rule and the judge grades against them, so this "
-        "changes what is being tested. To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
+        "Record a hard rule on the harness contract that its source did not state, when the operator asks for one. "
+        "This updates the contract and grading only; it never changes a hosted agent's prompt, model, voice, or tools "
+        "(refuse requests to change a hosted agent instead of calling add_rule). To reword a rule, add the new one with `replaces` naming the old one by its id or exact words: the two are linked and the cases citing the old one are listed. A rule written on a line of the agent's material (a policy or knowledge file) takes `source_file` and `source_quote`, that line quoted exactly; a reworded rule keeps the old one's line unless you give another. When the person changes a value that file states, change the file's line too. Say why in one line; it is recorded on the contract.",
         {
             "rule": str,
             "why": str,

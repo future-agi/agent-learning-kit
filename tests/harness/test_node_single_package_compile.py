@@ -306,3 +306,35 @@ def test_single_package_node_dot_resolves_package_main_for_dist_probe(
     assert process.build_commands[2] == [*_NODE_WORKSPACE_BIN, ".", "tsc"]
     assert process.build_commands[3][-1] == "dist/index.js"
     assert "tsconfig.json" in process.workspace_required_files
+
+
+def test_single_package_node_dot_falls_back_to_index_js_when_main_missing(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    _write_json(
+        tmp_path / "package.json",
+        {
+            "name": "dot-index-fallback-agent",
+            "version": "1.0.0",
+            "main": "dist/index.js",
+            "scripts": {"build": "tsc", "start": "node ."},
+            "devDependencies": {"typescript": "^5.6.0"},
+        },
+    )
+    _write_json(
+        tmp_path / "tsconfig.json",
+        {"compilerOptions": {"outDir": "dist", "rootDir": "src"}},
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text(
+        "export const ok = true;\n", encoding="utf-8"
+    )
+    (tmp_path / "index.js").write_text("console.log('ready');\n", encoding="utf-8")
+
+    process = _plan(tmp_path, ["node", "."])
+
+    # Node falls back to index.js when package.json main is absent, so `node .`
+    # already resolves and must not be flagged missing or force a tsc build.
+    assert len(process.build_commands) == 2
+    assert process.workspace_required_files == ()

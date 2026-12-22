@@ -519,8 +519,10 @@ async def _build(args: argparse.Namespace) -> int:
             return 1
     if environment is not None:
         print(f"environment: {environment.project} ({', '.join(environment.services)})")
+        from .provision import redact_url_password
+
         for name, value in sorted(environment.overrides.items()):
-            print(f"override:    {name}={value}")
+            print(f"override:    {name}={redact_url_password(value)}")
 
     stage, _ = build_stage(
         contract,
@@ -640,6 +642,29 @@ async def _environment(args: argparse.Namespace) -> int:
 
     destination = Path(args.out)
     try:
+        if args.action == "reseal":
+            from .bundle import BundleError
+            from .bundle_author_v2 import BundleAuthorError, reseal_scenarios
+            from .bundle_v2 import BundleV2Error
+
+            try:
+                digest = reseal_scenarios(destination)
+            except (
+                BundleAuthorError,
+                BundleError,
+                BundleV2Error,
+                ReleaseError,
+            ) as failed:
+                print(f"Environment reseal failed: {failed}", file=sys.stderr)
+                return 1
+            if digest is None:
+                print(
+                    f"No sealed environment bundle found at {destination / 'environment-bundle'}.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"environment resealed: {destination / 'environment-bundle'} ({digest})")
+            return 0
         if args.action == "down":
             if not stop(destination):
                 print(f"No environment recorded at {destination}.", file=sys.stderr)
@@ -706,8 +731,10 @@ async def _environment(args: argparse.Namespace) -> int:
         print(f"last provisioned in: {environment.provision_seconds:.3f}s")
     else:
         print(f"ready in:    {environment.provision_seconds:.3f}s")
+    from .provision import redact_url_password
+
     for name, value in sorted(environment.overrides.items()):
-        print(f"set:         {name}={value}")
+        print(f"set:         {name}={redact_url_password(value)}")
     return 0
 
 
@@ -2459,9 +2486,12 @@ def build_parser() -> argparse.ArgumentParser:
     world.set_defaults(run=_build, interactive=True)
 
     environment = add(
-        "environment", help="start, inspect, or stop the runtime shipped by an agent"
+        "environment",
+        help="start, inspect, reseal, or stop the runtime shipped by an agent",
     )
-    environment.add_argument("action", choices=("up", "status", "reset", "down"))
+    environment.add_argument(
+        "action", choices=("up", "status", "reset", "down", "reseal")
+    )
     environment.add_argument(
         "--path", default="", help="agent repository for up (defaults to the session's recorded source)"
     )

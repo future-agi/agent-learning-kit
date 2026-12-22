@@ -362,3 +362,118 @@ def test_early_readiness_unsupported_chat_ingress_emits_exit_78_and_propagates_c
     assert len(failed_events) == 1
     assert failed_events[0]["payload"]["status"] == 78
     assert failed_events[0]["payload"]["code"] == "unsupported_chat_ingress"
+
+
+def test_review_while_writing_stops_hosted_build_on_unrepairable_readiness_failure(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.failure_file import FAILURE_FILE
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "authoring"
+    output.mkdir()
+    (output / "manifest.json").write_text("{}", encoding="utf-8")
+    (output / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "example",
+                "modality": "chat",
+                "tools": [{"name": "lookup"}],
+                "data_store": {"kind": "postgres"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = job_for(source)
+    probed_flags: list[bool] = []
+
+    async def failing_probe(candidate_job, candidate_source, staging, review=None):
+        probed_flags.append(bool(getattr(review, "_probe_readiness", False)))
+        raise RuntimeValidationError(
+            "runtime",
+            "Target agent returned HTTP 401 Unauthorized",
+            diagnostics=(
+                HarnessDiagnostic.create(
+                    stage=HarnessStage.CONNECTING_AGENT,
+                    component="chat_ingress",
+                    code="cua_endpoint_auth_failed",
+                    message="Target agent returned HTTP 401 Unauthorized",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(validation, "validate_once", failing_probe)
+    monkeypatch.setattr(authoring_entrypoint.time, "sleep", lambda _s: None)
+    done = threading.Event()
+    authoring_entrypoint._review_while_writing(job, source, output, done)
+
+    assert probed_flags == [True]
+    failure_path = output / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "cua_endpoint_auth_failed"
+    assert "401 Unauthorized" in failure["message"]
+    assert (
+        authoring_entrypoint._await_harness(output)
+        == authoring_entrypoint.EXIT_REFUSED
+    )
+
+
+def test_review_while_writing_defers_repairable_failure_to_final_validation(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.failure_file import FAILURE_FILE
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "authoring"
+    output.mkdir()
+    (output / "manifest.json").write_text("{}", encoding="utf-8")
+    (output / "contract.json").write_text(
+        json.dumps(
+            {
+                "agent": "example",
+                "modality": "chat",
+                "tools": [{"name": "lookup"}],
+                "data_store": {"kind": "postgres"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = job_for(source)
+    calls = 0
+
+    async def repairable_failure(candidate_job, candidate_source, staging, review=None):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            done.set()
+        raise RuntimeValidationError(
+            "environment",
+            "world import failed transiently",
+            diagnostics=(
+                HarnessDiagnostic.create(
+                    stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                    component="world_import",
+                    code="world_import_runtime_error",
+                    message="world import failed transiently",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(validation, "validate_once", repairable_failure)
+    monkeypatch.setattr(authoring_entrypoint.time, "sleep", lambda _s: None)
+    done = threading.Event()
+    authoring_entrypoint._review_while_writing(job, source, output, done)
+
+    assert calls >= 1
+    assert not (output / FAILURE_FILE).is_file()
