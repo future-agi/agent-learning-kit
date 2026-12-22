@@ -167,14 +167,38 @@ def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("FI_BASE_URL", raising=False)
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
-    monkeypatch.setenv("FI_API_KEY", "pull-api-key-12345678")
-    monkeypatch.setenv("FI_SECRET_KEY", "pull-secret-key-87654321")
+
+
+def _set_platform_env(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    *,
+    api_key: str = "pull-api-key-12345678",
+    secret_key: str = "pull-secret-key-87654321",
+) -> None:
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", base_url)
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", api_key)
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", secret_key)
+
+
+def _set_fi_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    api_key: str = "pull-api-key-12345678",
+    secret_key: str = "pull-secret-key-87654321",
+) -> None:
+    monkeypatch.setenv("FI_API_KEY", api_key)
+    monkeypatch.setenv("FI_SECRET_KEY", secret_key)
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -648,7 +672,7 @@ def test_pull_remote_verifies_digests_unpacks_safely_and_preserves_verify_lock(
         ),
         downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         dest = tmp_path / "pulled_pkg"
         exit_code = cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest)])
@@ -697,7 +721,7 @@ def test_pull_remote_verifies_digests_unpacks_safely_and_preserves_verify_lock(
         ),
         downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
     ) as hub_server_bare:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server_bare.base_url)
+        _set_platform_env(monkeypatch, hub_server_bare.base_url)
         dest_bare = tmp_path / "pulled_bare"
         assert cli_main(["env", "pull", "acme/parcel-desk", str(dest_bare)]) == EXIT_CERTIFIED
         capsys.readouterr()
@@ -748,7 +772,7 @@ def test_pull_remote_release_pair_downloads_environment_and_public_suite_without
             "/signed/public_suite.tar.gz": (200, built["pub_archive_bytes"], "application/gzip"),
         },
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         dest = tmp_path / "pulled_rp"
         exit_code = cli_main(["env", "pull", "@futureagi/ticket-desk@1.0.0", str(dest)])
@@ -786,7 +810,7 @@ def test_pull_remote_release_pair_downloads_environment_and_public_suite_without
             "/signed/public_suite.tar.gz": (200, built["pub_archive_bytes"], "application/gzip"),
         },
     ) as bad_rp_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", bad_rp_server.base_url)
+        _set_platform_env(monkeypatch, bad_rp_server.base_url)
         bad_dest = tmp_path / "pulled_rp_bad"
         assert cli_main(["env", "pull", "@futureagi/ticket-desk@1.0.0", str(bad_dest)]) == EXIT_REJECTED
         _assert_actionable_error(capsys.readouterr().err)
@@ -813,7 +837,7 @@ def test_pull_remote_yanked_version_resolves_with_warning(
         ),
         downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / "pulled_yanked"
         exit_code = cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest)])
         io_out = capsys.readouterr()
@@ -843,6 +867,7 @@ def test_pull_package_public_api_returns_typed_pull_result(
         ),
         downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
     ) as hub_server:
+        _set_fi_keys(monkeypatch)
         dest = tmp_path / "api_dest"
         result = envkit_hub.pull_package(
             "@acme/parcel-desk@1.0.0",
@@ -908,7 +933,7 @@ def test_pull_never_executes_package_code_and_import_side_effect_leaves_zero_tra
         ),
         downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         dest = tmp_path / "pulled_side_effect"
         assert cli_main(["env", "pull", "@stranger/side-effect-env@1.0.0", str(dest)]) == EXIT_CERTIFIED
@@ -993,7 +1018,7 @@ def test_pull_refuses_archive_sha256_and_package_digest_mismatch_cleanly(
         ),
         downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest_bad_sha = tmp_path / "dest_bad_sha"
         assert cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest_bad_sha)]) != 0
         err = capsys.readouterr().err
@@ -1012,7 +1037,7 @@ def test_pull_refuses_archive_sha256_and_package_digest_mismatch_cleanly(
         ),
         downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest_bad_pkg = tmp_path / "dest_bad_pkg"
         assert cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest_bad_pkg)]) != 0
         err = capsys.readouterr().err
@@ -1031,7 +1056,7 @@ def test_pull_refuses_archive_sha256_and_package_digest_mismatch_cleanly(
         ),
         downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest_sub = tmp_path / "dest_sub"
         assert cli_main(["env", "pull", "@other/parcel-desk@1.0.0", str(dest_sub)]) != 0
         _assert_actionable_error(capsys.readouterr().err)
@@ -1070,7 +1095,7 @@ def test_pull_refuses_hostile_package_archives_even_with_matching_archive_sha256
         ),
         downloads={"/signed/package.tar.gz": (200, hostile_bytes, "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / f"dest_{attack_kind}"
         exit_code = cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest)])
         err = capsys.readouterr().err
@@ -1119,6 +1144,7 @@ def test_pull_refuses_hostile_release_pair_archives(
             "/signed/suite.tar.gz": (200, hostile_bytes, "application/gzip"),
         },
     ) as hub_server:
+        _set_fi_keys(monkeypatch)
         dest = tmp_path / f"rp_hostile_{attack_kind}"
         with pytest.raises(envkit_hub.HubError) as caught:
             envkit_hub.pull_package(
@@ -1132,7 +1158,9 @@ def test_pull_refuses_hostile_release_pair_archives(
 
 def test_pull_refuses_oversized_download_and_unpacked_gzip_bomb(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _set_fi_keys(monkeypatch)
     # 1. Compressed archive larger than max_archive_bytes
     src_pkg = _build_python_package_tree(tmp_path / "src_big")
     packed = pack(src_pkg, tmp_path / "packed_big")
@@ -1187,7 +1215,7 @@ def test_pull_404_distinguishes_flag_off_from_missing_entry(
         pull_status=404,
         pull_body_factory={"detail": "Not found."},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         exit_code = cli_main(["env", "pull", "@acme/parcel-desk", str(tmp_path / "d1")])
         err = capsys.readouterr().err
     assert exit_code == EXIT_REJECTED
@@ -1199,7 +1227,7 @@ def test_pull_404_distinguishes_flag_off_from_missing_entry(
         pull_status=404,
         pull_body_factory={"code": "feature_not_enabled", "message": "ENV_HUB_PRIVATE_PUBLISH is off"},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         exit_code = cli_main(["env", "pull", "@acme/parcel-desk", str(tmp_path / "d2")])
         err = capsys.readouterr().err
     assert exit_code == EXIT_REJECTED
@@ -1211,7 +1239,7 @@ def test_pull_404_distinguishes_flag_off_from_missing_entry(
         pull_status=404,
         pull_body_factory={"code": "not_found", "message": "Environment @acme/missing-env not found."},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         exit_code = cli_main(["env", "pull", "@acme/missing-env", str(tmp_path / "d3")])
         err = capsys.readouterr().err
     assert exit_code == EXIT_REJECTED
@@ -1233,7 +1261,7 @@ def test_pull_409_evaluation_only_refused_cleanly(
             "message": "Test-only environment has no train split to pull.",
         },
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / "eval_only"
         exit_code = cli_main(["env", "pull", "@acme/eval-only@1.0.0", str(dest)])
         err = capsys.readouterr().err
@@ -1268,7 +1296,7 @@ def test_pull_410_quarantined_and_removed_reports_category(
             "message": f"Environment has been {entry_status}.",
         },
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / f"gone_{entry_status}"
         exit_code = cli_main(["env", "pull", "@acme/gone-env@1.0.0", str(dest)])
         err = capsys.readouterr().err
@@ -1295,7 +1323,7 @@ def test_pull_redacts_credentials_and_signed_url_query_from_errors(
             "message": f"failed for {secret_api} and {secret_val}",
         },
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         exit_code = cli_main(["env", "pull", "@acme/parcel-desk", str(tmp_path / "err_out")])
         io_out = capsys.readouterr()
 
@@ -1318,7 +1346,7 @@ def test_pull_redacts_credentials_and_signed_url_query_from_errors(
         ),
         downloads={},
     ) as hub_server_dl:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server_dl.base_url)
+        _set_platform_env(monkeypatch, hub_server_dl.base_url)
         assert cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(tmp_path / "err_dl")]) != 0
         dl_io = capsys.readouterr()
         assert secret_sig not in (dl_io.out + dl_io.err)
@@ -1350,7 +1378,7 @@ def test_pull_refused_under_local_only_and_telemetry_kill_switch(
         monkeypatch.setenv(key, value)
 
     with _FakePullHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / "blocked"
         assert (
             cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest), *extra_argv])
@@ -1374,7 +1402,7 @@ def test_pull_refuses_invalid_ref_missing_credentials_and_nonempty_destination(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with _FakePullHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # 1. Invalid ref (@v1 rejected with semver hint)
         assert cli_main(["env", "pull", "@acme/parcel-desk@v1", str(tmp_path / "d1")]) == EXIT_BAD_INPUT
@@ -1390,13 +1418,19 @@ def test_pull_refuses_invalid_ref_missing_credentials_and_nonempty_destination(
         _assert_actionable_error(capsys.readouterr().err)
         assert (occupied / "existing.txt").read_text(encoding="utf-8") == "keep\n"
 
-        # 3. Missing credentials refused before HTTP
-        monkeypatch.delenv("FI_API_KEY", raising=False)
-        monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+        # 3. Missing credentials refused before HTTP (both HARNESS_PLATFORM_* and FI_* families)
+        monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+        monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
         assert cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(tmp_path / "d2")]) == EXIT_BAD_INPUT
         err_creds = capsys.readouterr().err
-        assert "FI_API_KEY" in err_creds
+        assert "HARNESS_PLATFORM_API_KEY" in err_creds
         _assert_actionable_error(err_creds)
+
+        monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+        assert cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(tmp_path / "d3")]) == EXIT_BAD_INPUT
+        err_fi_creds = capsys.readouterr().err
+        assert "FI_API_KEY" in err_fi_creds
+        _assert_actionable_error(err_fi_creds)
         assert hub_server.requests == []
 
 
@@ -1565,7 +1599,7 @@ def test_execution_trust_interactive_prompt_exact_text_on_test_certify_serve(
         ),
         downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / "pulled_trust"
         assert cli_main(["env", "pull", "@stranger/parcel-desk@1.0.0", str(dest)]) == EXIT_CERTIFIED
         capsys.readouterr()
@@ -1629,7 +1663,7 @@ def test_execution_trust_ci_noninteractive_requires_matching_trust_digest(
         ),
         downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         dest = tmp_path / "pulled_ci"
         assert cli_main(["env", "pull", "@stranger/parcel-desk@1.0.0", str(dest)]) == EXIT_CERTIFIED
         capsys.readouterr()
@@ -1702,7 +1736,7 @@ def test_pull_overwrite_and_out_option_and_registry_trust_gate(
         ),
         downloads={"/signed/package.tar.gz": (200, packed.archive_path.read_bytes(), "application/gzip")},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # --out DIR works, and --overwrite replaces an existing non-empty directory cleanly.
         target_dir = tmp_path / "target_ow"
@@ -1781,6 +1815,7 @@ def test_pull_certified_python_wheel_and_public_benchmark_via_env_and_public_sui
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _set_fi_keys(monkeypatch)
     # 1. Certified python_wheel (`world_runtime: "env_package_world"`, `source: "env_package"`).
     pkg_dir = _build_python_package_tree(tmp_path / "cert_src", name="@acme/parcel-desk")
     cert_out = tmp_path / "cert_out"
@@ -1968,7 +2003,9 @@ def test_pull_certified_python_wheel_and_public_benchmark_via_env_and_public_sui
 
 def test_pull_env_and_public_suite_fails_closed_on_missing_manifests_and_forged_digests(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _set_fi_keys(monkeypatch)
     built = _build_sealed_release_pair_archives(tmp_path / "rp_b4")
     no_manifest_tar = _make_tar_gz_bytes([("dummy.txt", b"hello", "reg", "")])
     no_manifest_sha = _sha256_prefixed(no_manifest_tar)
@@ -2063,6 +2100,7 @@ def test_execution_trust_detects_post_pull_tampering_mv_cp_tar_ci_tty_and_non_le
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    _set_fi_keys(monkeypatch)
     src_pkg = _build_python_package_tree(tmp_path / "src_b1b2", name="@stranger/parcel-desk")
     packed = pack(src_pkg, tmp_path / "packed_b1b2")
     archive_bytes = packed.archive_path.read_bytes()
@@ -2385,7 +2423,9 @@ test = 0
 
 def test_pull_streaming_gzip_bomb_tar_bomb_device_nodes_and_symlink_destinations(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _set_fi_keys(monkeypatch)
     # 1. True high-ratio gzip bomb (~20 MiB zeros compressed to ~20 KiB) aborts under streaming limit.
     bomb_tar = tmp_path / "gzip_bomb.tar.gz"
     raw_zero_tar = io.BytesIO()
@@ -2574,6 +2614,7 @@ def test_pull_registry_locked_tamper_symlinks_atomic_overwrite_install_dir_and_m
 
     # 4. Hub pull with --install-dir updates installed.json atomically and list_pulled_packages works (M4),
     #    plus User-Agent & X-Workspace-Id sent on Hub POST only and never on signed GET (m3).
+    _set_fi_keys(monkeypatch)
     monkeypatch.setenv("HARNESS_PLATFORM_WORKSPACE_ID", "ws-pull-99")
     hub_install_root = tmp_path / "hub_installed"
     with _FakePullHubServer(
@@ -2628,11 +2669,13 @@ def test_pull_registry_locked_tamper_symlinks_atomic_overwrite_install_dir_and_m
     assert len(recorded) == 16
 
     # 6. m2: structured publisher_not_found 404 is not misclassified as "not enabled".
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
     with _FakePullHubServer(
         pull_status=404,
         pull_body_factory={"code": "publisher_not_found", "detail": "Not found."},
     ) as server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", server.base_url)
+        _set_platform_env(monkeypatch, server.base_url)
         exit_code = cli_main(["env", "pull", "@other/env@1.0.0", str(tmp_path / "p404")])
         err = capsys.readouterr().err
     assert exit_code == EXIT_REJECTED
@@ -3222,7 +3265,7 @@ def test_pull_trust_ledger_written_before_commit_fails_closed_on_unwritable_ledg
             ),
             downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
         ) as pkg_server:
-            monkeypatch.setenv("HARNESS_PLATFORM_URL", pkg_server.base_url)
+            _set_platform_env(monkeypatch, pkg_server.base_url)
 
             for label, state_home in unwritable_cases:
                 monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
@@ -3284,7 +3327,7 @@ def test_pull_trust_ledger_written_before_commit_fails_closed_on_unwritable_ledg
                 "/signed/public_suite.tar.gz": (200, built_rp["pub_archive_bytes"], "application/gzip"),
             },
         ) as rp_server:
-            monkeypatch.setenv("HARNESS_PLATFORM_URL", rp_server.base_url)
+            _set_platform_env(monkeypatch, rp_server.base_url)
 
             for label, state_home in unwritable_cases:
                 monkeypatch.delenv(envkit_hub.TRUST_LEDGER_ENV_VAR, raising=False)
@@ -3496,7 +3539,7 @@ def test_pull_overwrite_records_new_package_digests_not_overwritten_directory(
             "/signed/public_suite.tar.gz": (200, built_rp["pub_archive_bytes"], "application/gzip"),
         },
     ) as rp_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", rp_server.base_url)
+        _set_platform_env(monkeypatch, rp_server.base_url)
         rp_result = envkit_hub.pull_package(
             "@futureagi/ticket-desk@1.0.0",
             rp_dest,
@@ -3515,6 +3558,143 @@ def test_pull_overwrite_records_new_package_digests_not_overwritten_directory(
         envkit_hub.verify_execution_trust(rp_dest, trust=rp_result.package_digest)
         == rp_result.package_digest
     )
+
+
+def test_pull_resolves_platform_credentials_atomically_without_cross_family_or_hosted_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    src_pkg = _build_python_package_tree(tmp_path / "src_creds")
+    packed = pack(src_pkg, tmp_path / "packed_creds")
+    archive_bytes = packed.archive_path.read_bytes()
+
+    with _FakePullHubServer(
+        pull_body_factory=_package_pull_response_factory(
+            handle="acme",
+            name="parcel-desk",
+            version="1.0.0",
+            package_digest=packed.package_digest,
+            archive_sha256=packed.archive_sha256,
+        ),
+        downloads={"/signed/package.tar.gz": (200, archive_bytes, "application/gzip")},
+    ) as hub_server:
+        # 1. HARNESS_PLATFORM_URL with only FI_* keys is refused with zero HTTP requests.
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        monkeypatch.setenv("FI_API_KEY", "prod-fi-api-key-12345678")
+        monkeypatch.setenv("FI_SECRET_KEY", "prod-fi-secret-key-87654321")
+        monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+        monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+
+        with pytest.raises(envkit_hub.HubError) as exc_mix:
+            envkit_hub.pull_package("@acme/parcel-desk@1.0.0", tmp_path / "dest_mix")
+        assert exc_mix.value.code == "missing_credentials"
+        assert exc_mix.value.exit_code == EXIT_BAD_INPUT
+        assert "HARNESS_PLATFORM_API_KEY" in exc_mix.value.what
+        assert hub_server.requests == []
+
+        # 2. Hosted process (ALK_HOSTED_EXECUTION=1) with only FI_* keys is refused with zero HTTP requests.
+        monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+        monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+        monkeypatch.setenv("FI_BASE_URL", hub_server.base_url)
+
+        with pytest.raises(envkit_hub.HubError) as exc_hosted:
+            envkit_hub.pull_package("@acme/parcel-desk@1.0.0", tmp_path / "dest_hosted")
+        assert exc_hosted.value.code == "missing_credentials"
+        assert exc_hosted.value.exit_code == EXIT_BAD_INPUT
+        assert "HARNESS_PLATFORM_API_KEY" in exc_hosted.value.what
+        assert hub_server.requests == []
+
+        # 3. Sandbox process (ALK_RUNTIME_CONFIGURATION_NAMES present) never falls back to FI_*.
+        monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+        monkeypatch.setenv("ALK_RUNTIME_CONFIGURATION_NAMES", "")
+
+        with pytest.raises(envkit_hub.HubError) as exc_sandbox:
+            envkit_hub.pull_package("@acme/parcel-desk@1.0.0", tmp_path / "dest_sandbox")
+        assert exc_sandbox.value.code == "missing_credentials"
+        assert exc_sandbox.value.exit_code == EXIT_BAD_INPUT
+        assert hub_server.requests == []
+
+        # 4. HARNESS_PLATFORM_* keys without HARNESS_PLATFORM_URL never leak to FI_BASE_URL or prod.
+        monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+        monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "plat-key-12345678")
+        monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "plat-secret-87654321")
+
+        with pytest.raises(envkit_hub.HubError) as exc_no_url:
+            envkit_hub.pull_package("@acme/parcel-desk@1.0.0", tmp_path / "dest_no_url")
+        assert exc_no_url.value.code == "missing_credentials"
+        assert exc_no_url.value.exit_code == EXIT_BAD_INPUT
+        assert "HARNESS_PLATFORM_URL" in exc_no_url.value.what
+        assert hub_server.requests == []
+
+        # 5. ALK_REPOSITORY_ENV_NAMES excluding FI_* keys is refused with zero HTTP requests and restores os.environ.
+        monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+        monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+        monkeypatch.setenv("ALK_REPOSITORY_ENV_NAMES", "FI_API_KEY,FI_SECRET_KEY")
+
+        with pytest.raises(envkit_hub.HubError) as exc_repo_env:
+            envkit_hub.pull_package("@acme/parcel-desk@1.0.0", tmp_path / "dest_repo_env")
+        assert exc_repo_env.value.code == "missing_credentials"
+        assert os.environ.get("FI_API_KEY") == "prod-fi-api-key-12345678"
+        assert os.environ.get("FI_SECRET_KEY") == "prod-fi-secret-key-87654321"
+        assert hub_server.requests == []
+
+        # 6. Invalid explicit base_url is refused with invalid_base_url and zero HTTP requests.
+        monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
+        with pytest.raises(envkit_hub.HubError) as exc_bad_url:
+            envkit_hub.pull_package(
+                "@acme/parcel-desk@1.0.0",
+                tmp_path / "dest_bad_url",
+                base_url="ftp://not-http.example",
+            )
+        assert exc_bad_url.value.code == "invalid_base_url"
+        assert exc_bad_url.value.exit_code == EXIT_BAD_INPUT
+        assert hub_server.requests == []
+
+        # 7. FI_BASE_URL + FI_API_KEY + FI_SECRET_KEY works when no HARNESS_PLATFORM_* var is set.
+        dest_fi = tmp_path / "dest_fi"
+        exit_code = cli_main(["env", "pull", "@acme/parcel-desk@1.0.0", str(dest_fi)])
+        io_out = capsys.readouterr()
+        assert exit_code == EXIT_CERTIFIED, f"stderr={io_out.err}"
+        assert hub_server.requests[0]["headers"]["x-api-key"] == "prod-fi-api-key-12345678"
+        assert hub_server.requests[0]["headers"]["x-secret-key"] == "prod-fi-secret-key-87654321"
+
+        # 8. Full HARNESS_PLATFORM_* triple sends HARNESS_PLATFORM_* keys even when FI_* is also set.
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "plat-key-12345678")
+        monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "plat-secret-87654321")
+        request_count_before = len(hub_server.requests)
+        dest_plat = tmp_path / "dest_plat"
+        result_plat = envkit_hub.pull_package("@acme/parcel-desk@1.0.0", dest_plat)
+        assert result_plat.status == "pulled"
+        post_req = hub_server.requests[request_count_before]
+        assert post_req["headers"]["x-api-key"] == "plat-key-12345678"
+        assert post_req["headers"]["x-secret-key"] == "plat-secret-87654321"
+
+        # 9. Explicit isolated environ dict ignores ambient ALK_HOSTED_EXECUTION / HARNESS_PLATFORM_* and restores os.environ.
+        monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", "http://ambient-should-not-win.invalid")
+        monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+        dest_isolated = tmp_path / "dest_isolated"
+        request_count_iso = len(hub_server.requests)
+        result_iso = envkit_hub.pull_package(
+            "@acme/parcel-desk@1.0.0",
+            dest_isolated,
+            environ={
+                "FI_BASE_URL": hub_server.base_url,
+                "FI_API_KEY": "isolated-fi-key-12345678",
+                "FI_SECRET_KEY": "isolated-fi-sec-87654321",
+                "ALK_ENV_TRUST_LEDGER": str(tmp_path / "trust_ledger.json"),
+            },
+        )
+        assert result_iso.status == "pulled"
+        iso_req = hub_server.requests[request_count_iso]
+        assert iso_req["headers"]["x-api-key"] == "isolated-fi-key-12345678"
+        assert iso_req["headers"]["x-secret-key"] == "isolated-fi-sec-87654321"
+        assert os.environ.get("ALK_HOSTED_EXECUTION") == "1"
+        assert os.environ.get("HARNESS_PLATFORM_URL") == "http://ambient-should-not-win.invalid"
+        assert "HARNESS_PLATFORM_API_KEY" not in os.environ
+
 
 
 
