@@ -1330,7 +1330,7 @@ def deal_brief(deal: str, share: Counter[tuple[str, ...]], axes: Sequence[str]) 
             *(
                 "  - "
                 + (
-                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell))
+                    ", ".join(f"{axis}={level}" for axis, level in zip(axes, cell, strict=False))
                     or "any cell"
                 )
                 + f" x{n}"
@@ -3770,7 +3770,7 @@ def _surface_scenario_problems(
                     problems.append(
                         "surface_browser_unavailable: desktop-only contract has no browser "
                         "or declared site, so scenario cannot instruct the agent to use "
-                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, or pcmanfm instead."
+                        f"{', '.join(browser_mentions)}. Use xterm, mousepad, pcmanfm, or inkscape instead."
                     )
         if unseeded := _unseeded_surface_files(scenario, catalogue=catalogue):
             problems.append(
@@ -5286,22 +5286,26 @@ def scenario_tools(
         if problems:
             return _err("Not added:\n  - " + "\n  - ".join(problems))
         sub_goal, cleared = without_delivery_overlay(sub_goal)
-        catalogue.sub_goals = [
-            one for one in catalogue.sub_goals if one.name != sub_goal.name
-        ]
-        catalogue.sub_goals.append(sub_goal)
-        save_catalogue(catalogue, destination)
-        if sub_goal.covers_rules:
-            clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
-            if destination != world_root:
-                clear_covered_untestable_rules(destination, sub_goal.covers_rules)
-        # Bring scenarios already on disk that name this sub-goal into step with it.
-        restated = refresh_check(destination, sub_goal)
+        # Serialize catalogue and check-file writes with scenario admission so a
+        # concurrent submit_scenario cannot overwrite checks/<name>.py with a stale check.
+        async with admitting:
+            catalogue.sub_goals = [
+                one for one in catalogue.sub_goals if one.name != sub_goal.name
+            ]
+            catalogue.sub_goals.append(sub_goal)
+            save_catalogue(catalogue, destination)
+            if sub_goal.covers_rules:
+                clear_covered_untestable_rules(world_root, sub_goal.covers_rules)
+                if destination != world_root:
+                    clear_covered_untestable_rules(destination, sub_goal.covers_rules)
+            # Bring scenarios already on disk that name this sub-goal into step with it.
+            restated = refresh_check(destination, sub_goal)
+            catalogue_snapshot = Catalogue(sub_goals=list(catalogue.sub_goals))
         # A rewritten check can break scenarios proved against the old one.
         broken = await run_blocking_with_progress(
             _no_longer_hold,
             destination,
-            catalogue,
+            catalogue_snapshot,
             restated,
             world_root,
             max_duration_seconds=suite_budget_seconds(len(restated)),
@@ -5875,12 +5879,12 @@ def scenario_tools(
         if taken[cell] < dealt["cells"].get(cell, 0):
             return ""
         free = [
-            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one))
+            ", ".join(f"{axis}={level}" for axis, level in zip(dealt["axes"], one, strict=False))
             for one, n in sorted(dealt["cells"].items())
             if taken[one] < n
         ]
         return (
-            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell))} is not a cell of deal "
+            f"{', '.join(f'{axis}={level}' for axis, level in zip(dealt['axes'], cell, strict=False))} is not a cell of deal "
             f"{deal} with room left. Place it on one that is: "
             + ("; ".join(free) or "none is left")
         )
@@ -7231,7 +7235,8 @@ def scenario_tools(
             if as_loaded.get(one.scenario_key) != one.model_dump(mode="json")
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
-        path = write_scenarios(kept, destination, catalogue)
+        async with admitting:
+            path = write_scenarios(kept, destination, catalogue)
         noted.extend(scenarios_left_as_saved(kept, destination).values())
         # Reported, never removed: a save can come partway through a build, and the catalogue is
         # shared with the other tools of the session, so a later scenario may still name these.
@@ -8780,7 +8785,11 @@ def surface_world_context(contract: AgentContract | None, world_root: Path) -> s
             "DESKTOP SANDBOX APPS (ONLY these applications are installed in this desktop "
             "sandbox — never instruct the agent to open any other app):"
         ]
-        for app in installed_apps(has_browser_site=has_browser_site):
+        desktop_app_name = str(getattr(surface, "app", "") or "")
+        for app in installed_apps(
+            has_browser_site=has_browser_site,
+            app=desktop_app_name or "inkscape",
+        ):
             app_lines.append(f"  - {app.label} (`{app.binary}`): {app.how}")
         app_lines.append(
             "  NOT INSTALLED: Firefox, Google Chrome, office suites, email clients, IDEs. "

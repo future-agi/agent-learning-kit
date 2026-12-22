@@ -139,3 +139,145 @@ CMD ["python", "main.py"]
     _write_dockerfile(bad, 'FROM python:3.12\nCMD ["unterminated\n')
     with pytest.raises(BundleAuthorError, match="dockerfile_command_invalid"):
         _dockerfile_run(bad)
+
+
+def _harness_job(job_id: str) -> object:
+    from fi.alk.harness.job import HarnessJob
+
+    return HarnessJob.model_validate(
+        {
+            "job_id": job_id,
+            "run_id": job_id,
+            "execution": "hosted",
+            "source": {"kind": "archive", "archive_artifact_id": "fixture"},
+            "agent": {"connector": "http"},
+            "scenario_count": 1,
+            "runtime": {
+                "isolation": "dedicated_vm",
+                "cpu_units": 2,
+                "memory_mb": 4096,
+                "parallelism": 1,
+            },
+        }
+    )
+
+
+def test_dockerfile_runtime_env_drops_container_paths_and_interpolations(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _dockerfile_runtime_env,
+        resolve_environment_plan,
+    )
+
+    (tmp_path / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    _write_dockerfile(
+        tmp_path,
+        """
+FROM python:3.12-slim
+ENV PATH="/app/.venv/bin:${PATH}"
+ENV PYTHONPATH="/app/src:${PYTHONPATH}"
+ENV VIRTUAL_ENV="/app/.venv"
+ENV UV_PROJECT_ENVIRONMENT="/usr/local/"
+ENV CACHE_DIR="${HOME}/.cache/app"
+ENV APP_CONFIG=$HOME/config
+ENV TEMPLATE_INJECT="{{WORLD_DATABASE_PASSWORD}}"
+ENV APP_MODE=production
+ENV TOKENIZERS_PARALLELISM=false
+CMD ["python", "agent.py"]
+""",
+    )
+    spec = _parse_dockerfile_spec(tmp_path)
+    filtered = _dockerfile_runtime_env(spec.env)
+    assert filtered == {
+        "APP_MODE": "production",
+        "TOKENIZERS_PARALLELISM": "false",
+    }
+
+    job = _harness_job("df-env-test")
+    plan = resolve_environment_plan(
+        tmp_path,
+        job,
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "native",
+            "language": "python",
+            "command": ["python", "agent.py"],
+        },
+    )
+    proc = plan.processes[-1]
+    assert "PATH" not in proc.environment
+    assert "PYTHONPATH" not in proc.environment
+    assert "VIRTUAL_ENV" not in proc.environment
+    assert "UV_PROJECT_ENVIRONMENT" not in proc.environment
+    assert "CACHE_DIR" not in proc.environment
+    assert "APP_CONFIG" not in proc.environment
+    assert "TEMPLATE_INJECT" not in proc.environment
+    assert proc.environment["APP_MODE"] == "production"
+    assert proc.environment["TOKENIZERS_PARALLELISM"] == "false"
+
+
+def test_compose_self_referential_path_and_pythonpath_allowed_while_alias_rejected(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
+
+    (tmp_path / "server.py").write_text("print('ok')\n", encoding="utf-8")
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  dialogue:\n"
+        "    build: .\n"
+        "    command: [python, server.py]\n"
+        "    environment:\n"
+        '      PATH: "/app/.venv/bin:${PATH}"\n'
+        '      PYTHONPATH: "/app:${PYTHONPATH:-}"\n'
+        "      APP_MODE: production\n",
+        encoding="utf-8",
+    )
+    job = _harness_job("compose-path-test")
+    plan = resolve_environment_plan(
+        tmp_path,
+        job,
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={
+            "execution": "compose",
+            "compose_file": "compose.yaml",
+            "service": "dialogue",
+            "language": "python",
+            "command": ["python", "server.py"],
+        },
+    )
+    proc = plan.processes[-1]
+    assert "PATH" not in proc.environment
+    assert "PYTHONPATH" not in proc.environment
+    assert proc.environment["APP_MODE"] == "production"
+
+    # Non-self-referential interpolation on PATH must still be rejected.
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  dialogue:\n"
+        "    build: .\n"
+        "    command: [python, server.py]\n"
+        "    environment:\n"
+        '      PATH: "/app/bin:${SECRET_KEY}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        BundleAuthorError, match="compose_interpolation_unsupported: dialogue.PATH"
+    ):
+        resolve_environment_plan(
+            tmp_path,
+            job,
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "dialogue",
+                "language": "python",
+                "command": ["python", "server.py"],
+            },
+        )

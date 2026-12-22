@@ -366,7 +366,10 @@ def main(argv: list[str] | None = None) -> int:
     # the host chose; `hosted` returned above and keeps the image's namespace.
     if not os.environ.get("ALK_HANDLER_ISOLATION", "").strip():
         os.environ["ALK_HANDLER_ISOLATION"] = "process"
-    return asyncio.run(_design(args))
+    from ..world.handler_host import trusted_local_run
+
+    with trusted_local_run():
+        return asyncio.run(_design(args))
 
 
 if __name__ == "__main__":

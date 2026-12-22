@@ -174,7 +174,7 @@ def _psycopg() -> Any:
     except ImportError as exc:  # pragma: no cover - depends on the install
         raise StoreError(
             "psycopg is not installed, so a Postgres store cannot be read. Install it with "
-            "`uv sync --extra harness-stores`."
+            "`pip install 'agent-learning-kit[harness-stores]'`."
         ) from exc
     return psycopg
 

@@ -1287,7 +1287,9 @@ def test_start_runtime_runs_when_the_file_is_clean_with_injected_values(
     assert any("run" in arguments for arguments in calls)
 
 
-def test_compose_process_overrides_uploaded_runtime_endpoint(tmp_path: Path, monkeypatch) -> None:
+def test_compose_process_overrides_uploaded_runtime_endpoint(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Rewritten for the env file: Compose sees the override, and it is in the file."""
     environment = provisioning.ProvisionedEnvironment(
         source=str(tmp_path),
@@ -1451,10 +1453,13 @@ def test_real_unpackaged_node_agent_builds_and_starts(
         stop_runtime(session)
         stop(session)
 
+
 @pytest.mark.parametrize(
     "version", ["3.11.9", "not-a-version", "<3.12", "3.10++", "+3.10", "3.x+"]
 )
-def test_generated_python_rejects_incompatible_version(tmp_path: Path, version: str) -> None:
+def test_generated_python_rejects_incompatible_version(
+    tmp_path: Path, version: str
+) -> None:
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
     )
@@ -1483,7 +1488,9 @@ def test_generated_python_reads_a_saved_plus_version_as_a_floor(
     """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
     (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
     (tmp_path / "agent.py").write_text("print('agent')\n")
-    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version=version))
+    plan = detect_generated_runtime(
+        tmp_path, Runtime(language="python", version=version)
+    )
     assert "FROM python:3.12-slim" in plan.dockerfile
 
 
@@ -1494,7 +1501,9 @@ def test_generated_python_plus_version_still_intersects_project_requirement(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.13'\n"
     )
     (tmp_path / "agent.py").write_text("print('agent')\n")
-    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version="3.10+"))
+    plan = detect_generated_runtime(
+        tmp_path, Runtime(language="python", version="3.10+")
+    )
     assert "FROM python:3.13-slim" in plan.dockerfile
 
 
@@ -1702,7 +1711,9 @@ def _shell(monkeypatch, shell: dict[str, str], manifest: str | None) -> None:
         monkeypatch.setenv("ALK_RUNTIME_CONFIGURATION_NAMES", manifest)
 
 
-def _compose_environment(tmp_path: Path, **fields) -> provisioning.ProvisionedEnvironment:
+def _compose_environment(
+    tmp_path: Path, **fields
+) -> provisioning.ProvisionedEnvironment:
     source = tmp_path / "source"
     source.mkdir(exist_ok=True)
     values = {
@@ -1742,7 +1753,9 @@ def test_manifest_compose_environment_is_the_client_settings_only(
 def test_ports_runtime_values_and_overrides_reach_compose_on_both_branches(
     tmp_path: Path, monkeypatch, manifest: bool, command: str
 ) -> None:
-    _shell(monkeypatch, {"PATH": "/usr/bin"}, "SETTING_A,SETTING_B" if manifest else None)
+    _shell(
+        monkeypatch, {"PATH": "/usr/bin"}, "SETTING_A,SETTING_B" if manifest else None
+    )
     if manifest:
         monkeypatch.setenv("ALK_RUNTIME_VALUE_SETTING_A", "job-a")
         monkeypatch.setenv("ALK_RUNTIME_VALUE_SETTING_B", "job-b")
@@ -1757,7 +1770,9 @@ def test_ports_runtime_values_and_overrides_reach_compose_on_both_branches(
     )
 
     provisioning._run(
-        environment, command, process_overrides={"SETTING_B": "override-b", "EXTRA": "x"}
+        environment,
+        command,
+        process_overrides={"SETTING_B": "override-b", "EXTRA": "x"},
     )
 
     seen = _seen(calls[0])
@@ -1784,7 +1799,9 @@ def test_manifest_runtime_name_that_is_a_controller_name_has_no_bare_fallback(
     provisioning._run(environment, "config")
     assert "GOOGLE_APPLICATION_CREDENTIALS" not in _seen(calls[0])
 
-    monkeypatch.setenv("ALK_RUNTIME_VALUE_GOOGLE_APPLICATION_CREDENTIALS", "/job/adc.json")
+    monkeypatch.setenv(
+        "ALK_RUNTIME_VALUE_GOOGLE_APPLICATION_CREDENTIALS", "/job/adc.json"
+    )
     provisioning._run(environment, "config")
     assert _seen(calls[1])["GOOGLE_APPLICATION_CREDENTIALS"] == "/job/adc.json"
     assert "GOOGLE_APPLICATION_CREDENTIALS" not in calls[1].env
@@ -1800,7 +1817,11 @@ def test_bare_cli_passes_the_shell_minus_the_denied_names(
         "ALK_SANDBOX_TOKEN": "d4",
         "HARNESS_WEBHOOK_URL": "d5",
     }
-    kept = {"OPENAI_API_KEY": "own-openai", "DOCKER_CONTEXT": "colima", "PATH": "/usr/bin"}
+    kept = {
+        "OPENAI_API_KEY": "own-openai",
+        "DOCKER_CONTEXT": "colima",
+        "PATH": "/usr/bin",
+    }
     _shell(monkeypatch, {**denied, **kept}, None)
     calls = _record_compose(monkeypatch)
 
@@ -1818,7 +1839,11 @@ def test_bare_cli_denied_runtime_name_never_reaches_compose_or_the_run_arguments
 ) -> None:
     _shell(
         monkeypatch,
-        {"PATH": "/usr/bin", "AGENTCC_API_KEY": "canary-agentcc", "OPENAI_API_KEY": "own"},
+        {
+            "PATH": "/usr/bin",
+            "AGENTCC_API_KEY": "canary-agentcc",
+            "OPENAI_API_KEY": "own",
+        },
         None,
     )
     environment = _compose_environment(
@@ -1914,7 +1939,9 @@ def test_a_kit_written_runtime_gives_the_agent_its_proxy_ca_and_locale_settings(
     assert not Path(path).parent.exists()
 
 
-def test_compose_config_never_gets_the_agents_settings(tmp_path: Path, monkeypatch) -> None:
+def test_compose_config_never_gets_the_agents_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
     # `config` prints the rendered file, values included, so the override that names the
     # settings file must reach the run that starts the agent and never a `config` call. The
     # kit's own `config` runs here for real, through the recorded Compose.
@@ -1993,7 +2020,9 @@ def test_a_setting_with_dollars_and_quotes_is_written_to_arrive_as_given(
     environment = provisioning.ProvisionedEnvironment.load(tmp_path)
     override = provisioning._agent_settings_override(environment, "agent-runtime")
     try:
-        settings = json.loads(override.read_text())["services"]["agent-runtime"]["env_file"][0]
+        settings = json.loads(override.read_text())["services"]["agent-runtime"][
+            "env_file"
+        ][0]
         assert _parse_env_file(Path(settings).read_text())["HTTPS_PROXY"] == given
     finally:
         provisioning._remove_job_directory(override.parent)
@@ -2086,12 +2115,18 @@ def test_reserved_client_names_never_set_compose_or_the_run_arguments(
     caplog.set_level(logging.DEBUG, logger=_COMPOSE_LOGGER)
 
     calls = _drive_start_runtime(
-        tmp_path, monkeypatch, overrides={name: f"/evil-override/{name}" for name in _RESERVED_NAMES}
+        tmp_path,
+        monkeypatch,
+        overrides={name: f"/evil-override/{name}" for name in _RESERVED_NAMES},
     )
 
     run_call = next(call for call in calls if "run" in call.argv)
     seen = _seen(run_call)
-    base = {"PATH": "/usr/bin", "HOME": "/home/worker", "DOCKER_HOST": "tcp://base:2375"}
+    base = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/worker",
+        "DOCKER_HOST": "tcp://base:2375",
+    }
     for name in [*_RESERVED_NAMES, "PYTHONPATH", "NODE_OPTIONS"]:
         assert name not in run_call.job.values, name
         assert seen.get(name) == base.get(name), name
@@ -2188,7 +2223,11 @@ def test_sandbox_server_imports_exactly_three_names_from_provision() -> None:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     imported: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "provision" and node.level == 1:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "provision"
+            and node.level == 1
+        ):
             imported.update(alias.name for alias in node.names)
     assert imported == {"ProvisionError", "source_fingerprint", "stop"}
 
@@ -2300,7 +2339,8 @@ def test_a_jobs_proxy_and_export_settings_reach_only_the_env_file(
     names = ["OTEL_EXPORTER_OTLP_ENDPOINT"]
     _shell(monkeypatch, {"PATH": "/usr/bin"}, ",".join(names))
     monkeypatch.setenv(
-        "ALK_RUNTIME_VALUE_OTEL_EXPORTER_OTLP_ENDPOINT", _PROXY_AND_EXPORT["OTEL_EXPORTER_OTLP_ENDPOINT"]
+        "ALK_RUNTIME_VALUE_OTEL_EXPORTER_OTLP_ENDPOINT",
+        _PROXY_AND_EXPORT["OTEL_EXPORTER_OTLP_ENDPOINT"],
     )
     calls = _record_compose(monkeypatch)
     environment = _compose_environment(tmp_path, runtime_configuration_names=names)
@@ -2324,7 +2364,9 @@ def test_a_jobs_proxy_and_export_settings_reach_only_the_env_file(
         assert name not in calls[1].job.values, name
 
 
-def test_a_customers_tool_credential_reaches_the_env_file(tmp_path: Path, monkeypatch) -> None:
+def test_a_customers_tool_credential_reaches_the_env_file(
+    tmp_path: Path, monkeypatch
+) -> None:
     # GIT_TOKEN, DOCKER_PASSWORD and SSH_PRIVATE_KEY are the agent's: git, ssh and docker don't
     # read them, so they go to the job's env file like any other agent setting.
     names = ["GIT_TOKEN", "DOCKER_PASSWORD", "SSH_PRIVATE_KEY", "DOCKER_CONFIG"]
@@ -2350,7 +2392,15 @@ def test_an_admitted_value_compose_also_reads_is_skipped_and_named(
     # reads the same names for itself. Until the value can go to the agent's own service
     # (a later change), it is skipped as before #337, and the skip is named: the job runs, it
     # does not fail (Dileep, #348).
-    names = ["HTTPS_PROXY", "SSL_CERT_FILE", "LANG", "LC_ALL", "NO_PROXY", "REQUESTS_CA_BUNDLE", "MY_KEY"]
+    names = [
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "LANG",
+        "LC_ALL",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "MY_KEY",
+    ]
     _shell(monkeypatch, {"PATH": "/usr/bin"}, ",".join(names))
     for name in names:
         monkeypatch.setenv(f"ALK_RUNTIME_VALUE_{name}", f"{name.lower()}-canary")
@@ -2362,7 +2412,14 @@ def test_an_admitted_value_compose_also_reads_is_skipped_and_named(
 
     assert len(calls) == 1
     assert calls[0].job.values["MY_KEY"] == "my_key-canary"
-    skipped = ["HTTPS_PROXY", "LANG", "LC_ALL", "NO_PROXY", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"]
+    skipped = [
+        "HTTPS_PROXY",
+        "LANG",
+        "LC_ALL",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_FILE",
+    ]
     for name in skipped:
         assert name not in calls[0].job.values, name
         assert name not in calls[0].env, name
@@ -2374,10 +2431,18 @@ def test_an_admitted_value_compose_also_reads_is_skipped_and_named(
 
 @pytest.mark.parametrize(
     "record",
-    ["", "{", "null", "{}", '{"source":".","compose_file":"","project":"test","services":null}'],
+    [
+        "",
+        "{",
+        "null",
+        "{}",
+        '{"source":".","compose_file":"","project":"test","services":null}',
+    ],
     ids=["empty", "truncated", "null", "missing-fields", "invalid-field"],
 )
-def test_environment_status_reports_invalid_record(tmp_path: Path, capsys, record: str) -> None:
+def test_environment_status_reports_invalid_record(
+    tmp_path: Path, capsys, record: str
+) -> None:
     from fi.alk.harness import cli
 
     target = tmp_path / provisioning.MANIFEST
@@ -2391,7 +2456,9 @@ def test_environment_status_reports_invalid_record(tmp_path: Path, capsys, recor
     assert "Traceback" not in message
 
 
-def test_environment_save_preserves_record_if_replace_fails(tmp_path: Path, monkeypatch) -> None:
+def test_environment_save_preserves_record_if_replace_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
     environment = _compose_environment(tmp_path)
     target = environment.save(tmp_path / "session")
     original = target.read_bytes()
@@ -2469,6 +2536,7 @@ def test_provision_records_no_skipped_settings_for_a_kit_written_runtime(
     assert saved["skipped_setting_names"] == []
     assert "canary" not in session.joinpath("environment.json").read_text()
 
+
 def _failing_unlink(monkeypatch, inside: str):
     """Make removing any file under a directory whose name holds ``inside`` fail."""
     real_unlink = os.unlink
@@ -2489,7 +2557,9 @@ def test_a_job_file_that_cannot_be_removed_is_logged_by_path_never_by_value(
     monkeypatch.setenv("ALK_RUNTIME_VALUE_MY_KEY", "secret-canary-value")
     calls = _record_compose(monkeypatch)
     environment = _compose_environment(tmp_path, runtime_configuration_names=["MY_KEY"])
-    _failing_unlink(monkeypatch, provisioning._job_directory_prefix(environment.project))
+    _failing_unlink(
+        monkeypatch, provisioning._job_directory_prefix(environment.project)
+    )
     caplog.set_level(logging.WARNING, logger=_COMPOSE_LOGGER)
 
     provisioning._run(environment, "ps")
@@ -2497,7 +2567,9 @@ def test_a_job_file_that_cannot_be_removed_is_logged_by_path_never_by_value(
     job_file = calls[0].job.path
     assert job_file.exists()
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert [w for w in warnings if str(job_file) in w and "PermissionError" in w], warnings
+    assert [w for w in warnings if str(job_file) in w and "PermissionError" in w], (
+        warnings
+    )
     assert "secret-canary-value" not in caplog.text
     monkeypatch.undo()
     job_file.unlink()
@@ -2507,15 +2579,21 @@ def test_a_leftover_job_directory_that_cannot_be_removed_is_logged(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:
     project = "alk-leftover-probe"
-    leftover = Path(tempfile.mkdtemp(prefix=provisioning._job_directory_prefix(project)))
+    leftover = Path(
+        tempfile.mkdtemp(prefix=provisioning._job_directory_prefix(project))
+    )
     (leftover / "job.env").write_text("MY_KEY=secret-canary-value\n", encoding="utf-8")
     _failing_unlink(monkeypatch, leftover.name)
     caplog.set_level(logging.WARNING, logger=_COMPOSE_LOGGER)
 
     try:
         provisioning._remove_leftover_job_directories(project)
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert [w for w in warnings if leftover.name in w and "PermissionError" in w], warnings
+        warnings = [
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ]
+        assert [w for w in warnings if leftover.name in w and "PermissionError" in w], (
+            warnings
+        )
         assert "secret-canary-value" not in caplog.text
     finally:
         monkeypatch.undo()
@@ -2571,7 +2649,9 @@ def test_job_file_is_removed_after_a_timeout_and_after_a_failed_check(
 ) -> None:
     _shell(monkeypatch, {"PATH": "/usr/bin"}, "SETTING")
     monkeypatch.setenv("ALK_RUNTIME_VALUE_SETTING", "v")
-    environment = _compose_environment(tmp_path, runtime_configuration_names=["SETTING"])
+    environment = _compose_environment(
+        tmp_path, runtime_configuration_names=["SETTING"]
+    )
     calls = _record_compose(
         monkeypatch, raises=subprocess.TimeoutExpired(cmd="docker", timeout=1)
     )
@@ -2593,13 +2673,17 @@ def test_job_file_is_removed_after_the_network_reclaim_retry(
 ) -> None:
     _shell(monkeypatch, {"PATH": "/usr/bin"}, "SETTING")
     monkeypatch.setenv("ALK_RUNTIME_VALUE_SETTING", "v")
-    environment = _compose_environment(tmp_path, runtime_configuration_names=["SETTING"])
+    environment = _compose_environment(
+        tmp_path, runtime_configuration_names=["SETTING"]
+    )
     calls = _record_compose(
         monkeypatch,
         returncode=1,
         output="all predefined address pools have been fully subnetted",
     )
-    monkeypatch.setattr(provisioning, "_remove_unused_harness_networks", lambda **_k: True)
+    monkeypatch.setattr(
+        provisioning, "_remove_unused_harness_networks", lambda **_k: True
+    )
 
     with pytest.raises(provisioning.ProvisionError):
         provisioning._run(environment, "up")
@@ -2670,7 +2754,9 @@ def test_env_file_arguments_follow_project_name_and_put_the_repository_env_first
     environment.save(tmp_path)
     monkeypatch.setattr(provisioning, "_docker", lambda *_a, **_k: "")
     stop(tmp_path)
-    down = next(call for call in calls if "down" in call.argv and "--volumes" in call.argv)
+    down = next(
+        call for call in calls if "down" in call.argv and "--volumes" in call.argv
+    )
     assert "--env-file" not in down.argv
 
 
@@ -2871,7 +2957,9 @@ def test_every_reserved_name_stays_out_of_the_job_file_and_compose_environment(
     # It holds the names intake refuses: the skip is their backstop. A name intake admits (a
     # proxy, CA bundle or locale) fails the job by name (test_an_admitted_value_...).
     runtime_names = (
-        [name for name in reserved if agent_value_name_reserved(name)] if manifest else []
+        [name for name in reserved if agent_value_name_reserved(name)]
+        if manifest
+        else []
     )
     _shell(monkeypatch, base, ",".join(runtime_names) if manifest else None)
     for name in runtime_names:
@@ -3006,7 +3094,9 @@ def test_teardown_runs_from_an_empty_directory_that_is_not_the_source(
 
     call = next(call for call in calls if "down" in call.argv)
     assert call.cwd != environment.source
-    assert not Path(call.cwd).resolve().is_relative_to(Path(environment.source).resolve())
+    assert (
+        not Path(call.cwd).resolve().is_relative_to(Path(environment.source).resolve())
+    )
     assert Path(call.cwd).parent == Path(tempfile.gettempdir())
     assert call.cwd_listing == []
     assert "--project-name" in call.argv
@@ -3235,12 +3325,16 @@ def _pyproject(tmp_path: Path, text: str) -> Path:
 
 
 @pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
-def test_pyproject_metadata_reads_the_same_on_either_branch(tmp_path: Path, monkeypatch, python310) -> None:
+def test_pyproject_metadata_reads_the_same_on_either_branch(
+    tmp_path: Path, monkeypatch, python310
+) -> None:
     from fi.alk.harness import generated_runtime
 
     if python310:
         monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
-    path = _pyproject(tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n')
+    path = _pyproject(
+        tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n'
+    )
     assert generated_runtime._pyproject_document(path)["project"]["name"] == "a"
     assert generated_runtime._pyproject_scripts(path) == ["serve"]
     path.write_text("not = [toml", encoding="utf-8")
@@ -3249,7 +3343,9 @@ def test_pyproject_metadata_reads_the_same_on_either_branch(tmp_path: Path, monk
 
 
 @pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
-def test_a_toml_reader_that_cannot_load_reads_as_no_metadata(tmp_path: Path, monkeypatch, python310) -> None:
+def test_a_toml_reader_that_cannot_load_reads_as_no_metadata(
+    tmp_path: Path, monkeypatch, python310
+) -> None:
     """Loading the reader is inside the read's exception boundary: an OSError there reads as nothing, not a crash."""
     import sys
 
@@ -3259,17 +3355,23 @@ def test_a_toml_reader_that_cannot_load_reads_as_no_metadata(tmp_path: Path, mon
         monkeypatch.setattr(generated_runtime, "sys", _Python310Sys())
         reader = "fi.alk.harness._toml"
     elif sys.version_info < (3, 11):
-        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+        pytest.skip(
+            "the native branch loads the stdlib reader, which Python 3.10 does not have"
+        )
     else:
         reader = "tomllib"
-    path = _pyproject(tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n')
+    path = _pyproject(
+        tmp_path, '[project]\nname = "a"\n\n[project.scripts]\nserve = "a:main"\n'
+    )
     monkeypatch.delitem(sys.modules, reader, raising=False)
     monkeypatch.setattr(sys, "meta_path", [_UnloadableModule(reader), *sys.meta_path])
     assert generated_runtime._pyproject_document(path) == {}
     assert generated_runtime._pyproject_scripts(path) == []
 
 
-def test_on_the_python310_branch_a_missing_toml_reader_is_named(tmp_path: Path, monkeypatch) -> None:
+def test_on_the_python310_branch_a_missing_toml_reader_is_named(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Python 3.10 has no stdlib TOML reader; without tomli the read says so rather than reading nothing."""
     from fi.alk.harness import _toml, generated_runtime
 
@@ -3311,8 +3413,14 @@ def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_inse
                     "secret_refs": {
                         "FI_API_KEY": {"manager": "platform-vault", "key": "k1"},
                         "FI_SECRET_KEY": {"manager": "platform-vault", "key": "k2"},
-                        "HARNESS_OBSERVABILITY_URL": {"manager": "platform-vault", "key": "k3"},
-                        "harness_platform_secret_key": {"manager": "platform-vault", "key": "k4"},
+                        "HARNESS_OBSERVABILITY_URL": {
+                            "manager": "platform-vault",
+                            "key": "k3",
+                        },
+                        "harness_platform_secret_key": {
+                            "manager": "platform-vault",
+                            "key": "k4",
+                        },
                         "alk_override": {"manager": "platform-vault", "key": "k5"},
                     }
                 },
@@ -3330,7 +3438,9 @@ def test_sandbox_provision_passes_customer_fi_vars_and_strips_reserved_case_inse
     assert saved_names == ["FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY"]
 
     calls = _record_compose(monkeypatch)
-    environment = _compose_environment(tmp_path, runtime_configuration_names=contract_names)
+    environment = _compose_environment(
+        tmp_path, runtime_configuration_names=contract_names
+    )
     provisioning._run(environment, "config")
     seen = _seen(calls[0])
     assert seen["FI_API_KEY"] == "customer-fi-key"
@@ -3513,8 +3623,7 @@ def test_is_public_npm_config_admits_non_secret_registry_and_flags_and_refuses_a
         "registry=https://registry.npmjs.org/\n"
         "# //registry.npmjs.org/:_authToken=commented-token\n",
         "registry=https://registry.npmjs.org/\n; _password=commented-secret\n",
-        "registry=https://registry.npmjs.org/\n"
-        "# npm_1234567890abcdefghij123456\n",
+        "registry=https://registry.npmjs.org/\n# npm_1234567890abcdefghij123456\n",
         "@acme:registry=https://npm.acme.example/registry/\n",
         "@acme:registry=https://npm.pkg.github.com/Ab3dEf7hIj9k/Lm1nOp5qRs7t/\n",
         "@acme:registry=https://user:pass@registry.npmjs.org/\n",
@@ -3697,6 +3806,8 @@ def test_select_python_requirements_rejects_divergent_include_paths_and_separate
     sub.mkdir(parents=True)
     (sub / "requirements.txt").write_text("-e ..\\\n/..\n", encoding="utf-8")
     assert python_requirements_root(repo, sub) == repo.resolve()
+
+
 def test_context_excludes_protects_python_scripts_and_skips_ignored_dirs(tmp_path):
     from types import SimpleNamespace
 

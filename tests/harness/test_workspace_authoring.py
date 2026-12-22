@@ -85,7 +85,7 @@ def test_binding_does_not_defer_ordinary_scenario(tmp_path):
     assert not proof.deferred
 
 
-def test_real_child_http_sees_setup_ready_and_reset(tmp_path):
+def test_real_child_http_sees_setup_ready_and_reset(tmp_path, hosted_namespace):
     root = tmp_path / "private"
     w = world(root)
     baseline = w.checkpoint()

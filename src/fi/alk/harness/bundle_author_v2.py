@@ -1589,6 +1589,7 @@ SURFACE_RUNTIME_ENV_PLACEHOLDERS: frozenset[str] = frozenset(
     }
 )
 _SURFACE_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?])([^}]*))?\}")
+_SELF_REFERENTIAL_RUNTIME_PATH_VARS: frozenset[str] = frozenset({"PATH", "PYTHONPATH"})
 
 
 def _only_surface_env_placeholders(value: str) -> bool:
@@ -1602,6 +1603,22 @@ def _only_surface_env_placeholders(value: str) -> bool:
         return False
     remainder = _SURFACE_ENV_REF.sub("", value)
     return "${" not in remainder
+
+
+def _is_self_referential_runtime_path(name: str, value: str) -> bool:
+    """Whether ``value`` only interpolates ``name`` itself for ``PATH``/``PYTHONPATH``."""
+    if (
+        name not in _SELF_REFERENTIAL_RUNTIME_PATH_VARS
+        or "${" not in value
+        or "{{" in value
+    ):
+        return False
+    matches = list(_SURFACE_ENV_REF.finditer(value))
+    if not matches:
+        return False
+    if any(match.group(1) != name for match in matches):
+        return False
+    return "${" not in _SURFACE_ENV_REF.sub("", value)
 
 
 def _declared_runtime_environment(source: Path) -> dict[str, str]:
@@ -1868,9 +1885,7 @@ def _unsupported_non_python_language(
         requirements_files and any(str(req).strip() for req in requirements_files)
     )
     has_python_entry = bool(
-        entry
-        and entry.endswith(".py")
-        and ((run_folder or root) / entry).is_file()
+        entry and entry.endswith(".py") and ((run_folder or root) / entry).is_file()
     )
     if has_python_manifest or has_requirements_files or has_python_entry:
         return None
@@ -1878,9 +1893,7 @@ def _unsupported_non_python_language(
     dockerfile = root / "Dockerfile"
     if "Dockerfile" not in excluded_names:
         text = _read_regular_dockerfile(dockerfile, root=root) or ""
-        from_images = re.findall(
-            r"(?mi)^FROM\s+(?:--platform=\S+\s+)?([^\s]+)", text
-        )
+        from_images = re.findall(r"(?mi)^FROM\s+(?:--platform=\S+\s+)?([^\s]+)", text)
         normalized_repos: list[tuple[str, str]] = []
         for raw_img in from_images:
             no_digest = raw_img.split("@", 1)[0]
@@ -1908,8 +1921,7 @@ def _unsupported_non_python_language(
             return canonical
     try:
         if any(
-            p.is_file() and p.name not in excluded_names
-            for p in root.glob("*.csproj")
+            p.is_file() and p.name not in excluded_names for p in root.glob("*.csproj")
         ):
             return "C#"
     except OSError:
@@ -2060,7 +2072,15 @@ def _plan_python(
         and not (root / "uv.lock").is_file()
     ):
         commands = [
-            ["uv", "--no-config", "venv", "--allow-existing", "--python", python, ".venv"],
+            [
+                "uv",
+                "--no-config",
+                "venv",
+                "--allow-existing",
+                "--python",
+                python,
+                ".venv",
+            ],
             [
                 "uvx",
                 "--no-config",
@@ -3793,6 +3813,12 @@ def _plan_source_process(
     )
 
 
+_UV_SYNC_LOCKED_PATTERNS: tuple[str, ...] = (
+    "needs to be updated",
+    "Unable to find lockfile",
+)
+
+
 def _uv_sync_retry_command(
     first: list[str],
     patterns: tuple[str, ...],
@@ -3924,7 +3950,7 @@ def _uv_sync_build_command(
         )
     return _uv_sync_retry_command(
         [*base, "--locked"],
-        ("needs to be updated",),
+        _UV_SYNC_LOCKED_PATTERNS,
         [f"exec {shlex.join(base)}"],
         inline_first=True,
     )
@@ -3934,33 +3960,22 @@ _UNBOUNDED_DOCKERFILE_MAX_BYTES = 1024 * 1024
 
 
 def _read_regular_dockerfile(dockerfile: Path, *, root: Path) -> str | None:
-    """Read a Dockerfile only when it is a bounded regular non-symlink inside ``root``."""
+    """Read a Dockerfile inside ``root``, following in-root symlinks and failing closed on escapes or oversized files."""
+    if not dockerfile.exists() and not dockerfile.is_symlink():
+        return None
+    root_resolved = root.resolve()
     try:
-        if dockerfile.is_symlink() or not dockerfile.is_file():
-            return None
-        if not dockerfile.resolve().is_relative_to(root.resolve()):
-            return None
-        return _bounded_dockerfile(dockerfile, _UNBOUNDED_DOCKERFILE_MAX_BYTES)
-    except (DockerfileUnread, OSError):
+        resolved = dockerfile.resolve()
+    except OSError as exc:
+        raise BundleAuthorError(f"dockerfile_unread: {dockerfile}: {exc}") from exc
+    if not resolved.is_relative_to(root_resolved):
+        raise BundleAuthorError(f"dockerfile_escape: {dockerfile}")
+    if not resolved.is_file():
         return None
-
-
-def _resolve_service_dockerfile(
-    service_root: Path, dockerfile_rel: str, *, source_root: Path
-) -> Path | None:
-    """Resolve an explicit Compose ``build.dockerfile`` relative to ``service_root``."""
-    cleaned = dockerfile_rel.strip()
-    if not cleaned:
-        return None
-    candidate = service_root / cleaned
-    if candidate.is_symlink():
-        raise BundleAuthorError(f"dockerfile_symlink_unsupported: {cleaned}")
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(source_root.resolve()):
-        raise BundleAuthorError(f"dockerfile_escape: {cleaned}")
-    if not candidate.is_file():
-        raise BundleAuthorError(f"dockerfile_not_found: {cleaned}")
-    return candidate
+    try:
+        return _bounded_dockerfile(resolved, _UNBOUNDED_DOCKERFILE_MAX_BYTES)
+    except DockerfileUnread as exc:
+        raise BundleAuthorError(str(exc)) from exc
 
 
 def _docker_python(root: Path) -> str:
@@ -4108,6 +4123,47 @@ def _parse_dockerfile_command_arg(
     return False, ["sh", "-c", raw], raw
 
 
+# Container-managed / host-owned runtime variables from a Dockerfile ENV must not
+# be imported into a non-Docker Bundle V2 process: they either reference container
+# paths (e.g. /app/.venv/bin) that clobber the sandbox's real PATH/venv/PYTHONPATH
+# or contain Docker build-time interpolations like ${PATH}.
+_DOCKERFILE_IGNORED_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "VIRTUAL_ENV",
+        "UV_PROJECT_ENVIRONMENT",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "PWD",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+    }
+)
+
+
+_DOCKERFILE_ENV_VAR_REF = re.compile(r"(?<!\\)\$(?:\{|[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _dockerfile_runtime_env(raw_env: Mapping[str, str]) -> dict[str, str]:
+    """Filter Dockerfile ENV entries down to safe, static process defaults for Bundle V2."""
+    return {
+        key: value
+        for key, value in raw_env.items()
+        if key not in _DOCKERFILE_IGNORED_ENV_NAMES
+        and not _DOCKERFILE_ENV_VAR_REF.search(value)
+        and "{{" not in value
+    }
+
+
 def _parse_dockerfile_env(rest: str, target: dict[str, str]) -> None:
     rest = rest.strip()
     if not rest:
@@ -4134,9 +4190,7 @@ def _parse_dockerfile_env(rest: str, target: dict[str, str]) -> None:
             target[parts[0]] = val
 
 
-def _resolve_dockerfile_workdir(
-    root: Path, current: Path, raw_dir: str
-) -> Path | None:
+def _resolve_dockerfile_workdir(root: Path, current: Path, raw_dir: str) -> Path | None:
     cleaned = raw_dir.strip()
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
         cleaned = cleaned[1:-1].strip()
@@ -4167,7 +4221,7 @@ def _parse_dockerfile_spec(
     # With ``largest`` (the save's reading), a Dockerfile that is a link to a file, larger than
     # that many bytes or unreadable raises DockerfileUnread: the CMD it may name is not known.
     project = project or root
-    dockerfile = dockerfile_path or (root / "Dockerfile")
+    dockerfile = dockerfile_path if dockerfile_path is not None else root / "Dockerfile"
     if largest is not None:
         text = _bounded_dockerfile(dockerfile, largest)
     else:
@@ -4499,8 +4553,7 @@ def _langgraph_entrypoint(root: Path) -> str | None:
                 (
                     val
                     for val in graphs.values()
-                    if isinstance(val, str)
-                    and val.strip().removeprefix("./") == chosen
+                    if isinstance(val, str) and val.strip().removeprefix("./") == chosen
                 ),
                 None,
             )
@@ -4739,11 +4792,129 @@ def _extract_asgi_adapter_target(
     return target, cleaned_args
 
 
+_LIVEKIT_PRIMARY_SYMBOLS: frozenset[str] = frozenset({"AgentServer", "WorkerOptions"})
+_LIVEKIT_FALLBACK_SYMBOLS: frozenset[str] = frozenset({"AgentSession"})
+_LIVEKIT_SKIP_NAMES: frozenset[str] = frozenset({"conftest.py", "setup.py"})
+_LIVEKIT_SKIP_DIRS: frozenset[str] = frozenset({"test", "tests"})
+
+
+def _livekit_file_tier(path: Path) -> int:
+    """Rank a LiveKit Python entrypoint: 3=CLI runner, 2=AgentServer/WorkerOptions, 1=AgentSession, 0=none."""
+    import ast
+
+    from .python_source import parsed, read_module
+
+    text = read_module(path)
+    if not text or "livekit" not in text:
+        return 0
+    tree = parsed(text)
+    if tree is None:
+        return 0
+    imports_livekit = False
+    imported_run_app_names: set[str] = set()
+    has_cli_runner = False
+    has_server_or_worker = False
+    has_session = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(
+                alias.name == "livekit" or alias.name.startswith("livekit.")
+                for alias in node.names
+            ):
+                imports_livekit = True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and (
+                node.module == "livekit" or node.module.startswith("livekit.")
+            ):
+                imports_livekit = True
+                for alias in node.names:
+                    if alias.name == "run_app":
+                        imported_run_app_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Name):
+            if node.id in _LIVEKIT_PRIMARY_SYMBOLS:
+                has_server_or_worker = True
+            elif node.id in _LIVEKIT_FALLBACK_SYMBOLS:
+                has_session = True
+        elif isinstance(node, ast.Call):
+            callee = node.func
+            if (
+                isinstance(callee, ast.Attribute)
+                and callee.attr == "run_app"
+                and (
+                    (isinstance(callee.value, ast.Name) and callee.value.id == "cli")
+                    or (
+                        isinstance(callee.value, ast.Attribute)
+                        and callee.value.attr == "cli"
+                    )
+                )
+            ):
+                has_cli_runner = True
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _LIVEKIT_PRIMARY_SYMBOLS:
+                has_server_or_worker = True
+            elif node.attr in _LIVEKIT_FALLBACK_SYMBOLS:
+                has_session = True
+    if not imports_livekit:
+        return 0
+    if not has_cli_runner and imported_run_app_names:
+        has_cli_runner = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in imported_run_app_names
+            for node in ast.walk(tree)
+        )
+    if has_cli_runner:
+        return 3
+    if has_server_or_worker:
+        return 2
+    if has_session:
+        return 1
+    return 0
+
+
+def _livekit_entrypoint_candidates(root: Path, base: Path) -> list[Path]:
+    """Find LiveKit Python worker entrypoints under ``base`` when ``agent.py`` is absent."""
+    resolved_root = root.resolve()
+    by_tier: dict[int, list[Path]] = {3: [], 2: [], 1: []}
+    for path in sorted(base.glob("**/*.py")):
+        rel = path.relative_to(base)
+        if any(
+            part in _IGNORED_ARTIFACT_PARTS
+            or part.startswith(".")
+            or part.lower() in _LIVEKIT_SKIP_DIRS
+            for part in rel.parts[:-1]
+        ):
+            continue
+        if (
+            path.name in _LIVEKIT_SKIP_NAMES
+            or path.name.startswith("test_")
+            or path.name.endswith("_test.py")
+        ):
+            continue
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_relative_to(resolved_root) or not path.is_file():
+            continue
+        tier = _livekit_file_tier(path)
+        if tier in by_tier:
+            by_tier[tier].append(path)
+    for tier in (3, 2, 1):
+        if by_tier[tier]:
+            return by_tier[tier]
+    return []
+
+
 def _discovered_python_component(
-    root: Path, search: Path | None = None
+    root: Path, search: Path | None = None, *, livekit: bool = False
 ) -> tuple[Path, str]:
     """The project holding the one ``agent.py`` under ``search`` (default ``root``) and the
-    entry. Under a folder named for the agent, the entry is relative to that folder."""
+    entry. Under a folder named for the agent, the entry is relative to that folder.
+
+    For LiveKit workers without ``agent.py``, falls back to Python files carrying LiveKit
+    worker entrypoint signals (e.g. ``cli.run_app``, ``AgentServer``, ``WorkerOptions``).
+    """
     base = search or root
     candidates = sorted(
         path
@@ -4753,6 +4924,10 @@ def _discovered_python_component(
             for part in path.relative_to(base).parts[:-1]
         )
     )
+    livekit_fallback = False
+    if not candidates and livekit:
+        candidates = _livekit_entrypoint_candidates(root, base)
+        livekit_fallback = bool(candidates)
     if len(candidates) != 1:
         policy = active_input_policy()
         chosen = policy.entrypoint_choice() if policy is not None else None
@@ -4772,6 +4947,14 @@ def _discovered_python_component(
         )
         if len(matched) == 1:
             candidates = matched
+        elif livekit_fallback and not chosen and len(candidates) > 1:
+            main_candidates = [path for path in candidates if path.name == "main.py"]
+            if len(main_candidates) == 1:
+                candidates = main_candidates
+            else:
+                raise BundleAuthorError(
+                    "component_ambiguous: expected exactly one agent.py"
+                )
         else:
             raise BundleAuthorError(
                 "component_ambiguous: expected exactly one agent.py"
@@ -4845,7 +5028,11 @@ def _python_server_run_folder(
         modules = [
             target[1]
             for item in arguments
-            if (target := re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item))
+            if (
+                target := re.fullmatch(
+                    r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item
+                )
+            )
         ]
     for name in modules:
         if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name):
@@ -5046,7 +5233,11 @@ def _callable_graph_route(
         or str(interface.get("entrypoint") or "").strip()
     ):
         return None
-    if runtime.get("execution") == "compose" or runtime.get("compose_file") or runtime.get("service"):
+    if (
+        runtime.get("execution") == "compose"
+        or runtime.get("compose_file")
+        or runtime.get("service")
+    ):
         return None
     lookup = (
         source_root / runtime["source_subfolder"]
@@ -5485,7 +5676,11 @@ def in_process_door_bindings(
     between them are left out (`tools_sharing_a_callable`)."""
     # Sharing is read across every in-process tool, whichever modes are asked for: the door binds them all.
     shared = tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))
-    return [item for item in in_process_callables(tool_entrypoints, language, modes) if item["name"] not in shared]
+    return [
+        item
+        for item in in_process_callables(tool_entrypoints, language, modes)
+        if item["name"] not in shared
+    ]
 
 
 DOOR_UNREACHED_SHARED = "it names the same callable as another tool, so the world's door cannot tell their calls apart"
@@ -6139,14 +6334,21 @@ def door_unreached_tools(
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
     shared = dict.fromkeys(
-        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
+        sorted(
+            tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))
+        ),
+        DOOR_UNREACHED_SHARED,
     )
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
             scripts = _modules_started_as_scripts(process.run_command, bound)
             return {
                 **shared,
-                **{item["name"]: DOOR_UNREACHED_SCRIPT for item in bound if item["module"] in scripts},
+                **{
+                    item["name"]: DOOR_UNREACHED_SCRIPT
+                    for item in bound
+                    if item["module"] in scripts
+                },
             }
     return shared
 
@@ -6387,7 +6589,9 @@ def unstartable_stdio_servers(
     )
 
 
-def _stood_in_tool(tool: Mapping[str, Any], binding: Mapping[str, str]) -> dict[str, Any]:
+def _stood_in_tool(
+    tool: Mapping[str, Any], binding: Mapping[str, str]
+) -> dict[str, Any]:
     """What the stand-in is told of a tool a function of the agent's own serves: where the function is, the name
     the world knows the tool by, and the description and arguments the contract declares for it."""
     from .source_discovery import _json_type
@@ -6401,8 +6605,12 @@ def _stood_in_tool(tool: Mapping[str, Any], binding: Mapping[str, str]) -> dict[
         "description": str(tool.get("description") or ""),
         "parameters": {
             "type": "object",
-            "properties": {one: _json_type(str(types.get(one, ""))) for one in arguments},
-            "required": [one for one in tool.get("arg_required") or [] if one in arguments],
+            "properties": {
+                one: _json_type(str(types.get(one, ""))) for one in arguments
+            },
+            "required": [
+                one for one in tool.get("arg_required") or [] if one in arguments
+            ],
         },
     }
 
@@ -6430,7 +6638,8 @@ def with_stdio_mcp(
         (
             process
             for process in plan.processes
-            if isinstance(process, SourceProcess) and process.name == plan.control_service
+            if isinstance(process, SourceProcess)
+            and process.name == plan.control_service
         ),
         None,
     )
@@ -6453,16 +6662,22 @@ def with_stdio_mcp(
     # its own process (door-bound) has no handler world-mcp can run: its handler calls the agent's code, which
     # never runs in a world process.
     world_tools = (
-        _world_served_tools(authoring) - {item["name"] for item in bound} if "world-db" in names else set()
+        _world_served_tools(authoring) - {item["name"] for item in bound}
+        if "world-db" in names
+        else set()
     )
     declared = {
-        str(tool.get("name")): tool for tool in contract.get("tools") or [] if isinstance(tool, Mapping)
+        str(tool.get("name")): tool
+        for tool in contract.get("tools") or []
+        if isinstance(tool, Mapping)
     }
     # A module-level function of the agent's (`import`), and only behind the door: a call of it that nothing
     # records is not served.
     functions = {
         item["name"]: _stood_in_tool(declared.get(item["name"], {}), item)
-        for item in in_process_door_bindings(contract.get("tool_entrypoints"), language, modes=("import",))
+        for item in in_process_door_bindings(
+            contract.get("tool_entrypoints"), language, modes=("import",)
+        )
         if beside_door
     }
     swapped_servers: dict[str, dict[str, str]] = {}
@@ -6471,10 +6686,18 @@ def with_stdio_mcp(
         swapped_servers[server_name] = {
             shown: tool for shown, tool in mapped.items() if tool in world_tools
         }
-        here = {shown: functions[tool] for shown, tool in mapped.items() if tool in functions}
+        here = {
+            shown: functions[tool]
+            for shown, tool in mapped.items()
+            if tool in functions
+        }
         if here:
             served_locally[server_name] = here
-        if unserved := sorted(set(mapped.values()) - set(swapped_servers[server_name].values()) - set(functions)):
+        if unserved := sorted(
+            set(mapped.values())
+            - set(swapped_servers[server_name].values())
+            - set(functions)
+        ):
             # The server is swapped all the same, so the agent starts; these tools are just not offered to it.
             logger.warning(
                 "stdio MCP server %s can't start in the sandbox and nothing serves these tools of it: %s",
@@ -6483,7 +6706,9 @@ def with_stdio_mcp(
             )
     # A passthrough server (the agent declares no tools, so world-mcp forwards the world's) stays one only when
     # the world serves tools at all.
-    swapped_passthrough = (stdio.passthrough & set(unstartable)) if world_tools else frozenset()
+    swapped_passthrough = (
+        (stdio.passthrough & set(unstartable)) if world_tools else frozenset()
+    )
     filtered_plan = replace(
         stdio,
         servers=swapped_servers,
@@ -6495,13 +6720,20 @@ def with_stdio_mcp(
     processes: list[ManagedProcess | SourceProcess] = []
     for process in plan.processes:
         if isinstance(process, SourceProcess) and process.name == plan.control_service:
-            environment = {**process.environment, STDIO_PLAN_ENV: filtered_plan.as_environment()}
+            environment = {
+                **process.environment,
+                STDIO_PLAN_ENV: filtered_plan.as_environment(),
+            }
             depends = list(process.depends_on)
             if needs_world:
-                environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
+                environment[WORLD_MCP_URL_ENV] = (
+                    f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
+                )
                 if WORLD_MCP not in depends:
                     depends.append(WORLD_MCP)
-            process = process.model_copy(update={"environment": environment, "depends_on": depends})
+            process = process.model_copy(
+                update={"environment": environment, "depends_on": depends}
+            )
         processes.append(process)
     capabilities = dict(plan.capabilities)
     readiness = list(plan.readiness)
@@ -6518,7 +6750,11 @@ def with_stdio_mcp(
                 environment={
                     "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
                     "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
-                    **({"ALK_WORLD_DOOR_URL": "{{ALK_WORLD_DOOR_URL}}"} if beside_door else {}),
+                    **(
+                        {"ALK_WORLD_DOOR_URL": "{{ALK_WORLD_DOOR_URL}}"}
+                        if beside_door
+                        else {}
+                    ),
                 },
                 started_check=StartedCheck(port=True, timeout_seconds=180),
                 user=ProcessUser.SVC_TOOLS,
@@ -7628,18 +7864,14 @@ def resolve_environment_plan(
         for service_name in source_services:
             service = services[service_name]
             build = service.get("build", ".")
-            if isinstance(build, dict):
-                context = str(build.get("context") or ".")
-                dockerfile_rel = str(build.get("dockerfile") or "").strip()
-            else:
-                context = str(build)
-                dockerfile_rel = ""
+            context = (
+                str(build.get("context") or ".")
+                if isinstance(build, dict)
+                else str(build)
+            )
             service_root = (compose.parent / context).resolve()
             if not service_root.is_relative_to(root):
                 raise BundleAuthorError(f"build_context_escape: {service_name}")
-            service_dockerfile = _resolve_service_dockerfile(
-                service_root, dockerfile_rel, source_root=root
-            )
             environment = _compose_environment(service)
             depends = (
                 list((service.get("depends_on") or {}).keys())
@@ -7695,11 +7927,49 @@ def resolve_environment_plan(
             if declared_runtime:
                 port = int(interface_port) if interface_port else port
             service_language = runtime_model.language if declared_runtime else ""
-            service_df = _parse_dockerfile_spec(
-                service_root,
-                dockerfile_path=service_dockerfile,
-                source_root=root,
+            dockerfile_rel = (
+                str(build.get("dockerfile") or "").strip()
+                if isinstance(build, dict)
+                else ""
             )
+            dockerfile_path: Path | None = None
+            if dockerfile_rel:
+                raw_df = service_root / dockerfile_rel
+                resolved_df = raw_df.resolve()
+                if not resolved_df.is_relative_to(root):
+                    raise BundleAuthorError(f"build_dockerfile_escape: {service_name}")
+                rel_anchor = (
+                    service_root if raw_df.is_relative_to(service_root) else root
+                )
+                probe = rel_anchor
+                for part in raw_df.relative_to(rel_anchor).parts:
+                    probe = probe / part
+                    if probe.is_symlink():
+                        raise BundleAuthorError(
+                            f"dockerfile_unread: {raw_df} is a link"
+                        )
+                if not raw_df.exists():
+                    raise BundleAuthorError(
+                        f"build_dockerfile_missing: {service_name}:{dockerfile_rel}"
+                    )
+                if not raw_df.is_file():
+                    raise BundleAuthorError(
+                        f"dockerfile_unread: {raw_df} is not a regular file"
+                    )
+                dockerfile_path = raw_df
+            try:
+                service_df = _parse_dockerfile_spec(
+                    service_root,
+                    dockerfile_path=dockerfile_path,
+                    source_root=root,
+                    largest=(
+                        _LARGEST_RUNTIME_MANIFEST
+                        if dockerfile_path is not None
+                        else None
+                    ),
+                )
+            except DockerfileUnread as exc:
+                raise BundleAuthorError(str(exc)) from exc
             if service_df.unapplied_runs:
                 logger.warning(
                     "dockerfile_unapplied_run",
@@ -7709,8 +7979,9 @@ def resolve_environment_plan(
                         "sample": service_df.unapplied_runs[0],
                     },
                 )
+            service_df_env = _dockerfile_runtime_env(service_df.env)
             service_env = (
-                {**service_df.env, **environment} if service_df.env else environment
+                {**service_df_env, **environment} if service_df_env else environment
             )
             service_command = (
                 (
@@ -8030,7 +8301,7 @@ def resolve_environment_plan(
             )
         elif not is_callback and not (run_folder / entry).is_file():
             component, entry = _discovered_python_component(
-                root, search=run_folder if subfolder else None
+                root, search=run_folder if subfolder else None, livekit=is_livekit
             )
         else:
             component = _runtime_component(root, runtime_workdir) if subfolder else root
@@ -8075,10 +8346,17 @@ def resolve_environment_plan(
             if module_file.is_file():
                 _install_root_for(root, run_folder, module_file)
         if is_command_adapter or is_graph:
-            from .chat_call_runner import _chat_target_timeout_seconds, agent_chat_timeout_seconds
+            from .chat_call_runner import (
+                _chat_target_timeout_seconds,
+                agent_chat_timeout_seconds,
+            )
 
             deadline = agent_chat_timeout_seconds(job) or _chat_target_timeout_seconds()
-            key = "ALK_LANGGRAPH_TIMEOUT_SECONDS" if is_graph else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            key = (
+                "ALK_LANGGRAPH_TIMEOUT_SECONDS"
+                if is_graph
+                else "ALK_SUBPROCESS_TIMEOUT_SECONDS"
+            )
             # Leave time for the bridge to send its response before the caller's deadline.
             environment[key] = str(deadline - min(1.0, deadline / 10))
         if is_graph:
@@ -8116,7 +8394,8 @@ def resolve_environment_plan(
                     "sample": single_df.unapplied_runs[0],
                 },
             )
-        single_env = {**single_df.env, **environment} if single_df.env else environment
+        single_df_env = _dockerfile_runtime_env(single_df.env)
+        single_env = {**single_df_env, **environment} if single_df_env else environment
         df_run_folder = (
             (component / single_df.workdir).resolve()
             if single_df.workdir and not subfolder and not js_runtime
@@ -8371,7 +8650,11 @@ def resolve_environment_plan(
                 component=(
                     _python_server_run_folder(component, run_folder, runtime_command)
                     if is_http_runtime and subfolder and not js_runtime
-                    else run_folder if subfolder else root if is_callback else component
+                    else run_folder
+                    if subfolder
+                    else root
+                    if is_callback
+                    else component
                 ),
                 process=process,
             )
@@ -8670,10 +8953,19 @@ def resolve_environment_plan(
                 if _only_surface_env_placeholders(value):
                     environment[name] = value
                     continue
+                if _is_self_referential_runtime_path(name, value):
+                    continue
                 raise BundleAuthorError(
                     f"compose_interpolation_unsupported: {process.name}.{name}"
                 )
             variable, operator, default = match.groups()
+            if (
+                variable == name
+                and name in _SELF_REFERENTIAL_RUNTIME_PATH_VARS
+                and variable not in secret_names
+                and variable not in declared_runtime_environment
+            ):
+                continue
             if (
                 variable in SURFACE_RUNTIME_ENV_PLACEHOLDERS
                 and variable not in secret_names
@@ -8706,10 +8998,9 @@ def resolve_environment_plan(
             if alias in secret_names
         }
         customer_bindings[process.name] = secret_names | configured_secret_names
-        bindings[process.name] = (
-            {name for name, value in environment.items() if value}
-            | customer_bindings[process.name]
-        )
+        bindings[process.name] = {
+            name for name, value in environment.items() if value
+        } | customer_bindings[process.name]
         if process.local_auth:
             bindings[process.name].add(process.local_auth.server_environment)
         if process.name == control_name and environment_needs:
@@ -8834,7 +9125,8 @@ def resolve_environment_plan(
             if contract_interface_kind == "command"
             and not isinstance(selected, ComposeSelection)
             else [
-                entry for entry in (tool_entrypoints or [])
+                entry
+                for entry in (tool_entrypoints or [])
                 if entry.get("mode") == "unreachable"
                 and not isinstance(selected, ComposeSelection)
             ],
@@ -9695,7 +9987,11 @@ def _author_bundle_v2_impl(
             runtime = {
                 **runtime,
                 "command": [],
-                **({"execution": "auto"} if runtime.get("execution") == "native" else {}),
+                **(
+                    {"execution": "auto"}
+                    if runtime.get("execution") == "native"
+                    else {}
+                ),
                 "interface": {
                     "kind": "callable",
                     "protocol": "fi.alk",
@@ -10050,7 +10346,8 @@ def _author_bundle_v2_impl(
                     tool_defs.append(
                         ToolDefinition(
                             name=tname,
-                            description=str(t.get("description") or "").strip() or tname,
+                            description=str(t.get("description") or "").strip()
+                            or tname,
                             mutates_state=bool(t.get("mutates_state", True)),
                             parameters={
                                 "type": "object",
@@ -10112,9 +10409,10 @@ def _author_bundle_v2_impl(
         adopted_chat_files.extend(
             _compile_source_tool_handlers(contract_body, temporary)
         )
-        if any(process.name == WORLD_MCP for process in plan.processes) and not (
-            temporary / TOOL_SERVER_DIRECTORY / RELEASE_TOOLS_FILE
-        ).is_file():
+        if (
+            any(process.name == WORLD_MCP for process in plan.processes)
+            and not (temporary / TOOL_SERVER_DIRECTORY / RELEASE_TOOLS_FILE).is_file()
+        ):
             _stage_tool_server(temporary / TOOL_SERVER_DIRECTORY, copy_site=False)
         if any(process.name == "tool-proxy" for process in plan.processes):
             _seal_tool_proxy(temporary / "generated" / "tool-proxy", contract_body)
@@ -10485,14 +10783,13 @@ def scenario_seal_problems(authoring: str | Path) -> dict[str, str]:
                 folder,
                 settled_in_code=settled_in_code,
                 declared_tools=declared_tools,
-                defer_execution=False,
+                defer_execution=True,
             )
         except Exception as exc:  # noqa: BLE001 - every reason a run would refuse this folder
             problems[_folder_key(folder)] = (
                 str(exc).strip().splitlines() or [type(exc).__name__]
             )[0][:300]
     return problems
-
 
 
 def _manifest_schema_version(manifest_file: Path) -> str | None:
@@ -10561,9 +10858,7 @@ def reseal_scenarios(
             shutil.copy2(authoring_root / CATALOGUE, staging / CATALOGUE)
         if reviewed_source_pin is not None:
             (staging / PIN_FILE).write_text(
-                json.dumps(
-                    reviewed_source_pin, sort_keys=True, separators=(",", ":")
-                ),
+                json.dumps(reviewed_source_pin, sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
         if is_v1:
@@ -10584,7 +10879,8 @@ def reseal_scenarios(
                 key: value
                 for key, value in metadata.items()
                 # Runtime holds describe the prior setup, seed and checks, not this reseal.
-                if key not in {"sealed_from", "contract_compiled", SCENARIO_INVARIANT_FAILURES}
+                if key
+                not in {"sealed_from", "contract_compiled", SCENARIO_INVARIANT_FAILURES}
             }
             if reviewed_source_pin is not None:
                 metadata["reviewed_source"] = reviewed_source_pin

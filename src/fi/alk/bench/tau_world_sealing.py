@@ -29,8 +29,14 @@ from typing import Any
 
 from ._errors import BenchError
 from .runner_protocol import (
+    WORLD_RUNTIME_CARD_ARITHMETIC,
     WORLD_RUNTIME_CONTAINER_SHELL,
+    WORLD_RUNTIME_DISCRETE_EVENT_OPS,
     WORLD_RUNTIME_FUNCTION_CALLING,
+    WORLD_RUNTIME_HARBOR_BUNDLE,
+    WORLD_RUNTIME_NOTEBOOK_CELLS,
+    WORLD_RUNTIME_RETRO_SYNTHESIS,
+    WORLD_RUNTIME_STATEFUL_GAME,
     WORLD_RUNTIME_SWE_REPO_PATCH,
     WORLD_RUNTIME_VERIFIABLE_REASONING,
 )
@@ -60,6 +66,23 @@ BENCHMARK_WORLD_RUNTIMES = frozenset(
         WORLD_RUNTIME_VERIFIABLE_REASONING,
         WORLD_RUNTIME_CONTAINER_SHELL,
         WORLD_RUNTIME_SWE_REPO_PATCH,
+        WORLD_RUNTIME_HARBOR_BUNDLE,
+        WORLD_RUNTIME_RETRO_SYNTHESIS,
+        WORLD_RUNTIME_DISCRETE_EVENT_OPS,
+        WORLD_RUNTIME_STATEFUL_GAME,
+        WORLD_RUNTIME_CARD_ARITHMETIC,
+        WORLD_RUNTIME_NOTEBOOK_CELLS,
+    }
+)
+# Wave 1 & Phase 2 promoted world runtimes (kept for backwards-compatible introspection).
+RESERVED_BENCHMARK_WORLD_RUNTIMES = frozenset(
+    {
+        WORLD_RUNTIME_HARBOR_BUNDLE,
+        WORLD_RUNTIME_RETRO_SYNTHESIS,
+        WORLD_RUNTIME_DISCRETE_EVENT_OPS,
+        WORLD_RUNTIME_STATEFUL_GAME,
+        WORLD_RUNTIME_CARD_ARITHMETIC,
+        WORLD_RUNTIME_NOTEBOOK_CELLS,
     }
 )
 
@@ -225,9 +248,17 @@ def _verify_sealed_release_integrity(env_root: Path) -> None:
 def unpack_executable_benchmark_release(
     archive_path: str | Path,
     dest_dir: str | Path,
+    *,
+    max_members: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> Path:
     """Safely unpack a sealed executable benchmark release tarball."""
-    return safe_extract_tar_gz(archive_path, dest_dir)
+    kwargs: dict[str, Any] = {}
+    if max_members is not None:
+        kwargs["max_members"] = max_members
+    if max_total_bytes is not None:
+        kwargs["max_total_bytes"] = max_total_bytes
+    return safe_extract_tar_gz(archive_path, dest_dir, **kwargs)
 
 
 def _resolve_suite_arg(
@@ -252,6 +283,8 @@ def _resolve_unpacked_release_dirs(
     expected_env_digest: str | None = None,
     unpack_suite: bool = True,
     auto_discover_suite: bool = True,
+    max_members: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> tuple[Path, Path | None, tempfile.TemporaryDirectory[str] | None]:
     """Unpack ``env_archive`` and optional ``suite_archive`` / ``suite_path``.
 
@@ -294,13 +327,23 @@ def _resolve_unpacked_release_dirs(
             if expected_env_digest is not None:
                 _verify_archive_digest(env_src, expected_env_digest)
             env_root = _ensure_temp() / "env"
-            unpack_executable_benchmark_release(env_src, env_root)
+            unpack_executable_benchmark_release(
+                env_src,
+                env_root,
+                max_members=max_members,
+                max_total_bytes=max_total_bytes,
+            )
         elif (env_src / "environment_release.tar.gz").is_file():
             env_tar = env_src / "environment_release.tar.gz"
             if expected_env_digest is not None:
                 _verify_archive_digest(env_tar, expected_env_digest)
             env_root = _ensure_temp() / "env"
-            unpack_executable_benchmark_release(env_tar, env_root)
+            unpack_executable_benchmark_release(
+                env_tar,
+                env_root,
+                max_members=max_members,
+                max_total_bytes=max_total_bytes,
+            )
             if (
                 unpack_suite
                 and auto_discover_suite
@@ -326,12 +369,20 @@ def _resolve_unpacked_release_dirs(
         if unpack_suite and suite_src is not None:
             if suite_src.is_file():
                 suite_root = _ensure_temp() / "suite"
-                unpack_executable_benchmark_release(suite_src, suite_root)
+                unpack_executable_benchmark_release(
+                    suite_src,
+                    suite_root,
+                    max_members=max_members,
+                    max_total_bytes=max_total_bytes,
+                )
             elif suite_src.is_dir():
                 if (suite_src / "suite_release.tar.gz").is_file():
                     suite_root = _ensure_temp() / "suite"
                     unpack_executable_benchmark_release(
-                        suite_src / "suite_release.tar.gz", suite_root
+                        suite_src / "suite_release.tar.gz",
+                        suite_root,
+                        max_members=max_members,
+                        max_total_bytes=max_total_bytes,
                     )
                 else:
                     suite_root = suite_src

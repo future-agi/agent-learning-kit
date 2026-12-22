@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import http.client
 import json
+import logging
 import re
 import secrets
 import threading
@@ -17,26 +18,49 @@ from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
 
 from .. import trainer as sdk
-from ._core import LabelState, resolve_pad_id
+from ..harness.policy_protocols import (
+    RESPONSES_CODEC,
+    ChatResult,
+    ChatStream,
+    ToolArgs,
+    UnsupportedFeatureError,
+    chat_result_from_json,
+)
 from ..harness.policy_relay import (
+    _ATTEMPT_ID_RE,
+    _MAX_REQUEST_BYTES,
+    _MODEL_REWRITE_PATHS,
+    _PIECE,
+    _PREFIX,
     ATTEMPT_HEADER,
     ATTEMPT_ID_HEADER,
     CALL_SEQ_HEADER,
     EPISODE_HEADER,
     ORIGINAL_MODEL_HEADER,
-    _ATTEMPT_ID_RE,
-    _DROPPED_RESPONSE as _DROPPED_RESPONSE_HEADERS,
-    _MAX_REQUEST_BYTES,
-    _MODEL_REWRITE_PATHS,
-    _PREFIX,
     RequestBodyError,
     filter_request_headers,
     read_request_body,
     rewrite_model_payload,
     stream_upstream_response,
 )
+from ..harness.policy_relay import _DROPPED_RESPONSE as _DROPPED_RESPONSE_HEADERS
+from ._core import LabelState, resolve_pad_id
+from .tito import TokenTrace, branches_from_calls
 
 _PATH_MODE_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)(/v1(?:/.*)?)$")
+_CALLS_GET_RE = re.compile(r"^(?:/v1)?/(?:fi|policy)/([^/]+)/([^/]+)/calls$")
+logger = logging.getLogger(__name__)
+
+_STRIPPED_SAMPLING_FIELDS = frozenset(
+    {
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "min_p",
+        "best_of",
+    }
+)
+_DEFAULT_MAX_TOKENS_CAP = 4096
 
 _DROPPED_REQUEST_HEADERS = frozenset(
     {
@@ -173,12 +197,85 @@ def _extract_logprobs(choice0: Mapping[str, Any]) -> list[float]:
     )
 
 
+def _is_forced_tool_choice(tool_choice: Any) -> bool:
+    if tool_choice is None:
+        return False
+    if isinstance(tool_choice, str):
+        return tool_choice.strip().lower() == "required"
+    if isinstance(tool_choice, Mapping):
+        tc_type = str(tool_choice.get("type") or "").strip().lower()
+        return tc_type not in {"", "auto", "none"}
+    return False
+
+
+def _is_constrained_request(payload: Mapping[str, Any]) -> bool:
+    if payload.get("response_format") is not None:
+        return True
+    for key in (
+        "guided_json",
+        "guided_regex",
+        "guided_choice",
+        "guided_grammar",
+        "structured_outputs",
+    ):
+        if payload.get(key) is not None:
+            return True
+    return _is_forced_tool_choice(payload.get("tool_choice"))
+
+
+def _apply_sampling_pins(
+    payload: dict[str, Any],
+    pins: Mapping[str, Any],
+    *,
+    default_max_tokens: int = _DEFAULT_MAX_TOKENS_CAP,
+) -> None:
+    """Apply trainer sampling pins to a completion payload (pins win over harness values)."""
+    for field in _STRIPPED_SAMPLING_FIELDS:
+        payload.pop(field, None)
+
+    for key in ("temperature", "top_p", "top_k"):
+        if key in pins and pins[key] is not None:
+            payload[key] = pins[key]
+
+    rep_penalty = pins.get("repetition_penalty", 1.0)
+    payload["repetition_penalty"] = float(1.0 if rep_penalty is None else rep_penalty)
+    payload["n"] = 1
+    payload["seed"] = secrets.randbelow((1 << 31) - 1) + 1
+
+    cache_salt = pins.get("cache_salt")
+    if cache_salt is None and pins.get("model_version") is not None:
+        cache_salt = f"v{pins['model_version']}"
+    if cache_salt is not None:
+        payload["cache_salt"] = str(cache_salt)
+
+    raw_cap = pins.get("max_tokens", default_max_tokens)
+    cap = int(raw_cap) if raw_cap is not None else default_max_tokens
+    req_max = payload.get("max_tokens")
+    if isinstance(req_max, int) and not isinstance(req_max, bool) and req_max > 0:
+        payload["max_tokens"] = min(req_max, cap)
+    else:
+        payload["max_tokens"] = cap
+    req_max_comp = payload.get("max_completion_tokens")
+    if (
+        isinstance(req_max_comp, int)
+        and not isinstance(req_max_comp, bool)
+        and req_max_comp > 0
+    ):
+        payload["max_completion_tokens"] = min(req_max_comp, cap)
+    elif "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = cap
+
+
 def _extract_call_record(
     resp: Mapping[str, Any],
     *,
     request_payload: Mapping[str, Any],
     attempt_id: str,
     call_index: int,
+    call_seq: int | None = None,
+    complete: bool = True,
+    has_tools: bool | None = None,
+    constrained: bool | None = None,
 ) -> dict[str, Any]:
     choices = resp.get("choices") or []
     if not isinstance(choices, list) or not choices:
@@ -196,8 +293,13 @@ def _extract_call_record(
             f"!= logprobs length ({len(logprobs)})"
         )
     attempt_val: int | str = int(attempt_id) if attempt_id.isdigit() else attempt_id
+    eff_has_tools = bool(request_payload.get("tools")) if has_tools is None else bool(has_tools)
+    eff_constrained = (
+        _is_constrained_request(request_payload) if constrained is None else bool(constrained)
+    )
     return {
         "call_index": call_index,
+        "call_seq": call_seq if call_seq is not None else call_index + 1,
         "attempt_id": attempt_id,
         "attempt_number": attempt_val,
         "model": resp.get("model") or request_payload.get("model"),
@@ -205,7 +307,56 @@ def _extract_call_record(
         "completion_token_ids": completion_token_ids,
         "logprobs": logprobs,
         "finish_reason": choice0.get("finish_reason"),
+        "complete": bool(complete),
+        "has_tools": eff_has_tools,
+        "constrained": eff_constrained,
     }
+
+
+def _record_from_chat_result(
+    result: ChatResult,
+    *,
+    request_payload: Mapping[str, Any],
+    attempt_id: str,
+    call_index: int,
+    call_seq: int | None = None,
+    complete: bool,
+    has_tools: bool,
+    constrained: bool,
+) -> dict[str, Any]:
+    prompt_ids = list(result.prompt_token_ids)
+    comp_ids = list(result.completion_token_ids)
+    lps = list(result.logprobs)
+    if complete and len(comp_ids) != len(lps):
+        raise ValueError(
+            f"completion_token_ids length ({len(comp_ids)}) != logprobs length ({len(lps)})"
+        )
+    if not complete and len(comp_ids) != len(lps):
+        # Truncated/disconnected stream may have partial token/logprob counts; align for storage
+        # while marking complete=False so branches_from_calls always skips it.
+        min_len = min(len(comp_ids), len(lps))
+        comp_ids = comp_ids[:min_len]
+        lps = lps[:min_len]
+    attempt_val: int | str = int(attempt_id) if attempt_id.isdigit() else attempt_id
+    return {
+        "call_index": call_index,
+        "call_seq": call_seq if call_seq is not None else call_index + 1,
+        "attempt_id": attempt_id,
+        "attempt_number": attempt_val,
+        "model": result.model or request_payload.get("model"),
+        "prompt_token_ids": prompt_ids,
+        "completion_token_ids": comp_ids,
+        "logprobs": lps,
+        "finish_reason": result.finish_reason,
+        "complete": bool(complete),
+        "has_tools": bool(has_tools),
+        "constrained": bool(constrained),
+    }
+
+
+class _CaptureHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
 
 
 class PolicyCaptureProxy:
@@ -226,6 +377,8 @@ class PolicyCaptureProxy:
         max_request_bytes: int = _MAX_REQUEST_BYTES,
         max_records: int = 10000,
         port: int = 0,
+        sampling: Mapping[str, Any] | Callable[[], Mapping[str, Any]] | None = None,
+        default_max_tokens: int = _DEFAULT_MAX_TOKENS_CAP,
     ) -> None:
         target = urlsplit(upstream_base_url.rstrip("/"))
         if target.scheme not in {"http", "https"} or not target.hostname:
@@ -262,6 +415,9 @@ class PolicyCaptureProxy:
         self._timeout = timeout
         self._max_request_bytes = max_request_bytes
         self._max_records = max_records
+        self._sampling = sampling
+        self._default_max_tokens = int(default_max_tokens)
+        self._tool_args = ToolArgs()
         self._lock = threading.Lock()
         self._records: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._flat_records: deque[dict[str, Any]] = deque(maxlen=max_records)
@@ -311,7 +467,7 @@ class PolicyCaptureProxy:
         if self._server is not None:
             return self
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", self._bind_port), _make_handler(self))
+            server = _CaptureHTTPServer(("127.0.0.1", self._bind_port), _make_handler(self))
         except OSError as exc:
             if exc.errno != errno.EADDRINUSE:
                 raise
@@ -319,7 +475,6 @@ class PolicyCaptureProxy:
                 f"PolicyCaptureProxy could not listen on port {self._bind_port}: {exc}. Close the proxy that holds "
                 "it (proxy.close()) or pass another port="
             ) from exc
-        server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self._server = server
@@ -341,12 +496,19 @@ class PolicyCaptureProxy:
     def __exit__(self, *_args: object) -> None:
         self.close()
 
-    def _record(
+    def _current_sampling_pins(self) -> Mapping[str, Any] | None:
+        if self._sampling is None:
+            return None
+        if callable(self._sampling):
+            resolved = self._sampling()
+            return dict(resolved) if resolved is not None else None
+        return dict(self._sampling)
+
+    def _store_record(
         self,
         episode_id: str,
         attempt_id: str,
-        resp: Mapping[str, Any],
-        request_payload: Mapping[str, Any],
+        record: dict[str, Any],
         *,
         call_seq: int | None = None,
         original_model: str | None = None,
@@ -358,12 +520,9 @@ class PolicyCaptureProxy:
                 evicted = self._records.pop(oldest_key)
                 self._total_bucket_records -= len(evicted)
             bucket = self._records.setdefault(key, [])
-            record = _extract_call_record(
-                resp,
-                request_payload=request_payload,
-                attempt_id=attempt_id,
-                call_index=len(bucket),
-            )
+            record["call_index"] = len(bucket)
+            eff_seq = call_seq if call_seq is not None else len(bucket) + 1
+            record["call_seq"] = eff_seq
             if original_model is not None:
                 record["original_model"] = original_model
             bucket.append(record)
@@ -373,11 +532,15 @@ class PolicyCaptureProxy:
                 "episode_id": episode_id,
                 "attempt_id": attempt_id,
                 "attempt": attempt_val,
-                "call_seq": call_seq if call_seq is not None else len(bucket),
+                "call_seq": eff_seq,
                 "prompt_token_ids": record["prompt_token_ids"],
                 "completion_token_ids": record["completion_token_ids"],
                 "logprobs": record["logprobs"],
                 "model": record["model"],
+                "complete": record.get("complete", True),
+                "has_tools": record.get("has_tools", False),
+                "constrained": record.get("constrained", False),
+                "finish_reason": record.get("finish_reason"),
             }
             if original_model is not None:
                 flat_row["original_model"] = original_model
@@ -386,6 +549,68 @@ class PolicyCaptureProxy:
                 self._log_path.parent.mkdir(parents=True, exist_ok=True)
                 with self._log_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(flat_row) + "\n")
+
+    def _record(
+        self,
+        episode_id: str,
+        attempt_id: str,
+        resp: Mapping[str, Any],
+        request_payload: Mapping[str, Any],
+        *,
+        call_seq: int | None = None,
+        original_model: str | None = None,
+        complete: bool = True,
+        has_tools: bool | None = None,
+        constrained: bool | None = None,
+    ) -> None:
+        record = _extract_call_record(
+            resp,
+            request_payload=request_payload,
+            attempt_id=attempt_id,
+            call_index=0,
+            call_seq=call_seq,
+            complete=complete,
+            has_tools=has_tools,
+            constrained=constrained,
+        )
+        self._store_record(
+            episode_id,
+            attempt_id,
+            record,
+            call_seq=call_seq,
+            original_model=original_model,
+        )
+
+    def _record_stream_result(
+        self,
+        episode_id: str,
+        attempt_id: str,
+        result: ChatResult,
+        request_payload: Mapping[str, Any],
+        *,
+        call_seq: int | None = None,
+        original_model: str | None = None,
+        complete: bool,
+        has_tools: bool,
+        constrained: bool,
+    ) -> None:
+        record = _record_from_chat_result(
+            result,
+            request_payload=request_payload,
+            attempt_id=attempt_id,
+            call_index=0,
+            call_seq=call_seq,
+            complete=complete,
+            has_tools=has_tools,
+            constrained=constrained,
+        )
+        self._store_record(
+            episode_id,
+            attempt_id,
+            record,
+            call_seq=call_seq,
+            original_model=original_model,
+        )
 
     def records(self) -> list[dict[str, Any]]:
         """Return all captured call rows as flat dicts."""
@@ -449,6 +674,40 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 405, "method_not_allowed", f"method {self.command} is not supported"
             )
 
+        def _handle_get(self) -> None:
+            if not self._require_auth():
+                return
+            parsed = urlsplit(self.path)
+            match = _CALLS_GET_RE.match(parsed.path)
+            if match is None:
+                self._send_error_json(
+                    405, "method_not_allowed", f"method {self.command} is not supported"
+                )
+                return
+            episode_id = unquote(match.group(1)).strip()
+            attempt_id = unquote(match.group(2)).strip()
+            if not episode_id or not _ATTEMPT_ID_RE.fullmatch(attempt_id):
+                self._send_error_json(
+                    400,
+                    "invalid_route",
+                    "episode_id must be non-empty and attempt_id must be a positive integer or n.m",
+                )
+                return
+            body = json.dumps(
+                {
+                    "episode_id": episode_id,
+                    "attempt_id": attempt_id,
+                    "calls": proxy.calls(episode_id, attempt_id),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+
         def _forward_post(self) -> None:
             if not self._require_auth():
                 return
@@ -462,12 +721,19 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 return
 
             subpath_no_query = subpath.split("?", 1)[0]
+            is_responses_endpoint = subpath_no_query == "/v1/responses"
             is_completion_endpoint = subpath_no_query in _MODEL_REWRITE_PATHS
             headers = filter_request_headers(
                 self.headers, dropped=_DROPPED_REQUEST_HEADERS
             )
             original_model: str | None = None
             payload: dict[str, Any] | None = None
+            responses_wants_stream = False
+            responses_custom_tools: frozenset[str] = frozenset()
+            has_tools = False
+            constrained = False
+            upstream_subpath = subpath
+
             if is_completion_endpoint:
                 try:
                     parsed_payload = json.loads(raw_body.decode("utf-8"))
@@ -481,10 +747,37 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                         400, "invalid_json", "request JSON body must be an object"
                     )
                     return
-                payload = parsed_payload
+
+                if is_responses_endpoint:
+                    try:
+                        chat_call = RESPONSES_CODEC.to_chat(
+                            parsed_payload, proxy._tool_args
+                        )
+                    except UnsupportedFeatureError as exc:
+                        self._send_error_json(exc.status, exc.code, str(exc))
+                        return
+                    payload = dict(chat_call.payload)
+                    responses_wants_stream = chat_call.wants_stream
+                    responses_custom_tools = chat_call.custom_tool_names
+                    query_suffix = (
+                        "?" + subpath.split("?", 1)[1] if "?" in subpath else ""
+                    )
+                    upstream_subpath = f"/v1/chat/completions{query_suffix}"
+                else:
+                    payload = parsed_payload
+
                 original_model = rewrite_model_payload(
                     payload, proxy._served_model, headers
                 )
+                has_tools = bool(payload.get("tools"))
+                constrained = _is_constrained_request(payload)
+
+                pins = proxy._current_sampling_pins()
+                if pins is not None:
+                    _apply_sampling_pins(
+                        payload, pins, default_max_tokens=proxy._default_max_tokens
+                    )
+
                 payload["logprobs"] = True
                 payload["return_token_ids"] = True
                 payload.setdefault("return_tokens_as_token_ids", True)
@@ -508,7 +801,7 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                 else http.client.HTTPConnection
             )
             upstream = conn_cls(target.hostname, target.port, timeout=proxy._timeout)
-            upstream_req_path = _upstream_path(target.path, subpath)
+            upstream_req_path = _upstream_path(target.path, upstream_subpath)
             try:
                 upstream.request(
                     self.command,
@@ -535,7 +828,112 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     (payload is not None and bool(payload.get("stream")))
                     or content_type.startswith("text/event-stream")
                 )
+
                 if (
+                    is_responses_endpoint
+                    and 200 <= resp_status < 300
+                    and payload is not None
+                ):
+                    if is_streaming:
+                        stream = ChatStream(custom_tool_names=responses_custom_tools)
+                        stream_broken = False
+                        try:
+                            while piece := answer.read1(_PIECE):
+                                stream.feed(piece)
+                            stream.finish()
+                        except (OSError, http.client.HTTPException):
+                            stream_broken = True
+                        result = stream.result()
+                        complete = (not stream_broken) and stream.complete
+                        proxy._tool_args.remember_result(result)
+                        try:
+                            proxy._record_stream_result(
+                                episode_id,
+                                attempt_id,
+                                result,
+                                payload,
+                                call_seq=call_seq,
+                                original_model=original_model,
+                                complete=complete,
+                                has_tools=has_tools,
+                                constrained=constrained,
+                            )
+                        except ValueError as exc:
+                            self._send_error_json(
+                                502,
+                                "invalid_upstream_response",
+                                f"failed to extract token IDs/logprobs: {exc}",
+                            )
+                            return
+                        if stream_broken:
+                            self._send_error_json(
+                                502,
+                                "upstream_unreachable",
+                                "upstream stream interrupted during Responses translation",
+                            )
+                            return
+                        resp_model = original_model or str(payload.get("model") or "")
+                        if responses_wants_stream:
+                            self.send_response(200, "OK")
+                            self.send_header("content-type", "text/event-stream")
+                            self.send_header("cache-control", "no-cache")
+                            self.send_header("connection", "close")
+                            self.end_headers()
+                            for ev in RESPONSES_CODEC.to_events(result, resp_model):
+                                self.wfile.write(ev)
+                                self.wfile.flush()
+                            self.close_connection = True
+                        else:
+                            out_bytes = json.dumps(
+                                RESPONSES_CODEC.to_json(result, resp_model)
+                            ).encode("utf-8")
+                            self.send_response(200, "OK")
+                            self.send_header("content-type", "application/json")
+                            self.send_header("content-length", str(len(out_bytes)))
+                            self.send_header("connection", "close")
+                            self.end_headers()
+                            self.wfile.write(out_bytes)
+                            self.close_connection = True
+                    else:
+                        resp_bytes = answer.read()
+                        try:
+                            resp_json = json.loads(resp_bytes.decode("utf-8"))
+                            if not isinstance(resp_json, Mapping):
+                                raise TypeError("upstream response JSON must be an object")
+                            proxy._record(
+                                episode_id,
+                                attempt_id,
+                                resp_json,
+                                payload,
+                                call_seq=call_seq,
+                                original_model=original_model,
+                                complete=True,
+                                has_tools=has_tools,
+                                constrained=constrained,
+                            )
+                            result = chat_result_from_json(
+                                resp_json, custom_tool_names=responses_custom_tools
+                            )
+                        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                            self._send_error_json(
+                                502,
+                                "invalid_upstream_response",
+                                f"failed to extract token IDs/logprobs: {exc}",
+                            )
+                            return
+                        proxy._tool_args.remember_result(result)
+                        resp_model = original_model or str(payload.get("model") or "")
+                        out_bytes = json.dumps(
+                            RESPONSES_CODEC.to_json(result, resp_model)
+                        ).encode("utf-8")
+                        self.send_response(200, "OK")
+                        self.send_header("content-type", "application/json")
+                        self.send_header("content-length", str(len(out_bytes)))
+                        self.send_header("connection", "close")
+                        self.end_headers()
+                        self.wfile.write(out_bytes)
+                        self.close_connection = True
+                elif (
                     is_completion_endpoint
                     and 200 <= resp_status < 300
                     and payload is not None
@@ -553,6 +951,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                             payload,
                             call_seq=call_seq,
                             original_model=original_model,
+                            complete=True,
+                            has_tools=has_tools,
+                            constrained=constrained,
                         )
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                         self._send_error_json(
@@ -565,12 +966,68 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
                     self.send_response(resp_status, resp_reason)
                     for key, value in resp_headers:
                         if key.lower() not in _DROPPED_RESPONSE_HEADERS:
-                            self.send_header(key, value)
+                            safe_key = key.replace("\r", "").replace("\n", "")
+                            safe_val = value.replace("\r", "").replace("\n", "")
+                            self.send_header(safe_key, safe_val)
                     self.send_header("content-length", str(len(resp_bytes)))
                     self.send_header("connection", "close")
                     self.end_headers()
                     self.wfile.write(resp_bytes)
                     self.close_connection = True
+                elif (
+                    is_completion_endpoint
+                    and 200 <= resp_status < 300
+                    and payload is not None
+                    and is_streaming
+                ):
+                    stream = ChatStream()
+                    disconnected = False
+                    self.send_response(resp_status, resp_reason)
+                    for key, value in resp_headers:
+                        if key.lower() not in _DROPPED_RESPONSE_HEADERS:
+                            safe_key = key.replace("\r", "").replace("\n", "")
+                            safe_val = value.replace("\r", "").replace("\n", "")
+                            self.send_header(safe_key, safe_val)
+                    self.send_header("connection", "close")
+                    self.end_headers()
+                    try:
+                        while piece := answer.read1(_PIECE):
+                            stream.feed(piece)
+                            self.wfile.write(piece)
+                            self.wfile.flush()
+                        stream.finish()
+                    except (OSError, http.client.HTTPException, UnicodeDecodeError):
+                        disconnected = True
+                    finally:
+                        self.close_connection = True
+                    result = stream.result()
+                    complete = (not disconnected) and stream.complete
+                    try:
+                        proxy._record_stream_result(
+                            episode_id,
+                            attempt_id,
+                            result,
+                            payload,
+                            call_seq=call_seq,
+                            original_model=original_model,
+                            complete=complete,
+                            has_tools=has_tools,
+                            constrained=constrained,
+                        )
+                    except ValueError:
+                        # Record mismatch as complete=False so the episode is dropped cleanly
+                        # rather than silently producing corrupt tokens.
+                        proxy._record_stream_result(
+                            episode_id,
+                            attempt_id,
+                            result,
+                            payload,
+                            call_seq=call_seq,
+                            original_model=original_model,
+                            complete=False,
+                            has_tools=has_tools,
+                            constrained=constrained,
+                        )
                 else:
                     try:
                         stream_upstream_response(self, answer)
@@ -587,8 +1044,9 @@ def _make_handler(proxy: PolicyCaptureProxy) -> type[BaseHTTPRequestHandler]:
             finally:
                 upstream.close()
 
-        do_POST = _forward_post  # noqa: N815 - BaseHTTPRequestHandler API
-        do_GET = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = (  # noqa: N815
+        do_POST = _forward_post
+        do_GET = _handle_get
+        do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = (
             _reject_unsupported_method
         )
 
@@ -756,24 +1214,18 @@ def _call_tokens_and_logprobs(
     return p_ids, c_ids, lps
 
 
-def _env_observation_tokens(
-    prev_prompt_ids: list[int],
-    prev_completion_ids: list[int],
-    cur_prompt_ids: list[int],
-) -> list[int]:
-    prev_prefix = prev_prompt_ids + prev_completion_ids
-    if (
-        len(cur_prompt_ids) >= len(prev_prefix)
-        and cur_prompt_ids[: len(prev_prefix)] == prev_prefix
-    ):
-        return cur_prompt_ids[len(prev_prefix) :]
-    # Fallback when chat templates or tokenization slightly alter the shared prefix:
-    # strip only the longest common prefix so we do not duplicate earlier turns.
-    lcp = 0
-    limit = min(len(prev_prefix), len(cur_prompt_ids))
-    while lcp < limit and prev_prefix[lcp] == cur_prompt_ids[lcp]:
-        lcp += 1
-    return cur_prompt_ids[lcp:]
+def _pick_best_branch(rows: Sequence[TokenTrace]) -> TokenTrace | None:
+    best: TokenTrace | None = None
+    best_key: tuple[int, int] = (0, -1)
+    for row in rows:
+        trainable = sum(row.mask)
+        if trainable <= 0:
+            continue
+        key = (trainable, len(row.completion_ids))
+        if key > best_key:
+            best_key = key
+            best = row
+    return best
 
 
 def join_path_b_rollouts(
@@ -786,16 +1238,15 @@ def join_path_b_rollouts(
 ) -> dict[str, list[Any]]:
     """Join Path B episode rewards with captured ``PolicyCaptureProxy`` token/logprob calls.
 
-    * Emits ONE sample per graded episode. For multi-turn episodes, turn 0's prompt is kept as
-      ``prompt_ids`` and subsequent inter-turn environment observation tokens are spliced into
-      ``completion_ids`` with ``0`` in ``env_mask`` and ``0.0`` in ``logprobs``, while model
-      completion tokens carry ``1`` in ``env_mask`` and their captured ``logprobs``.
+    * Emits ONE sample per graded episode using :func:`branches_from_calls` (exact prefix-tree
+      joining — never partial-prefix splicing). When an episode forks into multiple exact rows,
+      emits the row with the most trainable tokens.
+    * When ``proxy`` is supplied and the episode reports ``policy_calls``, drops episodes whose
+      complete captured call count differs from ``policy_calls`` (``capture_incomplete``).
     * When ``expected_tasks`` is given (e.g. from ``rollout_func``), ungraded or missing episodes
       are emitted as single-token pad rows (``[pad_id]`` / ``[0.0]`` / ``[0]``) with ``reward=None``
       so sample count stays aligned with ``expected_tasks`` and ``trials`` and TRL masks the pad
-      rows via ``unscorable_mask`` (zeroing advantage, and leaving them out of the loss under
-      ``dapo`` / ``bnpo``; under ``grpo`` / ``dr_grpo`` they add ``0`` to the numerator while
-      still counting in the batch denominator).
+      rows via ``unscorable_mask``.
     """
     episode_list = list(
         episodes.get("episodes") or () if isinstance(episodes, Mapping) else episodes
@@ -805,49 +1256,65 @@ def join_path_b_rollouts(
     logprobs: list[list[float]] = []
     env_mask: list[list[int]] = []
     rewards: list[float | None] = []
+    dropped_fractions: list[float] = []
 
     def _emit_episode(ep: Mapping[str, Any]) -> bool:
         if not _is_graded_episode(ep):
             return False
         reward = float(ep["reward"])
         calls = ep.get("model_calls")
+        from_proxy = False
         if not calls and proxy is not None and ep.get("episode_id"):
             calls = proxy.calls(str(ep["episode_id"]), _episode_attempt_key(ep))
+            from_proxy = True
         if not calls:
             return False
-        sorted_calls = sorted(
-            calls,
-            key=lambda item: int(item.get("call_seq") or item.get("call_index") or 0),
+
+        complete_calls = [c for c in calls if c.get("complete") is not False]
+        expected_policy_calls = ep.get("policy_calls")
+        if (
+            from_proxy
+            and expected_policy_calls is not None
+            and len(complete_calls) != int(expected_policy_calls)
+        ):
+            return False
+
+        rows = branches_from_calls(calls)
+        best = _pick_best_branch(rows)
+        if best is None:
+            return False
+
+        total_trainable = sum(sum(r.mask) for r in rows)
+        kept_trainable = sum(best.mask)
+        dropped_frac = (
+            max(0.0, float(total_trainable - kept_trainable) / float(total_trainable))
+            if total_trainable > 0
+            else 0.0
         )
-        p0_ids, c0_ids, c0_lps = _call_tokens_and_logprobs(sorted_calls[0])
-        ep_completion_ids: list[int] = list(c0_ids)
-        ep_logprobs: list[float] = list(c0_lps)
-        ep_env_mask: list[int] = [1] * len(c0_ids)
-        prev_p_ids, prev_c_ids = p0_ids, c0_ids
+        if dropped_frac > 0.10:
+            logger.warning(
+                "Path B sync rollout dropped %.1f%% of trainable tokens across %d branches "
+                "(episode=%s); use FutureAgiAsyncRolloutLoop to train on all branches.",
+                dropped_frac * 100.0,
+                len(rows),
+                ep.get("episode_id"),
+            )
 
-        for call in sorted_calls[1:]:
-            pi_ids, ci_ids, ci_lps = _call_tokens_and_logprobs(call)
-            obs_ids = _env_observation_tokens(prev_p_ids, prev_c_ids, pi_ids)
-            if obs_ids:
-                ep_completion_ids.extend(obs_ids)
-                ep_logprobs.extend([0.0] * len(obs_ids))
-                ep_env_mask.extend([0] * len(obs_ids))
-            ep_completion_ids.extend(ci_ids)
-            ep_logprobs.extend(ci_lps)
-            ep_env_mask.extend([1] * len(ci_ids))
-            prev_p_ids, prev_c_ids = pi_ids, ci_ids
-
+        ep_completion_ids = list(best.completion_ids)
+        ep_logprobs = list(best.logprobs)
+        ep_env_mask = list(best.mask)
         if not (len(ep_completion_ids) == len(ep_logprobs) == len(ep_env_mask)):
             raise ValueError(
                 "joined episode length mismatch: "
                 f"completion_ids={len(ep_completion_ids)}, "
                 f"logprobs={len(ep_logprobs)}, env_mask={len(ep_env_mask)}"
             )
-        prompt_ids.append(p0_ids)
+        prompt_ids.append(list(best.prompt_ids))
         completion_ids.append(ep_completion_ids)
         logprobs.append(ep_logprobs)
         env_mask.append(ep_env_mask)
         rewards.append(reward)
+        dropped_fractions.append(dropped_frac)
         return True
 
     if expected_tasks is not None:
@@ -887,6 +1354,9 @@ def join_path_b_rollouts(
         for ep in episode_list:
             _emit_episode(ep)
 
+    join_path_b_rollouts.last_dropped_token_fraction = (  # type: ignore[attr-defined]
+        sum(dropped_fractions) / len(dropped_fractions) if dropped_fractions else 0.0
+    )
     return {
         "prompt_ids": prompt_ids,
         "completion_ids": completion_ids,
@@ -916,7 +1386,7 @@ class PathBRolloutFunc(Protocol):
         self,
         *,
         training_run: str | None = None,
-        round: int | None = None,  # noqa: A002
+        round: int | None = None,
         checkpoint: str | None = None,
     ) -> None: ...
 
@@ -1009,7 +1479,7 @@ def make_path_b_rollout_func(
             self,
             *,
             training_run: str | None = None,
-            round: int | None = None,  # noqa: A002
+            round: int | None = None,
             checkpoint: str | None = None,
         ) -> None:
             """Change the labels the next hosted run carries; ``None`` leaves one as it is."""

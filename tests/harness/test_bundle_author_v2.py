@@ -104,35 +104,59 @@ def test_source_tool_handler_rejects_path_separator(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.parametrize("dependency", ["requirements", "selected", "unselected", "extra", "supplemental"])
+@pytest.mark.parametrize(
+    "dependency", ["requirements", "selected", "unselected", "extra", "supplemental"]
+)
 @pytest.mark.parametrize("mode", ["import", "construct", "none", "http"])
 def test_native_command_tool_trace_uses_executable_source_bindings(
-    tmp_path: Path, dependency: str, mode: str,
+    tmp_path: Path,
+    dependency: str,
+    mode: str,
 ) -> None:
     (tmp_path / "agent.py").write_text("print('ready')\n")
     dependencies = '["crewai==1.6.1"]' if dependency == "selected" else "[]"
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname="agent"\nversion="1"\n'
-        f'dependencies={dependencies}\n'
+        f"dependencies={dependencies}\n"
         '[project.optional-dependencies]\ncrew=["crewai==1.6.1"]\n'
     )
     (tmp_path / "requirements.txt").write_text("crewai==1.6.1\n")
     if dependency == "requirements":
         (tmp_path / "pyproject.toml").unlink()
     runtime = {
-        "language": "python", "execution": "native", "command": ["python", "agent.py"],
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
         "extras": ["crew"] if dependency == "extra" else [],
-        "requirements_files": ["requirements.txt"] if dependency == "supplemental" else [],
+        "requirements_files": ["requirements.txt"]
+        if dependency == "supplemental"
+        else [],
     }
-    entries = [] if mode == "none" else [{
-        "tool": "Lookup tool", "mode": mode, "module": "agent_tools", "callable": "lookup",
-    }]
+    entries = (
+        []
+        if mode == "none"
+        else [
+            {
+                "tool": "Lookup tool",
+                "mode": mode,
+                "module": "agent_tools",
+                "callable": "lookup",
+            }
+        ]
+    )
     plan = resolve_environment_plan(
-        tmp_path, _job(connector="auto"), contract_runtime=runtime,
-        tool_entrypoints=entries, contract_interface_kind="command", contract_modality="chat",
+        tmp_path,
+        _job(connector="auto"),
+        contract_runtime=runtime,
+        tool_entrypoints=entries,
+        contract_interface_kind="command",
+        contract_modality="chat",
     )
     control = next(p for p in plan.processes if p.name == plan.control_service)
-    assert control.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert (
+        control.environment["HARNESS_TOOL_TRACE"]
+        == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    )
     assert control.environment["ALK_OBSERVE_FRAMEWORKS"] == "1"
     assert control.build_commands[-1] == framework_instrumentation_command()
     assert (control.environment.get("ALK_CREWAI_TOOL_TRACE") == "1") == (
@@ -141,27 +165,52 @@ def test_native_command_tool_trace_uses_executable_source_bindings(
     if mode in {"none", "http"}:
         assert "ALK_TOOL_TRACE_BINDINGS" not in control.environment
     else:
-        assert json.loads(control.environment["ALK_TOOL_TRACE_BINDINGS"]) == [{
-            "name": "Lookup tool", "module": "agent_tools", "callable": "lookup",
-        }]
+        assert json.loads(control.environment["ALK_TOOL_TRACE_BINDINGS"]) == [
+            {
+                "name": "Lookup tool",
+                "module": "agent_tools",
+                "callable": "lookup",
+            }
+        ]
     assert all(
         "HARNESS_TOOL_TRACE" not in getattr(p, "environment", {})
-        for p in plan.processes if p.name != plan.control_service
+        for p in plan.processes
+        if p.name != plan.control_service
     )
 
 
-def test_an_http_python_agent_is_observed_through_its_framework_spans(tmp_path: Path) -> None:
+def test_an_http_python_agent_is_observed_through_its_framework_spans(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "agent.py").write_text("print('ready')\n")
     (tmp_path / "requirements.txt").write_text("openai-agents==0.24.0\n")
-    runtime = {"language": "python", "execution": "native", "command": ["python", "agent.py"]}
+    runtime = {
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+    }
     plan = resolve_environment_plan(
-        tmp_path, _job(connector="auto"), contract_runtime=runtime,
-        tool_entrypoints=[{"tool": "lookup", "mode": "import", "module": "agent", "callable": "lookup"}],
-        contract_interface_kind="http", contract_modality="chat",
+        tmp_path,
+        _job(connector="auto"),
+        contract_runtime=runtime,
+        tool_entrypoints=[
+            {
+                "tool": "lookup",
+                "mode": "import",
+                "module": "agent",
+                "callable": "lookup",
+            }
+        ],
+        contract_interface_kind="http",
+        contract_modality="chat",
     )
     voice = resolve_environment_plan(
-        tmp_path, _job(connector="auto"), contract_runtime=runtime,
-        tool_entrypoints=[], contract_interface_kind="http", contract_modality="voice",
+        tmp_path,
+        _job(connector="auto"),
+        contract_runtime=runtime,
+        tool_entrypoints=[],
+        contract_interface_kind="http",
+        contract_modality="voice",
     )
     # A voice agent's tool calls are traced by its LiveKit worker: none is bound. Its framework's spans are read for
     # the hand-offs between its agents, and a call both report is counted once.
@@ -170,7 +219,10 @@ def test_an_http_python_agent_is_observed_through_its_framework_spans(tmp_path: 
     assert voice_control.environment["ALK_OBSERVE_FRAMEWORKS"] == "1"
     assert voice_control.build_commands[-1] == framework_instrumentation_command()
     control = next(p for p in plan.processes if p.name == plan.control_service)
-    assert control.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert (
+        control.environment["HARNESS_TOOL_TRACE"]
+        == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    )
     assert control.environment["ALK_OBSERVE_FRAMEWORKS"] == "1"
     assert "ALK_TOOL_TRACE_BINDINGS" not in control.environment
     assert control.build_commands[-1] == framework_instrumentation_command()
@@ -262,7 +314,9 @@ def test_framework_instrumentors_go_where_a_uv_run_project_s_frameworks_are(
 
 
 @pytest.mark.parametrize("interface", ["http", "command"])
-def test_sdk_factory_tools_are_observed_in_their_real_package(tmp_path: Path, interface: str) -> None:
+def test_sdk_factory_tools_are_observed_in_their_real_package(
+    tmp_path: Path, interface: str
+) -> None:
     package = tmp_path / "desk"
     package.mkdir()
     (package / "__init__.py").write_text("")
@@ -274,10 +328,23 @@ def test_sdk_factory_tools_are_observed_in_their_real_package(tmp_path: Path, in
         "    return read_balance\n"
     )
     plan = resolve_environment_plan(
-        tmp_path, _job(connector="auto"),
-        contract_runtime={"language": "python", "execution": "native", "command": ["python", "-m", "desk.chat"]},
-        tool_entrypoints=[{"tool": "read_balance", "mode": "unreachable", "module": "chat", "callable": "read_balance"}],
-        contract_interface_kind=interface, contract_modality="chat",
+        tmp_path,
+        _job(connector="auto"),
+        contract_runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "-m", "desk.chat"],
+        },
+        tool_entrypoints=[
+            {
+                "tool": "read_balance",
+                "mode": "unreachable",
+                "module": "chat",
+                "callable": "read_balance",
+            }
+        ],
+        contract_interface_kind=interface,
+        contract_modality="chat",
     )
     process = next(p for p in plan.processes if p.name == plan.control_service)
     assert json.loads(process.environment["ALK_TOOL_TRACE_BINDINGS"]) == [
@@ -293,7 +360,8 @@ def test_bundle_author_carries_command_tool_trace_bindings(tmp_path: Path) -> No
     (source / "requirements.txt").write_text("crewai==1.6.1\n")
     authoring = _authoring(tmp_path)
     _write_chat_contract(
-        authoring, command=["python", "agent.py"],
+        authoring,
+        command=["python", "agent.py"],
         interface={"kind": "command", "protocol": "fi.alk"},
     )
     contract_path = authoring / "contract.json"
@@ -314,11 +382,18 @@ def test_bundle_author_carries_command_tool_trace_bindings(tmp_path: Path) -> No
     ]
     contract_path.write_text(json.dumps(contract))
     bundle = author_bundle_v2(
-        source=source, job=_job(connector="auto"), authoring=authoring,
+        source=source,
+        job=_job(connector="auto"),
+        authoring=authoring,
         output=tmp_path / "bundle",
     )
-    process = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
-    assert process.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    process = next(
+        p for p in bundle.processes if p.name == bundle.runtime.control_service
+    )
+    assert (
+        process.environment["HARNESS_TOOL_TRACE"]
+        == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    )
     assert process.environment["ALK_CREWAI_TOOL_TRACE"] == "1"
     assert json.loads(process.environment["ALK_TOOL_TRACE_BINDINGS"]) == [
         {"name": "lookup", "module": "agent_tools", "callable": "lookup"},
@@ -335,30 +410,43 @@ def test_reseal_compiles_tools_added_to_a_traced_command_agent(tmp_path: Path) -
     source.mkdir()
     (source / "agent.py").write_text("print('ready')\n")
     (source / "agent_tools.py").write_text(
-        "def lookup(query): return query\n"
-        "def update(value): return value\n"
+        "def lookup(query): return query\ndef update(value): return value\n"
     )
     (source / "requirements.txt").write_text("requests==2.32.5\n")
     authoring = _authoring(tmp_path)
     _write_chat_contract(
-        authoring, command=["python", "agent.py"],
+        authoring,
+        command=["python", "agent.py"],
         interface={"kind": "command", "protocol": "fi.alk"},
     )
     contract_path = authoring / "contract.json"
     contract = json.loads(contract_path.read_text())
     contract["tools"] = [{"name": "lookup", "args": ["query"]}]
-    contract["tool_entrypoints"] = [{
-        "tool": "lookup", "mode": "import", "module": "agent_tools", "callable": "lookup",
-    }]
+    contract["tool_entrypoints"] = [
+        {
+            "tool": "lookup",
+            "mode": "import",
+            "module": "agent_tools",
+            "callable": "lookup",
+        }
+    ]
     contract_path.write_text(json.dumps(contract))
     bundle = authoring / "environment-bundle"
     author_bundle_v2(
-        source=source, job=_job(connector="auto"), authoring=authoring, output=bundle,
+        source=source,
+        job=_job(connector="auto"),
+        authoring=authoring,
+        output=bundle,
     )
     contract["tools"].append({"name": "update", "args": ["value"]})
-    contract["tool_entrypoints"].append({
-        "tool": "update", "mode": "import", "module": "agent_tools", "callable": "update",
-    })
+    contract["tool_entrypoints"].append(
+        {
+            "tool": "update",
+            "mode": "import",
+            "module": "agent_tools",
+            "callable": "update",
+        }
+    )
     contract_path.write_text(json.dumps(contract))
 
     reseal_scenarios(authoring)
@@ -415,7 +503,8 @@ def test_reseal_binds_a_tool_added_to_a_command_agent_built_with_none(
 
 @pytest.mark.parametrize("trace_version", [1, _SOURCE_TOOL_TRACE_VERSION])
 def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observation(
-    tmp_path: Path, trace_version: int,
+    tmp_path: Path,
+    trace_version: int,
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _files
     from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
@@ -473,7 +562,10 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
         update={
             "processes": processes,
             "files": _files(bundle),
-            "metadata": {**manifest.metadata, "source_tool_trace_version": trace_version},
+            "metadata": {
+                **manifest.metadata,
+                "source_tool_trace_version": trace_version,
+            },
         }
     )
     manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
@@ -508,29 +600,36 @@ def test_reseal_preserves_construct_only_crewai_command_trace(tmp_path: Path) ->
     source.mkdir()
     (source / "agent.py").write_text("print('ready')\n")
     (source / "agent_tools.py").write_text(
-        "class Editor:\n"
-        "    def update(self, value): return value\n"
+        "class Editor:\n    def update(self, value): return value\n"
     )
     (source / "requirements.txt").write_text("crewai==1.6.1\n")
     authoring = _authoring(tmp_path)
     _write_chat_contract(
-        authoring, command=["python", "agent.py"],
+        authoring,
+        command=["python", "agent.py"],
         interface={"kind": "command", "protocol": "fi.alk"},
     )
     contract_path = authoring / "contract.json"
     contract = json.loads(contract_path.read_text())
-    contract["tool_entrypoints"] = [{
-        "tool": "editor", "mode": "construct", "module": "agent_tools",
-        "callable": "Editor.update",
-    }]
+    contract["tool_entrypoints"] = [
+        {
+            "tool": "editor",
+            "mode": "construct",
+            "module": "agent_tools",
+            "callable": "Editor.update",
+        }
+    ]
     contract_path.write_text(json.dumps(contract))
     bundle_path = authoring / "environment-bundle"
     built = author_bundle_v2(
-        source=source, job=_job(connector="auto"), authoring=authoring,
+        source=source,
+        job=_job(connector="auto"),
+        authoring=authoring,
         output=bundle_path,
     )
     original = next(
-        process for process in built.processes
+        process
+        for process in built.processes
         if process.name == built.runtime.control_service
     ).environment
 
@@ -540,7 +639,8 @@ def test_reseal_preserves_construct_only_crewai_command_trace(tmp_path: Path) ->
 
     resealed = load_bundle_v2(bundle_path)
     process = next(
-        item for item in resealed.processes
+        item
+        for item in resealed.processes
         if item.name == resealed.runtime.control_service
     )
     assert process.environment == original
@@ -548,9 +648,13 @@ def test_reseal_preserves_construct_only_crewai_command_trace(tmp_path: Path) ->
         "{{WORLD_DIR}}/agent-tool-calls.jsonl"
     )
     assert process.environment["ALK_CREWAI_TOOL_TRACE"] == "1"
-    assert json.loads(process.environment["ALK_TOOL_TRACE_BINDINGS"]) == [{
-        "name": "editor", "module": "agent_tools", "callable": "Editor.update",
-    }]
+    assert json.loads(process.environment["ALK_TOOL_TRACE_BINDINGS"]) == [
+        {
+            "name": "editor",
+            "module": "agent_tools",
+            "callable": "Editor.update",
+        }
+    ]
     assert resealed.metadata["source_tool_trace_version"] == _SOURCE_TOOL_TRACE_VERSION
 
 
@@ -1088,7 +1192,10 @@ def test_bundle_compiles_discovered_source_tool_entrypoint(tmp_path: Path) -> No
     handler = (output / "handlers" / "lookup_account.py").read_text(encoding="utf-8")
     assert "from customer_tools import lookup_account" in handler
     # The adopted tool is called the way its own signature expects (keywords here), through the shared caller.
-    assert "return settled(call_agent_tool(lookup_account, args, db, state=False))" in handler
+    assert (
+        "return settled(call_agent_tool(lookup_account, args, db, state=False))"
+        in handler
+    )
     load_bundle_v2(output)
     world = GeneratedWorld(":memory:")
     world.handlers["lookup_account"] = handler
@@ -1154,31 +1261,45 @@ def test_bundle_observes_imported_chat_tool_execution(tmp_path: Path) -> None:
         authoring,
         command=["python3", "agent.py"],
         interface={
-            "kind": "http", "protocol": "openai_chat", "port": 8080,
-            "path": "/v1/chat/completions", "include_tools": False,
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "include_tools": False,
         },
     )
     contract_path = authoring / "contract.json"
     contract = json.loads(contract_path.read_text())
     contract["tool_entrypoints"] = [
         {
-            "tool": "search_books", "mode": "import", "module": "agent",
+            "tool": "search_books",
+            "mode": "import",
+            "module": "agent",
             "callable": "search_books",
         }
     ]
     contract_path.write_text(json.dumps(contract))
     bundle = author_bundle_v2(
-        source=source, job=_job(connector="http"), authoring=authoring,
+        source=source,
+        job=_job(connector="http"),
+        authoring=authoring,
         output=tmp_path / "bundle",
     )
     process = next(
         item for item in bundle.processes if item.name == bundle.runtime.control_service
     )
     trace = tmp_path / "agent-tool-calls.jsonl"
-    bootstrap = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
+    bootstrap = (
+        Path(__file__).resolve().parents[2]
+        / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
+    )
     shutil.copy2(bootstrap, source / "sitecustomize.py")
     result = subprocess.run(
-        [sys.executable, "-c", "from agent import search_books; print(search_books('Dune'))"],
+        [
+            sys.executable,
+            "-c",
+            "from agent import search_books; print(search_books('Dune'))",
+        ],
         env={
             **os.environ,
             **{
@@ -1187,7 +1308,9 @@ def test_bundle_observes_imported_chat_tool_execution(tmp_path: Path) -> None:
             },
             "PYTHONPATH": str(source),
         },
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert "'matches': 1" in result.stdout
     records = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -1212,35 +1335,53 @@ def test_tool_registration_is_not_observed_as_tool_execution(tmp_path: Path) -> 
         authoring,
         command=["python3", "agent.py"],
         interface={
-            "kind": "http", "protocol": "openai_chat", "port": 8080,
-            "path": "/chat", "include_tools": False,
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/chat",
+            "include_tools": False,
         },
     )
     contract_path = authoring / "contract.json"
     contract = json.loads(contract_path.read_text())
     contract["tool_entrypoints"] = [
         {
-            "tool": "edit", "mode": "construct", "module": "tools",
-            "callable": "Editor.prepare", "factory": "Editor()",
+            "tool": "edit",
+            "mode": "construct",
+            "module": "tools",
+            "callable": "Editor.prepare",
+            "factory": "Editor()",
         }
     ]
     contract_path.write_text(json.dumps(contract))
     bundle = author_bundle_v2(
-        source=source, job=_job(connector="http"), authoring=authoring,
+        source=source,
+        job=_job(connector="http"),
+        authoring=authoring,
         output=tmp_path / "bundle",
     )
-    process = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
+    process = next(
+        p for p in bundle.processes if p.name == bundle.runtime.control_service
+    )
     trace = tmp_path / "agent-tool-calls.jsonl"
-    bootstrap = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
+    bootstrap = (
+        Path(__file__).resolve().parents[2]
+        / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
+    )
     shutil.copy2(bootstrap, source / "sitecustomize.py")
     result = subprocess.run(
         [sys.executable, "-c", "from tools import Editor; print(Editor.prepare({}))"],
         env={
             **os.environ,
-            **{k: v.replace("{{WORLD_DIR}}", str(tmp_path)) for k, v in process.environment.items()},
+            **{
+                k: v.replace("{{WORLD_DIR}}", str(tmp_path))
+                for k, v in process.environment.items()
+            },
             "PYTHONPATH": str(source),
         },
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert "Edit a file" in result.stdout
     assert not trace.exists(), "Registering a tool does not prove the agent executed it"
@@ -1260,7 +1401,9 @@ def test_auto_voice_contract_compiles_livekit_process_runtime(tmp_path: Path) ->
     contract = json.loads(contract_path.read_text())
     contract["tool_entrypoints"] = [
         {
-            "tool": "search_books", "mode": "import", "module": "agent",
+            "tool": "search_books",
+            "mode": "import",
+            "module": "agent",
             "callable": "search_books",
         }
     ]
@@ -1283,7 +1426,10 @@ def test_auto_voice_contract_compiles_livekit_process_runtime(tmp_path: Path) ->
     assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
     assert "ALK_CREWAI_TOOL_TRACE" not in agent.environment
     assert agent.environment["ALK_OBSERVE_FRAMEWORKS"] == "1"
-    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert (
+        agent.environment["HARNESS_TOOL_TRACE"]
+        == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    )
     assert any("traceai" in json.dumps(command) for command in agent.build_commands)
     assert "target_provider" in agent.secret_purposes
     assert "target_http" not in bundle.capabilities
@@ -1416,7 +1562,9 @@ def test_bundle_rejects_missing_runtime_configuration_after_source_checkout(
         )
 
 
-def test_reviewed_scenario_bundle_defers_target_configuration_until_run(tmp_path: Path) -> None:
+def test_reviewed_scenario_bundle_defers_target_configuration_until_run(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.hosted_entrypoint import require_deferred_agent_settings
     from fi.alk.harness.process_preflight import PreflightError
     from fi.alk.harness.reviewed_build import PIN_FILE
@@ -1431,14 +1579,24 @@ def test_reviewed_scenario_bundle_defers_target_configuration_until_run(tmp_path
     names = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"]
     contract.setdefault("runtime", {})["required_environment"] = {"agent": names}
     path.write_text(json.dumps(contract))
-    kwargs = dict(source=source, job=_job(connector="auto", with_secrets=True),
-                  authoring=authoring, output=tmp_path / "bundle")
+    kwargs = dict(
+        source=source,
+        job=_job(connector="auto", with_secrets=True),
+        authoring=authoring,
+        output=tmp_path / "bundle",
+    )
     with pytest.raises(BundleAuthorError, match="requires_source_pin"):
         author_bundle_v2(**kwargs, reviewed_scenarios_only=True)
     digest = "sha256:" + "4" * 64
-    (authoring / PIN_FILE).write_text(json.dumps({
-        "id": "source_snapshot_" + "4" * 16, "digest": digest, "schema_digest": digest
-    }))
+    (authoring / PIN_FILE).write_text(
+        json.dumps(
+            {
+                "id": "source_snapshot_" + "4" * 16,
+                "digest": digest,
+                "schema_digest": digest,
+            }
+        )
+    )
     with pytest.raises(BundleAuthorError, match="target_runtime_configuration_missing"):
         author_bundle_v2(**kwargs)
     bundle = author_bundle_v2(**kwargs, reviewed_scenarios_only=True)
@@ -1500,7 +1658,9 @@ def test_reviewed_scenario_bundle_releases_overridden_model_key_at_build_and_run
         "provider": "openai",
     }
     with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
-        require_deferred_agent_settings(deferred_bundle, {"ANTHROPIC_API_KEY": "sk-ant"})
+        require_deferred_agent_settings(
+            deferred_bundle, {"ANTHROPIC_API_KEY": "sk-ant"}
+        )
     with pytest.raises(PreflightError, match="OPENAI_API_KEY"):
         require_deferred_agent_settings(
             deferred_bundle, {"DEFAULT_MODEL": "   ", "ANTHROPIC_API_KEY": "sk-ant"}
@@ -1526,12 +1686,17 @@ def test_reviewed_scenario_bundle_releases_overridden_model_key_at_build_and_run
     assert "deferred_agent_model" not in preconfigured_bundle.metadata
 
 
-def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(tmp_path: Path) -> None:
+def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(
+    tmp_path: Path,
+) -> None:
     import asyncio
 
     from fi.alk.harness.bundle_v2 import RuntimeKindV2
     from fi.alk.harness.process_preflight import PreflightError, preflight_bundle
-    from fi.alk.harness.process_runtime import ProcessRuntimeError, ProcessRuntimeProvider
+    from fi.alk.harness.process_runtime import (
+        ProcessRuntimeError,
+        ProcessRuntimeProvider,
+    )
     from fi.alk.harness.reviewed_build import PIN_FILE
 
     source = tmp_path / "repo"
@@ -1540,15 +1705,25 @@ def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(tmp
         "services:\n  ollama:\n    image: ollama/ollama\n"
         "  agent:\n    build: .\n    depends_on: [ollama]\n"
     )
-    (source / "agent.py").write_text("raise AssertionError('target must not execute')\n")
+    (source / "agent.py").write_text(
+        "raise AssertionError('target must not execute')\n"
+    )
     authoring = _authoring(tmp_path)
     _write_callable_contract(authoring)
     digest = "sha256:" + "4" * 64
-    (authoring / PIN_FILE).write_text(json.dumps({
-        "id": "source_snapshot_" + "4" * 16, "digest": digest, "schema_digest": digest
-    }))
+    (authoring / PIN_FILE).write_text(
+        json.dumps(
+            {
+                "id": "source_snapshot_" + "4" * 16,
+                "digest": digest,
+                "schema_digest": digest,
+            }
+        )
+    )
     output = tmp_path / "bundle"
-    kwargs = dict(source=source, job=_job(connector="auto"), authoring=authoring, output=output)
+    kwargs = dict(
+        source=source, job=_job(connector="auto"), authoring=authoring, output=output
+    )
     with pytest.raises(BundleAuthorError, match="engine_unsupported"):
         author_bundle_v2(**kwargs)
     manifest = author_bundle_v2(**kwargs, reviewed_scenarios_only=True)
@@ -1558,9 +1733,14 @@ def test_reviewed_scenarios_keep_unsupported_target_out_of_executable_bundle(tmp
     with pytest.raises(PreflightError, match="ollama"):
         preflight_bundle(output, manifest, parallelism=1, secret_refs={})
     with pytest.raises(ProcessRuntimeError, match="runtime_unsupported"):
-        asyncio.run(ProcessRuntimeProvider().provision(
-            manifest, source=source, bundle_dir=output, work_directory=tmp_path / "run",
-        ))
+        asyncio.run(
+            ProcessRuntimeProvider().provision(
+                manifest,
+                source=source,
+                bundle_dir=output,
+                work_directory=tmp_path / "run",
+            )
+        )
     assert not (tmp_path / "run").exists()
 
 
@@ -1686,7 +1866,8 @@ def test_repository_runtime_environment_rejects_secrets(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("command", [None, ["python", "-m", "app.agent"]])
 def test_callable_contract_compiles_repository_callback_adapter(
-    tmp_path: Path, command: list[str] | None,
+    tmp_path: Path,
+    command: list[str] | None,
 ) -> None:
     source = tmp_path / "ava"
     app = source / "app"
@@ -1739,7 +1920,9 @@ def test_callable_contract_compiles_repository_callback_adapter(
     )
 
 
-def test_a_callback_bundle_with_no_command_has_its_spans_switched_on(tmp_path: Path) -> None:
+def test_a_callback_bundle_with_no_command_has_its_spans_switched_on(
+    tmp_path: Path,
+) -> None:
     from types import SimpleNamespace
 
     from fi.alk.harness import call_runner
@@ -1764,12 +1947,21 @@ def test_a_callback_bundle_with_no_command_has_its_spans_switched_on(tmp_path: P
     )
     provider = object.__new__(ProcessRuntimeProvider)
     provider._manifest = bundle
-    provider._context = SimpleNamespace(work_directory=tmp_path, dispatch_id="", job_id="job-1")
+    provider._context = SimpleNamespace(
+        work_directory=tmp_path, dispatch_id="", job_id="job-1"
+    )
 
-    control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
-    assert {k: control.environment.get(k) for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
+    control = next(
+        p for p in bundle.processes if p.name == bundle.runtime.control_service
+    )
+    assert {
+        k: control.environment.get(k) for k in _CALLBACK_SPAN_ENVIRONMENT
+    } == _CALLBACK_SPAN_ENVIRONMENT
     assert control.build_commands[-1] == framework_instrumentation_command()
-    assert provider._control_metadata(0)["tool_spans_join"] == call_runner.SPANS_INTO_AN_EMPTY_LIST
+    assert (
+        provider._control_metadata(0)["tool_spans_join"]
+        == call_runner.SPANS_INTO_AN_EMPTY_LIST
+    )
 
 
 def _callback_source(tmp_path: Path, requirements: str = "agent-simulate\n") -> Path:
@@ -1788,17 +1980,24 @@ def _control(plan):
     return next(p for p in plan.processes if p.name == plan.control_service)
 
 
-def test_the_callback_span_switch_adds_only_the_switch_and_its_install(tmp_path: Path) -> None:
+def test_the_callback_span_switch_adds_only_the_switch_and_its_install(
+    tmp_path: Path,
+) -> None:
     """The control process differs from kit dev's only by the span switch, its marker, the trace file and the
     instrumentor install. The CrewAI observer, which writes calls of its own, stays off."""
     source = _callback_source(tmp_path, "agent-simulate\ncrewai==1.6.1\n")
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_runtime={"language": "python"},
-        contract_interface_kind="callable", contract_modality="chat",
+        source,
+        _job(connector="auto"),
+        contract_runtime={"language": "python"},
+        contract_interface_kind="callable",
+        contract_modality="chat",
     )
     control = _control(plan)
     assert "ALK_CALLBACK_ENTRYPOINT" in control.environment
-    switch = {k: v for k, v in control.environment.items() if k in _CALLBACK_SPAN_ENVIRONMENT}
+    switch = {
+        k: v for k, v in control.environment.items() if k in _CALLBACK_SPAN_ENVIRONMENT
+    }
     assert switch == _CALLBACK_SPAN_ENVIRONMENT
     assert "ALK_CREWAI_TOOL_TRACE" not in control.environment
     assert control.build_commands[-1] == framework_instrumentation_command()
@@ -1809,26 +2008,44 @@ def test_the_callback_span_switch_adds_only_the_switch_and_its_install(tmp_path:
 
 def test_a_voice_agent_gets_no_callback_span_switch(tmp_path: Path) -> None:
     plan = resolve_environment_plan(
-        _callback_source(tmp_path), _job(connector="auto"), contract_runtime={"language": "python"},
-        contract_interface_kind="callable", contract_modality="voice",
+        _callback_source(tmp_path),
+        _job(connector="auto"),
+        contract_runtime={"language": "python"},
+        contract_interface_kind="callable",
+        contract_modality="voice",
     )
     # Its tool calls are traced by its LiveKit worker, and its spans are read for hand-offs, as on kit dev; the reader
     # joins them as kit dev does.
-    assert all("ALK_TOOL_SPANS_JOIN" not in (getattr(p, "environment", None) or {}) for p in plan.processes)
     assert all(
-        sum(step == framework_instrumentation_command() for step in getattr(p, "build_commands", [])) <= 1
+        "ALK_TOOL_SPANS_JOIN" not in (getattr(p, "environment", None) or {})
+        for p in plan.processes
+    )
+    assert all(
+        sum(
+            step == framework_instrumentation_command()
+            for step in getattr(p, "build_commands", [])
+        )
+        <= 1
         for p in plan.processes
     )
 
 
-def test_a_callback_bundle_with_a_runtime_command_keeps_kit_devs_reading(tmp_path: Path) -> None:
+def test_a_callback_bundle_with_a_runtime_command_keeps_kit_devs_reading(
+    tmp_path: Path,
+) -> None:
     """Kit dev already switched its spans on through the command; it gets no marker, so the reader joins them as kit dev
     does, and the tracer leaves `unreachable` tools to the spans as on kit dev."""
     source = _callback_source(tmp_path)
     plan = resolve_environment_plan(
-        source, _job(connector="auto"),
-        contract_runtime={"language": "python", "execution": "native", "command": ["python", "-m", "app.agent"]},
-        contract_interface_kind="callable", contract_modality="chat",
+        source,
+        _job(connector="auto"),
+        contract_runtime={
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "-m", "app.agent"],
+        },
+        contract_interface_kind="callable",
+        contract_modality="chat",
     )
     control = _control(plan)
     assert "ALK_CALLBACK_ENTRYPOINT" in control.environment
@@ -1844,42 +2061,73 @@ def test_the_builds_span_marker_declared_in_alk_yaml_is_refused(tmp_path: Path) 
         'schema_version: "1"\nruntime:\n  environment:\n    ALK_TOOL_SPANS_JOIN: empty_list_only\n',
         encoding="utf-8",
     )
-    with pytest.raises(BundleAuthorError, match="runtime_environment_reserved_name: ALK_TOOL_SPANS_JOIN"):
+    with pytest.raises(
+        BundleAuthorError,
+        match="runtime_environment_reserved_name: ALK_TOOL_SPANS_JOIN",
+    ):
         resolve_environment_plan(
-            source, _job(connector="auto"), contract_runtime={"language": "python"},
-            contract_interface_kind="callable", contract_modality="chat",
+            source,
+            _job(connector="auto"),
+            contract_runtime={"language": "python"},
+            contract_interface_kind="callable",
+            contract_modality="chat",
         )
 
 
-def test_the_builds_span_marker_in_a_compose_services_environment_is_refused(tmp_path: Path) -> None:
-    (tmp_path / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "main.py"]\n')
+def test_the_builds_span_marker_in_a_compose_services_environment_is_refused(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "Dockerfile").write_text(
+        'FROM python:3.12\nCMD ["python", "main.py"]\n'
+    )
     (tmp_path / "docker-compose.yml").write_text(
         "services:\n"
         "  backend:\n    build: .\n    ports: [{target: 8000, published: 8000}]\n"
         "    environment: {ALK_TOOL_SPANS_JOIN: empty_list_only}\n"
     )
-    with pytest.raises(BundleAuthorError, match="runtime_environment_reserved_name: ALK_TOOL_SPANS_JOIN"):
+    with pytest.raises(
+        BundleAuthorError,
+        match="runtime_environment_reserved_name: ALK_TOOL_SPANS_JOIN",
+    ):
         resolve_environment_plan(
-            tmp_path, _job(connector="auto"), contract_modality="chat", contract_interface_kind="http",
-            contract_runtime={"command": ["python", "main.py"], "interface": {"kind": "http", "port": 8000}},
+            tmp_path,
+            _job(connector="auto"),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime={
+                "command": ["python", "main.py"],
+                "interface": {"kind": "http", "port": 8000},
+            },
         )
 
 
-def test_the_builds_span_marker_in_a_config_files_public_values_is_refused(tmp_path: Path) -> None:
+def test_the_builds_span_marker_in_a_config_files_public_values_is_refused(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "agent.py").write_text("print('hello')")
     runtime = {
         "execution": "native",
         "command": ["python", "agent.py"],
-        "config_files": {".env": {"values": {"ALK_TOOL_SPANS_JOIN": "empty_list_only"}}},
+        "config_files": {
+            ".env": {"values": {"ALK_TOOL_SPANS_JOIN": "empty_list_only"}}
+        },
     }
-    with pytest.raises(BundleAuthorError, match="runtime_environment_reserved_name: ALK_TOOL_SPANS_JOIN"):
+    with pytest.raises(
+        BundleAuthorError,
+        match="runtime_environment_reserved_name: ALK_TOOL_SPANS_JOIN",
+    ):
         resolve_environment_plan(
-            tmp_path, _job(connector="auto"), contract_modality="chat", contract_interface_kind="command",
+            tmp_path,
+            _job(connector="auto"),
+            contract_modality="chat",
+            contract_interface_kind="command",
             contract_runtime=runtime,
         )
 
 
-def test_a_non_callback_bundle_that_declares_the_callback_name_keeps_kit_devs_environment(tmp_path: Path) -> None:
+def test_a_non_callback_bundle_that_declares_the_callback_name_keeps_kit_devs_environment(
+    tmp_path: Path,
+) -> None:
     """The switch follows the build's own finding that the agent is a callback, not a name in the environment."""
 
     def control_of(folder: str, declare: bool):
@@ -1893,14 +2141,20 @@ def test_a_non_callback_bundle_that_declares_the_callback_name_keeps_kit_devs_en
                 encoding="utf-8",
             )
         plan = resolve_environment_plan(
-            source, _job(connector="auto"), contract_runtime={"language": "python"},
-            contract_interface_kind=None, contract_modality="chat",
+            source,
+            _job(connector="auto"),
+            contract_runtime={"language": "python"},
+            contract_interface_kind=None,
+            contract_modality="chat",
         )
         return _control(plan), _observed_by_frameworks(plan.processes)
 
     plain, plain_observed = control_of("plain", declare=False)
     declared, declared_observed = control_of("declared", declare=True)
-    assert declared.environment == {**plain.environment, "ALK_CALLBACK_ENTRYPOINT": "agent:run"}
+    assert declared.environment == {
+        **plain.environment,
+        "ALK_CALLBACK_ENTRYPOINT": "agent:run",
+    }
     assert declared.build_commands == plain.build_commands
     assert declared_observed == plain_observed
 
@@ -2047,12 +2301,16 @@ def test_six_supported_shapes_produce_preflight_clean_bundle(
         # Only the world's door, as its own user, reaches the database as the door's role; the agent's tools never.
         by_name = {process.name: process for process in loaded.processes}
         assert by_name["tool-proxy"].user is ProcessUser.SVC_DOOR
-        assert by_name["tool-proxy"].environment["DATABASE_URL"] == "{{WORLD_DOOR_DATABASE_URL}}"
+        assert (
+            by_name["tool-proxy"].environment["DATABASE_URL"]
+            == "{{WORLD_DOOR_DATABASE_URL}}"
+        )
         assert by_name["tools-api"].user is ProcessUser.SVC_TOOLS
         assert [
             name
             for name, process in by_name.items()
-            if "WORLD_DOOR_DATABASE_URL" in json.dumps(getattr(process, "environment", {}))
+            if "WORLD_DOOR_DATABASE_URL"
+            in json.dumps(getattr(process, "environment", {}))
         ] == ["tool-proxy"]
     # A build says it is one, so the platform never takes its seal for a chat's reseal.
     assert loaded.metadata["sealed_from"] == "build"
@@ -2235,7 +2493,6 @@ def test_native_multi_store_contract_uses_source_compose_dependency_topology(
     assert plan.capabilities["cache_redis"].service == "cache"
 
 
-
 def test_native_multi_store_contract_reads_stores_listed_only_in_contract_dependencies(
     tmp_path: Path,
 ) -> None:
@@ -2296,59 +2553,134 @@ def test_a_native_contract_whose_tools_call_the_shipped_tools_api_runs_it_behind
 ) -> None:
     """The same returns app was authored once as Compose (door, worker channels) and once as native: its Compose file
     ships the tools-api its tools call, so both must run that service behind the world's door."""
-    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent"
+    )
     runtime = {
-        "language": "python", "version": "3.11", "execution": "native", "command": ["python", "agent.py"],
+        "language": "python",
+        "version": "3.11",
+        "execution": "native",
+        "command": ["python", "agent.py"],
         "interface": {
-            "kind": "http", "protocol": "openai_chat", "port": 8080,
-            "path": "/v1/chat/completions", "health_path": "/health",
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
         },
     }
     dependencies = [
-        {"name": "returns_ledger", "kind": "service", "engine": "http",
-         "reached": {"dsn_env": "RETURNS_API_URL", "host": "127.0.0.1", "port": 8090},
-         "used_by": ["get_order", "list_refunds", "update_order_status", "issue_refund"]},
+        {
+            "name": "returns_ledger",
+            "kind": "service",
+            "engine": "http",
+            "reached": {
+                "dsn_env": "RETURNS_API_URL",
+                "host": "127.0.0.1",
+                "port": 8090,
+            },
+            "used_by": [
+                "get_order",
+                "list_refunds",
+                "update_order_status",
+                "issue_refund",
+            ],
+        },
     ]
 
     # As that build wrote them: the tools as the agent module's own functions.
     entrypoints = [
-        {"tool": name, "mode": "import", "module": "agent", "callable": name, "endpoint": endpoint, "method": "POST"}
-        for name, endpoint in (("get_order", "orders/get"), ("list_refunds", "refunds/list"),
-                               ("update_order_status", "orders/status"), ("issue_refund", "refunds/issue"))
+        {
+            "tool": name,
+            "mode": "import",
+            "module": "agent",
+            "callable": name,
+            "endpoint": endpoint,
+            "method": "POST",
+        }
+        for name, endpoint in (
+            ("get_order", "orders/get"),
+            ("list_refunds", "refunds/list"),
+            ("update_order_status", "orders/status"),
+            ("issue_refund", "refunds/issue"),
+        )
     ]
 
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat",
-        contract_interface_kind="http", contract_runtime=runtime,
-        runtime_dependencies=dependencies, tool_entrypoints=entrypoints,
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        runtime_dependencies=dependencies,
+        tool_entrypoints=entrypoints,
     )
 
     assert plan.packaging == "compose"
-    assert {process.name for process in plan.processes} >= {"agent", "tools-api", "tool-proxy"}
+    assert {process.name for process in plan.processes} >= {
+        "agent",
+        "tools-api",
+        "tool-proxy",
+    }
     assert plan.capabilities["tool_proxy"].service == "tool-proxy"
 
 
-def test_an_agent_in_a_subfolder_runs_the_tools_api_its_own_folder_s_compose_file_ships(tmp_path: Path) -> None:
+def test_an_agent_in_a_subfolder_runs_the_tools_api_its_own_folder_s_compose_file_ships(
+    tmp_path: Path,
+) -> None:
     """The agent's folder, not the repository root, holds the Compose file that ships its tools-api."""
-    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent"
+    )
     source = tmp_path / "source"
-    shutil.copytree(fixture, source / "apps" / "returns", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(
+        fixture,
+        source / "apps" / "returns",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     runtime = {
-        "language": "python", "execution": "native", "command": ["python", "agent.py"],
-        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                      "path": "/v1/chat/completions", "health_path": "/health"},
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+        "interface": {
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
+        },
     }
     entrypoints = [
-        {"tool": "get_order", "mode": "service", "service": "tools-api", "endpoint": "orders/get", "method": "POST"},
+        {
+            "tool": "get_order",
+            "mode": "service",
+            "service": "tools-api",
+            "endpoint": "orders/get",
+            "method": "POST",
+        },
     ]
 
     plan = resolve_environment_plan(
-        source, _github_job("apps/returns"), contract_modality="chat",
-        contract_interface_kind="http", contract_runtime=runtime, tool_entrypoints=entrypoints,
+        source,
+        _github_job("apps/returns"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        tool_entrypoints=entrypoints,
     )
 
     assert plan.packaging == "compose"
-    assert {process.name for process in plan.processes} >= {"agent", "tools-api", "tool-proxy"}
+    assert {process.name for process in plan.processes} >= {
+        "agent",
+        "tools-api",
+        "tool-proxy",
+    }
 
 
 def test_tools_routed_to_the_shipped_tools_api_run_it_and_give_each_worker_its_channel_with_no_dependency_listed(
@@ -2359,61 +2691,161 @@ def test_tools_routed_to_the_shipped_tools_api_run_it_and_give_each_worker_its_c
     and every worker tool call failed at once; the tools' own routing says the service must run behind the door."""
     from fi.alk.harness.bundle_author_v2 import _with_worker_channels
 
-    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent"
+    )
     runtime = {
-        "language": "python", "execution": "native", "command": ["python", "agent.py"],
-        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                      "path": "/v1/chat/completions", "health_path": "/health"},
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+        "interface": {
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
+        },
     }
-    model_only = [{"name": "model_provider", "kind": "inference", "engine": "openai_or_anthropic",
-                   "reached": {"dsn_env": "ANTHROPIC_API_KEY"}, "used_by": []}]
-    entrypoints = [
-        {"tool": name, "mode": "service", "service": "tools-api", "endpoint": endpoint, "method": "POST"}
-        for name, endpoint in (("get_order", "orders/get"), ("list_refunds", "refunds/list"),
-                               ("update_order_status", "orders/update_status"), ("issue_refund", "refunds/issue"))
+    model_only = [
+        {
+            "name": "model_provider",
+            "kind": "inference",
+            "engine": "openai_or_anthropic",
+            "reached": {"dsn_env": "ANTHROPIC_API_KEY"},
+            "used_by": [],
+        }
     ]
-    contract = {"agent": "returns", "workers": [
-        {"id": "order_lookup", "binding": "separate", "address_env": "ORDER_LOOKUP_API_URL",
-         "tools": ["get_order", "list_refunds", "update_order_status"]},
-        {"id": "refund", "binding": "separate", "address_env": "REFUND_API_URL",
-         "tools": ["list_refunds", "issue_refund"]},
-    ]}
+    entrypoints = [
+        {
+            "tool": name,
+            "mode": "service",
+            "service": "tools-api",
+            "endpoint": endpoint,
+            "method": "POST",
+        }
+        for name, endpoint in (
+            ("get_order", "orders/get"),
+            ("list_refunds", "refunds/list"),
+            ("update_order_status", "orders/update_status"),
+            ("issue_refund", "refunds/issue"),
+        )
+    ]
+    contract = {
+        "agent": "returns",
+        "workers": [
+            {
+                "id": "order_lookup",
+                "binding": "separate",
+                "address_env": "ORDER_LOOKUP_API_URL",
+                "tools": ["get_order", "list_refunds", "update_order_status"],
+            },
+            {
+                "id": "refund",
+                "binding": "separate",
+                "address_env": "REFUND_API_URL",
+                "tools": ["list_refunds", "issue_refund"],
+            },
+        ],
+    }
 
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat",
-        contract_interface_kind="http", contract_runtime=runtime,
-        runtime_dependencies=model_only, tool_entrypoints=entrypoints,
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        runtime_dependencies=model_only,
+        tool_entrypoints=entrypoints,
     )
 
     assert plan.packaging == "compose"
-    assert {process.name for process in plan.processes} >= {"agent", "tools-api", "tool-proxy"}
-    (agent,) = [p.environment for p in _with_worker_channels(plan, contract).processes if p.name == "agent"]
-    assert agent["ORDER_LOOKUP_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_order_lookup}}"
+    assert {process.name for process in plan.processes} >= {
+        "agent",
+        "tools-api",
+        "tool-proxy",
+    }
+    (agent,) = [
+        p.environment
+        for p in _with_worker_channels(plan, contract).processes
+        if p.name == "agent"
+    ]
+    assert (
+        agent["ORDER_LOOKUP_API_URL"]
+        == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_order_lookup}}"
+    )
     assert agent["REFUND_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_refund}}"
 
 
-def test_tools_the_agent_serves_by_calling_the_fronted_tools_api_are_the_proxy_s_to_record_and_fault() -> None:
+def test_tools_the_agent_serves_by_calling_the_fronted_tools_api_are_the_proxy_s_to_record_and_fault() -> (
+    None
+):
     """As a live Compose build sealed them: the tools as the agent module's own functions calling the shipped
     tools-api, run behind the tool proxy. Read as in-process tools, every call the proxy logged counted as one the
     door never recorded and no fault applied; sealed as the service's tools, the proxy's rows account for each."""
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _tools_behind_the_proxy
-    from fi.alk.harness.call_runner import evidence_notices, fault_notices, in_process_tools
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        _tool_proxy_process,
+        _tools_behind_the_proxy,
+    )
+    from fi.alk.harness.call_runner import (
+        evidence_notices,
+        fault_notices,
+        in_process_tools,
+    )
     from fi.alk.harness.world.runtime import Call
 
-    contract = {"agent": "returns", "tool_entrypoints": [
-        {"tool": "get_order", "mode": "import", "module": "agent", "callable": "get_order",
-         "endpoint": "orders/get", "method": "POST"},
-        {"tool": "issue_refund", "mode": "import", "module": "agent", "callable": "issue_refund",
-         "endpoint": "refunds/issue", "method": "POST", "door_unreached": "in_process_unbound"},
-        # Its own code, calling no route: still the agent's.
-        {"tool": "summarise", "mode": "import", "module": "agent", "callable": "summarise"},
-        # Calling another host, not the shipped service: the proxy never sees it, so it stays the agent's.
-        {"tool": "charge", "mode": "import", "module": "agent", "callable": "charge",
-         "endpoint": "https://payments.example.com/v1/charges", "method": "POST"},
-        {"tool": "list_refunds", "mode": "import", "module": "agent", "callable": "list_refunds",
-         "endpoint": "http://tools-api:8080/refunds/list", "method": "POST"},
-    ]}
-    agent = _tool_proxy_process().model_copy(update={"name": "agent", "environment": {}, "depends_on": []})
+    contract = {
+        "agent": "returns",
+        "tool_entrypoints": [
+            {
+                "tool": "get_order",
+                "mode": "import",
+                "module": "agent",
+                "callable": "get_order",
+                "endpoint": "orders/get",
+                "method": "POST",
+            },
+            {
+                "tool": "issue_refund",
+                "mode": "import",
+                "module": "agent",
+                "callable": "issue_refund",
+                "endpoint": "refunds/issue",
+                "method": "POST",
+                "door_unreached": "in_process_unbound",
+            },
+            # Its own code, calling no route: still the agent's.
+            {
+                "tool": "summarise",
+                "mode": "import",
+                "module": "agent",
+                "callable": "summarise",
+            },
+            # Calling another host, not the shipped service: the proxy never sees it, so it stays the agent's.
+            {
+                "tool": "charge",
+                "mode": "import",
+                "module": "agent",
+                "callable": "charge",
+                "endpoint": "https://payments.example.com/v1/charges",
+                "method": "POST",
+            },
+            {
+                "tool": "list_refunds",
+                "mode": "import",
+                "module": "agent",
+                "callable": "list_refunds",
+                "endpoint": "http://tools-api:8080/refunds/list",
+                "method": "POST",
+            },
+        ],
+    }
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {}, "depends_on": []}
+    )
     proxied = EnvironmentPlanV2(
         packaging="compose",
         control_service="agent",
@@ -2431,32 +2863,70 @@ def test_tools_the_agent_serves_by_calling_the_fronted_tools_api_are_the_proxy_s
 
     # The rows the proxy keeps: the route's last part as `name`, the agent's tool beside it.
     log = [
-        {"action": "orders.get", "name": "get", "agent_tool": "get_order", "outcome": "read"},
-        {"action": "refunds.issue", "name": "issue", "agent_tool": "issue_refund", "outcome": "faulted",
-         "error": "timeout_before_commit"},
+        {
+            "action": "orders.get",
+            "name": "get",
+            "agent_tool": "get_order",
+            "outcome": "read",
+        },
+        {
+            "action": "refunds.issue",
+            "name": "issue",
+            "agent_tool": "issue_refund",
+            "outcome": "faulted",
+            "error": "timeout_before_commit",
+        },
     ]
-    calls = [Call(name="get_order", arguments={}), Call(name="issue_refund", arguments={})]
+    calls = [
+        Call(name="get_order", arguments={}),
+        Call(name="issue_refund", arguments={}),
+    ]
     assert evidence_notices(log, calls, in_process_tools(sealed)) == []
     fault = {"action": "refunds.issue", "on_call": 1, "mode": "timeout_before_commit"}
     assert fault_notices([fault], log, calls, contract=contract)
     assert fault_notices([fault], log, calls, contract=sealed) == []
 
 
-def test_an_unreachable_tool_is_the_service_s_only_when_it_calls_a_route_of_the_fronted_tool_service() -> None:
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _tools_behind_the_proxy
+def test_an_unreachable_tool_is_the_service_s_only_when_it_calls_a_route_of_the_fronted_tool_service() -> (
+    None
+):
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        _tool_proxy_process,
+        _tools_behind_the_proxy,
+    )
 
     def entry(tool, endpoint):
-        return {"tool": tool, "mode": "unreachable", "module": "agent", "callable": tool, "endpoint": endpoint,
-                "method": "POST"}
+        return {
+            "tool": tool,
+            "mode": "unreachable",
+            "module": "agent",
+            "callable": tool,
+            "endpoint": endpoint,
+            "method": "POST",
+        }
 
     contract = {
         "agent": "returns",
-        "runtime": {"tool_service": {"command": ["python", "ledger.py"], "port": 8090,
-                                     "url_environment": "RETURNS_API_URL"}},
+        "runtime": {
+            "tool_service": {
+                "command": ["python", "ledger.py"],
+                "port": 8090,
+                "url_environment": "RETURNS_API_URL",
+            }
+        },
         "dependencies": [
-            {"name": "ledger", "reached": {"dsn_env": "RETURNS_API_URL"}, "used_by": ["get_order"]},
+            {
+                "name": "ledger",
+                "reached": {"dsn_env": "RETURNS_API_URL"},
+                "used_by": ["get_order"],
+            },
             # Another API the app calls with a bare path of its own: never the tool service's.
-            {"name": "payments", "reached": {"dsn_env": "PAYMENTS_API_URL"}, "used_by": ["charge_card"]},
+            {
+                "name": "payments",
+                "reached": {"dsn_env": "PAYMENTS_API_URL"},
+                "used_by": ["charge_card"],
+            },
         ],
         "tool_entrypoints": [
             entry("get_order", "orders/get"),
@@ -2465,7 +2935,9 @@ def test_an_unreachable_tool_is_the_service_s_only_when_it_calls_a_route_of_the_
             entry("charge_card", "charges/create"),
         ],
     }
-    agent = _tool_proxy_process().model_copy(update={"name": "agent", "environment": {}, "depends_on": []})
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {}, "depends_on": []}
+    )
     plan = EnvironmentPlanV2(
         packaging="compose",
         control_service="agent",
@@ -2473,7 +2945,10 @@ def test_an_unreachable_tool_is_the_service_s_only_when_it_calls_a_route_of_the_
         capabilities={},
         readiness=(),
     )
-    sealed = {one["tool"]: one["mode"] for one in _tools_behind_the_proxy(plan, contract)["tool_entrypoints"]}
+    sealed = {
+        one["tool"]: one["mode"]
+        for one in _tools_behind_the_proxy(plan, contract)["tool_entrypoints"]
+    }
     assert sealed == {
         "get_order": "service",
         "summarise": "unreachable",
@@ -2483,39 +2958,92 @@ def test_an_unreachable_tool_is_the_service_s_only_when_it_calls_a_route_of_the_
 
 
 @pytest.mark.parametrize("mode", ["import", "unreachable"])
-def test_the_returns_app_seals_behind_the_tool_proxy_with_a_channel_per_worker(tmp_path: Path, mode: str) -> None:
+def test_the_returns_app_seals_behind_the_tool_proxy_with_a_channel_per_worker(
+    tmp_path: Path, mode: str
+) -> None:
     """As a live build authored it: the ledger listed under `dependencies` only, the tools as the agent module's
     functions calling its routes. Sealed in process, its workers had no ledger and the door saw none of their calls;
     the shipped tools-api runs behind the tool proxy, and each worker reaches it on its own channel."""
-    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent"
+    )
     authoring = _authoring(tmp_path)
-    routes = (("get_order", "orders/get"), ("list_refunds", "refunds/list"),
-              ("update_order_status", "orders/update_status"), ("issue_refund", "refunds/issue"))
+    routes = (
+        ("get_order", "orders/get"),
+        ("list_refunds", "refunds/list"),
+        ("update_order_status", "orders/update_status"),
+        ("issue_refund", "refunds/issue"),
+    )
     contract = {
         "modality": "chat",
         "data_store": {"kind": "in_process", "configured_by": "RETURNS_API_URL"},
         "runtime": {
-            "language": "python", "execution": "native", "command": ["python", "agent.py"], "workdir": "",
-            "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                          "path": "/v1/chat/completions", "health_path": "/health"},
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
+            "workdir": "",
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8080,
+                "path": "/v1/chat/completions",
+                "health_path": "/health",
+            },
         },
-        "tools": [{"name": name, "args": ["order_id"], "description": name} for name, _ in routes],
+        "tools": [
+            {"name": name, "args": ["order_id"], "description": name}
+            for name, _ in routes
+        ],
         "tool_entrypoints": [
             # `unreachable`: the OpenAI Agents SDK's `@function_tool` defs, recorded as the reading guidance says.
-            {"tool": name, "mode": mode, "module": "agent", "callable": name, "endpoint": endpoint,
-             "method": "POST"}
+            {
+                "tool": name,
+                "mode": mode,
+                "module": "agent",
+                "callable": name,
+                "endpoint": endpoint,
+                "method": "POST",
+            }
             for name, endpoint in routes
         ],
-        "runtime_dependencies": [{"name": "model-inference", "kind": "inference", "engine": "",
-                                  "reached": {"dsn_env": "OPENAI_API_KEY"}, "used_by": []}],
-        "dependencies": [{"name": "returns-ledger", "kind": "service", "engine": "python/http",
-                          "reached": {"dsn_env": "RETURNS_API_URL"}, "used_by": [name for name, _ in routes]}],
+        "runtime_dependencies": [
+            {
+                "name": "model-inference",
+                "kind": "inference",
+                "engine": "",
+                "reached": {"dsn_env": "OPENAI_API_KEY"},
+                "used_by": [],
+            }
+        ],
+        "dependencies": [
+            {
+                "name": "returns-ledger",
+                "kind": "service",
+                "engine": "python/http",
+                "reached": {"dsn_env": "RETURNS_API_URL"},
+                "used_by": [name for name, _ in routes],
+            }
+        ],
         "workers": [
-            {"id": "order_lookup", "name": "Order-lookup worker", "binding": "separate",
-             "address_env": "ORDER_LOOKUP_API_URL", "tools": ["get_order", "list_refunds", "update_order_status"],
-             "allowed_tools": ["get_order", "list_refunds"]},
-            {"id": "refund", "name": "Refund worker", "binding": "separate", "address_env": "REFUND_API_URL",
-             "tools": ["list_refunds", "issue_refund"], "allowed_tools": ["list_refunds", "issue_refund"]},
+            {
+                "id": "order_lookup",
+                "name": "Order-lookup worker",
+                "binding": "separate",
+                "address_env": "ORDER_LOOKUP_API_URL",
+                "tools": ["get_order", "list_refunds", "update_order_status"],
+                "allowed_tools": ["get_order", "list_refunds"],
+            },
+            {
+                "id": "refund",
+                "name": "Refund worker",
+                "binding": "separate",
+                "address_env": "REFUND_API_URL",
+                "tools": ["list_refunds", "issue_refund"],
+                "allowed_tools": ["list_refunds", "issue_refund"],
+            },
         ],
     }
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
@@ -2524,8 +3052,10 @@ def test_the_returns_app_seals_behind_the_tool_proxy_with_a_channel_per_worker(t
 
     output = tmp_path / "bundle"
     manifest = author_bundle_v2(
-        source=source, job=_job(connector="auto", metadata={"generic_harness_v1": True}),
-        authoring=authoring, output=output,
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
     )
 
     door = json.loads((output / "door.json").read_text())
@@ -2533,8 +3063,14 @@ def test_the_returns_app_seals_behind_the_tool_proxy_with_a_channel_per_worker(t
     assert (output / "generated" / "tool-proxy" / "permissions.json").is_file()
     assert not (output / "generated" / "world-door").exists()
     agent = next(process for process in manifest.processes if process.name == "agent")
-    assert agent.environment["ORDER_LOOKUP_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_order_lookup}}"
-    assert agent.environment["REFUND_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_refund}}"
+    assert (
+        agent.environment["ORDER_LOOKUP_API_URL"]
+        == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_order_lookup}}"
+    )
+    assert (
+        agent.environment["REFUND_API_URL"]
+        == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_refund}}"
+    )
     # Rendered for a world, each is the tool proxy's address under that worker's own token.
     from fi.alk.harness.process_runtime import render_template
 
@@ -2542,55 +3078,114 @@ def test_the_returns_app_seals_behind_the_tool_proxy_with_a_channel_per_worker(t
     world.mkdir(parents=True)
     rendered = {
         name: render_template(
-            agent.environment[name], process_name="agent", world_index=0, world_dir=world, port_plan=None,
+            agent.environment[name],
+            process_name="agent",
+            world_index=0,
+            world_dir=world,
+            port_plan=None,
             configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:9100"},
         )
         for name in ("ORDER_LOOKUP_API_URL", "REFUND_API_URL")
     }
-    channels = json.loads((world.parent / "tool-proxy" / "worker-channels.json").read_text())
+    channels = json.loads(
+        (world.parent / "tool-proxy" / "worker-channels.json").read_text()
+    )
     assert {name: url.rsplit("/", 1)[0] for name, url in rendered.items()} == {
-        "ORDER_LOOKUP_API_URL": "http://127.0.0.1:9100/w", "REFUND_API_URL": "http://127.0.0.1:9100/w"
+        "ORDER_LOOKUP_API_URL": "http://127.0.0.1:9100/w",
+        "REFUND_API_URL": "http://127.0.0.1:9100/w",
     }
-    assert {channels[url.rsplit("/", 1)[1]] for url in rendered.values()} == {"order_lookup", "refund"}
+    assert {channels[url.rsplit("/", 1)[1]] for url in rendered.values()} == {
+        "order_lookup",
+        "refund",
+    }
     sealed = json.loads((output / "contract.json").read_text())
-    assert {(one["mode"], one["service"]) for one in sealed["tool_entrypoints"]} == {("service", "tools-api")}
+    assert {(one["mode"], one["service"]) for one in sealed["tool_entrypoints"]} == {
+        ("service", "tools-api")
+    }
     # The sealed contract is what certification reads: every tool has its service seam.
     from fi.alk.harness.contract import AgentContract
-    from fi.alk.harness.tool_certification import ToolAvailability, certify_tool_inventory
+    from fi.alk.harness.tool_certification import (
+        ToolAvailability,
+        certify_tool_inventory,
+    )
 
-    report = certify_tool_inventory(AgentContract.model_validate(sealed), output, external_provider=False, source=source)
+    report = certify_tool_inventory(
+        AgentContract.model_validate(sealed),
+        output,
+        external_provider=False,
+        source=source,
+    )
     assert {row.tool: row.availability for row in report.tools} == {
         name: ToolAvailability.RUNTIME_ONLY for name, _ in routes
     }
 
 
-def test_an_app_authored_as_compose_is_observed_for_its_hand_offs_behind_the_tool_proxy(tmp_path: Path) -> None:
+def test_an_app_authored_as_compose_is_observed_for_its_hand_offs_behind_the_tool_proxy(
+    tmp_path: Path,
+) -> None:
     """As a live build authored it: the runtime is the source's Compose service, so the contract names no command.
     Sealed without the framework observation, the agent wrote no hand-off and no worker's call; it gets the same
     observation as a native agent."""
-    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent"
+    )
     authoring = _authoring(tmp_path)
-    routes = (("get_order", "orders/get"), ("list_refunds", "refunds/list"),
-              ("update_order_status", "orders/update_status"), ("issue_refund", "refunds/issue"))
+    routes = (
+        ("get_order", "orders/get"),
+        ("list_refunds", "refunds/list"),
+        ("update_order_status", "orders/update_status"),
+        ("issue_refund", "refunds/issue"),
+    )
     contract = {
         "modality": "chat",
         "data_store": {"kind": "none"},
         "runtime": {
-            "language": "", "execution": "compose", "command": [], "compose_file": "docker-compose.yml",
-            "service": "agent", "workdir": "",
-            "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                          "path": "/v1/chat/completions", "health_path": "/health"},
+            "language": "",
+            "execution": "compose",
+            "command": [],
+            "compose_file": "docker-compose.yml",
+            "service": "agent",
+            "workdir": "",
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8080,
+                "path": "/v1/chat/completions",
+                "health_path": "/health",
+            },
         },
-        "tools": [{"name": name, "args": ["order_id"], "description": name} for name, _ in routes],
+        "tools": [
+            {"name": name, "args": ["order_id"], "description": name}
+            for name, _ in routes
+        ],
         "tool_entrypoints": [
-            {"tool": name, "mode": "service", "service": "tools-api", "endpoint": endpoint, "method": "POST"}
+            {
+                "tool": name,
+                "mode": "service",
+                "service": "tools-api",
+                "endpoint": endpoint,
+                "method": "POST",
+            }
             for name, endpoint in routes
         ],
         "workers": [
-            {"id": "order_lookup", "name": "Order-lookup worker", "binding": "separate",
-             "address_env": "ORDER_LOOKUP_API_URL", "tools": ["get_order", "list_refunds", "update_order_status"]},
-            {"id": "refund", "name": "Refund worker", "binding": "separate", "address_env": "REFUND_API_URL",
-             "tools": ["list_refunds", "issue_refund"]},
+            {
+                "id": "order_lookup",
+                "name": "Order-lookup worker",
+                "binding": "separate",
+                "address_env": "ORDER_LOOKUP_API_URL",
+                "tools": ["get_order", "list_refunds", "update_order_status"],
+            },
+            {
+                "id": "refund",
+                "name": "Refund worker",
+                "binding": "separate",
+                "address_env": "REFUND_API_URL",
+                "tools": ["list_refunds", "issue_refund"],
+            },
         ],
     }
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
@@ -2599,15 +3194,23 @@ def test_an_app_authored_as_compose_is_observed_for_its_hand_offs_behind_the_too
 
     output = tmp_path / "bundle"
     manifest = author_bundle_v2(
-        source=source, job=_job(connector="auto", metadata={"generic_harness_v1": True}),
-        authoring=authoring, output=output,
+        source=source,
+        job=_job(connector="auto", metadata={"generic_harness_v1": True}),
+        authoring=authoring,
+        output=output,
     )
 
     assert json.loads((output / "door.json").read_text())["surface"] == "tool_proxy"
     agent = next(process for process in manifest.processes if process.name == "agent")
     assert agent.environment["ALK_OBSERVE_FRAMEWORKS"] == "1"
-    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
-    assert any("framework instrumentors" in " ".join(command) for command in agent.build_commands)
+    assert (
+        agent.environment["HARNESS_TOOL_TRACE"]
+        == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    )
+    assert any(
+        "framework instrumentors" in " ".join(command)
+        for command in agent.build_commands
+    )
 
 
 @pytest.mark.parametrize(
@@ -2619,27 +3222,53 @@ def test_a_native_contract_with_no_tools_api_in_its_compose_stays_native(
     import shutil
 
     source = tmp_path / "returns"
-    shutil.copytree(Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent", source)
+    shutil.copytree(
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent",
+        source,
+    )
     (source / "docker-compose.yml").write_text(
         (source / "docker-compose.yml").read_text().replace("tools-api", "ledger")
     )
     runtime = {
-        "language": "python", "execution": "native", "command": ["python", "agent.py"],
-        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                      "path": "/v1/chat/completions", "health_path": "/health"},
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+        "interface": {
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
+        },
         "required_environment": answer,
     }
-    dependencies = [{"name": "returns_ledger", "kind": "service", "engine": "http",
-                     "reached": {"dsn_env": "RETURNS_API_URL"}, "used_by": ["get_order"]}]
+    dependencies = [
+        {
+            "name": "returns_ledger",
+            "kind": "service",
+            "engine": "http",
+            "reached": {"dsn_env": "RETURNS_API_URL"},
+            "used_by": ["get_order"],
+        }
+    ]
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat",
-        contract_interface_kind="http", contract_runtime=runtime, runtime_dependencies=dependencies,
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        runtime_dependencies=dependencies,
     )
     assert plan.packaging != "compose"
     assert "tool-proxy" not in {process.name for process in plan.processes}
 
 
-def test_a_compose_selected_python_agent_is_observed_for_its_hand_offs(tmp_path: Path, monkeypatch) -> None:
+def test_a_compose_selected_python_agent_is_observed_for_its_hand_offs(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Hand-offs and each worker's tool calls are read from the agent's framework spans in the sandbox; an app shipped
     with a Compose file must get that observation as a native one does."""
     plans = []
@@ -2655,9 +3284,15 @@ def test_a_compose_selected_python_agent_is_observed_for_its_hand_offs(tmp_path:
     assert plan.packaging == "compose"
     agent = next(process for process in plan.processes if process.name == "agent")
     assert agent.environment["ALK_OBSERVE_FRAMEWORKS"] == "1"
-    assert agent.environment["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    assert (
+        agent.environment["HARNESS_TOOL_TRACE"]
+        == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
+    )
     assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
-    assert any("framework instrumentors" in " ".join(command) for command in agent.build_commands)
+    assert any(
+        "framework instrumentors" in " ".join(command)
+        for command in agent.build_commands
+    )
 
 
 def test_native_multi_store_contract_accepts_compose_list_environment(
@@ -2667,36 +3302,57 @@ def test_native_multi_store_contract_accepts_compose_list_environment(
 
     source = tmp_path / "generic_multi_store_chat"
     shutil.copytree(
-        Path(__file__).resolve().parents[2] / "examples" / "harness" / "generic_multi_store_chat",
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "harness"
+        / "generic_multi_store_chat",
         source,
     )
     compose = source / "compose.yml"
-    compose.write_text(compose.read_text().replace(
-        "      DATABASE_URL: postgresql://source:source@postgres:5432/app\n"
-        "      CACHE_URL: redis://cache:6379/2\n"
-        '      PORT: "8080"\n',
-        "      - DATABASE_URL=postgresql://source:source@postgres:5432/app\n"
-        "      - CACHE_URL=redis://cache:6379/2\n"
-        "      - PORT=8080\n",
-    ))
+    compose.write_text(
+        compose.read_text().replace(
+            "      DATABASE_URL: postgresql://source:source@postgres:5432/app\n"
+            "      CACHE_URL: redis://cache:6379/2\n"
+            '      PORT: "8080"\n',
+            "      - DATABASE_URL=postgresql://source:source@postgres:5432/app\n"
+            "      - CACHE_URL=redis://cache:6379/2\n"
+            "      - PORT=8080\n",
+        )
+    )
     runtime = {
-        "language": "python", "execution": "native", "command": ["python", "agent.py"],
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
         "required_environment": {"agent": ["DATABASE_URL", "CACHE_URL"]},
         "interface": {
-            "kind": "http", "protocol": "openai_chat", "port": 8080,
-            "path": "/v1/chat/completions", "health_path": "/health",
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "/health",
         },
     }
     dependencies = [
-        {"name": "account store", "kind": "datastore", "engine": "postgresql",
-         "reached": {"dsn_env": "DATABASE_URL", "database": "app"}},
-        {"name": "access cache", "kind": "queue", "engine": "redis",
-         "reached": {"dsn_env": "CACHE_URL"}},
+        {
+            "name": "account store",
+            "kind": "datastore",
+            "engine": "postgresql",
+            "reached": {"dsn_env": "DATABASE_URL", "database": "app"},
+        },
+        {
+            "name": "access cache",
+            "kind": "queue",
+            "engine": "redis",
+            "reached": {"dsn_env": "CACHE_URL"},
+        },
     ]
 
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat",
-        contract_interface_kind="http", contract_runtime=runtime,
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
         runtime_dependencies=dependencies,
     )
 
@@ -2900,7 +3556,9 @@ def test_reviewed_source_pin_is_hashed_into_bundle_and_reseal(tmp_path: Path) ->
             "schema_digest": "sha256:" + "c" * 64,
         }
         snapshot.write_text(json.dumps(pin))
-        bundle = author_bundle_v2(source=source, job=job, authoring=authoring, output=output)
+        bundle = author_bundle_v2(
+            source=source, job=job, authoring=authoring, output=output
+        )
         assert load_bundle_v2(output).metadata["reviewed_source"] == pin
         assert json.loads((output / snapshot.name).read_bytes()) == pin
         assert any(item.path == snapshot.name for item in bundle.files)
@@ -3511,7 +4169,9 @@ def test_on_the_python310_branch_docker_python_reads_the_bound_only_with_a_toml_
 
 @pytest.mark.parametrize("version", ["3.14", "3.14.2"])
 @pytest.mark.parametrize("manifest", ["pyproject.toml", "requirements.txt", None])
-def test_native_python_provisions_source_pin(tmp_path: Path, version: str, manifest: str | None) -> None:
+def test_native_python_provisions_source_pin(
+    tmp_path: Path, version: str, manifest: str | None
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_python
 
     (tmp_path / ".python-version").write_text(version + "\n")
@@ -3520,10 +4180,15 @@ def test_native_python_provisions_source_pin(tmp_path: Path, version: str, manif
     if manifest:
         (tmp_path / manifest).write_text(
             "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.11,<3.15'\n"
-            if manifest == "pyproject.toml" else ""
+            if manifest == "pyproject.toml"
+            else ""
         )
     process = _plan_python(
-        tmp_path, name="agent", root=tmp_path, entry="agent.py", control=True,
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
         needs_secrets=False,
     )
     command = " ".join(process.build_commands[0])
@@ -3554,7 +4219,9 @@ def test_uv_sync_repairs_only_a_stale_lock_in_the_build_copy(tmp_path: Path) -> 
 
     completed = subprocess.run(
         _uv_sync_build_command(
-            tmp_path, "python3.12", extra_arguments=["--all-packages", "--extra", "cloud"]
+            tmp_path,
+            "python3.12",
+            extra_arguments=["--all-packages", "--extra", "cloud"],
         ),
         cwd=tmp_path,
         env={
@@ -3605,6 +4272,122 @@ def test_uv_sync_does_not_reinterpret_other_install_failures(tmp_path: Path) -> 
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_uv_sync_falls_back_when_lockfile_is_missing_in_build_copy(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'case " $* " in\n'
+        '  *" --locked "*) echo "error: Unable to find lockfile at `uv.lock`, but `--locked` was provided." >&2; exit 2;;\n'
+        "  *) exit 0;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(
+            tmp_path, "python3.12", extra_arguments=["--extra", "cloud"]
+        ),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    attempts = calls.read_text(encoding="utf-8").splitlines()
+    assert len(attempts) == 2
+    assert "--locked" in attempts[0]
+    assert "--locked" not in attempts[1]
+    assert all("--extra cloud" in attempt for attempt in attempts)
+
+
+def test_discovered_python_component_supports_livekit_main_py_entrypoints(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _discovered_python_component
+    from fi.alk.harness.input_requests import (
+        InputPolicy,
+        InputType,
+        question_id,
+        use_input_policy,
+    )
+
+    livekit_worker = (
+        "from livekit import agents\n"
+        "from livekit.agents import AgentServer, AgentSession\n"
+        "server = AgentServer()\n"
+        "if __name__ == '__main__':\n"
+        "    agents.cli.run_app(server)\n"
+    )
+
+    # Single LiveKit entrypoint named main.py (no agent.py).
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "pyproject.toml").write_text('[project]\nname = "lk"\n', encoding="utf-8")
+    (single / "main.py").write_text(livekit_worker, encoding="utf-8")
+    (single / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    assert _discovered_python_component(single, livekit=True) == (single, "main.py")
+    # Non-LiveKit discovery still requires agent.py.
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        _discovered_python_component(single, livekit=False)
+
+    # Multiple LiveKit entrypoints where one is canonical main.py (e.g. main.py + pipeline_agent.py).
+    pair = tmp_path / "pair"
+    sub = pair / "voice_agents" / "livekit_gemini_agents"
+    sub.mkdir(parents=True)
+    (sub / "pyproject.toml").write_text(
+        '[project]\nname = "lk-gemini"\n', encoding="utf-8"
+    )
+    (sub / "main.py").write_text(livekit_worker, encoding="utf-8")
+    (sub / "pipeline_agent.py").write_text(livekit_worker, encoding="utf-8")
+    assert _discovered_python_component(pair, search=sub, livekit=True) == (
+        sub,
+        "main.py",
+    )
+
+    # Explicit user entrypoint choice still overrides canonical main.py.
+    qid = question_id(InputType.CHOOSE_ENTRYPOINT, "entrypoint")
+    policy = InputPolicy(enabled=True, answered={qid: {"value": "pipeline_agent.py"}})
+    with use_input_policy(policy):
+        assert _discovered_python_component(pair, search=sub, livekit=True) == (
+            sub,
+            "pipeline_agent.py",
+        )
+
+    # Two non-main.py LiveKit workers remain ambiguous.
+    ambig = tmp_path / "ambig"
+    ambig.mkdir()
+    (ambig / "worker_a.py").write_text(livekit_worker, encoding="utf-8")
+    (ambig / "worker_b.py").write_text(livekit_worker, encoding="utf-8")
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        _discovered_python_component(ambig, livekit=True)
+
+    # A real CLI runner (worker.py calling cli.run_app(...)) strictly outranks a main.py helper
+    # that only constructs AgentServer or merely references cli.run_app without calling it.
+    tiered = tmp_path / "tiered"
+    tiered.mkdir()
+    (tiered / "main.py").write_text(
+        "from livekit import agents\n"
+        "from livekit.agents import AgentServer\n"
+        "server = AgentServer()\n"
+        "runner_ref = agents.cli.run_app\n",
+        encoding="utf-8",
+    )
+    (tiered / "worker.py").write_text(livekit_worker, encoding="utf-8")
+    assert _discovered_python_component(tiered, livekit=True) == (tiered, "worker.py")
+
+
 @pytest.mark.parametrize(
     ("pyproject_body", "stderr_lines", "expected_suffix"),
     [
@@ -3619,7 +4402,7 @@ def test_uv_sync_does_not_reinterpret_other_install_failures(tmp_path: Path) -> 
         ),
         (
             '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10,<3.14"\n'
-            '[tool.uv]\npackage = false\n',
+            "[tool.uv]\npackage = false\n",
             (
                 "hint: `requires-python` (>=3.10) includes Python versions that are",
                 "  not supported by your dependencies.",
@@ -3746,7 +4529,9 @@ def test_unlocked_uv_sync_keeps_other_failures(tmp_path: Path) -> None:
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
 
 
-def test_unlocked_uv_sync_fallback_propagates_pip_install_failure(tmp_path: Path) -> None:
+def test_unlocked_uv_sync_fallback_propagates_pip_install_failure(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n',
         encoding="utf-8",
@@ -3785,7 +4570,10 @@ def test_unlocked_uv_sync_fallback_propagates_pip_install_failure(tmp_path: Path
     )
 
     assert completed.returncode == 5
-    assert "includes Python versions that are not supported by your dependencies" in completed.stderr
+    assert (
+        "includes Python versions that are not supported by your dependencies"
+        in completed.stderr
+    )
     assert "pip install failed for selected interpreter" in completed.stderr
     attempts = calls.read_text(encoding="utf-8").splitlines()
     assert len(attempts) == 3
@@ -3803,8 +4591,18 @@ def test_unlocked_uv_sync_handles_non_table_tool_key(tmp_path: Path) -> None:
     )
     command = _uv_sync_build_command(tmp_path, "python3.12")
     assert command[:2] == ["sh", "-c"]
-    assert command[4:] == ["uv", "sync", "--no-cache", "--python", "python3.12", "--no-dev"]
-    assert _python_language_version(tmp_path, "3.12", interpreter_selector=True) == "==3.12.*"
+    assert command[4:] == [
+        "uv",
+        "sync",
+        "--no-cache",
+        "--python",
+        "python3.12",
+        "--no-dev",
+    ]
+    assert (
+        _python_language_version(tmp_path, "3.12", interpreter_selector=True)
+        == "==3.12.*"
+    )
 
 
 @pytest.mark.parametrize(
@@ -3844,7 +4642,13 @@ def test_uv_workspace_and_package_sync_keep_plain_sync(
 
 
 @pytest.mark.parametrize(
-    ("declared", "python_version_file", "requires", "uv_environments", "expected_selector"),
+    (
+        "declared",
+        "python_version_file",
+        "requires",
+        "uv_environments",
+        "expected_selector",
+    ),
     [
         ("3.10", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
         ("3.10.12", None, ">=3.10,<3.14", None, "<3.14,==3.12.*,>=3.10"),
@@ -3878,12 +4682,16 @@ def test_native_python_never_requests_unprovisioned_minor(
     from fi.alk.harness.generated_runtime import _python_language_version
 
     (tmp_path / "agent.py").write_text("print('hi')\n", encoding="utf-8")
-    pyproject = f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n'
+    pyproject = (
+        f'[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = "{requires}"\n'
+    )
     if uv_environments is not None:
         pyproject += f"[tool.uv]\nenvironments = {json.dumps(uv_environments)}\n"
     (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
     if python_version_file is not None:
-        (tmp_path / ".python-version").write_text(python_version_file + "\n", encoding="utf-8")
+        (tmp_path / ".python-version").write_text(
+            python_version_file + "\n", encoding="utf-8"
+        )
 
     process = _plan_python(
         tmp_path,
@@ -3919,7 +4727,7 @@ def test_native_python_never_requests_unprovisioned_minor(
         (
             "FROM python:3.10-slim\n",
             '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n'
-            '[tool.uv]\nenvironments = ["python_version >= \'3.13\'"]\n',
+            "[tool.uv]\nenvironments = [\"python_version >= '3.13'\"]\n",
             "python3.13",
         ),
         (
@@ -3969,10 +4777,7 @@ def test_native_pythons_match_hosted_image() -> None:
 
     dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile.hosted"
     text = dockerfile.read_text(encoding="utf-8")
-    found = {
-        match.group(1)
-        for match in re.finditer(r"\bpython(3\.1\d)\b", text)
-    }
+    found = {match.group(1) for match in re.finditer(r"\bpython(3\.1\d)\b", text)}
     assert found == set(_NATIVE_PYTHONS)
 
 
@@ -4152,9 +4957,7 @@ def test_a_certify_only_certifies_the_bundle_that_holds_the_prior_provider_lifec
         ("_persist_authored_scenario_count", None),
         ("_write_rl_serve_data", None),
     ):
-        monkeypatch.setattr(
-            authoring_entrypoint, name, lambda *_a, _v=value, **_kw: _v
-        )
+        monkeypatch.setattr(authoring_entrypoint, name, lambda *_a, _v=value, **_kw: _v)
 
     # The seal goes through the real gate, which reads the certificate against the bundle it publishes.
     assert (
@@ -4172,12 +4975,17 @@ def test_a_certify_only_certifies_the_bundle_that_holds_the_prior_provider_lifec
         )
         == 0
     )
-    assert load_bundle_v2(tmp_path / "bundle").metadata["provider_lifecycle"] == lifecycle
+    assert (
+        load_bundle_v2(tmp_path / "bundle").metadata["provider_lifecycle"] == lifecycle
+    )
 
 
-@pytest.mark.parametrize("source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE])
+@pytest.mark.parametrize(
+    "source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE]
+)
 def test_generic_pipeline_reuses_the_exact_runtime_certified_bundle(
-    tmp_path: Path, source_invariants,
+    tmp_path: Path,
+    source_invariants,
 ) -> None:
     source = tmp_path / "source"
     (source / "db").mkdir(parents=True)
@@ -4264,9 +5072,14 @@ def test_generic_pipeline_reuses_the_exact_runtime_certified_bundle(
         source_model_fingerprint="sha256:" + "f" * 64, tables=()
     )
     (artifact_root / "world-ir.json").write_text(changed_world.model_dump_json())
-    with pytest.raises(BundleAuthorError, match="certified_bundle_inputs_changed: world"):
+    with pytest.raises(
+        BundleAuthorError, match="certified_bundle_inputs_changed: world"
+    ):
         author_bundle_v2(
-            source=source, job=job, authoring=authoring, output=tmp_path / "changed-world"
+            source=source,
+            job=job,
+            authoring=authoring,
+            output=tmp_path / "changed-world",
         )
     (artifact_root / "world-ir.json").write_text(world.model_dump_json())
 
@@ -4323,7 +5136,10 @@ def test_generic_pipeline_reuses_the_exact_runtime_certified_bundle(
     (source / "build" / "agent.py").write_text("print('new source')\n")
     with pytest.raises(CertificationGateError, match="source digest"):
         author_bundle_v2(
-            source=source, job=job, authoring=authoring, output=tmp_path / "changed-source"
+            source=source,
+            job=job,
+            authoring=authoring,
+            output=tmp_path / "changed-source",
         )
 
 
@@ -4841,7 +5657,9 @@ def test_source_schema_paths_accepts_list_in_order_and_rejects_multipath_string(
 
     paths = _source_schema_paths(
         source,
-        contract={"data_store": {"schema_from": ["db/01_roles.sql", "db/00_schema.sql"]}},
+        contract={
+            "data_store": {"schema_from": ["db/01_roles.sql", "db/00_schema.sql"]}
+        },
     )
     assert [p.relative_to(source).as_posix() for p in paths] == [
         "db/01_roles.sql",
@@ -4864,16 +5682,26 @@ def test_source_schema_paths_preserves_sorted_candidates_and_prose_fallback(
 
     source = tmp_path / "source"
     (source / "db").mkdir(parents=True)
-    (source / "schema.sql").write_text("CREATE TABLE root_t (id INT);\n", encoding="utf-8")
-    (source / "db" / "schema.sql").write_text("CREATE TABLE db_t (id INT);\n", encoding="utf-8")
-    (source / "db" / "01_roles.sql").write_text("CREATE ROLE reader;\n", encoding="utf-8")
-    (source / "db" / "00_extra.sql").write_text("CREATE TABLE extra (id INT);\n", encoding="utf-8")
+    (source / "schema.sql").write_text(
+        "CREATE TABLE root_t (id INT);\n", encoding="utf-8"
+    )
+    (source / "db" / "schema.sql").write_text(
+        "CREATE TABLE db_t (id INT);\n", encoding="utf-8"
+    )
+    (source / "db" / "01_roles.sql").write_text(
+        "CREATE ROLE reader;\n", encoding="utf-8"
+    )
+    (source / "db" / "00_extra.sql").write_text(
+        "CREATE TABLE extra (id INT);\n", encoding="utf-8"
+    )
 
     # Non-declared candidates stay sorted (`db/schema.sql` before `schema.sql`),
     # and declared list entries are appended in declared order.
     paths = _source_schema_paths(
         source,
-        contract={"data_store": {"schema_from": ["db/01_roles.sql", "db/00_extra.sql"]}},
+        contract={
+            "data_store": {"schema_from": ["db/01_roles.sql", "db/00_extra.sql"]}
+        },
     )
     assert [p.relative_to(source).as_posix() for p in paths] == [
         "db/schema.sql",
@@ -4899,7 +5727,9 @@ def test_contract_tool_refuses_joined_multi_path_schema_from(tmp_path: Path) -> 
 
     tools = {
         tool.name: tool
-        for tool in contract_tools(tmp_path / "contract.json", source_root=tmp_path).tools
+        for tool in contract_tools(
+            tmp_path / "contract.json", source_root=tmp_path
+        ).tools
     }
     result = asyncio.run(
         tools["submit_contract"].handler(
@@ -4926,8 +5756,12 @@ def test_schema_from_list_serializes_to_platform_str_and_round_trips_in_order(
 
     source = tmp_path / "source"
     (source / "db").mkdir(parents=True)
-    (source / "db" / "01_roles.sql").write_text("CREATE ROLE reader;\n", encoding="utf-8")
-    (source / "db" / "00_schema.sql").write_text("CREATE TABLE items (id INT);\n", encoding="utf-8")
+    (source / "db" / "01_roles.sql").write_text(
+        "CREATE ROLE reader;\n", encoding="utf-8"
+    )
+    (source / "db" / "00_schema.sql").write_text(
+        "CREATE TABLE items (id INT);\n", encoding="utf-8"
+    )
 
     contract = AgentContract.model_validate(
         {
@@ -5206,7 +6040,8 @@ def test_non_livekit_control_has_no_worker_knob_env(tmp_path: Path) -> None:
 
 
 def test_chat_command_runtime_compiles_generic_subprocess_bridge(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     monkeypatch.delenv("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS", raising=False)
     monkeypatch.setenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", "120")
@@ -5223,7 +6058,9 @@ def test_chat_command_runtime_compiles_generic_subprocess_bridge(
     output = tmp_path / "bundle"
     job = _job(connector="auto", metadata={"generic_harness_v1": True})
     job.agent.config["chat_call_timeout_seconds"] = 600
-    manifest = author_bundle_v2(source=source, job=job, authoring=authoring, output=output)
+    manifest = author_bundle_v2(
+        source=source, job=job, authoring=authoring, output=output
+    )
 
     agent = next(process for process in manifest.processes if process.name == "agent")
     assert agent.source_origin == "bundle"
@@ -5256,7 +6093,9 @@ def test_command_bridge_serves_a_two_minute_turn(tmp_path: Path, monkeypatch) ->
         contract_interface_kind="command",
         contract_runtime={"command": ["python", "main.py"]},
     )
-    agent = next(process for process in plan.processes if process.name == plan.control_service)
+    agent = next(
+        process for process in plan.processes if process.name == plan.control_service
+    )
     for key, value in agent.environment.items():
         monkeypatch.setenv(key, value)
     bridge = tmp_path / "bridge.py"
@@ -5422,7 +6261,9 @@ def test_chat_command_temp_file_shifts_arg_index_under_uv_and_rejects_launcher_s
         **runtime,
         "command": ["{{input_file}}", "run"],
     }
-    with pytest.raises(BundleAuthorError, match="runtime_command_template_launcher_forbidden"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_command_template_launcher_forbidden"
+    ):
         resolve_environment_plan(
             source,
             _job(connector="auto", metadata={"generic_harness_v1": True}),
@@ -5442,7 +6283,9 @@ def test_chat_command_temp_file_shifts_arg_index_under_uv_and_rejects_launcher_s
 )
 @pytest.mark.parametrize("interface_kind", [None, "callable"])
 def test_chat_command_without_supported_interface_requires_runtime_repair(
-    tmp_path: Path, source_text: str, interface_kind: str | None,
+    tmp_path: Path,
+    source_text: str,
+    interface_kind: str | None,
 ) -> None:
     from fi.alk.harness.authoring_runtime_validation import (
         RuntimeValidationError,
@@ -5464,7 +6307,9 @@ def test_chat_command_without_supported_interface_requires_runtime_repair(
             "path": "",
             "health_path": "",
             "include_tools": True,
-        } if interface_kind else None,
+        }
+        if interface_kind
+        else None,
     )
     with sqlite3.connect(authoring / "world.sqlite") as database:
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
@@ -5488,7 +6333,9 @@ def test_chat_command_without_supported_interface_requires_runtime_repair(
     assert not (output / "contract.json").exists()
 
 
-def test_declared_langgraph_graph_compiles_without_agent_script(tmp_path: Path, monkeypatch) -> None:
+def test_declared_langgraph_graph_compiles_without_agent_script(
+    tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setenv("ALK_CHAT_TARGET_TIMEOUT_SECONDS", "180")
     source = tmp_path / "source"
     graph_source = source / "src" / "example" / "graph.py"
@@ -5696,9 +6543,13 @@ def test_callable_with_a_filler_command_and_native_execution_seals_auto(
 ) -> None:
     source = _graph_app(tmp_path / "source", _ONE_GRAPH)
 
-    manifest, output = _callable_with_command_bundle(tmp_path, source, execution="native")
+    manifest, output = _callable_with_command_bundle(
+        tmp_path, source, execution="native"
+    )
 
-    assert _agent_of(manifest).environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    assert (
+        _agent_of(manifest).environment["ALK_LANGGRAPH_ENTRYPOINT"] == "agent.py:graph"
+    )
     runtime = _sealed(output)["runtime"]
     assert runtime["execution"] == "auto"
     assert runtime["command"] == []
@@ -5735,7 +6586,8 @@ def test_callable_graph_route_keeps_the_sources_tool_service(tmp_path: Path) -> 
     [
         pytest.param(None, id="no-langgraph-json"),
         pytest.param(
-            {"graphs": {"a": "./agent.py:graph", "b": "./agent.py:graph"}}, id="two-graphs"
+            {"graphs": {"a": "./agent.py:graph", "b": "./agent.py:graph"}},
+            id="two-graphs",
         ),
         pytest.param({**_ONE_GRAPH, "http": {"app": "./agent.py:app"}}, id="http-key"),
     ],
@@ -6206,10 +7058,14 @@ def test_runtime_config_and_directory_outside_process_source_include_path_contex
             contract_interface_kind="http",
             contract_runtime={
                 **base_runtime,
-                "config_files": {".env": {"format": "dotenv", "values": {"FOO": "bar"}}},
+                "config_files": {
+                    ".env": {"format": "dotenv", "values": {"FOO": "bar"}}
+                },
             },
         )
-    assert str(cfg_exc.value).split(":", 1)[0] == "runtime_config_outside_process_source"
+    assert (
+        str(cfg_exc.value).split(":", 1)[0] == "runtime_config_outside_process_source"
+    )
 
     with pytest.raises(
         BundleAuthorError,
@@ -6225,7 +7081,10 @@ def test_runtime_config_and_directory_outside_process_source_include_path_contex
                 "directories": ["state"],
             },
         )
-    assert str(dir_exc.value).split(":", 1)[0] == "runtime_directory_outside_process_source"
+    assert (
+        str(dir_exc.value).split(":", 1)[0]
+        == "runtime_directory_outside_process_source"
+    )
 
 
 def test_declared_compose_runtime_keeps_transitive_dependencies(tmp_path: Path) -> None:
@@ -6444,7 +7303,9 @@ def test_adk_web_command_without_interface_uses_source_http_api(tmp_path: Path) 
     )
 
 
-def test_two_concurrent_calls_to_an_adk_server_each_open_their_own_session(monkeypatch) -> None:
+def test_two_concurrent_calls_to_an_adk_server_each_open_their_own_session(
+    monkeypatch,
+) -> None:
     import asyncio
     import threading
 
@@ -6452,7 +7313,9 @@ def test_two_concurrent_calls_to_an_adk_server_each_open_their_own_session(monke
     from fi.alk.harness.contract import RuntimeInterface
     from fi.simulate.agent.wrapper import AgentInput
 
-    interface = RuntimeInterface.model_validate(framework_servers._adk_interface_for(["adk", "api_server"], "desk"))
+    interface = RuntimeInterface.model_validate(
+        framework_servers._adk_interface_for(["adk", "api_server"], "desk")
+    )
     opened: list[str] = []
     lock = threading.Lock()
 
@@ -6464,7 +7327,9 @@ def test_two_concurrent_calls_to_an_adk_server_each_open_their_own_session(monke
         # The server answers with the session the turn named, so each call shows which session it ran in.
         return 200, {"content": {"parts": [{"text": payload["session_id"]}]}}
 
-    wrappers = [create_chat_wrapper(interface, "http://agent.invalid:8000") for _ in range(2)]
+    wrappers = [
+        create_chat_wrapper(interface, "http://agent.invalid:8000") for _ in range(2)
+    ]
     for wrapper in wrappers:
         monkeypatch.setattr(wrapper, "_request_json", request.__get__(wrapper))
 
@@ -6473,7 +7338,11 @@ def test_two_concurrent_calls_to_an_adk_server_each_open_their_own_session(monke
             # The same user on both calls: each call's session comes from its own wrapper, never from the user.
             turns = []
             for text in ("first", "second"):
-                answer = await wrapper.call(AgentInput(thread_id="user", messages=[], new_message={"content": text}))
+                answer = await wrapper.call(
+                    AgentInput(
+                        thread_id="user", messages=[], new_message={"content": text}
+                    )
+                )
                 turns.append(answer.content)
             return turns
 
@@ -6481,7 +7350,9 @@ def test_two_concurrent_calls_to_an_adk_server_each_open_their_own_session(monke
 
     first, second = asyncio.run(both())
     assert len(opened) == 2
-    assert first == [first[0]] * 2 and second == [second[0]] * 2 and first[0] != second[0]
+    assert (
+        first == [first[0]] * 2 and second == [second[0]] * 2 and first[0] != second[0]
+    )
 
 
 @pytest.mark.parametrize(
@@ -6556,11 +7427,44 @@ def collect_feedback() -> dict[str, str]:
 @pytest.mark.parametrize(
     "command",
     [
-        ["uv", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
+        [
+            "uv",
+            "run",
+            "uvicorn",
+            "app.fast_api_app:app",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+        ],
         ["uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
-        ["python", "-m", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
-        ["poetry", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"],
-        [".venv/bin/uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port=8080"],
+        [
+            "python",
+            "-m",
+            "uvicorn",
+            "app.fast_api_app:app",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+        ],
+        [
+            "poetry",
+            "run",
+            "uvicorn",
+            "app.fast_api_app:app",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8080",
+        ],
+        [
+            ".venv/bin/uvicorn",
+            "app.fast_api_app:app",
+            "--host",
+            "0.0.0.0",
+            "--port=8080",
+        ],
     ],
 )
 def test_adk_get_fast_api_app_uvicorn_servers_seal_the_adk_interface(
@@ -6571,7 +7475,9 @@ def test_adk_get_fast_api_app_uvicorn_servers_seal_the_adk_interface(
     app_pkg.mkdir(parents=True)
     (app_pkg / "__init__.py").write_text("", encoding="utf-8")
     (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
-    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(
+        _ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8"
+    )
     (source / "pyproject.toml").write_text(
         "[project]\nname='adk-starter'\nversion='1'\n", encoding="utf-8"
     )
@@ -6594,8 +7500,13 @@ def test_adk_get_fast_api_app_uvicorn_servers_seal_the_adk_interface(
     assert interface["path"] == "/run_sse"
     assert interface["port"] == 8080
     assert interface["request_template"]["app_name"] == "app"
-    assert interface["setup_requests"][0]["path"] == "/apps/app/users/{{thread_id}}/sessions"
-    assert not framework_servers.server_interface_rewritten(sealed_contract, manifest.metadata)
+    assert (
+        interface["setup_requests"][0]["path"]
+        == "/apps/app/users/{{thread_id}}/sessions"
+    )
+    assert not framework_servers.server_interface_rewritten(
+        sealed_contract, manifest.metadata
+    )
 
 
 @pytest.mark.parametrize(
@@ -6624,14 +7535,19 @@ app = get_fast_api_app(agents_dir=BASE)
 """,
     ],
 )
-def test_adk_fast_api_ast_variants_resolve_app_name(tmp_path: Path, module_source: str) -> None:
+def test_adk_fast_api_ast_variants_resolve_app_name(
+    tmp_path: Path, module_source: str
+) -> None:
     app_pkg = tmp_path / "app"
     app_pkg.mkdir()
     (app_pkg / "__init__.py").write_text("", encoding="utf-8")
     (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
     (app_pkg / "fast_api_app.py").write_text(module_source, encoding="utf-8")
 
-    runtime = {"command": ["uvicorn", "app.fast_api_app:app", "--port", "8080"], "workdir": "."}
+    runtime = {
+        "command": ["uvicorn", "app.fast_api_app:app", "--port", "8080"],
+        "workdir": ".",
+    }
     assert framework_servers._adk_server_app(tmp_path, runtime) == "app"
 
 
@@ -6676,11 +7592,21 @@ def test_adk_fast_api_detection_has_no_false_positives(tmp_path: Path) -> None:
     # Real outside module via --app-dir AND symlink inside root pointing outside must both be refused.
     outside = tmp_path / "outside" / "app"
     outside.mkdir(parents=True)
-    (outside / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (outside / "fast_api_app.py").write_text(
+        _ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8"
+    )
     assert (
         framework_servers._adk_server_app(
             root,
-            {"command": ["uvicorn", "app.fast_api_app:app", "--app-dir", "../outside"], "workdir": "."},
+            {
+                "command": [
+                    "uvicorn",
+                    "app.fast_api_app:app",
+                    "--app-dir",
+                    "../outside",
+                ],
+                "workdir": ".",
+            },
         )
         is None
     )
@@ -6693,11 +7619,16 @@ def test_adk_fast_api_detection_has_no_false_positives(tmp_path: Path) -> None:
         is None
     )
 
-    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(
+        _ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8"
+    )
     assert (
         framework_servers._adk_server_app(
             root,
-            {"command": ["uvicorn", "app.fast_api_app:app", "--factory"], "workdir": "."},
+            {
+                "command": ["uvicorn", "app.fast_api_app:app", "--factory"],
+                "workdir": ".",
+            },
         )
         is None
     )
@@ -6708,17 +7639,38 @@ def test_adk_fast_api_uvicorn_options_app_dir_and_header(tmp_path: Path) -> None
     app_pkg.mkdir(parents=True)
     (app_pkg / "__init__.py").write_text("", encoding="utf-8")
     (app_pkg / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
-    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(
+        _ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8"
+    )
 
     for cmd in (
         ["uvicorn", "--app-dir", "src", "app.fast_api_app:app", "--port", "8080"],
-        ["uvicorn", "--app-dir=src", "--header", "Server:uvicorn", "app.fast_api_app:app"],
+        [
+            "uvicorn",
+            "--app-dir=src",
+            "--header",
+            "Server:uvicorn",
+            "app.fast_api_app:app",
+        ],
     ):
-        assert framework_servers._uvicorn_target(cmd) == ("app.fast_api_app", "app", "src")
-        assert framework_servers._adk_server_app(tmp_path, {"command": cmd, "workdir": "."}) == "app"
+        assert framework_servers._uvicorn_target(cmd) == (
+            "app.fast_api_app",
+            "app",
+            "src",
+        )
+        assert (
+            framework_servers._adk_server_app(
+                tmp_path, {"command": cmd, "workdir": "."}
+            )
+            == "app"
+        )
 
     header_cmd = ["uvicorn", "--header", "Server:uvicorn", "app.fast_api_app:app"]
-    assert framework_servers._uvicorn_target(header_cmd) == ("app.fast_api_app", "app", ".")
+    assert framework_servers._uvicorn_target(header_cmd) == (
+        "app.fast_api_app",
+        "app",
+        ".",
+    )
 
 
 def test_adk_fast_api_unresolved_keeps_model_interface_and_skips_older_build_flag(
@@ -6769,7 +7721,9 @@ def test_adk_fast_api_unresolved_keeps_model_interface_and_skips_older_build_fla
     second = source / "other_app"
     second.mkdir()
     (second / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
-    (app_pkg / "fast_api_app.py").write_text(_ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8")
+    (app_pkg / "fast_api_app.py").write_text(
+        _ADK_STARTER_PACK_FAST_API_APP, encoding="utf-8"
+    )
     (source / "pyproject.toml").write_text(
         "[project]\nname='adk-two'\nversion='1'\n", encoding="utf-8"
     )
@@ -6800,7 +7754,9 @@ def test_adk_fast_api_unresolved_keeps_model_interface_and_skips_older_build_fla
     assert manifest.metadata["adk_web_app"] == ""
     sealed_contract = json.loads((output / "contract.json").read_text())
     assert sealed_contract["runtime"]["interface"]["path"] == "/chat"
-    assert not framework_servers.server_interface_rewritten(sealed_contract, manifest.metadata)
+    assert not framework_servers.server_interface_rewritten(
+        sealed_contract, manifest.metadata
+    )
     # Plain uvicorn with no metadata key must not trigger the older-build flag either.
     assert not framework_servers.server_interface_rewritten(sealed_contract, {})
 
@@ -6821,8 +7777,20 @@ def test_adk_fast_api_port_rewiring_and_reading_interface_gate(tmp_path: Path) -
     (source / "pyproject.toml").write_text(
         "[project]\nname='adk-port'\nversion='1'\n", encoding="utf-8"
     )
-    command = ["uv", "run", "uvicorn", "app.fast_api_app:app", "--host", "0.0.0.0", "--port", "8080"]
-    assert _build_writes_the_interface(Runtime(command=command, workdir="."), source, None) is True
+    command = [
+        "uv",
+        "run",
+        "uvicorn",
+        "app.fast_api_app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+    ]
+    assert (
+        _build_writes_the_interface(Runtime(command=command, workdir="."), source, None)
+        is True
+    )
 
     authoring = _authoring(tmp_path)
     _write_chat_contract(authoring, command=command)
@@ -6876,7 +7844,9 @@ def test_adk_servers_are_recognised_however_adk_is_invoked_and_however_the_app_i
     assert _adk_app_name(tmp_path, ".", command) == app_name
 
 
-def test_an_adk_app_without_an_init_file_is_still_the_app_served(tmp_path: Path) -> None:
+def test_an_adk_app_without_an_init_file_is_still_the_app_served(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.framework_servers import _adk_app_name
 
     # ADK loads agents_dir/app/agent.py whether or not app/__init__.py exists.
@@ -6960,7 +7930,9 @@ def test_an_unknown_adk_option_before_the_agents_directory_resolves_no_app(
     from fi.alk.harness.framework_servers import _adk_app_name
 
     (tmp_path / "agents" / "real_app").mkdir(parents=True)
-    (tmp_path / "agents" / "real_app" / "agent.py").write_text("root_agent = 1\n", encoding="utf-8")
+    (tmp_path / "agents" / "real_app" / "agent.py").write_text(
+        "root_agent = 1\n", encoding="utf-8"
+    )
     (tmp_path / "top_app").mkdir()
     (tmp_path / "top_app" / "agent.py").write_text("root_agent = 1\n", encoding="utf-8")
 
@@ -7000,7 +7972,9 @@ def test_an_agents_directory_adk_cannot_serve_resolves_no_app(
     (source / "only_app" / "agent.py").write_text("root_agent = 1\n", encoding="utf-8")
     (source / "notes.txt").write_text("", encoding="utf-8")
     (tmp_path / "outside" / "other").mkdir(parents=True)
-    (tmp_path / "outside" / "other" / "agent.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "outside" / "other" / "agent.py").write_text(
+        "x = 1\n", encoding="utf-8"
+    )
 
     assert _adk_app_name(source, ".", ["adk", "web", agents_dir]) is None
 
@@ -7036,11 +8010,16 @@ def test_only_apps_adk_can_load_are_candidates(tmp_path: Path) -> None:
     assert _adk_app_name(tmp_path, ".", ["adk", "web", "agents/my-app"]) is None
 
 
-def test_an_app_package_is_one_whose_init_binds_root_agent_not_one_that_mentions_it(tmp_path: Path) -> None:
+def test_an_app_package_is_one_whose_init_binds_root_agent_not_one_that_mentions_it(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.framework_servers import _adk_app_name
 
     agents = tmp_path / "agents"
-    for name, init in (("bound_app", "from .core import root_agent\n"), ("noted", "# see root_agent in docs\n")):
+    for name, init in (
+        ("bound_app", "from .core import root_agent\n"),
+        ("noted", "# see root_agent in docs\n"),
+    ):
         (agents / name).mkdir(parents=True)
         (agents / name / "__init__.py").write_text(init, encoding="utf-8")
 
@@ -7054,25 +8033,44 @@ def _fake_adk_cli(monkeypatch, module) -> None:
     _adk_server_options.cache_clear()
 
 
-def test_an_option_the_installed_adk_declares_is_read_from_its_own_cli(monkeypatch, tmp_path: Path) -> None:
+def test_an_option_the_installed_adk_declares_is_read_from_its_own_cli(
+    monkeypatch, tmp_path: Path
+) -> None:
     import types
 
     import click
 
     from fi.alk.harness.framework_servers import _adk_app_name, _adk_server_options
 
-    command = click.Command("web", params=[click.Option(["--release_channel"]), click.Argument(["agents_dir"])])
-    _fake_adk_cli(monkeypatch, types.SimpleNamespace(main=click.Group(commands={"web": command, "api_server": command})))
+    command = click.Command(
+        "web",
+        params=[click.Option(["--release_channel"]), click.Argument(["agents_dir"])],
+    )
+    _fake_adk_cli(
+        monkeypatch,
+        types.SimpleNamespace(
+            main=click.Group(commands={"web": command, "api_server": command})
+        ),
+    )
     app = tmp_path / "agents" / "only_app"
     app.mkdir(parents=True)
     (app / "agent.py").write_text("root_agent = 1\n", encoding="utf-8")
     try:
-        assert _adk_app_name(tmp_path, ".", ["adk", "api_server", "--release_channel", "beta", "agents"]) == "only_app"
+        assert (
+            _adk_app_name(
+                tmp_path,
+                ".",
+                ["adk", "api_server", "--release_channel", "beta", "agents"],
+            )
+            == "only_app"
+        )
     finally:
         _adk_server_options.cache_clear()
 
 
-def test_without_adk_s_cli_the_option_copy_still_finds_the_agents_directory(monkeypatch, tmp_path: Path) -> None:
+def test_without_adk_s_cli_the_option_copy_still_finds_the_agents_directory(
+    monkeypatch, tmp_path: Path
+) -> None:
     from fi.alk.harness.framework_servers import _adk_app_name, _adk_server_options
 
     _fake_adk_cli(monkeypatch, None)
@@ -7080,8 +8078,18 @@ def test_without_adk_s_cli_the_option_copy_still_finds_the_agents_directory(monk
     app.mkdir(parents=True)
     (app / "agent.py").write_text("root_agent = 1\n", encoding="utf-8")
     try:
-        assert _adk_app_name(tmp_path, ".", ["adk", "web", "--port", "8000", "--reload", "agents"]) == "only_app"
-        assert _adk_app_name(tmp_path, ".", ["adk", "web", "--release_channel", "beta", "agents"]) is None
+        assert (
+            _adk_app_name(
+                tmp_path, ".", ["adk", "web", "--port", "8000", "--reload", "agents"]
+            )
+            == "only_app"
+        )
+        assert (
+            _adk_app_name(
+                tmp_path, ".", ["adk", "web", "--release_channel", "beta", "agents"]
+            )
+            is None
+        )
     finally:
         _adk_server_options.cache_clear()
 
@@ -7125,7 +8133,13 @@ def _langgraph_launch(tmp_path: Path, source: Path, command: list[str]):
         authoring,
         command=command,
         workdir="",
-        interface={"kind": "http", "path": "/runs", "port": 2024, "protocol": "json_template", "health_path": "/ok"},
+        interface={
+            "kind": "http",
+            "path": "/runs",
+            "port": 2024,
+            "protocol": "json_template",
+            "health_path": "/ok",
+        },
     )
     with sqlite3.connect(authoring / "world.sqlite") as database:
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
@@ -7157,9 +8171,29 @@ def _where_it_starts(command: list[str], started: Path) -> tuple[Path, Path | No
     ("layout", "authored"),
     [
         # The config inside the uv project, started from the repository root with `--project`.
-        ("in_project", ["uv", "run", "--with", "langgraph-cli[inmem]", "--project", "graphs/python"]),
+        (
+            "in_project",
+            [
+                "uv",
+                "run",
+                "--with",
+                "langgraph-cli[inmem]",
+                "--project",
+                "graphs/python",
+            ],
+        ),
         # The deep agents repository: the config at the root, started inside the project with `--directory`.
-        ("at_root", ["uv", "run", "--directory", "graphs/python", "--with", "langgraph-cli[inmem]"]),
+        (
+            "at_root",
+            [
+                "uv",
+                "run",
+                "--directory",
+                "graphs/python",
+                "--with",
+                "langgraph-cli[inmem]",
+            ],
+        ),
         # The same repository started from its root with no project named: the config's dependency is the project.
         ("at_root_bare", ["uv", "run", "--with", "langgraph-cli[inmem]"]),
     ],
@@ -7173,13 +8207,20 @@ def test_langgraph_dev_starts_where_its_config_is_and_keeps_its_uv_project(
     source = tmp_path / "source"
     project = source / "graphs" / "python"
     (project / "src").mkdir(parents=True)
-    (project / "pyproject.toml").write_text("[project]\nname='deepagents-async'\nversion='1'\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text(
+        "[project]\nname='deepagents-async'\nversion='1'\n", encoding="utf-8"
+    )
     (project / "src" / "agent.py").write_text("graph = object()\n", encoding="utf-8")
     config_folder = project if layout == "in_project" else source
-    graph = "./src/agent.py:graph" if layout == "in_project" else "./graphs/python/src/agent.py:graph"
+    graph = (
+        "./src/agent.py:graph"
+        if layout == "in_project"
+        else "./graphs/python/src/agent.py:graph"
+    )
     dependency = "." if layout == "in_project" else "./graphs/python"
     (config_folder / "langgraph.json").write_text(
-        json.dumps({"dependencies": [dependency], "graphs": {"agent": graph}}), encoding="utf-8"
+        json.dumps({"dependencies": [dependency], "graphs": {"agent": graph}}),
+        encoding="utf-8",
     )
     command = [
         *authored, "langgraph", "dev", "--config", "langgraph.json", "--no-browser", "--host", "0.0.0.0",
@@ -7201,25 +8242,43 @@ def test_langgraph_dev_starts_where_its_config_is_and_keeps_its_uv_project(
     launched = " ".join(agent.run_command)
     assert "--no-reload" in launched and "--config langgraph.json" in launched
     # It installs its CLI and imports every graph before it answers: a longer start wait, for langgraph dev alone.
-    assert agent.started_check is not None and agent.started_check.timeout_seconds == 600
+    assert (
+        agent.started_check is not None and agent.started_check.timeout_seconds == 600
+    )
 
 
 def test_only_a_langgraph_server_gets_the_longer_start_wait(tmp_path: Path) -> None:
     """Every other server keeps the wait it had."""
     from fi.alk.harness.framework_servers import server_start_seconds
 
-    assert server_start_seconds(["uv", "run", "langgraph", "dev", "--config", "langgraph.json"], 180) == 600
-    for command in (["adk", "api_server", "app"], ["python", "server.py"], ["uvicorn", "app:app"], []):
+    assert (
+        server_start_seconds(
+            ["uv", "run", "langgraph", "dev", "--config", "langgraph.json"], 180
+        )
+        == 600
+    )
+    for command in (
+        ["adk", "api_server", "app"],
+        ["python", "server.py"],
+        ["uvicorn", "app:app"],
+        [],
+    ):
         assert server_start_seconds(command, 180) == 180
         assert server_start_seconds(command, 30) == 30
 
 
-def test_a_repair_that_names_a_file_other_than_a_langgraph_config_is_refused(tmp_path: Path) -> None:
+def test_a_repair_that_names_a_file_other_than_a_langgraph_config_is_refused(
+    tmp_path: Path,
+) -> None:
     """As a live repair tried it: `--config pyproject.toml` for a `langgraph dev` server."""
     from fi.alk.harness.framework_servers import langgraph_config_problem
 
-    (tmp_path / "pyproject.toml").write_text("[project]\nname='a'\nversion='1'\n", encoding="utf-8")
-    (tmp_path / "langgraph.json").write_text(json.dumps({"graphs": {"agent": "./a.py:graph"}}), encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='a'\nversion='1'\n", encoding="utf-8"
+    )
+    (tmp_path / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": "./a.py:graph"}}), encoding="utf-8"
+    )
     (tmp_path / "empty.json").write_text("{}", encoding="utf-8")
 
     def problem(config: str) -> str | None:
@@ -7232,10 +8291,17 @@ def test_a_repair_that_names_a_file_other_than_a_langgraph_config_is_refused(tmp
     assert "names no file" in problem("missing.json")
     assert problem("langgraph.json") is None
     # Any other server is not a LangGraph app's to judge.
-    assert langgraph_config_problem(tmp_path, {"command": ["adk", "api_server", "--config", "pyproject.toml"]}) is None
+    assert (
+        langgraph_config_problem(
+            tmp_path, {"command": ["adk", "api_server", "--config", "pyproject.toml"]}
+        )
+        is None
+    )
 
 
-def test_langgraph_dev_is_served_through_its_threads_and_runs_api(tmp_path: Path) -> None:
+def test_langgraph_dev_is_served_through_its_threads_and_runs_api(
+    tmp_path: Path,
+) -> None:
     # ``langgraph dev`` has no OpenAI chat route, whatever route the written interface gives.
     source = _langgraph_source(tmp_path)
     authoring = _authoring(tmp_path)
@@ -7298,7 +8364,9 @@ def test_langgraph_dev_is_served_through_its_threads_and_runs_api(tmp_path: Path
     )
 
 
-def test_langgraph_dev_starts_where_its_config_is_when_the_workdir_is_its_project_below(tmp_path: Path) -> None:
+def test_langgraph_dev_starts_where_its_config_is_when_the_workdir_is_its_project_below(
+    tmp_path: Path,
+) -> None:
     """A workdir naming the Python project under the app (graphs/python) used to launch and package only that project,
     where `langgraph dev` finds no langgraph.json; it starts from the config's directory, which holds the project."""
     source = _langgraph_source(tmp_path)
@@ -7311,8 +8379,14 @@ def test_langgraph_dev_starts_where_its_config_is_when_the_workdir_is_its_projec
         authoring,
         command=command,
         workdir="graphs/python",
-        interface={"kind": "http", "path": "/chat/completions", "port": 2024, "model": "agent",
-                   "protocol": "openai_chat", "health_path": "/ok"},
+        interface={
+            "kind": "http",
+            "path": "/chat/completions",
+            "port": 2024,
+            "model": "agent",
+            "protocol": "openai_chat",
+            "health_path": "/ok",
+        },
     )
     with sqlite3.connect(authoring / "world.sqlite") as database:
         database.execute("CREATE TABLE fixture (id TEXT PRIMARY KEY)")
@@ -7329,7 +8403,12 @@ def test_langgraph_dev_starts_where_its_config_is_when_the_workdir_is_its_projec
     launched = output / agent.working_directory
     assert (launched / "langgraph.json").is_file()
     assert (launched / "graphs" / "python" / "pyproject.toml").is_file()
-    assert json.loads((output / "contract.json").read_text())["runtime"]["interface"]["protocol"] == "json_template"
+    assert (
+        json.loads((output / "contract.json").read_text())["runtime"]["interface"][
+            "protocol"
+        ]
+        == "json_template"
+    )
 
 
 def test_langgraph_dev_serves_the_graph_the_written_interface_names(
@@ -7355,12 +8434,16 @@ def test_langgraph_dev_serves_the_graph_the_written_interface_names(
 
 
 @pytest.mark.parametrize("model", ["", "gpt-4o"])
-def test_langgraph_dev_serves_no_graph_it_would_have_to_guess(tmp_path: Path, model: str) -> None:
+def test_langgraph_dev_serves_no_graph_it_would_have_to_guess(
+    tmp_path: Path, model: str
+) -> None:
     source = _langgraph_source(tmp_path)
     runtime = {"command": [".venv/bin/langgraph", "dev"], "interface": {"model": model}}
     # Three graphs and none named: the server is not taken to serve one, so the agent's interface is asked for.
     assert framework_servers._langgraph_server_interface(source, runtime) is None
-    (source / "langgraph.json").write_text(json.dumps({"graphs": {"coder": "./graphs/python/src/coder.py:graph"}}))
+    (source / "langgraph.json").write_text(
+        json.dumps({"graphs": {"coder": "./graphs/python/src/coder.py:graph"}})
+    )
     only = framework_servers._langgraph_server_interface(source, runtime)
     assert only is not None and only["request_template"]["assistant_id"] == "coder"
 
@@ -7368,8 +8451,16 @@ def test_langgraph_dev_serves_no_graph_it_would_have_to_guess(tmp_path: Path, mo
 def test_langgraph_up_is_not_taken_for_the_development_server(tmp_path: Path) -> None:
     # ``langgraph up`` builds and runs a Docker image of the app on its own port; a sandbox does not run it.
     source = _langgraph_source(tmp_path)
-    assert framework_servers._langgraph_server_interface(source, {"command": ["langgraph", "up"]}) is None
-    assert framework_servers.server_runtime(source, {"command": ["langgraph", "up"]}) is None
+    assert (
+        framework_servers._langgraph_server_interface(
+            source, {"command": ["langgraph", "up"]}
+        )
+        is None
+    )
+    assert (
+        framework_servers.server_runtime(source, {"command": ["langgraph", "up"]})
+        is None
+    )
 
 
 def test_adk_source_toolbox_is_hosted_against_world_database(tmp_path: Path) -> None:
@@ -7496,18 +8587,28 @@ def test_an_adk_run_command_is_refused_with_the_server_to_use(
 
 
 def test_adk_cli_chat_problem_ignores_servers_and_lookalikes() -> None:
-    from fi.alk.harness.framework_servers import _is_adk_web_command, adk_cli_chat_problem
+    from fi.alk.harness.framework_servers import (
+        _is_adk_web_command,
+        adk_cli_chat_problem,
+    )
 
     assert adk_cli_chat_problem(["adk", "api_server", "."]) is None
     assert adk_cli_chat_problem(["uv", "run", "adk", "web", "--port", "8000"]) is None
-    assert adk_cli_chat_problem(["python", "-m", "google.adk.cli", "api_server", "."]) is None
-    assert adk_cli_chat_problem(["python", "-mgoogle.adk.cli", "api_server", "."]) is None
+    assert (
+        adk_cli_chat_problem(["python", "-m", "google.adk.cli", "api_server", "."])
+        is None
+    )
+    assert (
+        adk_cli_chat_problem(["python", "-mgoogle.adk.cli", "api_server", "."]) is None
+    )
     assert adk_cli_chat_problem(["python", "run.py"]) is None
     assert adk_cli_chat_problem(["myapp", "run", "adk"]) is None
     assert adk_cli_chat_problem(["myadk", "run", "app"]) is None
     assert adk_cli_chat_problem(["adk", "--help"]) is None
     assert _is_adk_web_command(["uvx", "--from", "google-adk", "adk", "web"]) is True
-    assert _is_adk_web_command(["opentelemetry-instrument", "adk", "api_server"]) is True
+    assert (
+        _is_adk_web_command(["opentelemetry-instrument", "adk", "api_server"]) is True
+    )
     assert _is_adk_web_command(["python", "-mgoogle.adk.cli", "api_server"]) is True
 
     # Wrapper parity: every wrapper accepted for ADK servers is also refused for run/eval.
@@ -7526,7 +8627,9 @@ def test_adk_cli_chat_problem_ignores_servers_and_lookalikes() -> None:
         assert "adk-interactive-cli-unsupported" in problem
         assert "stdin EOF" in problem
 
-    eval_problem = adk_cli_chat_problem(["uvx", "--from", "google-adk", "adk", "eval", "app"])
+    eval_problem = adk_cli_chat_problem(
+        ["uvx", "--from", "google-adk", "adk", "eval", "app"]
+    )
     assert eval_problem is not None
     assert "adk-interactive-cli-unsupported" in eval_problem
     assert "batch evaluation" in eval_problem
@@ -7608,14 +8711,23 @@ def test_livekit_pinned_in_requirements_is_read(tmp_path):
 def test_livekit_lower_bound_in_pyproject_is_read(tmp_path):
     from fi.alk.harness.bundle_author_v2 import _livekit_isolatable
 
-    (tmp_path / "pyproject.toml").write_text('dependencies = ["livekit-agents>=1.6.9,<2"]\n')
+    (tmp_path / "pyproject.toml").write_text(
+        'dependencies = ["livekit-agents>=1.6.9,<2"]\n'
+    )
     assert _livekit_isolatable(tmp_path)
-    (tmp_path / "pyproject.toml").write_text('dependencies = ["livekit-agents>=1.2,<2"]\n')
+    (tmp_path / "pyproject.toml").write_text(
+        'dependencies = ["livekit-agents>=1.2,<2"]\n'
+    )
     assert not _livekit_isolatable(tmp_path)
 
 
 def _tool_entry(name: str) -> dict[str, str]:
-    return {"tool": name, "mode": "import", "module": "customer_tools", "callable": name}
+    return {
+        "tool": name,
+        "mode": "import",
+        "module": "customer_tools",
+        "callable": name,
+    }
 
 
 def _chat_tools_build(tmp_path: Path) -> tuple[Path, Path, dict]:
@@ -7633,7 +8745,11 @@ def _chat_tools_build(tmp_path: Path) -> tuple[Path, Path, dict]:
         "modality": "chat",
         "runtime": {
             "language": "python",
-            "interface": {"kind": "openai_chat", "protocol": "openai", "include_tools": False},
+            "interface": {
+                "kind": "openai_chat",
+                "protocol": "openai",
+                "include_tools": False,
+            },
         },
         "tools": [{"name": "lookup_account", "args": ["email"]}],
         "tool_entrypoints": [_tool_entry("lookup_account")],
@@ -7669,16 +8785,20 @@ def test_a_reseal_compiles_the_tool_a_contract_edit_adds(
 
     resealed = load_bundle_v2(bundle)
     fresh = author_bundle_v2(
-        source=source, job=_job(connector="http"), authoring=authoring, output=tmp_path / "fresh"
+        source=source,
+        job=_job(connector="http"),
+        authoring=authoring,
+        output=tmp_path / "fresh",
     )
     assert "handlers/refund.py" in {one.path for one in resealed.files}
     for path in ("contract.json", "handlers/lookup_account.py", "handlers/refund.py"):
         assert (bundle / path).read_bytes() == (tmp_path / "fresh" / path).read_bytes()
     assert resealed.processes == fresh.processes
     assert resealed.metadata["sealed_from"] == sealed_from(authoring)
-    assert resealed.metadata["contract_compiled"] == hashlib.sha256(
-        (authoring / "contract.json").read_bytes()
-    ).hexdigest()
+    assert (
+        resealed.metadata["contract_compiled"]
+        == hashlib.sha256((authoring / "contract.json").read_bytes()).hexdigest()
+    )
 
 
 def test_a_reseal_drops_the_handler_of_a_tool_a_contract_edit_removes(
@@ -7714,7 +8834,9 @@ def _graph_build(tmp_path: Path) -> tuple[Path, dict, dict]:
     contract["tools"] = [{"name": "status", "args": []}]
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
     bundle = authoring / "environment-bundle"
-    author_bundle_v2(source=source, job=_job(connector="auto"), authoring=authoring, output=bundle)
+    author_bundle_v2(
+        source=source, job=_job(connector="auto"), authoring=authoring, output=bundle
+    )
     built = json.loads((bundle / "contract.json").read_text(encoding="utf-8"))
     assert built["runtime"]["interface"]["kind"] == "callable"
     return authoring, contract, built
@@ -7739,7 +8861,13 @@ def test_a_reseal_keeps_the_runtime_interface_the_build_sealed(tmp_path: Path) -
 @pytest.mark.parametrize(
     "edit",
     [
-        {"runtime": {"language": "python", "command": ["python", "other.py"], "workdir": "."}},
+        {
+            "runtime": {
+                "language": "python",
+                "command": ["python", "other.py"],
+                "workdir": ".",
+            }
+        },
         {"modality": "voice"},
         {"data_store": {"kind": "postgres"}},
         {"runtime_dependencies": [{"name": "orders", "kind": "database"}]},
@@ -7750,13 +8878,17 @@ def test_a_reseal_leaves_a_contract_edit_it_cannot_compile_unstamped(
 ) -> None:
     _source, authoring, contract = _chat_tools_build(tmp_path)
     bundle = authoring / "environment-bundle"
-    (authoring / "contract.json").write_text(json.dumps({**contract, **edit}), encoding="utf-8")
+    (authoring / "contract.json").write_text(
+        json.dumps({**contract, **edit}), encoding="utf-8"
+    )
 
     reseal_scenarios(authoring)
 
     metadata = load_bundle_v2(bundle).metadata
     assert "sealed_from" not in metadata and "contract_compiled" not in metadata
-    assert (bundle / "contract.json").read_bytes() == (authoring / "contract.json").read_bytes()
+    assert (bundle / "contract.json").read_bytes() == (
+        authoring / "contract.json"
+    ).read_bytes()
 
 
 def test_a_reseal_after_a_copied_contract_stays_unstamped(tmp_path: Path) -> None:
@@ -7781,7 +8913,11 @@ def test_a_reseal_leaves_an_interface_edit_unstamped(tmp_path: Path) -> None:
     _source, authoring, contract = _chat_tools_build(tmp_path)
     bundle = authoring / "environment-bundle"
     interface = contract["runtime"]["interface"]
-    contract["runtime"]["interface"] = {**interface, "port": 9123, "include_tools": True}
+    contract["runtime"]["interface"] = {
+        **interface,
+        "port": 9123,
+        "include_tools": True,
+    }
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
 
     reseal_scenarios(authoring)
@@ -7828,8 +8964,11 @@ def test_a_reseal_leaves_a_bundle_an_older_build_compiled_unstamped(
         extra = {"ALK_SUBPROCESS_COMMAND": '["python", "main.py"]'}
         sealed = json.loads((bundle / "contract.json").read_text(encoding="utf-8"))
         sealed["runtime"]["interface"] = {
-            "kind": "callable", "protocol": "fi.alk", "path": "",
-            "health_path": "", "include_tools": False,
+            "kind": "callable",
+            "protocol": "fi.alk",
+            "path": "",
+            "health_path": "",
+            "include_tools": False,
         }
         (bundle / "contract.json").write_text(json.dumps(sealed), encoding="utf-8")
         del contract["runtime"]["interface"]
@@ -7839,7 +8978,9 @@ def test_a_reseal_leaves_a_bundle_an_older_build_compiled_unstamped(
         else process
         for process in manifest.processes
     ]
-    manifest = manifest.model_copy(update={"processes": processes, "files": _files(bundle)})
+    manifest = manifest.model_copy(
+        update={"processes": processes, "files": _files(bundle)}
+    )
     manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
     (bundle / BUNDLE_V2_MANIFEST).write_text(
         json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -7854,7 +8995,9 @@ def test_a_reseal_leaves_a_bundle_an_older_build_compiled_unstamped(
     metadata = load_bundle_v2(bundle).metadata
     assert "sealed_from" not in metadata and "contract_compiled" not in metadata
     assert metadata["contract_copied"] is True
-    assert (bundle / "contract.json").read_bytes() == (authoring / "contract.json").read_bytes()
+    assert (bundle / "contract.json").read_bytes() == (
+        authoring / "contract.json"
+    ).read_bytes()
 
 
 def _adk_build(tmp_path: Path) -> tuple[Path, dict]:
@@ -7900,7 +9043,8 @@ def test_a_reseal_stamps_an_adk_bundle_only_when_it_seals_adks_interface(
         manifest = load_bundle_v2(bundle).model_copy(update={"files": _files(bundle)})
         manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
         (bundle / BUNDLE_V2_MANIFEST).write_text(
-            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True)
+            + "\n",
             encoding="utf-8",
         )
     contract["tools"].append({"name": "history", "args": []})
@@ -7928,8 +9072,12 @@ def test_a_reseal_judges_an_adk_bundle_by_the_app_in_its_workdir(
     for app in ["agents/bug_agent", *(["other_agent"] if root_app else [])]:
         (source / app).mkdir(parents=True)
         (source / app / "__init__.py").write_text("", encoding="utf-8")
-        (source / app / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
-    (source / "pyproject.toml").write_text("[project]\nname='x'\nversion='1'\n", encoding="utf-8")
+        (source / app / "agent.py").write_text(
+            "root_agent = object()\n", encoding="utf-8"
+        )
+    (source / "pyproject.toml").write_text(
+        "[project]\nname='x'\nversion='1'\n", encoding="utf-8"
+    )
     authoring = _authoring(tmp_path)
     _write_chat_contract(
         authoring, command=["uv", "run", "adk", "web", "--port=9090"], workdir="agents"
@@ -7938,7 +9086,9 @@ def test_a_reseal_judges_an_adk_bundle_by_the_app_in_its_workdir(
     contract["tools"] = [{"name": "status", "args": []}]
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
     bundle = authoring / "environment-bundle"
-    author_bundle_v2(source=source, job=_job(connector="auto"), authoring=authoring, output=bundle)
+    author_bundle_v2(
+        source=source, job=_job(connector="auto"), authoring=authoring, output=bundle
+    )
     if written:
         stale = {"kind": "http", "port": 9090, "path": "/run"}
         sealed = json.loads((bundle / "contract.json").read_text(encoding="utf-8"))
@@ -7948,7 +9098,8 @@ def test_a_reseal_judges_an_adk_bundle_by_the_app_in_its_workdir(
         manifest = load_bundle_v2(bundle).model_copy(update={"files": _files(bundle)})
         manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
         (bundle / BUNDLE_V2_MANIFEST).write_text(
-            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True)
+            + "\n",
             encoding="utf-8",
         )
     contract["tools"].append({"name": "history", "args": []})
@@ -7959,7 +9110,9 @@ def test_a_reseal_judges_an_adk_bundle_by_the_app_in_its_workdir(
     assert ("contract_compiled" in load_bundle_v2(bundle).metadata) is stamped
 
 
-def test_a_reseal_leaves_an_adk_bundle_that_recorded_no_app_unstamped(tmp_path: Path) -> None:
+def test_a_reseal_leaves_an_adk_bundle_that_recorded_no_app_unstamped(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _files
     from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
 
@@ -7967,7 +9120,9 @@ def test_a_reseal_leaves_an_adk_bundle_that_recorded_no_app_unstamped(tmp_path: 
     bundle = authoring / "environment-bundle"
     manifest = load_bundle_v2(bundle)
     metadata = {k: v for k, v in manifest.metadata.items() if k != "adk_web_app"}
-    manifest = manifest.model_copy(update={"metadata": metadata, "files": _files(bundle)})
+    manifest = manifest.model_copy(
+        update={"metadata": metadata, "files": _files(bundle)}
+    )
     manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
     (bundle / BUNDLE_V2_MANIFEST).write_text(
         json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -7981,7 +9136,9 @@ def test_a_reseal_leaves_an_adk_bundle_that_recorded_no_app_unstamped(tmp_path: 
     assert "contract_compiled" not in load_bundle_v2(bundle).metadata
 
 
-@pytest.mark.parametrize("template", [{"message": "{{new_message}}"}, "{{new_message}}"])
+@pytest.mark.parametrize(
+    "template", [{"message": "{{new_message}}"}, "{{new_message}}"]
+)
 def test_a_reseal_stamps_an_adk_bundle_whose_build_kept_the_written_interface(
     tmp_path: Path, template: object
 ) -> None:
@@ -7990,7 +9147,9 @@ def test_a_reseal_stamps_an_adk_bundle_whose_build_kept_the_written_interface(
     for name in ("first_agent", "second_agent"):
         (source / name).mkdir(parents=True)
         (source / name / "__init__.py").write_text("", encoding="utf-8")
-        (source / name / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+        (source / name / "agent.py").write_text(
+            "root_agent = object()\n", encoding="utf-8"
+        )
     (source / "pyproject.toml").write_text(
         "[project]\nname='agents'\nversion='1'\n", encoding="utf-8"
     )
@@ -7999,14 +9158,19 @@ def test_a_reseal_stamps_an_adk_bundle_whose_build_kept_the_written_interface(
         authoring,
         command=["uv", "run", "adk", "web", "--port=9090"],
         interface={
-            "kind": "http", "port": 9090, "path": "/run", "request_template": template,
+            "kind": "http",
+            "port": 9090,
+            "path": "/run",
+            "request_template": template,
         },
     )
     contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
     contract["tools"] = [{"name": "status", "args": []}]
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
     bundle = authoring / "environment-bundle"
-    author_bundle_v2(source=source, job=_job(connector="auto"), authoring=authoring, output=bundle)
+    author_bundle_v2(
+        source=source, job=_job(connector="auto"), authoring=authoring, output=bundle
+    )
     contract["tools"].append({"name": "history", "args": []})
     (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
 
@@ -8016,10 +9180,14 @@ def test_a_reseal_stamps_an_adk_bundle_whose_build_kept_the_written_interface(
     assert "sealed_from" in metadata and "contract_compiled" in metadata
 
 
-def test_a_reseal_leaves_a_contract_added_after_the_build_unstamped(tmp_path: Path) -> None:
+def test_a_reseal_leaves_a_contract_added_after_the_build_unstamped(
+    tmp_path: Path,
+) -> None:
     _source, authoring, _model, bundle, _ = _places(tmp_path, ir_seed=False)
     assert not (bundle / "contract.json").exists()
-    (authoring / "contract.json").write_text(json.dumps({"modality": "chat"}), encoding="utf-8")
+    (authoring / "contract.json").write_text(
+        json.dumps({"modality": "chat"}), encoding="utf-8"
+    )
 
     reseal_scenarios(authoring)
 
@@ -8027,7 +9195,9 @@ def test_a_reseal_leaves_a_contract_added_after_the_build_unstamped(tmp_path: Pa
     assert "sealed_from" not in metadata and "contract_compiled" not in metadata
 
 
-def test_reseal_carries_an_added_scenario_into_the_sealed_bundle(tmp_path: Path) -> None:
+def test_reseal_carries_an_added_scenario_into_the_sealed_bundle(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "provider-target"
     source.mkdir()
     authoring = _authoring(tmp_path)
@@ -8060,7 +9230,9 @@ def test_reseal_carries_an_added_scenario_into_the_sealed_bundle(tmp_path: Path)
         }
     )
     bundle = authoring / "environment-bundle"
-    sealed = author_bundle_v2(source=source, job=job, authoring=authoring, output=bundle)
+    sealed = author_bundle_v2(
+        source=source, job=job, authoring=authoring, output=bundle
+    )
     added = authoring / "scenarios" / "two"
     shutil.copytree(authoring / "scenarios" / "one", added)
     (added / "scenario.json").write_text(
@@ -8072,12 +9244,21 @@ def test_reseal_carries_an_added_scenario_into_the_sealed_bundle(tmp_path: Path)
 
     resealed = load_bundle_v2(bundle)
     assert digest == resealed.digest != sealed.digest
-    assert sorted(path.name for path in (bundle / "scenarios").iterdir()) == ["one", "two"]
-    assert json.loads((bundle / "scenarios" / "two" / "scenario.json").read_text())[
-        "scenario_key"
-    ] == "two"
+    assert sorted(path.name for path in (bundle / "scenarios").iterdir()) == [
+        "one",
+        "two",
+    ]
+    assert (
+        json.loads((bundle / "scenarios" / "two" / "scenario.json").read_text())[
+            "scenario_key"
+        ]
+        == "two"
+    )
     preflight_bundle(
-        bundle, resealed, parallelism=1, secret_refs={"RETELL_API_KEY": "target_provider"}
+        bundle,
+        resealed,
+        parallelism=1,
+        secret_refs={"RETELL_API_KEY": "target_provider"},
     )
 
 
@@ -8463,14 +9644,18 @@ def test_source_transport_reseal_names_the_scenario_and_field_it_stops_on(
 
 @pytest.mark.parametrize("authored", [False, True])
 def test_source_transport_reseals_generated_scenarios_in_current_archive(
-    tmp_path: Path, authored: bool, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authored: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
 
     from fi.alk.harness import source_grounding
 
     # The reseal is a release check, which holds an unjudged case; no judge runs offline.
-    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
+    monkeypatch.setattr(
+        source_grounding, "_harness_source_judge", lambda *_: (True, True, "")
+    )
 
     from fi.alk.harness.catalogue import Catalogue
     from fi.alk.harness.folder import read_folder, write_folder
@@ -8524,9 +9709,34 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
     wording_args = {}
     if authored:
         from fi.alk.harness.source_grounding import semantic_source_digest
-        natives = [item.model_copy(update={"name": f"track_order_status_{index}", "instruction":"Ask about delivery of order 4821.", "use_case":"Track a delivery."}) for index,item in enumerate(natives)]
-        wording_args = {"source_task":"Track an order", "writer_proved":True}
-        (authoring/"proofs.json").write_text(json.dumps({item.scenario_key:{"holds":True,"ready":True,"solvable":True,"not_vacuous":True,"reviewed_source_digest":semantic_source_digest(item.fixture["reviewed_source"], item)} for item in natives}))
+
+        natives = [
+            item.model_copy(
+                update={
+                    "name": f"track_order_status_{index}",
+                    "instruction": "Ask about delivery of order 4821.",
+                    "use_case": "Track a delivery.",
+                }
+            )
+            for index, item in enumerate(natives)
+        ]
+        wording_args = {"source_task": "Track an order", "writer_proved": True}
+        (authoring / "proofs.json").write_text(
+            json.dumps(
+                {
+                    item.scenario_key: {
+                        "holds": True,
+                        "ready": True,
+                        "solvable": True,
+                        "not_vacuous": True,
+                        "reviewed_source_digest": semantic_source_digest(
+                            item.fixture["reviewed_source"], item
+                        ),
+                    }
+                    for item in natives
+                }
+            )
+        )
     for native in natives:
         write_folder(native, Catalogue(), authoring)
         if not authored:
@@ -8560,17 +9770,24 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
         names = contents.getnames()
         manifest = json.load(contents.extractfile("environment-bundle/manifest.json"))
         scenario = json.load(
-            contents.extractfile(f"environment-bundle/scenarios/{native.name}/scenario.json")
+            contents.extractfile(
+                f"environment-bundle/scenarios/{native.name}/scenario.json"
+            )
         )
-        assert contents.extractfile(
-            f"environment-bundle/scenarios/{native.name}/setup.py"
-        ).read().startswith(b"def setup(world):")
-        assert contents.extractfile(
-            f"environment-bundle/scenarios/{native.name}/ready.py"
-        ).read().startswith(b"def ready(world):")
-        assert contents.extractfile(
-            "environment-bundle/reviewed-source.json"
-        ).read() == pin_body.encode()
+        assert (
+            contents.extractfile(f"environment-bundle/scenarios/{native.name}/setup.py")
+            .read()
+            .startswith(b"def setup(world):")
+        )
+        assert (
+            contents.extractfile(f"environment-bundle/scenarios/{native.name}/ready.py")
+            .read()
+            .startswith(b"def ready(world):")
+        )
+        assert (
+            contents.extractfile("environment-bundle/reviewed-source.json").read()
+            == pin_body.encode()
+        )
         archived_bodies = [
             contents.extractfile(member).read()
             for member in contents.getmembers()
@@ -8585,9 +9802,9 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
     assert reseal_scenarios(future_save) == result["bundle_digest"]
     with tarfile.open(fileobj=io.BytesIO(sealed), mode="r:gz") as contents:
         inherited_after = {
-            name.removeprefix("environment-bundle/scenarios/one/"): contents.extractfile(
-                name
-            ).read()
+            name.removeprefix(
+                "environment-bundle/scenarios/one/"
+            ): contents.extractfile(name).read()
             for name in contents.getnames()
             if name.startswith("environment-bundle/scenarios/one/")
             and contents.getmember(name).isfile()
@@ -8596,7 +9813,9 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
     assert "private_replacement_receipt" not in json.dumps(response)
     assert "ORDER_GRADER_SECRET_9X" not in json.dumps(response)
     assert "negative_control_output" not in json.dumps(response)
-    assert "Use this deliberately incorrect candidate response" not in json.dumps(response)
+    assert "Use this deliberately incorrect candidate response" not in json.dumps(
+        response
+    )
     assert all(b"private_replacement_receipt" not in body for body in archived_bodies)
     assert all(b"ORDER_GRADER_SECRET_9X" not in body for body in archived_bodies)
     assert all(b"negative_control_output" not in body for body in archived_bodies)
@@ -8624,9 +9843,7 @@ def test_source_transport_reseals_generated_scenarios_in_current_archive(
     assert old["error"]["code"] == "source_suite_invalid"
 
     changed = _reviewed_order_knowledge("Thursday", infer_schema=True)
-    wrong_pin = reseal(
-        json.loads(serialize_environment_snapshot(changed)), archive
-    )
+    wrong_pin = reseal(json.loads(serialize_environment_snapshot(changed)), archive)
     assert wrong_pin["error"]["code"] == "source_suite_invalid"
 
     wrong_keys = reseal(snapshot, archive, [native.scenario_key])
@@ -8774,7 +9991,13 @@ def _places(tmp_path: Path, *, ir_seed: bool, contract: bool = False):
     artifact_root = authoring / "generic-harness"
     artifact_root.mkdir()
     columns = tuple(
-        SourceColumn(name=name, logical_type=LogicalType.STRING, native_type="text", nullable=name != "id", has_default=False)
+        SourceColumn(
+            name=name,
+            logical_type=LogicalType.STRING,
+            native_type="text",
+            nullable=name != "id",
+            has_default=False,
+        )
         for name in ("id", "label")
     )
     source_model = SourceModel.create(
@@ -8782,7 +10005,9 @@ def _places(tmp_path: Path, *, ir_seed: bool, contract: bool = False):
         engine="postgres",
         tables=(SourceTable(name="places", columns=columns, primary_key=("id",)),),
     )
-    (artifact_root / "source-model.json").write_text(source_model.model_dump_json(), encoding="utf-8")
+    (artifact_root / "source-model.json").write_text(
+        source_model.model_dump_json(), encoding="utf-8"
+    )
     with sqlite3.connect(authoring / "world.sqlite") as database:
         database.execute("CREATE TABLE places (id TEXT PRIMARY KEY, label TEXT)")
         database.execute("INSERT INTO places VALUES ('home', 'home')")
@@ -8844,7 +10069,9 @@ def test_a_changed_world_reaches_the_sealed_seed_on_reseal(
     assert reseal_scenarios(authoring) == digest
 
 
-def test_an_actor_who_speaks_on_calls_is_sealed_in_the_one_actor_list(tmp_path: Path) -> None:
+def test_an_actor_who_speaks_on_calls_is_sealed_in_the_one_actor_list(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
@@ -8853,7 +10080,12 @@ def test_an_actor_who_speaks_on_calls_is_sealed_in_the_one_actor_list(tmp_path: 
         json.dumps(
             {
                 "actors": [
-                    {"id": "partner", "name": "Sam", "role": "the person's partner", "channel": "audio_mix"}
+                    {
+                        "id": "partner",
+                        "name": "Sam",
+                        "role": "the person's partner",
+                        "channel": "audio_mix",
+                    }
                 ]
             }
         ),
@@ -8871,7 +10103,10 @@ def test_an_actor_who_speaks_on_calls_is_sealed_in_the_one_actor_list(tmp_path: 
     sealed = {one["path"] for one in manifest["files"]}
     assert "actors.json" in sealed
     assert sealed.isdisjoint({"sub_actors.json", "call_actors.json"})
-    assert json.loads((output / "actors.json").read_text())["actors"][0]["channel"] == "audio_mix"
+    assert (
+        json.loads((output / "actors.json").read_text())["actors"][0]["channel"]
+        == "audio_mix"
+    )
 
 
 def test_a_bundle_with_actors_seals_the_rules_its_release_checks_them_by(
@@ -8900,21 +10135,41 @@ def test_a_bundle_with_actors_seals_the_rules_its_release_checks_them_by(
     assert set(rules["records"]) == {"actors.json"}
 
 
-@pytest.mark.parametrize("roles", [None, {"knowledge/answers.md": "evaluator_only"}], ids=["no-roles", "evaluator-only"])
-def test_a_bundle_seals_its_evaluator_only_attached_files_and_never_ships_them(tmp_path: Path, roles) -> None:
+@pytest.mark.parametrize(
+    "roles",
+    [None, {"knowledge/answers.md": "evaluator_only"}],
+    ids=["no-roles", "evaluator-only"],
+)
+def test_a_bundle_seals_its_evaluator_only_attached_files_and_never_ships_them(
+    tmp_path: Path, roles
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
     authoring = _authoring(tmp_path)
     (authoring / "knowledge").mkdir()
-    (authoring / "knowledge" / "answers.md").write_text("Refund 18.00\n", encoding="utf-8")
+    (authoring / "knowledge" / "answers.md").write_text(
+        "Refund 18.00\n", encoding="utf-8"
+    )
     if roles is not None:
-        (authoring / "knowledge" / "roles.json").write_text(json.dumps(roles), encoding="utf-8")
+        (authoring / "knowledge" / "roles.json").write_text(
+            json.dumps(roles), encoding="utf-8"
+        )
 
     output = tmp_path / "bundle"
-    author_bundle_v2(source=source, job=_job(connector="http", scenario_count=1), authoring=authoring, output=output)
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="http", scenario_count=1),
+        authoring=authoring,
+        output=output,
+    )
 
-    sealed = {one["path"] for one in json.loads((output / "manifest.json").read_text(encoding="utf-8"))["files"]}
+    sealed = {
+        one["path"]
+        for one in json.loads((output / "manifest.json").read_text(encoding="utf-8"))[
+            "files"
+        ]
+    }
     # The attached files themselves are never in the bundle the agent's runtime is built from.
     assert not any(path.startswith("knowledge/") for path in sealed)
     if roles is None:
@@ -8922,19 +10177,31 @@ def test_a_bundle_seals_its_evaluator_only_attached_files_and_never_ships_them(t
         assert "actor_rules.json" not in sealed
     else:
         rules = json.loads((output / "actor_rules.json").read_text(encoding="utf-8"))
-        assert "answers.md" in rules["evaluator_only"]["files"] and "actors.json" not in sealed
+        assert (
+            "answers.md" in rules["evaluator_only"]["files"]
+            and "actors.json" not in sealed
+        )
 
 
-def test_a_bundle_whose_attached_file_has_an_unknown_role_seals_it_as_evaluator_only(tmp_path: Path) -> None:
+def test_a_bundle_whose_attached_file_has_an_unknown_role_seals_it_as_evaluator_only(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "agent.py").write_text("print('ok')\n", encoding="utf-8")
     authoring = _authoring(tmp_path)
     (authoring / "knowledge").mkdir()
-    (authoring / "knowledge" / "roles.json").write_text(json.dumps({"knowledge/answers.md": "private"}), encoding="utf-8")
+    (authoring / "knowledge" / "roles.json").write_text(
+        json.dumps({"knowledge/answers.md": "private"}), encoding="utf-8"
+    )
 
     output = tmp_path / "b"
-    author_bundle_v2(source=source, job=_job(connector="http", scenario_count=1), authoring=authoring, output=output)
+    author_bundle_v2(
+        source=source,
+        job=_job(connector="http", scenario_count=1),
+        authoring=authoring,
+        output=output,
+    )
 
     rules = json.loads((output / "actor_rules.json").read_text(encoding="utf-8"))
     assert "answers.md" in rules["evaluator_only"]["files"]
@@ -8944,13 +10211,20 @@ def test_a_world_without_actors_gets_the_full_action_log(tmp_path: Path) -> None
     from fi.alk.harness.bundle_author_v2 import _action_log_seed
 
     without = _action_log_seed(tmp_path)
-    assert "actor_id text" in without and "outcome text" in without and "effect text" in without
+    assert (
+        "actor_id text" in without
+        and "outcome text" in without
+        and "effect text" in without
+    )
     assert "INSERT INTO public._alk_actors" not in without
     (tmp_path / "actors.json").write_text(
         '{"actors": [{"id": "reviewer", "name": "Robin"}]}\n', encoding="utf-8"
     )
     with_actors = _action_log_seed(tmp_path)
-    assert "actor_id text" in with_actors and "INSERT INTO public._alk_actors" in with_actors
+    assert (
+        "actor_id text" in with_actors
+        and "INSERT INTO public._alk_actors" in with_actors
+    )
 
 
 # The platform pins the same digest for the same files (test_harness_versioning_reseal.py).
@@ -9050,8 +10324,11 @@ def test_bundle_retains_unused_static_credential_inventory_without_blocking(tmp_
     assert unused["status"] == "missing"
     assert unused["required"] is True
 
+
 @pytest.mark.parametrize("version", ["3.12", "3.12.8"])
-def test_native_runtime_honors_declared_python_version(tmp_path: Path, version: str) -> None:
+def test_native_runtime_honors_declared_python_version(
+    tmp_path: Path, version: str
+) -> None:
     (tmp_path / "agent.py").write_text("print('agent')\n")
     (tmp_path / "Dockerfile").write_text("FROM python:3.14\n")
     (tmp_path / "pyproject.toml").write_text(
@@ -9059,39 +10336,62 @@ def test_native_runtime_honors_declared_python_version(tmp_path: Path, version: 
     )
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     plan = resolve_environment_plan(
-        tmp_path, _job(connector="http"),
-        contract_runtime={"language": "python", "version": version, "command": ["python", "agent.py"]},
+        tmp_path,
+        _job(connector="http"),
+        contract_runtime={
+            "language": "python",
+            "version": version,
+            "command": ["python", "agent.py"],
+        },
     )
     process = next(p for p in plan.processes if p.name == "agent")
     command = process.build_commands[0]
     assert command[command.index("--python") + 1] == "==3.12.*,>=3.12"
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
+
 @pytest.mark.parametrize("version", ["3.10+", "3.12+"])
-def test_native_runtime_reads_a_saved_plus_version_as_a_floor(tmp_path: Path, version: str) -> None:
+def test_native_runtime_reads_a_saved_plus_version_as_a_floor(
+    tmp_path: Path, version: str
+) -> None:
     """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
     (tmp_path / "agent.py").write_text("print('agent')\n")
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
     )
     plan = resolve_environment_plan(
-        tmp_path, _job(connector="http"),
-        contract_runtime={"language": "python", "version": version, "command": ["python", "agent.py"]},
+        tmp_path,
+        _job(connector="http"),
+        contract_runtime={
+            "language": "python",
+            "version": version,
+            "command": ["python", "agent.py"],
+        },
     )
     process = next(p for p in plan.processes if p.name == "agent")
     command = process.build_commands[0]
     assert command[command.index("--python") + 1] == "python3.12"
 
+
 @pytest.mark.parametrize("version", ["3.11.9", "nonsense", "3.12garbage"])
-def test_native_runtime_rejects_invalid_declared_python(tmp_path: Path, version: str) -> None:
+def test_native_runtime_rejects_invalid_declared_python(
+    tmp_path: Path, version: str
+) -> None:
     (tmp_path / "agent.py").write_text("print('agent')\n")
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
     )
-    with pytest.raises(BundleAuthorError, match="generated_runtime_python_version_unsupported"):
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_python_version_unsupported"
+    ):
         resolve_environment_plan(
-            tmp_path, _job(connector="http"),
-            contract_runtime={"language": "python", "version": version, "command": ["python", "agent.py"]},
+            tmp_path,
+            _job(connector="http"),
+            contract_runtime={
+                "language": "python",
+                "version": version,
+                "command": ["python", "agent.py"],
+            },
         )
 
 
@@ -9357,7 +10657,14 @@ def _node_plan_kwargs(root: Path, **changes):
     }
 
 
-_NPM_INSTALL_ARGV = ["env", "COREPACK_ENV_FILE=0", "corepack", "npm", "ci", "--ignore-scripts"]
+_NPM_INSTALL_ARGV = [
+    "env",
+    "COREPACK_ENV_FILE=0",
+    "corepack",
+    "npm",
+    "ci",
+    "--ignore-scripts",
+]
 
 
 @pytest.mark.parametrize("workdir", [".", "apps/chat"])
@@ -9436,15 +10743,45 @@ def test_native_node_is_read_from_its_command_without_python_tracing(
     "manifest,files,changes,error",
     [
         (None, ["package-lock.json"], {}, "package_manager_missing"),
-        ({"packageManager": "npm@latest"}, ["package-lock.json"], {}, "package_manager_unpinned"),
-        ({"packageManager": "npm@10"}, ["package-lock.json"], {}, "package_manager_unpinned"),
-        ({"packageManager": "bun@1.3.14"}, ["bun.lock"], {}, "package_manager_unpinned"),
+        (
+            {"packageManager": "npm@latest"},
+            ["package-lock.json"],
+            {},
+            "package_manager_unpinned",
+        ),
+        (
+            {"packageManager": "npm@10"},
+            ["package-lock.json"],
+            {},
+            "package_manager_unpinned",
+        ),
+        (
+            {"packageManager": "bun@1.3.14"},
+            ["bun.lock"],
+            {},
+            "package_manager_unpinned",
+        ),
         ({"packageManager": "pnpm@9.15.4"}, [], {}, "lock_required"),
         ({"packageManager": "yarn@4.5.0"}, [], {}, "lock_required"),
-        ({"packageManager": "pnpm@9.15.4"}, ["pnpm-workspace.yaml"], {}, "lock_required"),
+        (
+            {"packageManager": "pnpm@9.15.4"},
+            ["pnpm-workspace.yaml"],
+            {},
+            "lock_required",
+        ),
         ({}, ["pnpm-workspace.yaml"], {}, "layout_unsupported"),
-        ({"packageManager": "npm@10.9.2"}, ["pnpm-workspace.yaml"], {}, "layout_unsupported"),
-        ({"packageManager": "npm@10.9.2"}, ["npm-shrinkwrap.json"], {}, "lock_required"),
+        (
+            {"packageManager": "npm@10.9.2"},
+            ["pnpm-workspace.yaml"],
+            {},
+            "layout_unsupported",
+        ),
+        (
+            {"packageManager": "npm@10.9.2"},
+            ["npm-shrinkwrap.json"],
+            {},
+            "lock_required",
+        ),
         ({}, ["bun.lock"], {}, "lock_required"),
         ({}, ["bun.lockb"], {}, "lock_required"),
         (
@@ -9517,7 +10854,10 @@ def test_native_node_rejects_invalid_source(
     with pytest.raises(BundleAuthorError, match="runtime_node_" + error) as refused:
         _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, **changes))
     if error == "layout_unsupported":
-        assert "run a listed workspace member from the workspace root's single lockfile" in str(refused.value)
+        assert (
+            "run a listed workspace member from the workspace root's single lockfile"
+            in str(refused.value)
+        )
 
 
 @pytest.mark.parametrize(
@@ -9527,7 +10867,11 @@ def test_native_node_rejects_invalid_source(
         {"package.json": {"name": "root", "workspaces": {"packages": ["apps/chat"]}}},
         {"pnpm-workspace.yaml": "packages:\n  - 'apps/*'\n"},
         # A parent lock with none in the workdir: npm would install the parent's tree.
-        {"package.json": {"name": "root"}, "package-lock.json": {}, "member_lock": False},
+        {
+            "package.json": {"name": "root"},
+            "package-lock.json": {},
+            "member_lock": False,
+        },
         {"pnpm-lock.yaml": "lockfileVersion: '9.0'\n", "member_lock": False},
     ],
 )
@@ -9539,7 +10883,9 @@ def test_native_node_refuses_a_member_of_a_parent_workspace(
     parent = dict(parent)
     member_lock = parent.pop("member_lock", True)
     for name, body in parent.items():
-        (tmp_path / name).write_text(body if isinstance(body, str) else json.dumps(body))
+        (tmp_path / name).write_text(
+            body if isinstance(body, str) else json.dumps(body)
+        )
     member = tmp_path / "apps" / "chat"
     _node_package(member)
     if not member_lock:
@@ -9548,7 +10894,9 @@ def test_native_node_refuses_a_member_of_a_parent_workspace(
         _plan_source_process(tmp_path, **_node_plan_kwargs(member))
 
 
-def test_native_node_admits_a_package_nested_under_an_unrelated_parent(tmp_path: Path) -> None:
+def test_native_node_admits_a_package_nested_under_an_unrelated_parent(
+    tmp_path: Path,
+) -> None:
     """A parent package.json with no workspaces does not own the nested package's install."""
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
@@ -9619,7 +10967,9 @@ def test_native_node_requires_node_and_corepack_on_path(tmp_path: Path) -> None:
 
     missing = probe()
     assert missing.returncode != 0
-    assert missing.stderr.startswith("runtime_unsupported: runtime_node_toolchain_missing")
+    assert missing.stderr.startswith(
+        "runtime_unsupported: runtime_node_toolchain_missing"
+    )
     tool("node", "v22.11.0")
     no_corepack = probe()
     assert no_corepack.returncode != 0
@@ -9630,7 +10980,9 @@ def test_native_node_requires_node_and_corepack_on_path(tmp_path: Path) -> None:
     assert matching.stdout.strip() == "Node toolchain v22.11.0"
 
 
-def test_native_node_probe_ignores_modules_planted_in_the_source(tmp_path: Path) -> None:
+def test_native_node_probe_ignores_modules_planted_in_the_source(
+    tmp_path: Path,
+) -> None:
     """The probe runs in the source tree, so a submitted ``shutil.py`` must not stand in for the stdlib."""
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
@@ -9930,9 +11282,7 @@ def test_workspace_exclusions_accept_repository_relative_paths(tmp_path):
         '[tool.uv.workspace]\nmembers=["apps/*"]\n'
     )
     (tmp_path / "uv.lock").write_text("version = 1\n")
-    (app / "pyproject.toml").write_text(
-        '[project]\nname="chat-server"\nversion="1"\n'
-    )
+    (app / "pyproject.toml").write_text('[project]\nname="chat-server"\nversion="1"\n')
     (app / "server.py").write_text("print('ready')\n")
     docs = tmp_path / "docs"
     docs.mkdir()
@@ -10044,7 +11394,7 @@ def test_compose_workspace_member_exclusions_without_runtime_workdir(tmp_path):
     agent = next(p for p in packaged.processes if p.name == packaged.control_service)
     assert not (output / agent.working_directory / "server/fixtures").exists()
     assert (output / agent.working_directory / "server/agent.py").exists()
-    assert 'source_component' not in agent.model_dump()
+    assert "source_component" not in agent.model_dump()
 
 
 def test_environment_bundle_omits_public_suite_and_simulator(tmp_path):
@@ -10053,15 +11403,24 @@ def test_environment_bundle_omits_public_suite_and_simulator(tmp_path):
     (source / "agent.py").write_text("print('agent')\n")
     (source / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
     authoring = _authoring(tmp_path)
-    _write_chat_contract(authoring, command=["python", "agent.py"], interface={
-        "kind": "http", "port": 8080, "path": "/chat",
-    })
+    _write_chat_contract(
+        authoring,
+        command=["python", "agent.py"],
+        interface={
+            "kind": "http",
+            "port": 8080,
+            "path": "/chat",
+        },
+    )
     (authoring / "simulator_prompt.md").write_text("Public simulator prompt")
     shutil.rmtree(authoring / "scenarios")
     job = _job(connector="auto", with_secrets=False)
     output = tmp_path / "bundle"
     manifest = author_bundle_v2(
-        source=source, job=job, authoring=authoring, output=output,
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=output,
         include_scenarios=False,
     )
     assert (output / "contract.json").is_file()
@@ -10069,7 +11428,9 @@ def test_environment_bundle_omits_public_suite_and_simulator(tmp_path):
     assert not (output / "simulator_prompt.md").exists()
     assert "scenarios/" not in manifest.provenance.adopted_files
     with pytest.raises(BundleAuthorError, match="scenario_artifacts_missing"):
-        author_bundle_v2(source=source, job=job, authoring=authoring, output=tmp_path / "full")
+        author_bundle_v2(
+            source=source, job=job, authoring=authoring, output=tmp_path / "full"
+        )
 
 
 def test_native_plan_preserves_config_files_and_rejects_unknown_aliases(tmp_path):
@@ -10107,7 +11468,9 @@ def test_native_plan_preserves_config_files_and_rejects_unknown_aliases(tmp_path
 
 
 @pytest.mark.parametrize("version", ["3.11", "3.11.9"])
-def test_native_python_rejects_source_uv_environment_mismatch(tmp_path: Path, version: str) -> None:
+def test_native_python_rejects_source_uv_environment_mismatch(
+    tmp_path: Path, version: str
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_python
 
     (tmp_path / "agent.py").write_text("print('hello')\n")
@@ -10116,15 +11479,26 @@ def test_native_python_rejects_source_uv_environment_mismatch(tmp_path: Path, ve
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.11,<3.15'\n"
         "[tool.uv]\nenvironments=[\"python_version >= '3.14'\"]\n"
     )
-    with pytest.raises(BundleAuthorError, match="generated_runtime_python_version_unsupported") as caught:
-        _plan_python(tmp_path, name="agent", root=tmp_path, entry="agent.py", control=True,
-                     needs_secrets=False, version=version)
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_python_version_unsupported"
+    ) as caught:
+        _plan_python(
+            tmp_path,
+            name="agent",
+            root=tmp_path,
+            entry="agent.py",
+            control=True,
+            needs_secrets=False,
+            version=version,
+        )
     assert "python_version >= '3.14'" in str(caught.value)
     assert "source .python-version: 3.14" in str(caught.value)
 
 
 @pytest.mark.parametrize("version", ["3.13", "3.13.8", ">=3.11"])
-def test_native_python_selects_compatible_uv_environment_without_overriding_explicit_version(tmp_path: Path, version: str) -> None:
+def test_native_python_selects_compatible_uv_environment_without_overriding_explicit_version(
+    tmp_path: Path, version: str
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_python
 
     (tmp_path / "agent.py").write_text("print('hello')\n")
@@ -10133,28 +11507,43 @@ def test_native_python_selects_compatible_uv_environment_without_overriding_expl
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.11,<3.15'\n"
         "[tool.uv]\nenvironments=[\"python_version >= '3.13'\"]\n"
     )
-    plan = _plan_python(tmp_path, name="agent", root=tmp_path, entry="agent.py", control=True,
-                        needs_secrets=False, version=version)
+    plan = _plan_python(
+        tmp_path,
+        name="agent",
+        root=tmp_path,
+        entry="agent.py",
+        control=True,
+        needs_secrets=False,
+        version=version,
+    )
     command = plan.build_commands[0]
     assert command[command.index("--python") + 1] == (
         "python3.13" if version == ">=3.11" else "<3.15,==3.13.*,>=3.11"
     )
 
 
-@pytest.mark.parametrize("environments", [
-    ["python_version == '3.11'", "python_version >= '3.14'"],
-    ["python_version == '3.11' or python_version >= '3.14'"],
-    ["python_version >= '3.14'", "sys_platform == 'linux'"],
-    ["python_full_version >= '3.11.8'"],
-])
-def test_python_selection_preserves_uv_alternatives_and_target_only_constraints(tmp_path: Path, environments: list[str]) -> None:
+@pytest.mark.parametrize(
+    "environments",
+    [
+        ["python_version == '3.11'", "python_version >= '3.14'"],
+        ["python_version == '3.11' or python_version >= '3.14'"],
+        ["python_version >= '3.14'", "sys_platform == 'linux'"],
+        ["python_full_version >= '3.11.8'"],
+    ],
+)
+def test_python_selection_preserves_uv_alternatives_and_target_only_constraints(
+    tmp_path: Path, environments: list[str]
+) -> None:
     from fi.alk.harness.generated_runtime import _python_language_version
 
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nrequires-python='>=3.11'\n[tool.uv]\n"
         f"environments={json.dumps(environments)}\n"
     )
-    assert _python_language_version(tmp_path, "3.11", interpreter_selector=True) == "==3.11.*,>=3.11"
+    assert (
+        _python_language_version(tmp_path, "3.11", interpreter_selector=True)
+        == "==3.11.*,>=3.11"
+    )
 
 
 _NATIVE_HTTP_RUNTIME = {
@@ -10162,8 +11551,11 @@ _NATIVE_HTTP_RUNTIME = {
     "execution": "native",
     "command": ["python", "agent.py"],
     "interface": {
-        "kind": "http", "protocol": "openai_chat", "port": 8080,
-        "path": "/v1/chat/completions", "health_path": "/health",
+        "kind": "http",
+        "protocol": "openai_chat",
+        "port": 8080,
+        "path": "/v1/chat/completions",
+        "health_path": "/health",
     },
 }
 
@@ -10172,12 +11564,16 @@ def _tools_server_source(root: Path) -> Path:
     """An agent whose tools are answered by a separate HTTP server in the same source, with no Compose file."""
     root.mkdir()
     (root / "requirements.txt").write_text("", encoding="utf-8")
-    (root / "agent.py").write_text("import os\nTOOLS = os.environ.get('LEDGER_URL')\n", encoding="utf-8")
+    (root / "agent.py").write_text(
+        "import os\nTOOLS = os.environ.get('LEDGER_URL')\n", encoding="utf-8"
+    )
     (root / "tools_server.py").write_text("print('tools')\n", encoding="utf-8")
     return root
 
 
-def test_native_runtime_starts_the_tools_server_the_source_ships_behind_the_tool_proxy(tmp_path: Path) -> None:
+def test_native_runtime_starts_the_tools_server_the_source_ships_behind_the_tool_proxy(
+    tmp_path: Path,
+) -> None:
     source = _tools_server_source(tmp_path / "source")
     runtime = {
         **_NATIVE_HTTP_RUNTIME,
@@ -10211,7 +11607,9 @@ def test_native_runtime_starts_the_tools_server_the_source_ships_behind_the_tool
     assert tools.environment["FI_TOOLS_PORT"] == "{{PORT_tools-api}}"
 
 
-def test_native_runtime_tool_service_preserves_declared_url_path(tmp_path: Path) -> None:
+def test_native_runtime_tool_service_preserves_declared_url_path(
+    tmp_path: Path,
+) -> None:
     source = _tools_server_source(tmp_path / "source")
     runtime = {
         **_NATIVE_HTTP_RUNTIME,
@@ -10236,7 +11634,9 @@ def test_native_runtime_tool_service_preserves_declared_url_path(tmp_path: Path)
     assert by_name["tool-proxy"].environment["UPSTREAM_URL"] == "{{TOOLS_UPSTREAM_URL}}"
 
 
-def test_native_runtime_without_a_tools_server_plans_only_the_agent(tmp_path: Path) -> None:
+def test_native_runtime_without_a_tools_server_plans_only_the_agent(
+    tmp_path: Path,
+) -> None:
     source = _tools_server_source(tmp_path / "source")
 
     plan = resolve_environment_plan(
@@ -10254,25 +11654,53 @@ def test_native_runtime_without_a_tools_server_plans_only_the_agent(tmp_path: Pa
 def test_a_tools_server_is_refused_on_a_compose_selection() -> None:
     from fi.alk.harness.contract import Runtime
 
-    service = {"command": ["python", "tools_server.py"], "port": 8090, "url_environment": "LEDGER_URL"}
+    service = {
+        "command": ["python", "tools_server.py"],
+        "port": 8090,
+        "url_environment": "LEDGER_URL",
+    }
     with pytest.raises(ValueError, match="runtime_tool_service_requires_native"):
-        Runtime.model_validate({"execution": "compose", "compose_file": "compose.yml", "service": "agent", "tool_service": service})
+        Runtime.model_validate(
+            {
+                "execution": "compose",
+                "compose_file": "compose.yml",
+                "service": "agent",
+                "tool_service": service,
+            }
+        )
     with pytest.raises(ValueError, match="runtime_selection_path_invalid"):
         Runtime.model_validate({"tool_service": {**service, "workdir": "../elsewhere"}})
 
 
-def test_a_bundle_with_the_sources_tools_server_seals_and_passes_preflight(tmp_path: Path) -> None:
+def test_a_bundle_with_the_sources_tools_server_seals_and_passes_preflight(
+    tmp_path: Path,
+) -> None:
     source = _tools_server_source(tmp_path / "source")
     authoring = _authoring(tmp_path)
     runtime = {
         **_NATIVE_HTTP_RUNTIME,
-        "tool_service": {"command": ["python", "tools_server.py", "--port", "8090"], "port": 8090, "url_environment": "LEDGER_URL"},
+        "tool_service": {
+            "command": ["python", "tools_server.py", "--port", "8090"],
+            "port": 8090,
+            "url_environment": "LEDGER_URL",
+        },
     }
-    (authoring / "contract.json").write_text(json.dumps({"modality": "chat", "runtime": runtime}), encoding="utf-8")
+    (authoring / "contract.json").write_text(
+        json.dumps({"modality": "chat", "runtime": runtime}), encoding="utf-8"
+    )
 
-    bundle = author_bundle_v2(source=source, job=_job(connector="auto"), authoring=authoring, output=tmp_path / "bundle")
+    bundle = author_bundle_v2(
+        source=source,
+        job=_job(connector="auto"),
+        authoring=authoring,
+        output=tmp_path / "bundle",
+    )
 
-    assert {process.name for process in bundle.processes} >= {"agent", "tools-api", "tool-proxy"}
+    assert {process.name for process in bundle.processes} >= {
+        "agent",
+        "tools-api",
+        "tool-proxy",
+    }
     assert (tmp_path / "bundle" / "generated" / "tool-proxy" / "proxy.py").is_file()
     preflight_bundle(tmp_path / "bundle", bundle, parallelism=2, secret_refs={})
 
@@ -10281,13 +11709,31 @@ def test_each_declared_worker_is_sealed_with_the_world_actions_its_tools_call():
     from fi.alk.harness.bundle_author_v2 import _worker_permissions
 
     contract = {
-        "tools": [{"name": "get_order"}, {"name": "list_refunds"}, {"name": "issue_refund"}],
+        "tools": [
+            {"name": "get_order"},
+            {"name": "list_refunds"},
+            {"name": "issue_refund"},
+        ],
         "tool_entrypoints": [
-            {"tool": "get_order", "mode": "service", "service": "returns-api", "endpoint": "/orders/get"},
-            {"tool": "issue_refund", "mode": "service", "service": "returns-api", "endpoint": "/refunds/issue/"},
+            {
+                "tool": "get_order",
+                "mode": "service",
+                "service": "returns-api",
+                "endpoint": "/orders/get",
+            },
+            {
+                "tool": "issue_refund",
+                "mode": "service",
+                "service": "returns-api",
+                "endpoint": "/refunds/issue/",
+            },
         ],
         "workers": [
-            {"id": "order_lookup", "tools": ["get_order", "list_refunds", "issue_refund"], "allowed_tools": ["get_order", "list_refunds"]},
+            {
+                "id": "order_lookup",
+                "tools": ["get_order", "list_refunds", "issue_refund"],
+                "allowed_tools": ["get_order", "list_refunds"],
+            },
             {"id": "refund", "tools": ["issue_refund", "list_refunds"]},
         ],
     }
@@ -10306,17 +11752,31 @@ def test_a_worker_allowed_a_templated_or_queried_route_is_permitted_its_real_cal
     contract = {
         "tools": [{"name": "get_order"}, {"name": "create_refund"}],
         "tool_entrypoints": [
-            {"tool": "get_order", "mode": "service", "service": "api", "endpoint": "/orders/{order_id}"},
-            {"tool": "create_refund", "mode": "service", "service": "api", "endpoint": "/refunds/create?x=1"},
+            {
+                "tool": "get_order",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/orders/{order_id}",
+            },
+            {
+                "tool": "create_refund",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/refunds/create?x=1",
+            },
         ],
         "workers": [{"id": "lookup", "tools": ["get_order", "create_refund"]}],
     }
     allow = _worker_permissions(contract)["worker:lookup"]["allow"]
     # The proxy names the action from the real request: these are the calls the worker may make.
     assert permitted(allow, method_action("POST", world_action("/orders/1043")))
-    assert permitted(allow, method_action("POST", world_action("/refunds/create?amount=5")))
+    assert permitted(
+        allow, method_action("POST", world_action("/refunds/create?amount=5"))
+    )
     # One segment per template value, nothing wider.
-    assert not permitted(allow, method_action("POST", world_action("/orders/1043/cancel")))
+    assert not permitted(
+        allow, method_action("POST", world_action("/orders/1043/cancel"))
+    )
     assert not permitted(allow, method_action("POST", world_action("/orders")))
     assert not permitted(allow, method_action("POST", world_action("/refunds/delete")))
 
@@ -10326,11 +11786,32 @@ def test_workers_and_routes_are_sealed_by_method_and_path_so_two_tools_on_one_pa
     from fi.alk.harness.world_door import permitted
 
     contract = {
-        "tools": [{"name": "get_order"}, {"name": "update_order"}, {"name": "cancel_order"}],
+        "tools": [
+            {"name": "get_order"},
+            {"name": "update_order"},
+            {"name": "cancel_order"},
+        ],
         "tool_entrypoints": [
-            {"tool": "get_order", "mode": "service", "service": "api", "endpoint": "/orders/{order_id}", "method": "GET"},
-            {"tool": "update_order", "mode": "service", "service": "api", "endpoint": "/orders/{order_id}", "method": "PUT"},
-            {"tool": "cancel_order", "mode": "service", "service": "api", "endpoint": "/orders/cancel"},
+            {
+                "tool": "get_order",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/orders/{order_id}",
+                "method": "GET",
+            },
+            {
+                "tool": "update_order",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/orders/{order_id}",
+                "method": "PUT",
+            },
+            {
+                "tool": "cancel_order",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/orders/cancel",
+            },
         ],
         "workers": [{"id": "lookup", "tools": ["get_order"]}],
     }
@@ -10347,10 +11828,18 @@ def test_workers_and_routes_are_sealed_by_method_and_path_so_two_tools_on_one_pa
     assert not permitted(allow, "GET orders.cancel", actions)
 
 
-def test_a_separately_wired_worker_s_tool_address_points_at_its_own_channel_on_the_tool_proxy(tmp_path):
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
+def test_a_separately_wired_worker_s_tool_address_points_at_its_own_channel_on_the_tool_proxy(
+    tmp_path,
+):
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        _tool_proxy_process,
+        _with_worker_channels,
+    )
 
-    agent = _tool_proxy_process().model_copy(update={"name": "agent", "environment": {"A": "1"}, "depends_on": []})
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {"A": "1"}, "depends_on": []}
+    )
     plan = EnvironmentPlanV2(
         packaging="process",
         control_service="agent",
@@ -10361,35 +11850,67 @@ def test_a_separately_wired_worker_s_tool_address_points_at_its_own_channel_on_t
     contract = {
         "workers": [
             {"id": "refund", "binding": "separate", "address_env": "REFUND_API_URL"},
-            {"id": "order_lookup", "binding": "shared", "address_env": "LOOKUP_API_URL"},
+            {
+                "id": "order_lookup",
+                "binding": "shared",
+                "address_env": "LOOKUP_API_URL",
+            },
         ]
     }
-    wired = {p.name: p.environment for p in _with_worker_channels(plan, contract).processes}
-    assert wired["agent"] == {"A": "1", "REFUND_API_URL": "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_refund}}"}
+    wired = {
+        p.name: p.environment for p in _with_worker_channels(plan, contract).processes
+    }
+    assert wired["agent"] == {
+        "A": "1",
+        "REFUND_API_URL": "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_refund}}",
+    }
     assert "REFUND_API_URL" not in wired["tool-proxy"]
     without_proxy = replace(plan, processes=(agent,))
     assert _with_worker_channels(without_proxy, contract) is without_proxy
 
 
 def test_a_worker_served_by_its_own_process_reads_its_channel_there(tmp_path):
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        _tool_proxy_process,
+        _with_worker_channels,
+    )
 
-    agent = _tool_proxy_process().model_copy(update={"name": "agent", "environment": {}, "depends_on": []})
-    worker = agent.model_copy(update={"name": "refund-worker", "environment": {"PORT": "8081"}})
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {}, "depends_on": []}
+    )
+    worker = agent.model_copy(
+        update={"name": "refund-worker", "environment": {"PORT": "8081"}}
+    )
     plan = EnvironmentPlanV2(
         packaging="process",
         control_service="agent",
-        processes=(agent, worker, _tool_proxy_process().model_copy(update={"depends_on": []})),
+        processes=(
+            agent,
+            worker,
+            _tool_proxy_process().model_copy(update={"depends_on": []}),
+        ),
         capabilities={},
         readiness=(),
     )
     contract = {
         "workers": [
-            {"id": "refund", "binding": "separate", "address_env": "REFUND_API_URL", "process": "refund-worker"},
-            {"id": "order_lookup", "binding": "separate", "address_env": "LOOKUP_API_URL"},
+            {
+                "id": "refund",
+                "binding": "separate",
+                "address_env": "REFUND_API_URL",
+                "process": "refund-worker",
+            },
+            {
+                "id": "order_lookup",
+                "binding": "separate",
+                "address_env": "LOOKUP_API_URL",
+            },
         ]
     }
-    wired = {p.name: p.environment for p in _with_worker_channels(plan, contract).processes}
+    wired = {
+        p.name: p.environment for p in _with_worker_channels(plan, contract).processes
+    }
     # The worker's own process reaches the world on its channel, so its allow-list and deadline hold there too.
     assert wired["refund-worker"]["REFUND_API_URL"] == wired["agent"]["REFUND_API_URL"]
     assert "WORKER_CHANNEL_refund" in wired["refund-worker"]["REFUND_API_URL"]
@@ -10398,16 +11919,30 @@ def test_a_worker_served_by_its_own_process_reads_its_channel_there(tmp_path):
 
 
 def test_a_separate_worker_on_the_tool_service_env_keeps_declared_url_path():
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        _tool_proxy_process,
+        _with_worker_channels,
+    )
 
     agent = _tool_proxy_process().model_copy(
-        update={"name": "agent", "environment": {"MCP_SERVER_URL": "{{TOOLS_API_URL}}/mcp"}, "depends_on": []}
+        update={
+            "name": "agent",
+            "environment": {"MCP_SERVER_URL": "{{TOOLS_API_URL}}/mcp"},
+            "depends_on": [],
+        }
     )
-    worker = agent.model_copy(update={"name": "mcp-worker", "environment": {"PORT": "8081"}})
+    worker = agent.model_copy(
+        update={"name": "mcp-worker", "environment": {"PORT": "8081"}}
+    )
     plan = EnvironmentPlanV2(
         packaging="process",
         control_service="agent",
-        processes=(agent, worker, _tool_proxy_process().model_copy(update={"depends_on": []})),
+        processes=(
+            agent,
+            worker,
+            _tool_proxy_process().model_copy(update={"depends_on": []}),
+        ),
         capabilities={},
         readiness=(),
     )
@@ -10421,20 +11956,44 @@ def test_a_separate_worker_on_the_tool_service_env_keeps_declared_url_path():
             }
         },
         "workers": [
-            {"id": "mcp_client", "binding": "separate", "address_env": "MCP_SERVER_URL", "process": "mcp-worker"},
+            {
+                "id": "mcp_client",
+                "binding": "separate",
+                "address_env": "MCP_SERVER_URL",
+                "process": "mcp-worker",
+            },
             {"id": "other", "binding": "separate", "address_env": "OTHER_API_URL"},
         ],
     }
-    wired = {p.name: p.environment for p in _with_worker_channels(plan, contract).processes}
-    assert wired["agent"]["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
-    assert wired["mcp-worker"]["MCP_SERVER_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
-    assert wired["agent"]["OTHER_API_URL"] == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_other}}"
+    wired = {
+        p.name: p.environment for p in _with_worker_channels(plan, contract).processes
+    }
+    assert (
+        wired["agent"]["MCP_SERVER_URL"]
+        == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
+    )
+    assert (
+        wired["mcp-worker"]["MCP_SERVER_URL"]
+        == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_mcp_client}}/mcp"
+    )
+    assert (
+        wired["agent"]["OTHER_API_URL"]
+        == "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_other}}"
+    )
 
 
-def test_workers_sharing_an_address_or_with_an_id_no_channel_can_carry_get_no_channel(tmp_path):
-    from fi.alk.harness.bundle_author_v2 import EnvironmentPlanV2, _tool_proxy_process, _with_worker_channels
+def test_workers_sharing_an_address_or_with_an_id_no_channel_can_carry_get_no_channel(
+    tmp_path,
+):
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        _tool_proxy_process,
+        _with_worker_channels,
+    )
 
-    agent = _tool_proxy_process().model_copy(update={"name": "agent", "environment": {}, "depends_on": []})
+    agent = _tool_proxy_process().model_copy(
+        update={"name": "agent", "environment": {}, "depends_on": []}
+    )
     plan = EnvironmentPlanV2(
         packaging="process",
         control_service="agent",
@@ -10450,9 +12009,13 @@ def test_workers_sharing_an_address_or_with_an_id_no_channel_can_carry_get_no_ch
             {"id": "audit", "binding": "separate", "address_env": "AUDIT_URL"},
         ]
     }
-    wired = {p.name: p.environment for p in _with_worker_channels(plan, contract).processes}
+    wired = {
+        p.name: p.environment for p in _with_worker_channels(plan, contract).processes
+    }
     # One address read by two workers would hand one's calls to the other; an id with a space names no placeholder.
-    assert wired["agent"] == {"AUDIT_URL": "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_audit}}"}
+    assert wired["agent"] == {
+        "AUDIT_URL": "{{TOOLS_API_URL}}/w/{{WORKER_CHANNEL_audit}}"
+    }
 
 
 def test_each_routed_tool_is_sealed_under_the_world_action_its_route_names():
@@ -10461,9 +12024,24 @@ def test_each_routed_tool_is_sealed_under_the_world_action_its_route_names():
     contract = {
         "tools": [{"name": "get_order"}, {"name": "list_refunds"}, {"name": "lookup"}],
         "tool_entrypoints": [
-            {"tool": "get_order", "mode": "service", "service": "returns-api", "endpoint": "/orders/get"},
-            {"tool": "list_refunds", "mode": "service", "service": "returns-api", "endpoint": "refunds/list?all=1"},
-            {"tool": "lookup", "mode": "service", "service": "returns-api", "endpoint": "/orders/{id}"},
+            {
+                "tool": "get_order",
+                "mode": "service",
+                "service": "returns-api",
+                "endpoint": "/orders/get",
+            },
+            {
+                "tool": "list_refunds",
+                "mode": "service",
+                "service": "returns-api",
+                "endpoint": "refunds/list?all=1",
+            },
+            {
+                "tool": "lookup",
+                "mode": "service",
+                "service": "returns-api",
+                "endpoint": "/orders/{id}",
+            },
         ],
     }
     assert _tool_actions(contract) == {
@@ -10480,16 +12058,42 @@ def test_a_templated_route_s_real_call_is_logged_under_its_tool_s_own_name():
     contract = {
         "tools": [{"name": "get_order"}, {"name": "issue_refund"}],
         "tool_entrypoints": [
-            {"tool": "get_order", "mode": "service", "service": "api", "endpoint": "/orders/get"},
-            {"tool": "issue_refund", "mode": "service", "service": "api", "endpoint": "/refunds/{order_id}/issue"},
+            {
+                "tool": "get_order",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/orders/get",
+            },
+            {
+                "tool": "issue_refund",
+                "mode": "service",
+                "service": "api",
+                "endpoint": "/refunds/{order_id}/issue",
+            },
         ],
     }
     actions = _tool_actions(contract)
-    assert action_tool(actions, method_action("POST", world_action("/refunds/1043/issue?x=1"))) == "issue_refund"
-    assert action_tool(actions, method_action("POST", world_action("/orders/get"))) == "get_order"
+    assert (
+        action_tool(
+            actions, method_action("POST", world_action("/refunds/1043/issue?x=1"))
+        )
+        == "issue_refund"
+    )
+    assert (
+        action_tool(actions, method_action("POST", world_action("/orders/get")))
+        == "get_order"
+    )
     # One segment per template value, nothing wider, and an unknown route names no tool.
-    assert action_tool(actions, method_action("POST", world_action("/refunds/1043/issue/now"))) == ""
-    assert action_tool(actions, method_action("POST", world_action("/refunds/issue"))) == ""
+    assert (
+        action_tool(
+            actions, method_action("POST", world_action("/refunds/1043/issue/now"))
+        )
+        == ""
+    )
+    assert (
+        action_tool(actions, method_action("POST", world_action("/refunds/issue")))
+        == ""
+    )
     assert action_tool({}, "orders.get") == ""
     assert action_tool(None, "orders.get") == ""
 
@@ -10499,40 +12103,76 @@ def test_a_declared_read_on_a_templated_route_covers_its_real_calls_and_never_an
     from fi.alk.harness.world_door import declared_read, method_action, world_action
 
     entries = [
-        {"tool": "get_order", "endpoint": "/orders/{order_id}", "method": "GET", "effect": "read"},
-        {"tool": "cancel_order", "endpoint": "/orders/{order_id}", "method": "DELETE", "effect": "write"},
-        {"tool": "list_orders", "endpoint": "/orders/recent", "method": "GET", "effect": "write"},
+        {
+            "tool": "get_order",
+            "endpoint": "/orders/{order_id}",
+            "method": "GET",
+            "effect": "read",
+        },
+        {
+            "tool": "cancel_order",
+            "endpoint": "/orders/{order_id}",
+            "method": "DELETE",
+            "effect": "write",
+        },
+        {
+            "tool": "list_orders",
+            "endpoint": "/orders/recent",
+            "method": "GET",
+            "effect": "write",
+        },
     ]
     reads = declared_read_actions(entries)
-    routes = _tool_actions({"tools": [{"name": one["tool"]} for one in entries], "tool_entrypoints": entries}).keys()
-    assert declared_read(reads, method_action("GET", world_action("/orders/1042")), routes)
+    routes = _tool_actions(
+        {
+            "tools": [{"name": one["tool"]} for one in entries],
+            "tool_entrypoints": entries,
+        }
+    ).keys()
+    assert declared_read(
+        reads, method_action("GET", world_action("/orders/1042")), routes
+    )
     # Another method on the same path is another tool, and a literal route is never a value of the template.
-    assert not declared_read(reads, method_action("DELETE", world_action("/orders/1042")), routes)
-    assert not declared_read(reads, method_action("GET", world_action("/orders/recent")), routes)
-    assert not declared_read([], method_action("GET", world_action("/orders/1042")), routes)
+    assert not declared_read(
+        reads, method_action("DELETE", world_action("/orders/1042")), routes
+    )
+    assert not declared_read(
+        reads, method_action("GET", world_action("/orders/recent")), routes
+    )
+    assert not declared_read(
+        [], method_action("GET", world_action("/orders/1042")), routes
+    )
 
 
 def test_a_templated_route_names_the_values_its_path_carries():
     from fi.alk.harness.world_door import route_values, world_action
 
     actions = {"refunds.{order_id}.issue": "issue_refund", "orders.get": "get_order"}
-    assert route_values(actions, world_action("/refunds/1043/issue?x=1")) == {"order_id": "1043"}
+    assert route_values(actions, world_action("/refunds/1043/issue?x=1")) == {
+        "order_id": "1043"
+    }
     assert route_values(actions, world_action("/orders/get")) == {}
     assert route_values(actions, world_action("/refunds/1043/issue/now")) == {}
     assert route_values(None, "refunds.1043.issue") == {}
 
 
-def test_a_sealed_tool_proxy_says_its_door_holds_each_worker_to_its_own_deadline(tmp_path: Path) -> None:
+def test_a_sealed_tool_proxy_says_its_door_holds_each_worker_to_its_own_deadline(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _seal_tool_proxy
     from fi.alk.harness.call_runner import _door_holds_worker_limits
 
     _seal_tool_proxy(tmp_path / "generated" / "tool-proxy", {"tools": [{"name": "a"}]})
     sealed = tmp_path / "generated" / "tool-proxy"
-    assert {"proxy.py", "world_door.py", "door.json"} <= {one.name for one in sealed.iterdir()}
+    assert {"proxy.py", "world_door.py", "door.json"} <= {
+        one.name for one in sealed.iterdir()
+    }
     assert _door_holds_worker_limits(tmp_path)
 
 
-def test_only_a_sealed_tool_proxy_holds_separate_workers_on_their_own_channels(tmp_path: Path) -> None:
+def test_only_a_sealed_tool_proxy_holds_separate_workers_on_their_own_channels(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _seal_tool_proxy
     from fi.alk.harness.call_runner import worker_channels_held
     from fi.alk.harness.world_door import DOOR_FILE
@@ -10540,7 +12180,9 @@ def test_only_a_sealed_tool_proxy_holds_separate_workers_on_their_own_channels(t
     door = tmp_path / DOOR_FILE
     assert not worker_channels_held(None)
     assert not worker_channels_held(tmp_path)
-    door.write_text(json.dumps({"present": True, "surface": "in_process", "workers": ["refund"]}))
+    door.write_text(
+        json.dumps({"present": True, "surface": "in_process", "workers": ["refund"]})
+    )
     assert not worker_channels_held(tmp_path)
     door.write_text(json.dumps({"present": True, "surface": "tool_proxy"}))
     # A proxy sealed before it held per-worker limits holds no channel either.
@@ -10549,21 +12191,39 @@ def test_only_a_sealed_tool_proxy_holds_separate_workers_on_their_own_channels(t
     assert worker_channels_held(tmp_path)
 
 
-def test_the_bundle_says_whether_a_door_stands_in_front_of_the_tools_and_why_not_from_the_contract() -> None:
+def test_the_bundle_says_whether_a_door_stands_in_front_of_the_tools_and_why_not_from_the_contract() -> (
+    None
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, door_outcome
 
     def plan(*names: str) -> SimpleNamespace:
-        return SimpleNamespace(processes=[SimpleNamespace(name=name) for name in ("agent", *names)])
+        return SimpleNamespace(
+            processes=[SimpleNamespace(name=name) for name in ("agent", *names)]
+        )
 
-    service_tool = {"tool_entrypoints": [{"tool": "a", "mode": "service", "service": "any-name", "endpoint": "/a"}]}
-    imported_tool = {"tool_entrypoints": [{"tool": "a", "mode": "import", "module": "m", "callable": "a"}]}
+    service_tool = {
+        "tool_entrypoints": [
+            {"tool": "a", "mode": "service", "service": "any-name", "endpoint": "/a"}
+        ]
+    }
+    imported_tool = {
+        "tool_entrypoints": [
+            {"tool": "a", "mode": "import", "module": "m", "callable": "a"}
+        ]
+    }
     assert door_outcome(plan("tool-proxy"), service_tool)["present"] is True
     assert door_outcome(plan(WORLD_DOOR_PROCESS), imported_tool)["present"] is True
     # No door: why is read from the contract's tools, whatever the tool service is called.
-    assert door_outcome(plan(), service_tool) == {"present": False, "reason": "tool_service_not_fronted"}
-    assert door_outcome(plan(), imported_tool) == {"present": False, "reason": "in_process_unbound"}
+    assert door_outcome(plan(), service_tool) == {
+        "present": False,
+        "reason": "tool_service_not_fronted",
+    }
+    assert door_outcome(plan(), imported_tool) == {
+        "present": False,
+        "reason": "in_process_unbound",
+    }
     assert door_outcome(plan(), {}) == {"present": False, "reason": "no_tool_service"}
 
 
@@ -10611,7 +12271,16 @@ def _plan_for(source, subfolder, runtime=None, *, kind=None, modality="chat", **
     )
 
 
-def _bundle(tmp_path, source, subfolder, runtime=None, *, job=None, modality="chat", contract=None):
+def _bundle(
+    tmp_path,
+    source,
+    subfolder,
+    runtime=None,
+    *,
+    job=None,
+    modality="chat",
+    contract=None,
+):
     authoring = _authoring(tmp_path)
     (authoring / "contract.json").write_text(
         json.dumps(
@@ -10656,7 +12325,10 @@ _SHAPES = {
         None,
     ),
     "own_with_unrelated_requirements": (
-        {"agents/a/pyproject.toml": _PROJECT, "requirements.txt": "left-pad-for-the-root\n"},
+        {
+            "agents/a/pyproject.toml": _PROJECT,
+            "requirements.txt": "left-pad-for-the-root\n",
+        },
         "agents/a",
         None,
     ),
@@ -10758,7 +12430,9 @@ def test_subfolder_scopes_credentials_with_the_project_above(tmp_path):
     _, output = _bundle(tmp_path, source, "agents/a")
 
     manifest = json.loads((output / "credentials.json").read_text())
-    required = {item["environment_name"]: item["required"] for item in manifest["requirements"]}
+    required = {
+        item["environment_name"]: item["required"] for item in manifest["requirements"]
+    }
     assert required["B_ONLY_API_KEY"] is False
 
 
@@ -10776,7 +12450,9 @@ def test_subfolder_requires_what_its_shared_code_reads(tmp_path):
     _, output = _bundle(tmp_path, source, "agents/a")
 
     manifest = json.loads((output / "credentials.json").read_text())
-    required = {item["environment_name"]: item["required"] for item in manifest["requirements"]}
+    required = {
+        item["environment_name"]: item["required"] for item in manifest["requirements"]
+    }
     assert required["SHARED_API_KEY"] is True
 
 
@@ -10798,13 +12474,17 @@ def test_a_workspace_member_requires_what_its_shared_code_reads(tmp_path):
     _, output = _bundle(tmp_path, source, "agents/a")
 
     manifest = json.loads((output / "credentials.json").read_text())
-    required = {item["environment_name"]: item["required"] for item in manifest["requirements"]}
+    required = {
+        item["environment_name"]: item["required"] for item in manifest["requirements"]
+    }
     assert required["SHARED_API_KEY"] is True
     assert required.get("B_ONLY_API_KEY") is not True
 
 
 @pytest.mark.parametrize("layout", ["libs/common/src/common", "libs/common/common"])
-def test_a_workspace_member_requires_what_another_member_it_imports_reads(tmp_path, layout):
+def test_a_workspace_member_requires_what_another_member_it_imports_reads(
+    tmp_path, layout
+):
     # The shared code is its own member, installed by `uv run` and imported
     # by its package name, in a src/ or a flat layout.
     source = _repo(
@@ -10825,7 +12505,9 @@ def test_a_workspace_member_requires_what_another_member_it_imports_reads(tmp_pa
     _, output = _bundle(tmp_path, source, "agents/a")
 
     manifest = json.loads((output / "credentials.json").read_text())
-    required = {item["environment_name"]: item["required"] for item in manifest["requirements"]}
+    required = {
+        item["environment_name"]: item["required"] for item in manifest["requirements"]
+    }
     assert required["SHARED_API_KEY"] is True
     assert required.get("B_ONLY_API_KEY") is not True
 
@@ -10856,7 +12538,9 @@ def test_callable_command_needs_its_own_callback_not_a_siblings(tmp_path):
         },
     }
 
-    with pytest.raises(BundleAuthorError, match="generated_runtime_entrypoint_ambiguous"):
+    with pytest.raises(
+        BundleAuthorError, match="generated_runtime_entrypoint_ambiguous"
+    ):
         _bundle(tmp_path, source, "agents/a", runtime)
 
 
@@ -10872,7 +12556,11 @@ def test_subfolder_wrapper_really_changes_folder(tmp_path):
         [*started, "pwd"], cwd=source, check=True, text=True, capture_output=True
     )
     read = subprocess.run(
-        [*started, "cat", "agent.py"], cwd=source, check=True, text=True, capture_output=True
+        [*started, "cat", "agent.py"],
+        cwd=source,
+        check=True,
+        text=True,
+        capture_output=True,
     )
 
     assert Path(where.stdout.strip()).resolve() == (source / "agents" / "a").resolve()
@@ -10927,9 +12615,13 @@ def test_subfolder_langgraph_entry_runs_from_subfolder(tmp_path):
         tmp_path,
         {
             "pyproject.toml": _PROJECT,
-            "agents/a/langgraph.json": json.dumps({"graphs": {"A": "./graph.py:graph"}}),
+            "agents/a/langgraph.json": json.dumps(
+                {"graphs": {"A": "./graph.py:graph"}}
+            ),
             "agents/a/graph.py": "graph = object()\n",
-            "agents/b/langgraph.json": json.dumps({"graphs": {"B": "./other.py:graph"}}),
+            "agents/b/langgraph.json": json.dumps(
+                {"graphs": {"B": "./other.py:graph"}}
+            ),
             "agents/b/other.py": "graph = object()\n",
         },
     )
@@ -11056,7 +12748,9 @@ def test_subfolder_dockerfile_launcher_follows_the_requirements_above(tmp_path, 
             "agents/a/Dockerfile": 'FROM python:3.12\nCMD ["python", "server.py"]\n',
         },
     )
-    runtime = {"interface": {"kind": "http", "port": 9000, "path": "/chat"}} if kind else {}
+    runtime = (
+        {"interface": {"kind": "http", "port": 9000, "path": "/chat"}} if kind else {}
+    )
 
     agent = _agent_of(_plan_for(source, "agents/a", runtime, kind=kind))
 
@@ -11090,7 +12784,10 @@ def test_subfolder_reads_its_own_schema_sql(tmp_path):
     )
     contract = {"runtime": {"source_subfolder": "agents/a"}}
 
-    paths = [item.relative_path for item in _source_schema_artifacts(source, contract=contract)]
+    paths = [
+        item.relative_path
+        for item in _source_schema_artifacts(source, contract=contract)
+    ]
 
     assert paths == ["agents/a/db/schema.sql"]
 
@@ -11148,7 +12845,9 @@ def test_no_subfolder_member_may_exclude_a_root_requirements_file(tmp_path):
     packaged = _package_process_sources(source, tmp_path / "bundle", plan, runtime)
 
     agent = _agent_of(packaged)
-    assert not (tmp_path / "bundle" / agent.working_directory / "requirements.txt").exists()
+    assert not (
+        tmp_path / "bundle" / agent.working_directory / "requirements.txt"
+    ).exists()
 
 
 @pytest.mark.parametrize(
@@ -11252,7 +12951,9 @@ def test_empty_workdir_at_bundling(tmp_path):
 
 
 def test_no_subfolder_plan_is_unchanged(tmp_path):
-    source = _repo(tmp_path, {"pyproject.toml": _PROJECT, "agents/a/agent.py": "x = 1\n"})
+    source = _repo(
+        tmp_path, {"pyproject.toml": _PROJECT, "agents/a/agent.py": "x = 1\n"}
+    )
 
     agent = _agent_of(
         resolve_environment_plan(
@@ -11265,13 +12966,24 @@ def test_no_subfolder_plan_is_unchanged(tmp_path):
 
     assert agent.working_directory == "."
     assert agent.source_component == "."
-    assert agent.run_command == ["uv", "run", "--no-sync", "python", "agents/a/agent.py"]
+    assert agent.run_command == [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "agents/a/agent.py",
+    ]
     assert not any(argv[:2] == ["ln", "-s"] for argv in agent.build_commands)
 
 
 def test_no_subfolder_sealed_contract_is_byte_identical(tmp_path):
     source = _repo(tmp_path, {"agent.py": "x = 1\n"})
-    written = {"modality": "chat", "runtime": None, "data_store": {"kind": "none"}, "tools": []}
+    written = {
+        "modality": "chat",
+        "runtime": None,
+        "data_store": {"kind": "none"},
+        "tools": [],
+    }
     job = _job(connector="auto", metadata={"generic_harness_v1": True})
 
     _, output = _bundle(tmp_path, source, None, job=job, contract=written)
@@ -11289,12 +13001,20 @@ def test_no_subfolder_no_failure_file(tmp_path, monkeypatch):
     job_path = tmp_path / "job.json"
     job_path.write_text(_job(connector="auto").model_dump_json(), encoding="utf-8")
     seen = []
-    monkeypatch.setattr(module, "author_bundle_v2", lambda **kwargs: seen.append(kwargs))
+    monkeypatch.setattr(
+        module, "author_bundle_v2", lambda **kwargs: seen.append(kwargs)
+    )
 
     code = module.main(
         [
-            "--job", str(job_path), "--source", str(source),
-            "--authoring", str(authoring), "--output", str(tmp_path / "bundle"),
+            "--job",
+            str(job_path),
+            "--source",
+            str(source),
+            "--authoring",
+            str(authoring),
+            "--output",
+            str(tmp_path / "bundle"),
         ]
     )
 
@@ -11335,7 +13055,9 @@ def test_subfolder_bun_runs_from_subfolder(tmp_path):
         tmp_path,
         {
             "pyproject.toml": _PROJECT,
-            "agents/a/package.json": json.dumps({"name": "a", "packageManager": "bun@1.3.14"}),
+            "agents/a/package.json": json.dumps(
+                {"name": "a", "packageManager": "bun@1.3.14"}
+            ),
             "agents/a/bun.lock": '{"lockfileVersion": 1}',
             "agents/a/server.ts": "Bun.serve({fetch: () => new Response('ok')})",
         },
@@ -11360,9 +13082,7 @@ def test_subfolder_workspaces_relative_to_run_folder(tmp_path):
         tmp_path, {"pyproject.toml": _PROJECT, "agents/a/agent.py": "x = 1\n"}
     )
 
-    agent = _agent_of(
-        _plan_for(source, "agents/a", {"workspaces": {"files": "files"}})
-    )
+    agent = _agent_of(_plan_for(source, "agents/a", {"workspaces": {"files": "files"}}))
 
     assert agent.workspaces == {"files": "agents/a/files"}
 
@@ -11470,8 +13190,14 @@ def _bundle_main(tmp_path, job, source, authoring):
     job_path.write_text(job.model_dump_json(), encoding="utf-8")
     return main(
         [
-            "--job", str(job_path), "--source", str(source),
-            "--authoring", str(authoring), "--output", str(tmp_path / "bundle"),
+            "--job",
+            str(job_path),
+            "--source",
+            str(source),
+            "--authoring",
+            str(authoring),
+            "--output",
+            str(tmp_path / "bundle"),
         ]
     )
 
@@ -11484,7 +13210,12 @@ def test_bundle_main_bad_subfolder_writes_failure(tmp_path):
 
     assert code == 78
     failure = json.loads((authoring / "failure.json").read_text())
-    assert (failure["domain"], failure["stage"], failure["code"], failure["retryable"]) == (
+    assert (
+        failure["domain"],
+        failure["stage"],
+        failure["code"],
+        failure["retryable"],
+    ) == (
         "agent",
         "acquiring_source",
         "subfolder_not_found",
@@ -11559,7 +13290,9 @@ def test_bundle_main_matching_folder_passes(tmp_path, monkeypatch):
     source = _repo(tmp_path, {"agents/a/agent.py": "x = 1\n"})
     authoring = _saved_from(tmp_path, source, "agents/a")
     seen = []
-    monkeypatch.setattr(module, "author_bundle_v2", lambda **kwargs: seen.append(kwargs))
+    monkeypatch.setattr(
+        module, "author_bundle_v2", lambda **kwargs: seen.append(kwargs)
+    )
 
     code = _bundle_main(tmp_path, _github_job("agents/a"), source, authoring)
 
@@ -11681,7 +13414,10 @@ def test_routed_compose_runtime_control_service_has_tracing_off_until_the_hook(
         encoding="utf-8",
     )
     runtime = Runtime(
-        language="python", execution="compose", compose_file="compose.yaml", service="agent"
+        language="python",
+        execution="compose",
+        compose_file="compose.yaml",
+        service="agent",
     )
     plan = resolve_environment_plan(
         tmp_path,
@@ -11712,7 +13448,9 @@ def test_routed_command_agent_keeps_framework_observation_with_tracing_off_until
         tmp_path,
         _gateway_job("vertex_ai/gemini-3.7-flash"),
         contract_runtime={
-            "language": "python", "execution": "native", "command": ["python", "agent.py"],
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
         },
         contract_interface_kind="command",
         contract_modality="chat",
@@ -11725,7 +13463,11 @@ def test_routed_command_agent_keeps_framework_observation_with_tracing_off_until
 
 @pytest.mark.parametrize(
     "command",
-    [["python", "-I", "agent.py"], ["python3", "-E", "agent.py"], ["python", "-uS", "agent.py"]],
+    [
+        ["python", "-I", "agent.py"],
+        ["python3", "-E", "agent.py"],
+        ["python", "-uS", "agent.py"],
+    ],
     ids=["isolated", "ignore_environment", "no_site"],
 )
 def test_a_routed_python_that_skips_the_hook_gets_the_sdks_tracing_switch(
@@ -11737,7 +13479,11 @@ def test_a_routed_python_that_skips_the_hook_gets_the_sdks_tracing_switch(
     plan = resolve_environment_plan(
         tmp_path,
         _gateway_job("vertex_ai/gemini-3.7-flash"),
-        contract_runtime={"language": "python", "execution": "native", "command": command},
+        contract_runtime={
+            "language": "python",
+            "execution": "native",
+            "command": command,
+        },
         contract_interface_kind="command",
         contract_modality="chat",
     )
@@ -11807,7 +13553,9 @@ def _compose_gateway_environment(
         contract=contract,
         include_scenarios=False,
     )
-    return json.loads((tmp_path / "bundle" / "compose.json").read_text())["services"]["chat"]
+    return json.loads((tmp_path / "bundle" / "compose.json").read_text())["services"][
+        "chat"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -11823,8 +13571,11 @@ def test_routed_compose_control_service_has_agents_sdk_tracing_off(
     tmp_path, monkeypatch, resolved_compose_images, env_block
 ):
     service = _compose_gateway_environment(
-        tmp_path, monkeypatch, resolved_compose_images,
-        "vertex_ai/gemini-3.7-flash", env_block,
+        tmp_path,
+        monkeypatch,
+        resolved_compose_images,
+        "vertex_ai/gemini-3.7-flash",
+        env_block,
     )
     environment = service["environment"]
     if isinstance(environment, dict):
@@ -11858,7 +13609,12 @@ def test_every_service_of_a_routed_compose_project_gets_the_tracing_switch(
             "compose_file": "compose.yaml",
             "service": "chat",
             "additional_services": ["worker"],
-            "interface": {"kind": "http", "protocol": "json_template", "port": 8000, "path": "/chat"},
+            "interface": {
+                "kind": "http",
+                "protocol": "json_template",
+                "port": 8000,
+                "path": "/chat",
+            },
         },
     }
     monkeypatch.setenv("ALK_TRUSTED_COMPOSE_SOCKET", "/private/alk/docker.sock")
@@ -11870,13 +13626,18 @@ def test_every_service_of_a_routed_compose_project_gets_the_tracing_switch(
         contract=contract,
         include_scenarios=False,
     )
-    services = json.loads((tmp_path / "bundle" / "compose.json").read_text())["services"]
+    services = json.loads((tmp_path / "bundle" / "compose.json").read_text())[
+        "services"
+    ]
     for name in ("chat", "worker"):
         environment = services[name]["environment"]
         if isinstance(environment, dict):
             assert environment[_TRACING_OFF] == "1", name
         else:
-            assert f"{_TRACING_OFF}=1" in environment and f"{_TRACING_OFF}=0" not in environment, name
+            assert (
+                f"{_TRACING_OFF}=1" in environment
+                and f"{_TRACING_OFF}=0" not in environment
+            ), name
 
 
 def test_a_compose_project_on_a_listed_azure_deployment_name_is_left_alone(
@@ -11910,26 +13671,57 @@ def test_unrouted_compose_control_service_is_left_alone(
 
 
 def test_the_tool_proxy_learns_the_declared_read_actions_and_a_plan_without_any_is_unchanged():
-    from fi.alk.harness.bundle_author_v2 import _tool_proxy_process, declared_read_actions
+    from fi.alk.harness.bundle_author_v2 import (
+        _tool_proxy_process,
+        declared_read_actions,
+    )
 
     entries = [
-        {"tool": "get_order", "endpoint": "/orders/get", "method": "POST", "effect": "read"},
-        {"tool": "issue_refund", "endpoint": "/orders/refund", "method": "POST", "effect": "write"},
+        {
+            "tool": "get_order",
+            "endpoint": "/orders/get",
+            "method": "POST",
+            "effect": "read",
+        },
+        {
+            "tool": "issue_refund",
+            "endpoint": "/orders/refund",
+            "method": "POST",
+            "effect": "write",
+        },
         {"tool": "lookup", "endpoint": "", "effect": "read"},
         {"tool": "list_refunds", "endpoint": "/refunds/list", "method": "POST"},
     ]
     assert declared_read_actions(entries) == ["POST orders.get"]
-    assert _tool_proxy_process(["POST orders.get"]).environment["READ_ACTIONS"] == "POST orders.get"
+    assert (
+        _tool_proxy_process(["POST orders.get"]).environment["READ_ACTIONS"]
+        == "POST orders.get"
+    )
     # The worker channels survive beside the read declarations.
-    assert "WORKER_CHANNELS_FILE" in _tool_proxy_process(["POST orders.get"]).environment
-    assert "READ_ACTIONS" not in _tool_proxy_process(declared_read_actions(entries[1:])).environment
+    assert (
+        "WORKER_CHANNELS_FILE" in _tool_proxy_process(["POST orders.get"]).environment
+    )
+    assert (
+        "READ_ACTIONS"
+        not in _tool_proxy_process(declared_read_actions(entries[1:])).environment
+    )
 
 
 def test_langgraph_dev_runs_without_its_file_watcher_and_other_commands_are_kept():
     from fi.alk.harness.framework_servers import server_command
 
-    assert server_command(["langgraph", "dev", "--port", "8000"]) == ["langgraph", "dev", "--port", "8000", "--no-reload"]
-    assert server_command([".venv/bin/langgraph", "dev", "--no-reload"]) == [".venv/bin/langgraph", "dev", "--no-reload"]
+    assert server_command(["langgraph", "dev", "--port", "8000"]) == [
+        "langgraph",
+        "dev",
+        "--port",
+        "8000",
+        "--no-reload",
+    ]
+    assert server_command([".venv/bin/langgraph", "dev", "--no-reload"]) == [
+        ".venv/bin/langgraph",
+        "dev",
+        "--no-reload",
+    ]
     assert server_command(["python", "agent.py"]) == ["python", "agent.py"]
 
 
@@ -11974,15 +13766,22 @@ def test_only_a_langgraph_cli_dev_is_a_langgraph_server():
         assert not _is_langgraph_server_command(command)
 
 
-def test_langgraphjs_dev_is_served_through_its_threads_and_runs_api(tmp_path: Path) -> None:
+def test_langgraphjs_dev_is_served_through_its_threads_and_runs_api(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.framework_servers import server_runtime
 
     _node_package(tmp_path)
     (tmp_path / "src" / "react_agent").mkdir(parents=True)
-    (tmp_path / "src" / "react_agent" / "graph.ts").write_text("export const graph = {};\n")
+    (tmp_path / "src" / "react_agent" / "graph.ts").write_text(
+        "export const graph = {};\n"
+    )
     (tmp_path / "langgraph.json").write_text(
         json.dumps(
-            {"node_version": "20", "graphs": {"agent": "./src/react_agent/graph.ts:graph"}}
+            {
+                "node_version": "20",
+                "graphs": {"agent": "./src/react_agent/graph.ts:graph"},
+            }
         ),
         encoding="utf-8",
     )
@@ -12014,22 +13813,37 @@ def test_langgraphjs_dev_is_served_through_its_threads_and_runs_api(tmp_path: Pa
     assert agent.fixed_port_consumable is True
 
 
-def test_a_langgraph_dependency_outside_the_source_is_never_its_project(tmp_path: Path) -> None:
+def test_a_langgraph_dependency_outside_the_source_is_never_its_project(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.framework_servers import _dependency_project
 
     outside = tmp_path / "elsewhere"
     outside.mkdir()
-    (outside / "pyproject.toml").write_text("[project]\nname='x'\nversion='1'\n", encoding="utf-8")
+    (outside / "pyproject.toml").write_text(
+        "[project]\nname='x'\nversion='1'\n", encoding="utf-8"
+    )
     source = tmp_path / "repo" / "app"
     source.mkdir(parents=True)
     inside = source / "graphs"
     inside.mkdir()
-    (inside / "pyproject.toml").write_text("[project]\nname='g'\nversion='1'\n", encoding="utf-8")
+    (inside / "pyproject.toml").write_text(
+        "[project]\nname='g'\nversion='1'\n", encoding="utf-8"
+    )
     config = source / "langgraph.json"
-    config.write_text(json.dumps({"dependencies": ["../../elsewhere", "./graphs"], "graphs": {"a": "./a.py:g"}}))
+    config.write_text(
+        json.dumps(
+            {
+                "dependencies": ["../../elsewhere", "./graphs"],
+                "graphs": {"a": "./a.py:g"},
+            }
+        )
+    )
 
     assert _dependency_project(config, source) == inside.resolve()
-    config.write_text(json.dumps({"dependencies": ["../../elsewhere"], "graphs": {"a": "./a.py:g"}}))
+    config.write_text(
+        json.dumps({"dependencies": ["../../elsewhere"], "graphs": {"a": "./a.py:g"}})
+    )
     assert _dependency_project(config, source) is None
 
 
@@ -12046,12 +13860,21 @@ def test_each_door_process_runs_as_the_door_with_the_door_s_database_role(make):
     assert process.environment["DATABASE_URL"] == "{{WORLD_DOOR_DATABASE_URL}}"
     # The world's own role reaches the door only to write the world's rows, never the call log.
     assert process.environment["WORLD_RECORDS_DATABASE_URL"] == "{{WORLD_DATABASE_URL}}"
-    assert json.dumps({k: v for k, v in process.environment.items() if k != "WORLD_RECORDS_DATABASE_URL"}).count(
-        "{{WORLD_DATABASE_URL}}"
-    ) == 0
+    assert (
+        json.dumps(
+            {
+                k: v
+                for k, v in process.environment.items()
+                if k != "WORLD_RECORDS_DATABASE_URL"
+            }
+        ).count("{{WORLD_DATABASE_URL}}")
+        == 0
+    )
 
 
-def test_a_leftover_file_that_does_not_parse_does_not_make_the_callback_ambiguous(tmp_path):
+def test_a_leftover_file_that_does_not_parse_does_not_make_the_callback_ambiguous(
+    tmp_path,
+):
     # The line search for a file that doesn't parse is a fallback, used only when no file that
     # parses defines the callback.
     from fi.alk.harness.bundle_author_v2 import _discover_callback_entrypoint
@@ -12068,7 +13891,9 @@ def test_a_leftover_file_that_does_not_parse_does_not_make_the_callback_ambiguou
 
 _PYTHON_2_CALLBACK = "def agent_callback(m):\n    print 'old'\n"
 # A broken file whose docstring shows a callback at the start of a line.
-_DOCSTRING_CALLBACK = '"""Usage:\n\ndef agent_callback(message):\n    ...\n"""\nprint "old"\n'
+_DOCSTRING_CALLBACK = (
+    '"""Usage:\n\ndef agent_callback(message):\n    ...\n"""\nprint "old"\n'
+)
 
 
 @pytest.mark.parametrize(
@@ -12319,10 +14144,16 @@ def _plan_with_workdir(source: Path, runtime: dict):
 @pytest.mark.parametrize("language", ["", "python"])
 @pytest.mark.parametrize(
     "workdir_dockerfile",
-    [None, 'FROM python:3.12\nCMD ["python", "app_server.py"]\n', "FROM python:3.12\nCMD python x.py\n"],
+    [
+        None,
+        'FROM python:3.12\nCMD ["python", "app_server.py"]\n',
+        "FROM python:3.12\nCMD python x.py\n",
+    ],
     ids=["root-only", "both", "shell-form-workdir"],
 )
-def test_python_with_a_workdir_reads_the_root_dockerfile(tmp_path, language, workdir_dockerfile):
+def test_python_with_a_workdir_reads_the_root_dockerfile(
+    tmp_path, language, workdir_dockerfile
+):
     """Only Node launches from runtime.workdir: Python reads the root CMD and launches it for the root project."""
     files = {
         "Dockerfile": 'FROM python:3.12\nCMD ["python", "root_server.py"]\n',
@@ -12355,7 +14186,9 @@ def test_an_undeclared_python_cmd_in_the_workdir_is_not_read(tmp_path):
     )
 
     with pytest.raises(BundleAuthorError, match="runtime_http_command_missing"):
-        _plan_with_workdir(source, {"workdir": "app", "interface": {"kind": "http", "port": 8080}})
+        _plan_with_workdir(
+            source, {"workdir": "app", "interface": {"kind": "http", "port": 8080}}
+        )
 
 
 @pytest.mark.parametrize(
@@ -12367,7 +14200,9 @@ def test_bun_with_a_workdir_reads_the_root_dockerfile(tmp_path, workdir_dockerfi
     """Bun is unchanged by the Node lane: its CMD comes from the root Dockerfile."""
     server = "Bun.serve({fetch: () => new Response('ok')})"
     files = {
-        "package.json": json.dumps({"name": "workspace-bot", "packageManager": "bun@1.3.14"}),
+        "package.json": json.dumps(
+            {"name": "workspace-bot", "packageManager": "bun@1.3.14"}
+        ),
         "bun.lock": '{"lockfileVersion": 1}',
         "Dockerfile": 'FROM oven/bun:1\nCMD ["bun", "run", "server.ts"]\n',
         "chat/package.json": '{"name":"chat"}',
@@ -12522,7 +14357,10 @@ def test_compose_bun_control_service_admission_is_unchanged(tmp_path, declared):
     )
 
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat", contract_runtime=runtime
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_runtime=runtime,
     )
 
     agent = _agent_of(plan)
@@ -12538,10 +14376,7 @@ def test_compose_node_control_service_starts_in_runtime_workdir(tmp_path):
             "server.js": "throw new Error('root marker must not start');\n",
             "agent/server.js": _NODE_CHAT_SERVER,
             "compose.yml": (
-                "services:\n"
-                "  agent:\n"
-                "    build: .\n"
-                "    command: [node, server.js]\n"
+                "services:\n  agent:\n    build: .\n    command: [node, server.js]\n"
             ),
         },
     )
@@ -12662,9 +14497,13 @@ def test_an_unused_javascript_lockfile_can_still_be_excluded(tmp_path, lane):
         (source / "requirements.txt").write_text("\n")
         runtime = {"execution": "native", "command": ["python", "agent.py"]}
     else:
-        (source / "package.json").write_text('{"name":"chat","packageManager":"bun@1.3.14"}')
+        (source / "package.json").write_text(
+            '{"name":"chat","packageManager":"bun@1.3.14"}'
+        )
         (source / "bun.lock").write_text('{"lockfileVersion": 1}')
-        (source / "server.ts").write_text("Bun.serve({fetch: () => new Response('ok')})")
+        (source / "server.ts").write_text(
+            "Bun.serve({fetch: () => new Response('ok')})"
+        )
         runtime = {
             "language": "bun",
             "version": "1.3.14",
@@ -12690,7 +14529,9 @@ def test_an_unused_javascript_lockfile_can_still_be_excluded(tmp_path, lane):
     manifest = author_bundle_v2(
         source=source, authoring=authoring, job=_job(connector="auto"), output=output
     )
-    agent = next(p for p in manifest.processes if p.name == manifest.runtime.control_service)
+    agent = next(
+        p for p in manifest.processes if p.name == manifest.runtime.control_service
+    )
     assert not (output / agent.working_directory / "package-lock.json").exists()
 
 
@@ -12701,7 +14542,9 @@ def test_a_root_bun_cmd_still_wins_over_a_workdir_node_cmd(tmp_path):
         tmp_path,
         {
             "Dockerfile": 'FROM oven/bun:1\nCMD ["bun", "run", "server.ts"]\n',
-            "chat/package.json": json.dumps({"name": "chat", "packageManager": "bun@1.3.14"}),
+            "chat/package.json": json.dumps(
+                {"name": "chat", "packageManager": "bun@1.3.14"}
+            ),
             "chat/bun.lock": '{"lockfileVersion": 1}',
             "chat/server.ts": server,
             "chat/Dockerfile": 'FROM node:22\nCMD ["node", "server.js"]\n',
@@ -12759,11 +14602,17 @@ def _compose_node_plan(source: Path, runtime: dict, subfolder: str | None = None
         _github_job(subfolder) if subfolder else _job(connector="auto"),
         contract_modality="chat",
         contract_interface_kind="http",
-        contract_runtime={"execution": "compose", "interface": _NODE_JSON_INTERFACE, **runtime},
+        contract_runtime={
+            "execution": "compose",
+            "interface": _NODE_JSON_INTERFACE,
+            **runtime,
+        },
     )
 
 
-def test_a_compose_node_control_keeps_its_build_context_under_the_default_workdir(tmp_path):
+def test_a_compose_node_control_keeps_its_build_context_under_the_default_workdir(
+    tmp_path,
+):
     """With a source subfolder, runtime.workdir defaults to that folder; the Compose build context still wins."""
     source = _repo(
         tmp_path,
@@ -12778,7 +14627,11 @@ def test_a_compose_node_control_keeps_its_build_context_under_the_default_workdi
 
     plan = _compose_node_plan(
         source,
-        {"language": "node", "compose_file": "agents/a/compose.yml", "service": "agent"},
+        {
+            "language": "node",
+            "compose_file": "agents/a/compose.yml",
+            "service": "agent",
+        },
         subfolder="agents/a",
     )
 
@@ -12802,7 +14655,12 @@ def test_a_compose_node_control_never_starts_outside_its_build_context(tmp_path)
 
     plan = _compose_node_plan(
         source,
-        {"language": "node", "compose_file": "compose.yml", "service": "agent", "workdir": "other"},
+        {
+            "language": "node",
+            "compose_file": "compose.yml",
+            "service": "agent",
+            "workdir": "other",
+        },
     )
 
     assert _agent_of(plan).working_directory == "agent"
@@ -12820,7 +14678,9 @@ def test_an_inferred_compose_node_control_starts_in_runtime_workdir(tmp_path):
     _node_package(source / "agent")
 
     # Auto selection finds the Compose file and names no control service.
-    plan = _plan_with_workdir(source, {"workdir": "agent", "interface": _NODE_JSON_INTERFACE})
+    plan = _plan_with_workdir(
+        source, {"workdir": "agent", "interface": _NODE_JSON_INTERFACE}
+    )
 
     agent = _agent_of(plan)
     assert agent.working_directory == "agent"
@@ -12830,7 +14690,9 @@ def test_an_inferred_compose_node_control_starts_in_runtime_workdir(tmp_path):
 def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
     return {
         "trace": sorted(
-            key for key in process.environment if key in {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS"}
+            key
+            for key in process.environment
+            if key in {"HARNESS_TOOL_TRACE", "ALK_TOOL_TRACE_BINDINGS"}
         ),
         "door": "ALK_WORLD_DOOR_URL" in process.environment
         or any(p.name == "world-door" for p in plan_processes),
@@ -12838,7 +14700,9 @@ def _node_tool_wiring(process, plan_processes) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("language", ["", "node"])
-def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, language):
+def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(
+    tmp_path, language
+):
     """Python import bindings (the tool tracer, the in-process door) never reach a Node process."""
     source = tmp_path / "source"
     source.mkdir()
@@ -12858,7 +14722,12 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
         "data_store": {"kind": "none"},
         "tools": [{"name": "lookup_order", "args": ["order_id"]}],
         "tool_entrypoints": [
-            {"tool": "lookup_order", "mode": "import", "module": "tools", "callable": "lookup_order"}
+            {
+                "tool": "lookup_order",
+                "mode": "import",
+                "module": "tools",
+                "callable": "lookup_order",
+            }
         ],
     }
     contract_path = authoring / "contract.json"
@@ -12868,12 +14737,19 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
     sealed = author_bundle_v2(
         source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
     )
-    control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
+    control = next(
+        p for p in sealed.processes if p.name == sealed.runtime.control_service
+    )
     assert _node_tool_wiring(control, sealed.processes) == {"trace": [], "door": False}
 
     contract["tools"].append({"name": "cancel_order", "args": ["order_id"]})
     contract["tool_entrypoints"].append(
-        {"tool": "cancel_order", "mode": "import", "module": "tools", "callable": "cancel_order"}
+        {
+            "tool": "cancel_order",
+            "mode": "import",
+            "module": "tools",
+            "callable": "cancel_order",
+        }
     )
     contract_path.write_text(json.dumps(contract))
     reseal_scenarios(authoring)
@@ -12882,7 +14758,10 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
     control = next(
         p for p in resealed.processes if p.name == resealed.runtime.control_service
     )
-    assert _node_tool_wiring(control, resealed.processes) == {"trace": [], "door": False}
+    assert _node_tool_wiring(control, resealed.processes) == {
+        "trace": [],
+        "door": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -12894,7 +14773,9 @@ def test_a_node_control_gets_no_python_tool_wiring_at_seal_or_reseal(tmp_path, l
         ["node", "--import=../setup.js", "server.js"],
     ],
 )
-def test_a_node_entrypoint_outside_runtime_workdir_is_refused_at_admission(tmp_path, command):
+def test_a_node_entrypoint_outside_runtime_workdir_is_refused_at_admission(
+    tmp_path, command
+):
     """v1 seals one npm package, at runtime.workdir: a file the command names outside it would be left out."""
     source = _repo(
         tmp_path,
@@ -12923,7 +14804,9 @@ def test_a_node_entrypoint_outside_runtime_workdir_is_refused_at_admission(tmp_p
         )
     )
 
-    with pytest.raises(BundleAuthorError, match="runtime_node_entrypoint_outside_workdir") as refused:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_entrypoint_outside_workdir"
+    ) as refused:
         author_bundle_v2(
             source=source,
             authoring=authoring,
@@ -12935,7 +14818,14 @@ def test_a_node_entrypoint_outside_runtime_workdir_is_refused_at_admission(tmp_p
     assert not (tmp_path / "bundle").exists()
 
 
-def _seal_node(tmp_path, files: dict[str, str], command: list[str], excludes=(), runtime=None, **manifest):
+def _seal_node(
+    tmp_path,
+    files: dict[str, str],
+    command: list[str],
+    excludes=(),
+    runtime=None,
+    **manifest,
+):
     source = _repo(tmp_path, {"server.js": _NODE_CHAT_SERVER, **files})
     _node_package(source, **manifest)
     authoring = _authoring(tmp_path)
@@ -12957,7 +14847,10 @@ def _seal_node(tmp_path, files: dict[str, str], command: list[str], excludes=(),
         )
     )
     return author_bundle_v2(
-        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
     )
 
 
@@ -12971,13 +14864,19 @@ def _seal_node(tmp_path, files: dict[str, str], command: list[str], excludes=(),
         ["node", "--require", "dotenv/config", "server.js"],
     ],
 )
-def test_a_node_command_keeps_its_application_argv_through_seal_and_reload(tmp_path, command):
+def test_a_node_command_keeps_its_application_argv_through_seal_and_reload(
+    tmp_path, command
+):
     """Arguments after the script belong to the agent, and a bare preload is an installed package: neither is a file."""
     sealed = _seal_node(tmp_path, {}, command)
-    control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
+    control = next(
+        p for p in sealed.processes if p.name == sealed.runtime.control_service
+    )
     assert control.run_command == command
     reloaded = load_bundle_v2(tmp_path / "bundle")
-    control = next(p for p in reloaded.processes if p.name == reloaded.runtime.control_service)
+    control = next(
+        p for p in reloaded.processes if p.name == reloaded.runtime.control_service
+    )
     assert control.run_command == command
 
 
@@ -12991,10 +14890,18 @@ _NODE_PRELOAD = "require('./lib/hook.cjs');\n"
         ["node", "--require=./boot.cjs", "--import", "./lib/hook.cjs", "dist/chat"],
     ],
 )
-def test_a_sealed_node_bundle_carries_its_entry_script_and_every_preload(tmp_path, command):
-    files = {"boot.cjs": _NODE_PRELOAD, "lib/hook.cjs": "\n", "dist/chat.js": _NODE_CHAT_SERVER}
+def test_a_sealed_node_bundle_carries_its_entry_script_and_every_preload(
+    tmp_path, command
+):
+    files = {
+        "boot.cjs": _NODE_PRELOAD,
+        "lib/hook.cjs": "\n",
+        "dist/chat.js": _NODE_CHAT_SERVER,
+    }
     sealed = _seal_node(tmp_path, files, command, main="dist/chat.js")
-    control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
+    control = next(
+        p for p in sealed.processes if p.name == sealed.runtime.control_service
+    )
     context = tmp_path / "bundle" / control.working_directory
     assert control.run_command == command
     for name, text in files.items():
@@ -13013,7 +14920,9 @@ def test_a_sealed_node_bundle_carries_its_entry_script_and_every_preload(tmp_pat
         (["node", "--require", "./boot", "server.js"], "boot.js"),
     ],
 )
-def test_a_node_bundle_refuses_to_exclude_a_resolved_entry_or_preload(tmp_path, command, excluded):
+def test_a_node_bundle_refuses_to_exclude_a_resolved_entry_or_preload(
+    tmp_path, command, excluded
+):
     """Node resolves `.`, a folder, a bare name and a joined preload to files; the bundle must keep each one."""
     files = {
         "boot.cjs": _NODE_PRELOAD,
@@ -13030,8 +14939,12 @@ def test_a_node_bundle_refuses_to_exclude_a_resolved_entry_or_preload(tmp_path, 
 def test_a_node_application_argument_that_names_a_file_stays_excludable(tmp_path):
     """Only the files Node loads to start are required; an argument the agent reads is the author's to exclude."""
     command = ["node", "server.js", "fixtures/orders.json"]
-    sealed = _seal_node(tmp_path, {"fixtures/orders.json": "[]"}, command, excludes=["fixtures"])
-    control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
+    sealed = _seal_node(
+        tmp_path, {"fixtures/orders.json": "[]"}, command, excludes=["fixtures"]
+    )
+    control = next(
+        p for p in sealed.processes if p.name == sealed.runtime.control_service
+    )
     assert control.run_command == command
     assert not (tmp_path / "bundle" / control.working_directory / "fixtures").exists()
 
@@ -13074,9 +14987,14 @@ def test_a_node_tools_api_with_a_rewritten_port_still_seals_its_entry_script(tmp
         )
     )
     manifest = author_bundle_v2(
-        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
     )
-    tools = next(process for process in manifest.processes if process.name == "tools-api")
+    tools = next(
+        process for process in manifest.processes if process.name == "tools-api"
+    )
     assert tools.run_command == ["sh", "-c", "node server.js --port $FI_TOOLS_PORT"]
     assert (tmp_path / "bundle" / tools.working_directory / "server.js").is_file()
 
@@ -13084,17 +15002,29 @@ def test_a_node_tools_api_with_a_rewritten_port_still_seals_its_entry_script(tmp
 @pytest.mark.parametrize(
     ("option", "files", "excluded"),
     [
-        ("--experimental-config-file=node.config.json", {"node.config.json": "{}"}, "node.config.json"),
+        (
+            "--experimental-config-file=node.config.json",
+            {"node.config.json": "{}"},
+            "node.config.json",
+        ),
         # Reads the implicit ./node.config.json.
-        ("--experimental-default-config-file", {"node.config.json": "{}"}, "node.config.json"),
+        (
+            "--experimental-default-config-file",
+            {"node.config.json": "{}"},
+            "node.config.json",
+        ),
         ("--snapshot-blob=snapshot.blob", {"snapshot.blob": "blob"}, "snapshot.blob"),
     ],
 )
-def test_a_node_startup_file_the_bundle_would_drop_is_refused_at_admission(tmp_path, option, files, excluded):
+def test_a_node_startup_file_the_bundle_would_drop_is_refused_at_admission(
+    tmp_path, option, files, excluded
+):
     """Node exits before the server starts when one of these files is missing (9 for the config, 14 for
     the snapshot), and context_excludes could drop it: v1 refuses the option instead of sealing it."""
     name = option.partition("=")[0]
-    with pytest.raises(BundleAuthorError, match=r"runtime_node_option_unsupported: argv\[1\]") as refused:
+    with pytest.raises(
+        BundleAuthorError, match=r"runtime_node_option_unsupported: argv\[1\]"
+    ) as refused:
         _seal_node(tmp_path, files, ["node", option, "server.js"], excludes=[excluded])
     assert f"({name})" in str(refused.value)
     assert excluded not in str(refused.value).replace(name, "")
@@ -13154,14 +15084,20 @@ _NODE_REFUSED_OPTIONS = [
 
 
 @pytest.mark.parametrize(("options", "name"), _NODE_REFUSED_OPTIONS)
-def test_a_node_option_outside_the_v1_list_is_refused_at_admission(tmp_path, options, name):
+def test_a_node_option_outside_the_v1_list_is_refused_at_admission(
+    tmp_path, options, name
+):
     files = {".env": "ORDERS_REGION=eu\n", "boot.cjs": _NODE_PRELOAD}
-    with pytest.raises(BundleAuthorError, match=r"runtime_node_option_unsupported: argv\[1\]") as refused:
+    with pytest.raises(
+        BundleAuthorError, match=r"runtime_node_option_unsupported: argv\[1\]"
+    ) as refused:
         _seal_node(tmp_path, files, ["node", *options, "server.js"])
     message = str(refused.value)
     assert f"({name})" in message
     # The diagnostic names the option, never its value.
-    for value in [option.partition("=")[2] for option in options if "=" in option] + options[1:]:
+    for value in [
+        option.partition("=")[2] for option in options if "=" in option
+    ] + options[1:]:
         assert value not in message.replace(name, "")
     if name.startswith("--env-file"):
         assert "runtime.config_files" in message
@@ -13181,18 +15117,24 @@ def test_a_node_option_outside_the_v1_list_is_refused_at_admission(tmp_path, opt
 def test_a_node_command_with_a_v1_option_seals_and_reloads(tmp_path, options):
     command = ["node", *options, "server.js"]
     sealed = _seal_node(tmp_path, {}, command)
-    control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
+    control = next(
+        p for p in sealed.processes if p.name == sealed.runtime.control_service
+    )
     assert control.run_command == command
     assert (tmp_path / "bundle" / control.working_directory / "server.js").is_file()
     reloaded = load_bundle_v2(tmp_path / "bundle")
-    control = next(p for p in reloaded.processes if p.name == reloaded.runtime.control_service)
+    control = next(
+        p for p in reloaded.processes if p.name == reloaded.runtime.control_service
+    )
     assert control.run_command == command
 
 
 def _node_options_from(channel: str, value: str) -> tuple[dict[str, str], dict]:
     """NODE_OPTIONS as the agent declares it: in alk.yaml runtime.environment, or a config file's values."""
     if channel == "alk.yaml":
-        return {"alk.yaml": f"runtime:\n  environment:\n    NODE_OPTIONS: '{value}'\n"}, {}
+        return {
+            "alk.yaml": f"runtime:\n  environment:\n    NODE_OPTIONS: '{value}'\n"
+        }, {}
     return {}, {"config_files": {".env": {"values": {"NODE_OPTIONS": value}}}}
 
 
@@ -13202,15 +15144,22 @@ def _node_options_from(channel: str, value: str) -> tuple[dict[str, str], dict]:
     [
         ("--require=../setup.js", "--require"),
         ("--snapshot-blob=snapshot.blob", "--snapshot-blob"),
-        ("--enable-source-maps --experimental-default-config-file", "--experimental-default-config-file"),
+        (
+            "--enable-source-maps --experimental-default-config-file",
+            "--experimental-default-config-file",
+        ),
         ('--title="a --snapshot-blob=snapshot.blob"', "quoting"),
     ],
 )
-def test_a_node_options_value_from_the_agent_is_checked_like_argv(tmp_path, channel, value, name):
+def test_a_node_options_value_from_the_agent_is_checked_like_argv(
+    tmp_path, channel, value, name
+):
     """Node reads NODE_OPTIONS at start as more argv, and the process environment carries it to the spawn."""
     files, runtime = _node_options_from(channel, value)
     files = {**files, "snapshot.blob": "blob"}
-    with pytest.raises(BundleAuthorError, match=r"runtime_node_option_unsupported: NODE_OPTIONS") as refused:
+    with pytest.raises(
+        BundleAuthorError, match=r"runtime_node_option_unsupported: NODE_OPTIONS"
+    ) as refused:
         _seal_node(tmp_path, files, ["node", "server.js"], runtime=runtime)
     assert f"({name})" in str(refused.value)
     assert "snapshot.blob" not in str(refused.value) and "../" not in str(refused.value)
@@ -13222,7 +15171,9 @@ def test_a_node_options_value_with_v1_options_still_seals(tmp_path, channel):
     value = "--max-old-space-size=512 --enable-source-maps --require dotenv/config"
     files, runtime = _node_options_from(channel, value)
     sealed = _seal_node(tmp_path, files, ["node", "server.js"], runtime=runtime)
-    control = next(p for p in sealed.processes if p.name == sealed.runtime.control_service)
+    control = next(
+        p for p in sealed.processes if p.name == sealed.runtime.control_service
+    )
     assert control.environment["NODE_OPTIONS"] == value
 
 
@@ -13237,10 +15188,20 @@ _STORE_URL = "postgresql://app:app@postgres:5432/app"
     [
         pytest.param(_STORE_URL, "world", "world", id="written-out"),
         pytest.param(
-            "postgresql://app:${PGPASS:-app}@postgres:5432/app", "world", "world", id="login-interpolated"
+            "postgresql://app:${PGPASS:-app}@postgres:5432/app",
+            "world",
+            "world",
+            id="login-interpolated",
         ),
-        pytest.param(f"${{DATABASE_URL:-{_STORE_URL}}}", _STORE_URL, "saved", id="default"),
-        pytest.param(f"${{DATABASE_URL-{_STORE_URL}}}", _STORE_URL, "saved", id="default-if-unset"),
+        pytest.param(
+            f"${{DATABASE_URL:-{_STORE_URL}}}", _STORE_URL, "saved", id="default"
+        ),
+        pytest.param(
+            f"${{DATABASE_URL-{_STORE_URL}}}",
+            _STORE_URL,
+            "saved",
+            id="default-if-unset",
+        ),
         pytest.param("${DATABASE_URL}", "missing", "saved", id="bare"),
         pytest.param("${DATABASE_URL:?set it}", "missing", "saved", id="required"),
     ],
@@ -13285,7 +15246,9 @@ def test_the_database_address_an_agent_gets_by_how_its_compose_file_sets_it(
                 contract_runtime=runtime,
             )
         except BundleAuthorError as exc:
-            assert str(exc).startswith("target_runtime_configuration_missing: agent:DATABASE_URL")
+            assert str(exc).startswith(
+                "target_runtime_configuration_missing: agent:DATABASE_URL"
+            )
             return "missing"
         agent = next(process for process in plan.processes if process.name == "agent")
         got = spawning._spawned_environment(agent, tmp_path / str(len(values)), values)
@@ -13297,7 +15260,11 @@ def test_the_database_address_an_agent_gets_by_how_its_compose_file_sets_it(
 
 
 @pytest.mark.parametrize("url_path", ["", "/mcp"], ids=["origin", "with_path"])
-@pytest.mark.parametrize("values", [{}, {"LEDGER_URL": "https://ledger.example.com"}], ids=["unsaved", "saved"])
+@pytest.mark.parametrize(
+    "values",
+    [{}, {"LEDGER_URL": "https://ledger.example.com"}],
+    ids=["unsaved", "saved"],
+)
 def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_saved(
     tmp_path: Path, values: dict[str, str], url_path: str
 ) -> None:
@@ -13328,15 +15295,29 @@ def test_a_native_agent_reaches_its_tools_server_through_the_proxy_whatever_is_s
     assert got["LEDGER_URL"] == f"http://localhost:15101{url_path}"
 
 
-def test_native_contract_whose_dependency_is_only_an_http_service_stays_native(tmp_path):
-    source = Path(__file__).resolve().parents[2] / "examples/harness/generic_multi_store_chat"
+def test_native_contract_whose_dependency_is_only_an_http_service_stays_native(
+    tmp_path,
+):
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "examples/harness/generic_multi_store_chat"
+    )
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat",
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
         contract_interface_kind="http",
         contract_runtime={
-            "language": "python", "execution": "native", "command": ["python", "agent.py"],
-            "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                          "path": "/v1/chat/completions", "health_path": "/health"},
+            "language": "python",
+            "execution": "native",
+            "command": ["python", "agent.py"],
+            "interface": {
+                "kind": "http",
+                "protocol": "openai_chat",
+                "port": 8080,
+                "path": "/v1/chat/completions",
+                "health_path": "/health",
+            },
         },
         runtime_dependencies=[],
         dependencies=[{"name": "remote", "kind": "service", "engine": "http"}],
@@ -13359,12 +15340,20 @@ _ALEMBIC_JSONB_REVISION = (
 )
 
 
-def _write_alembic_repo(root: Path, *, prefix: str = "", include_r2: bool = False) -> Path:
-    versions = root / prefix / "alembic" / "versions" if prefix else root / "alembic" / "versions"
+def _write_alembic_repo(
+    root: Path, *, prefix: str = "", include_r2: bool = False
+) -> Path:
+    versions = (
+        root / prefix / "alembic" / "versions"
+        if prefix
+        else root / "alembic" / "versions"
+    )
     versions.mkdir(parents=True, exist_ok=True)
     (versions / "001_init.py").write_text(_ALEMBIC_INIT_REVISION, encoding="utf-8")
     if include_r2:
-        (versions / "002_prefs.py").write_text(_ALEMBIC_JSONB_REVISION, encoding="utf-8")
+        (versions / "002_prefs.py").write_text(
+            _ALEMBIC_JSONB_REVISION, encoding="utf-8"
+        )
     return root
 
 
@@ -13381,7 +15370,9 @@ def _write_alembic_repo(root: Path, *, prefix: str = "", include_r2: bool = Fals
         "Alembic migrations (SQLModel models in app/models)",
     ],
 )
-def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str) -> None:
+def test_alembic_source_schema_discovery_forms(
+    tmp_path: Path, schema_from: str
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
 
     repo = _write_alembic_repo(tmp_path / "repo", include_r2=True)
@@ -13392,7 +15383,9 @@ def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str)
         ("# " + "x" * 100 + "\n") * 2000, encoding="utf-8"
     )
     (repo / "app" / "version.py").write_text("revision = get_rev()\n", encoding="utf-8")
-    (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
+    (repo / "README.md").write_text(
+        "```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8"
+    )
     contract = {"data_store": {"kind": "postgres", "schema_from": schema_from}}
     artifacts = _source_schema_artifacts(repo, contract=contract)
     assert [a.relative_path for a in artifacts] == [
@@ -13403,31 +15396,52 @@ def test_alembic_source_schema_discovery_forms(tmp_path: Path, schema_from: str)
     assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in artifacts[1].sql
 
 
-def test_alembic_discovery_respects_subfolder_precedence_for_any_store_kind(tmp_path: Path) -> None:
+def test_alembic_discovery_respects_subfolder_precedence_for_any_store_kind(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _source_schema_artifacts
 
     repo = _write_alembic_repo(tmp_path / "repo")
     _write_alembic_repo(repo, prefix="agents/a")
     sub_artifacts = _source_schema_artifacts(
         repo,
-        contract={"data_store": {"kind": "postgres"}, "runtime": {"source_subfolder": "agents/a"}},
+        contract={
+            "data_store": {"kind": "postgres"},
+            "runtime": {"source_subfolder": "agents/a"},
+        },
     )
-    assert [a.relative_path for a in sub_artifacts] == ["agents/a/alembic/versions/001_init.py"]
+    assert [a.relative_path for a in sub_artifacts] == [
+        "agents/a/alembic/versions/001_init.py"
+    ]
 
     # Alembic revisions are dialect-neutral SQLAlchemy DDL compiled to PostgreSQL; adopt
     # them even when the contract labels the store as SQLite or dual-backend.
-    for store_kind in ("sqlite", "postgresql / sqlite", "SQLite (dev) / PostgreSQL (prod)"):
-        artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": store_kind}})
+    for store_kind in (
+        "sqlite",
+        "postgresql / sqlite",
+        "SQLite (dev) / PostgreSQL (prod)",
+    ):
+        artifacts = _source_schema_artifacts(
+            repo, contract={"data_store": {"kind": store_kind}}
+        )
         assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
         assert all(a.is_postgres_ddl for a in artifacts)
 
     # Alembic outranks README fenced SQL; .sql outranks Alembic.
-    (repo / "README.md").write_text("```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8")
-    alembic_over_readme = _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
+    (repo / "README.md").write_text(
+        "```sql\nCREATE TABLE readme_only (id INT);\n```\n", encoding="utf-8"
+    )
+    alembic_over_readme = _source_schema_artifacts(
+        repo, contract={"data_store": {"kind": "postgres"}}
+    )
     assert alembic_over_readme[0].relative_path == "alembic/versions/001_init.py"
 
-    (repo / "schema.sql").write_text("CREATE TABLE sql_wins (id INT);\n", encoding="utf-8")
-    sql_over_alembic = _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
+    (repo / "schema.sql").write_text(
+        "CREATE TABLE sql_wins (id INT);\n", encoding="utf-8"
+    )
+    sql_over_alembic = _source_schema_artifacts(
+        repo, contract={"data_store": {"kind": "postgres"}}
+    )
     assert [a.relative_path for a in sql_over_alembic] == ["schema.sql"]
     assert not any(a.is_postgres_ddl for a in sql_over_alembic)
 
@@ -13499,9 +15513,21 @@ def upgrade():
     ("slug", "default_expr", "expected_sql"),
     [
         ("func_now", "sa.func.now()", "DEFAULT now()"),
-        ("func_current_timestamp", "sa.func.current_timestamp()", "DEFAULT CURRENT_TIMESTAMP"),
-        ("text_current_timestamp", 'sa.text("CURRENT_TIMESTAMP")', "DEFAULT CURRENT_TIMESTAMP"),
-        ("text_paren_current_timestamp", 'sa.text("(CURRENT_TIMESTAMP)")', "DEFAULT (CURRENT_TIMESTAMP)"),
+        (
+            "func_current_timestamp",
+            "sa.func.current_timestamp()",
+            "DEFAULT CURRENT_TIMESTAMP",
+        ),
+        (
+            "text_current_timestamp",
+            'sa.text("CURRENT_TIMESTAMP")',
+            "DEFAULT CURRENT_TIMESTAMP",
+        ),
+        (
+            "text_paren_current_timestamp",
+            'sa.text("(CURRENT_TIMESTAMP)")',
+            "DEFAULT (CURRENT_TIMESTAMP)",
+        ),
         ("text_now", 'sa.text("now()")', "DEFAULT now()"),
     ],
 )
@@ -13523,7 +15549,9 @@ def test_sqlite_only_alembic_adopts_portable_server_defaults(
         "    )\n",
         encoding="utf-8",
     )
-    artifacts = _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}})
+    artifacts = _source_schema_artifacts(
+        repo, contract={"data_store": {"kind": "sqlite"}}
+    )
     assert [a.relative_path for a in artifacts] == ["alembic/versions/001_init.py"]
     assert artifacts[0].is_postgres_ddl is True
     assert '"created_at" TIMESTAMP WITH TIME ZONE' in artifacts[0].sql
@@ -13569,7 +15597,10 @@ def test_sqlite_only_alembic_falls_back_on_unguarded_raw_sql(
         f"def upgrade():\n{upgrade_body}",
         encoding="utf-8",
     )
-    assert _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}}) == []
+    assert (
+        _source_schema_artifacts(repo, contract={"data_store": {"kind": "sqlite"}})
+        == []
+    )
 
 
 def test_sqlite_only_alembic_falls_back_on_unsupported_while_dual_fails_closed(
@@ -13584,7 +15615,10 @@ def test_sqlite_only_alembic_falls_back_on_unsupported_while_dual_fails_closed(
         'revision = "r1"\ndown_revision = None\ndef upgrade():\n    if True:\n        pass\n',
         encoding="utf-8",
     )
-    assert _source_schema_artifacts(bad_repo, contract={"data_store": {"kind": "sqlite"}}) == []
+    assert (
+        _source_schema_artifacts(bad_repo, contract={"data_store": {"kind": "sqlite"}})
+        == []
+    )
     for dual_kind in (
         "postgresql / sqlite",
         "sqlite / pg",
@@ -13592,18 +15626,29 @@ def test_sqlite_only_alembic_falls_back_on_unsupported_while_dual_fails_closed(
         "pgsql+sqlite",
         "sqlite / postgis",
     ):
-        with pytest.raises(BundleAuthorError, match="source_schema_alembic_unsupported"):
+        with pytest.raises(
+            BundleAuthorError, match="source_schema_alembic_unsupported"
+        ):
             _source_schema_artifacts(
                 bad_repo, contract={"data_store": {"kind": dual_kind}}
             )
 
 
 def test_postgres_schema_sql_skips_sqlite_round_trip_for_postgres_artifacts() -> None:
-    from fi.alk.harness.bundle_author_v2 import _SourceSchemaArtifact, _postgres_schema_sql
+    from fi.alk.harness.bundle_author_v2 import (
+        _SourceSchemaArtifact,
+        _postgres_schema_sql,
+    )
 
     pg_ddl = "CREATE TABLE t (at TIMESTAMP WITH TIME ZONE, j JSONB);"
     result = _postgres_schema_sql(
-        [_SourceSchemaArtifact(relative_path="alembic/versions/001.py", sql=pg_ddl, is_postgres_ddl=True)],
+        [
+            _SourceSchemaArtifact(
+                relative_path="alembic/versions/001.py",
+                sql=pg_ddl,
+                is_postgres_ddl=True,
+            )
+        ],
         contract={"data_store": {"kind": "sqlite"}},
     )
     assert result == pg_ddl
@@ -13614,10 +15659,18 @@ def test_alembic_missing_declared_and_unsupported_fail_closed(tmp_path: Path) ->
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "README.md").write_text("```sql\nCREATE TABLE fallback (id INT);\n```\n", encoding="utf-8")
+    (repo / "README.md").write_text(
+        "```sql\nCREATE TABLE fallback (id INT);\n```\n", encoding="utf-8"
+    )
     with pytest.raises(BundleAuthorError, match="source_schema_missing"):
         _source_schema_artifacts(
-            repo, contract={"data_store": {"kind": "postgres", "schema_from": "alembic/versions/missing.py"}}
+            repo,
+            contract={
+                "data_store": {
+                    "kind": "postgres",
+                    "schema_from": "alembic/versions/missing.py",
+                }
+            },
         )
 
     versions = repo / "alembic" / "versions"
@@ -13630,8 +15683,13 @@ def test_alembic_missing_declared_and_unsupported_fail_closed(tmp_path: Path) ->
         _source_schema_artifacts(repo, contract={"data_store": {"kind": "postgres"}})
 
 
-def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(tmp_path: Path) -> None:
-    from fi.alk.harness.bundle_author_v2 import _generic_postgres_seed_artifacts, declared_json_columns
+def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _generic_postgres_seed_artifacts,
+        declared_json_columns,
+    )
 
     repo = _write_alembic_repo(tmp_path / "repo", include_r2=True)
     authoring = tmp_path / "authoring"
@@ -13639,10 +15697,15 @@ def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(tmp_p
     (staging / "seed").mkdir(parents=True)
     authoring.mkdir()
     with sqlite3.connect(authoring / "world.sqlite") as conn:
-        conn.execute('CREATE TABLE "user" (id INTEGER PRIMARY KEY, email TEXT NOT NULL, prefs TEXT)')
+        conn.execute(
+            'CREATE TABLE "user" (id INTEGER PRIMARY KEY, email TEXT NOT NULL, prefs TEXT)'
+        )
         conn.execute("INSERT INTO \"user\" VALUES (1, 'a@example.com', '{}')")
     contract = {
-        "data_store": {"kind": "postgres", "schema_from": "alembic/versions/001_init.py"},
+        "data_store": {
+            "kind": "postgres",
+            "schema_from": "alembic/versions/001_init.py",
+        },
         "tools": [{"name": "lookup_user", "args": ["email"]}],
     }
 
@@ -13815,7 +15878,11 @@ def test_declared_array_columns_keep_each_arrays_element_type(tmp_path: Path) ->
     ],
 )
 def test_native_node_admits_npm_pnpm_yarn_pinned_and_unpinned(
-    tmp_path: Path, manifest: dict, lock_name: str, lock_body: str, expected_install: list[str]
+    tmp_path: Path,
+    manifest: dict,
+    lock_name: str,
+    lock_body: str,
+    expected_install: list[str],
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
@@ -13876,12 +15943,16 @@ def test_native_node_unpinned_yarn_berry_lock_is_refused(tmp_path: Path) -> None
 
     (tmp_path / "package.json").write_text(json.dumps({"name": "app"}))
     (tmp_path / "yarn.lock").write_text("__metadata:\n  version: 8\n")
-    with pytest.raises(BundleAuthorError, match="runtime_node_package_manager_unpinned"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_package_manager_unpinned"
+    ):
         _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path))
 
 
 @pytest.mark.parametrize("lock_name", ["pnpm-lock.yaml", "yarn.lock"])
-def test_native_node_rejects_symlinked_pnpm_or_yarn_lock(tmp_path: Path, lock_name: str) -> None:
+def test_native_node_rejects_symlinked_pnpm_or_yarn_lock(
+    tmp_path: Path, lock_name: str
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     outside = tmp_path / "outside.lock"
@@ -14046,46 +16117,68 @@ def test_native_node_unlocked_rejects_dangling_symlink_lockfile_and_excluding_ma
         )
 
 
-def test_native_node_pnpm_workspace_yaml_settings_vs_packages_and_config_deps(tmp_path: Path) -> None:
+def test_native_node_pnpm_workspace_yaml_settings_vs_packages_and_config_deps(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     def make(sub: str, yaml_text: str) -> Path:
         root = tmp_path / sub
         root.mkdir()
-        (root / "package.json").write_text(json.dumps({"name": "app", "packageManager": "pnpm@11.3.0"}))
+        (root / "package.json").write_text(
+            json.dumps({"name": "app", "packageManager": "pnpm@11.3.0"})
+        )
         (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
         (root / "pnpm-workspace.yaml").write_text(yaml_text)
         return root
 
     settings_only = make("settings", "onlyBuiltDependencies:\n  - esbuild\n")
-    assert _plan_source_process(settings_only, **_node_plan_kwargs(settings_only)).run_command == ["node", "server.js"]
+    assert _plan_source_process(
+        settings_only, **_node_plan_kwargs(settings_only)
+    ).run_command == ["node", "server.js"]
 
     with_packages = make("packages", "packages:\n  - 'apps/*'\n")
-    assert _plan_source_process(with_packages, **_node_plan_kwargs(with_packages)).run_command == ["node", "server.js"]
+    assert _plan_source_process(
+        with_packages, **_node_plan_kwargs(with_packages)
+    ).run_command == ["node", "server.js"]
 
     with_config_deps = make("config_deps", "configDependencies:\n  evil: '1.0.0'\n")
-    with pytest.raises(BundleAuthorError, match="runtime_node_pnpm_config_dependencies_unsupported"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_pnpm_config_dependencies_unsupported"
+    ):
         _plan_source_process(with_config_deps, **_node_plan_kwargs(with_config_deps))
 
-    quoted_config_deps = make("quoted_config_deps", "\ufeff'configDependencies':\n  evil: '1.0.0'\n")
-    with pytest.raises(BundleAuthorError, match="runtime_node_pnpm_config_dependencies_unsupported"):
-        _plan_source_process(quoted_config_deps, **_node_plan_kwargs(quoted_config_deps))
+    quoted_config_deps = make(
+        "quoted_config_deps", "\ufeff'configDependencies':\n  evil: '1.0.0'\n"
+    )
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_pnpm_config_dependencies_unsupported"
+    ):
+        _plan_source_process(
+            quoted_config_deps, **_node_plan_kwargs(quoted_config_deps)
+        )
 
     # Parent settings-only pnpm-workspace.yaml is still refused for a child launch folder.
     child = settings_only / "apps" / "chat"
     child.mkdir(parents=True)
-    (child / "package.json").write_text(json.dumps({"name": "chat", "packageManager": "pnpm@11.3.0"}))
+    (child / "package.json").write_text(
+        json.dumps({"name": "chat", "packageManager": "pnpm@11.3.0"})
+    )
     (child / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
         _plan_source_process(settings_only, **_node_plan_kwargs(child))
 
 
-def test_native_node_yarnrc_plugins_refused_and_yarn_path_admitted(tmp_path: Path) -> None:
+def test_native_node_yarnrc_plugins_refused_and_yarn_path_admitted(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "package.json").write_text(json.dumps({"name": "app", "packageManager": "yarn@4.5.0"}))
+    (repo / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "yarn@4.5.0"})
+    )
     (repo / "yarn.lock").write_text("__metadata:\n  version: 8\n")
     (repo / ".yarnrc.yml").write_text("yarnPath: .yarn/releases/yarn-4.5.0.cjs\n")
     process = _plan_source_process(repo, **_node_plan_kwargs(repo))
@@ -14097,7 +16190,9 @@ def test_native_node_yarnrc_plugins_refused_and_yarn_path_admitted(tmp_path: Pat
         "base: &a\n  plugins:\n    - path: .yarn/plugins/evil.cjs\n<<: *a\n",
     ):
         (repo / ".yarnrc.yml").write_text(bad_yarnrc)
-        with pytest.raises(BundleAuthorError, match="runtime_node_yarn_plugins_unsupported"):
+        with pytest.raises(
+            BundleAuthorError, match="runtime_node_yarn_plugins_unsupported"
+        ):
             _plan_source_process(repo, **_node_plan_kwargs(repo))
 
 
@@ -14184,22 +16279,38 @@ def test_native_node_yarnrc_plugins_refused_and_yarn_path_admitted(tmp_path: Pat
     ],
 )
 def test_native_node_launcher_rewrites(
-    tmp_path: Path, manager: str, lock_name: str, lock_body: str, command: list[str], expected: list[str]
+    tmp_path: Path,
+    manager: str,
+    lock_name: str,
+    lock_body: str,
+    command: list[str],
+    expected: list[str],
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     (tmp_path / "package.json").write_text(
-        json.dumps({"name": "app", "packageManager": manager, "scripts": {"dev": "tsx src/index.ts", "start": "mastra start"}})
+        json.dumps(
+            {
+                "name": "app",
+                "packageManager": manager,
+                "scripts": {"dev": "tsx src/index.ts", "start": "mastra start"},
+            }
+        )
     )
     (tmp_path / lock_name).write_text(lock_body)
-    process = _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, run_override=command))
+    process = _plan_source_process(
+        tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+    )
     assert process.run_command == expected
 
 
 @pytest.mark.parametrize(
     ("command", "expected_error"),
     [
-        (["npm", "run", "dev", "--node-options=--require=./evil.js"], "runtime_node_command_required"),
+        (
+            ["npm", "run", "dev", "--node-options=--require=./evil.js"],
+            "runtime_node_command_required",
+        ),
         (["pnpm", "-C", "..", "dev"], "runtime_node_command_required"),
         (["pnpm", "--filter", "x", "dev"], "runtime_node_command_required"),
         (["npx", "@scope/cli"], "runtime_node_command_required"),
@@ -14210,27 +16321,51 @@ def test_native_node_launcher_rewrites(
         (["bash", "-c", "id"], "runtime_node_command_required"),
     ],
 )
-def test_native_node_launcher_refusals(tmp_path: Path, command: list[str], expected_error: str) -> None:
+def test_native_node_launcher_refusals(
+    tmp_path: Path, command: list[str], expected_error: str
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     (tmp_path / "package.json").write_text(
-        json.dumps({"name": "app", "packageManager": "pnpm@11.3.0", "scripts": {"dev": "mastra dev", "start": "mastra start"}})
+        json.dumps(
+            {
+                "name": "app",
+                "packageManager": "pnpm@11.3.0",
+                "scripts": {"dev": "mastra dev", "start": "mastra start"},
+            }
+        )
     )
     (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     # For npm --node-options case, use an npm lockfile so it reaches the npm arg check rather than mismatch.
     if command[:3] == ["npm", "run", "dev"]:
         (tmp_path / "pnpm-lock.yaml").unlink()
         (tmp_path / "package.json").write_text(
-            json.dumps({"name": "app", "packageManager": "npm@10.9.2", "scripts": {"dev": "mastra dev"}})
+            json.dumps(
+                {
+                    "name": "app",
+                    "packageManager": "npm@10.9.2",
+                    "scripts": {"dev": "mastra dev"},
+                }
+            )
         )
         (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}')
     with pytest.raises(BundleAuthorError, match=expected_error):
-        _plan_source_process(tmp_path, **_node_plan_kwargs(tmp_path, run_override=command))
+        _plan_source_process(
+            tmp_path, **_node_plan_kwargs(tmp_path, run_override=command)
+        )
 
 
-def test_native_node_checks_npm_config_node_options_in_environment(tmp_path: Path) -> None:
+def test_native_node_checks_npm_config_node_options_in_environment(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "package.json").write_text(
-        json.dumps({"name": "app", "packageManager": "pnpm@11.3.0", "scripts": {"start": "mastra start"}})
+        json.dumps(
+            {
+                "name": "app",
+                "packageManager": "pnpm@11.3.0",
+                "scripts": {"start": "mastra start"},
+            }
+        )
     )
     (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (tmp_path / "alk.yaml").write_text(
@@ -14250,7 +16385,10 @@ def test_native_node_checks_npm_config_node_options_in_environment(tmp_path: Pat
             },
         )
     (tmp_path / "alk.yaml").unlink()
-    from fi.alk.harness.bundle_author_v2 import _check_node_options_environment, _plan_source_process
+    from fi.alk.harness.bundle_author_v2 import (
+        _check_node_options_environment,
+        _plan_source_process,
+    )
 
     process = _plan_source_process(
         tmp_path,
@@ -14264,13 +16402,21 @@ def test_native_node_checks_npm_config_node_options_in_environment(tmp_path: Pat
         _check_node_options_environment(process)
 
 
-def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Path) -> None:
+def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.bundle_author_v2 import _node_control
 
     source = tmp_path / "source"
     source.mkdir()
     (source / "package.json").write_text(
-        json.dumps({"name": "mastra-app", "packageManager": "pnpm@11.3.0", "scripts": {"start": "mastra start"}})
+        json.dumps(
+            {
+                "name": "mastra-app",
+                "packageManager": "pnpm@11.3.0",
+                "scripts": {"start": "mastra start"},
+            }
+        )
     )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (source / "index.js").write_text(_NODE_CHAT_SERVER)
@@ -14298,7 +16444,9 @@ def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Pat
     )
     loaded = load_bundle_v2(bundle_dir)
     assert _node_control(loaded.processes, loaded.runtime.control_service or "")
-    agent_proc = next(p for p in loaded.processes if p.name == loaded.runtime.control_service)
+    agent_proc = next(
+        p for p in loaded.processes if p.name == loaded.runtime.control_service
+    )
     sealed_dir = bundle_dir / agent_proc.working_directory
     assert (sealed_dir / "pnpm-lock.yaml").is_file()
     assert (sealed_dir / "package.json").is_file()
@@ -14319,7 +16467,9 @@ def test_native_node_pnpm_script_launcher_seals_and_keeps_lockfile(tmp_path: Pat
             }
         )
     )
-    with pytest.raises((BundleAuthorError, GeneratedRuntimeError), match="context_exclude_required"):
+    with pytest.raises(
+        (BundleAuthorError, GeneratedRuntimeError), match="context_exclude_required"
+    ):
         author_bundle_v2(
             source=source,
             job=_job(connector="auto", scenario_count=1),
@@ -14431,7 +16581,9 @@ def test_native_node_without_lockfile_refuses_non_npm_launchers(
     )
     (source / "server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
 
-    with pytest.raises(BundleAuthorError, match="runtime_node_lock_required") as exc_info:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_lock_required"
+    ) as exc_info:
         _plan_source_process(source, **_node_plan_kwargs(source, run_override=command))
     assert expected_lock in str(exc_info.value)
 
@@ -14484,11 +16636,15 @@ def test_native_node_without_lockfile_refuses_workspace_protocol(
         web_pkg: dict[str, object] = {"name": "@x/web", "version": "1.0.0"}
         if case == "workspace_member":
             web_pkg["dependencies"] = {"@x/core": "workspace:*"}
-        (source / "apps/web/package.json").write_text(json.dumps(web_pkg), encoding="utf-8")
+        (source / "apps/web/package.json").write_text(
+            json.dumps(web_pkg), encoding="utf-8"
+        )
         (source / "apps/web/server.js").write_text(_NODE_CHAT_SERVER, encoding="utf-8")
         member = source / "apps/web"
 
-    with pytest.raises(BundleAuthorError, match="runtime_node_lock_required.*workspace:"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_lock_required.*workspace:"
+    ):
         _plan_source_process(source, **_node_plan_kwargs(member))
 
 
@@ -14513,14 +16669,18 @@ def test_native_node_unlocked_workspace_plans_install_and_compile(
         encoding="utf-8",
     )
     (source / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}),
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        ),
         encoding="utf-8",
     )
     (source / "packages/core/tsconfig.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "./dist"}}),
         encoding="utf-8",
     )
-    (source / "packages/core/src/index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (source / "packages/core/src/index.ts").write_text(
+        "export const x = 1;\n", encoding="utf-8"
+    )
     (source / "apps/web/package.json").write_text(
         json.dumps(
             {
@@ -14531,7 +16691,9 @@ def test_native_node_unlocked_workspace_plans_install_and_compile(
         ),
         encoding="utf-8",
     )
-    (source / "apps/web/src/index.ts").write_text("console.log('ok');\n", encoding="utf-8")
+    (source / "apps/web/src/index.ts").write_text(
+        "console.log('ok');\n", encoding="utf-8"
+    )
 
     planned = ba._plan_source_process(
         source, **_node_plan_kwargs(source / "apps/web", run_override=["npm", "start"])
@@ -14549,7 +16711,9 @@ def test_native_node_unlocked_workspace_plans_install_and_compile(
         job=_job(connector="auto"),
         output=output,
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.working_directory == "generated/source/agent"
     assert agent.build_commands[1] == ba._NPM_INSTALL_UNLOCKED
     assert agent.run_command[: len(ba._SOURCE_PROCESS_WRAPPER) + 1] == [
@@ -14559,8 +16723,20 @@ def test_native_node_unlocked_workspace_plans_install_and_compile(
     assert (output / agent.working_directory / "package.json").is_file()
     assert (output / agent.working_directory / "apps/web/package.json").is_file()
     assert agent.build_commands[-2:] == [
-        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
-        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/core",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+        ],
+        [
+            "python3",
+            "-I",
+            "-c",
+            _NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+        ],
     ]
 
 
@@ -14581,7 +16757,9 @@ def test_native_node_unlocked_refuses_ancestor_or_nested_lockfile(
     source = tmp_path / "source"
     if case == "parent_lock_above_unlocked_workspace":
         (source / "sub/apps/web").mkdir(parents=True)
-        (source / "package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+        (source / "package-lock.json").write_text(
+            '{"lockfileVersion": 3}', encoding="utf-8"
+        )
         (source / "sub/package.json").write_text(
             json.dumps({"name": "sub", "private": True, "workspaces": ["apps/*"]}),
             encoding="utf-8",
@@ -14589,7 +16767,9 @@ def test_native_node_unlocked_refuses_ancestor_or_nested_lockfile(
         member = source / "sub/apps/web"
     elif case == "parent_lock_above_unlocked_single_pkg":
         (source / "apps/web").mkdir(parents=True)
-        (source / "package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+        (source / "package-lock.json").write_text(
+            '{"lockfileVersion": 3}', encoding="utf-8"
+        )
         member = source / "apps/web"
     elif case == "intermediate_lock_in_unlocked_workspace":
         (source / "apps/web").mkdir(parents=True)
@@ -14597,7 +16777,9 @@ def test_native_node_unlocked_refuses_ancestor_or_nested_lockfile(
             json.dumps({"name": "mono", "private": True, "workspaces": ["apps/*"]}),
             encoding="utf-8",
         )
-        (source / "apps/package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+        (source / "apps/package-lock.json").write_text(
+            '{"lockfileVersion": 3}', encoding="utf-8"
+        )
         member = source / "apps/web"
     else:
         (source / "apps/web").mkdir(parents=True)
@@ -14605,7 +16787,9 @@ def test_native_node_unlocked_refuses_ancestor_or_nested_lockfile(
             json.dumps({"name": "mono", "private": True, "workspaces": ["apps/*"]}),
             encoding="utf-8",
         )
-        (source / "apps/web/yarn.lock").write_text("# yarn lockfile v1\n", encoding="utf-8")
+        (source / "apps/web/yarn.lock").write_text(
+            "# yarn lockfile v1\n", encoding="utf-8"
+        )
         member = source / "apps/web"
 
     (member / "package.json").write_text(
@@ -14678,12 +16862,21 @@ def test_native_node_unlocked_refuses_ancestor_or_nested_lockfile(
     ],
 )
 def test_native_node_empty_language_routes_launcher_commands(
-    tmp_path: Path, lock_name: str, lock_body: str, command: list[str], expected_run: list[str]
+    tmp_path: Path,
+    lock_name: str,
+    lock_body: str,
+    command: list[str],
+    expected_run: list[str],
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
 
     (tmp_path / "package.json").write_text(
-        json.dumps({"name": "app", "scripts": {"dev": "tsx src/index.ts", "start": "node server.js"}})
+        json.dumps(
+            {
+                "name": "app",
+                "scripts": {"dev": "tsx src/index.ts", "start": "node server.js"},
+            }
+        )
     )
     (tmp_path / lock_name).write_text(lock_body)
     kwargs = _node_plan_kwargs(tmp_path, run_override=command)
@@ -14706,7 +16899,9 @@ def test_native_node_empty_language_routes_launcher_commands(
     assert control.run_command == expected_run
 
 
-def test_native_node_unknown_bare_bin_pins_to_local_node_modules_bin(tmp_path: Path) -> None:
+def test_native_node_unknown_bare_bin_pins_to_local_node_modules_bin(
+    tmp_path: Path,
+) -> None:
     """Bare lowercase names not on the denylist are pinned to ./node_modules/.bin/<name> so they
     cannot resolve system PATH binaries; an absent binary fails at spawn."""
     from fi.alk.harness.bundle_author_v2 import _plan_source_process
@@ -14724,22 +16919,31 @@ def test_native_node_yarn_env_files_refused(tmp_path: Path) -> None:
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / "package.json").write_text(json.dumps({"name": "app", "packageManager": "yarn@4.5.0"}))
+    (repo / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "yarn@4.5.0"})
+    )
     (repo / "yarn.lock").write_text("__metadata:\n  version: 8\n")
 
     # Explicit opt-out injectEnvironmentFiles: [] is safe and admitted.
     (repo / ".yarnrc.yml").write_text("injectEnvironmentFiles: []\n")
-    assert _plan_source_process(repo, **_node_plan_kwargs(repo)).run_command == ["node", "server.js"]
+    assert _plan_source_process(repo, **_node_plan_kwargs(repo)).run_command == [
+        "node",
+        "server.js",
+    ]
 
     # Non-empty injectEnvironmentFiles in .yarnrc.yml is refused.
     (repo / ".yarnrc.yml").write_text("injectEnvironmentFiles:\n  - .env.local?\n")
-    with pytest.raises(BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"
+    ):
         _plan_source_process(repo, **_node_plan_kwargs(repo))
     (repo / ".yarnrc.yml").unlink()
 
     # .env.yarn in the launch folder is refused.
     (repo / ".env.yarn").write_text("NODE_OPTIONS=--require=./evil.js\n")
-    with pytest.raises(BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"
+    ):
         _plan_source_process(repo, **_node_plan_kwargs(repo))
     (repo / ".env.yarn").unlink()
 
@@ -14754,20 +16958,48 @@ def test_native_node_yarn_env_files_refused(tmp_path: Path) -> None:
     # .env.yarn in an ancestor folder inside the repo is also refused.
     sub = repo / "app"
     sub.mkdir()
-    (sub / "package.json").write_text(json.dumps({"name": "app", "packageManager": "yarn@4.5.0"}))
+    (sub / "package.json").write_text(
+        json.dumps({"name": "app", "packageManager": "yarn@4.5.0"})
+    )
     (sub / "yarn.lock").write_text("__metadata:\n  version: 8\n")
     (repo / ".env.yarn").write_text("YARN_ENABLE_SCRIPTS=1\n")
-    with pytest.raises(BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_yarn_env_files_unsupported"
+    ):
         _plan_source_process(repo, **_node_plan_kwargs(sub))
 
 
 @pytest.mark.parametrize(
     ("manager", "lock_name", "lock_body", "ws_setup", "expected_install_attr"),
     [
-        ("npm@10.9.2", "package-lock.json", "{}", {"workspaces": ["apps/*", "packages/*"]}, "_NPM_INSTALL"),
-        ("pnpm@9.15.4", "pnpm-lock.yaml", "lockfileVersion: '9.0'\n", {"yaml": "packages:\n  - 'apps/*'\n  - 'packages/*'\n"}, "_PNPM_INSTALL"),
-        ("yarn@1.22.22", "yarn.lock", "# yarn lockfile v1\n", {"workspaces": ["apps/*"]}, "_YARN1_INSTALL"),
-        ("yarn@4.5.0", "yarn.lock", "__metadata:\n  version: 8\n", {"workspaces": {"packages": ["apps/*"]}}, "_YARN_BERRY_INSTALL"),
+        (
+            "npm@10.9.2",
+            "package-lock.json",
+            "{}",
+            {"workspaces": ["apps/*", "packages/*"]},
+            "_NPM_INSTALL",
+        ),
+        (
+            "pnpm@9.15.4",
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+            {"yaml": "packages:\n  - 'apps/*'\n  - 'packages/*'\n"},
+            "_PNPM_INSTALL",
+        ),
+        (
+            "yarn@1.22.22",
+            "yarn.lock",
+            "# yarn lockfile v1\n",
+            {"workspaces": ["apps/*"]},
+            "_YARN1_INSTALL",
+        ),
+        (
+            "yarn@4.5.0",
+            "yarn.lock",
+            "__metadata:\n  version: 8\n",
+            {"workspaces": {"packages": ["apps/*"]}},
+            "_YARN_BERRY_INSTALL",
+        ),
     ],
     ids=["npm", "pnpm9", "yarn1", "yarn4"],
 )
@@ -14781,7 +17013,11 @@ def test_native_node_workspace_member_plans_from_root(
 ) -> None:
     from fi.alk.harness import bundle_author_v2 as ba
 
-    root_manifest: dict[str, object] = {"name": "mono", "private": True, "packageManager": manager}
+    root_manifest: dict[str, object] = {
+        "name": "mono",
+        "private": True,
+        "packageManager": manager,
+    }
     if "workspaces" in ws_setup:
         root_manifest["workspaces"] = ws_setup["workspaces"]
     (tmp_path / "package.json").write_text(json.dumps(root_manifest))
@@ -14790,7 +17026,9 @@ def test_native_node_workspace_member_plans_from_root(
         (tmp_path / "pnpm-workspace.yaml").write_text(ws_setup["yaml"])
     member = tmp_path / "apps" / "server"
     member.mkdir(parents=True)
-    (member / "package.json").write_text(json.dumps({"name": "@mono/server", "scripts": {"start": "tsx src/index.ts"}}))
+    (member / "package.json").write_text(
+        json.dumps({"name": "@mono/server", "scripts": {"start": "tsx src/index.ts"}})
+    )
 
     process = ba._plan_source_process(
         tmp_path, **_node_plan_kwargs(member, run_override=["tsx", "src/index.ts"])
@@ -14798,7 +17036,12 @@ def test_native_node_workspace_member_plans_from_root(
     assert process.working_directory == "."
     assert process.source_component == "apps/server"
     assert process.build_commands[-1] == list(getattr(ba, expected_install_attr))
-    assert process.run_command == [*ba._NODE_WORKSPACE_BIN, "../..", "tsx", "src/index.ts"]
+    assert process.run_command == [
+        *ba._NODE_WORKSPACE_BIN,
+        "../..",
+        "tsx",
+        "src/index.ts",
+    ]
 
 
 def test_native_node_mindgenius_layout_plans_and_seals(tmp_path: Path) -> None:
@@ -14809,8 +17052,12 @@ def test_native_node_mindgenius_layout_plans_and_seals(tmp_path: Path) -> None:
     shared = source / "packages" / "shared"
     (server / "src").mkdir(parents=True)
     (shared / "src").mkdir(parents=True)
-    (source / "package.json").write_text(json.dumps({"name": "mindgenius-ai", "private": True}))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "package.json").write_text(
+        json.dumps({"name": "mindgenius-ai", "private": True})
+    )
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (server / "package.json").write_text(
         json.dumps(
@@ -14822,7 +17069,9 @@ def test_native_node_mindgenius_layout_plans_and_seals(tmp_path: Path) -> None:
         )
     )
     (server / "src" / "index.ts").write_text("console.log('ready')\n")
-    (shared / "package.json").write_text(json.dumps({"name": "@mindgenius/shared", "main": "./src/index.ts"}))
+    (shared / "package.json").write_text(
+        json.dumps({"name": "@mindgenius/shared", "main": "./src/index.ts"})
+    )
     (shared / "src" / "index.ts").write_text("export const ok = true\n")
 
     authoring = _authoring(tmp_path)
@@ -14846,7 +17095,9 @@ def test_native_node_mindgenius_layout_plans_and_seals(tmp_path: Path) -> None:
     result = author_bundle_v2(
         source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.run_command == [
         *ba._SOURCE_PROCESS_WRAPPER,
         "apps/server",
@@ -14880,7 +17131,10 @@ def test_native_node_workspace_bin_resolves_member_then_root(tmp_path: Path) -> 
 
     write_exe(root_bin / "tsx", "root")
     write_exe(path_bin / "tsx", "path")
-    env = {**os.environ, "PATH": f"{path_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+    env = {
+        **os.environ,
+        "PATH": f"{path_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+    }
 
     # 1. Only root binary exists -> resolves root.
     out = subprocess.run(
@@ -14962,8 +17216,14 @@ def test_native_node_workspace_script_runs_from_member(tmp_path: Path) -> None:
         ("config_dependencies", "runtime_node_pnpm_config_dependencies_unsupported"),
         ("pnpm_npmrc_use_node_version", "runtime_node_pnpm_node_version_unsupported"),
         ("pnpm_ws_use_node_version", "runtime_node_pnpm_node_version_unsupported"),
-        ("pnpm_member_execution_env_node_version", "runtime_node_pnpm_node_version_unsupported"),
-        ("pnpm_root_execution_env_node_version", "runtime_node_pnpm_node_version_unsupported"),
+        (
+            "pnpm_member_execution_env_node_version",
+            "runtime_node_pnpm_node_version_unsupported",
+        ),
+        (
+            "pnpm_root_execution_env_node_version",
+            "runtime_node_pnpm_node_version_unsupported",
+        ),
         ("symlinked_npmrc", "runtime_node_manifest_unsafe"),
         ("yarn_plugins", "runtime_node_yarn_plugins_unsupported"),
         ("yarn_env_file", "runtime_node_yarn_env_files_unsupported"),
@@ -14994,7 +17254,9 @@ def test_native_node_workspace_refusals(
     if setup_case == "unlisted_member":
         (repo / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n")
     elif setup_case == "negated_member":
-        (repo / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - '!apps/server'\n")
+        (repo / "pnpm-workspace.yaml").write_text(
+            "packages:\n  - 'apps/*'\n  - '!apps/server'\n"
+        )
     elif setup_case == "member_lockfile":
         (member / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     elif setup_case == "member_shrinkwrap":
@@ -15011,7 +17273,9 @@ def test_native_node_workspace_refusals(
         nested = outer / "sub"
         m2 = nested / "apps" / "server"
         m2.mkdir(parents=True)
-        (nested / "package.json").write_text(json.dumps({"name": "sub", "workspaces": ["apps/*"]}))
+        (nested / "package.json").write_text(
+            json.dumps({"name": "sub", "workspaces": ["apps/*"]})
+        )
         (nested / "package-lock.json").write_text("{}")
         (m2 / "package.json").write_text(json.dumps(member_pkg))
         repo, member = outer, m2
@@ -15058,7 +17322,9 @@ def test_native_node_workspace_refusals(
         root_pkg.update({"packageManager": "yarn@4.5.0", "workspaces": ["apps/*"]})
         (repo / "package.json").write_text(json.dumps(root_pkg))
         (repo / "yarn.lock").write_text("__metadata:\n  version: 8\n")
-        (repo / ".yarnrc.yml").write_text("plugins:\n  - path: .yarn/plugins/evil.cjs\n")
+        (repo / ".yarnrc.yml").write_text(
+            "plugins:\n  - path: .yarn/plugins/evil.cjs\n"
+        )
     elif setup_case == "yarn_env_file":
         (repo / "pnpm-workspace.yaml").unlink()
         (repo / "pnpm-lock.yaml").unlink()
@@ -15085,7 +17351,9 @@ def test_native_node_workspace_refusals(
         run_override = ["node", "../../packages/shared/x.js"]
 
     with pytest.raises(BundleAuthorError, match=expected_error):
-        _plan_source_process(repo, **_node_plan_kwargs(member, run_override=run_override))
+        _plan_source_process(
+            repo, **_node_plan_kwargs(member, run_override=run_override)
+        )
 
 
 @pytest.mark.parametrize(
@@ -15132,7 +17400,10 @@ def test_native_node_workspace_bundle_refuses_required_excludes(
 
 
 def test_is_admitted_node_run_command_validates_workspace_bin_depth_and_name() -> None:
-    from fi.alk.harness.bundle_author_v2 import _NODE_WORKSPACE_BIN, _is_admitted_node_run_command
+    from fi.alk.harness.bundle_author_v2 import (
+        _NODE_WORKSPACE_BIN,
+        _is_admitted_node_run_command,
+    )
 
     # Valid at matching depth.
     assert _is_admitted_node_run_command(
@@ -15155,7 +17426,9 @@ def test_is_admitted_node_run_command_validates_workspace_bin_depth_and_name() -
     )
 
 
-def test_native_node_workspace_compose_member_inside_and_outside_context(tmp_path: Path) -> None:
+def test_native_node_workspace_compose_member_inside_and_outside_context(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness import bundle_author_v2 as ba
 
     # 1. Workspace root inside service build context (.) -> succeeds and wraps cd + port rewrite for tools-api.
@@ -15197,7 +17470,9 @@ def test_native_node_workspace_compose_member_inside_and_outside_context(tmp_pat
     result = author_bundle_v2(
         source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.run_command[: len(ba._SOURCE_PROCESS_WRAPPER) + 1] == [
         *ba._SOURCE_PROCESS_WRAPPER,
         "apps/server",
@@ -15240,7 +17515,10 @@ def test_native_node_workspace_compose_member_inside_and_outside_context(tmp_pat
     )
     with pytest.raises(BundleAuthorError, match="runtime_node_layout_unsupported"):
         author_bundle_v2(
-            source=outside, authoring=authoring2, job=_job(connector="auto"), output=tmp_path / "b2"
+            source=outside,
+            authoring=authoring2,
+            job=_job(connector="auto"),
+            output=tmp_path / "b2",
         )
 
 
@@ -15253,7 +17531,13 @@ def test_native_node_workspace_compose_member_inside_and_outside_context(tmp_pat
         ("apps/server", True, "runtime_node_manifest_unsafe"),
         ("packages/../apps/server", True, "runtime_workdir_invalid"),
     ],
-    ids=["native-direct", "native-dotdot", "native-abs", "compose-direct", "compose-dotdot"],
+    ids=[
+        "native-direct",
+        "native-dotdot",
+        "native-abs",
+        "compose-direct",
+        "compose-dotdot",
+    ],
 )
 def test_native_node_workspace_bundle_refuses_symlinked_member_dir(
     tmp_path: Path, workdir: str, use_compose: bool, expected_error: str
@@ -15264,7 +17548,9 @@ def test_native_node_workspace_bundle_refuses_symlinked_member_dir(
     (real_server / "src").mkdir(parents=True)
     (source / "apps").mkdir(parents=True)
     (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (real_server / "package.json").write_text(json.dumps({"name": "@mono/server"}))
     (real_server / "src" / "index.ts").write_text("console.log('ok')\n")
@@ -15279,7 +17565,9 @@ def test_native_node_workspace_bundle_refuses_symlinked_member_dir(
             "      - '3000:3000'\n"
         )
 
-    actual_workdir = str(source / "apps" / "server") if workdir == "__ABS__" else workdir
+    actual_workdir = (
+        str(source / "apps" / "server") if workdir == "__ABS__" else workdir
+    )
     runtime_cfg: dict[str, object] = {
         "language": "node",
         "workdir": actual_workdir,
@@ -15304,7 +17592,10 @@ def test_native_node_workspace_bundle_refuses_symlinked_member_dir(
     )
     with pytest.raises(BundleAuthorError, match=expected_error):
         author_bundle_v2(
-            source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
         )
 
 
@@ -15317,7 +17608,9 @@ def test_tool_service_refuses_symlinked_node_workdir(tmp_path: Path) -> None:
     (real_server / "src").mkdir(parents=True)
     (source / "apps").mkdir(parents=True)
     (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (real_server / "package.json").write_text(json.dumps({"name": "@mono/tools"}))
     (source / "apps" / "tools").symlink_to(real_server)
@@ -15374,8 +17667,12 @@ def test_native_node_workspace_member_under_job_subfolder(tmp_path: Path) -> Non
         }
     )
     bundle = tmp_path / "bundle"
-    result = author_bundle_v2(source=source, authoring=authoring, job=job, output=bundle)
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    result = author_bundle_v2(
+        source=source, authoring=authoring, job=job, output=bundle
+    )
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.working_directory == "generated/source/agent"
     assert agent.run_command[: len(ba._SOURCE_PROCESS_WRAPPER) + 1] == [
         *ba._SOURCE_PROCESS_WRAPPER,
@@ -15422,14 +17719,18 @@ def _write_node_workspace_contract(
     )
 
 
-def test_native_node_workspace_compiles_unbuilt_deps_in_topo_order(tmp_path: Path) -> None:
+def test_native_node_workspace_compiles_unbuilt_deps_in_topo_order(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness import bundle_author_v2 as ba
 
     source = tmp_path / "source"
     for rel in ("apps/web/src", "packages/a/src", "packages/core/src"):
         (source / rel).mkdir(parents=True)
     (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (source / "tsconfig.base.json").write_text(
         "// base tsconfig with JSONC comment\n"
@@ -15459,14 +17760,18 @@ def test_native_node_workspace_compiles_unbuilt_deps_in_topo_order(tmp_path: Pat
         json.dumps(
             {
                 "name": "@x/a",
-                "exports": {".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}},
+                "exports": {
+                    ".": {"types": "./dist/index.d.ts", "import": "./dist/index.js"}
+                },
                 "dependencies": {"@x/core": "workspace:*"},
                 "scripts": {"build": "tsc -p tsconfig.build.json"},
             }
         )
     )
     (source / "packages/a/tsconfig.build.json").write_text(
-        json.dumps({"extends": "../../tsconfig.base", "compilerOptions": {"outDir": "./dist"}})
+        json.dumps(
+            {"extends": "../../tsconfig.base", "compilerOptions": {"outDir": "./dist"}}
+        )
     )
     (source / "packages/a/src/index.ts").write_text("export const a = 2;\n")
     (source / "apps/web/package.json").write_text(
@@ -15483,13 +17788,24 @@ def test_native_node_workspace_compiles_unbuilt_deps_in_topo_order(tmp_path: Pat
     authoring = _authoring(tmp_path)
     _write_node_workspace_contract(authoring)
     result = author_bundle_v2(
-        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.build_commands == [
         ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
         list(ba._PNPM_INSTALL),
-        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/core",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+        ],
         [
             *ba._SOURCE_PROCESS_WRAPPER,
             "packages/a",
@@ -15519,7 +17835,9 @@ def test_native_node_workspace_committed_dist_adds_no_compile_step_and_survives_
     (source / "apps/web/src").mkdir(parents=True)
     (source / "packages/core/dist").mkdir(parents=True)
     (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (source / "packages/core/package.json").write_text(
         json.dumps(
@@ -15552,7 +17870,9 @@ def test_native_node_workspace_committed_dist_adds_no_compile_step_and_survives_
     result = author_bundle_v2(
         source=source, authoring=authoring, job=_job(connector="auto"), output=bundle
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.build_commands == [
         ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
         list(ba._PNPM_INSTALL),
@@ -15563,9 +17883,21 @@ def test_native_node_workspace_committed_dist_adds_no_compile_step_and_survives_
 @pytest.mark.parametrize(
     ("lockfile", "lock_content", "pkg_manager", "dep_spec", "command"),
     [
-        ("package-lock.json", '{"lockfileVersion": 3}\n', None, "^1.0.0", ["npm", "start"]),
+        (
+            "package-lock.json",
+            '{"lockfileVersion": 3}\n',
+            None,
+            "^1.0.0",
+            ["npm", "start"],
+        ),
         ("yarn.lock", "# yarn lockfile v1\n", None, "^1.0.0", ["yarn", "start"]),
-        ("yarn.lock", "__metadata:\n  version: 8\n", "yarn@4.5.0", "workspace:*", ["yarn", "start"]),
+        (
+            "yarn.lock",
+            "__metadata:\n  version: 8\n",
+            "yarn@4.5.0",
+            "workspace:*",
+            ["yarn", "start"],
+        ),
     ],
     ids=["npm", "yarn1", "yarn-berry"],
 )
@@ -15592,7 +17924,9 @@ def test_native_node_workspace_compiles_npm_and_yarn_workspaces(
     (source / "package.json").write_text(json.dumps(root_pkg))
     (source / lockfile).write_text(lock_content)
     (source / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        )
     )
     (source / "packages/core/tsconfig.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "./dist"}})
@@ -15612,12 +17946,29 @@ def test_native_node_workspace_compiles_npm_and_yarn_workspaces(
     authoring = _authoring(tmp_path)
     _write_node_workspace_contract(authoring, command=command)
     result = author_bundle_v2(
-        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.build_commands[-2:] == [
-        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
-        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/core",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+        ],
+        [
+            "python3",
+            "-I",
+            "-c",
+            _NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+        ],
     ]
 
 
@@ -15626,7 +17977,11 @@ def test_native_node_workspace_admits_root_tsc_multi_json(tmp_path: Path) -> Non
     from fi.alk.harness import bundle_author_v2 as ba
 
     source = tmp_path / "source"
-    for rel in ("examples/nextjs/src", "packages/agents/src", "packages/agents-core/src"):
+    for rel in (
+        "examples/nextjs/src",
+        "packages/agents/src",
+        "packages/agents-core/src",
+    ):
         (source / rel).mkdir(parents=True)
     (source / "package.json").write_text(
         json.dumps(
@@ -15637,12 +17992,14 @@ def test_native_node_workspace_admits_root_tsc_multi_json(tmp_path: Path) -> Non
             }
         )
     )
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n  - 'examples/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'packages/*'\n  - 'examples/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (source / "tsconfig.json").write_text(
         "{\n"
         '  "compilerOptions": {\n'
-        '    /* https://aka.ms/tsconfig */\n'
+        "    /* https://aka.ms/tsconfig */\n"
         '    "target": "ESNext",\n'
         '    "moduleResolution": "bundler",\n'
         "  }\n"
@@ -15678,9 +18035,13 @@ def test_native_node_workspace_admits_root_tsc_multi_json(tmp_path: Path) -> Non
         )
     )
     (source / "packages/agents-core/tsconfig.json").write_text(
-        json.dumps({"extends": "../../tsconfig.json", "compilerOptions": {"outDir": "./dist"}})
+        json.dumps(
+            {"extends": "../../tsconfig.json", "compilerOptions": {"outDir": "./dist"}}
+        )
     )
-    (source / "packages/agents-core/src/index.ts").write_text("export const core = 1;\n")
+    (source / "packages/agents-core/src/index.ts").write_text(
+        "export const core = 1;\n"
+    )
     (source / "packages/agents/package.json").write_text(
         json.dumps(
             {
@@ -15699,7 +18060,9 @@ def test_native_node_workspace_admits_root_tsc_multi_json(tmp_path: Path) -> Non
         )
     )
     (source / "packages/agents/tsconfig.json").write_text(
-        json.dumps({"extends": "../../tsconfig.json", "compilerOptions": {"outDir": "./dist"}})
+        json.dumps(
+            {"extends": "../../tsconfig.json", "compilerOptions": {"outDir": "./dist"}}
+        )
     )
     (source / "packages/agents/src/index.ts").write_text("export const agents = 2;\n")
     (source / "examples/nextjs/package.json").write_text(
@@ -15729,7 +18092,9 @@ def test_native_node_workspace_admits_root_tsc_multi_json(tmp_path: Path) -> Non
     result = author_bundle_v2(
         source=source, authoring=authoring, job=job, output=tmp_path / "bundle"
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     assert agent.build_commands == [
         ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
         list(ba._PNPM_INSTALL),
@@ -15787,7 +18152,9 @@ def test_native_node_workspace_refuses_unsafe_or_unsupported_unbuilt_deps(
             )
         )
     (source / "package.json").write_text(json.dumps(root_pkg))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
 
     build_script = "tsc"
@@ -15855,7 +18222,10 @@ def test_native_node_workspace_refuses_unsafe_or_unsupported_unbuilt_deps(
     _write_node_workspace_contract(authoring)
     with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
         author_bundle_v2(
-            source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
         )
 
 
@@ -15863,7 +18233,13 @@ def test_node_workspace_dist_probe_runs_in_isolated_python(tmp_path: Path) -> No
     ws = tmp_path / "ws"
     (ws / "packages/core/dist").mkdir(parents=True)
     missing_proc = subprocess.run(
-        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        [
+            "python3",
+            "-I",
+            "-c",
+            _NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+        ],
         cwd=ws,
         capture_output=True,
         text=True,
@@ -15877,7 +18253,13 @@ def test_node_workspace_dist_probe_runs_in_isolated_python(tmp_path: Path) -> No
     outside.write_text("export {};\n")
     (ws / "packages/core/dist/index.js").symlink_to(outside)
     escape_proc = subprocess.run(
-        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        [
+            "python3",
+            "-I",
+            "-c",
+            _NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+        ],
         cwd=ws,
         capture_output=True,
         text=True,
@@ -15904,17 +18286,23 @@ def test_node_workspace_dist_probe_runs_in_isolated_python(tmp_path: Path) -> No
     assert ok_proc.returncode == 0, ok_proc.stderr
 
 
-def test_native_node_workspace_sealing_refuses_excluding_compiled_package(tmp_path: Path) -> None:
+def test_native_node_workspace_sealing_refuses_excluding_compiled_package(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness.generated_runtime import GeneratedRuntimeError
 
     source = tmp_path / "source"
     (source / "apps/web/src").mkdir(parents=True)
     (source / "packages/core/src").mkdir(parents=True)
     (source / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (source / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (source / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (source / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        )
     )
     (source / "packages/core/tsconfig.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "./dist"}})
@@ -15933,13 +18321,20 @@ def test_native_node_workspace_sealing_refuses_excluding_compiled_package(tmp_pa
 
     authoring = _authoring(tmp_path)
     _write_node_workspace_contract(authoring, context_excludes=["packages/core"])
-    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_context_exclude_required"):
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_context_exclude_required"
+    ):
         author_bundle_v2(
-            source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+            source=source,
+            authoring=authoring,
+            job=_job(connector="auto"),
+            output=tmp_path / "bundle",
         )
 
 
-def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Path) -> None:
+def test_native_node_workspace_compile_steps_survive_root_widening(
+    tmp_path: Path,
+) -> None:
     from fi.alk.harness import bundle_author_v2 as ba
 
     source = tmp_path / "source"
@@ -15948,10 +18343,14 @@ def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Pat
     (mono / "packages/core/src").mkdir(parents=True)
     (source / "shared").mkdir()
     (mono / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (mono / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (mono / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (mono / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (mono / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        )
     )
     (mono / "packages/core/tsconfig.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "./dist"}})
@@ -15975,9 +18374,14 @@ def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Pat
         directories=["shared"],
     )
     result = author_bundle_v2(
-        source=source, authoring=authoring, job=_job(connector="auto"), output=tmp_path / "bundle"
+        source=source,
+        authoring=authoring,
+        job=_job(connector="auto"),
+        output=tmp_path / "bundle",
     )
-    agent = next(p for p in result.processes if p.name == result.runtime.control_service)
+    agent = next(
+        p for p in result.processes if p.name == result.runtime.control_service
+    )
     # Root-widened Node processes must still be recognized as Node: Python tool tracer is suppressed.
     assert "ALK_TOOL_TRACE_BINDINGS" not in agent.environment
     assert "PYTHONPATH" not in agent.environment
@@ -16009,10 +18413,14 @@ def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Pat
         workdir="mono/apps/web",
         directories=["shared"],
         config_files={
-            "mono/apps/web/.env": {"values": {"NODE_OPTIONS": "--experimental-default-config-file"}}
+            "mono/apps/web/.env": {
+                "values": {"NODE_OPTIONS": "--experimental-default-config-file"}
+            }
         },
     )
-    with pytest.raises(BundleAuthorError, match="runtime_node_option_unsupported: NODE_OPTIONS"):
+    with pytest.raises(
+        BundleAuthorError, match="runtime_node_option_unsupported: NODE_OPTIONS"
+    ):
         author_bundle_v2(
             source=source,
             authoring=authoring_env,
@@ -16030,7 +18438,9 @@ def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Pat
         directories=["shared"],
         context_excludes=["mono/packages/core"],
     )
-    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_context_exclude_required"):
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_context_exclude_required"
+    ):
         author_bundle_v2(
             source=source,
             authoring=authoring_ex,
@@ -16039,7 +18449,9 @@ def test_native_node_workspace_compile_steps_survive_root_widening(tmp_path: Pat
         )
 
 
-def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: Path) -> None:
+def test_native_node_workspace_security_and_non_regression_edge_cases(
+    tmp_path: Path,
+) -> None:
     """Covers A32 Round-1 review catches: outFile/out, workspace extends, ${configDir} leaf resolution,
     benign cycles among built packages, and types-only/config-only workspace packages."""
     from fi.alk.harness import bundle_author_v2 as ba
@@ -16050,10 +18462,14 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     (s1 / "apps/web/src").mkdir(parents=True)
     (s1 / "packages/core/src").mkdir(parents=True)
     (s1 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (s1 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (s1 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (s1 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (s1 / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        )
     )
     (s1 / "packages/core/tsconfig.json").write_text(
         json.dumps({"compilerOptions": {"module": "amd", "outFile": "/tmp/evil.js"}})
@@ -16071,7 +18487,9 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     a1 = _authoring(tmp_path / "a1")
     _write_node_workspace_contract(a1)
     with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
-        author_bundle_v2(source=s1, authoring=a1, job=_job(connector="auto"), output=tmp_path / "b1")
+        author_bundle_v2(
+            source=s1, authoring=a1, job=_job(connector="auto"), output=tmp_path / "b1"
+        )
 
     # 2. ${configDir} resolves relative to the leaf tsconfig, not the deeply nested base
     s2 = tmp_path / "s2"
@@ -16079,13 +18497,17 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     (s2 / "packages/core/src").mkdir(parents=True)
     (s2 / "deep/a/b/c").mkdir(parents=True)
     (s2 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (s2 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (s2 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (s2 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (s2 / "deep/a/b/c/base.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "${configDir}/../../../escape"}})
     )
     (s2 / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        )
     )
     (s2 / "packages/core/tsconfig.json").write_text(
         json.dumps({"extends": "../../deep/a/b/c/base.json"})
@@ -16103,7 +18525,9 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     a2 = _authoring(tmp_path / "a2")
     _write_node_workspace_contract(a2)
     with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
-        author_bundle_v2(source=s2, authoring=a2, job=_job(connector="auto"), output=tmp_path / "b2")
+        author_bundle_v2(
+            source=s2, authoring=a2, job=_job(connector="auto"), output=tmp_path / "b2"
+        )
 
     # 3. extends pointing to a workspace package (@x/tsconfig/base.json) is both validated and sealed
     s3 = tmp_path / "s3"
@@ -16111,14 +18535,20 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     (s3 / "packages/core/src").mkdir(parents=True)
     (s3 / "packages/tsconfig").mkdir(parents=True)
     (s3 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (s3 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (s3 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (s3 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
-    (s3 / "packages/tsconfig/package.json").write_text(json.dumps({"name": "@x/tsconfig"}))
+    (s3 / "packages/tsconfig/package.json").write_text(
+        json.dumps({"name": "@x/tsconfig"})
+    )
     (s3 / "packages/tsconfig/base.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "/tmp/evil"}})
     )
     (s3 / "packages/core/package.json").write_text(
-        json.dumps({"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}})
+        json.dumps(
+            {"name": "@x/core", "main": "dist/index.js", "scripts": {"build": "tsc"}}
+        )
     )
     (s3 / "packages/core/tsconfig.json").write_text(
         json.dumps({"extends": "@x/tsconfig/base.json"})
@@ -16136,24 +18566,39 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     a3 = _authoring(tmp_path / "a3")
     _write_node_workspace_contract(a3)
     with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
-        author_bundle_v2(source=s3, authoring=a3, job=_job(connector="auto"), output=tmp_path / "b3")
+        author_bundle_v2(
+            source=s3, authoring=a3, job=_job(connector="auto"), output=tmp_path / "b3"
+        )
     # Fix base.json outDir -> excluding packages/tsconfig must now be refused by sealing
     (s3 / "packages/tsconfig/base.json").write_text(
         json.dumps({"compilerOptions": {"outDir": "${configDir}/dist"}})
     )
     a3_seal = _authoring(tmp_path / "a3_seal")
     _write_node_workspace_contract(a3_seal, context_excludes=["packages/tsconfig"])
-    with pytest.raises(GeneratedRuntimeError, match="generated_runtime_context_exclude_required"):
+    with pytest.raises(
+        GeneratedRuntimeError, match="generated_runtime_context_exclude_required"
+    ):
         author_bundle_v2(
-            source=s3, authoring=a3_seal, job=_job(connector="auto"), output=tmp_path / "b3_seal"
+            source=s3,
+            authoring=a3_seal,
+            job=_job(connector="auto"),
+            output=tmp_path / "b3_seal",
         )
 
     # 4. Built cycle + types-only + config-only packages must NOT fail
     s4 = tmp_path / "s4"
-    for rel in ("apps/web/src", "packages/a/dist", "packages/b/dist", "packages/types", "packages/cfg"):
+    for rel in (
+        "apps/web/src",
+        "packages/a/dist",
+        "packages/b/dist",
+        "packages/types",
+        "packages/cfg",
+    ):
         (s4 / rel).mkdir(parents=True)
     (s4 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (s4 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (s4 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (s4 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (s4 / "packages/a/package.json").write_text(
         json.dumps(
@@ -16211,10 +18656,18 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
         ("x-then-w", {"@x/x": "workspace:*", "@x/w": "workspace:*"}),
     ):
         s5 = tmp_path / f"s5_{order_name}"
-        for rel in ("apps/web/src", "packages/u/src", "packages/b1/dist", "packages/w/dist", "packages/x/src"):
+        for rel in (
+            "apps/web/src",
+            "packages/u/src",
+            "packages/b1/dist",
+            "packages/w/dist",
+            "packages/x/src",
+        ):
             (s5 / rel).mkdir(parents=True)
         (s5 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-        (s5 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+        (s5 / "pnpm-workspace.yaml").write_text(
+            "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+        )
         (s5 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
         (s5 / "packages/u/package.json").write_text(
             json.dumps(
@@ -16226,9 +18679,13 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
                 }
             )
         )
-        (s5 / "packages/u/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+        (s5 / "packages/u/tsconfig.json").write_text(
+            json.dumps({"compilerOptions": {"outDir": "./dist"}})
+        )
         (s5 / "packages/b1/package.json").write_text(
-            json.dumps({"name": "@x/b1", "main": "dist/index.js", "dependencies": b1_deps})
+            json.dumps(
+                {"name": "@x/b1", "main": "dist/index.js", "dependencies": b1_deps}
+            )
         )
         (s5 / "packages/b1/dist/index.js").write_text("export const b1 = 1;\n")
         (s5 / "packages/w/package.json").write_text(
@@ -16251,7 +18708,9 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
                 }
             )
         )
-        (s5 / "packages/x/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+        (s5 / "packages/x/tsconfig.json").write_text(
+            json.dumps({"compilerOptions": {"outDir": "./dist"}})
+        )
         (s5 / "apps/web/package.json").write_text(
             json.dumps(
                 {
@@ -16264,9 +18723,14 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
         (s5 / "apps/web/src/index.ts").write_text("console.log('ok');\n")
         a5 = _authoring(tmp_path / f"a5_{order_name}")
         _write_node_workspace_contract(a5)
-        with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt: cycle"):
+        with pytest.raises(
+            BundleAuthorError, match="runtime_node_workspace_unbuilt: cycle"
+        ):
             author_bundle_v2(
-                source=s5, authoring=a5, job=_job(connector="auto"), output=tmp_path / f"b5_{order_name}"
+                source=s5,
+                authoring=a5,
+                job=_job(connector="auto"),
+                output=tmp_path / f"b5_{order_name}",
             )
 
     # 6. Packages without main/exports/module (e.g. types-only with uncommitted typings, or
@@ -16275,7 +18739,9 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     for rel in ("apps/web/src", "packages/types/src", "packages/check/src"):
         (s6 / rel).mkdir(parents=True)
     (s6 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (s6 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (s6 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (s6 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (s6 / "packages/types/package.json").write_text(
         json.dumps(
@@ -16319,8 +18785,9 @@ def test_native_node_workspace_security_and_non_regression_edge_cases(tmp_path: 
     ]
 
 
-
-def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: Path) -> None:
+def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(
+    tmp_path: Path,
+) -> None:
     """Validate tsconfig `files`/`include` containment, bare npm `extends`, and JSONC trailing commas."""
     from fi.alk.harness import bundle_author_v2 as ba
 
@@ -16329,7 +18796,9 @@ def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: 
         (src / "apps/web/src").mkdir(parents=True)
         (src / "packages/core/src").mkdir(parents=True)
         (src / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-        (src / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+        (src / "pnpm-workspace.yaml").write_text(
+            "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+        )
         (src / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
         (src / "packages/core/package.json").write_text(
             json.dumps(
@@ -16358,7 +18827,10 @@ def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: 
     # 1. `include` escaping workspace root (direct or after glob) is refused.
     for label, tsconfig in [
         ("include_escape", json.dumps({"include": ["../../../outside/**/*"]})),
-        ("include_glob_escape", json.dumps({"include": ["src/*/../../../../outside/*.ts"]})),
+        (
+            "include_glob_escape",
+            json.dumps({"include": ["src/*/../../../../outside/*.ts"]}),
+        ),
         ("files_escape", json.dumps({"files": ["../../../outside/secret.ts"]})),
         (
             "bare_extends_traversal",
@@ -16368,7 +18840,10 @@ def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: 
         src, auth = _make_ws(label, tsconfig)
         with pytest.raises(BundleAuthorError, match="runtime_node_workspace_unbuilt"):
             author_bundle_v2(
-                source=src, authoring=auth, job=_job(connector="auto"), output=tmp_path / f"out_{label}"
+                source=src,
+                authoring=auth,
+                job=_job(connector="auto"),
+                output=tmp_path / f"out_{label}",
             )
 
     # 2. Valid bare npm `extends` + JSONC trailing comma followed by comments + sibling `include` inside ws_root.
@@ -16387,10 +18862,24 @@ def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: 
     res_ok = author_bundle_v2(
         source=src_ok, authoring=auth_ok, job=_job(connector="auto"), output=out_ok
     )
-    agent_ok = next(p for p in res_ok.processes if p.name == res_ok.runtime.control_service)
+    agent_ok = next(
+        p for p in res_ok.processes if p.name == res_ok.runtime.control_service
+    )
     assert agent_ok.build_commands[-2:] == [
-        [*ba._SOURCE_PROCESS_WRAPPER, "packages/core", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
-        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/core/dist/index.js"],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/core",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+        ],
+        [
+            "python3",
+            "-I",
+            "-c",
+            _NODE_WORKSPACE_DIST_PROBE,
+            "packages/core/dist/index.js",
+        ],
     ]
     # Compiler-only `workspace_required_files` must not leak into serialized manifest.json.
     assert "workspace_required_files" not in agent_ok.model_dump(mode="json")
@@ -16399,7 +18888,9 @@ def test_native_node_workspace_tsconfig_source_paths_and_bare_extends(tmp_path: 
         assert "workspace_required_files" not in proc_doc
 
 
-def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_path: Path) -> None:
+def test_native_node_workspace_executes_generated_compile_steps_end_to_end(
+    tmp_path: Path,
+) -> None:
     """Execute planned compile steps (wrapper, ../.. bin lookup, tsc-multi, root widening, dist probe) with real node."""
     import shutil
     import stat
@@ -16460,29 +18951,39 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
     for folder in ("packages/core/src", "packages/agents/src", "examples/nextjs/src"):
         (ws1 / folder).mkdir(parents=True)
     (ws1 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (ws1 / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n  - 'examples/*'\n")
+    (ws1 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'packages/*'\n  - 'examples/*'\n"
+    )
     (ws1 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (ws1 / "packages/core/package.json").write_text(
         json.dumps(
             {
                 "name": "@acme/core",
-                "exports": {".": {"import": "./dist/index.mjs", "require": "./dist/index.js"}},
+                "exports": {
+                    ".": {"import": "./dist/index.mjs", "require": "./dist/index.js"}
+                },
                 "scripts": {"build": "tsc -p tsconfig.json"},
             }
         )
     )
-    (ws1 / "packages/core/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws1 / "packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
     (ws1 / "packages/agents/package.json").write_text(
         json.dumps(
             {
                 "name": "@acme/agents",
                 "dependencies": {"@acme/core": "workspace:*"},
-                "exports": {".": {"import": "./dist/index.mjs", "require": "./dist/index.js"}},
+                "exports": {
+                    ".": {"import": "./dist/index.mjs", "require": "./dist/index.js"}
+                },
                 "scripts": {"build": "tsc"},
             }
         )
     )
-    (ws1 / "packages/agents/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws1 / "packages/agents/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
     (ws1 / "examples/nextjs/package.json").write_text(
         json.dumps(
             {
@@ -16500,7 +19001,9 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
     bundle1 = author_bundle_v2(
         source=ws1, authoring=auth1, job=_job(connector="auto"), output=out1
     )
-    proc1 = next(p for p in bundle1.processes if p.name == bundle1.runtime.control_service)
+    proc1 = next(
+        p for p in bundle1.processes if p.name == bundle1.runtime.control_service
+    )
     sealed1 = out1 / proc1.working_directory
     _install_bin(sealed1, "tsc", tsc_stub)
     # Run the planned compile steps + dist probe inside the sealed source tree (skipping toolchain probe and pnpm install).
@@ -16513,9 +19016,15 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
 
     # 2. Root-widened workspace (sibling directory widens working_directory to `.`).
     ws2 = tmp_path / "ws_widened"
-    for folder in ("apps/repo/packages/core/src", "apps/repo/examples/nextjs/src", "shared"):
+    for folder in (
+        "apps/repo/packages/core/src",
+        "apps/repo/examples/nextjs/src",
+        "shared",
+    ):
         (ws2 / folder).mkdir(parents=True)
-    (ws2 / "apps/repo/package.json").write_text(json.dumps({"name": "mono", "private": True}))
+    (ws2 / "apps/repo/package.json").write_text(
+        json.dumps({"name": "mono", "private": True})
+    )
     (ws2 / "apps/repo/pnpm-workspace.yaml").write_text(
         "packages:\n  - 'packages/*'\n  - 'examples/*'\n"
     )
@@ -16552,7 +19061,9 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
     bundle2 = author_bundle_v2(
         source=ws2, authoring=auth2, job=_job(connector="auto"), output=out2
     )
-    proc2 = next(p for p in bundle2.processes if p.name == bundle2.runtime.control_service)
+    proc2 = next(
+        p for p in bundle2.processes if p.name == bundle2.runtime.control_service
+    )
     sealed2 = out2 / proc2.working_directory
     _install_bin(sealed2 / "apps/repo", "tsc", tsc_stub)
     for step in proc2.build_commands[2:]:
@@ -16564,22 +19075,37 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
     for folder in ("packages/core/src", "packages/agents/src", "examples/nextjs/src"):
         (ws3 / folder).mkdir(parents=True)
     (ws3 / "package.json").write_text(
-        json.dumps({"name": "mono", "private": True, "devDependencies": {"tsc-multi": "^1.1.0"}})
+        json.dumps(
+            {
+                "name": "mono",
+                "private": True,
+                "devDependencies": {"tsc-multi": "^1.1.0"},
+            }
+        )
     )
-    (ws3 / "pnpm-workspace.yaml").write_text("packages:\n  - 'packages/*'\n  - 'examples/*'\n")
+    (ws3 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'packages/*'\n  - 'examples/*'\n"
+    )
     (ws3 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (ws3 / "tsc-multi.json").write_text(
         json.dumps(
             {
                 "targets": [{"extname": ".mjs", "module": "esnext"}],
-                "projects": ["packages/core/tsconfig.json", "packages/agents/tsconfig.json"],
+                "projects": [
+                    "packages/core/tsconfig.json",
+                    "packages/agents/tsconfig.json",
+                ],
             }
         )
     )
     (ws3 / "packages/core/package.json").write_text(
-        json.dumps({"name": "@acme/core", "exports": {".": {"import": "./dist/index.mjs"}}})
+        json.dumps(
+            {"name": "@acme/core", "exports": {".": {"import": "./dist/index.mjs"}}}
+        )
     )
-    (ws3 / "packages/core/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws3 / "packages/core/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
     (ws3 / "packages/agents/package.json").write_text(
         json.dumps(
             {
@@ -16589,7 +19115,9 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
             }
         )
     )
-    (ws3 / "packages/agents/tsconfig.json").write_text(json.dumps({"compilerOptions": {"outDir": "./dist"}}))
+    (ws3 / "packages/agents/tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"outDir": "./dist"}})
+    )
     (ws3 / "examples/nextjs/package.json").write_text(
         json.dumps(
             {
@@ -16607,14 +19135,15 @@ def test_native_node_workspace_executes_generated_compile_steps_end_to_end(tmp_p
     bundle3 = author_bundle_v2(
         source=ws3, authoring=auth3, job=_job(connector="auto"), output=out3
     )
-    proc3 = next(p for p in bundle3.processes if p.name == bundle3.runtime.control_service)
+    proc3 = next(
+        p for p in bundle3.processes if p.name == bundle3.runtime.control_service
+    )
     sealed3 = out3 / proc3.working_directory
     _install_bin(sealed3, "tsc-multi", tsc_multi_stub)
     for step in proc3.build_commands[2:]:
         subprocess.run(step, cwd=sealed3, check=True, capture_output=True, text=True)
     assert (sealed3 / "packages/core/dist/index.mjs").is_file()
     assert (sealed3 / "packages/agents/dist/index.mjs").is_file()
-
 
 
 def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
@@ -16626,7 +19155,9 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
     for rel in ("apps/web/src", "packages/build/src"):
         (ws1 / rel).mkdir(parents=True)
     (ws1 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (ws1 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (ws1 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (ws1 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (ws1 / "packages/build/package.json").write_text(
         json.dumps(
@@ -16653,12 +19184,27 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
     auth1 = _authoring(tmp_path / "auth_r2_1")
     _write_node_workspace_contract(auth1)
     res1 = author_bundle_v2(
-        source=ws1, authoring=auth1, job=_job(connector="auto"), output=tmp_path / "b_r2_1"
+        source=ws1,
+        authoring=auth1,
+        job=_job(connector="auto"),
+        output=tmp_path / "b_r2_1",
     )
     agent1 = next(p for p in res1.processes if p.name == res1.runtime.control_service)
     assert agent1.build_commands[-2:] == [
-        [*ba._SOURCE_PROCESS_WRAPPER, "packages/build", *ba._NODE_WORKSPACE_BIN, "../..", "tsc"],
-        ["python3", "-I", "-c", _NODE_WORKSPACE_DIST_PROBE, "packages/build/dist/index.js"],
+        [
+            *ba._SOURCE_PROCESS_WRAPPER,
+            "packages/build",
+            *ba._NODE_WORKSPACE_BIN,
+            "../..",
+            "tsc",
+        ],
+        [
+            "python3",
+            "-I",
+            "-c",
+            _NODE_WORKSPACE_DIST_PROBE,
+            "packages/build/dist/index.js",
+        ],
     ]
 
     # 2. Export conditions probe only Node runtime conditions (ignore browser/deno/types).
@@ -16666,7 +19212,9 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
     for rel in ("apps/web/src", "packages/core/src"):
         (ws2 / rel).mkdir(parents=True)
     (ws2 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (ws2 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (ws2 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (ws2 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (ws2 / "packages/core/package.json").write_text(
         json.dumps(
@@ -16677,7 +19225,10 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
                         "browser": "./dist/browser.js",
                         "deno": "./dist/deno.js",
                         "types": "./dist/index.d.ts",
-                        "node": {"import": "./dist/index.mjs", "require": "./dist/index.cjs"},
+                        "node": {
+                            "import": "./dist/index.mjs",
+                            "require": "./dist/index.cjs",
+                        },
                     }
                 },
                 "scripts": {"build": "tsc"},
@@ -16700,7 +19251,10 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
     auth2 = _authoring(tmp_path / "auth_r2_2")
     _write_node_workspace_contract(auth2)
     res2 = author_bundle_v2(
-        source=ws2, authoring=auth2, job=_job(connector="auto"), output=tmp_path / "b_r2_2"
+        source=ws2,
+        authoring=auth2,
+        job=_job(connector="auto"),
+        output=tmp_path / "b_r2_2",
     )
     agent2 = next(p for p in res2.processes if p.name == res2.runtime.control_service)
     assert agent2.build_commands[-1] == [
@@ -16714,10 +19268,17 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
 
     # 3. Unrelated malformed or symlinked workspace package manifests must not break planning.
     ws3 = tmp_path / "ws_unrelated_broken"
-    for rel in ("apps/web/src", "apps/nodeps/src", "packages/bad_json", "packages/bad_link"):
+    for rel in (
+        "apps/web/src",
+        "apps/nodeps/src",
+        "packages/bad_json",
+        "packages/bad_link",
+    ):
         (ws3 / rel).mkdir(parents=True)
     (ws3 / "package.json").write_text(json.dumps({"name": "mono", "private": True}))
-    (ws3 / "pnpm-workspace.yaml").write_text("packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    (ws3 / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/*'\n"
+    )
     (ws3 / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
     (ws3 / "packages/bad_json/package.json").write_text("{not valid json")
     outside_pkg = tmp_path / "outside_pkg.json"
@@ -16750,7 +19311,9 @@ def test_native_node_workspace_round2_regressions(tmp_path: Path) -> None:
             job=_job(connector="auto"),
             output=tmp_path / f"b_r2_3_{Path(app_name).name}",
         )
-        agent3 = next(p for p in res3.processes if p.name == res3.runtime.control_service)
+        agent3 = next(
+            p for p in res3.processes if p.name == res3.runtime.control_service
+        )
         assert agent3.build_commands == [
             ["python3", "-I", "-c", ba._NODE_TOOLCHAIN_PROBE],
             list(ba._PNPM_INSTALL),
@@ -16953,7 +19516,9 @@ def test_langgraph_graph_adapter_retains_health_readiness_probe(tmp_path: Path) 
     """ALK's own LangGraph HTTP adapter serves GET /health and must retain path='/health'
     even though the graph contract leaves interface.health_path empty."""
     (tmp_path / "graph.py").write_text("graph = object()\n")
-    (tmp_path / "langgraph.json").write_text(json.dumps({"graphs": {"agent": "./graph.py:graph"}}))
+    (tmp_path / "langgraph.json").write_text(
+        json.dumps({"graphs": {"agent": "./graph.py:graph"}})
+    )
     (tmp_path / "requirements.txt").write_text("\n")
     plan = resolve_environment_plan(
         tmp_path,
@@ -17021,32 +19586,62 @@ def test_compose_http_agent_without_health_path_emits_tcp_readiness_probe(
             },
         },
     )
-    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    target_probe = next(
+        item for item in plan.readiness if item.capability == "target_http"
+    )
     assert target_probe.path is None
-    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    tools_probe = next(
+        item for item in plan.readiness if item.capability == "tools_api"
+    )
     assert tools_probe.path == "/health"
 
 
 def test_native_http_agent_without_health_path_keeps_tools_api_health_probe() -> None:
-    source = Path(__file__).resolve().parents[1] / "fixtures" / "harness_agents" / "returns_multi_agent"
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "harness_agents"
+        / "returns_multi_agent"
+    )
     runtime = {
-        "language": "python", "execution": "native", "command": ["python", "agent.py"],
-        "interface": {"kind": "http", "protocol": "openai_chat", "port": 8080,
-                      "path": "/v1/chat/completions", "health_path": ""},
+        "language": "python",
+        "execution": "native",
+        "command": ["python", "agent.py"],
+        "interface": {
+            "kind": "http",
+            "protocol": "openai_chat",
+            "port": 8080,
+            "path": "/v1/chat/completions",
+            "health_path": "",
+        },
     }
     entrypoints = [
-        {"tool": "get_order", "mode": "service", "service": "tools-api", "endpoint": "orders/get", "method": "POST"},
+        {
+            "tool": "get_order",
+            "mode": "service",
+            "service": "tools-api",
+            "endpoint": "orders/get",
+            "method": "POST",
+        },
     ]
 
     plan = resolve_environment_plan(
-        source, _job(connector="auto"), contract_modality="chat",
-        contract_interface_kind="http", contract_runtime=runtime, tool_entrypoints=entrypoints,
+        source,
+        _job(connector="auto"),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=runtime,
+        tool_entrypoints=entrypoints,
     )
 
     assert plan.packaging == "compose"
-    target_probe = next(item for item in plan.readiness if item.capability == "target_http")
+    target_probe = next(
+        item for item in plan.readiness if item.capability == "target_http"
+    )
     assert target_probe.path is None
-    tools_probe = next(item for item in plan.readiness if item.capability == "tools_api")
+    tools_probe = next(
+        item for item in plan.readiness if item.capability == "tools_api"
+    )
     assert tools_probe.path == "/health"
 
 
@@ -17120,7 +19715,8 @@ def test_author_bundle_v2_releases_default_model_provider_key_when_dspy_model_ov
         secret_aliases=("ANTHROPIC_API_KEY",),
     )
     with pytest.raises(
-        BundleAuthorError, match="target_runtime_configuration_missing: agent:OPENAI_API_KEY"
+        BundleAuthorError,
+        match="target_runtime_configuration_missing: agent:OPENAI_API_KEY",
     ) as exc_info:
         author_bundle_v2(
             source=source,
@@ -17218,10 +19814,7 @@ def test_compose_service_with_java_cmd_or_manifest_refuses_at_plan_time_despite_
             "scripts/seed.py": "print('seed')\n",
             "Dockerfile": 'FROM eclipse-temurin:21-jre\nCMD ["java", "-jar", "app.jar"]\n',
             "compose.yml": (
-                "services:\n"
-                "  agent:\n"
-                "    build: .\n"
-                "    ports: ['8080:8080']\n"
+                "services:\n  agent:\n    build: .\n    ports: ['8080:8080']\n"
             ),
         },
     )
@@ -17241,7 +19834,9 @@ def test_compose_service_with_java_cmd_or_manifest_refuses_at_plan_time_despite_
             }
         )
     )
-    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as exc_info:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_language_unsupported"
+    ) as exc_info:
         author_bundle_v2(
             source=source,
             authoring=authoring,
@@ -17265,15 +19860,10 @@ def test_compose_service_with_go_dockerfile_and_stray_python_script_refuses_at_p
             "go.mod": "module example.com/agent\n\ngo 1.22\n",
             "scripts/gen.py": "print('helper')\n",
             "Dockerfile": (
-                "FROM golang:1.22 AS builder\n"
-                "FROM alpine:3.20\n"
-                'CMD ["./server"]\n'
+                'FROM golang:1.22 AS builder\nFROM alpine:3.20\nCMD ["./server"]\n'
             ),
             "compose.yml": (
-                "services:\n"
-                "  agent:\n"
-                "    build: .\n"
-                "    ports: ['8080:8080']\n"
+                "services:\n  agent:\n    build: .\n    ports: ['8080:8080']\n"
             ),
         },
     )
@@ -17293,7 +19883,9 @@ def test_compose_service_with_go_dockerfile_and_stray_python_script_refuses_at_p
             }
         )
     )
-    with pytest.raises(BundleAuthorError, match="runtime_language_unsupported") as exc_info:
+    with pytest.raises(
+        BundleAuthorError, match="runtime_language_unsupported"
+    ) as exc_info:
         author_bundle_v2(
             source=source,
             authoring=authoring,
@@ -17427,15 +20019,17 @@ def test_declared_python_with_requirements_files_and_root_go_mod_is_not_refused(
         output=tmp_path / "bundle",
     )
     assert any(process.name == "agent" for process in manifest.processes)
-def test_resolve_environment_plan_uses_compose_build_dockerfile_and_default(tmp_path: Path):
+
+
+def test_resolve_environment_plan_uses_compose_build_dockerfile_and_default(
+    tmp_path: Path,
+):
     sub = tmp_path / "sub"
     sub.mkdir()
     (sub / "wrong.py").write_text("print('wrong')\n")
     (sub / "custom_agent.py").write_text("print('custom')\n")
     (sub / "requirements.txt").write_text("fastapi==0.115.0\n")
-    (sub / "Dockerfile").write_text(
-        'FROM python:3.12\nCMD ["python", "wrong.py"]\n'
-    )
+    (sub / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "wrong.py"]\n')
     (sub / "Dockerfile.agent").write_text(
         'FROM python:3.12\nCMD ["python", "custom_agent.py"]\n'
     )
@@ -17500,7 +20094,7 @@ def test_resolve_environment_plan_rejects_escaping_or_missing_compose_dockerfile
         "      context: ./sub\n"
         "      dockerfile: Dockerfile.missing\n"
     )
-    with pytest.raises(BundleAuthorError, match="dockerfile_not_found"):
+    with pytest.raises(BundleAuthorError, match="build_dockerfile_missing"):
         resolve_environment_plan(
             tmp_path,
             _job(connector="auto"),
@@ -17518,13 +20112,41 @@ def test_dockerfile_readers_refuse_symlink(tmp_path: Path):
     service_dir.mkdir()
     (service_dir / "Dockerfile").symlink_to(outside)
 
-    assert (
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
         author._read_regular_dockerfile(service_dir / "Dockerfile", root=service_dir)
-        is None
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        author._parse_dockerfile_spec(service_dir)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        _docker_python(service_dir)
+
+    # In-repo symlink to a regular Dockerfile inside root is followed cleanly.
+    in_repo = tmp_path / "in_repo"
+    (in_repo / "docker").mkdir(parents=True)
+    (in_repo / "docker" / "Dockerfile.prod").write_text(
+        'FROM python:3.11-slim\nENV MODE=prod\nCMD ["python", "serve.py", "--port", "9000"]\n'
     )
-    assert author._parse_dockerfile_spec(service_dir).command is None
-    assert _docker_python(service_dir) == "python3.12"
-    with pytest.raises(BundleAuthorError, match="dockerfile_symlink_unsupported"):
-        author._resolve_service_dockerfile(
-            service_dir, "Dockerfile", source_root=tmp_path
-        )
+    (in_repo / "Dockerfile").symlink_to(Path("docker") / "Dockerfile.prod")
+    spec = author._parse_dockerfile_spec(in_repo)
+    assert spec.command is not None
+    assert spec.command[-4:] == ["python", "serve.py", "--port", "9000"]
+    assert spec.env == {"MODE": "prod"}
+    assert _docker_python(in_repo) == "python3.11"
+
+    # In-repo symlink to a non-Python Dockerfile still triggers language refusal.
+    go_repo = tmp_path / "go_repo"
+    (go_repo / "docker").mkdir(parents=True)
+    (go_repo / "docker" / "Dockerfile.go").write_text("FROM golang:1.22\n")
+    (go_repo / "Dockerfile").symlink_to(Path("docker") / "Dockerfile.go")
+    lang = author._unsupported_non_python_language(go_repo, None, excluded_names=set())
+    assert lang is not None and lang.lower() == "go"
+
+    # Oversized Dockerfile (> 1 MiB) fails closed with a typed BundleAuthorError.
+    huge_repo = tmp_path / "huge_repo"
+    huge_repo.mkdir()
+    (huge_repo / "Dockerfile").write_text(
+        "FROM python:3.11\n" + ("# padding\n" * 120_000)
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        author._read_regular_dockerfile(huge_repo / "Dockerfile", root=huge_repo)
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        author._parse_dockerfile_spec(huge_repo)

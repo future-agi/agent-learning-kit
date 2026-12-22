@@ -31,7 +31,8 @@ Requests asking for `agent.config.surface_access` of `"raw_cdp"` or `"raw_vnc"` 
   "task": {
     "instruction": "Approve invoice INV-42 in the billing portal.",
     "start_url": "https://portal.acme.test/invoices",
-    "surface": "browser"
+    "surface": "browser",
+    "reference_png_b64": "<optional base64 PNG target image, sent on step 0 only>"
   },
   "observation": {
     "screenshot_png_b64": "<base64-encoded PNG>",
@@ -69,6 +70,8 @@ Requests asking for `agent.config.surface_access` of `"raw_cdp"` or `"raw_vnc"` 
 ### Data & Screenshot Scope
 
 Screenshots leave the sandbox in `observation.screenshot_png_b64`. For simulated environments, screenshots contain only synthetic simulated-site data. For eval-only live-site runs (`browser_allowed_sites`), screenshots may contain data rendered from the allowlisted live site.
+
+When a task declares `surface_task.reference_image`, its base64-encoded PNG bytes are sent once in `task.reference_png_b64` on `step == 0` only (omitted on later steps). When a task sets `surface_task.observation: "screenshot"`, `observation.a11y_tree` is always sent as `[]`.
 
 ## Response Body
 

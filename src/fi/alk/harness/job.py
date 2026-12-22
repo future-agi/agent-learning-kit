@@ -32,6 +32,7 @@ from pydantic import (
 
 from fi.simulate.runtime.spec import RuntimeIsolation, RuntimeRequirements, SecretRef
 
+from ._cli_harness_plan import resolve_cli_harness_assignment
 from .public_material import PublicMaterialAdmission, PublicTestFixtureAdmission
 from .github import parse_github_location
 from .secrets import process_secret_environment_names
@@ -692,6 +693,41 @@ class RemoteBrowserMetadata(BaseModel):
     block_heavy_media: bool = True
 
 
+KNOWN_CLI_HARNESSES = frozenset({"opencode", "claude-code", "codex", "mini-swe-agent"})
+
+
+class CliHarnessPlan(BaseModel):
+    """Typed ``metadata.cli_harness`` plan for Path B multi-harness runs."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    assignments: dict[str, list[str]]
+    max_calls: int = Field(default=17, ge=1, le=100)
+    timeout_seconds: int = Field(default=600, ge=60, le=1800)
+    context_tokens: int = Field(default=131072, ge=8192, le=1048576)
+
+    @field_validator("assignments")
+    @classmethod
+    def _validate_assignments(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        if not value:
+            raise ValueError("cli_harness_assignments_empty")
+        for task_key, names in value.items():
+            if not str(task_key).strip():
+                raise ValueError("cli_harness_task_key_empty")
+            if not names:
+                raise ValueError(f"cli_harness_assignments_empty_for_task: {task_key}")
+            for name in names:
+                if name not in KNOWN_CLI_HARNESSES:
+                    raise ValueError(
+                        f"cli_harness_unknown: {name!r} (expected one of {sorted(KNOWN_CLI_HARNESSES)})"
+                    )
+        return value
+
+    def harness_for(self, task_key: str, trial_index: int = 1) -> str:
+        """Return the assigned CLI harness for ``(task_key, trial_index)`` (1-based)."""
+        return resolve_cli_harness_assignment(self.assignments, task_key, trial_index)
+
+
 class HarnessJobMetadata(BaseModel):
     """The entries of `HarnessJob.metadata` the SDK reads by name, typed.
 
@@ -727,6 +763,16 @@ class HarnessJobMetadata(BaseModel):
     # under the `policy_endpoint` purpose. Absent on every other run.
     policy_endpoint: PolicyEndpoint | None = None
     rl_attempt: int | None = Field(default=None, ge=1)
+    # RL path B multi-harness: per-(task, trial) CLI harness plan; requires policy_endpoint.
+    cli_harness: CliHarnessPlan | None = None
+
+    @model_validator(mode="after")
+    def _cli_harness_requires_policy_endpoint(self) -> HarnessJobMetadata:
+        if self.cli_harness is not None and self.policy_endpoint is None:
+            raise ValueError(
+                "cli_harness_requires_policy_endpoint: cli_harness cannot be used without policy_endpoint"
+            )
+        return self
 
 
 def actors_switch(
@@ -976,6 +1022,13 @@ class HarnessJob(BaseModel):
             or not all(isinstance(n, str) and n.strip() for n in direct_model_names)
         ):
             raise ValueError("direct_model_names_must_be_a_list_of_names")
+        if (
+            self.execution is ExecutionMode.LOCAL
+            and "runtime" not in self.model_fields_set
+        ):
+            from .local_certified_runtime import local_runtime_requirements
+
+            self.runtime = local_runtime_requirements()
         if (
             self.execution is ExecutionMode.LOCAL
             and self.source.kind is SourceKind.GITHUB

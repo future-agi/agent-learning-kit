@@ -251,7 +251,8 @@ def test_trl_environment_runs_an_episode_and_returns_its_reward() -> None:
 
 
 def test_trl_tools_have_a_schema_transformers_can_read() -> None:
-    from transformers.utils import get_json_schema
+    transformers_utils = pytest.importorskip("transformers.utils")
+    get_json_schema = transformers_utils.get_json_schema
 
     env = _trl_env(Service())
     schema = get_json_schema(type(env).refund)
@@ -527,7 +528,7 @@ def _verl_loop(verl, service: Service):
 
 def test_verl_loop_trains_only_on_sampled_tokens_and_registers(verl) -> None:
     out = _verl_loop(verl, Service(reward=1.0))
-    assert set(verl.registered) == {"futureagi", "fi_grpo"}
+    assert set(verl.registered) == {"futureagi", "futureagi_path_b", "fi_grpo"}
     assert out.prompt_ids == [1, 2, 3]
     assert out.response_ids == [11, 12, 7, 7, 13]
     assert out.response_mask == [1, 1, 0, 0, 1]
@@ -879,10 +880,14 @@ def test_verl_worker_registration_config_and_fail_fast_non_fi_grpo(verl) -> None
         {
             "name": "futureagi",
             "_target_": "fi.alk.trainer_adapters.verl.FutureAgiAgentLoop",
-        }
+        },
+        {
+            "name": "futureagi_path_b",
+            "_target_": "fi.alk.trainer_adapters.verl.FutureAgiPathBAgentLoop",
+        },
     ]
     verl.register_verl()
-    assert set(verl.registered) == {"futureagi", "fi_grpo"}
+    assert set(verl.registered) == {"futureagi", "futureagi_path_b", "fi_grpo"}
 
     for bad_cfg in (
         None,
