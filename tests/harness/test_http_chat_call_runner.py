@@ -662,3 +662,110 @@ def test_http_chat_call_runner_sanitizes_secrets_on_http_error(
         )
     assert caught.value.code == "call_failed"
     assert secret not in str(caught.value)
+
+
+def _endpoint_runner(tmp_path: Path, config: dict[str, Any]) -> HttpChatCallRunner:
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "scenarios" / "one").mkdir(parents=True)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps({"agent": "chat", "one_liner": "Chat agent", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    (bundle_dir / "scenarios" / "one" / "scenario.json").write_text(
+        json.dumps(
+            {"scenario_key": "one", "scenario_id": "s-1", "instruction": "Hi", "expected_outcome": "Done"}
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-one",
+            "run_id": "run-one",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": "chat_endpoint", "config": config},
+        }
+    )
+    context = CallRunnerContext(
+        job=job,
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values={},
+        attempt_number=1,
+    )
+    return HttpChatCallRunner(_MemoryAdapter(), context)
+
+
+def _run_endpoint(runner: HttpChatCallRunner) -> None:
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-one",
+        world_index=0,
+        bundle_digest="sha256:" + "c" * 64,
+        state=RuntimeState.READY,
+    )
+    asyncio.run(
+        runner.run(
+            SimpleNamespace(scenario_key="one", source_scenario_key="one", scenario_id="s-1"),
+            runtime,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "code"),
+    [
+        ({"url": "https://agent.example.com/ws", "transport": "websocket"}, "websocket_url_invalid"),
+        ({"url": "wss://agent.example.com/ws"}, "http_chat_url_invalid"),
+        ({"transport": "process", "command": ["python", "agent.py"]}, "process_transport_requires_uploaded_code"),
+    ],
+)
+def test_http_chat_call_runner_checks_the_url_against_the_transport(
+    tmp_path: Path, config: dict[str, Any], code: str
+) -> None:
+    with pytest.raises(CallAborted, match=code):
+        _run_endpoint(_endpoint_runner(tmp_path, config))
+
+
+@pytest.mark.parametrize(
+    ("trace", "cause"),
+    [
+        ({"status_code": 0, "timeout_error": True, "error": "no reply"}, "chat_target_timeout"),
+        ({"status_code": 0, "network_error": True, "error": "refused"}, "chat_target_refused"),
+    ],
+)
+def test_http_chat_call_runner_reports_a_timeout_as_a_connection_problem(
+    tmp_path: Path, monkeypatch, trace: dict[str, Any], cause: str
+) -> None:
+    import fi.alk.harness.http_chat_call_runner as runner_mod
+
+    async def _stalled(*_args, **_kwargs):
+        raise runner_mod.HTTPCallFailure(trace)
+
+    monkeypatch.setattr(runner_mod, "tool_world", lambda *_args: _FakeWorld())
+    monkeypatch.setattr(runner_mod, "_drive_conversation", _stalled)
+    runner = _endpoint_runner(
+        tmp_path,
+        {"url": "ws://agent.example.com/chat", "transport": "websocket", "request_template": {"t": "x"}},
+    )
+    with pytest.raises(CallAborted) as caught:
+        _run_endpoint(runner)
+    assert caught.value.code == "call_failed"
+    assert caught.value.cause is not None and caught.value.cause.value == cause
+
+
+def test_http_chat_call_runner_reports_an_agent_error_as_the_agents(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import fi.alk.harness.http_chat_call_runner as runner_mod
+
+    async def _failed(*_args, **_kwargs):
+        raise runner_mod.HTTPCallFailure({"status_code": 500, "error": "boom"})
+
+    monkeypatch.setattr(runner_mod, "tool_world", lambda *_args: _FakeWorld())
+    monkeypatch.setattr(runner_mod, "_drive_conversation", _failed)
+    with pytest.raises(CallAborted) as caught:
+        _run_endpoint(_endpoint_runner(tmp_path, {"url": "https://agent.example.com/chat"}))
+    assert caught.value.code == "target_agent_failed"
+    assert caught.value.cause is None

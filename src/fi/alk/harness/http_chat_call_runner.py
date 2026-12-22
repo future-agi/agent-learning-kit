@@ -41,7 +41,9 @@ from .chat_call_runner import (
     agent_chat_timeout_seconds,
     tool_world,
 )
+from .chat_transport import create_endpoint_wrapper, endpoint_url_error
 from .contract import AgentContract
+from .job import FailureCause
 from .hosted_scheduler import CallAborted, CallCancelled, CallOutcome, Scenario, World
 from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import EnvironmentRuntime
@@ -75,6 +77,17 @@ def _extract_headers(config: Mapping[str, Any]) -> dict[str, str]:
         for key, value in raw.items()
         if isinstance(key, str) and value is not None
     }
+
+
+def connection_problem(trace: Mapping[str, Any]) -> FailureCause | None:
+    """The closed cause of a turn that failed to connect or timed out, from the transport's flags."""
+    if not trace or trace.get("failure_stage") == "tool_events":
+        return None
+    if trace.get("timeout_error") is True:
+        return FailureCause.CHAT_TARGET_TIMEOUT
+    if trace.get("network_error") is True and not trace.get("status_code"):
+        return FailureCause.CHAT_TARGET_REFUSED
+    return None
 
 
 def _sanitized_secrets(
@@ -147,8 +160,20 @@ class HttpChatCallRunner:
                 "chat_contract_unavailable: bundle/contract.json is absent"
             )
         config = dict(self._context.job.agent.config or {})
-        url = str(config.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")):
+        try:
+            problem = endpoint_url_error(config)
+        except ValueError as exc:
+            raise CallAborted(f"chat_transport_unsupported: {exc}") from exc
+        if problem == "websocket_url_invalid":
+            raise CallAborted(
+                "websocket_url_invalid: agent.config.url must be a ws:// or wss:// URL"
+            )
+        if problem == "process_transport_requires_uploaded_code":
+            raise CallAborted(
+                "process_transport_requires_uploaded_code: a process agent runs only from "
+                "its uploaded code in the sandbox"
+            )
+        if problem:
             raise CallAborted(
                 "http_chat_url_invalid: agent.config.url must be an http:// or https:// URL"
             )
@@ -160,7 +185,6 @@ class HttpChatCallRunner:
             headers = {
                 k: v for k, v in headers.items() if k.lower() != "authorization"
             }
-        model = str(config.get("model") or "").strip() or None
         system_prompt = (
             str(
                 config.get("target_system_prompt")
@@ -169,7 +193,6 @@ class HttpChatCallRunner:
             ).strip()
             or None
         )
-        protocol = str(config.get("protocol") or "openai_chat").strip() or "openai_chat"
         include_tools = bool(
             config.get("include_tools", bool(self._contract.tools))
         )
@@ -197,10 +220,9 @@ class HttpChatCallRunner:
             else:
                 _clear_tool_trace_calls(pg_endpoint.address)
 
-        wrapper = HTTPAgentWrapper(
-            endpoint=url,
-            protocol=protocol,
-            model=model,
+        wrapper = create_endpoint_wrapper(
+            config,
+            http_wrapper_type=HTTPAgentWrapper,
             api_key=api_key,
             headers=headers,
             timeout=timeout,
@@ -254,23 +276,29 @@ class HttpChatCallRunner:
             failure = exc
             raise
         except asyncio.CancelledError as exc:
+            if hasattr(wrapper, "cancel"):
+                # Stop the agent's process or close its socket now, and record it.
+                await _within_stop_bound(self._context.stop_requested, wrapper.cancel())
             if not self._context.stop_requested():
                 raise
             failure, transcript = _stopped_call(exc)
         except Exception as exc:  # noqa: BLE001 - wrap transport errors in sanitized CallAborted
-            status = (
-                exc.trace.get("status_code")
-                if isinstance(exc, HTTPCallFailure)
-                else None
-            )
+            trace = exc.trace if isinstance(exc, HTTPCallFailure) else {}
+            status = trace.get("status_code") if trace else None
             detail = sanitize_diagnostic(str(exc), secrets)
+            # A reply that never completed, or a connection that never opened, is a
+            # connection problem, not the agent failing the scenario.
+            cause = connection_problem(trace)
             wrapped = CallAborted(
                 f"http_chat_target_failed: {type(exc).__name__}: {detail}",
                 code=(
                     "call_failed"
-                    if isinstance(status, int) and status in {408, 429, 502, 503, 504}
+                    if cause is not None
+                    or isinstance(status, int)
+                    and status in {408, 429, 502, 503, 504}
                     else "target_agent_failed"
                 ),
+                cause=cause,
             )
             partial = getattr(exc, "partial_transcript", None)
             if partial is not None:

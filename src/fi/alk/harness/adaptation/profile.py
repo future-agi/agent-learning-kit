@@ -74,16 +74,29 @@ def provider_of(connector: str) -> ProviderType | None:
 
 
 def http_chat_profile(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Build a sanitized, secret-free profile from an HTTP / OpenAI-compatible chat connection."""
+    """Build a sanitized, secret-free profile from a connected chat endpoint.
+
+    A plain HTTP endpoint's profile is unchanged, so its digest is too. Any other transport is
+    named in the profile; a WebSocket endpoint takes a ws:// or wss:// URL.
+    """
     url = str(config.get("url") or config.get("source_target_id") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("http chat agent requires an http:// or https:// url")
+    transport = str(config.get("transport") or "http").strip().lower() or "http"
+    if transport == "websocket":
+        if not url.startswith(("ws://", "wss://")):
+            raise ValueError("websocket chat agent requires a ws:// or wss:// url")
+    elif transport in {"http", "sse"}:
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("http chat agent requires an http:// or https:// url")
+    else:
+        raise ValueError(f"chat agent transport {transport!r} is not a connected endpoint")
     profile: dict[str, Any] = {
         "provider": HTTP_CHAT_PROVIDER,
         "source_target_id": url,
         "url": url,
         "tools": [],
     }
+    if transport != "http":
+        profile["transport"] = transport
     model = str(config.get("model") or "").strip()
     if model:
         profile["model"] = model

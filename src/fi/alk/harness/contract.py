@@ -926,12 +926,15 @@ class RuntimeInterface(BaseModel):
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
         "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
-        "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
+        "exactly one graph with runtime.command left empty. Use command for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
-        "Use mcp for an MCP stdio server command invoked via JSON-RPC tools/call. Interactive "
-        "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
+        "Use command with mode='persistent' for a long-running process that reads one JSON "
+        "line per turn on stdin and writes its reply on stdout (ended by end_marker, by "
+        "frames, or as one line). Use mcp for an MCP stdio server command invoked via "
+        "JSON-RPC tools/call. Startup commands, ACP, and WebSocket are not supported "
+        "generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
@@ -1022,6 +1025,30 @@ class RuntimeInterface(BaseModel):
         description="For kind='command' only: how each turn's input is passed to the command "
         "(stdin_json default, stdin_text, argv with {{new_message_content}}, or temp_file with {{input_file}}).",
     )
+    mode: Literal["", "persistent"] = Field(
+        default="",
+        description="For kind='command' only: 'persistent' starts the command once per "
+        "conversation and writes each turn to its stdin as one JSON line, instead of "
+        "starting it again for every turn. Omit for one run per turn.",
+    )
+    end_marker: str = Field(
+        default="",
+        max_length=128,
+        description="For mode='persistent' only: a stdout line exactly equal to this marker "
+        "ends the reply. Without it (and without frames) the first stdout line is the reply.",
+    )
+    frames: HTTPStreamSpec | None = Field(
+        default=None,
+        description="For a persistent command's stdout JSON lines or a json_template "
+        "WebSocket's messages: completion, optional failure and text rules like sse. Paths "
+        "select from {data} where data is one decoded line or message.",
+    )
+    session_path: str = Field(
+        default="",
+        max_length=512,
+        description="For a json_template WebSocket only: path into {data} of a message that "
+        "carries the agent's session or conversation id; it is sent back as {{session_id}}.",
+    )
 
     @field_validator("headers_template")
     @classmethod
@@ -1094,6 +1121,26 @@ class RuntimeInterface(BaseModel):
     def _complete(self) -> "RuntimeInterface":
         if self.command_input is not None and self.kind != "command":
             raise ValueError("runtime_command_input_requires_command_interface")
+        if self.mode and self.kind != "command":
+            raise ValueError("runtime_persistent_mode_requires_command_interface")
+        if self.mode == "persistent" and self.command_input is not None and (
+            self.command_input.mode is not CommandInputMode.STDIN_JSON
+        ):
+            raise ValueError("runtime_persistent_mode_requires_stdin_json")
+        if self.end_marker and (
+            self.mode != "persistent"
+            or "\n" in self.end_marker
+            or "\r" in self.end_marker
+            or self.end_marker != self.end_marker.strip()
+        ):
+            raise ValueError("runtime_end_marker_requires_persistent_single_line")
+        custom_websocket = self.kind == "websocket" and self.protocol == "json_template"
+        if self.frames is not None and not (
+            custom_websocket or self.mode == "persistent"
+        ):
+            raise ValueError("runtime_frames_require_websocket_or_persistent_command")
+        if self.session_path and not custom_websocket:
+            raise ValueError("runtime_session_path_requires_websocket_json_template")
         if self.local_auth:
             if len(self.setup_secrets) >= 16:
                 raise ValueError("runtime_local_auth_setup_secret_limit")
@@ -1225,8 +1272,12 @@ class RuntimeInterface(BaseModel):
                         "runtime_http_request_variable_unused: "
                         + ", ".join(sorted(unused))
                     )
-        if self.kind == "websocket" and self.protocol != "fi.alk":
-            raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
+        if self.kind == "websocket" and self.protocol not in {"fi.alk", "json_template"}:
+            raise ValueError(
+                "runtime_websocket_protocol_unsupported: expected fi.alk or json_template"
+            )
+        if custom_websocket and self.request_template is None:
+            raise ValueError("runtime_json_template_requires_request_template")
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
         if self.entrypoint:
@@ -1257,11 +1308,20 @@ class RuntimeInterface(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_empty_optional_fields(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
-        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name", "request_variables"):
+        for field_name in (
+            "entrypoint",
+            "mcp_tool",
+            "mcp_arg_name",
+            "request_variables",
+            "mode",
+            "end_marker",
+            "session_path",
+        ):
             if not data.get(field_name):
                 data.pop(field_name, None)
-        if data.get("command_input") is None:
-            data.pop("command_input", None)
+        for field_name in ("command_input", "frames"):
+            if data.get(field_name) is None:
+                data.pop(field_name, None)
         if data.get("content_type") is None:
             data.pop("content_type", None)
         return data

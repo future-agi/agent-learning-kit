@@ -6,19 +6,28 @@ under test.  Each turn is supplied via ``ALK_SUBPROCESS_INPUT`` (JSON stdin by d
 stdin, a literal argv slot, or a private per-turn temp file path) alongside explicit environment
 variables, and its stdout is returned as the assistant response.
 
+With ``ALK_SUBPROCESS_MODE=persistent`` the command is started once per conversation (the
+request's ``thread_id``) instead of once per turn. Each turn is written to its stdin as one JSON
+line, and stdout is read line by line until ``ALK_SUBPROCESS_END_MARKER``, until the completion
+rule in ``ALK_SUBPROCESS_FRAMES``, or, with neither, for one line. A turn that does not complete in
+time stops that conversation's process tree so a late reply never reaches the next turn.
+
 Repositories can opt into the richer callback or HTTP contracts without using this adapter.
 """
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
+import queue
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -125,10 +134,41 @@ def _input_spec(command: list[str]) -> dict[str, Any]:
     return normalized
 
 
+def _persistent_spec() -> dict[str, Any] | None:
+    mode = os.environ.get("ALK_SUBPROCESS_MODE", "").strip().lower()
+    if not mode:
+        return None
+    if mode != "persistent":
+        raise RuntimeError(f"ALK_SUBPROCESS_MODE has unsupported value: {mode!r}")
+    if INPUT_SPEC["mode"] is not InputMode.STDIN_JSON:
+        raise RuntimeError("ALK_SUBPROCESS_MODE=persistent requires stdin_json input")
+    end_marker = os.environ.get("ALK_SUBPROCESS_END_MARKER", "")
+    if "\n" in end_marker or "\r" in end_marker:
+        raise RuntimeError("ALK_SUBPROCESS_END_MARKER must be one line")
+    raw_frames = os.environ.get("ALK_SUBPROCESS_FRAMES", "").strip()
+    frames = json.loads(raw_frames) if raw_frames else None
+    if frames is not None and (
+        not isinstance(frames, dict)
+        or not isinstance(frames.get("completion"), dict)
+        or not isinstance(frames.get("text"), list)
+    ):
+        raise RuntimeError("ALK_SUBPROCESS_FRAMES must declare completion and text rules")
+    try:
+        max_sessions = int(os.environ.get("ALK_SUBPROCESS_MAX_SESSIONS", "16"))
+    except ValueError:
+        max_sessions = 16
+    return {
+        "end_marker": end_marker.strip() or None,
+        "frames": frames,
+        "max_sessions": max(1, max_sessions),
+    }
+
+
 COMMAND = _command()
 EXECUTABLE = COMMAND[0]
 COMMAND_ARGS = COMMAND[1:]
 INPUT_SPEC = _input_spec(COMMAND)
+PERSISTENT = _persistent_spec()
 
 
 def _response_text(stdout: str, stderr: str) -> str:
@@ -329,6 +369,225 @@ def _invoke(
     return {"content": _response_text(stdout, stderr)}
 
 
+# --- persistent mode: one process per conversation -------------------------------------------
+
+_MISSING = object()
+_EOF = object()
+_REPLY_KEYS = ("content", "message", "text", "reply", "output", "response")
+
+
+def _select(value: Any, path: str) -> Any:
+    current = value
+    for segment in [part for part in path.removeprefix("$").strip(".").split(".") if part]:
+        if isinstance(current, dict) and segment in current:
+            current = current[segment]
+        elif isinstance(current, list):
+            try:
+                current = current[int(segment)]
+            except (ValueError, IndexError):
+                return _MISSING
+        else:
+            return _MISSING
+    return current
+
+
+def _matches(envelope: dict[str, Any], rule: Any) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    actual = _select(envelope, str(rule.get("path") or ""))
+    return actual is not _MISSING and any(
+        type(actual) is type(expected) and actual == expected
+        for expected in rule.get("values") or []
+    )
+
+
+def _line_value(line: str) -> Any:
+    stripped = line.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(stripped)
+        except ValueError:
+            return stripped
+    return stripped
+
+
+def _line_text(value: Any) -> str:
+    if isinstance(value, dict):
+        for key in _REPLY_KEYS:
+            if isinstance(value.get(key), str):
+                return value[key]
+        return json.dumps(value, ensure_ascii=False)
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+class _Session:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.lines: queue.Queue = queue.Queue()
+        self.stderr: collections.deque[str] = collections.deque(maxlen=50)
+        self.used = time.monotonic()
+        environment = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        bin_dir = os.path.dirname(sys.executable)
+        if bin_dir:
+            existing_path = environment.get("PATH", "")
+            environment["PATH"] = (
+                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+            )
+        argv, _ = _expand_command(COMMAND, "", environment)
+        self.process = subprocess.Popen(  # noqa: S603 - argv is sealed in the bundle manifest
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            start_new_session=True,
+        )
+        threading.Thread(target=self._pump_stdout, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
+
+    def _pump_stdout(self) -> None:
+        try:
+            for raw in iter(self.process.stdout.readline, b""):
+                self.lines.put(_ANSI.sub("", raw.decode("utf-8", errors="replace")).rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        self.lines.put(_EOF)
+
+    def _pump_stderr(self) -> None:
+        try:
+            for raw in iter(self.process.stderr.readline, b""):
+                self.stderr.append(raw.decode("utf-8", errors="replace").rstrip())
+        except (OSError, ValueError):
+            pass
+
+    @property
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def _exited(self, when: str) -> RuntimeError:
+        try:
+            code = self.process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            code = None
+        detail = _failure_output("\n".join(self.stderr), limit=2000)
+        status = f"exited {code}" if code is not None else "closed its output"
+        return RuntimeError(
+            f"persistent command {status} {when}" + (f": {detail}" if detail else "")
+        )
+
+    def exchange(self, encoded: str, timeout: float) -> str:
+        self.used = time.monotonic()
+        try:
+            self.process.stdin.write(encoded.encode("utf-8") + b"\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise self._exited("before it read the turn") from exc
+        deadline = time.monotonic() + timeout
+        frames = PERSISTENT["frames"]
+        end_marker = PERSISTENT["end_marker"]
+        texts: list[str] = []
+        streamed = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.close()
+                raise TimeoutError(
+                    f"persistent command did not finish its reply within {timeout:.0f}s"
+                )
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if line is _EOF:
+                raise self._exited("before its reply completed")
+            if end_marker is not None and line.strip() == end_marker:
+                return streamed if frames is not None else "\n".join(texts)
+            if not line.strip():
+                continue
+            value = _line_value(line)
+            if frames is None:
+                texts.append(_line_text(value))
+                if end_marker is None:
+                    return texts[0]
+                continue
+            envelope = {"event": "message", "data": value, "id": None}
+            if _matches(envelope, frames.get("failure")):
+                message = _select(envelope, "data.message")
+                raise RuntimeError(
+                    message if isinstance(message, str) and message else "agent declared failure"
+                )
+            for rule in frames.get("text") or []:
+                if not isinstance(rule, dict) or (
+                    rule.get("when") is not None and not _matches(envelope, rule["when"])
+                ):
+                    continue
+                piece = _select(envelope, str(rule.get("path") or ""))
+                if isinstance(piece, str):
+                    streamed = streamed + piece if rule.get("mode") == "delta" else piece
+                    break
+            if _matches(envelope, frames.get("completion")):
+                return streamed
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            _kill_process_group(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        _kill_process_group(self.process.pid, signal.SIGKILL)
+        try:
+            self.process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+_SESSIONS: dict[str, _Session] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _session(thread_id: str) -> _Session:
+    with _SESSIONS_LOCK:
+        current = _SESSIONS.get(thread_id)
+        if current is not None and current.alive:
+            return current
+        if current is not None:
+            _SESSIONS.pop(thread_id, None)
+        while len(_SESSIONS) >= PERSISTENT["max_sessions"]:
+            oldest = min(_SESSIONS, key=lambda key: _SESSIONS[key].used)
+            _SESSIONS.pop(oldest).close()
+        created = _Session()
+        _SESSIONS[thread_id] = created
+        return created
+
+
+def close_session(thread_id: str) -> bool:
+    with _SESSIONS_LOCK:
+        current = _SESSIONS.pop(thread_id, None)
+    if current is None:
+        return False
+    current.close()
+    return True
+
+
+def _invoke_persistent(payload: dict[str, Any], *, timeout: float | None) -> dict[str, Any]:
+    thread_id = str(payload.get("thread_id") or payload.get("execution_id") or "default")
+    effective_timeout = (
+        timeout
+        if timeout is not None and math.isfinite(timeout) and timeout > 0
+        else _subprocess_timeout_seconds()
+    )
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    session = _session(thread_id)
+    with session.lock:
+        try:
+            return {"content": session.exchange(encoded, effective_timeout)}
+        except Exception:
+            if not session.alive:
+                close_session(thread_id)
+            raise
+
+
 class Handler(BaseHTTPRequestHandler):
     def _respond(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
@@ -345,6 +604,15 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path.rstrip("/") == "/close" and PERSISTENT is not None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                thread_id = str((body or {}).get("thread_id") or "")
+            except (ValueError, AttributeError):
+                thread_id = ""
+            self._respond(200, {"closed": bool(thread_id) and close_session(thread_id)})
+            return
         if self.path.rstrip("/") != "/invoke":
             self._respond(404, {"error": "not_found"})
             return
@@ -357,7 +625,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
             turn_timeout = _resolve_turn_timeout(self.headers.get(TURN_TIMEOUT_HEADER))
-            self._respond(200, _invoke(payload, timeout=turn_timeout))
+            invoke = _invoke if PERSISTENT is None else _invoke_persistent
+            self._respond(200, invoke(payload, timeout=turn_timeout))
             status = 200
         except Exception as exc:  # noqa: BLE001 - target failures cross the HTTP seam
             error_type = type(exc).__name__
