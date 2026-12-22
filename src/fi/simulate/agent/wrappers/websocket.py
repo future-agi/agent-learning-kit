@@ -247,7 +247,9 @@ class WebSocketAgentWrapper(AgentWrapper):
         sock = socket.create_connection((host, port), timeout=self.timeout)
         try:
             if parsed.scheme == "wss":
-                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+                context = ssl.create_default_context()
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                sock = context.wrap_socket(sock, server_hostname=host)
             reader = sock.makefile("rb")
             status = self._handshake(
                 sock,
