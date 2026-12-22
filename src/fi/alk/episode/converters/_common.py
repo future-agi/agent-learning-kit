@@ -68,15 +68,29 @@ def finite_int_ms(value: object) -> int | None:
     return int(round(value))
 
 
-def offset_wall_time(started_at: datetime | None, offset_sec: object) -> datetime | None:
-    if started_at is None or isinstance(offset_sec, bool) or not isinstance(offset_sec, (int, float)):
-        return None
-    if isinstance(offset_sec, float) and not math.isfinite(offset_sec):
-        return None
-    if offset_sec < 0:
+MAX_DURATION_MS = 86_400_000 * 365
+
+
+def finite_nonneg_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        return started_at + timedelta(seconds=float(offset_sec))
+        converted = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(converted) or converted < 0:
+        return None
+    return converted
+
+
+def offset_wall_time(started_at: datetime | None, offset_sec: object) -> datetime | None:
+    if started_at is None:
+        return None
+    seconds = finite_nonneg_float(offset_sec)
+    if seconds is None:
+        return None
+    try:
+        return started_at + timedelta(seconds=seconds)
     except (OverflowError, ValueError):
         return None
 

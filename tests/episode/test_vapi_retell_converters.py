@@ -339,3 +339,73 @@ def test_non_finite_values_in_structured_data_are_sanitized():
     episode = convert_call("retell", rec, CONTEXT)
     assert check_conformance(episode, CONTEXT) == ()
     assert episode["analysis"]["structured"] == {"score": None, "ok": 1}
+
+
+def test_vapi_turn_duration_ratio_handles_large_span_discrepancy_and_edge_cases():
+    rec = _vapi_record()
+    rec["artifact"]["messages"] = [
+        {
+            "role": "user",
+            "message": "Real 2024 payload turn (seconds > 2x span)",
+            "time": 1720800610794.001,
+            "endTime": 1720800611294.001,
+            "duration": 3.7299995,
+        },
+        {
+            "role": "bot",
+            "message": "One second over 400ms span",
+            "time": 1720800612000,
+            "endTime": 1720800612400,
+            "duration": 1.0,
+        },
+        {
+            "role": "user",
+            "message": "Zero span cannot disambiguate unit",
+            "time": 1720800613000,
+            "endTime": 1720800613000,
+            "duration": 2.8,
+        },
+        {
+            "role": "bot",
+            "message": "Missing endTime does not guess unit",
+            "time": 1720800614000,
+            "duration": 2.8,
+        },
+        {
+            "role": "user",
+            "message": "Absurd float duration is ignored",
+            "time": 1720800615000,
+            "endTime": 1720800616000,
+            "duration": 1e300,
+        },
+        {
+            "role": "bot",
+            "message": "Huge int duration falls back to span without error",
+            "time": 1720800617000,
+            "endTime": 1720800618200,
+            "duration": 10**400,
+        },
+    ]
+    episode = convert_call("vapi", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
+    assert [u["payload"]["duration_ms"] for u in utterances] == [
+        3730,
+        1000,
+        None,
+        None,
+        None,
+        1200,
+    ]
+
+
+def test_retell_huge_int_word_timestamps_do_not_raise():
+    rec = _retell_record()
+    rec["transcript_with_tool_calls"][0]["words"] = [
+        {"word": "Hello", "start": 10**400, "end": 10**400 + 1}
+    ]
+    episode = convert_call("retell", rec, CONTEXT)
+    assert check_conformance(episode, CONTEXT) == ()
+    utterances = [ev for ev in episode["events"] if ev["type"] == "utterance"]
+    assert utterances[0]["wall_time"] is None
+    assert utterances[0]["payload"]["duration_ms"] is None

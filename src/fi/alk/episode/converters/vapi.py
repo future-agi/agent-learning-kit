@@ -22,9 +22,11 @@ from ..models import (
     parse_record_time,
 )
 from ._common import (
+    MAX_DURATION_MS,
     assemble_episode,
     clean_utf8_text,
     finite_int_ms,
+    finite_nonneg_float,
     non_empty_str,
     parse_bool_flag,
     parse_tool_arguments,
@@ -87,27 +89,22 @@ def _vapi_turn_duration_ms(entry: Mapping[str, Any], wall_time: datetime | None)
     span_ms: int | None = None
     if wall_time is not None and end_time is not None:
         diff_ms = (end_time - wall_time).total_seconds() * 1000.0
-        if math.isfinite(diff_ms) and diff_ms >= 0:
+        if math.isfinite(diff_ms) and 0 <= diff_ms <= MAX_DURATION_MS:
             span_ms = int(round(diff_ms))
 
-    raw_dur = entry.get("duration")
-    if (
-        not isinstance(raw_dur, bool)
-        and isinstance(raw_dur, (int, float))
-        and (not isinstance(raw_dur, float) or math.isfinite(raw_dur))
-        and raw_dur >= 0
-    ):
-        if raw_dur == 0:
+    dur_val = finite_nonneg_float(entry.get("duration"))
+    if dur_val is not None:
+        if dur_val == 0:
             return 0
-        if span_ms is not None:
-            as_sec_ms = float(raw_dur) * 1000.0
-            as_ms = float(raw_dur)
-            if abs(as_sec_ms - span_ms) < abs(as_ms - span_ms):
-                return int(round(as_sec_ms))
-            return int(round(as_ms))
-        if isinstance(raw_dur, float):
-            return int(round(raw_dur * 1000.0))
-        return int(raw_dur)
+        if span_ms is None or span_ms == 0:
+            return None
+        as_sec_ms = dur_val * 1000.0
+        as_ms = dur_val
+        prod = as_sec_ms * as_ms
+        chosen = as_sec_ms if (math.isfinite(prod) and prod < float(span_ms) ** 2) else as_ms
+        if math.isfinite(chosen) and chosen <= MAX_DURATION_MS:
+            return int(round(chosen))
+        return None
 
     return span_ms
 

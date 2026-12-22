@@ -22,9 +22,11 @@ from ..models import (
     parse_record_time,
 )
 from ._common import (
+    MAX_DURATION_MS,
     assemble_episode,
     clean_utf8_text,
     finite_int_ms,
+    finite_nonneg_float,
     non_empty_str,
     offset_wall_time,
     parse_bool_flag,
@@ -220,22 +222,12 @@ def _word_timing(
     for word in words:
         if not isinstance(word, Mapping):
             continue
-        st = word.get("start")
-        en = word.get("end")
-        if (
-            not isinstance(st, bool)
-            and isinstance(st, (int, float))
-            and math.isfinite(st)
-            and st >= 0
-        ):
-            starts.append(float(st))
-        if (
-            not isinstance(en, bool)
-            and isinstance(en, (int, float))
-            and math.isfinite(en)
-            and en >= 0
-        ):
-            ends.append(float(en))
+        st = finite_nonneg_float(word.get("start"))
+        en = finite_nonneg_float(word.get("end"))
+        if st is not None:
+            starts.append(st)
+        if en is not None:
+            ends.append(en)
     if not starts:
         return None, None
     first_start = starts[0]
@@ -243,11 +235,8 @@ def _word_timing(
     duration_ms = None
     if ends and ends[-1] >= first_start:
         span_ms = (ends[-1] - first_start) * 1000.0
-        if math.isfinite(span_ms):
-            try:
-                duration_ms = int(round(span_ms))
-            except (OverflowError, ValueError):
-                duration_ms = None
+        if math.isfinite(span_ms) and span_ms <= MAX_DURATION_MS:
+            duration_ms = int(round(span_ms))
     return wall_time, duration_ms
 
 
