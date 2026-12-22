@@ -1275,6 +1275,8 @@ class FailureCause(str, Enum):
     CHAT_TARGET_REFUSED = "chat_target_refused"
     CHAT_INGRESS_UNSUPPORTED = "chat_ingress_unsupported"
     VOICE_TRANSPORT_UNSUPPORTED = "voice_transport_unsupported"
+    VOICE_AGENT_NEVER_ANSWERED = "voice_agent_never_answered"
+    VOICE_AGENT_NEVER_SPOKE = "voice_agent_never_spoke"
     # A process the agent depends on, not the agent, was not ready in time. Its name stays out:
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"

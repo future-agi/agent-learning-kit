@@ -152,7 +152,7 @@ from .call_actor import (
 )
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
+from .job import ExecutionMode, FailureCause, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
 from .isolated_process import run_json_worker
 from . import user_files
 from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
@@ -293,6 +293,40 @@ _GRADEABLE_AFTER_TIMEOUT_TURNS = 4
 _SILENT_AGENT_FAILURE_CODES = frozenset(
     {"no_conversation", "conversation_silence_timeout"}
 )
+
+
+def _agent_turn_count(case: Any, *, turns: int) -> int:
+    """Count agent/assistant turns captured in ``case.result.messages``; fall back to
+    ``turns`` when no transcript messages are present."""
+    result = getattr(case, "result", None)
+    messages = getattr(result, "messages", None) if result is not None else None
+    if messages:
+        return sum(
+            1
+            for message in messages
+            if isinstance(message, Mapping)
+            and str(message.get("role") or "").strip().lower()
+            in {"assistant", "agent"}
+        )
+    return turns
+
+
+def _voice_failure_cause(
+    case: Any,
+    *,
+    turns: int,
+    marker: str | None,
+) -> FailureCause | None:
+    """Closed FailureCause when a started voice agent never answered or never spoke."""
+    code = case.failure.code if case.failure is not None else None
+    if marker == _VOICE_DISPATCH_UNACKNOWLEDGED or code == _VOICE_DISPATCH_UNACKNOWLEDGED:
+        return FailureCause.VOICE_AGENT_NEVER_ANSWERED
+    agent_turns = _agent_turn_count(case, turns=turns)
+    if code == "text_rehearsal_no_reply":
+        return FailureCause.VOICE_AGENT_NEVER_SPOKE if agent_turns == 0 else None
+    if agent_turns == 0 and code in _SILENT_AGENT_FAILURE_CODES:
+        return FailureCause.VOICE_AGENT_NEVER_SPOKE
+    return None
 _CONVERSATION_STALL_FAILURE_CODES = frozenset(
     {"conversation_silence_timeout", "conversation_stalled"}
 )
@@ -7789,10 +7823,17 @@ class CallRunnerImpl:
                     outcome="failed",
                     failure_domain=failure_domain_for_code(code),
                 )
+                stall_cause = (
+                    FailureCause.VOICE_AGENT_NEVER_SPOKE
+                    if code == "target_agent_stalled"
+                    and _agent_turn_count(case, turns=turns) == 0
+                    else None
+                )
                 raise CallAborted(
                     _with_egress_note(reason),
                     partial=base,
                     code=code,
+                    cause=stall_cause,
                     blocked_egress_notes=detection.note_hosts,
                 )
             if (
@@ -7831,6 +7872,7 @@ class CallRunnerImpl:
                     _with_egress_note(case.failure.message),
                     partial=None if refused else base,
                     code=case.failure.code,
+                    cause=_voice_failure_cause(case, turns=turns, marker=marker),
                     blocked_egress_notes=detection.note_hosts,
                 )
             await record_voice_usage(
@@ -7843,6 +7885,7 @@ class CallRunnerImpl:
                 ),
                 partial=base,
                 marker=marker,
+                cause=_voice_failure_cause(case, turns=turns, marker=marker),
                 blocked_egress_notes=detection.note_hosts,
             )
 
@@ -7894,6 +7937,9 @@ class CallRunnerImpl:
             calls=calls,
             evidence_collected=base.evidence_collected and not is_silent_agent,
             blocked_egress_notes=blocked_egress_notes,
+            failure_cause=(
+                FailureCause.VOICE_AGENT_NEVER_SPOKE if is_silent_agent else None
+            ),
         )
 
     def _collect_calls(

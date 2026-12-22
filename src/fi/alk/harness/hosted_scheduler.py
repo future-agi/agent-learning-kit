@@ -671,6 +671,8 @@ class CallOutcome:
     blocked_egress_notes: tuple[str, ...] = ()
     # (artifact_id_or_none, local_path) for uploaded/attempted media files safe to release after judging.
     uploaded_files: tuple[tuple[str | None, str], ...] = ()
+    # Closed FailureCause when a non-aborted outcome (e.g. a silent spoken call) maps to a failure receipt.
+    failure_cause: FailureCause | None = None
 
 
 class CallAborted(RuntimeError):
@@ -689,6 +691,7 @@ class CallAborted(RuntimeError):
         partial: CallOutcome | None = None,
         marker: str | None = None,
         code: str = "call_failed",
+        cause: FailureCause | None = None,
         blocked_hosts: tuple[str, ...] = (),
         blocked_egress_notes: tuple[str, ...] = (),
     ) -> None:
@@ -696,6 +699,7 @@ class CallAborted(RuntimeError):
         self.partial = partial
         self.marker = marker
         self.code = code
+        self.cause = cause
         self.blocked_hosts = tuple(blocked_hosts)
         self.blocked_egress_notes = tuple(blocked_egress_notes)
 
@@ -925,6 +929,11 @@ class ResultReceipt:
                     "stage": self.failure.stage,
                     "code": self.failure.code,
                     "message": self.failure.message,
+                    **(
+                        {"cause": self.failure.cause.value}
+                        if self.failure.cause is not None
+                        else {}
+                    ),
                 }
                 if self.failure is not None
                 else None
@@ -4266,11 +4275,14 @@ class HostedScheduler:
                 # Ack-exhaustion -> `voice_dispatch_unacknowledged` (infrastructure, retried once on a
                 # fresh world like `call_failed`); everything else stays the byte-unchanged
                 # `call_failed`.
+                failure = _failure(code, str(exc), details=details)
+                if exc.cause is not None:
+                    failure = replace(failure, cause=exc.cause)
                 return self._fault(
                     scenario,
                     world_index,
                     attempt,
-                    _failure(code, str(exc), details=details),
+                    failure,
                     sub_goals=_unjudged(scenario.sub_goals),
                     call=call,
                     retry=False if code in _NOT_RUN_AGAIN else None,
@@ -4379,6 +4391,7 @@ class HostedScheduler:
             )
         if not calls and (
             call_outcome.tool_capture_failed
+            or call_outcome.failure_cause is not None
             or (
                 not call_outcome.evidence_collected
                 and (self._require_tool_workflow or requires_tool_evidence)
@@ -4390,11 +4403,15 @@ class HostedScheduler:
             # harness itself wrote, or the agent's own where its tracer covers every declared
             # tool, was read in full (`evidence_collected`): then no call is a
             # result, and the scenario is graded. A scenario that needs no tool call still stops
-            # here when capture failed: a call nothing recorded can hold what its claim forbids.
+            # here when capture failed or a closed voice silence cause was classified.
             evidence_message = (
                 "tool capture failed for this scenario's call"
                 if call_outcome.tool_capture_failed
-                else "no tool calls were captured for this scenario's call"
+                else (
+                    "the voice agent never spoke during this scenario's call"
+                    if call_outcome.failure_cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+                    else "no tool calls were captured for this scenario's call"
+                )
             )
             evidence_details: dict[str, Any] | None = None
             if call_outcome.blocked_egress_notes:
@@ -4412,6 +4429,8 @@ class HostedScheduler:
                 evidence_message,
                 details=evidence_details,
             )
+            if call_outcome.failure_cause is not None:
+                failure = replace(failure, cause=call_outcome.failure_cause)
             return _Retry(
                 failure,
                 sub_goals=_unjudged(scenario.sub_goals),
