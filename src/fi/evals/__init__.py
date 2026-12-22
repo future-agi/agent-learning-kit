@@ -86,6 +86,58 @@ from .streaming import (  # noqa: E402, F401
     StreamingState,
 )
 
+
+# ---------------------------------------------------------------------------
+# Local Tier Code Evaluations
+# ---------------------------------------------------------------------------
+from .metrics.tiers import (  # noqa: E402, F401
+    BaseTierEval,
+    TIER_EVAL_CLASSES,
+    TrajectoryQualityEval,
+    CostEfficiencyEval,
+    ToolCallF1Eval,
+    TimeToFirstWordEval,
+    TurnLatencyDistributionEval,
+    InterruptionRateEval,
+    TalkListenRatioEval,
+    RepromptRateEval,
+    TaskAbandonmentRateEval,
+    ContainmentRateEval,
+    FirstContactResolutionEval,
+    MonologueDetectionEval,
+    PacketLossAudioQualityEval,
+    ConsistencyIndexEval,
+    TaskSuccessRateEval,
+    StepSuccessRateEval,
+    ElementSelectionAccuracyEval,
+    OperationTypeF1Eval,
+    GuiGroundingAccuracyEval,
+    VisualGroundingIouEval,
+    WeightedEfficiencyScoreEval,
+    TrajectoryLengthRatioEval,
+    DiffMinimalityEval,
+    RegressionIntroductionRateEval,
+    TestPassDeltaEval,
+    CodeReviewF1Eval,
+    SecurityScanFindingsEval,
+    MaintainabilityIndexDeltaEval,
+    CoverageDeltaEval,
+    ScenarioPassRateEval,
+    PersonaRobustnessEval,
+    EdgeCaseRecoveryRateEval,
+    TurnsToCompletionEval,
+    EscalationRateUnderStressEval,
+    CsvValidityEval,
+    ToolCallFailureRateEval,
+    LatencyBudgetComplianceEval,
+    RegressionDetectionEval,
+    ToolCallSchemaValidityEval,
+    DivergentRepetitionDosEval,
+    UnboundedConsumptionLimitEval,
+    PerplexityScoreEval,
+)
+from .metrics.tiers import __all__ as _tier_eval_names  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # __all__
 # ---------------------------------------------------------------------------
@@ -165,4 +217,5 @@ __all__ = sorted(
     + client_names
     + framework_names
     + streaming_names
+    + list(_tier_eval_names)
 )
