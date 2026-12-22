@@ -2909,8 +2909,8 @@ def test_pull_from_registry_aligns_trust_digest_for_release_publish_and_stripped
     rp_withheld = _build_release_pair_package_tree(
         tmp_path / "rp_withheld",
         name="@acme/withheld-desk",
-        withheld_globs=["secret_hint.txt"],
-        extra_files={"secret_hint.txt": "private hint"},
+        withheld_globs=["held_notes.txt"],
+        extra_files={"held_notes.txt": "private hint"},
     )
     reg_withheld = tmp_path / "reg_withheld"
     envkit_hub.push_package(
@@ -2923,7 +2923,7 @@ def test_pull_from_registry_aligns_trust_digest_for_release_publish_and_stripped
     withheld_res = envkit_hub.pull_package(
         "@acme/withheld-desk@1.0.0", pulled_withheld, registry_dir=reg_withheld
     )
-    assert not (pulled_withheld / "secret_hint.txt").exists()
+    assert not (pulled_withheld / "held_notes.txt").exists()
     withheld_record = envkit_hub.lookup_pulled_package(pulled_withheld)
     assert withheld_record is not None
     assert withheld_record.tree_digest.startswith("sha256:")
