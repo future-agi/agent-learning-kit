@@ -1,6 +1,7 @@
 """Native sub-agents: what tools they are actually given."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 import logging
