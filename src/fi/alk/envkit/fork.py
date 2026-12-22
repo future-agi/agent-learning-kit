@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -18,7 +19,6 @@ from typing import Any, Final
 from pydantic import ValidationError
 
 from fi.alk.environments import designed
-from fi.alk.extensions.contracts import Task
 from fi.alk.harness.backends.files import secret_text
 from fi.alk.harness.public_material import inspect_public_file
 from fi.alk.harness.releases import (
@@ -38,7 +38,6 @@ from fi.alk.harness.releases import (
     EnvironmentReleaseV1,
     Policy,
     ReleaseError,
-    _benchmark_release_digest,
     _check_extension,
     load_environment_release,
     load_policy,
@@ -72,7 +71,9 @@ from .certify import (
     CheckResult,
     CheckStatus,
     SampleSummary,
+    _collect_base_held_out_keys,
     _license_release_metadata,
+    _load_staged_base_package,
     _paths_overlap,
     _run_certification,
     _seal_python_wheel_environment,
@@ -86,8 +87,6 @@ from .files import (
     SKIPPED_FILE_SUFFIXES,
     STRIPPED_FILE_NAMES,
     FileSelectionError,
-    UnmatchedEntrypointError,
-    UnmatchedWithheldPatternError,
     _compile_glob,
     _declared_withheld_entrypoints,
     _is_always_withheld_path,
@@ -133,12 +132,9 @@ from .manifest import (
 )
 from .package import (
     LOCK_FILENAME,
-    PackageError,
     PackageLock,
     build_lock,
-    read_package,
     serialize_lock,
-    verify_lock,
 )
 from .refs import RefError, parse_ref, parse_semver, validate_name
 from .views import (
@@ -148,7 +144,6 @@ from .views import (
     _copy_dir_no_symlinks,
     _load_suite_policy_profile,
     _narrow_policy_profile,
-    _read_split_assignments,
     extract_train_only_suite,
 )
 
@@ -1348,70 +1343,15 @@ def _build_base_release_pair_env(
     )
 
 
-def _collect_base_held_out_keys(
-    *,
-    kind: PackageKind,
-    base_dir: Path,
-    base_manifest: EnvPackageManifest | None,
-    base_suite_dir: Path | None,
-    extra_held_out_ids: Sequence[str],
-    hosted: bool,
-    environ: Mapping[str, str] | None,
-) -> frozenset[str]:
-    held_out: set[str] = {
-        key.strip() for key in extra_held_out_ids if isinstance(key, str) and key.strip()
-    }
-    if base_suite_dir is not None and (base_suite_dir / SPLITS).is_file():
-        try:
-            _split_map, historical_held_out = _read_split_assignments(base_suite_dir)
-            held_out.update(historical_held_out)
-        except (PublicSuiteError, ReleaseError, OSError, json.JSONDecodeError):
-            pass
-
-    if (
-        kind is PackageKind.PYTHON_WHEEL
-        and base_suite_dir is None
-        and base_manifest is not None
-        and base_manifest.entrypoints is not None
-        and base_manifest.entrypoints.tasks is not None
-    ):
-        try:
-            with PackageHost.from_directory(
-                base_dir,
-                manifest=base_manifest,
-                hosted=hosted,
-                environ=environ,
-            ) as base_host:
-                with base_host.open_verifier() as base_verifier:
-                    base_splits = base_verifier.splits()
-                    for split_name in ("validation", "test"):
-                        for idx in range(base_splits.get(split_name, 0)):
-                            held_out.add(base_verifier.task(split_name, idx).id)
-        except IsolationError as exc:
-            raise ForkError(
-                f"isolation_unavailable: {exc}",
-                "set ALK_HANDLER_ISOLATION=process (or namespace on Linux) and try again.",
-                exit_code=EXIT_UNMEASURED,
-                code="isolation_unavailable",
-            ) from exc
-        except ChildTimeoutError as exc:
-            raise ForkError(
-                f"timed out inspecting base held-out tasks: {exc}",
-                "increase call timeout or inspect the base TaskSource.",
-                exit_code=EXIT_UNMEASURED,
-                code="task_load_timeout",
-            ) from exc
-        except (PackageHostError, PackageError, FileSelectionError, OSError):
-            # A pulled public base has no withheld tasks entrypoint to inspect.
-            pass
-    return frozenset(held_out)
-
-
 def _verify_sealed_base_digests(
+    base_path: Path,
     base_stage: Path,
     expected_digest: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    ledger_path: str | Path | None = None,
 ) -> tuple[str, dict[str, Any], bool, str]:
-    """Cryptographically verify a sealed base directory without top-level alk-env.toml."""
+    """Cryptographically verify a sealed base directory against a non-mutable pull ledger record."""
     try:
         verified_env = hub._verify_sealed_release_dir(
             base_stage / "environment",
@@ -1423,10 +1363,55 @@ def _verify_sealed_base_digests(
     except hub.HubError as exc:
         raise ForkError(
             f"base environment release verification failed: {exc.what}",
-            "pass an unmodified certified or pulled base directory.",
+            "pass an unmodified pulled base directory, locked package, or original archive.",
             exit_code=EXIT_BAD_INPUT,
             code="base_digest_mismatch",
         ) from exc
+
+    try:
+        ledger_record = hub.lookup_pulled_package(
+            base_path,
+            ledger_path=ledger_path,
+            environ=environ,
+        )
+    except hub.HubError as exc:
+        raise ForkError(
+            f"cannot read pull ledger to verify sealed base directory: {exc.what}",
+            "repair the pull ledger or pass a locked base package or original .tar.gz archive.",
+            exit_code=EXIT_BAD_INPUT,
+            code="base_digest_unverifiable",
+        ) from exc
+
+    if (
+        ledger_record is None
+        or ledger_record.mutable
+        or not ledger_record.environment_digest
+    ):
+        raise ForkError(
+            "sealed base directory has no trusted non-mutable pull ledger record; "
+            "refusing self-asserted release metadata.",
+            "pull the base with 'alk env pull', or pass a locked base directory or original .tar.gz archive.",
+            exit_code=EXIT_BAD_INPUT,
+            code="base_digest_unverifiable",
+        )
+
+    if not secrets.compare_digest(ledger_record.package_digest, expected_digest):
+        raise ForkError(
+            f"base pull ledger digest {ledger_record.package_digest} does not match "
+            f"manifest base.digest {expected_digest}.",
+            "pass the matching base release or update [base].digest.",
+            exit_code=EXIT_BAD_INPUT,
+            code="base_digest_mismatch",
+        )
+
+    if not secrets.compare_digest(verified_env.digest, ledger_record.environment_digest):
+        raise ForkError(
+            f"sealed base environment digest {verified_env.digest} does not match "
+            f"pull ledger environment digest {ledger_record.environment_digest}.",
+            "refusing modified or re-sealed base directory; re-pull the base cleanly.",
+            exit_code=EXIT_BAD_INPUT,
+            code="base_digest_mismatch",
+        )
 
     raw_env = verified_env.raw_manifest
     env_meta = raw_env.get("metadata") if isinstance(raw_env, Mapping) else {}
@@ -1434,8 +1419,19 @@ def _verify_sealed_base_digests(
         env_meta = {}
     is_wheel_release = raw_env.get("world_runtime") == ENV_PACKAGE_WORLD_RUNTIME
 
-    verified_suite_digests: list[str] = []
-    suite_pkg_digests: set[str] = set()
+    raw_env_pkg = env_meta.get("package_digest")
+    if raw_env_pkg is not None:
+        if not isinstance(raw_env_pkg, str) or not secrets.compare_digest(
+            raw_env_pkg, ledger_record.package_digest
+        ):
+            raise ForkError(
+                "base environment metadata.package_digest disagrees with pull ledger record.",
+                "re-pull the base release cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="base_digest_mismatch",
+            )
+
+    verified_suites: dict[str, hub._VerifiedRelease] = {}
     for suite_dirname in ("suite", "public_suite"):
         suite_manifest_path = base_stage / suite_dirname / SUITE_MANIFEST
         if not suite_manifest_path.exists() and not suite_manifest_path.is_symlink():
@@ -1451,91 +1447,106 @@ def _verify_sealed_base_digests(
         except hub.HubError as exc:
             raise ForkError(
                 f"base {suite_dirname} verification failed: {exc.what}",
-                "pass an unmodified certified or pulled base directory.",
+                "pass an unmodified pulled base directory.",
                 exit_code=EXIT_BAD_INPUT,
                 code="base_digest_mismatch",
             ) from exc
-        if verified_suite.environment_ref_digest != verified_env.digest:
+        if not secrets.compare_digest(verified_suite.environment_ref_digest, verified_env.digest):
             raise ForkError(
                 f"base {suite_dirname} environment digest does not match environment/release.json.",
                 "pass a consistent base release directory.",
                 exit_code=EXIT_BAD_INPUT,
                 code="base_digest_mismatch",
             )
-        verified_suite_digests.append(verified_suite.digest)
-        s_meta = verified_suite.raw_manifest.get("metadata")
-        if isinstance(s_meta, Mapping):
-            s_pkg = s_meta.get("package_digest")
-            if isinstance(s_pkg, str) and hub._is_valid_digest(s_pkg):
-                suite_pkg_digests.add(s_pkg)
+        suite_meta = verified_suite.raw_manifest.get("metadata")
+        if isinstance(suite_meta, Mapping) and suite_meta.get("package_digest") is not None:
+            suite_pkg_digest = suite_meta.get("package_digest")
+            if not isinstance(suite_pkg_digest, str) or not secrets.compare_digest(
+                suite_pkg_digest, ledger_record.package_digest
+            ):
+                raise ForkError(
+                    f"base {suite_dirname} metadata.package_digest disagrees with pull ledger record.",
+                    "re-pull the base release cleanly.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="base_digest_mismatch",
+                )
+        verified_suites[suite_dirname] = verified_suite
 
-    env_pkg_digest = (
-        str(env_meta["package_digest"])
-        if isinstance(env_meta.get("package_digest"), str)
-        and hub._is_valid_digest(env_meta["package_digest"])
-        else ""
-    )
-    if env_pkg_digest and suite_pkg_digests and suite_pkg_digests != {env_pkg_digest}:
+    if "suite" in verified_suites and "public_suite" in verified_suites:
+        if not ledger_record.suite_digest or not secrets.compare_digest(
+            verified_suites["suite"].digest, ledger_record.suite_digest
+        ):
+            raise ForkError(
+                "sealed base suite digest does not match pull ledger suite_digest.",
+                "refusing modified or re-sealed base suite; re-pull the base cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="base_digest_mismatch",
+            )
+        if ledger_record.public_suite_digest and not secrets.compare_digest(
+            verified_suites["public_suite"].digest, ledger_record.public_suite_digest
+        ):
+            raise ForkError(
+                "sealed base public_suite digest does not match pull ledger public_suite_digest.",
+                "refusing modified or re-sealed base public_suite; re-pull the base cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="base_digest_mismatch",
+            )
+    elif "suite" in verified_suites:
+        expected_suite_digests = tuple(
+            digest
+            for digest in (ledger_record.suite_digest, ledger_record.public_suite_digest)
+            if digest
+        )
+        if not expected_suite_digests or not any(
+            secrets.compare_digest(verified_suites["suite"].digest, candidate)
+            for candidate in expected_suite_digests
+        ):
+            raise ForkError(
+                "sealed base suite digest does not match pull ledger record.",
+                "refusing modified or re-sealed base suite; re-pull the base cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="base_digest_mismatch",
+            )
+    elif "public_suite" in verified_suites:
+        if not ledger_record.public_suite_digest or not secrets.compare_digest(
+            verified_suites["public_suite"].digest, ledger_record.public_suite_digest
+        ):
+            raise ForkError(
+                "sealed base public_suite digest does not match pull ledger public_suite_digest.",
+                "refusing modified or re-sealed base public_suite; re-pull the base cleanly.",
+                exit_code=EXIT_BAD_INPUT,
+                code="base_digest_mismatch",
+            )
+    elif ledger_record.suite_digest or ledger_record.public_suite_digest:
         raise ForkError(
-            "base environment and suite manifests disagree on metadata.package_digest.",
-            "pass a consistent certified base directory.",
+            "sealed base directory is missing the suite recorded in the pull ledger.",
+            "re-pull the base cleanly instead of removing suite files.",
             exit_code=EXIT_BAD_INPUT,
             code="base_digest_mismatch",
         )
-    if not env_pkg_digest and len(suite_pkg_digests) == 1:
-        env_pkg_digest = next(iter(suite_pkg_digests))
 
-    cert_pkg: Mapping[str, Any] = {}
     cert_file = base_stage / CERTIFICATE_FILENAME
     if cert_file.is_file() and not cert_file.is_symlink():
         try:
             raw_cert = json.loads(cert_file.read_text(encoding="utf-8"))
-            if isinstance(raw_cert, Mapping) and isinstance(raw_cert.get("package"), Mapping):
-                cert_pkg = raw_cert["package"]
         except (OSError, json.JSONDecodeError):
-            cert_pkg = {}
+            raw_cert = None
+        if isinstance(raw_cert, Mapping) and isinstance(raw_cert.get("package"), Mapping):
+            cert_digest = raw_cert["package"].get("digest")
+            if (
+                isinstance(cert_digest, str)
+                and cert_digest
+                and not secrets.compare_digest(cert_digest, ledger_record.package_digest)
+            ):
+                raise ForkError(
+                    f"base certificate package digest {cert_digest} disagrees with pull ledger digest "
+                    f"{ledger_record.package_digest}.",
+                    "pass an unmodified pulled base directory.",
+                    exit_code=EXIT_BAD_INPUT,
+                    code="base_digest_mismatch",
+                )
 
-    if env_pkg_digest:
-        cert_digest = cert_pkg.get("digest")
-        if isinstance(cert_digest, str) and cert_digest and cert_digest != env_pkg_digest:
-            raise ForkError(
-                f"base certificate package digest {cert_digest} disagrees with verified release metadata {env_pkg_digest}.",
-                "pass an unmodified certified base directory.",
-                exit_code=EXIT_BAD_INPUT,
-                code="base_digest_mismatch",
-            )
-        computed_digest = env_pkg_digest
-    elif verified_suite_digests:
-        computed_digest = _benchmark_release_digest(
-            {
-                "environment_digest": verified_env.digest,
-                "public_suite_digest": verified_suite_digests[-1],
-            }
-        )
-    else:
-        raise ForkError(
-            "cannot cryptographically verify base package digest from sealed directory without metadata.package_digest or verified suite.",
-            "pass a locked base package, certified output directory, or verified Hub pull.",
-            exit_code=EXIT_BAD_INPUT,
-            code="base_digest_unverifiable",
-        )
-
-    if computed_digest != expected_digest:
-        raise ForkError(
-            f"base package digest {computed_digest} does not match manifest base.digest {expected_digest}.",
-            "pass the matching base release or update [base].digest.",
-            exit_code=EXIT_BAD_INPUT,
-            code="base_digest_mismatch",
-        )
-
-    if cert_pkg.get("name") and cert_pkg.get("version"):
-        inferred_ref = f"{cert_pkg['name']}@{cert_pkg['version']}"
-    elif env_meta.get("package_name") and env_meta.get("package_version"):
-        inferred_ref = f"{env_meta['package_name']}@{env_meta['package_version']}"
-    else:
-        inferred_ref = ""
-
-    return computed_digest, dict(env_meta), is_wheel_release, inferred_ref
+    return ledger_record.package_digest, dict(env_meta), is_wheel_release, ledger_record.ref
 
 
 def _load_base_context(
@@ -1546,6 +1557,7 @@ def _load_base_context(
     extra_held_out_ids: Sequence[str] = (),
     hosted: bool = False,
     environ: Mapping[str, str] | None = None,
+    ledger_path: str | Path | None = None,
 ) -> _LoadedBaseContext:
     if fork_manifest.base is None:
         raise ForkError(
@@ -1562,148 +1574,83 @@ def _load_base_context(
             code="base_not_found",
         )
 
-    base_stage = scratch / "staged_pkg"
-    base_stage.mkdir(parents=True, exist_ok=True)
     base_manifest: EnvPackageManifest | None = None
     base_package_digest: str
     base_ref: str
     base_python_env_dir: Path | None = None
-    public_files_root = base_stage
     wheel_suite_dir: Path | None = None
 
-    if base_path.is_file():
-        try:
-            loaded = read_package(base_path, expected_digest=fork_manifest.base.digest)
-        except (PackageError, FileSelectionError, OSError) as exc:
-            code = (
-                "base_digest_mismatch"
-                if "digest mismatch" in str(exc).lower()
-                else "base_package_invalid"
+    has_top_manifest = base_path.is_dir() and (
+        (base_path / MANIFEST_FILENAME).is_file()
+        or (base_path / MANIFEST_FILENAME).is_symlink()
+    )
+    if base_path.is_file() or has_top_manifest:
+        loaded_base, err_code, err_detail, err_exit = _load_staged_base_package(
+            base_path,
+            fork_manifest,
+            scratch,
+            validate_licenses=False,
+            collect_held_out=False,
+            hosted=hosted,
+            environ=environ,
+        )
+        if loaded_base is None:
+            raise ForkError(
+                err_detail,
+                "verify '--base' matches [base].ref and [base].digest in alk-env.toml.",
+                exit_code=err_exit,
+                code=err_code,
             )
-            raise ForkError(
-                f"invalid base archive {base_path}: {exc}",
-                "verify the base archive and [base].digest in alk-env.toml.",
-                exit_code=EXIT_BAD_INPUT,
-                code=code,
-            ) from exc
-        for rel_path, content in loaded.files.items():
-            dest = base_stage / rel_path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(content)
-        base_manifest = loaded.manifest
-        base_package_digest = loaded.package_digest
-        base_ref = base_manifest.ref.canonical
+        base_stage = loaded_base.staged.work_dir
+        base_manifest = loaded_base.staged.manifest
+        base_package_digest = loaded_base.staged.package_digest
+        base_ref = loaded_base.base_ref
+        public_files_root = base_stage
     elif base_path.is_dir():
-        manifest_file = base_path / MANIFEST_FILENAME
-        if manifest_file.is_symlink():
+        env_manifest_candidate = base_path / "environment" / ENVIRONMENT_MANIFEST
+        if env_manifest_candidate.is_symlink():
             raise ForkError(
-                f"base {MANIFEST_FILENAME} cannot be a symlink.",
-                "replace the symlink with a regular manifest file.",
+                f"base environment/{ENVIRONMENT_MANIFEST} cannot be a symlink.",
+                "replace the symlink with a regular release manifest.",
                 exit_code=EXIT_BAD_INPUT,
                 code="package_unsafe_path",
             )
-        if manifest_file.is_file():
-            try:
-                base_manifest = load_manifest(manifest_file)
-            except (ManifestError, ValidationError, OSError) as exc:
-                raise ForkError(
-                    f"invalid base {MANIFEST_FILENAME}: {exc}",
-                    "fix the base manifest and try again.",
-                    exit_code=EXIT_BAD_INPUT,
-                    code="base_manifest_invalid",
-                ) from exc
-            base_ref = base_manifest.ref.canonical
-            if base_ref != fork_manifest.base.ref:
-                raise ForkError(
-                    f"base package ref {base_ref!r} does not match manifest base.ref "
-                    f"{fork_manifest.base.ref!r}.",
-                    "pass the matching base package or update [base].ref in alk-env.toml.",
-                    exit_code=EXIT_BAD_INPUT,
-                    code="base_ref_mismatch",
-                )
-
-            lock_file = base_path / LOCK_FILENAME
-            if lock_file.is_symlink():
-                raise ForkError(
-                    f"base {LOCK_FILENAME} cannot be a symlink.",
-                    "remove the symlink and pass a valid base package.",
-                    exit_code=EXIT_BAD_INPUT,
-                    code="package_unsafe_path",
-                )
-            if lock_file.is_file():
-                try:
-                    lock = verify_lock(base_path, expected_digest=fork_manifest.base.digest)
-                except (PackageError, FileSelectionError) as exc:
-                    code = (
-                        "base_digest_mismatch"
-                        if "digest mismatch" in str(exc).lower()
-                        else "base_package_invalid"
-                    )
-                    raise ForkError(
-                        f"base lock verification failed: {exc}",
-                        "ensure '--base' matches [base].digest in alk-env.toml.",
-                        exit_code=EXIT_BAD_INPUT,
-                        code=code,
-                    ) from exc
-                base_package_digest = lock.digest
-                _copy_tree(base_path, base_stage)
-            else:
-                try:
-                    full_selection = select(base_path, base_manifest)
-                except (UnmatchedWithheldPatternError, UnmatchedEntrypointError) as exc:
-                    raise ForkError(
-                        f"cannot cryptographically verify base package digest at {base_path} "
-                        f"without {LOCK_FILENAME}: {exc}",
-                        "pass a complete base package, a locked base directory, a packed .tar.gz archive, or a certified output directory.",
-                        exit_code=EXIT_BAD_INPUT,
-                        code="base_digest_unverifiable",
-                    ) from exc
-                except (FileSelectionError, OSError) as exc:
-                    raise ForkError(
-                        f"invalid base package {base_path}: {exc}",
-                        "fix the base package and try again.",
-                        exit_code=EXIT_BAD_INPUT,
-                        code="base_package_invalid",
-                    ) from exc
-                computed_lock = build_lock(full_selection, base_manifest)
-                if computed_lock.digest != fork_manifest.base.digest:
-                    raise ForkError(
-                        f"base package digest {computed_lock.digest} does not match "
-                        f"manifest base.digest {fork_manifest.base.digest}.",
-                        "re-pin [base].digest or pass the exact base version.",
-                        exit_code=EXIT_BAD_INPUT,
-                        code="base_digest_mismatch",
-                    )
-                base_package_digest = computed_lock.digest
-                _copy_tree(base_path, base_stage)
-        elif (base_path / "environment" / ENVIRONMENT_MANIFEST).is_file():
-            _copy_tree(base_path, base_stage)
-            (
-                base_package_digest,
-                _env_meta,
-                is_wheel_release,
-                inferred_ref,
-            ) = _verify_sealed_base_digests(base_stage, fork_manifest.base.digest)
-            if is_wheel_release:
-                base_python_env_dir = base_stage / "environment"
-                pkg_inside = base_stage / "environment" / WORLD / "package"
-                public_files_root = pkg_inside
-                if (pkg_inside / MANIFEST_FILENAME).is_file():
-                    base_manifest = load_manifest(pkg_inside / MANIFEST_FILENAME)
-                if (base_stage / "suite").is_dir():
-                    wheel_suite_dir = base_stage / "suite"
-            base_ref = (
-                base_manifest.ref.canonical
-                if base_manifest is not None
-                else (inferred_ref or fork_manifest.base.ref)
-            )
-        else:
+        if not env_manifest_candidate.is_file():
             raise ForkError(
                 f"base directory {base_path} contains neither {MANIFEST_FILENAME} nor environment/{ENVIRONMENT_MANIFEST}.",
                 "pass a valid base environment package directory.",
                 exit_code=EXIT_BAD_INPUT,
                 code="base_manifest_missing",
             )
+        base_stage = scratch / "staged_pkg"
+        base_stage.mkdir(parents=True, exist_ok=True)
+        _copy_tree(base_path, base_stage)
+        (
+            base_package_digest,
+            _env_meta,
+            is_wheel_release,
+            inferred_ref,
+        ) = _verify_sealed_base_digests(
+            base_path,
+            base_stage,
+            fork_manifest.base.digest,
+            environ=environ,
+            ledger_path=ledger_path,
+        )
+        public_files_root = base_stage
+        if is_wheel_release:
+            base_python_env_dir = base_stage / "environment"
+            pkg_inside = base_stage / "environment" / WORLD / "package"
+            public_files_root = pkg_inside
+            if (pkg_inside / MANIFEST_FILENAME).is_file():
+                base_manifest = load_manifest(pkg_inside / MANIFEST_FILENAME)
+            if (base_stage / "suite").is_dir():
+                wheel_suite_dir = base_stage / "suite"
+        base_ref = (
+            base_manifest.ref.canonical
+            if base_manifest is not None
+            else inferred_ref
+        )
     else:
         raise ForkError(
             f"base path must be a directory or archive: {base_path}.",
@@ -1796,7 +1743,7 @@ def _load_base_context(
         if candidate_suite.is_dir():
             base_suite_dir = candidate_suite
 
-    held_out_keys = _collect_base_held_out_keys(
+    held_out_keys, held_code, held_detail, held_exit = _collect_base_held_out_keys(
         kind=base_kind,
         base_dir=base_stage,
         base_manifest=base_manifest,
@@ -1805,6 +1752,23 @@ def _load_base_context(
         hosted=hosted,
         environ=environ,
     )
+    if held_code:
+        if held_code == "isolation_unavailable":
+            held_next_step = (
+                "set ALK_HANDLER_ISOLATION=process (or namespace on Linux) and try again."
+            )
+        elif held_code == "task_load_timeout":
+            held_next_step = "increase call timeout or inspect the base TaskSource."
+        else:
+            held_next_step = (
+                "pass a base package with readable held-out splits or entrypoints.tasks."
+            )
+        raise ForkError(
+            held_detail,
+            held_next_step,
+            exit_code=held_exit,
+            code=held_code,
+        )
 
     return _LoadedBaseContext(
         kind=base_kind,
@@ -1892,6 +1856,144 @@ def _refresh_world_snapshot_metadata(env_dir: Path) -> None:
         ),
         encoding="utf-8",
     )
+
+
+_FORBIDDEN_EXTENSION_SQL_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "ATTACH",
+        "DETACH",
+        "PRAGMA",
+        "VACUUM",
+    }
+)
+_ALLOWED_EXTENSION_SQL_ACTIONS: Final[frozenset[int]] = frozenset(
+    action
+    for action in (
+        getattr(sqlite3, "SQLITE_CREATE_INDEX", None),
+        getattr(sqlite3, "SQLITE_CREATE_TABLE", None),
+        getattr(sqlite3, "SQLITE_CREATE_TEMP_INDEX", None),
+        getattr(sqlite3, "SQLITE_CREATE_TEMP_TABLE", None),
+        getattr(sqlite3, "SQLITE_CREATE_TEMP_TRIGGER", None),
+        getattr(sqlite3, "SQLITE_CREATE_TEMP_VIEW", None),
+        getattr(sqlite3, "SQLITE_CREATE_TRIGGER", None),
+        getattr(sqlite3, "SQLITE_CREATE_VIEW", None),
+        getattr(sqlite3, "SQLITE_DELETE", None),
+        getattr(sqlite3, "SQLITE_DROP_INDEX", None),
+        getattr(sqlite3, "SQLITE_DROP_TABLE", None),
+        getattr(sqlite3, "SQLITE_DROP_TEMP_INDEX", None),
+        getattr(sqlite3, "SQLITE_DROP_TEMP_TABLE", None),
+        getattr(sqlite3, "SQLITE_DROP_TEMP_TRIGGER", None),
+        getattr(sqlite3, "SQLITE_DROP_TEMP_VIEW", None),
+        getattr(sqlite3, "SQLITE_DROP_TRIGGER", None),
+        getattr(sqlite3, "SQLITE_DROP_VIEW", None),
+        getattr(sqlite3, "SQLITE_INSERT", None),
+        getattr(sqlite3, "SQLITE_READ", None),
+        getattr(sqlite3, "SQLITE_SELECT", None),
+        getattr(sqlite3, "SQLITE_TRANSACTION", None),
+        getattr(sqlite3, "SQLITE_UPDATE", None),
+        getattr(sqlite3, "SQLITE_ALTER_TABLE", None),
+        getattr(sqlite3, "SQLITE_REINDEX", None),
+        getattr(sqlite3, "SQLITE_FUNCTION", None),
+    )
+    if isinstance(action, int)
+)
+_SQLITE_FUNCTION_ACTION: Final[int] = sqlite3.SQLITE_FUNCTION
+
+
+def _validate_extension_sql(sql_text: str, filename: str) -> None:
+    """Reject ATTACH, DETACH, PRAGMA, and VACUUM tokens outside comments and literals."""
+    length = len(sql_text)
+    index = 0
+    while index < length:
+        char = sql_text[index]
+        next_char = sql_text[index + 1] if index + 1 < length else ""
+        if char == "-" and next_char == "-":
+            newline = sql_text.find("\n", index + 2)
+            index = length if newline == -1 else newline + 1
+            continue
+        if char == "/" and next_char == "*":
+            end_comment = sql_text.find("*/", index + 2)
+            if end_comment == -1:
+                raise ReleaseError(
+                    "environment_extension_invalid",
+                    f"unterminated block comment in extension SQL {filename}",
+                )
+            index = end_comment + 2
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+            index += 1
+            while index < length:
+                if sql_text[index] == quote:
+                    if index + 1 < length and sql_text[index + 1] == quote:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if char == "[":
+            end_bracket = sql_text.find("]", index + 1)
+            index = length if end_bracket == -1 else end_bracket + 1
+            continue
+        if char in ("x", "X") and next_char == "'":
+            index += 2
+            while index < length and sql_text[index] != "'":
+                index += 1
+            if index < length:
+                index += 1
+            continue
+        if char.isalpha() or char == "_":
+            start = index
+            index += 1
+            while index < length and (
+                sql_text[index].isalnum() or sql_text[index] in ("_", "$")
+            ):
+                index += 1
+            keyword = sql_text[start:index].upper()
+            if keyword in _FORBIDDEN_EXTENSION_SQL_KEYWORDS:
+                raise ReleaseError(
+                    "environment_extension_invalid",
+                    f"disallowed SQL statement {keyword!r} in extension SQL {filename}",
+                )
+            continue
+        index += 1
+
+
+def _extension_sql_authorizer(
+    action_code: int,
+    _arg1: str | None,
+    arg2: str | None,
+    db_name: str | None,
+    _trigger_name: str | None,
+) -> int:
+    if action_code not in _ALLOWED_EXTENSION_SQL_ACTIONS:
+        return sqlite3.SQLITE_DENY
+    if db_name is not None and db_name not in ("main", "temp"):
+        return sqlite3.SQLITE_DENY
+    if (
+        action_code == _SQLITE_FUNCTION_ACTION
+        and (arg2 or "").lower() == "load_extension"
+    ):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def _apply_extension_sql(db_path: Path, sql_file: Path) -> None:
+    sql_text = sql_file.read_text(encoding="utf-8")
+    _validate_extension_sql(sql_text, sql_file.name)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.set_authorizer(_extension_sql_authorizer)
+        with conn:
+            conn.executescript(sql_text)
+    except sqlite3.Error as exc:
+        raise ReleaseError(
+            "environment_extension_invalid",
+            f"failed to apply extension SQL {sql_file.name}: {exc}",
+        ) from exc
+    finally:
+        conn.close()
 
 
 def _reject_symlink(path: Path, label: str) -> None:
@@ -2026,17 +2128,7 @@ def _merge_release_pair_tools_extension(
         if sql_file.is_file():
             db_path = target_env_dir / WORLD / "world.sqlite"
             if db_path.is_file():
-                conn = sqlite3.connect(db_path)
-                try:
-                    with conn:
-                        conn.executescript(sql_file.read_text(encoding="utf-8"))
-                except sqlite3.Error as exc:
-                    raise ReleaseError(
-                        "environment_extension_invalid",
-                        f"failed to apply extension SQL {sql_file.name}: {exc}",
-                    ) from exc
-                finally:
-                    conn.close()
+                _apply_extension_sql(db_path, sql_file)
             break
 
     _refresh_world_snapshot_metadata(target_env_dir)
@@ -2753,59 +2845,6 @@ def apply_fork_overrides(
 
 
 materialize_fork = apply_fork_overrides
-
-
-def _check_python_wheel_fork_split_leak(
-    materialized_dir: Path,
-    manifest: EnvPackageManifest,
-    base_held_out_keys: frozenset[str],
-    *,
-    hosted: bool,
-    environ: Mapping[str, str] | None,
-) -> None:
-    if not base_held_out_keys:
-        return
-    try:
-        with PackageHost.from_directory(
-            materialized_dir,
-            manifest=manifest,
-            hosted=hosted,
-            environ=environ,
-        ) as host:
-            with host.open_verifier() as verifier:
-                splits = verifier.splits()
-                for idx in range(splits.get(TRAIN, 0)):
-                    task: Task = verifier.task(TRAIN, idx)
-                    if task.id in base_held_out_keys:
-                        raise ForkError(
-                            f"Base held-out task {task.id!r} cannot move into fork train split.",
-                            "remove base held-out task IDs from the fork's train split and try again.",
-                            exit_code=EXIT_REJECTED,
-                            code="fork_split_leak",
-                        )
-    except ForkError:
-        raise
-    except IsolationError as exc:
-        raise ForkError(
-            f"isolation_unavailable: {exc}",
-            "set ALK_HANDLER_ISOLATION=process (or namespace on Linux) and try again.",
-            exit_code=EXIT_UNMEASURED,
-            code="isolation_unavailable",
-        ) from exc
-    except ChildTimeoutError as exc:
-        raise ForkError(
-            f"timed out inspecting fork tasks: {exc}",
-            "increase call timeout or inspect entrypoints.tasks.",
-            exit_code=EXIT_UNMEASURED,
-            code="task_load_timeout",
-        ) from exc
-    except (PackageHostError, PackageError) as exc:
-        raise ForkError(
-            f"failed to inspect fork tasks: {exc}",
-            "verify entrypoints.tasks in alk-env.toml and try again.",
-            exit_code=EXIT_REJECTED,
-            code="task_load_failed",
-        ) from exc
 
 
 def seal_fork(
