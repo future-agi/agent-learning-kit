@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -212,15 +213,29 @@ def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_TELEMETRY", raising=False)
     monkeypatch.delenv("ALK_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
     monkeypatch.delenv("HARNESS_PLATFORM_WORKSPACE_ID", raising=False)
     monkeypatch.delenv("FI_BASE_URL", raising=False)
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
     monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
-    monkeypatch.setenv("FI_API_KEY", "test-api-key-12345678")
-    monkeypatch.setenv("FI_SECRET_KEY", "test-secret-key-87654321")
     monkeypatch.setattr(harness_submit, "POLL_INTERVAL", 0.01)
+
+
+def _set_platform_env(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    *,
+    api_key: str = "test-api-key-12345678",
+    secret_key: str = "test-secret-key-87654321",
+) -> None:
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", base_url)
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", api_key)
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", secret_key)
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -566,7 +581,7 @@ def test_push_source_tree_builds_sanitized_wheel_certifies_uploads_and_polls(
     _write(pkg_dir, "certificate.json", '{"status": "certified"}\n')
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
         io_out = capsys.readouterr()
@@ -646,7 +661,7 @@ def test_push_accepts_sdist_archive_builds_wheel_and_never_uploads_sdist_or_setu
         sdist_path = _build_sdist_zip(source_dir, tmp_path / "parcel_desk-1.0.0.zip")
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(["env", "push", str(sdist_path), "--yes"])
         io_out = capsys.readouterr()
@@ -694,7 +709,7 @@ def test_push_bundles_hash_pinned_pure_python_wheels_from_wheelhouse_and_runs_of
     )
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(
             [
@@ -742,7 +757,7 @@ def test_push_warns_on_unlisted_dependency_wheel_license_and_allows_private_push
     )
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(
             ["env", "push", str(pkg_dir), "--wheelhouse", str(wheelhouse), "--yes"]
@@ -762,7 +777,7 @@ def test_push_refuses_hash_mismatch_unpinned_native_fi_and_byo_dependency_wheels
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # 1. Unpinned requirements.lock (missing --hash=sha256:...)
         pkg_unpinned = _build_python_package_tree(
@@ -926,7 +941,7 @@ def test_push_refuses_built_wheel_with_native_extension_or_fi_namespace(
         return wheel_path
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         with pytest.raises(envkit_hub.HubError) as exc_native:
             envkit_hub.push_package(
@@ -962,7 +977,7 @@ def test_push_refuses_when_local_certification_fails(
     )
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(["env", "push", str(vacuous_pkg), "--yes"])
         io_out = capsys.readouterr()
@@ -981,7 +996,7 @@ def test_push_ref_argument_must_match_manifest_name_and_never_overrides(
     pkg_dir = _build_python_package_tree(tmp_path / "pkg_ref", name="@acme/parcel-desk")
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # Mismatched handle or name fails cleanly before any HTTP request.
         for wrong_ref in ("@other/parcel-desk", "@acme/wrong-name", "@acme/parcel-desk@2.0.0"):
@@ -1022,7 +1037,7 @@ def test_push_enforces_private_license_policy(
     )
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
         io_out = capsys.readouterr()
@@ -1046,7 +1061,7 @@ def test_push_enforces_200_mib_archive_and_64_mib_python_wheel_unpacked_limits(
     pkg_dir = _build_python_package_tree(tmp_path / "pkg_sized")
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # Unpacked python_wheel cap exceeded.
         with pytest.raises(envkit_hub.HubError) as exc_unpacked:
@@ -1090,7 +1105,7 @@ def test_push_lists_files_and_requires_confirmation_unless_yes(
             return True
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # 1. Non-interactive without --yes refuses cleanly after listing files.
         monkeypatch.setattr(sys, "stdin", _NonInteractiveStdin(""))
@@ -1155,7 +1170,7 @@ def test_push_refused_under_local_only_and_telemetry_kill_switch(
         monkeypatch.setenv(key, value)
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         assert (
             cli_main(["env", "push", str(pkg_dir), "--yes", *extra_argv])
@@ -1187,7 +1202,7 @@ def test_push_flag_off_404_reports_not_enabled_for_this_deployment(
     pkg_dir = _build_python_package_tree(tmp_path / "pkg_flag_off")
 
     with _FakeHubServer(post_status=404, post_body={"detail": "Not found."}) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
         io_out = capsys.readouterr()
@@ -1214,7 +1229,7 @@ def test_push_redacts_api_keys_from_server_error_messages(
             "details": {"leaked": secret_val},
         },
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
         io_out = capsys.readouterr()
@@ -1249,7 +1264,7 @@ def test_push_retries_transient_5xx_during_polling_and_handles_hosted_rejection(
             ),
         ]
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         assert cli_main(["env", "push", str(pkg_dir), "--yes"]) == EXIT_CERTIFIED
         payload = json.loads(capsys.readouterr().out)
         assert payload["status"] == "certified"
@@ -1279,7 +1294,7 @@ def test_push_retries_transient_5xx_during_polling_and_handles_hosted_rejection(
             )
         ]
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         assert cli_main(["env", "push", str(pkg_dir), "--yes"]) == EXIT_REJECTED
         io_rej = capsys.readouterr()
         assert json.loads(io_rej.out)["status"] == "rejected"
@@ -1388,26 +1403,27 @@ def test_push_refuses_missing_credentials_duplicate_sdist_entries_and_409_confli
 ) -> None:
     pkg_dir = _build_python_package_tree(tmp_path / "pkg_extra")
 
-    # 1. Missing FI_API_KEY / FI_SECRET_KEY fails cleanly before upload.
-    monkeypatch.delenv("FI_API_KEY", raising=False)
-    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    # 1. Missing credentials fail cleanly before upload (both FI_* and HARNESS_PLATFORM_* families).
+    assert cli_main(["env", "push", str(pkg_dir), "--yes"]) == EXIT_BAD_INPUT
+    err_fi = capsys.readouterr().err
+    assert "FI_API_KEY" in err_fi
+    _assert_actionable_error(err_fi)
+
     with _FakeHubServer() as hub_server:
         monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
         assert cli_main(["env", "push", str(pkg_dir), "--yes"]) == EXIT_BAD_INPUT
         err = capsys.readouterr().err
-        assert "FI_API_KEY" in err
+        assert "HARNESS_PLATFORM_API_KEY" in err
         _assert_actionable_error(err)
         assert hub_server.requests == []
 
     # 2. Duplicate member in sdist zip is refused.
-    monkeypatch.setenv("FI_API_KEY", "test-api-key-12345678")
-    monkeypatch.setenv("FI_SECRET_KEY", "test-secret-key-87654321")
     dup_zip = tmp_path / "dup_sdist.zip"
     with zipfile.ZipFile(dup_zip, mode="w") as archive:
         archive.writestr("pkg/alk-env.toml", (pkg_dir / "alk-env.toml").read_bytes())
         archive.writestr("pkg/alk-env.toml", b"duplicate")
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         assert cli_main(["env", "push", str(dup_zip), "--yes"]) == EXIT_BAD_INPUT
         err_dup = capsys.readouterr().err
         assert "duplicate" in err_dup.lower()
@@ -1419,7 +1435,7 @@ def test_push_refuses_missing_credentials_duplicate_sdist_entries_and_409_confli
         post_status=409,
         post_body={"code": "version_exists", "message": "version 1.0.0 already exists"},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         assert cli_main(["env", "push", str(pkg_dir), "--yes"]) == EXIT_REJECTED
         err_409 = capsys.readouterr().err
         assert "version_exists" in err_409
@@ -1437,7 +1453,7 @@ def test_push_refuses_unpinned_and_stray_wheels_and_sanitizes_prebuilt_wheels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
 
         # 1. Unpinned wheels/deps/evil.whl without requirements.lock is refused.
         pkg_unpinned_dep = _build_python_package_tree(tmp_path / "pkg_unpinned_dep")
@@ -1556,7 +1572,7 @@ def test_push_strips_withheld_from_custom_source_root_wheel(
     _write(pkg_dir, "custom_root/parcel_desk/rubric_copy.txt", "HELD-CUSTOM-ROOT-2\n")
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         res = envkit_hub.push_package(pkg_dir, yes=True)
         _, uploaded_bytes = hub_server.uploaded_files["file"]
 
@@ -1616,16 +1632,20 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     return name
 """,
     )
+    monkeypatch.setenv("FI_API_KEY", "fi-secret-12345678")
+    monkeypatch.setenv("FI_SECRET_KEY", "fi-secret-87654321")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret-12345678")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value-98765432")
     monkeypatch.setenv("AGENTCC_API_KEY", "agentcc-secret-11112222")
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         res = envkit_hub.push_package(pkg_backend, yes=True)
         assert res.status == "certified"
 
     observed_env = json.loads(leaked_env_file.read_text(encoding="utf-8"))
     for secret_key in (
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
         "FI_API_KEY",
         "FI_SECRET_KEY",
         "OPENAI_API_KEY",
@@ -1639,6 +1659,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     req_lock.write_text("tiny-helper==0.1.0 --hash=sha256:" + "a" * 64 + "\n", encoding="utf-8")
 
     def _failing_pip(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "HARNESS_PLATFORM_API_KEY" not in (kwargs.get("env") or {})
         assert "FI_API_KEY" not in (kwargs.get("env") or {})
         assert "OPENAI_API_KEY" not in (kwargs.get("env") or {})
         return subprocess.CompletedProcess(
@@ -1659,8 +1680,15 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     monkeypatch.setenv("ALK_ENV_TRUST_LEDGER", str(tmp_path / "push_trust_ledger.json"))
     monkeypatch.delenv("CI", raising=False)
-    monkeypatch.setenv("FI_API_KEY", "test-api-key-12345678")
-    monkeypatch.setenv("FI_SECRET_KEY", "test-secret-key-87654321")
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+    monkeypatch.delenv("FI_BASE_URL", raising=False)
+    monkeypatch.delenv("FI_API_KEY", raising=False)
+    monkeypatch.delenv("FI_SECRET_KEY", raising=False)
+    monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
     monkeypatch.setattr(harness_submit, "POLL_INTERVAL", 0.01)
 
     pulled_dir = _build_python_package_tree(tmp_path / "pulled_for_push")
@@ -1693,7 +1721,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
     monkeypatch.setattr(sys, "stdin", _NonTTY(""))
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         with pytest.raises(envkit_hub.HubError) as exc_trust:
             envkit_hub.push_package(pulled_dir, yes=True, wheel_builder=_never_called_builder)
         assert exc_trust.value.code == "trust_required"
@@ -1799,8 +1827,6 @@ def test_push_redacts_full_and_short_secrets_in_submission_stdout_and_stderr(
     pkg_dir = _build_python_package_tree(tmp_path / "pkg_short_secret")
     short_api = "k9z1x"
     short_sec = "s7q2w"
-    monkeypatch.setenv("FI_API_KEY", short_api)
-    monkeypatch.setenv("FI_SECRET_KEY", short_sec)
 
     with _FakeHubServer(
         poll_sequence=[
@@ -1824,7 +1850,12 @@ def test_push_redacts_full_and_short_secrets_in_submission_stdout_and_stderr(
             )
         ]
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(
+            monkeypatch,
+            hub_server.base_url,
+            api_key=short_api,
+            secret_key=short_sec,
+        )
         exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
         io_out = capsys.readouterr()
 
@@ -1888,7 +1919,7 @@ def test_push_with_base_materializes_tasks_only_fork_before_certifying_and_packi
     fork_digest = build_lock(select_files(fork_dir, fork_manifest), fork_manifest).digest
 
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         with pytest.raises(envkit_hub.HubError) as exc_trust:
             envkit_hub.push_package(fork_dir, base=base_dir, yes=True)
         assert exc_trust.value.code == "trust_required"
@@ -1921,7 +1952,12 @@ def test_push_covers_pack_cap_hostile_sdists_wheel_checks_timeout_and_m1_m2_m3(
 
     monkeypatch.setattr(envkit_hub, "pack", _spy_pack)
     with pytest.raises(envkit_hub.HubError) as exc_cap:
-        envkit_hub.push_package(pkg_dir, yes=True, max_archive_bytes=64)
+        envkit_hub.push_package(
+            pkg_dir,
+            registry_dir=tmp_path / "reg_cap",
+            yes=True,
+            max_archive_bytes=64,
+        )
     assert exc_cap.value.code == "package_too_large"
     assert pack_called
     monkeypatch.setattr(envkit_hub, "pack", real_pack)
@@ -2013,7 +2049,7 @@ def test_push_covers_pack_cap_hostile_sdists_wheel_checks_timeout_and_m1_m2_m3(
         post_status=404,
         post_body={"code": "publisher_not_found", "message": "Publisher @acme not found."},
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
         err = capsys.readouterr().err
         assert exit_code == EXIT_REJECTED
@@ -2064,7 +2100,7 @@ def test_push_covers_pack_cap_hostile_sdists_wheel_checks_timeout_and_m1_m2_m3(
     # 8. m-3: X-Workspace-Id + User-Agent forwarded, ReadTimeout retried, and timeout -> EXIT_UNMEASURED.
     monkeypatch.setenv("HARNESS_PLATFORM_WORKSPACE_ID", "ws-test-42")
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         res_ws = envkit_hub.push_package(pkg_dir, yes=True)
         assert res_ws.status == "certified"
         post_headers = hub_server.requests[0]["headers"]
@@ -2098,7 +2134,7 @@ def test_push_covers_pack_cap_hostile_sdists_wheel_checks_timeout_and_m1_m2_m3(
     with _FakeHubServer(
         poll_sequence=[(200, {"id": "sub-001", "certification_status": "certifying"})]
     ) as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         with pytest.raises(envkit_hub.HubError) as exc_to:
             envkit_hub.push_package(pkg_dir, yes=True)
         assert exc_to.value.code == "submission_timeout"
@@ -2329,7 +2365,7 @@ setup(
 """,
     )
     with _FakeHubServer() as hub_server:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        _set_platform_env(monkeypatch, hub_server.base_url)
         try:
             res_setup = envkit_hub.push_package(pkg_setup_only, yes=True)
         except envkit_hub.HubError as exc:
@@ -3304,7 +3340,7 @@ override = ["tasks"]
     assert not wheel_registry_dir.exists()
 
     with _FakeHubServer() as fake_hub:
-        monkeypatch.setenv("HARNESS_PLATFORM_URL", fake_hub.base_url)
+        _set_platform_env(monkeypatch, fake_hub.base_url)
         with pytest.raises(envkit_hub.HubError) as exc_wheel_remote_no_base:
             envkit_hub.push_package(
                 wheel_mit_fork_dir,
@@ -3315,6 +3351,8 @@ override = ["tasks"]
         assert exc_wheel_remote_no_base.value.exit_code == EXIT_BAD_INPUT
         assert fake_hub.requests == []
     monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
 
     with pytest.raises(envkit_hub.HubError) as exc_wheel_with_base:
         envkit_hub.push_package(
@@ -3474,6 +3512,142 @@ override = ["tasks"]
     assert exc_release_with_base.value.code == "license_fork_violation"
     assert exc_release_with_base.value.exit_code == EXIT_REJECTED
     assert not release_registry_dir.exists()
+
+
+def test_push_resolves_platform_credentials_atomically_without_cross_family_or_hosted_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pkg_dir = _build_python_package_tree(tmp_path / "pkg_creds")
+
+    # 1. HARNESS_PLATFORM_URL with only FI_* keys is refused with zero HTTP requests.
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        monkeypatch.setenv("FI_API_KEY", "prod-fi-api-key-12345678")
+        monkeypatch.setenv("FI_SECRET_KEY", "prod-fi-secret-key-87654321")
+        monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+        monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+
+        with pytest.raises(envkit_hub.HubError) as exc_mix:
+            envkit_hub.push_package(pkg_dir, yes=True)
+        assert exc_mix.value.code == "missing_credentials"
+        assert exc_mix.value.exit_code == EXIT_BAD_INPUT
+        assert "HARNESS_PLATFORM_API_KEY" in exc_mix.value.what
+        assert hub_server.requests == []
+
+    # 2. Hosted execution (ALK_HOSTED_EXECUTION=1) never falls back to FI_*.
+    monkeypatch.delenv("HARNESS_PLATFORM_URL", raising=False)
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+        monkeypatch.setenv("FI_BASE_URL", hub_server.base_url)
+        monkeypatch.setenv("FI_API_KEY", "prod-fi-api-key-12345678")
+        monkeypatch.setenv("FI_SECRET_KEY", "prod-fi-secret-key-87654321")
+
+        with pytest.raises(envkit_hub.HubError) as exc_hosted:
+            envkit_hub.push_package(pkg_dir, yes=True)
+        assert exc_hosted.value.code == "missing_credentials"
+        assert exc_hosted.value.exit_code == EXIT_BAD_INPUT
+        assert "HARNESS_PLATFORM_API_KEY" in exc_hosted.value.what
+        assert hub_server.requests == []
+
+    # 3. HARNESS_PLATFORM_* keys without HARNESS_PLATFORM_URL never leak to FI_BASE_URL or prod.
+    monkeypatch.delenv("ALK_HOSTED_EXECUTION", raising=False)
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("FI_BASE_URL", hub_server.base_url)
+        monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "plat-key-12345678")
+        monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "plat-secret-87654321")
+
+        with pytest.raises(envkit_hub.HubError) as exc_no_url:
+            envkit_hub.push_package(pkg_dir, yes=True)
+        assert exc_no_url.value.code == "missing_credentials"
+        assert exc_no_url.value.exit_code == EXIT_BAD_INPUT
+        assert "HARNESS_PLATFORM_URL" in exc_no_url.value.what
+        assert hub_server.requests == []
+
+    # 4. FI_BASE_URL + FI_API_KEY + FI_SECRET_KEY succeeds when no HARNESS_PLATFORM_* var is set.
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("HARNESS_PLATFORM_SECRET_KEY", raising=False)
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("FI_BASE_URL", hub_server.base_url)
+        monkeypatch.setenv("FI_API_KEY", "fi-only-api-key-12345678")
+        monkeypatch.setenv("FI_SECRET_KEY", "fi-only-secret-key-87654321")
+
+        exit_code = cli_main(["env", "push", str(pkg_dir), "--yes"])
+        io_out = capsys.readouterr()
+        assert exit_code == EXIT_CERTIFIED, f"stderr={io_out.err}"
+        assert hub_server.requests[0]["headers"]["x-api-key"] == "fi-only-api-key-12345678"
+        assert hub_server.requests[0]["headers"]["x-secret-key"] == "fi-only-secret-key-87654321"
+
+    # 5. Full HARNESS_PLATFORM_* triple sends HARNESS_PLATFORM_* keys even when FI_* is also set.
+    with _FakeHubServer() as hub_server:
+        monkeypatch.setenv("HARNESS_PLATFORM_URL", hub_server.base_url)
+        monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "plat-key-12345678")
+        monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "plat-secret-87654321")
+        monkeypatch.setenv("FI_API_KEY", "prod-fi-api-key-12345678")
+        monkeypatch.setenv("FI_SECRET_KEY", "prod-fi-secret-key-87654321")
+
+        result = envkit_hub.push_package(pkg_dir, yes=True)
+        assert result.status == "certified"
+        assert hub_server.requests[0]["headers"]["x-api-key"] == "plat-key-12345678"
+        assert hub_server.requests[0]["headers"]["x-secret-key"] == "plat-secret-87654321"
+
+    # 6. Direct resolver invariants: sandbox env, repo .env exclusions, isolated environ restore, default & invalid URLs.
+    with pytest.raises(envkit_hub.HubError) as exc_sandbox:
+        envkit_hub._resolve_platform_credentials(
+            None,
+            {
+                "ALK_RUNTIME_CONFIGURATION_NAMES": "",
+                "FI_API_KEY": "fi-key",
+                "FI_SECRET_KEY": "fi-sec",
+            },
+        )
+    assert exc_sandbox.value.code == "missing_credentials"
+
+    with pytest.raises(envkit_hub.HubError) as exc_repo_env:
+        envkit_hub._resolve_platform_credentials(
+            None,
+            {
+                "ALK_REPOSITORY_ENV_NAMES": "FI_API_KEY,FI_SECRET_KEY",
+                "FI_API_KEY": "repo-key",
+                "FI_SECRET_KEY": "repo-sec",
+            },
+        )
+    assert exc_repo_env.value.code == "missing_credentials"
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "http://ambient.example")
+    monkeypatch.delenv("HARNESS_PLATFORM_API_KEY", raising=False)
+    before_env = {
+        key: os.environ.get(key)
+        for key in (
+            "ALK_HOSTED_EXECUTION",
+            "HARNESS_PLATFORM_URL",
+            "HARNESS_PLATFORM_API_KEY",
+            "FI_API_KEY",
+            "FI_SECRET_KEY",
+        )
+    }
+    resolved_default = envkit_hub._resolve_platform_credentials(
+        None,
+        {"FI_API_KEY": "isolated-fi-key", "FI_SECRET_KEY": "isolated-fi-sec"},
+    )
+    assert resolved_default == (
+        "https://api.futureagi.com",
+        "isolated-fi-key",
+        "isolated-fi-sec",
+    )
+    for key, expected_val in before_env.items():
+        assert os.environ.get(key) == expected_val
+
+    with pytest.raises(envkit_hub.HubError) as exc_bad_url:
+        envkit_hub._resolve_platform_credentials(
+            "ftp://not-http.example",
+            {"FI_API_KEY": "k", "FI_SECRET_KEY": "s"},
+        )
+    assert exc_bad_url.value.code == "invalid_base_url"
+    assert exc_bad_url.value.exit_code == EXIT_BAD_INPUT
+
 
 
 

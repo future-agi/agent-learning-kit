@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -56,6 +57,10 @@ from fi.alk.harness.releases import (
     _verify_files,
     load_environment_release,
     load_suite_release,
+)
+from fi.alk.harness.secrets import (
+    RUNTIME_CONFIGURATION_NAMES_ENV,
+    is_hosted_or_sandbox_process,
 )
 from fi.alk.harness.submit_secrets import SecretPlan
 
@@ -755,55 +760,113 @@ def _is_loopback_url(url: str) -> bool:
     return hostname in {"127.0.0.1", "localhost", "::1"}
 
 
-def _resolve_base_url(
+_DEFAULT_PLATFORM_BASE_URL: Final[str] = "https://api.futureagi.com"
+_PLATFORM_CREDENTIAL_LOCK = threading.Lock()
+_ENV_MISSING: Final[object] = object()
+_PLATFORM_CREDENTIAL_ENV_VARS: Final[tuple[str, ...]] = (
+    *harness_platform.BASE_URL,
+    *harness_platform.API_KEY,
+    *harness_platform.SECRET_KEY,
+)
+_PLATFORM_RESOLVE_ENV_VARS: Final[tuple[str, ...]] = (
+    *_PLATFORM_CREDENTIAL_ENV_VARS,
+    "ALK_HOSTED_EXECUTION",
+    RUNTIME_CONFIGURATION_NAMES_ENV,
+)
+
+
+def _resolve_platform_credentials(
     base_url: str | None,
     environ: Mapping[str, str],
-) -> str:
-    resolved = (
-        base_url
-        or environ.get(harness_platform.BASE_URL[0])
-        or environ.get(harness_platform.BASE_URL[1])
-        or "https://api.futureagi.com"
-    ).strip()
-    parsed = urlsplit(resolved)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise HubError(
-            f"invalid platform base URL {resolved!r}.",
-            "set HARNESS_PLATFORM_URL or FI_BASE_URL to a valid http(s) URL.",
-            exit_code=EXIT_BAD_INPUT,
-            code="invalid_base_url",
-        )
-    return resolved.rstrip("/")
-
-
-def _resolve_platform_keys(
-    environ: Mapping[str, str],
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     excluded = {
         name.strip()
         for name in environ.get("ALK_REPOSITORY_ENV_NAMES", "").split(",")
         if name.strip()
     }
-    api_key = ""
-    secret_key = ""
-    for api_name, secret_name in zip(
-        _mode.PLATFORM_KEY_NAMES[::2],
-        _mode.PLATFORM_KEY_NAMES[1::2],
-        strict=True,
-    ):
-        cand_api = "" if api_name in excluded else environ.get(api_name, "").strip()
-        cand_secret = "" if secret_name in excluded else environ.get(secret_name, "").strip()
-        if cand_api or cand_secret:
-            api_key, secret_key = cand_api, cand_secret
-            break
+    excluded_credential_vars = excluded.intersection(_PLATFORM_CREDENTIAL_ENV_VARS)
+
+    with _PLATFORM_CREDENTIAL_LOCK:
+        if environ is os.environ and not excluded_credential_vars:
+            env_url, api_key, secret_key = harness_platform._platform_credentials()
+        else:
+            saved: dict[str, str | object] = {}
+            try:
+                for name in _PLATFORM_RESOLVE_ENV_VARS:
+                    saved[name] = os.environ.get(name, _ENV_MISSING)
+                    if name in excluded_credential_vars or name not in environ:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = environ[name]
+                env_url, api_key, secret_key = harness_platform._platform_credentials()
+            finally:
+                for name, previous in saved.items():
+                    if previous is _ENV_MISSING:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = str(previous)
+
+    platform_family_active = is_hosted_or_sandbox_process(environ) or any(
+        name not in excluded_credential_vars and bool(environ.get(name, "").strip())
+        for name in (
+            harness_platform.BASE_URL[0],
+            harness_platform.API_KEY[0],
+            harness_platform.SECRET_KEY[0],
+        )
+    )
+
+    explicit_base_url = (base_url or "").strip()
+    if explicit_base_url:
+        resolved_url = explicit_base_url
+    elif env_url:
+        resolved_url = env_url
+    elif platform_family_active:
+        resolved_url = ""
+    else:
+        resolved_url = _DEFAULT_PLATFORM_BASE_URL
+
+    if resolved_url:
+        try:
+            parsed = urlsplit(resolved_url)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise HubError(
+                f"invalid platform base URL {resolved_url!r}.",
+                f"set {harness_platform.BASE_URL[0]} or {harness_platform.BASE_URL[1]} to a valid http(s) URL.",
+                exit_code=EXIT_BAD_INPUT,
+                code="invalid_base_url",
+            )
+
     if not api_key or not secret_key:
+        if platform_family_active:
+            key_names = (
+                f"{harness_platform.API_KEY[0]} and {harness_platform.SECRET_KEY[0]}"
+            )
+            raise HubError(
+                f"missing Future AGI platform credentials ({key_names}).",
+                f"export {harness_platform.BASE_URL[0]}, {harness_platform.API_KEY[0]}, and "
+                f"{harness_platform.SECRET_KEY[0]} (or use '--registry DIR').",
+                exit_code=EXIT_BAD_INPUT,
+                code="missing_credentials",
+            )
+        key_names = f"{harness_platform.API_KEY[1]} and {harness_platform.SECRET_KEY[1]}"
         raise HubError(
-            "missing Future AGI platform credentials (FI_API_KEY and FI_SECRET_KEY).",
-            "export FI_API_KEY and FI_SECRET_KEY (or publish locally with '--registry DIR').",
+            f"missing Future AGI platform credentials ({key_names}).",
+            f"export {key_names} (or use '--registry DIR').",
             exit_code=EXIT_BAD_INPUT,
             code="missing_credentials",
         )
-    return api_key, secret_key
+
+    if not resolved_url:
+        raise HubError(
+            f"missing Future AGI platform URL ({harness_platform.BASE_URL[0]}).",
+            f"export {harness_platform.BASE_URL[0]} (or pass '--base-url URL' / '--registry DIR').",
+            exit_code=EXIT_BAD_INPUT,
+            code="missing_credentials",
+        )
+
+    return resolved_url.rstrip("/"), api_key, secret_key
 
 
 def _platform_headers(
@@ -3705,6 +3768,9 @@ def push_package(
     allow_network = not (local_only or kill_switch_active)
     offline_code = "local_only" if local_only else "telemetry_off"
 
+    resolved_base_url = ""
+    api_key = ""
+    secret_key = ""
     if is_remote:
         if visibility is not PushVisibility.PRIVATE:
             raise HubError(
@@ -3742,6 +3808,11 @@ def push_package(
         ledger_path=ledger_path,
         environ=active_env,
     )
+
+    if is_remote:
+        resolved_base_url, api_key, secret_key = _resolve_platform_credentials(
+            base_url, active_env
+        )
 
     with tempfile.TemporaryDirectory(prefix="alk-env-push-") as push_tmp:
         scratch = Path(push_tmp)
@@ -3990,9 +4061,6 @@ def push_package(
                 release=release_manifest,
                 local_certificate=cert_result.certificate,
             )
-
-        resolved_base_url = _resolve_base_url(base_url, active_env)
-        api_key, secret_key = _resolve_platform_keys(active_env)
 
         archive_entries = sorted(
             [
@@ -4536,8 +4604,9 @@ def _pull_from_hub(
     max_archive_bytes: int,
     max_unpacked_bytes: int | None,
 ) -> PullResult:
-    resolved_base_url = _resolve_base_url(base_url, environ)
-    api_key, secret_key = _resolve_platform_keys(environ)
+    resolved_base_url, api_key, secret_key = _resolve_platform_credentials(
+        base_url, environ
+    )
     secret_plan = _auth_secret_plan(api_key, secret_key)
 
     if destination is not None:
