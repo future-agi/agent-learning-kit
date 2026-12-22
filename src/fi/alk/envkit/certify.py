@@ -1318,6 +1318,17 @@ class _RunContext:
         )
 
 
+def _format_sandbox_violation_detail(
+    roles: Sequence[str],
+    violations: Sequence[str],
+) -> str:
+    roles_label = ", ".join(dict.fromkeys(roles)) or "child"
+    sample = ", ".join(list(dict.fromkeys(violations))[:5])
+    if sample:
+        return f"Isolated {roles_label} child violated sandbox policy: {sample}"
+    return f"Isolated {roles_label} child violated sandbox policy"
+
+
 def _grade_runs_in_verifier(
     host: PackageHost,
     runs: Sequence[FinishedRun | None],
@@ -1447,8 +1458,19 @@ def _run_python_wheel_checks_c2_c3(
     except (IsolationError, PackageHostError) as exc:
         return _infra_error("isolation_unavailable", str(exc))
 
+    nop_sandbox_violations = host.sandbox_violations
+    nop_sandbox_roles = host.sandbox_violation_roles
     nop_lingering = host.lingering_processes_detected
     ref_lingering = False
+    ref_sandbox_violations: list[str] = []
+
+    def _collect_reference_signals(ref_child: ReferenceChild) -> None:
+        nonlocal ref_lingering
+        if ref_child.lingering_processes_detected:
+            ref_lingering = True
+        for item in ref_child.sandbox_violations:
+            if item not in ref_sandbox_violations:
+                ref_sandbox_violations.append(item)
 
     nop_passed_list: list[bool | None] = []
     for idx, outcome in enumerate(nop_outcomes):
@@ -1483,8 +1505,7 @@ def _run_python_wheel_checks_c2_c3(
                     if reference is None or not reference.is_alive:
                         if reference is not None:
                             reference.close()
-                            if reference.lingering_processes_detected:
-                                ref_lingering = True
+                            _collect_reference_signals(reference)
                         reference = ReferenceChild(
                             mode=host.isolation_mode,
                             payload=host.payload,
@@ -1524,10 +1545,10 @@ def _run_python_wheel_checks_c2_c3(
                         reference.solve(task, _forward_tool_call)
                     except (PackageChildError, ChildTimeoutError) as exc:
                         ref_error = str(exc)
+                        _collect_reference_signals(reference)
                         if not reference.is_alive:
                             reference.close()
-                            if reference.lingering_processes_detected:
-                                ref_lingering = True
+                            _collect_reference_signals(reference)
                             reference = None
 
                     if world.is_alive:
@@ -1556,16 +1577,14 @@ def _run_python_wheel_checks_c2_c3(
                         world = None
                     if reference is not None and not reference.is_alive:
                         reference.close()
-                        if reference.lingering_processes_detected:
-                            ref_lingering = True
+                        _collect_reference_signals(reference)
                         reference = None
                 except PackageHostError as exc:
                     return _infra_error("isolation_unavailable", str(exc))
         finally:
             if reference is not None:
                 reference.close()
-                if reference.lingering_processes_detected:
-                    ref_lingering = True
+                _collect_reference_signals(reference)
             if world is not None:
                 world.close()
 
@@ -1637,7 +1656,16 @@ def _run_python_wheel_checks_c2_c3(
     flaky = [item for item in outcomes if item.verdict == "flaky"]
     unavailable = [item for item in outcomes if item.verdict == "unavailable"]
 
-    if nop_lingering:
+    if nop_sandbox_violations:
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.FAILED,
+            "sandbox_violation",
+            _format_sandbox_violation_detail(
+                nop_sandbox_roles, nop_sandbox_violations
+            ),
+        )
+    elif nop_lingering:
         c3 = CheckResult(
             CheckId.C3,
             CheckStatus.FAILED,
@@ -1670,7 +1698,20 @@ def _run_python_wheel_checks_c2_c3(
             f"{total_checked} of {total_checked} tasks failed nop as expected",
         )
 
-    if host.lingering_processes_detected or ref_lingering:
+    all_sandbox_violations = list(
+        dict.fromkeys([*host.sandbox_violations, *ref_sandbox_violations])
+    )
+    if all_sandbox_violations:
+        sandbox_roles = list(host.sandbox_violation_roles)
+        if ref_sandbox_violations and "reference" not in sandbox_roles:
+            sandbox_roles.append("reference")
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.FAILED,
+            "sandbox_violation",
+            _format_sandbox_violation_detail(sandbox_roles, all_sandbox_violations),
+        )
+    elif host.lingering_processes_detected or ref_lingering:
         lingering_sources = list(host.lingering_roles)
         if ref_lingering and "reference" not in lingering_sources:
             lingering_sources.append("reference")
@@ -2633,6 +2674,19 @@ def _certify_python_wheel(
                 checks=[c1],
             )
         except PackageChildError as exc:
+            if exc.code == "sandbox_violation" or host.sandbox_violations_detected:
+                detail = _format_sandbox_violation_detail(
+                    host.sandbox_violation_roles or ("world",),
+                    host.sandbox_violations or (str(exc),),
+                )
+                c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "sandbox_violation", detail)
+                return ctx.fail(
+                    CertificationStatus.REJECTED,
+                    EXIT_REJECTED,
+                    "sandbox_violation",
+                    detail,
+                    checks=[c1],
+                )
             code = (
                 "world_imports_withheld"
                 if exc.exception_type in {"ModuleNotFoundError", "ImportError", "FileNotFoundError"}
@@ -2649,6 +2703,20 @@ def _certify_python_wheel(
                 EXIT_UNMEASURED,
                 "isolation_unavailable",
                 str(exc),
+                checks=[c1],
+            )
+
+        if host.sandbox_violations_detected:
+            detail = _format_sandbox_violation_detail(
+                host.sandbox_violation_roles,
+                host.sandbox_violations,
+            )
+            c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "sandbox_violation", detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                "sandbox_violation",
+                detail,
                 checks=[c1],
             )
 
@@ -2747,6 +2815,19 @@ def _certify_python_wheel(
                 checks=[c1],
             )
         except PackageChildError as exc:
+            if exc.code == "sandbox_violation" or host.sandbox_violations_detected:
+                detail = _format_sandbox_violation_detail(
+                    host.sandbox_violation_roles or ("verifier",),
+                    host.sandbox_violations or (str(exc),),
+                )
+                c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "sandbox_violation", detail)
+                return ctx.fail(
+                    CertificationStatus.REJECTED,
+                    EXIT_REJECTED,
+                    "sandbox_violation",
+                    detail,
+                    checks=[c1, c7],
+                )
             c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "task_load_failed", str(exc))
             return ctx.fail(
                 CertificationStatus.REJECTED,
@@ -2762,6 +2843,20 @@ def _certify_python_wheel(
                 "isolation_unavailable",
                 str(exc),
                 checks=[c1],
+            )
+
+        if host.sandbox_violations_detected:
+            detail = _format_sandbox_violation_detail(
+                host.sandbox_violation_roles,
+                host.sandbox_violations,
+            )
+            c7 = CheckResult(CheckId.C7, CheckStatus.FAILED, "sandbox_violation", detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                "sandbox_violation",
+                detail,
+                checks=[c1, c7],
             )
 
         if host.lingering_processes_detected:
@@ -2996,7 +3091,17 @@ def _certify_python_wheel(
                 and sealed_first.public_suite_archive_sha256
                 == sealed_second.public_suite_archive_sha256
             )
-            if host.lingering_processes_detected:
+            if host.sandbox_violations_detected:
+                c6 = CheckResult(
+                    CheckId.C6,
+                    CheckStatus.FAILED,
+                    "sandbox_violation",
+                    _format_sandbox_violation_detail(
+                        host.sandbox_violation_roles,
+                        host.sandbox_violations,
+                    ),
+                )
+            elif host.lingering_processes_detected:
                 c6 = CheckResult(
                     CheckId.C6,
                     CheckStatus.FAILED,

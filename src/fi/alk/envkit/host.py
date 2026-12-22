@@ -18,6 +18,7 @@ import functools
 import json
 import math
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -97,6 +98,8 @@ _GRACEFUL_CLOSE_TIMEOUT_SECONDS: Final[float] = 2.0
 _SUPERVISOR_TERM_TIMEOUT_SECONDS: Final[float] = 5.0
 _INIT_EXIT_TIMEOUT_SECONDS: Final[float] = 5.0
 _INIT_POLL_INTERVAL_SECONDS: Final[float] = 0.02
+_PROCESS_SWEEP_TIMEOUT_SECONDS: Final[float] = 1.0
+_MAX_RECORDED_SANDBOX_VIOLATIONS: Final[int] = 32
 _VALID_SPLITS: Final[frozenset[str]] = frozenset({"train", "validation", "test"})
 _FAULT_MODE_SET: Final[frozenset[str]] = frozenset(FAULT_MODES)
 _EVIDENCE_KEYS: Final[frozenset[str]] = frozenset(
@@ -716,6 +719,120 @@ class EpisodeResult:
     reference_error: str | None = None
 
 
+@dataclass(frozen=True)
+class _ProcStatEntry:
+    pid: int
+    state: str
+    ppid: int
+    pgid: int
+    sid: int
+    starttime: int
+
+
+def _read_proc_stat_table() -> dict[int, _ProcStatEntry] | None:
+    if not os.path.isdir("/proc"):
+        return None
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    table: dict[int, _ProcStatEntry] = {}
+    for entry in names:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            raw = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 20:
+            continue
+        try:
+            table[pid] = _ProcStatEntry(
+                pid=pid,
+                state=fields[0],
+                ppid=int(fields[1]),
+                pgid=int(fields[2]),
+                sid=int(fields[3]),
+                starttime=int(fields[19]),
+            )
+        except ValueError:
+            continue
+    return table
+
+
+def _is_root_alive_in_table(
+    table: Mapping[int, _ProcStatEntry],
+    root_pid: int,
+) -> bool:
+    entry = table.get(root_pid)
+    return entry is not None and entry.state not in ("Z", "X")
+
+
+def _find_lingering_entries(
+    table: Mapping[int, _ProcStatEntry],
+    *,
+    root_pid: int,
+    include_group: bool,
+) -> list[_ProcStatEntry]:
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, entry in table.items():
+        children_by_ppid.setdefault(entry.ppid, []).append(pid)
+
+    matched: dict[int, _ProcStatEntry] = {}
+    visited: set[int] = {root_pid}
+    stack: list[int] = list(children_by_ppid.get(root_pid, ()))
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        entry = table.get(current)
+        if entry is not None and entry.state not in ("Z", "X"):
+            matched[current] = entry
+        stack.extend(children_by_ppid.get(current, ()))
+
+    if include_group:
+        host_pid = os.getpid()
+        host_pgid = os.getpgrp()
+        host_sid = os.getsid(0) if hasattr(os, "getsid") else host_pgid
+        check_pgid = root_pid != host_pgid
+        check_sid = root_pid != host_sid
+        for pid, entry in table.items():
+            if pid == root_pid or pid == host_pid or entry.state in ("Z", "X"):
+                continue
+            if (check_pgid and entry.pgid == root_pid) or (
+                check_sid and entry.sid == root_pid
+            ):
+                matched[pid] = entry
+
+    return [matched[pid] for pid in sorted(matched)]
+
+
+def _kill_entries_sigkill(entries: list[_ProcStatEntry]) -> None:
+    host_pid = os.getpid()
+    for entry in entries:
+        if entry.pid <= 0 or entry.pid == host_pid:
+            continue
+        try:
+            os.kill(entry.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _kill_pid_group(pgid: int) -> None:
+    if pgid <= 0 or pgid == os.getpid() or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -772,8 +889,12 @@ class _ManagedChild:
         self._namespace_init_pid: int | None = None
         self._init_reply: dict[str, Any] = {}
         self._ready_received: bool = False
+        self._untrusted_code_started: bool = False
+        self._child_pgid: int | None = None
         self._lingering_pids: tuple[int, ...] = ()
         self._close_timed_out: bool = False
+        self._close_protocol_failed: bool = False
+        self._sandbox_violations: list[str] = []
 
         raw_child = handler_host._Child(
             mode.value,
@@ -790,6 +911,9 @@ class _ManagedChild:
                 raise PackageHostError(
                     f"Isolated {role.value} child failed startup handshake: {ready!r}"
                 )
+            raw_pgid = ready.get("pgid")
+            if isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool) and raw_pgid > 0:
+                self._child_pgid = raw_pgid
             self._ready_received = True
             if mode is IsolationMode.NAMESPACE:
                 self._namespace_init_pid = self._enter_pid_namespace(deadline)
@@ -836,8 +960,47 @@ class _ManagedChild:
         return self._close_timed_out
 
     @property
+    def close_protocol_failed(self) -> bool:
+        return self._close_protocol_failed
+
+    @property
     def lingering_processes_detected(self) -> bool:
-        return bool(self._lingering_pids) or self._close_timed_out
+        return (
+            bool(self._lingering_pids)
+            or self._close_timed_out
+            or self._close_protocol_failed
+        )
+
+    @property
+    def sandbox_violations(self) -> tuple[str, ...]:
+        return tuple(self._sandbox_violations)
+
+    @property
+    def sandbox_violations_detected(self) -> bool:
+        return bool(self._sandbox_violations)
+
+    def _record_sandbox_violations(self, message: Any) -> None:
+        if not isinstance(message, Mapping):
+            return
+        added = False
+        raw_violations = message.get("sandbox_violations")
+        if isinstance(raw_violations, list):
+            for item in raw_violations:
+                if (
+                    isinstance(item, str)
+                    and item
+                    and len(self._sandbox_violations) < _MAX_RECORDED_SANDBOX_VIOLATIONS
+                ):
+                    if item not in self._sandbox_violations:
+                        self._sandbox_violations.append(item)
+                    added = True
+        if not added and message.get("code") == "sandbox_violation":
+            detail = str(message.get("error") or "sandbox_violation")
+            if (
+                len(self._sandbox_violations) < _MAX_RECORDED_SANDBOX_VIOLATIONS
+                and detail not in self._sandbox_violations
+            ):
+                self._sandbox_violations.append(detail)
 
     def _require_alive(self) -> handler_host._Child:
         if self._child is None or self._child.process.poll() is not None:
@@ -855,11 +1018,13 @@ class _ManagedChild:
     def _receive_raw(self, deadline: float) -> dict[str, Any]:
         child = self._require_alive()
         try:
-            return child.receive(deadline)
+            message = child.receive(deadline)
         except handler_host.HandlerTimeout as exc:
             raise ChildTimeoutError(str(exc)) from exc
         except handler_host.HandlerHostError as exc:
             raise PackageHostError(str(exc)) from exc
+        self._record_sandbox_violations(message)
+        return message
 
     def _request(
         self,
@@ -976,6 +1141,7 @@ class _ManagedChild:
         flush_batch()
 
         try:
+            self._untrusted_code_started = True
             self._send_raw({"op": "init_finish"})
             finish_reply = self._receive_raw(deadline)
         except PackageHostError as exc:
@@ -1001,14 +1167,71 @@ class _ManagedChild:
             )
         self._init_reply = finish_reply
 
+    def _sweep_process_mode_stragglers(
+        self,
+        *,
+        root_pid: int,
+        pre_close_descendants: Mapping[int, int],
+        found_lingering: dict[int, int],
+    ) -> None:
+        if self._child_pgid == root_pid:
+            _kill_pid_group(root_pid)
+        tracked: dict[int, int] = dict(pre_close_descendants)
+        tracked.update(found_lingering)
+
+        deadline = time.monotonic() + _PROCESS_SWEEP_TIMEOUT_SECONDS
+        while True:
+            table = _read_proc_stat_table()
+            if table is None:
+                return
+            to_kill: list[_ProcStatEntry] = _find_lingering_entries(
+                table, root_pid=root_pid, include_group=True
+            )
+            seen_pids = {entry.pid for entry in to_kill}
+            for entry in to_kill:
+                found_lingering[entry.pid] = entry.starttime
+                tracked[entry.pid] = entry.starttime
+            for pid, expected_start in list(tracked.items()):
+                entry = table.get(pid)
+                if (
+                    entry is None
+                    or entry.state in ("Z", "X")
+                    or (expected_start and entry.starttime != expected_start)
+                ):
+                    continue
+                found_lingering[pid] = entry.starttime
+                if pid not in seen_pids:
+                    to_kill.append(entry)
+                    seen_pids.add(pid)
+            if not to_kill:
+                return
+            _kill_entries_sigkill(to_kill)
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(_INIT_POLL_INTERVAL_SECONDS)
+
     def close(self) -> None:
         child = self._child
         if child is None:
             return
+        pre_close_descendants: dict[int, int] = {}
+        found_lingering: dict[int, int] = {}
+        root_pid = (
+            self._namespace_init_pid
+            if self.mode is IsolationMode.NAMESPACE
+            else self._pid
+        )
         try:
             graceful_timed_out = False
             close_reply: dict[str, Any] | None = None
             if self._ready_received and child.process.poll() is None:
+                if self.mode is IsolationMode.PROCESS and root_pid is not None:
+                    pre_table = _read_proc_stat_table()
+                    if pre_table is not None:
+                        for entry in _find_lingering_entries(
+                            pre_table, root_pid=root_pid, include_group=True
+                        ):
+                            pre_close_descendants[entry.pid] = entry.starttime
                 try:
                     child.send({"op": "close"})
                     close_reply = child.receive(
@@ -1017,7 +1240,75 @@ class _ManagedChild:
                 except handler_host.HandlerTimeout:
                     graceful_timed_out = True
                 except (handler_host.HandlerHostError, OSError):
-                    pass
+                    if self._untrusted_code_started:
+                        self._close_protocol_failed = True
+
+                if close_reply is not None:
+                    self._record_sandbox_violations(close_reply)
+
+                if not graceful_timed_out and close_reply is not None:
+                    valid_handshake = (
+                        isinstance(close_reply, dict)
+                        and close_reply.get("ok") is True
+                        and close_reply.get("awaiting_exit") is True
+                    )
+                    if not valid_handshake:
+                        if self._untrusted_code_started:
+                            self._close_protocol_failed = True
+                    else:
+                        proc_table = _read_proc_stat_table()
+                        if proc_table is not None and root_pid is not None:
+                            if (
+                                child.process.poll() is not None
+                                or not _is_root_alive_in_table(proc_table, root_pid)
+                            ):
+                                if self._untrusted_code_started:
+                                    self._close_protocol_failed = True
+                            else:
+                                lingering_entries = _find_lingering_entries(
+                                    proc_table,
+                                    root_pid=root_pid,
+                                    include_group=(self.mode is IsolationMode.PROCESS),
+                                )
+                                for entry in lingering_entries:
+                                    found_lingering[entry.pid] = entry.starttime
+                                post_table = _read_proc_stat_table()
+                                if (
+                                    post_table is not None
+                                    and not _is_root_alive_in_table(post_table, root_pid)
+                                ):
+                                    if self._untrusted_code_started:
+                                        self._close_protocol_failed = True
+                                elif (
+                                    self.mode is IsolationMode.PROCESS
+                                    and lingering_entries
+                                ):
+                                    for _ in range(5):
+                                        _kill_entries_sigkill(lingering_entries)
+                                        rescan = _read_proc_stat_table()
+                                        if rescan is None or not _is_root_alive_in_table(
+                                            rescan, root_pid
+                                        ):
+                                            break
+                                        lingering_entries = _find_lingering_entries(
+                                            rescan,
+                                            root_pid=root_pid,
+                                            include_group=True,
+                                        )
+                                        for entry in lingering_entries:
+                                            found_lingering[entry.pid] = entry.starttime
+                                        if not lingering_entries:
+                                            break
+                                        time.sleep(_INIT_POLL_INTERVAL_SECONDS)
+                        elif child.process.poll() is not None:
+                            if self._untrusted_code_started:
+                                self._close_protocol_failed = True
+
+                        try:
+                            child.send({"op": "terminate"})
+                        except (handler_host.HandlerHostError, OSError):
+                            pass
+
                 if not graceful_timed_out and child.process.poll() is None:
                     try:
                         child.process.wait(timeout=_GRACEFUL_CLOSE_TIMEOUT_SECONDS)
@@ -1028,14 +1319,19 @@ class _ManagedChild:
             if isinstance(close_reply, dict):
                 raw_lingering = close_reply.get("lingering_pids")
                 if isinstance(raw_lingering, list):
-                    valid_pids = tuple(
-                        pid
-                        for pid in raw_lingering
-                        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-                    )
-                    if valid_pids:
-                        self._lingering_pids = valid_pids
+                    for pid in raw_lingering:
+                        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                            found_lingering.setdefault(pid, 0)
             if child.process.poll() is None:
+                if self.mode is IsolationMode.PROCESS and root_pid is not None:
+                    proc_table = _read_proc_stat_table()
+                    if proc_table is not None:
+                        lingering_entries = _find_lingering_entries(
+                            proc_table, root_pid=root_pid, include_group=True
+                        )
+                        for entry in lingering_entries:
+                            found_lingering[entry.pid] = entry.starttime
+                        _kill_entries_sigkill(lingering_entries)
                 # Signal the outer supervisor with SIGTERM first so it kills PID 1
                 # and waits until the entire PID namespace is reaped.
                 try:
@@ -1050,6 +1346,16 @@ class _ManagedChild:
             if child.process.poll() is None:
                 child.process.kill()
                 child.process.wait()
+
+            if self.mode is IsolationMode.PROCESS and root_pid is not None:
+                self._sweep_process_mode_stragglers(
+                    root_pid=root_pid,
+                    pre_close_descendants=pre_close_descendants,
+                    found_lingering=found_lingering,
+                )
+
+            if found_lingering:
+                self._lingering_pids = tuple(sorted(found_lingering))
         finally:
             self._child = None
 
@@ -1514,6 +1820,8 @@ class PackageHost:
         self._last_world_closed_at: float | None = None
         self._last_verifier_started_at: float | None = None
         self._lingering_roles: list[str] = []
+        self._sandbox_violations: list[str] = []
+        self._sandbox_violation_roles: list[str] = []
 
     @classmethod
     def from_directory(
@@ -1609,29 +1917,65 @@ class PackageHost:
     def lingering_roles(self) -> tuple[str, ...]:
         return tuple(self._lingering_roles)
 
+    @property
+    def sandbox_violations(self) -> tuple[str, ...]:
+        collected = list(self._sandbox_violations)
+        for active in (self._world_child, self._verifier_child, self._reference_child):
+            if active is None:
+                continue
+            for item in active.sandbox_violations:
+                if item not in collected:
+                    collected.append(item)
+        return tuple(collected)
+
+    @property
+    def sandbox_violation_roles(self) -> tuple[str, ...]:
+        roles = list(self._sandbox_violation_roles)
+        for active in (self._world_child, self._verifier_child, self._reference_child):
+            if (
+                active is not None
+                and active.sandbox_violations_detected
+                and active.role.value not in roles
+            ):
+                roles.append(active.role.value)
+        return tuple(roles)
+
+    @property
+    def sandbox_violations_detected(self) -> bool:
+        return bool(self.sandbox_violations)
+
     def _current_isolation_mode(self) -> IsolationMode:
         return resolve_isolation_mode(hosted=self._hosted, environ=self._environ)
 
-    def _record_lingering(self, child: _ManagedChild) -> None:
+    def _record_child_signals(self, child: _ManagedChild) -> None:
         if (
             child.lingering_processes_detected
             and child.role.value not in self._lingering_roles
         ):
             self._lingering_roles.append(child.role.value)
+        if child.sandbox_violations_detected:
+            if child.role.value not in self._sandbox_violation_roles:
+                self._sandbox_violation_roles.append(child.role.value)
+            for item in child.sandbox_violations:
+                if (
+                    len(self._sandbox_violations) < _MAX_RECORDED_SANDBOX_VIOLATIONS
+                    and item not in self._sandbox_violations
+                ):
+                    self._sandbox_violations.append(item)
 
     def _on_world_closed(self, child: _ManagedChild) -> None:
         self._last_world_closed_at = child.closed_at
-        self._record_lingering(child)
+        self._record_child_signals(child)
         if self._world_child is child:
             self._world_child = None
 
     def _on_verifier_closed(self, child: _ManagedChild) -> None:
-        self._record_lingering(child)
+        self._record_child_signals(child)
         if self._verifier_child is child:
             self._verifier_child = None
 
     def _on_reference_closed(self, child: _ManagedChild) -> None:
-        self._record_lingering(child)
+        self._record_child_signals(child)
         if self._reference_child is child:
             self._reference_child = None
 
