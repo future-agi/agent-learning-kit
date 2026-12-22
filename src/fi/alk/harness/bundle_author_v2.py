@@ -5749,37 +5749,49 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
     return None
 
 
+_SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+
+
 def _python_bound_script_index(
     parts: Sequence[str], bound: list[dict[str, str]], folder: str
 ) -> int | None:
-    """Index of a bound ``.py`` script started directly by a Python interpreter."""
-    for index, part in enumerate(parts[:-1]):
-        if not _INTERPRETER.fullmatch(Path(part).name):
+    """Index of a bound ``.py`` script started directly by a Python interpreter
+    with no unknown command or environment-clearing wrapper running before it."""
+    if len(parts) < 2:
+        return None
+    cursor = 0
+    if Path(parts[0]).name == "env":
+        cursor = 1
+        while cursor < len(parts) and _SAFE_ENV_ASSIGN_RE.fullmatch(parts[cursor]):
+            if parts[cursor].split("=", 1)[0] == "PYTHONPATH":
+                return None
+            cursor += 1
+    if cursor >= len(parts) - 1 or not _INTERPRETER.fullmatch(Path(parts[cursor]).name):
+        return None
+    cursor += 1
+    while cursor < len(parts):
+        token = parts[cursor]
+        if token == "-m" or token == "-c":
+            return None
+        if token in _PYTHON_VALUE_FLAGS:
+            cursor += 2
             continue
-        cursor = index + 1
-        while cursor < len(parts):
-            token = parts[cursor]
-            if token == "-m" or token == "-c":
-                break
-            if token in _PYTHON_VALUE_FLAGS:
-                cursor += 2
-                continue
-            if any(
-                token.startswith(flag) and len(token) > len(flag)
-                for flag in _PYTHON_VALUE_FLAGS
-            ):
-                cursor += 1
-                continue
-            if (
-                token.startswith("-")
-                and len(token) > 1
-                and all(ch in _PYTHON_FLAGS for ch in token[1:])
-            ):
-                cursor += 1
-                continue
-            if token.endswith(".py") and _bound_files([token], bound, folder):
-                return cursor
-            break
+        if any(
+            token.startswith(flag) and len(token) > len(flag)
+            for flag in _PYTHON_VALUE_FLAGS
+        ):
+            cursor += 1
+            continue
+        if (
+            token.startswith("-")
+            and len(token) > 1
+            and all(ch in _PYTHON_FLAGS for ch in token[1:])
+        ):
+            cursor += 1
+            continue
+        if token.endswith(".py") and _bound_files([token], bound, folder):
+            return cursor
+        return None
     return None
 
 
@@ -5787,29 +5799,20 @@ _DOOR_SHELL_ENV_CLEAR_RE = re.compile(
     r"(?:^|[;&|(\n])\s*(?:\S*/)?env(?:\s+(?:--[a-z-]+(?:=\S+)?|-[A-Za-z0-9]+|-|[A-Za-z_][A-Za-z0-9_]*=\S+))*"
 )
 _DOOR_SHELL_SCRIPT_RE = re.compile(
-    r"(?P<prefix>(?:\S*/)?python[0-9.]*(?:\s+(?:-[BObPdqsuv]+|-[WQX]\s+\S+))*)\s+(?P<script>[^\s'\"#;&|)]+\.py)(?=[\s'\"#;&|)]|$)"
+    r"(?P<prefix>(?:\S*/)?python[0-9.]*(?:\s+(?:-[BObPdqsuv]+|-[WX]\s+\S+))*)\s+(?P<script>[^\s'\"#;&|)]+\.py)(?=[\s'\"#;&|)]|$)"
 )
-
-
-def _command_overrides_pythonpath(parts: Sequence[str], script_idx: int) -> bool:
-    """True when the command replaces, unsets, or clears PYTHONPATH before invoking Python."""
-    in_env = False
-    for i, token in enumerate(parts[:script_idx]):
-        if "PYTHONPATH" in token:
-            return True
-        if token in {"-u", "--unset"} and i + 1 < script_idx and parts[i + 1] == "PYTHONPATH":
-            return True
-        if Path(token).name == "env":
-            in_env = True
-            continue
-        if in_env:
-            if token in {"-i", "--ignore-environment", "-"} or (
-                token.startswith("-") and not token.startswith("--") and "i" in token[1:]
-            ):
-                return True
-            if _INTERPRETER.fullmatch(Path(token).name):
-                in_env = False
-    return False
+_SHELL_SAFE_ASSIGN_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+)"
+)
+_SHELL_SAFE_CD_RE = re.compile(
+    r"cd\s+(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+)\s*(?=&&|;|\n)"
+)
+_SHELL_SAFE_EXPORT_RE = re.compile(
+    r"export(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+))+\s*(?=&&|;|\n)"
+)
+_SHELL_SAFE_ECHO_RE = re.compile(
+    r"echo(?:\s+(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+))*\s*(?=&&|;|\n)"
+)
 
 
 def _shell_clears_environment(shell_cmd: str) -> bool:
@@ -5824,99 +5827,116 @@ def _shell_clears_environment(shell_cmd: str) -> bool:
     return False
 
 
+def _consume_safe_heredoc_cat(shell_cmd: str, start: int) -> int | None:
+    """Consume a literal ``cat <<EOF\\n...\\nEOF`` statement if present at ``start``."""
+    match = re.match(
+        r"cat\s+<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[ \t]*\n",
+        shell_cmd[start:],
+    )
+    if not match:
+        return None
+    delim = match.group(1)
+    pos = start + match.end()
+    length = len(shell_cmd)
+    while pos < length:
+        nl = shell_cmd.find("\n", pos)
+        line_end = length if nl == -1 else nl
+        if shell_cmd[pos:line_end].strip() == delim:
+            return line_end + 1 if nl != -1 else length
+        if "$(" in shell_cmd[pos:line_end] or "`" in shell_cmd[pos:line_end]:
+            return None
+        pos = line_end + 1 if nl != -1 else length
+    return None
+
+
 def _shell_command_script_insert_offset(
     shell_cmd: str, bound: list[dict[str, str]], folder: str
 ) -> int | None:
-    """Return the character offset of the bound ``.py`` script inside an executable
-    command position of ``shell_cmd``, skipping comments, quotes, and heredocs."""
+    """Return the character offset of the bound ``.py`` script inside ``shell_cmd``
+    only when nothing unknown runs before Python (fail closed to unwrapped)."""
     length = len(shell_cmd)
     i = 0
-    in_single = False
-    in_double = False
-    in_heredoc_delim: str | None = None
-    at_command_start = True
-
     while i < length:
-        ch = shell_cmd[i]
-
-        if in_heredoc_delim is not None:
-            nl = shell_cmd.find("\n", i)
-            line_end = length if nl == -1 else nl
-            if shell_cmd[i:line_end].strip() == in_heredoc_delim:
-                in_heredoc_delim = None
-                at_command_start = True
-            i = line_end + 1 if nl != -1 else length
-            continue
-
-        if in_single:
-            if ch == "'":
-                in_single = False
+        # Skip whitespace and comments between statements.
+        while i < length and shell_cmd[i] in " \t\r\n":
             i += 1
-            continue
-
-        if in_double:
-            if ch == "\\" and i + 1 < length:
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-
-        if ch == "\\" and i + 1 < length:
-            i += 2
-            at_command_start = False
-            continue
-        if ch == "'":
-            in_single = True
-            at_command_start = False
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            at_command_start = False
-            i += 1
-            continue
-        if ch == "#":
+        if i >= length:
+            return None
+        if shell_cmd[i] == "#":
             nl = shell_cmd.find("\n", i)
             if nl == -1:
-                break
+                return None
             i = nl + 1
-            at_command_start = True
-            continue
-        if ch == "<" and shell_cmd[i : i + 2] == "<<" and not shell_cmd[i : i + 3] == "<<<":
-            rest = shell_cmd[i + 2 :].lstrip("-\t ")
-            delim_match = re.match(r"['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", rest)
-            nl = shell_cmd.find("\n", i)
-            if delim_match and nl != -1:
-                in_heredoc_delim = delim_match.group(1)
-                i = nl + 1
-                continue
-        if ch in ";\n|&(":
-            at_command_start = True
-            i += 1
-            continue
-        if ch.isspace():
-            i += 1
             continue
 
-        if at_command_start:
-            # Allow leading `exec`, `env [VAR=VAL ...]`, or `VAR=VAL` prefixes before python.
-            lead = shell_cmd[i:]
-            lead_match = re.match(
-                r"(?:(?:exec|command)\s+|(?:\S*/)?env\s+|(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+))",
-                lead,
-            )
-            if lead_match:
-                i += lead_match.end()
+        # Check for a safe direct python invocation with optional exec/command/env/VAR=VAL prefixes.
+        probe = i
+        while probe < length:
+            lead = shell_cmd[probe:]
+            exec_match = re.match(r"(?:exec|command)\s+", lead)
+            if exec_match:
+                probe += exec_match.end()
                 continue
-            py_match = _DOOR_SHELL_SCRIPT_RE.match(lead)
-            if py_match:
-                script_tok = py_match.group("script")
-                if _bound_files([script_tok], bound, folder):
-                    return i + py_match.start("script")
-            at_command_start = False
-        i += 1
+            env_match = re.match(r"(?:\S*/)?env(?:\s+|$)", lead)
+            if env_match:
+                after_env = probe + env_match.end()
+                while after_env < length:
+                    assign = _SHELL_SAFE_ASSIGN_RE.match(shell_cmd[after_env:])
+                    if not assign:
+                        break
+                    after_env += assign.end()
+                    while after_env < length and shell_cmd[after_env] in " \t":
+                        after_env += 1
+                # Any flag to env (-i, -u, --unset, -) stays at after_env and fails _DOOR_SHELL_SCRIPT_RE.
+                probe = after_env
+                continue
+            assign_match = _SHELL_SAFE_ASSIGN_RE.match(lead)
+            if assign_match and probe + assign_match.end() < length and shell_cmd[probe + assign_match.end()] in " \t":
+                probe += assign_match.end()
+                while probe < length and shell_cmd[probe] in " \t":
+                    probe += 1
+                continue
+            break
+
+        py_match = _DOOR_SHELL_SCRIPT_RE.match(shell_cmd[probe:])
+        if py_match:
+            script_tok = py_match.group("script")
+            if _bound_files([script_tok], bound, folder):
+                return probe + py_match.start("script")
+            return None
+
+        # Otherwise allow only strictly known harmless statements before Python.
+        cat_next = _consume_safe_heredoc_cat(shell_cmd, i)
+        if cat_next is not None:
+            i = cat_next
+            continue
+
+        advanced = None
+        for safe_re in (_SHELL_SAFE_CD_RE, _SHELL_SAFE_EXPORT_RE, _SHELL_SAFE_ECHO_RE):
+            m = safe_re.match(shell_cmd[i:])
+            if m:
+                advanced = i + m.end()
+                break
+        if advanced is None:
+            # Bare assignment statement: VAR=VAL; or VAR=VAL &&
+            bare = re.match(
+                r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"(?:[^\"\\$`]|\\.)*\"|[^\s'\"#;&|()$`<>]+)\s*)+(?=&&|;|\n)",
+                shell_cmd[i:],
+            )
+            if bare:
+                advanced = i + bare.end()
+        if advanced is None:
+            # Unknown command (`.`, `source`, `eval`, `set`, `./entry.sh`, `env -i`, etc.):
+            # stop wrapping so the agent starts normally as on dev.
+            return None
+
+        i = advanced
+        if shell_cmd[i : i + 2] == "&&":
+            i += 2
+        elif i < length and shell_cmd[i] in ";\n":
+            i += 1
+        else:
+            return None
     return None
 
 
@@ -5937,8 +5957,6 @@ def wrap_bound_script_for_door(
         return command
     script_idx = _python_bound_script_index(parts, bound, folder)
     if script_idx is not None:
-        if _command_overrides_pythonpath(parts, script_idx):
-            return command
         return [
             *head,
             *parts[:script_idx],

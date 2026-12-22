@@ -38,7 +38,7 @@ class _DoorRecorder:
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = (
                     json.loads(self.rfile.read(length).decode("utf-8"))
@@ -63,7 +63,7 @@ class _DoorRecorder:
                 self.end_headers()
                 self.wfile.write(payload)
 
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: object) -> None:
                 return
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -128,8 +128,39 @@ def test_wrap_bound_script_preserves_shell_expansions_redirections_and_skips_pyt
         ["env", "--unset=PYTHONPATH", "python", "src/agent.py"],
         ["env", "-i", "PATH=/usr/bin", "python", "src/agent.py"],
         ["env", "--ignore-environment", "python", "src/agent.py"],
+        # Unknown commands, entrypoints, sourced env files, eval, set -a, or $@ wrappers before Python.
+        ["./entry.sh", "python", "src/agent.py"],
+        ["sh", "-c", ". ./env.sh && exec python src/agent.py"],
+        ["sh", "-c", "source ./env.sh && exec python src/agent.py"],
+        ["sh", "-c", 'eval "$(cat env.sh)" && python src/agent.py'],
+        ["sh", "-c", "set -a && . .env && python src/agent.py"],
+        ["sh", "-c", "export $(cat .env) && python src/agent.py"],
+        ["sh", "-c", 'exec env -i PATH="$PATH" "$@"', "_", "python", "src/agent.py"],
     ):
         assert wrap_bound_script_for_door(isolated, bound) == isolated
+        entrypoint = {
+            "tool": "fetch_ticket",
+            "mode": "import",
+            "module": "src.agent",
+            "callable": "fetch_ticket",
+        }
+        proc = SourceProcess(
+            name="agent",
+            user="svc-agent",
+            working_directory=".",
+            run_command=isolated,
+            environment={},
+        )
+        door_proc = SourceProcess(
+            name="world-door",
+            user="svc-door",
+            working_directory="generated/world-door",
+            run_command=["python", "server.py"],
+            environment={},
+        )
+        assert "fetch_ticket" in door_unreached_tools(
+            [proc, door_proc], "agent", [entrypoint], "python"
+        )
 
     # Comments, echo strings, and heredocs are skipped while real starts are wrapped.
     echo_cmd = 'echo "python src/agent.py" && python src/agent.py'
