@@ -40,6 +40,8 @@ _READER_INSTRUCTIONS = (
     "the contract."
 )
 PROVIDER_IMPORT_PROFILE_PATH_ENV = "ALK_PROVIDER_IMPORT_PROFILE_PATH"
+READING_CALL_LIMIT_ENV = "ALK_READING_MAX_MODEL_CALLS"
+HOSTED_READING_CALL_LIMIT_ENV = "ALK_HOSTED_READING_MAX_MODEL_CALLS"
 # Said once when a model ends its turn without saving; every unattended reading uses these words.
 SUBMIT_REMINDER = (
     "Nothing was saved: you finished without calling submit_contract. Call it now "
@@ -135,6 +137,21 @@ def _eval_catalogue_briefing(available_evals: list[dict[str, Any]] | None) -> st
     )
 
 
+def _configured_reading_max_turns(default: int) -> int:
+    """Lift the default ``max_turns`` floor when a higher call budget is configured."""
+    for env_name in (READING_CALL_LIMIT_ENV, HOSTED_READING_CALL_LIMIT_ENV):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            configured = int(raw)
+        except ValueError:
+            continue
+        if configured > 0:
+            return max(default, configured)
+    return default
+
+
 def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     """The ``open_stage`` arguments a job's agent is read with, by a build or by a reading alone.
 
@@ -147,11 +164,12 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     metadata = metadata if isinstance(metadata, dict) else {}
     offered = metadata.get("available_evals")
     generic = metadata.get("generic_harness_v1") is True and not interactive
+    default_max_turns = 140 if generic else 70
     return {
         "available_evals": offered if isinstance(offered, list) else None,
         "require_setup_contract": generic,
         "provider_owned_tools": job is not None and provider_owns_tool_execution(job),
-        "max_turns": 140 if generic else 70,
+        "max_turns": _configured_reading_max_turns(default_max_turns),
         "declared_modality": job_declared_modality(job),
     }
 
