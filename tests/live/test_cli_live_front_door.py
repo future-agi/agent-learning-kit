@@ -752,7 +752,7 @@ def test_cli_gate_looping_agent_exits_one_and_provider_void_labelled_provider(
 
     assert exit_code == 1
     assert payload["status"] == "failed"
-    rows = {row["scenario"]: row for row in payload["scenarios"]}
+    rows = {row["scenario_id"]: row for row in payload["scenarios"]}
     assert rows["looping"]["verdict"] == "fail"
     assert rows["provider-outage"]["verdict"] == "void"
     assert rows["provider-outage"]["scored"] is False
