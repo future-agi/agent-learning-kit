@@ -1218,6 +1218,21 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_tau.out"
+      - name: Run live-lane CLI front-door tests
+        # Extras-free CLI front-door gate covering exit policy, void failure layers,
+        # and fixture capture. Fails if any test skips so regressions never hide.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q -rs --color=no \
+            tests/live/test_cli_live_front_door.py \
+            | tee "${RUNNER_TEMP:-/tmp}/live_front_door.out"
+          if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/live_front_door.out" \
+            || grep -Eq '[1-9][0-9]* (skipped|xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/live_front_door.out"; then
+            echo "Unexpected skipped/xfail test(s) in live-lane CLI front-door suite" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/live_front_door.out"
       - name: Run engine + dispatch + acceptance tests
         run: >-
           python -m pytest -q --durations=10
