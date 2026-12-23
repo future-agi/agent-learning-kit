@@ -1704,10 +1704,16 @@ def test_execution_trust_ci_noninteractive_requires_matching_trust_digest(
     )
     capsys.readouterr()
 
-    # Serve with matching --trust passes the trust gate (reaching the python_wheel serve check, not trust).
-    assert cli_main(["env", "serve", str(dest), "--trust", packed.package_digest]) == EXIT_BAD_INPUT
+    served_handles: list[envkit_cli.ServeHandle] = []
+    monkeypatch.setattr(
+        envkit_cli, "_run_serve_server", lambda handle: served_handles.append(handle)
+    )
+    assert cli_main(["env", "serve", str(dest), "--trust", packed.package_digest]) == EXIT_CERTIFIED
     serve_err = capsys.readouterr().err
     assert "--trust" not in serve_err
+    assert len(served_handles) == 1
+    assert "parcel_desk" in served_handles[0].environments
+    assert served_handles[0]._closed is True
 
     # Symlink pointing to the pulled directory cannot bypass the trust gate.
     symlink_dest = tmp_path / "pulled_symlink"
