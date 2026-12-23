@@ -176,6 +176,7 @@ class HTTPAgentWrapper(AgentWrapper):
         metadata: Optional[Mapping[str, Any]] = None,
         request_template: Any = None,
         response_path: str = "",
+        refusal_path: str = "",
         setup_requests: Optional[Sequence[Mapping[str, Any]]] = None,
         failure_rule: Optional[Mapping[str, Any]] = None,
         secret_values: Optional[Mapping[str, str]] = None,
@@ -211,9 +212,12 @@ class HTTPAgentWrapper(AgentWrapper):
         self.metadata = dict(metadata or {})
         self.request_template = request_template
         self.response_path = str(response_path or "").strip()
+        self.refusal_path = str(refusal_path or "").strip()
         self.sse = HTTPStreamSpec.model_validate(sse) if sse is not None else None
         if self.sse is not None and self.protocol != "json_template":
             raise ValueError("SSE transport requires a JSON template interface")
+        if self.refusal_path and self.sse is not None:
+            raise ValueError("runtime_refusal_path_unsupported_with_sse")
         self.setup_requests = [dict(item) for item in (setup_requests or [])]
         self.failure_rule = dict(failure_rule) if failure_rule else None
         self.secret_values = dict(secret_values) if secret_values is not None else None
@@ -1087,14 +1091,20 @@ class HTTPAgentWrapper(AgentWrapper):
                 or (
                     location_url
                     and _launch_response_needs_completion(
-                        payload, self.response_path, run_id=run_id
+                        payload,
+                        self.response_path,
+                        run_id=run_id,
+                        refusal_path=self.refusal_path,
                     )
                 )
                 or run_id
                 or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
             )
         if stream_url and _launch_response_needs_completion(
-            payload, self.response_path, run_id=run_id
+            payload,
+            self.response_path,
+            run_id=run_id,
+            refusal_path=self.refusal_path,
         ):
             return True
         return False
@@ -1282,11 +1292,13 @@ class HTTPAgentWrapper(AgentWrapper):
                         extracted = _extract_async_text(
                             fetched,
                             response_path=self.response_path,
+                            refusal_path=self.refusal_path,
                             run_id=run_id,
                         )
                         if candidate == location_url and not _async_payload_has_signal(
                             fetched,
                             response_path=self.response_path,
+                            refusal_path=self.refusal_path,
                             run_id=run_id,
                         ):
                             continue
@@ -1354,6 +1366,7 @@ class HTTPAgentWrapper(AgentWrapper):
                 _extract_async_text(
                     launch_payload,
                     response_path=self.response_path,
+                    refusal_path=self.refusal_path,
                     run_id=run_id,
                 )
                 or ""
@@ -1365,6 +1378,7 @@ class HTTPAgentWrapper(AgentWrapper):
             launch_text = _extract_async_text(
                 launch_payload,
                 response_path=self.response_path,
+                refusal_path=self.refusal_path,
                 run_id=run_id,
             )
             if launch_text:
@@ -1452,6 +1466,7 @@ class HTTPAgentWrapper(AgentWrapper):
                     terminal_msg = _extract_async_text(
                         data,
                         response_path=self.response_path,
+                        refusal_path=self.refusal_path,
                         run_id=run_id,
                     )
                     if terminal_msg:
@@ -1476,6 +1491,7 @@ class HTTPAgentWrapper(AgentWrapper):
                         extracted_any = _extract_async_text(
                             data,
                             response_path=self.response_path,
+                            refusal_path=self.refusal_path,
                             run_id=run_id,
                         )
                         if extracted_any and not (
@@ -1567,6 +1583,7 @@ class HTTPAgentWrapper(AgentWrapper):
                             final_text = _extract_async_text(
                                 payload,
                                 response_path=self.response_path,
+                                refusal_path=self.refusal_path,
                                 run_id=run_id,
                             )
                             collected_events.append(payload)
@@ -1736,7 +1753,10 @@ class HTTPAgentWrapper(AgentWrapper):
                     "Async status URL returned non-JSON response",
                 )
             has_signal = _async_payload_has_signal(
-                payload, response_path=self.response_path, run_id=run_id
+                payload,
+                response_path=self.response_path,
+                refusal_path=self.refusal_path,
+                run_id=run_id,
             )
             if status == 202 and not has_signal:
                 fallbacks = []
@@ -1767,7 +1787,10 @@ class HTTPAgentWrapper(AgentWrapper):
                     delay = min(delay * 2.0, max_delay)
                     continue
                 extracted = _extract_async_text(
-                    payload, response_path=self.response_path, run_id=run_id
+                    payload,
+                    response_path=self.response_path,
+                    refusal_path=self.refusal_path,
+                    run_id=run_id,
                 )
                 if not extracted and terminal == "completed":
                     extracted = (
@@ -2186,15 +2209,34 @@ class HTTPAgentWrapper(AgentWrapper):
         evidence_payload: Any = None,
     ) -> AgentResponse:
         if self.protocol == "json_template":
-            selected = (
-                content_override
-                if content_override is not None
-                else _select_response_value(payload, self.response_path, text=True)
-            )
+            if content_override is not None:
+                selected = content_override
+            else:
+                try:
+                    selected = _select_response_value(
+                        payload, self.response_path, text=True
+                    )
+                except ValueError:
+                    if not self.refusal_path:
+                        raise
+                    refusal = _select_refusal_text(
+                        evidence_payload if evidence_payload is not None else payload,
+                        self.refusal_path,
+                    )
+                    if not refusal:
+                        raise
+                    selected = refusal
             if isinstance(selected, Mapping):
                 raise ValueError(
                     "response_path must select chat content, not a JSON object"
                 )
+            if not _content_text(selected).strip() and self.refusal_path:
+                refusal = _select_refusal_text(
+                    evidence_payload if evidence_payload is not None else payload,
+                    self.refusal_path,
+                )
+                if refusal:
+                    selected = refusal
             if self.completed_tools or (
                 self.completed_tool_events
                 and self.completed_tool_events.source == "response"
@@ -2571,6 +2613,19 @@ def _select_response_value(payload: Any, path: str, *, text: bool = False) -> An
         raise ValueError(f"response_path cannot traverse segment: {raw}")
 
     return select(payload, 0)
+
+
+def _select_refusal_text(payload: Any, refusal_path: str) -> str:
+    """Select a non-empty refusal string from ``refusal_path`` (ignoring non-strings)."""
+    if not refusal_path:
+        return ""
+    try:
+        value = _select_response_value(payload, refusal_path, text=True)
+    except ValueError:
+        return ""
+    if isinstance(value, str) and value.strip():
+        return value
+    return ""
 
 
 # How a stream marks a tool call as an unfinished copy of a call it is still sending. These are
@@ -3172,7 +3227,11 @@ def _async_resource_ids(payload: Mapping[str, Any], endpoint: str) -> list[str]:
 
 
 def _async_payload_has_signal(
-    payload: Any, *, response_path: str, run_id: str | None
+    payload: Any,
+    *,
+    response_path: str,
+    run_id: str | None,
+    refusal_path: str = "",
 ) -> bool:
     if not isinstance(payload, Mapping):
         return False
@@ -3180,7 +3239,10 @@ def _async_payload_has_signal(
         _async_terminal_state(payload) is not None
         or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
         or _extract_async_text(
-            payload, response_path=response_path, run_id=run_id
+            payload,
+            response_path=response_path,
+            refusal_path=refusal_path,
+            run_id=run_id,
         )
     )
 
@@ -3259,20 +3321,35 @@ def _async_frame_terminal_state(event_name: str, data: Any) -> str | None:
 
 
 def _launch_response_needs_completion(
-    payload: Mapping[str, Any], response_path: str, *, run_id: str | None
+    payload: Mapping[str, Any],
+    response_path: str,
+    *,
+    run_id: str | None,
+    refusal_path: str = "",
 ) -> bool:
     if not response_path:
         return True
     try:
         selected = _select_response_value(payload, response_path, text=True)
     except ValueError:
+        selected = None
+    if isinstance(selected, Mapping):
         return True
-    if selected is None or isinstance(selected, Mapping):
+    if selected is None or (isinstance(selected, str) and not selected.strip()):
+        if (
+            refusal_path
+            and _async_status_value(payload) not in _ASYNC_IN_PROGRESS_STATUSES
+        ):
+            refusal = _select_refusal_text(payload, refusal_path).strip()
+            if (
+                refusal
+                and refusal.lower() not in _ASYNC_IN_PROGRESS_STATUSES
+                and (not run_id or refusal != run_id)
+            ):
+                return False
         return True
     if isinstance(selected, str):
         normalized = selected.strip()
-        if not normalized:
-            return True
         if normalized.lower() in _ASYNC_IN_PROGRESS_STATUSES:
             return True
         if run_id and normalized == run_id:
@@ -3311,6 +3388,7 @@ def _extract_async_text(
     payload: Any,
     *,
     response_path: str = "",
+    refusal_path: str = "",
     run_id: str | None = None,
     final_only: bool = False,
     search_events: bool = True,
@@ -3345,6 +3423,17 @@ def _extract_async_text(
                     return text
     if final_only:
         return ""
+    if (
+        refusal_path
+        and _async_status_value(payload) not in _ASYNC_IN_PROGRESS_STATUSES
+    ):
+        refusal = _select_refusal_text(payload, refusal_path).strip()
+        if (
+            refusal
+            and refusal.lower() not in _ASYNC_IN_PROGRESS_STATUSES
+            and (not run_id or refusal != run_id)
+        ):
+            return refusal
     for container in containers:
         if str(container.get("role") or "").lower() == "user":
             continue

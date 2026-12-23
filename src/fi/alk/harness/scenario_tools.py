@@ -3336,7 +3336,7 @@ def _surface_external_url_hosts(
 
     undeclared: set[str] = set()
     for match in _HTTP_URL_HOST_RE.finditer(f"{instruction_text}\n{initial_message}"):
-        host, is_loopback, is_local = _normalize_ip_or_host(match.group(1))
+        host, is_loopback, is_local = normalize_ip_or_host(match.group(1))
         if not host:
             continue
         if is_loopback or is_local or host.endswith(".test"):
@@ -3347,7 +3347,7 @@ def _surface_external_url_hosts(
     return sorted(undeclared)
 
 
-def _normalize_ip_or_host(raw: str) -> tuple[str, bool, bool]:
+def normalize_ip_or_host(raw: str) -> tuple[str, bool, bool]:
     """Return ``(canonical_host, is_loopback, is_local_tld)``."""
     cleaned = raw.strip().lower()
     if cleaned.startswith("[") and cleaned.endswith("]"):
@@ -3408,7 +3408,7 @@ def _surface_unserved_local_hosts(
 
     unserved: set[str] = set()
     for raw in raw_hosts:
-        host, is_loopback, is_local = _normalize_ip_or_host(raw)
+        host, is_loopback, is_local = normalize_ip_or_host(raw)
         if not host:
             continue
         if is_loopback:

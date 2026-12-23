@@ -42,6 +42,8 @@ from .actors import (
 from .bundle import BUNDLE_SCHEMA_VERSION, CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
+from .scenario_tools import normalize_ip_or_host
+from .input_requests import env_read_patterns_for, strip_comments_preserving_lines
 from .source_model import LogicalType
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
@@ -4757,8 +4759,7 @@ def _hands_off_to_livekit_cli(root: Path, entry: str) -> bool:
 
 
 _PORT_ENVIRONMENT_READ = re.compile(
-    r"""(?:environ(?:\.get\(\s*|\[\s*)|getenv\(\s*)["']PORT["']"""
-    r"""|(?:process|Bun)\.env\.PORT\b"""
+    r"""(?:environ(?:\.get\(\s*|\[\s*)|getenv\(\s*)["']PORT["']|(?:process|Bun)\.env\.PORT\b"""
 )
 _SOURCE_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx"}
 
@@ -4778,6 +4779,66 @@ def _reads_port_from_environment(root: Path) -> bool:
         except (OSError, RuntimeError):
             continue
         if _PORT_ENVIRONMENT_READ.search(text):
+            return True
+    return False
+
+
+def _port_env_patterns(name: str) -> tuple[re.Pattern[str], ...]:
+    escaped = re.escape(name)
+    bun = re.compile(
+        rf"""\bBun\.env(?:\.{escaped}\b|\[\s*["'`]{escaped}["'`]\s*\])"""
+    )
+    return (*env_read_patterns_for(name), bun)
+
+
+def _read_env_vars(root: Path, names: Sequence[str]) -> set[str]:
+    """Return which variables in ``names`` are read by any non-comment source line under ``root``."""
+    patterns = {name: _port_env_patterns(name) for name in dict.fromkeys(names)}
+    remaining = set(patterns)
+    found: set[str] = set()
+    if not remaining:
+        return found
+    for path in sorted(root.rglob("*")):
+        if path.suffix not in _SOURCE_SUFFIXES:
+            continue
+        relative = path.relative_to(root)
+        if any(part in _IGNORED_ARTIFACT_PARTS for part in relative.parts):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            continue
+        text = strip_comments_preserving_lines(path.name, raw_text)
+        matched = {
+            name
+            for name in remaining
+            if any(pat.search(text) for pat in patterns[name])
+        }
+        if matched:
+            found.update(matched)
+            remaining -= matched
+            if not remaining:
+                break
+    return found
+
+
+def _has_remote_service_peer(environment: Mapping[str, str], port_var: str) -> bool:
+    """Whether ``<X>_HOST`` or ``<X>_URL`` for ``<X>_PORT`` names a remote or malformed peer."""
+    prefix = port_var[:-4]
+    host = environment.get(f"{prefix}HOST")
+    if host is not None and host.strip() and not normalize_ip_or_host(host)[1]:
+        return True
+    raw_url = environment.get(f"{prefix}URL")
+    if raw_url is not None and raw_url.strip():
+        stripped = raw_url.strip()
+        candidate = stripped if "://" in stripped else f"//{stripped}"
+        try:
+            hostname = urlsplit(candidate).hostname
+        except ValueError:
+            return True
+        if not hostname or not normalize_ip_or_host(hostname)[1]:
             return True
     return False
 
@@ -6128,6 +6189,35 @@ def _launcher_wrapped_script_index(parts: Sequence[str]) -> int | None:
 _SAFE_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
+def _python_flag_cursor(tokens: Sequence[str], start: int = 1) -> int | None:
+    """Index of the first script or ``-m`` operand after Python interpreter flags."""
+    cursor = start
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token in {"-c", "--"}:
+            return None
+        if token == "-m" or (token.startswith("-m") and len(token) > 2):
+            return cursor
+        if token in _PYTHON_VALUE_FLAGS:
+            cursor += 2
+            continue
+        if any(
+            token.startswith(flag) and len(token) > len(flag)
+            for flag in _PYTHON_VALUE_FLAGS
+        ):
+            cursor += 1
+            continue
+        if (
+            token.startswith("-")
+            and len(token) > 1
+            and all(ch in _PYTHON_FLAGS for ch in token[1:])
+        ):
+            cursor += 1
+            continue
+        return cursor
+    return None
+
+
 def _python_bound_script_index(
     parts: Sequence[str], bound: list[dict[str, str]], folder: str
 ) -> int | None:
@@ -6152,30 +6242,14 @@ def _python_bound_script_index(
             cursor += 1
     if cursor >= len(parts) - 1 or not _INTERPRETER.fullmatch(Path(parts[cursor]).name):
         return None
-    cursor += 1
-    while cursor < len(parts):
-        token = parts[cursor]
-        if token == "-m" or token == "-c":
-            return None
-        if token in _PYTHON_VALUE_FLAGS:
-            cursor += 2
-            continue
-        if any(
-            token.startswith(flag) and len(token) > len(flag)
-            for flag in _PYTHON_VALUE_FLAGS
-        ):
-            cursor += 1
-            continue
-        if (
-            token.startswith("-")
-            and len(token) > 1
-            and all(ch in _PYTHON_FLAGS for ch in token[1:])
-        ):
-            cursor += 1
-            continue
-        if token.endswith(".py") and _bound_files([token], bound, folder):
-            return cursor
+    cursor = _python_flag_cursor(parts, cursor + 1)
+    if cursor is None:
         return None
+    token = parts[cursor]
+    if token == "-m" or token.startswith("-m"):
+        return None
+    if token.endswith(".py") and _bound_files([token], bound, folder):
+        return cursor
     return None
 
 
@@ -8893,7 +8967,7 @@ def resolve_environment_plan(
             if is_livekit
             else dict(declared_runtime_environment)
         )
-        if port is not None and not is_livekit:
+        if port is not None:
             environment["PORT"] = f"{{{{PORT_{control_name}}}}}"
         if job.routes_target_model_through_gateway():
             # Read at start-up by the shared sitecustomize hook.
@@ -9177,6 +9251,34 @@ def resolve_environment_plan(
 
         if features.enabled("observe_launch", job):
             process = _wire_port_placeholder_command(process)
+        reads_port_env = False
+        if port is not None:
+            placeholder = f"{{{{PORT_{control_name}}}}}"
+            # Limit candidates to *PORT variables equal to the contract port that have no remote
+            # or malformed *HOST / *URL peer (e.g. TOOLS_HOST=tools, SVC_URL=svc:8080) and are
+            # read by source; loopback/unspecified peers (via normalize_ip_or_host) stay local.
+            target_port = str(port)
+            port_candidates = [
+                name
+                for name, value in sorted(process.environment.items())
+                if name != "PORT"
+                and name.endswith("_PORT")
+                and value.strip() == target_port
+                and not _has_remote_service_peer(process.environment, name)
+            ]
+            matched_port_vars = (
+                sorted(_read_env_vars(component, port_candidates))
+                if port_candidates
+                else []
+            )
+            reads_port_env = bool(matched_port_vars) or _reads_port_from_environment(
+                component
+            )
+            if matched_port_vars:
+                updated_env = dict(process.environment)
+                for name in matched_port_vars:
+                    updated_env[name] = placeholder
+                process = process.model_copy(update={"environment": updated_env})
         if (
             port is not None
             and not process.fixed_port_consumable
@@ -9187,7 +9289,7 @@ def resolve_environment_plan(
                 or is_mcp_adapter
                 or is_streamlit_adapter
                 or is_asgi_adapter
-                or _reads_port_from_environment(component)
+                or reads_port_env
             )
         ):
             # ``PORT`` already carries this world's port and the listener reads it: our adapter
