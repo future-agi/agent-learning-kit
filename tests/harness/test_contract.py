@@ -31,6 +31,67 @@ def test_response_path_schema_describes_supported_selector_in_authoring_and_repa
         _select_response_value(payload, "output[-1].content[0].text")
 
 
+def test_refusal_path_schema_validation_and_wrapper_propagation(tmp_path):
+    from fi.alk.harness.chat_transport import create_chat_wrapper
+    from fi.alk.harness.runtime_repair import _RuntimeSubmission
+    from fi.alk.harness.tools import contract_tools
+
+    description = RuntimeInterface.model_json_schema()["properties"]["refusal_path"]["description"]
+    submit = next(tool for tool in contract_tools(tmp_path).tools if tool.name == "submit_contract")
+    initial = submit.input_schema["properties"]["runtime"]["properties"]["interface"]["properties"]
+    repair = _RuntimeSubmission.model_json_schema()["$defs"]["RuntimeInterface"]["properties"]
+    assert initial["refusal_path"]["description"] == repair["refusal_path"]["description"] == description
+
+    valid = RuntimeInterface(
+        kind="http",
+        port=8080,
+        path="/chat",
+        protocol="json_template",
+        request_template={"question": "{{new_message_content}}"},
+        response_path="answer",
+        refusal_path="refused",
+    )
+    wrapper = create_chat_wrapper(valid, "http://127.0.0.1:8080")
+    assert wrapper.refusal_path == "refused"
+
+    with pytest.raises(ValidationError, match="runtime_refusal_path_requires_json_template"):
+        RuntimeInterface(
+            kind="http",
+            port=8080,
+            path="/v1/chat/completions",
+            protocol="openai_chat",
+            refusal_path="refused",
+        )
+
+    sse_spec = {
+        "completion": {"path": "event", "values": ["done"]},
+        "text": [{"mode": "final", "path": "data.text"}],
+    }
+    with pytest.raises(ValidationError, match="runtime_refusal_path_unsupported_with_sse"):
+        RuntimeInterface(
+            kind="http",
+            port=8080,
+            path="/chat",
+            protocol="json_template",
+            request_template={"question": "{{new_message_content}}"},
+            response_path="answer",
+            refusal_path="refused",
+            sse=sse_spec,
+        )
+
+    from fi.simulate.agent.wrappers.http import HTTPAgentWrapper
+
+    with pytest.raises(ValueError, match="runtime_refusal_path_unsupported_with_sse"):
+        HTTPAgentWrapper(
+            endpoint="http://127.0.0.1:8080/chat",
+            protocol="json_template",
+            request_template={"question": "{{new_message_content}}"},
+            response_path="answer",
+            refusal_path="refused",
+            sse=sse_spec,
+        )
+
+
 @pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
 def test_adk_request_template_rejects_a_placeholder_the_renderer_cannot_fill(placeholder):
     # An ADK `POST /run` body whose text was `{{alk.user_message}}` validated and was sent to the

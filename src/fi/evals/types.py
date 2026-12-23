@@ -214,3 +214,39 @@ class Comparator(Enum):
     JARO_WINKLER = "JaroWincklerSimilarity"
     JACCARD = "JaccardSimilarity"
     SORENSEN_DICE = "SorensenDiceSimilarity"
+
+
+# ---------------------------------------------------------------------------
+# Tier Evaluation TypedDict Exports (grouped by tier)
+# ---------------------------------------------------------------------------
+from .llm.tiers import (  # noqa: E402, F401
+    AgentEvalKwargs,
+    AgentHandoffQualityKwargs,
+    ErrorRecoveryKwargs,
+    GoalAchievementUnderSimulationKwargs,
+    IssueResolutionRateKwargs,
+    LlmRubricKwargs,
+    McpToolCorrectnessKwargs,
+    PassAtKAgentKwargs,
+    PhiDetectionKwargs,
+    PipelineCorrectnessKwargs,
+    RbacScopeEnforcementKwargs,
+    SelfRepairAccuracyKwargs,
+    SessionQualityKwargs,
+    SpanQualityKwargs,
+    TraceErrorAnalysisKwargs,
+    VoiceAgentQualityKwargs,
+)
+
+
+class Tier01Kwargs:
+    """TypedDict namespaces for Tier 01 observability Agent evaluations."""
+
+    VoiceAgentQuality = VoiceAgentQualityKwargs
+    McpToolCorrectness = McpToolCorrectnessKwargs
+    ErrorRecovery = ErrorRecoveryKwargs
+    AgentHandoffQuality = AgentHandoffQualityKwargs
+    TraceErrorAnalysis = TraceErrorAnalysisKwargs
+    PipelineCorrectness = PipelineCorrectnessKwargs
+    SpanQuality = SpanQualityKwargs
+    SessionQuality = SessionQualityKwargs

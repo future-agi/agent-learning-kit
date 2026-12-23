@@ -2853,6 +2853,82 @@ def test_credential_patch_cannot_change_response_selector(tmp_path, response_sel
         )
 
 
+def test_readiness_patch_refusal_path_rules(tmp_path):
+    (tmp_path / "app.py").write_text(
+        'def respond():\n    return {"reply": "", "decline": "Not permitted"}\n'
+    )
+    contract = AgentContract(
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                port=8080,
+                path="/chat",
+                protocol="json_template",
+                request_template={"input": "{{new_message_content}}"},
+                response_path="reply",
+            ),
+        )
+    )
+    runtime = contract.runtime.model_copy(deep=True)
+    runtime.interface.refusal_path = "decline"
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=runtime,
+        evidence_paths=("app.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Declare refusal_path for separate decline field.",
+    )
+    # 1. Accepted on json_template during chat_ingress_failed readiness repair.
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"chat_ingress_failed"},
+    )
+    assert repaired.runtime.interface.refusal_path == "decline"
+
+    # 2. Refused during non-ingress readiness repair (e.g. credential_missing).
+    from fi.alk.harness.contract import LocalHttpAuth
+
+    (tmp_path / "app.py").write_text(
+        'import os\ntoken = os.environ["API_TOKEN"]\n'
+        'def respond():\n    return {"reply": "", "decline": "Not permitted"}\n'
+    )
+    cred_runtime = patch.runtime.model_copy(deep=True)
+    cred_runtime.interface.local_auth = LocalHttpAuth(
+        server_environment="API_TOKEN", template_variable="local_token",
+    )
+    cred_runtime.interface.headers_template = {"Authorization": "Bearer {{local_token}}"}
+    with pytest.raises(ValueError, match="runtime_repair_readiness_interface_changed"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch.model_copy(
+                update={"runtime": cred_runtime, "diagnostic_codes": ("credential_missing",)}
+            ),
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+    # 3. Refusal-path-only change refused in tool-observation repair without a tool mapping.
+    with pytest.raises(ValueError, match="runtime_repair_tool_observation_mapping_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch.model_copy(update={"diagnostic_codes": ("chat_tool_evidence_unverified",)}),
+            allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+        )
+
+    # 4. Accepted in mode=chat_ingress repair (:2177 _CHAT_INGRESS_INTERFACE_FIELDS).
+    repaired_ingress = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch.model_copy(update={"mode": "chat_ingress"}),
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert repaired_ingress.runtime.interface.refusal_path == "decline"
+
+
 def test_setup_patch_apply_revalidates_aliases_and_persists_only_valid_candidate(tmp_path, setup_patch):
     contract, patch = setup_patch
     path = tmp_path / "contract.json"

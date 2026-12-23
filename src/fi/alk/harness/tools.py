@@ -2873,6 +2873,12 @@ def contract_tools(
                                         "response_path"
                                     ].description,
                                 },
+                                "refusal_path": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "refusal_path"
+                                    ].description,
+                                },
                                 "sse": {
                                     **sse_schema,
                                     "description": RuntimeInterface.model_fields[

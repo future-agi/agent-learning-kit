@@ -978,6 +978,12 @@ class RuntimeInterface(BaseModel):
         "list-index segments selecting assistant text. Negative indexes are supported, "
         "e.g. output.-1.content.0.text. Bracket indexing and JSONPath expressions are not supported.",
     )
+    refusal_path: str = Field(
+        default="",
+        description="For json_template only (non-SSE): optional dot-separated object keys and numeric "
+        "list-index segments selecting decline or refusal text when response_path resolves to empty text. "
+        "Only non-empty string values are read. Bracket indexing and JSONPath expressions are not supported.",
+    )
     sse: HTTPStreamSpec | None = Field(
         default=None,
         description="Live JSON server-sent events for this source endpoint. Declare explicit "
@@ -1214,6 +1220,10 @@ class RuntimeInterface(BaseModel):
                 raise ValueError("runtime_json_template_requires_request_template")
             if self.sse is not None and self.protocol != "json_template":
                 raise ValueError("runtime_sse_requires_json_template")
+            if self.refusal_path and self.protocol != "json_template":
+                raise ValueError("runtime_refusal_path_requires_json_template")
+            if self.refusal_path and self.sse is not None:
+                raise ValueError("runtime_refusal_path_unsupported_with_sse")
             available = set(_RUNTIME_TEMPLATE_INPUTS) | set(self.request_variables)
             if self.local_auth:
                 available.add(self.local_auth.template_variable)
@@ -1280,6 +1290,8 @@ class RuntimeInterface(BaseModel):
             raise ValueError("runtime_json_template_requires_request_template")
         if self.sse is not None and self.kind != "http":
             raise ValueError("runtime_sse_requires_http")
+        if self.refusal_path and self.kind != "http":
+            raise ValueError("runtime_refusal_path_requires_json_template")
         if self.entrypoint:
             if self.kind != "callable":
                 raise ValueError("runtime_callable_entrypoint_requires_callable")
@@ -1313,6 +1325,7 @@ class RuntimeInterface(BaseModel):
             "mcp_tool",
             "mcp_arg_name",
             "request_variables",
+            "refusal_path",
             "mode",
             "end_marker",
             "session_path",

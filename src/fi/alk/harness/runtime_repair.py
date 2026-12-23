@@ -2174,6 +2174,7 @@ _CHAT_INGRESS_INTERFACE_FIELDS = frozenset(
         "request_template",
         "request_variables",
         "response_path",
+        "refusal_path",
         "model",
         "entrypoint",
         "mcp_tool",
@@ -3198,6 +3199,7 @@ def validate_runtime_plan_patch(
             "request_template",
             "request_variables",
             "response_path",
+            "refusal_path",
             "failure_rule",
             "sse",
         }
@@ -3337,7 +3339,7 @@ def validate_runtime_plan_patch(
         original = contract.runtime
         ingress_hint = (
             ": correcting command, interface kind/protocol, port/path/health_path, "
-            "request_template, response_path, or command_input requires mode=chat_ingress"
+            "request_template, response_path, refusal_path, or command_input requires mode=chat_ingress"
             if (
                 allow_ingress_repair
                 and allowed_diagnostic_codes == {"chat_ingress_failed"}
@@ -3375,7 +3377,7 @@ def validate_runtime_plan_patch(
                 and original.interface.kind == "http"
                 and original.interface.protocol == "json_template"
             ):
-                mutable_interface.add("response_path")
+                mutable_interface.update({"response_path", "refusal_path"})
             if allowed_diagnostic_codes in (
                 {"chat_ingress_failed"},
                 {"chat_ingress_timeout"},
@@ -4673,7 +4675,8 @@ whose value is a trusted origin literally listed in the cited source — on each
 Use no placeholders, do not add `local_auth`, and make no other changes; never invent an origin or weaken the guard.
 Keep existing local_auth, top-level headers (except this addition), setup_secrets and all other runtime fields unchanged.
 On chat_ingress_failed for an existing HTTP json_template interface, you may also correct
-response_path when the source response shape proves the selector wrong. Cite the response code.
+response_path and refusal_path when the source response shape proves the selector wrong or puts
+decline text in a separate string field. Cite the response code.
 Use dot-separated keys and numeric list indexes, including negative indexes, not bracket indexing.
 Preserve the endpoint, protocol, request template, model, failure rule and completed-tool mappings.
 Every other runtime and interface field must remain identical, including command and model.
@@ -4692,7 +4695,7 @@ The identical chat request and reset must pass after rebuilding before readiness
         system_prompt += """ Before certification only, you may instead select mode=chat_ingress
 when the generated connection declaration itself is wrong. This is separate from runtime_plan
 setup repair: do not combine the two. Correct only command, interface kind/protocol,
-port/path/health_path, request_template, response_path, and command_input (mode/filename for
+port/path/health_path, request_template, response_path, refusal_path, and command_input (mode/filename for
 kind=command: stdin_json, stdin_text, argv with exact {{new_message_content}} argv token, or
 temp_file with exact {{input_file}} argv token), plus additive LLM provider or
 declared-secret required_environment entries, local editable install `pip install -e .` /
