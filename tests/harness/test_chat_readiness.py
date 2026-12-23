@@ -799,9 +799,21 @@ def test_json_template_refusal_path_sync():
             ).content
             == ""
         )
-    # Missing response_path still raises ValueError even when refusal_path has text.
-    with pytest.raises(ValueError, match="response_path segment not found"):
-        wrapper._agent_response_from_payload({"refused": "Should not mask missing path"})
+    # Omitted response_path key (e.g. Pydantic exclude_none=True) falls back to refusal_path.
+    assert (
+        wrapper._agent_response_from_payload(
+            {"refused": "Cannot share PII."}
+        ).content
+        == "Cannot share PII."
+    )
+    # Missing response_path still raises ValueError when refusal_path is absent, empty, or non-string.
+    for broken_body in (
+        {"other": "x"},
+        {"refused": ""},
+        {"refused": False},
+    ):
+        with pytest.raises(ValueError, match="response_path segment not found"):
+            wrapper._agent_response_from_payload(broken_body)
 
     # Arbitrary field name and nested path work with zero hard-coded key names.
     nested = HTTPAgentWrapper(
@@ -910,6 +922,52 @@ def test_json_template_refusal_path_async():
         == ""
     )
 
+    # Omitted response_path key on async completed vs running refusal payloads.
+    completed_omitted_reply = {
+        "status": "completed",
+        "refused": "PII is not available.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            completed_omitted_reply,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is False
+    )
+    assert (
+        _extract_async_text(
+            completed_omitted_reply,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == "PII is not available."
+    )
+    running_omitted_reply = {
+        "status": "running",
+        "refused": "Still checking policy.",
+    }
+    assert (
+        _launch_response_needs_completion(
+            running_omitted_reply,
+            "answer",
+            run_id="run-1",
+            refusal_path="refused",
+        )
+        is True
+    )
+    assert (
+        _extract_async_text(
+            running_omitted_reply,
+            response_path="answer",
+            refusal_path="refused",
+            run_id="run-1",
+        )
+        == ""
+    )
+
 
 def test_json_template_refusal_path_probe(tmp_path, profile_app):
     url, state = profile_app
@@ -920,12 +978,13 @@ def test_json_template_refusal_path_probe(tmp_path, profile_app):
         refusal_path="refused",
     )
 
-    # Passes readiness when refusal string at refusal_path is non-empty.
-    state.update(
-        profile=True,
-        body={"answer": "", "refused": "Personal data is not available."},
-    )
-    asyncio.run(probe(tmp_path, url, interface=target))
+    # Passes readiness when refusal string at refusal_path is non-empty (present or omitted answer key).
+    for refusal_body in (
+        {"answer": "", "refused": "Personal data is not available."},
+        {"refused": "Personal data is not available."},
+    ):
+        state.update(profile=True, body=refusal_body)
+        asyncio.run(probe(tmp_path, url, interface=target))
 
     # Real-empty-answer agent (empty string or boolean refused) still fails readiness.
     for empty_body in (

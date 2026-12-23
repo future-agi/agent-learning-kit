@@ -2209,11 +2209,23 @@ class HTTPAgentWrapper(AgentWrapper):
         evidence_payload: Any = None,
     ) -> AgentResponse:
         if self.protocol == "json_template":
-            selected = (
-                content_override
-                if content_override is not None
-                else _select_response_value(payload, self.response_path, text=True)
-            )
+            if content_override is not None:
+                selected = content_override
+            else:
+                try:
+                    selected = _select_response_value(
+                        payload, self.response_path, text=True
+                    )
+                except ValueError:
+                    if not self.refusal_path:
+                        raise
+                    refusal = _select_refusal_text(
+                        evidence_payload if evidence_payload is not None else payload,
+                        self.refusal_path,
+                    )
+                    if not refusal:
+                        raise
+                    selected = refusal
             if isinstance(selected, Mapping):
                 raise ValueError(
                     "response_path must select chat content, not a JSON object"
@@ -3320,7 +3332,7 @@ def _launch_response_needs_completion(
     try:
         selected = _select_response_value(payload, response_path, text=True)
     except ValueError:
-        return True
+        selected = None
     if isinstance(selected, Mapping):
         return True
     if selected is None or (isinstance(selected, str) and not selected.strip()):
