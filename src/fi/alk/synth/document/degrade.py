@@ -78,6 +78,7 @@ def degrade_document(
 
     gt_boxes = [list(el.bbox) for el in rendered.gt_elements]
     gt_keys = [el.key for el in rendered.gt_elements]
+    gt_values = [el.inner_text for el in rendered.gt_elements]
 
     result = apply_document_scan_perturbations(
         raster,
@@ -86,6 +87,7 @@ def degrade_document(
         boxes=gt_boxes,
         protected_rects=gt_boxes,
         field_keys=gt_keys,
+        field_values=gt_values,
         destructive_occlusion_threshold=float(destructive_occlusion_threshold),
         seed=int(seed),
         params=params,

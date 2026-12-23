@@ -850,23 +850,90 @@ def configure_materialization_workspace(
     return response
 
 
+_HUMANIZE_ACRONYMS = {
+    "gst": "GST",
+    "gstin": "GSTIN",
+    "cgst": "CGST",
+    "sgst": "SGST",
+    "igst": "IGST",
+    "inr": "INR",
+    "usd": "USD",
+    "eur": "EUR",
+    "b2b": "B2B",
+    "ap": "AP",
+    "po": "PO",
+    "kyc": "KYC",
+    "pan": "PAN",
+    "ocr": "OCR",
+    "asr": "ASR",
+    "vqa": "VQA",
+    "ivr": "IVR",
+    "otp": "OTP",
+    "upi": "UPI",
+    "voip": "VoIP",
+    "snr": "SNR",
+    "dpi": "DPI",
+    "ui": "UI",
+    "saas": "SaaS",
+    "kpi": "KPI",
+    "arr": "ARR",
+    "mrr": "MRR",
+    "cac": "CAC",
+    "sla": "SLA",
+    "p99": "p99",
+    "p1": "P1",
+    "ci": "CI",
+    "cd": "CD",
+    "pos": "POS",
+    "pdf": "PDF",
+    "html": "HTML",
+    "wbc": "WBC",
+    "hba1c": "HbA1c",
+    "stem": "STEM",
+    "latex": "LaTeX",
+    "8khz": "8kHz",
+    "gt": "GT",
+}
+
+
+def _humanize_scenario_name(raw_name: str) -> str:
+    """Turn a raw snake_case/kebab-case scenario key into a crisp human Title Case label."""
+    cleaned = raw_name.strip()
+    if not cleaned or " " in cleaned or not ("_" in cleaned or "-" in cleaned):
+        return cleaned
+    parts = [p for p in re.split(r"[_-]+", cleaned) if p]
+    if not parts:
+        return cleaned
+    rendered = []
+    for idx, part in enumerate(parts):
+        low = part.lower()
+        if low in _HUMANIZE_ACRONYMS:
+            rendered.append(_HUMANIZE_ACRONYMS[low])
+        elif idx > 0 and low in {"and", "or", "on", "of", "in", "for", "with", "to", "vs"}:
+            rendered.append(low)
+        else:
+            rendered.append(part.capitalize())
+    return " ".join(rendered)
+
+
 def _parse_scenario_request(
     design_name: str,
     modality: str,
     args: Mapping[str, Any],
 ) -> dict[str, Any]:
-    name = str(args.get("name") or "").strip()
-    if not name:
+    raw_name = str(args.get("name") or "").strip()
+    if not raw_name:
         raise ValueError("scenario 'name' is required")
     brief = str(args.get("brief") or args.get("description") or "").strip()
     if not brief:
-        raise ValueError(f"scenario {name!r}: 'brief' is required")
+        raise ValueError(f"scenario {raw_name!r}: 'brief' is required")
     use_case = str(args.get("use_case") or "").strip()
     if not use_case:
-        raise ValueError(f"scenario {name!r}: 'use_case' is required")
+        raise ValueError(f"scenario {raw_name!r}: 'use_case' is required")
     split = normalize_split(args.get("split"), default="train")
     raw_key = str(args.get("scenario_key") or args.get("key") or "").strip()
-    key = raw_key if raw_key and plain_name(raw_key) else scenario_slug(name)
+    key = raw_key if raw_key and plain_name(raw_key) else scenario_slug(raw_name)
+    name = _humanize_scenario_name(raw_name)
     if not plain_name(key):
         raise ValueError(f"scenario key {key!r} must be a plain path segment")
     tags_raw = args.get("tags") or []

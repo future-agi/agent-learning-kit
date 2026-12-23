@@ -23,7 +23,7 @@ A `multimodal_vqa` environment flows through the **unified design → scenario �
    - Inspect the returned `mutation_catalog` and `html_data_gt_skeleton`.
 
 4. **Plan diverse, named edge-case scenarios across EVERY approved `use_case`.**
-   - Every scenario MUST populate `name`, `brief`, `use_case`, `tags`, `sub_goals`, `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "visual", "spec": {...}}`).
+   - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Dual-Axis Paid Search Spend vs CAC Trap"`), a concise `brief` explaining the visual stress test (without leaking test-split answers), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "visual", "spec": {...}}`).
    - Compose visual stress operators across structured specs OR custom HTML/SVG with `data-gt` attributes:
      - **Chart traps**: `overlapping_labels`, `dual_axis_trap` (two y-axes with mismatched scales/units), `dense_legend`, stacked-bar arithmetic, extremum and trend comparisons.
      - **UI & dashboard stress**: `modal_occlusion` (toast/dialog partially obscuring background UI), `mobile_viewport` (narrow wrapped controls), `low_contrast_theme`, element localization / click-target bounding-box grounding (`bbox_iou`).

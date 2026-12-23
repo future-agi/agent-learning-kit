@@ -27,7 +27,7 @@ A `procedural_sim` environment flows through the **unified design → scenario �
    - Specify `default_difficulty` (`"easy"`, `"medium"`, `"hard"`, `"mixed"`) and domain knobs in `extra` (`quays`, `vessels`, `congestion`, `storm_windows`, `capacity_drop`, `delay_scale`, `n_cards`, `reward_shape`).
 
 4. **Plan diverse, named operational crisis scenarios across EVERY approved `use_case`.**
-   - Every scenario MUST populate `name`, `brief`, `use_case`, `tags`, `sub_goals`, `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "procedural_task", "spec": {...}}`).
+   - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Fraction-Intermediate Card Arithmetic Deal (Hard)"`), a concise `brief` describing the operational constraints (without leaking test-split solutions), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "procedural_task", "spec": {...}}`).
    - Craft rich, domain-authentic operational stress cases — for example:
      - `portsim`: *"Category-4 typhoon closing berths 2–3 + urgent medical cargo vessel with 6h deadline"* (`storm_outage`, `urgent_deadline`, `capacity_drop`).
      - `airops`: *"Hub ground-stop cascade cutting runway capacity 50% with crew duty-time limits"* (`delay_cascade`, `capacity_drop`, `tight_constraint`).

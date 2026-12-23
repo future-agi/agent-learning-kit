@@ -386,6 +386,7 @@ def test_all_six_synth_acoustic_profiles_determinism_provenance_no_clipping():
         "noisy_street",
         "telephony_8k",
         "call_center",
+        "whisper_low_snr",
     }
     assert set(_perturb.SYNTH_ACOUSTIC_PROFILES) == expected_profiles
 

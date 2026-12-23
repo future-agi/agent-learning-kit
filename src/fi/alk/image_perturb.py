@@ -1620,7 +1620,7 @@ def handwritten_overwrite(
 def low_dpi(
     raster: np.ndarray,
     *,
-    scale: float = 0.45,
+    scale: float = 0.58,
     seed: int = 0,
 ) -> np.ndarray:
     """Simulate a low-DPI scan by downsampling and upsampling back to original dimensions."""
@@ -1630,7 +1630,7 @@ def low_dpi(
 def heavy_blur(
     raster: np.ndarray,
     *,
-    kernel_radius: float = 2.5,
+    kernel_radius: float = 1.45,
     seed: int = 0,
 ) -> np.ndarray:
     """Separable Gaussian blur supporting fractional ``kernel_radius`` in pure numpy."""
@@ -1932,6 +1932,41 @@ def _parse_operator_spec(
     )
 
 
+def _derive_realistic_overwrite_text(original: str | None, seed: int) -> str:
+    """Derive a realistic non-zero handwritten correction from ``original`` when omitted."""
+    import re as _re
+
+    rng = np.random.default_rng(seed)
+    raw = str(original or "").strip()
+    if raw:
+        # Preserve currency symbol & decimal formatting for monetary/numeric fields.
+        m = _re.match(r"^([₹$€£¥]?\s*)(\d[\d,]*(?:\.\d+)?)(.*)$", raw)
+        if m:
+            prefix, num_str, suffix = m.group(1), m.group(2), m.group(3)
+            try:
+                val = float(num_str.replace(",", ""))
+                if val > 0:
+                    factor = float(rng.uniform(1.06, 1.18))
+                    new_val = round(val * factor, 2 if "." in num_str else 0)
+                    has_comma = "," in num_str
+                    if "." in num_str:
+                        decimals = len(num_str.split(".", 1)[1])
+                        fmt = f"{new_val:,.{decimals}f}" if has_comma else f"{new_val:.{decimals}f}"
+                    else:
+                        fmt = f"{int(round(new_val)):,d}" if has_comma else f"{int(round(new_val))}"
+                    return f"{prefix}{fmt}{suffix}"
+            except ValueError:
+                pass
+        # Mutate trailing digits on IDs/dates/codes deterministically.
+        m_tail = _re.search(r"(\d+)(\D*)$", raw)
+        if m_tail:
+            digits = m_tail.group(1)
+            delta = int(rng.integers(1, 9))
+            bumped = str(int(digits) + delta).zfill(len(digits))
+            return raw[: m_tail.start(1)] + bumped + m_tail.group(2)
+    return f"{int(rng.integers(12, 98)) * 50}.00"
+
+
 def apply_document_scan_perturbations(
     raster: np.ndarray,
     *,
@@ -1940,6 +1975,7 @@ def apply_document_scan_perturbations(
     boxes: Sequence[Sequence[float]] | None = None,
     protected_rects: Sequence[Sequence[float]] | None = None,
     field_keys: Sequence[str] | None = None,
+    field_values: Sequence[str] | None = None,
     destructive_occlusion_threshold: float = 0.45,
     seed: int = 0,
     params: Mapping[str, Mapping[str, Any]] | None = None,
@@ -2137,13 +2173,26 @@ def apply_document_scan_perturbations(
             )
         elif op_name == "handwritten_overwrite":
             call_kw = dict(merged_kwargs)
-            if "corrected" in call_kw and "corrected_text" not in call_kw:
+            if "new_value" in call_kw and "corrected_text" not in call_kw:
+                call_kw["corrected_text"] = call_kw.pop("new_value")
+            elif "corrected" in call_kw and "corrected_text" not in call_kw:
                 call_kw["corrected_text"] = call_kw.pop("corrected")
             elif "text" in call_kw and "corrected_text" not in call_kw:
                 call_kw["corrected_text"] = call_kw.pop("text")
             if "original" in call_kw and "original_text" not in call_kw:
                 call_kw["original_text"] = call_kw.pop("original")
             resolved_bbox, resolved_idx = _resolve_target_bbox(call_kw)
+            if (
+                "original_text" not in call_kw
+                and resolved_idx is not None
+                and field_values is not None
+                and 0 <= resolved_idx < len(field_values)
+            ):
+                call_kw["original_text"] = str(field_values[resolved_idx])
+            if not str(call_kw.get("corrected_text") or "").strip():
+                call_kw["corrected_text"] = _derive_realistic_overwrite_text(
+                    call_kw.get("original_text"), op_seed
+                )
             out, ov_info = handwritten_overwrite(
                 out, target_bbox=resolved_bbox, seed=op_seed, **call_kw
             )
@@ -2158,10 +2207,25 @@ def apply_document_scan_perturbations(
                 }
             )
         else:
+            call_kw = dict(merged_kwargs)
+            if op_name == "heavy_blur":
+                # Keep stacked low_dpi + heavy_blur human-legible rather than an unreadable smudge.
+                prior_low_res = any(
+                    a.get("operator") in ("low_dpi", "resolution_drop") for a in applied
+                )
+                if "radius" in call_kw and "kernel_radius" not in call_kw:
+                    call_kw["kernel_radius"] = call_kw.pop("radius")
+                if prior_low_res:
+                    cur_r = float(call_kw.get("kernel_radius", 1.45))
+                    call_kw["kernel_radius"] = min(cur_r, 1.05)
+            elif op_name == "low_dpi":
+                if "dpi" in call_kw and "scale" not in call_kw:
+                    raw_dpi = float(call_kw.pop("dpi"))
+                    call_kw["scale"] = float(np.clip(raw_dpi / 180.0, 0.48, 0.85))
             out = _DOCUMENT_PHOTOMETRIC_FNS[op_name](
-                out, seed=op_seed, **merged_kwargs
+                out, seed=op_seed, **call_kw
             )
-            applied.append({"operator": op_name, "seed": op_seed, **merged_kwargs})
+            applied.append({"operator": op_name, "seed": op_seed, **call_kw})
 
     # Re-evaluate cumulative destructive union overlap after all operators complete.
     if protected_rects is not None and all_destroyed:
