@@ -903,3 +903,145 @@ def test_p1_10_card_task_materialization_is_deterministic_without_wall_clock_tim
         assert seen_limits
         assert all(limit is None for _fn, limit in seen_limits), seen_limits
 
+
+# ---------------------------------------------------------------------------
+# Wave 0 Regression Tests: Prompt Override, Verifier Config, Occlusion, Overwrites, Overrides
+# ---------------------------------------------------------------------------
+
+
+def test_wave0_ocr_prompt_override_preserves_keys_and_writes_verifier_config() -> None:
+    mock_doc = _make_mock_rendered_doc(width=400, height=400)
+
+    # Custom prompt missing keys MUST have exact schema keys appended
+    res_custom = materialize_document(
+        {
+            "family": "invoice",
+            "prompt": "Carefully extract invoice details for accounting review.",
+        },
+        seed=42,
+        renderer=lambda *a, **kw: mock_doc,
+    )
+    assert res_custom.prompt.startswith("Carefully extract invoice details for accounting review.")
+    for key in ("grand_total", "invoice_number", "subtotal", "vendor_name"):
+        assert key in res_custom.prompt
+
+    # Custom prompt already listing all exact keys must NOT duplicate key list
+    explicit_prompt = "Extract vendor_name, invoice_number, subtotal, and grand_total as JSON."
+    res_explicit = materialize_document(
+        {"family": "invoice", "prompt": explicit_prompt},
+        seed=42,
+        renderer=lambda *a, **kw: mock_doc,
+    )
+    assert res_explicit.prompt == explicit_prompt
+
+    # Sensible verifier_config (pass_threshold=0.9 + critical_fields present in doc)
+    vc = res_custom.ground_truth["verifier_config"]
+    assert vc["pass_threshold"] == pytest.approx(0.9)
+    assert "grand_total" in vc["critical_fields"]
+    assert "invoice_number" in vc["critical_fields"]
+    assert res_custom.metadata["verifier_config"] == vc
+
+
+def test_wave0_degrade_tighter_occlusion_threshold_and_overwrite_updates_page_text() -> None:
+    from fi.alk.synth.document.degrade import DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD
+    from fi.alk.synth.document.render import extract_page_text_from_gt
+
+    assert DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD == pytest.approx(0.15)
+
+    # 1. Partial occlusion at 25% (>15%, <45%) must now mark field as occluded
+    mock_doc = _make_mock_rendered_doc(width=400, height=400)
+    degraded_occ = degrade_document(
+        mock_doc,
+        profile="clean",
+        extra_operators=[
+            {"op": "partial_occlusion", "target_field": "vendor_name", "coverage": 0.25}
+        ],
+        seed=7,
+    )
+    assert "vendor_name" in degraded_occ.occluded_fields
+    assert "vendor_name" in degraded_occ.dropped_keys
+
+    # 2. Handwritten overwrite MUST update enclosing layout block so page_text reflects new value
+    elements_with_block = (
+        DomGtElement(
+            key="blk_totals",
+            role="table",
+            field_type="string",
+            inner_text="Subtotal $420.00 Total Due $500.00",
+            text_content="Subtotal $420.00 Total Due $500.00",
+            bbox=(10.0, 120.0, 395.0, 380.0),
+            overflow=False,
+            visible=True,
+            font_family="AlkTrainSans",
+        ),
+        *mock_doc.gt_elements,
+    )
+    doc_with_block = _make_mock_rendered_doc(width=400, height=400, elements=elements_with_block)
+    res_ov = materialize_document(
+        {
+            "family": "invoice",
+            "mutations": [
+                {
+                    "op": "handwritten_overwrite",
+                    "target_field": "grand_total",
+                    "corrected_text": "$450.00",
+                }
+            ],
+        },
+        seed=99,
+        renderer=lambda *a, **kw: doc_with_block,
+    )
+    assert res_ov.ground_truth["fields"]["grand_total"] == "$450.00"
+    assert "$450.00" in res_ov.ground_truth["page_text"]
+    assert "$500.00" not in res_ov.ground_truth["page_text"]
+
+    # Direct degrade_document check as well
+    deg_ov = degrade_document(
+        doc_with_block,
+        profile="clean",
+        extra_operators=[
+            {"op": "handwritten_overwrite", "target_field": "grand_total", "corrected_text": "$450.00"}
+        ],
+        seed=99,
+    )
+    page_txt = extract_page_text_from_gt(deg_ov.surviving_elements)
+    assert "$450.00" in page_txt
+    assert "$500.00" not in page_txt
+
+
+def test_wave0_kyc_and_bank_statement_field_overrides() -> None:
+    from fi.alk.synth.document.templates import build_document_template
+
+    kyc_tmpl = build_document_template(
+        family="kyc_form",
+        split="train",
+        seed=17,
+        field_overrides={
+            "full_name": "Priya Nair",
+            "dob": "1991-04-18",
+            "nationality": "Indian",
+            "pep_status": True,
+        },
+    )
+    assert kyc_tmpl.data["full_name"] == "Priya Nair"
+    assert kyc_tmpl.data["date_of_birth"] == "1991-04-18"
+    assert kyc_tmpl.data["pep_status"] is True
+    assert "Priya Nair" in kyc_tmpl.html
+    assert "1991-04-18" in kyc_tmpl.html
+
+    bank_tmpl = build_document_template(
+        family="bank_statement",
+        split="train",
+        seed=19,
+        field_overrides={
+            "account_holder": "Apex Logistics Pvt Ltd",
+            "account_number": "XXXX-XXXX-7788",
+            "closing_balance": 12345.67,
+        },
+    )
+    assert bank_tmpl.data["holder"]["name"] == "Apex Logistics Pvt Ltd"
+    assert bank_tmpl.data["account_number"] == "XXXX-XXXX-7788"
+    assert "Apex Logistics Pvt Ltd" in bank_tmpl.html
+    assert "XXXX-XXXX-7788" in bank_tmpl.html
+    assert "$12,345.67" in bank_tmpl.html
+

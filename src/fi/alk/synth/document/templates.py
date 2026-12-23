@@ -1483,15 +1483,48 @@ def _apply_field_overrides(
             else:
                 _upsert_custom(key, raw_val)
         elif family == "kyc_form":
-            if key in ("full_name", "dob", "nationality", "id_number", "phone", "email", "address", "occupation"):
-                p_key = "name" if key == "full_name" else key
-                out["person"] = {**out["person"], p_key: str(raw_val)}
-            elif key in ("application_id", "submission_date", "risk_tier", "pep_status"):
+            if key == "dob":
+                out["date_of_birth"] = str(raw_val)
+            elif key in (
+                "full_name",
+                "date_of_birth",
+                "nationality",
+                "id_number",
+                "phone",
+                "email",
+                "address",
+                "occupation",
+                "application_id",
+                "submission_date",
+                "account_tier",
+            ):
                 out[key] = str(raw_val)
+            elif key == "annual_income":
+                out["annual_income_str"] = _format_override_currency(raw_val, symbol)
+            elif key == "risk_score":
+                if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                    out["risk_score"] = int(raw_val)
+                else:
+                    out["risk_score"] = str(raw_val)
+            elif key in ("pep_status", "tax_resident", "consent_signed"):
+                if isinstance(raw_val, bool):
+                    out[key] = raw_val
+                else:
+                    norm_bool = str(raw_val).strip().lower()
+                    if norm_bool in ("true", "yes", "1", "y"):
+                        out[key] = True
+                    elif norm_bool in ("false", "no", "0", "n"):
+                        out[key] = False
+                    else:
+                        out[key] = bool(raw_val)
             else:
                 _upsert_custom(key, raw_val)
         elif family == "bank_statement":
-            if key in ("account_holder", "account_number", "statement_period", "currency_code"):
+            if key == "account_holder":
+                out["holder"] = {**out["holder"], "name": str(raw_val)}
+            elif key == "bank_name":
+                out["bank"] = {**out["bank"], "name": str(raw_val)}
+            elif key in ("account_number", "statement_id", "period_start", "period_end"):
                 out[key] = str(raw_val)
             elif key in ("opening_balance", "closing_balance", "total_credits", "total_debits"):
                 out[f"{key}_str"] = _format_override_currency(raw_val, symbol)

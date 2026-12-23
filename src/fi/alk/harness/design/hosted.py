@@ -220,7 +220,7 @@ def run_hosted(args: argparse.Namespace) -> int:
                     inspection,
                     workspace,
                     name=job.name,
-                    modality=job.modality or "chat",
+                    modality="chat",
                     scenario_count=payload.get("scenario_count", 10),
                 )
             except ContainerImageError as exc:

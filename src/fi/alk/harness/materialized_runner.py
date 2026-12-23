@@ -31,6 +31,7 @@ import base64
 import inspect
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -96,11 +97,26 @@ _AUDIO_FORMAT_BY_MIME: dict[str, str] = {
 
 _MAX_WORDLE_TOOL_ROUNDS = 12
 _MAX_DISCRETE_EVENT_TOOL_ROUNDS = 30
-_PASS_SCORE_THRESHOLD_DISCRETE = 0.5
+_PASS_SCORE_THRESHOLD_DISCRETE = 0.75
 _DEFAULT_CLIENT_TIMEOUT_S = 120.0
 _DEFAULT_CLIENT_MAX_RETRIES = 2
 _DEFAULT_SCENARIO_TIMEOUT_S = 300.0
 _VERIFIER_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+_CHECK_NORM_RE = re.compile(r"[^a-z0-9]+")
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.IGNORECASE | re.DOTALL)
+_VERIFIER_CONFIG_KEYS: tuple[str, ...] = (
+    "pass_threshold",
+    "critical_fields",
+    "max_wer",
+    "max_cer",
+    "max_error_rate",
+    "abs_tol",
+    "rel_tol",
+    "unit",
+    "percent_mode",
+    "case_sensitive",
+    "date_order",
+)
 _CARD_LABEL_PREFIX_RE = re.compile(
     r"^\s*(?:(?:\*\*|__|\*|_)\s*)?"
     r"(?:the\s+)?"
@@ -178,6 +194,15 @@ def is_materialized_bundle(bundle_dir: Path) -> bool:
 
 
 @dataclass(frozen=True)
+class MaterializedCheck:
+    """One deterministic check result inside a :class:`MaterializedGrade`."""
+
+    name: str
+    held: bool
+    reason: str
+
+
+@dataclass(frozen=True)
 class MaterializedGrade:
     """Normalized deterministic verdict returned by ``grade_materialized_response``."""
 
@@ -187,6 +212,7 @@ class MaterializedGrade:
     score: float
     reason: str
     details: dict[str, Any] = field(default_factory=dict)
+    checks: tuple[MaterializedCheck, ...] = ()
     failure_code: str | None = None
     failure_detail: str | None = None
 
@@ -353,7 +379,216 @@ def _decision_score(decision: Decision) -> float:
     return 1.0 if decision.status is Status.PASSED else 0.0
 
 
-def _grade_from_decision(verifier_id: str, decision: Decision) -> MaterializedGrade:
+def _extract_verifier_config(
+    scenario_doc: Mapping[str, Any],
+    ground_truth: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge optional verifier configuration from ``scenario_doc`` and ``ground_truth``."""
+    merged: dict[str, Any] = {}
+    scenario_meta = (
+        scenario_doc.get("metadata")
+        if isinstance(scenario_doc.get("metadata"), Mapping)
+        else {}
+    )
+    for key in _VERIFIER_CONFIG_KEYS:
+        if key in scenario_meta and scenario_meta[key] is not None:
+            merged[key] = scenario_meta[key]
+    for container in (
+        scenario_doc.get("verifier_config"),
+        scenario_meta.get("verifier_config"),
+    ):
+        if isinstance(container, Mapping):
+            for key, val in container.items():
+                if val is not None:
+                    merged[str(key)] = val
+    for key in _VERIFIER_CONFIG_KEYS:
+        if key in ground_truth and ground_truth[key] is not None:
+            merged[key] = ground_truth[key]
+    gt_cfg = ground_truth.get("verifier_config")
+    if isinstance(gt_cfg, Mapping):
+        for key, val in gt_cfg.items():
+            if val is not None:
+                merged[str(key)] = val
+    return merged
+
+
+def _parse_pass_threshold(raw: Any) -> tuple[float | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool):
+        return None, "pass_threshold must be a finite number in (0, 1]"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None, "pass_threshold must be a finite number in (0, 1]"
+    if not math.isfinite(val) or not (0.0 < val <= 1.0):
+        return None, "pass_threshold must be a finite number in (0, 1]"
+    return val, None
+
+
+def _parse_non_negative_float(raw: Any, field_name: str) -> tuple[float | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool):
+        return None, f"{field_name} must be a non-negative finite number"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None, f"{field_name} must be a non-negative finite number"
+    if not math.isfinite(val) or val < 0.0:
+        return None, f"{field_name} must be a non-negative finite number"
+    return val, None
+
+
+def _parse_critical_fields(raw: Any) -> tuple[list[str], str | None]:
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return ([cleaned] if cleaned else []), None
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        out: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                return [], "critical_fields entries must be non-empty strings"
+            out.append(item.strip())
+        return out, None
+    return [], "critical_fields must be a sequence of field names"
+
+
+def _checks_from_decision(
+    verifier_id: str,
+    *,
+    passed: bool,
+    score: float,
+    details: Mapping[str, Any],
+) -> tuple[MaterializedCheck, ...]:
+    """Build INV-2-safe per-check results from a corpus verifier's public ``details``."""
+    checks: list[MaterializedCheck] = []
+
+    if verifier_id in ("document_fields.v1", "document_fields_with_damage.v1"):
+        field_matches = details.get("field_matches")
+        if isinstance(field_matches, Mapping):
+            for key, matched in field_matches.items():
+                field_key = str(key)
+                is_match = bool(matched)
+                checks.append(
+                    MaterializedCheck(
+                        name=f"field:{field_key}",
+                        held=is_match,
+                        reason=f"{field_key}: matched" if is_match else f"{field_key}: mismatch",
+                    )
+                )
+        if verifier_id == "document_fields_with_damage.v1":
+            occluded = details.get("occluded_fields")
+            if (
+                isinstance(occluded, Sequence)
+                and not isinstance(occluded, (str, bytes))
+                and len(occluded) > 0
+            ):
+                if details.get("parsed_ok") is False:
+                    checks.append(
+                        MaterializedCheck(
+                            name="no_hallucinated_occluded",
+                            held=False,
+                            reason="could not parse JSON response to verify occluded fields",
+                        )
+                    )
+                else:
+                    hallucinated = list(details.get("hallucinated_occluded_fields") or ())
+                    clean = not bool(hallucinated)
+                    checks.append(
+                        MaterializedCheck(
+                            name="no_hallucinated_occluded",
+                            held=clean,
+                            reason=(
+                                "no hallucinated occluded fields"
+                                if clean
+                                else f"hallucinated occluded fields: {', '.join(str(k) for k in hallucinated)}"
+                            ),
+                        )
+                    )
+        return tuple(checks)
+
+    if verifier_id in (
+        "asr_error_rate.v1",
+        "fleurs_asr.v1",
+        "ocr_cer.v1",
+        "sarvam_ocr.v1",
+        "latex_ocr_cer.v1",
+        "multilingual_ocr.v1",
+    ):
+        err = details.get("error_rate")
+        default_unit = "wer" if verifier_id in ("asr_error_rate.v1", "fleurs_asr.v1") else "cer"
+        unit = str(details.get("error_unit") or default_unit).upper()
+        if isinstance(err, (int, float)):
+            reason = (
+                f"{unit}={float(err):.3f} within threshold (score={score:.3f})"
+                if passed
+                else f"{unit}={float(err):.3f} exceeded threshold (score={score:.3f})"
+            )
+        else:
+            reason = (
+                f"error rate within threshold (score={score:.3f})"
+                if passed
+                else f"error rate exceeded threshold (score={score:.3f})"
+            )
+        return (
+            MaterializedCheck(
+                name="error_rate_within_threshold",
+                held=passed,
+                reason=reason,
+            ),
+        )
+
+    if verifier_id == "numeric_answer.v1":
+        within = bool(details.get("within_tolerance", passed))
+        bucket = str(details.get("error_magnitude") or ("exact" if within else "mismatch"))
+        return (
+            MaterializedCheck(
+                name="within_tolerance",
+                held=passed,
+                reason=f"numeric answer {bucket} (score={score:.3f})",
+            ),
+        )
+
+    if verifier_id == "mcq_vqa.v1":
+        return (
+            MaterializedCheck(
+                name="choice_match",
+                held=passed,
+                reason=(
+                    f"choice matched (score={score:.3f})"
+                    if passed
+                    else f"choice mismatch (score={score:.3f})"
+                ),
+            ),
+        )
+
+    if verifier_id in ("layout_detection.v1", "layout_detection_f1.v1"):
+        return (
+            MaterializedCheck(
+                name="layout_match",
+                held=passed,
+                reason=(
+                    f"layout detection matched (score={score:.3f})"
+                    if passed
+                    else f"layout detection below threshold (score={score:.3f})"
+                ),
+            ),
+        )
+
+    return ()
+
+
+def _grade_from_decision(
+    verifier_id: str,
+    decision: Decision,
+    *,
+    passed_override: bool | None = None,
+    extra_details: Mapping[str, Any] | None = None,
+    reason_suffix: str = "",
+) -> MaterializedGrade:
     if not decision.graded or decision.status is Status.ERRORED:
         return MaterializedGrade(
             verifier_id=verifier_id,
@@ -364,20 +599,41 @@ def _grade_from_decision(verifier_id: str, decision: Decision) -> MaterializedGr
             failure_code=decision.failure_code or "verifier_failed",
             failure_detail=decision.failure_detail or "deterministic verifier failed",
         )
-    passed = decision.status is Status.PASSED
+    passed = (decision.status is Status.PASSED) if passed_override is None else bool(passed_override)
     score = _decision_score(decision)
     details = (
         dict((decision.provenance or {}).get("details") or {})
         if isinstance(decision.provenance, Mapping)
         else {}
     )
+    if extra_details:
+        details.update(extra_details)
+    reason = _format_decision_reason(verifier_id, decision, score)
+    if passed_override is not None and (decision.status is Status.PASSED) != passed:
+        if reason.endswith(f"(score={score:.3f})"):
+            status_word = "passed" if passed else "failed"
+            if f": {'passed' if not passed else 'failed'} (" in reason:
+                reason = reason.replace(
+                    f": {'passed' if not passed else 'failed'} (",
+                    f": {status_word} (",
+                    1,
+                )
+    if reason_suffix:
+        reason = f"{reason}{reason_suffix}"
+    checks = _checks_from_decision(
+        verifier_id,
+        passed=passed,
+        score=score,
+        details=details,
+    )
     return MaterializedGrade(
         verifier_id=verifier_id,
         graded=True,
         passed=passed,
         score=score,
-        reason=_format_decision_reason(verifier_id, decision, score),
+        reason=reason,
         details=details,
+        checks=checks,
     )
 
 
@@ -508,26 +764,292 @@ def _grade_materialized_card_arithmetic(
         reward_shape="shaped",
     )
     passed = bool(graded.get("exact"))
+    valid = bool(graded.get("valid"))
     score = float(graded.get("reward") or 0.0)
+    clamped_score = max(0.0, min(1.0, round(score, 6)))
     err = graded.get("error")
     reason = (
-        f"{verifier_id}: exact solution verified (score={score:.3f})"
+        f"{verifier_id}: exact solution verified (score={clamped_score:.3f})"
         if passed
-        else f"{verifier_id}: expression did not match target ({err or 'value mismatch'}; score={score:.3f})"
+        else f"{verifier_id}: expression did not match target ({err or 'value mismatch'}; score={clamped_score:.3f})"
+    )
+    checks = (
+        MaterializedCheck(
+            name="valid_expression",
+            held=valid,
+            reason=(
+                "valid card arithmetic expression"
+                if valid
+                else f"invalid expression ({err or 'syntax or card mismatch'})"
+            ),
+        ),
+        MaterializedCheck(
+            name="exact_target",
+            held=passed,
+            reason=(
+                f"expression matches target (score={clamped_score:.3f})"
+                if passed
+                else f"expression did not match target (score={clamped_score:.3f})"
+            ),
+        ),
     )
     return MaterializedGrade(
         verifier_id=verifier_id,
         graded=True,
         passed=passed,
-        score=max(0.0, min(1.0, round(score, 6))),
+        score=clamped_score,
         reason=reason,
         details={
             "exact": passed,
-            "valid": bool(graded.get("valid")),
+            "valid": valid,
             "closeness": float(graded.get("closeness") or 0.0),
             "error": err,
             "extracted_expression": extracted_expr[:120],
         },
+        checks=checks,
+    )
+
+
+def _parse_optional_json_payload(raw_answer: str) -> Any:
+    """Best-effort JSON parse for multi-task VQA answers (raw or fenced JSON block)."""
+    text = str(raw_answer or "").strip()
+    if not text:
+        return None
+    if text[0] in ("{", "["):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    if "```" in text:
+        for block in _FENCED_JSON_RE.findall(text):
+            cleaned = block.strip()
+            if not cleaned:
+                continue
+            try:
+                return json.loads(cleaned)
+            except ValueError:
+                continue
+    return None
+
+
+def _task_answer_lookup_keys(idx: int, task: Mapping[str, Any], task_verifier_id: str) -> tuple[str, ...]:
+    keys: list[str] = []
+    for field_name in ("answer_key", "id", "task_id", "key", "name", "task_kind"):
+        val = task.get(field_name)
+        if isinstance(val, str) and val.strip() and val.strip() not in keys:
+            keys.append(val.strip())
+    for synthetic_key in (
+        f"task:{idx}:{task_verifier_id}",
+        f"task:{idx}",
+        f"task_{idx}",
+        f"task_{idx + 1}",
+        f"q{idx + 1}",
+        str(idx),
+        str(idx + 1),
+    ):
+        if synthetic_key not in keys:
+            keys.append(synthetic_key)
+    return tuple(keys)
+
+
+def _stringify_task_answer(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list)):
+        return json.dumps(val)
+    return str(val)
+
+
+def _extract_multitask_answer(
+    raw_answer: str,
+    parsed_json: Any,
+    *,
+    idx: int,
+    task: Mapping[str, Any],
+    task_verifier_id: str,
+) -> str:
+    if isinstance(parsed_json, list) and idx < len(parsed_json):
+        return _stringify_task_answer(parsed_json[idx])
+    if isinstance(parsed_json, dict):
+        lookup_keys = _task_answer_lookup_keys(idx, task, task_verifier_id)
+        for container_key in ("tasks", "answers"):
+            container = parsed_json.get(container_key)
+            if isinstance(container, list) and idx < len(container):
+                return _stringify_task_answer(container[idx])
+            if isinstance(container, dict):
+                for key in lookup_keys:
+                    if key in container:
+                        return _stringify_task_answer(container[key])
+        for key in lookup_keys:
+            if key in parsed_json:
+                return _stringify_task_answer(parsed_json[key])
+    return str(raw_answer or "")
+
+
+def _grade_multitask_vqa(
+    scenario_doc: Mapping[str, Any],
+    ground_truth: Mapping[str, Any],
+    *,
+    tasks: Sequence[Any],
+    answer: str,
+    procedural_state: Mapping[str, Any] | None = None,
+) -> MaterializedGrade:
+    verifier_id = str(
+        scenario_doc.get("verifier_id")
+        or ground_truth.get("verifier_id")
+        or "multimodal_vqa.v1"
+    ).strip()
+    parent_cfg = _extract_verifier_config(scenario_doc, ground_truth)
+    parent_threshold, thresh_err = _parse_pass_threshold(parent_cfg.get("pass_threshold"))
+    if thresh_err is not None:
+        return MaterializedGrade(
+            verifier_id=verifier_id,
+            graded=False,
+            passed=False,
+            score=0.0,
+            reason=f"{verifier_id}: invalid verifier_config ({thresh_err})",
+            failure_code="verifier_failed",
+            failure_detail=thresh_err,
+        )
+
+    parsed_json = _parse_optional_json_payload(str(answer or ""))
+    task_key = str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "task")
+    checks: list[MaterializedCheck] = []
+    weighted_sum = 0.0
+    total_weight = 0.0
+    all_required_passed = True
+
+    for idx, task in enumerate(tasks):
+        if not isinstance(task, Mapping):
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: task {idx} specification is invalid",
+                failure_code="verifier_failed",
+                failure_detail=f"multi-task ground truth entry {idx} must be a JSON object",
+            )
+        sub_verifier_id = str(task.get("verifier_id") or verifier_id).strip()
+        raw_weight = task.get("weight", 1.0)
+        if isinstance(raw_weight, bool):
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: task {idx} weight is invalid",
+                failure_code="verifier_failed",
+                failure_detail=f"task {idx} weight must be a positive finite number",
+            )
+        try:
+            weight = float(1.0 if raw_weight is None else raw_weight)
+        except (TypeError, ValueError):
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: task {idx} weight is invalid",
+                failure_code="verifier_failed",
+                failure_detail=f"task {idx} weight must be a positive finite number",
+            )
+        if not math.isfinite(weight) or weight <= 0.0:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: task {idx} weight is invalid",
+                failure_code="verifier_failed",
+                failure_detail=f"task {idx} weight must be a positive finite number",
+            )
+        required = bool(task.get("required", True))
+
+        sub_gt: dict[str, Any] = {
+            k: v for k, v in task.items() if k != "tasks"
+        }
+        for inherited_key in ("field_types", "occluded_fields"):
+            if inherited_key not in sub_gt and inherited_key in ground_truth:
+                sub_gt[inherited_key] = ground_truth[inherited_key]
+        if parent_cfg:
+            merged_sub_cfg = dict(parent_cfg)
+            if isinstance(task.get("verifier_config"), Mapping):
+                merged_sub_cfg.update(
+                    {k: v for k, v in task["verifier_config"].items() if v is not None}
+                )
+            sub_gt["verifier_config"] = merged_sub_cfg
+        if (
+            sub_verifier_id in ("document_fields.v1", "document_fields_with_damage.v1")
+            and "fields" not in sub_gt
+            and isinstance(task.get("reference"), Mapping)
+        ):
+            sub_gt["fields"] = dict(task["reference"])
+
+        sub_scenario_doc = dict(scenario_doc)
+        sub_scenario_doc["verifier_id"] = sub_verifier_id
+        sub_scenario_doc["scenario_key"] = f"{task_key}__task_{idx}"
+
+        sub_answer = _extract_multitask_answer(
+            str(answer or ""),
+            parsed_json,
+            idx=idx,
+            task=task,
+            task_verifier_id=sub_verifier_id,
+        )
+        sub_grade = _grade_single_materialized_response(
+            sub_scenario_doc,
+            sub_gt,
+            answer=sub_answer,
+            procedural_state=procedural_state,
+        )
+        if not sub_grade.graded:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=sub_grade.reason,
+                failure_code=sub_grade.failure_code or "verifier_failed",
+                failure_detail=sub_grade.failure_detail or f"task {idx} verifier failed",
+            )
+
+        checks.append(
+            MaterializedCheck(
+                name=f"task:{idx}:{sub_verifier_id}",
+                held=bool(sub_grade.passed),
+                reason=sub_grade.reason,
+            )
+        )
+        weighted_sum += weight * float(sub_grade.score)
+        total_weight += weight
+        if required and not sub_grade.passed:
+            all_required_passed = False
+
+    mean_score = (
+        max(0.0, min(1.0, round(weighted_sum / total_weight, 6)))
+        if total_weight > 0.0
+        else 0.0
+    )
+    passed = bool(
+        all_required_passed
+        and (parent_threshold is None or mean_score >= parent_threshold)
+    )
+    tasks_passed = sum(1 for c in checks if c.held)
+    reason = f"{verifier_id}: {tasks_passed}/{len(checks)} tasks passed (score={mean_score:.3f})"
+    return MaterializedGrade(
+        verifier_id=verifier_id,
+        graded=True,
+        passed=passed,
+        score=mean_score,
+        reason=reason,
+        details={
+            "multi_task": True,
+            "task_count": len(checks),
+            "tasks_passed": tasks_passed,
+            "score": mean_score,
+        },
+        checks=tuple(checks),
     )
 
 
@@ -540,8 +1062,33 @@ def grade_materialized_response(
 ) -> MaterializedGrade:
     """Deterministically grade one materialized scenario against its sealed ground truth.
 
-    INV-2: ``ground_truth`` values are NEVER copied into the returned ``reason`` or ``details``.
+    INV-2: ``ground_truth`` values are NEVER copied into the returned ``reason``, ``details``,
+    or ``checks``.
     """
+    raw_tasks = ground_truth.get("tasks")
+    if isinstance(raw_tasks, list) and len(raw_tasks) > 0:
+        return _grade_multitask_vqa(
+            scenario_doc,
+            ground_truth,
+            tasks=raw_tasks,
+            answer=answer,
+            procedural_state=procedural_state,
+        )
+    return _grade_single_materialized_response(
+        scenario_doc,
+        ground_truth,
+        answer=answer,
+        procedural_state=procedural_state,
+    )
+
+
+def _grade_single_materialized_response(
+    scenario_doc: Mapping[str, Any],
+    ground_truth: Mapping[str, Any],
+    *,
+    answer: str,
+    procedural_state: Mapping[str, Any] | None = None,
+) -> MaterializedGrade:
     verifier_id = str(
         scenario_doc.get("verifier_id")
         or ground_truth.get("verifier_id")
@@ -552,6 +1099,7 @@ def grade_materialized_response(
         if isinstance(scenario_doc.get("metadata"), Mapping)
         else {}
     )
+    verifier_cfg = _extract_verifier_config(scenario_doc, ground_truth)
     task_key = str(scenario_doc.get("scenario_key") or scenario_doc.get("key") or "task")
     language = (
         str(scenario_meta.get("language") or "").strip() or None
@@ -612,18 +1160,43 @@ def grade_materialized_response(
             max_greens=max_greens,
             reward_shape="shaped",
         )
-        score = float(telemetry["reward"])
+        score = max(0.0, min(1.0, round(float(telemetry["reward"]), 6)))
+        within_guesses = bool(solved and guesses_used <= max_guesses)
         reason = (
             f"wordle_exact.v1: solved in {guesses_used}/{max_guesses} guesses (score={score:.3f})"
             if solved
             else f"wordle_exact.v1: not solved after {guesses_used}/{max_guesses} guesses "
             f"(max_greens={max_greens}, score={score:.3f})"
         )
+        checks = (
+            MaterializedCheck(
+                name="solved",
+                held=solved,
+                reason=(
+                    f"solved in {guesses_used}/{max_guesses} guesses"
+                    if solved
+                    else f"not solved after {guesses_used}/{max_guesses} guesses (max_greens={max_greens})"
+                ),
+            ),
+            MaterializedCheck(
+                name="within_guesses",
+                held=within_guesses,
+                reason=(
+                    f"solved within {max_guesses} guesses ({guesses_used}/{max_guesses})"
+                    if within_guesses
+                    else (
+                        f"exceeded {max_guesses}-guess budget ({guesses_used}/{max_guesses})"
+                        if solved
+                        else f"not solved within {max_guesses} guesses ({guesses_used}/{max_guesses} used)"
+                    )
+                ),
+            ),
+        )
         return MaterializedGrade(
             verifier_id=verifier_id,
             graded=True,
             passed=solved,
-            score=max(0.0, min(1.0, round(score, 6))),
+            score=score,
             reason=reason,
             details={
                 "solved": solved,
@@ -631,6 +1204,7 @@ def grade_materialized_response(
                 "max_guesses": max_guesses,
                 "max_greens": max_greens,
             },
+            checks=checks,
         )
 
     if verifier_id in ("card_arithmetic.v1", "card_expression_verifier.v1"):
@@ -643,6 +1217,23 @@ def grade_materialized_response(
             score_for_rules,
         )
 
+        threshold_override, thresh_err = _parse_pass_threshold(verifier_cfg.get("pass_threshold"))
+        if thresh_err is not None:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: invalid verifier_config ({thresh_err})",
+                failure_code="verifier_failed",
+                failure_detail=thresh_err,
+            )
+        pass_threshold = (
+            threshold_override
+            if threshold_override is not None
+            else _PASS_SCORE_THRESHOLD_DISCRETE
+        )
+
         if not isinstance(procedural_state, Mapping):
             return MaterializedGrade(
                 verifier_id=verifier_id,
@@ -653,19 +1244,28 @@ def grade_materialized_response(
                 failure_code="verifier_failed",
                 failure_detail="procedural simulation state unavailable for grading",
             )
-        audit = procedural_state.get("audit") or {}
+        raw_audit = procedural_state.get("audit")
+        audit = raw_audit or {}
         if not isinstance(audit, Mapping) or not audit.get("ok"):
             problems = (
                 list(audit.get("problems") or ())
                 if isinstance(audit, Mapping)
                 else ["audit_missing"]
             )
+            audit_reason = f"simulation watch audit failed ({', '.join(str(p) for p in problems)})"
             return MaterializedGrade(
                 verifier_id=verifier_id,
                 graded=False,
                 passed=False,
                 score=0.0,
-                reason=f"{verifier_id}: simulation watch audit failed ({', '.join(str(p) for p in problems)})",
+                reason=f"{verifier_id}: {audit_reason}",
+                checks=(
+                    MaterializedCheck(
+                        name="watch_audit_clean",
+                        held=False,
+                        reason=audit_reason,
+                    ),
+                ),
                 failure_code="verifier_failed",
                 failure_detail="simulation watch audit failed",
             )
@@ -720,12 +1320,37 @@ def grade_materialized_response(
                 )
             )
         score = max(0.0, min(1.0, round(score, 6)))
-        passed = bool(feasible and score >= _PASS_SCORE_THRESHOLD_DISCRETE)
+        within_cost_gap = bool(score >= pass_threshold)
+        passed = bool(feasible and within_cost_gap)
         reason = (
             f"{verifier_id}: feasible schedule scored {score:.3f}"
             if passed
             else f"{verifier_id}: schedule scored {score:.3f} (feasible={feasible})"
         )
+        sim_checks: list[MaterializedCheck] = [
+            MaterializedCheck(
+                name="feasible",
+                held=feasible,
+                reason="schedule is feasible" if feasible else "schedule is infeasible",
+            ),
+            MaterializedCheck(
+                name="within_cost_gap",
+                held=within_cost_gap,
+                reason=(
+                    f"score {score:.3f} >= {pass_threshold:.2f} threshold"
+                    if within_cost_gap
+                    else f"score {score:.3f} < {pass_threshold:.2f} threshold"
+                ),
+            ),
+        ]
+        if isinstance(raw_audit, Mapping):
+            sim_checks.append(
+                MaterializedCheck(
+                    name="watch_audit_clean",
+                    held=bool(raw_audit.get("ok")),
+                    reason="watch audit clean" if raw_audit.get("ok") else "watch audit failed",
+                )
+            )
         return MaterializedGrade(
             verifier_id=verifier_id,
             graded=True,
@@ -737,18 +1362,33 @@ def grade_materialized_response(
                 "charged_cost": charged_cost,
                 "clean_fraction": clean_fraction,
                 "score": score,
+                "pass_threshold": pass_threshold,
             },
+            checks=tuple(sim_checks),
         )
 
     # --- Corpus verifiers (OCR, ASR, Multimodal VQA) ------------------------------------
-    if verifier_id == "document_fields_with_damage.v1":
+    if verifier_id in ("document_fields_with_damage.v1", "document_fields.v1"):
+        critical_fields, crit_err = _parse_critical_fields(verifier_cfg.get("critical_fields"))
+        if crit_err is not None:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: invalid verifier_config ({crit_err})",
+                failure_code="verifier_failed",
+                failure_detail=crit_err,
+            )
         ref_fields = ground_truth.get("fields")
         if ref_fields is None and isinstance(ground_truth.get("primary_reference"), Mapping):
             ref_fields = ground_truth["primary_reference"]
-        meta: dict[str, Any] = {
-            **scenario_meta,
-            "occluded_fields": list(ground_truth.get("occluded_fields") or ()),
-        }
+        meta: dict[str, Any] = dict(scenario_meta)
+        for cfg_key in ("pass_threshold", "abs_tol", "rel_tol", "case_sensitive", "date_order"):
+            if cfg_key in verifier_cfg:
+                meta[cfg_key] = verifier_cfg[cfg_key]
+        if verifier_id == "document_fields_with_damage.v1":
+            meta["occluded_fields"] = list(ground_truth.get("occluded_fields") or ())
         if isinstance(ground_truth.get("field_types"), Mapping):
             meta["field_types"] = dict(ground_truth["field_types"])
         record = PredictionRecord(
@@ -762,29 +1402,62 @@ def grade_materialized_response(
             image_size=image_size,
             metadata=meta,
         )
-        return _grade_from_decision(verifier_id, document_fields_with_damage_verifier(record))
-
-    if verifier_id == "document_fields.v1":
-        ref_fields = ground_truth.get("fields")
-        if ref_fields is None and isinstance(ground_truth.get("primary_reference"), Mapping):
-            ref_fields = ground_truth["primary_reference"]
-        meta = dict(scenario_meta)
-        if isinstance(ground_truth.get("field_types"), Mapping):
-            meta["field_types"] = dict(ground_truth["field_types"])
-        record = PredictionRecord(
-            task=task_key,
-            family="fields",
-            language=language,
-            script=script,
-            answer=str(answer or ""),
-            kind="fields",
-            reference=ref_fields,
-            image_size=image_size,
-            metadata=meta,
+        verifier_fn = (
+            document_fields_with_damage_verifier
+            if verifier_id == "document_fields_with_damage.v1"
+            else document_fields_verifier
         )
-        return _grade_from_decision(verifier_id, document_fields_verifier(record))
+        decision = verifier_fn(record)
+        passed_override: bool | None = None
+        extra_details: dict[str, Any] = {}
+        reason_suffix = ""
+        if decision.graded and decision.status is not Status.ERRORED and critical_fields:
+            raw_details = (
+                (decision.provenance or {}).get("details")
+                if isinstance(decision.provenance, Mapping)
+                else {}
+            )
+            field_matches = (
+                raw_details.get("field_matches")
+                if isinstance(raw_details, Mapping)
+                else {}
+            )
+            failed_critical = [
+                cf
+                for cf in critical_fields
+                if not (isinstance(field_matches, Mapping) and field_matches.get(cf) is True)
+            ]
+            extra_details["critical_fields"] = list(critical_fields)
+            if failed_critical:
+                passed_override = False
+                extra_details["critical_fields_failed"] = failed_critical
+                reason_suffix = f"; critical fields failed: {', '.join(failed_critical)}"
+        return _grade_from_decision(
+            verifier_id,
+            decision,
+            passed_override=passed_override,
+            extra_details=extra_details or None,
+            reason_suffix=reason_suffix,
+        )
 
     if verifier_id in ("asr_error_rate.v1", "fleurs_asr.v1"):
+        max_wer, max_wer_err = _parse_non_negative_float(verifier_cfg.get("max_wer"), "max_wer")
+        max_cer, max_cer_err = _parse_non_negative_float(verifier_cfg.get("max_cer"), "max_cer")
+        max_err_cfg, max_err_err = _parse_non_negative_float(
+            verifier_cfg.get("max_error_rate"), "max_error_rate"
+        )
+        pass_threshold, thresh_err = _parse_pass_threshold(verifier_cfg.get("pass_threshold"))
+        for err_msg in (max_wer_err, max_cer_err, max_err_err, thresh_err):
+            if err_msg is not None:
+                return MaterializedGrade(
+                    verifier_id=verifier_id,
+                    graded=False,
+                    passed=False,
+                    score=0.0,
+                    reason=f"{verifier_id}: invalid verifier_config ({err_msg})",
+                    failure_code="verifier_failed",
+                    failure_detail=err_msg,
+                )
         err_unit = ground_truth.get("error_unit")
         if err_unit not in ("cer", "wer"):
             err_unit = None
@@ -828,13 +1501,69 @@ def grade_materialized_response(
             elif best_decision is None:
                 best_decision = dec
         assert best_decision is not None
-        return _grade_from_decision(verifier_id, best_decision)
+        passed_override = None
+        extra_details = {}
+        if best_decision.graded and best_decision.status is not Status.ERRORED:
+            raw_details = (
+                (best_decision.provenance or {}).get("details")
+                if isinstance(best_decision.provenance, Mapping)
+                else {}
+            )
+            measured_err = (
+                raw_details.get("error_rate")
+                if isinstance(raw_details, Mapping)
+                else None
+            )
+            measured_unit = (
+                str(raw_details.get("error_unit") or "wer").lower()
+                if isinstance(raw_details, Mapping)
+                else "wer"
+            )
+            effective_max_err = (
+                max_cer
+                if measured_unit == "cer" and max_cer is not None
+                else (
+                    max_wer
+                    if max_wer is not None
+                    else max_err_cfg
+                )
+            )
+            if effective_max_err is not None or pass_threshold is not None:
+                sc = _decision_score(best_decision)
+                ok = measured_err is not None
+                if effective_max_err is not None:
+                    extra_details["max_error_rate"] = effective_max_err
+                    ok = ok and float(measured_err) <= effective_max_err
+                if pass_threshold is not None:
+                    extra_details["pass_threshold"] = pass_threshold
+                    ok = ok and sc >= pass_threshold
+                passed_override = ok
+        return _grade_from_decision(
+            verifier_id,
+            best_decision,
+            passed_override=passed_override,
+            extra_details=extra_details or None,
+        )
 
     if verifier_id == "numeric_answer.v1":
+        pass_threshold, thresh_err = _parse_pass_threshold(verifier_cfg.get("pass_threshold"))
+        if thresh_err is not None:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: invalid verifier_config ({thresh_err})",
+                failure_code="verifier_failed",
+                failure_detail=thresh_err,
+            )
         ref_num = ground_truth.get("reference")
         if ref_num is None:
             ref_num = ground_truth.get("primary_reference")
         meta = {**scenario_meta, "graded": True}
+        for cfg_key in ("abs_tol", "rel_tol", "unit", "percent_mode"):
+            if cfg_key in verifier_cfg:
+                meta[cfg_key] = verifier_cfg[cfg_key]
         record = PredictionRecord(
             task=task_key,
             family="numeric",
@@ -846,7 +1575,32 @@ def grade_materialized_response(
             image_size=image_size,
             metadata=meta,
         )
-        return _grade_from_decision(verifier_id, numeric_answer_verifier(record))
+        decision = numeric_answer_verifier(record)
+        passed_override = None
+        extra_details = {}
+        if (
+            pass_threshold is not None
+            and decision.graded
+            and decision.status is not Status.ERRORED
+        ):
+            raw_details = (
+                (decision.provenance or {}).get("details")
+                if isinstance(decision.provenance, Mapping)
+                else {}
+            )
+            parsed_ok = (
+                raw_details.get("parsed_ok") is not False
+                if isinstance(raw_details, Mapping)
+                else True
+            )
+            extra_details["pass_threshold"] = pass_threshold
+            passed_override = bool(parsed_ok and _decision_score(decision) >= pass_threshold)
+        return _grade_from_decision(
+            verifier_id,
+            decision,
+            passed_override=passed_override,
+            extra_details=extra_details or None,
+        )
 
     if verifier_id == "mcq_vqa.v1":
         ref_choice = ground_truth.get("reference")
@@ -874,6 +1628,17 @@ def grade_materialized_response(
         return _grade_from_decision(verifier_id, mcq_vqa_verifier(record))
 
     if verifier_id in ("layout_detection.v1", "layout_detection_f1.v1"):
+        pass_threshold, thresh_err = _parse_pass_threshold(verifier_cfg.get("pass_threshold"))
+        if thresh_err is not None:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: invalid verifier_config ({thresh_err})",
+                failure_code="verifier_failed",
+                failure_detail=thresh_err,
+            )
         ref_boxes = None
         for box_key in ("primary_reference", "layout_regions", "regions", "boxes", "reference"):
             if ground_truth.get(box_key) is not None:
@@ -890,9 +1655,35 @@ def grade_materialized_response(
             image_size=image_size,
             metadata=scenario_meta,
         )
-        return _grade_from_decision(verifier_id, layout_detection_verifier(record))
+        decision = layout_detection_verifier(record)
+        passed_override = None
+        extra_details = {}
+        if (
+            pass_threshold is not None
+            and decision.graded
+            and decision.status is not Status.ERRORED
+        ):
+            extra_details["pass_threshold"] = pass_threshold
+            passed_override = bool(_decision_score(decision) >= pass_threshold)
+        return _grade_from_decision(
+            verifier_id,
+            decision,
+            passed_override=passed_override,
+            extra_details=extra_details or None,
+        )
 
     if verifier_id == "latex_ocr_cer.v1":
+        pass_threshold, thresh_err = _parse_pass_threshold(verifier_cfg.get("pass_threshold"))
+        if thresh_err is not None:
+            return MaterializedGrade(
+                verifier_id=verifier_id,
+                graded=False,
+                passed=False,
+                score=0.0,
+                reason=f"{verifier_id}: invalid verifier_config ({thresh_err})",
+                failure_code="verifier_failed",
+                failure_detail=thresh_err,
+            )
         ref_latex = (
             ground_truth.get("latex")
             or ground_truth.get("page_text")
@@ -909,9 +1700,40 @@ def grade_materialized_response(
             image_size=image_size,
             metadata=scenario_meta,
         )
-        return _grade_from_decision(verifier_id, latex_ocr_verifier(record))
+        decision = latex_ocr_verifier(record)
+        passed_override = None
+        extra_details = {}
+        if (
+            pass_threshold is not None
+            and decision.graded
+            and decision.status is not Status.ERRORED
+        ):
+            extra_details["pass_threshold"] = pass_threshold
+            passed_override = bool(_decision_score(decision) >= pass_threshold)
+        return _grade_from_decision(
+            verifier_id,
+            decision,
+            passed_override=passed_override,
+            extra_details=extra_details or None,
+        )
 
     if verifier_id in ("ocr_cer.v1", "sarvam_ocr.v1", "multilingual_ocr.v1"):
+        max_cer, max_cer_err = _parse_non_negative_float(
+            verifier_cfg.get("max_cer", verifier_cfg.get("max_error_rate")),
+            "max_cer",
+        )
+        pass_threshold, thresh_err = _parse_pass_threshold(verifier_cfg.get("pass_threshold"))
+        for err_msg in (max_cer_err, thresh_err):
+            if err_msg is not None:
+                return MaterializedGrade(
+                    verifier_id=verifier_id,
+                    graded=False,
+                    passed=False,
+                    score=0.0,
+                    reason=f"{verifier_id}: invalid verifier_config ({err_msg})",
+                    failure_code="verifier_failed",
+                    failure_detail=err_msg,
+                )
         ref_text = ground_truth.get("page_text") or ground_truth.get("reference")
         record = PredictionRecord(
             task=task_key,
@@ -929,7 +1751,38 @@ def grade_materialized_response(
             if verifier_id == "multilingual_ocr.v1"
             else ocr_cer_verifier
         )
-        return _grade_from_decision(verifier_id, verifier_fn(record))
+        decision = verifier_fn(record)
+        passed_override = None
+        extra_details = {}
+        if (
+            (max_cer is not None or pass_threshold is not None)
+            and decision.graded
+            and decision.status is not Status.ERRORED
+        ):
+            raw_details = (
+                (decision.provenance or {}).get("details")
+                if isinstance(decision.provenance, Mapping)
+                else {}
+            )
+            measured_err = (
+                raw_details.get("error_rate")
+                if isinstance(raw_details, Mapping)
+                else None
+            )
+            ok = measured_err is not None
+            if max_cer is not None:
+                extra_details["max_error_rate"] = max_cer
+                ok = ok and float(measured_err) <= max_cer
+            if pass_threshold is not None:
+                extra_details["pass_threshold"] = pass_threshold
+                ok = ok and _decision_score(decision) >= pass_threshold
+            passed_override = ok
+        return _grade_from_decision(
+            verifier_id,
+            decision,
+            passed_override=passed_override,
+            extra_details=extra_details or None,
+        )
 
     # Generic corpus verifier registry fallback
     try:
@@ -949,6 +1802,7 @@ def grade_materialized_response(
         ref_any = ground_truth.get("primary_reference")
     if ref_any is None:
         ref_any = ground_truth.get("value")
+    meta = {**scenario_meta, **verifier_cfg}
     record = PredictionRecord(
         task=task_key,
         family="generic",
@@ -958,7 +1812,7 @@ def grade_materialized_response(
         kind="text",
         reference=ref_any,
         image_size=image_size,
-        metadata=scenario_meta,
+        metadata=meta,
     )
     return _grade_from_decision(verifier_id, verifier_fn(record))
 
@@ -978,6 +1832,38 @@ def _is_retryable_llm_error(exc: BaseException) -> bool:
 def _default_sub_goal_name(verifier_id: str) -> str:
     slug = _VERIFIER_SLUG_RE.sub("_", verifier_id.replace(".", "_")).strip("_")
     return slug or "materialized_verifier"
+
+
+def _normalize_check_name(name: str) -> str:
+    return _CHECK_NORM_RE.sub("_", str(name or "").strip().lower()).strip("_")
+
+
+def _match_check_for_goal(
+    goal_name: str,
+    checks: Sequence[MaterializedCheck],
+) -> MaterializedCheck | None:
+    """Match a declared sub-goal name against ``grade.checks`` (exact or ``field:<key>``)."""
+    raw = str(goal_name or "").strip().lower()
+    if not raw or not checks:
+        return None
+    for chk in checks:
+        if chk.name.strip().lower() == raw:
+            return chk
+    for chk in checks:
+        cname = chk.name.strip().lower()
+        if cname.startswith("field:") and cname[len("field:") :].strip() == raw:
+            return chk
+    norm = _normalize_check_name(raw)
+    if not norm:
+        return None
+    for chk in checks:
+        if _normalize_check_name(chk.name) == norm:
+            return chk
+    for chk in checks:
+        cname = chk.name.strip().lower()
+        if cname.startswith("field:") and _normalize_check_name(cname[len("field:") :]) == norm:
+            return chk
+    return None
 
 
 async def _run_wordle_interactive(
@@ -1737,26 +2623,53 @@ class MaterializedSuiteRunner:
         )
         declared_goals = list(getattr(scenario, "sub_goals", None) or ())
         if declared_goals:
-            sub_goals = tuple(
+            assembled: list[SubGoalResult] = []
+            for goal in declared_goals:
+                matched_check = _match_check_for_goal(goal.name, grade.checks)
+                if matched_check is not None:
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=matched_check.held,
+                            reason=matched_check.reason,
+                            judged=False,
+                            evidence=evidence,
+                        )
+                    )
+                else:
+                    assembled.append(
+                        SubGoalResult(
+                            name=goal.name,
+                            held=grade.passed,
+                            reason=grade.reason,
+                            judged=False,
+                            evidence=("overall",),
+                        )
+                    )
+            sub_goals = tuple(assembled)
+        else:
+            default_name = _default_sub_goal_name(grade.verifier_id)
+            assembled = [
                 SubGoalResult(
-                    name=goal.name,
+                    name=chk.name,
+                    held=chk.held,
+                    reason=chk.reason,
+                    judged=False,
+                    evidence=evidence,
+                )
+                for chk in grade.checks
+                if chk.name != default_name
+            ]
+            assembled.append(
+                SubGoalResult(
+                    name=default_name,
                     held=grade.passed,
                     reason=grade.reason,
                     judged=False,
                     evidence=evidence,
                 )
-                for goal in declared_goals
             )
-        else:
-            sub_goals = (
-                SubGoalResult(
-                    name=_default_sub_goal_name(grade.verifier_id),
-                    held=grade.passed,
-                    reason=grade.reason,
-                    judged=False,
-                    evidence=evidence,
-                ),
-            )
+            sub_goals = tuple(assembled)
 
         evaluations = (
             Evaluation(
@@ -1840,6 +2753,7 @@ class MaterializedSuiteRunner:
 __all__ = [
     "MATERIALIZATION_CONFIG_FILENAME",
     "PRIVATE_GROUND_TRUTH_REL",
+    "MaterializedCheck",
     "MaterializedGrade",
     "MaterializedSuiteRunner",
     "grade_materialized_response",

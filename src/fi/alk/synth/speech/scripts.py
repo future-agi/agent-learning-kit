@@ -372,6 +372,7 @@ class SpeechScript:
     code_switched: bool
     disfluency_applied: bool
     slots: dict[str, str]
+    tts_text: str = ""
 
 
 def canonical_speech_domain(domain: str) -> str:
@@ -557,18 +558,21 @@ def generate_speech_script(
         written = prefix + written[0].lower() + written[1:]
         disfluency_applied = True
 
-    # Apply code-switching via fi.alk.live._perturb.apply_code_switch for hinglish_support
-    # (or whenever explicitly requested via spec.extra["code_switch_rate"]).
+    # Apply optional phonetic code-switching ONLY for TTS synthesis input (`tts_text`),
+    # NEVER baking misspelled English words (e.g. "akaunt", "verefai") into ground-truth
+    # `written_form` or `spoken_form` / `reference`.
     default_cs_rate = 0.35 if canon_domain == "hinglish_support" else 0.0
     cs_rate = float(extra.get("code_switch_rate", default_cs_rate))
     code_switched = canon_domain == "hinglish_support"
+    norm = normalize_utterance(written, lang=effective_lang)
+    tts_text = norm.spoken_form
     if cs_rate > 0.0:
         switched = apply_code_switch(written, rate=cs_rate, seed=int(seed) & 0xFFFFFFFF)
         if switched != written:
-            written = switched
+            tts_norm = normalize_utterance(switched, lang=effective_lang)
+            tts_text = tts_norm.spoken_form
             code_switched = True
 
-    norm = normalize_utterance(written, lang=effective_lang)
     script_code = _detect_script(norm.spoken_form)
 
     return SpeechScript(
@@ -585,6 +589,7 @@ def generate_speech_script(
         code_switched=code_switched,
         disfluency_applied=disfluency_applied,
         slots=slots,
+        tts_text=tts_text,
     )
 
 
@@ -638,6 +643,7 @@ def from_scenario_spec(
             code_switched=code_switched,
             disfluency_applied=False,
             slots={},
+            tts_text=norm.spoken_form,
         )
 
     extra: dict[str, Any] = {}

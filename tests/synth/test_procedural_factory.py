@@ -741,3 +741,90 @@ def test_airops_real_highs_solve_end_to_end(tmp_path: Path) -> None:
     spec = SynthSpec(modality="procedural_sim", domain="airops", count=3, seed=7, difficulty="easy")
     res = build_procedural_env(spec, tmp_path / "airops_real", seal_secret=_TEST_SEAL_SECRET)
     assert res.proofs["solver_statuses"] == {"Optimal": 3}
+
+
+def test_wave0_portsim_urgent_cargo_forwarded_and_quality_gate_validates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Wave 0: build_procedural_env forwards urgent_cargo and quality gates validate real payloads."""
+    import tomllib
+
+    from fi.alk.synth.procedural.factory import (
+        _validate_procedural_materialization_gate,
+        materialize_task,
+    )
+
+    monkeypatch.setattr(portsim_mod, "_solve_portsim_task", _stub_portsim_solver)
+    spec = SynthSpec(
+        modality="procedural_sim",
+        domain="portsim",
+        count=3,
+        seed=17,
+        difficulty="easy",
+        extra={"urgent_cargo": True, "vessels": 4},
+    )
+    res = build_procedural_env(spec, tmp_path / "portsim_urgent", seal_secret=_TEST_SEAL_SECRET)
+    assert len(res.batch.tasks) == 3
+    # Every PortSim task's first vessel received elevated urgent_cargo weight >= 4!
+    for task in res.batch.tasks:
+        assert task.ships and task.ships[0].weight >= 4
+
+    # Real structural validation gate rejects malformed inputs and passes valid tasks
+    bad_empty_prompt = _validate_procedural_materialization_gate(
+        domain="cards",
+        prompt="   ",
+        verifier_id="card_arithmetic.v1",
+        ground_truth={
+            "cards": [{"rank": 2}, {"rank": 3}],
+            "target": 5,
+            "solution": "2 + 3",
+            "verifier_id": "card_arithmetic.v1",
+        },
+    )
+    assert bad_empty_prompt["passed"] is False
+    assert "empty_prompt" in str(bad_empty_prompt["reason"])
+
+    bad_cards = _validate_procedural_materialization_gate(
+        domain="cards",
+        prompt="Reach 24.",
+        verifier_id="card_arithmetic.v1",
+        ground_truth={
+            "cards": [],
+            "target": True,
+            "solution": "",
+            "verifier_id": "card_arithmetic.v1",
+        },
+    )
+    assert bad_cards["passed"] is False
+    assert "invalid_cards" in str(bad_cards["reason"])
+    assert "invalid_target" in str(bad_cards["reason"])
+
+    bad_portsim = _validate_procedural_materialization_gate(
+        domain="portsim",
+        prompt="Schedule vessels.",
+        verifier_id="portsim_berth.v1",
+        ground_truth={
+            "optimal_cost": -5.0,
+            "world_init": {},
+            "verifier_payload": {},
+            "optimal_plan": [],
+            "verifier_id": "portsim_berth.v1",
+        },
+    )
+    assert bad_portsim["passed"] is False
+    assert "invalid_optimal_cost" in str(bad_portsim["reason"])
+
+    # materialize_task(cards) runs both card_exact_solution and procedural_structure_validation
+    card_res = materialize_task({"domain": "cards", "difficulty_tier": "easy"}, seed=42, split="train")
+    assert card_res.quality["passed"] is True
+    gate_names = {g["gate"] for g in card_res.quality["gate_results"]}
+    assert "card_exact_solution" in gate_names
+    assert "procedural_structure_validation" in gate_names
+
+    # Verify pyproject.toml optional dependency declarations
+    pyproject_path = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    opt_deps = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    assert any(dep.startswith("highspy") for dep in opt_deps["bench-or"])
+    assert any(dep.startswith("segno") for dep in opt_deps["synth"])
+    assert any(dep.startswith("scipy") for dep in opt_deps["synth-audio"])

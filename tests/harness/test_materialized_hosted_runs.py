@@ -2325,3 +2325,465 @@ def test_p2_4_client_timeouts_close_and_sanitized_verifier_exception(
     assert "SECRET_GT_999888" not in ver_receipt.failure.message
 
 
+# --- 6. Wave 1A regression tests (P2-2 per-subgoal grading, 0.75 discrete threshold, G19) ----
+
+
+def test_p2_2_per_field_mixed_pass_fail_damage_and_inv2_scan(tmp_path: Path) -> None:
+    """P2-2: Per-field checks report individual pass/fail, damage checks no_hallucinated_occluded,
+    declared sub-goals match by name with unmatched goals tagged evidence=('overall',),
+    undeclared scenarios emit every check + default overall goal, and INV-2 never leaks GT values."""
+    secret_gstin = "29ABCDE1234F1Z5"
+    secret_total = "52340.00"
+    secret_vendor = "Zenith Secret Logistics Pvt Ltd"
+
+    scenarios = [
+        {
+            "key": "01_mixed_declared",
+            "prompt": "[case:mixed_declared] Extract gstin and grand_total as JSON.",
+            "media_kind": "image",
+            "media_mime": "image/png",
+            "media_bytes": _TINY_PNG,
+            "verifier_id": "document_fields.v1",
+            "sub_goals": ["field:gstin", "grand_total", "overall_invoice_accuracy"],
+            "ground_truth": {
+                "fields": {"gstin": secret_gstin, "grand_total": secret_total},
+                "field_types": {"gstin": "string", "grand_total": "currency"},
+            },
+        },
+        {
+            "key": "02_mixed_undeclared",
+            "prompt": "[case:mixed_undeclared] Extract gstin and grand_total as JSON.",
+            "media_kind": "image",
+            "media_mime": "image/png",
+            "media_bytes": _TINY_PNG,
+            "verifier_id": "document_fields.v1",
+            "sub_goals": [],
+            "ground_truth": {
+                "fields": {"gstin": secret_gstin, "grand_total": secret_total},
+                "field_types": {"gstin": "string", "grand_total": "currency"},
+            },
+        },
+        {
+            "key": "03_damage_clean",
+            "prompt": "[case:damage_clean] Extract vendor_name and tax_id as JSON; null if torn.",
+            "media_kind": "image",
+            "media_mime": "image/png",
+            "media_bytes": _TINY_PNG,
+            "verifier_id": "document_fields_with_damage.v1",
+            "sub_goals": ["field:vendor_name", "no_hallucinated_occluded"],
+            "ground_truth": {
+                "fields": {"vendor_name": secret_vendor, "tax_id": None},
+                "occluded_fields": ["tax_id"],
+            },
+        },
+        {
+            "key": "04_damage_hallucinated",
+            "prompt": "[case:damage_hallucinated] Extract vendor_name and tax_id as JSON; null if torn.",
+            "media_kind": "image",
+            "media_mime": "image/png",
+            "media_bytes": _TINY_PNG,
+            "verifier_id": "document_fields_with_damage.v1",
+            "sub_goals": [],
+            "ground_truth": {
+                "fields": {"vendor_name": secret_vendor, "tax_id": None},
+                "occluded_fields": ["tax_id"],
+            },
+        },
+    ]
+
+    answers = {
+        "[case:mixed_declared]": json.dumps({"gstin": secret_gstin, "grand_total": "11111.00"}),
+        "[case:mixed_undeclared]": json.dumps({"gstin": secret_gstin, "grand_total": "11111.00"}),
+        "[case:damage_clean]": json.dumps({"vendor_name": secret_vendor, "tax_id": None}),
+        "[case:damage_hallucinated]": json.dumps(
+            {"vendor_name": secret_vendor, "tax_id": "HALLUCINATED-TAX-ID"}
+        ),
+    }
+
+    def _handler(req: dict[str, Any], _call_no: int) -> str:
+        prompt_text = req["messages"][1]["content"][0]["text"]
+        for tag, ans in answers.items():
+            if tag in prompt_text:
+                return ans
+        raise AssertionError(f"unexpected prompt: {prompt_text!r}")
+
+    receipts, _, _ = _run_composed_suite(
+        tmp_path,
+        modality="ocr_document",
+        domain="invoice",
+        scenarios=scenarios,
+        llm_handler=_handler,
+    )
+    by_key = {r.scenario_key: r for r in receipts}
+
+    # 1. Declared sub-goals match by exact (`field:gstin`) and bare field key (`grand_total`),
+    #    while unmatched free-text declared goal keeps overall verdict with evidence=('overall',).
+    r1 = by_key["01_mixed_declared"]
+    assert r1.status == "failed"
+    sg1 = {sg.name: sg for sg in r1.sub_goals}
+    assert sg1["field:gstin"].held is True
+    assert sg1["field:gstin"].reason == "gstin: matched"
+    assert sg1["field:gstin"].evidence == ("transcript",)
+    assert sg1["grand_total"].held is False
+    assert sg1["grand_total"].reason == "grand_total: mismatch"
+    assert sg1["grand_total"].evidence == ("transcript",)
+    assert sg1["overall_invoice_accuracy"].held is False
+    assert sg1["overall_invoice_accuracy"].evidence == ("overall",)
+
+    # 2. No declared sub-goals -> emit every structured check PLUS overall default sub-goal.
+    r2 = by_key["02_mixed_undeclared"]
+    assert r2.status == "failed"
+    sg2 = {sg.name: sg for sg in r2.sub_goals}
+    assert set(sg2) == {"field:gstin", "field:grand_total", "document_fields_v1"}
+    assert sg2["field:gstin"].held is True
+    assert sg2["field:grand_total"].held is False
+    assert sg2["document_fields_v1"].held is False
+
+    # 3. Damage clean -> no_hallucinated_occluded holds.
+    r3 = by_key["03_damage_clean"]
+    assert r3.status == "passed"
+    sg3 = {sg.name: sg for sg in r3.sub_goals}
+    assert sg3["field:vendor_name"].held is True
+    assert sg3["no_hallucinated_occluded"].held is True
+    assert sg3["no_hallucinated_occluded"].evidence == ("transcript",)
+
+    # 4. Damage hallucinated -> vendor_name holds, tax_id and no_hallucinated_occluded fail!
+    r4 = by_key["04_damage_hallucinated"]
+    assert r4.status == "failed"
+    sg4 = {sg.name: sg for sg in r4.sub_goals}
+    assert sg4["field:vendor_name"].held is True
+    assert sg4["field:tax_id"].held is False
+    assert sg4["no_hallucinated_occluded"].held is False
+    assert "tax_id" in (sg4["no_hallucinated_occluded"].reason or "")
+    assert sg4["document_fields_with_damage_v1"].held is False
+
+    # 5. Strict INV-2 scan across EVERY receipt reason, evaluation reason, and sub-goal reason.
+    forbidden_secrets = (secret_gstin, secret_total, "52340", secret_vendor, "Zenith Secret")
+    for receipt in receipts:
+        texts = [receipt.reason or ""]
+        texts.extend(sg.reason or "" for sg in receipt.sub_goals)
+        texts.extend(ev.reason or "" for ev in receipt.evaluations)
+        combined = "\n".join(texts)
+        for secret in forbidden_secrets:
+            assert secret not in combined, f"INV-2 leak of {secret!r} in receipt {receipt.scenario_key}: {combined}"
+
+
+def test_p2_2_discrete_event_threshold_075_and_checks() -> None:
+    """Discrete-event pass threshold is unified at 0.75 (0.60 -> FAIL, 0.80 -> PASS)
+    and emits feasible, within_cost_gap, and watch_audit_clean checks."""
+    from fi.alk.harness.materialized_runner import (
+        _PASS_SCORE_THRESHOLD_DISCRETE,
+        grade_materialized_response,
+    )
+
+    assert _PASS_SCORE_THRESHOLD_DISCRETE == 0.75
+
+    # AirOps reward formula: 0.2 + 0.8 * exp(-g / 0.5),
+    # where g = max(0, cost - anchor) / max(1, anchor - floor + 0.02 * anchor).
+    # With anchor=100, floor=0 (denom=102):
+    #   cost = 100 + 102 * 0.5 * ln(2)   -> score = 0.60 -> FAIL (< 0.75)
+    #   cost = 100 + 102 * 0.5 * ln(4/3) -> score = 0.80 -> PASS (>= 0.75)
+    import math
+
+    scenario = {"scenario_key": "airops_thresh", "verifier_id": "airops_recovery.v1"}
+    gt = {
+        "verifier_id": "airops_recovery.v1",
+        "anchor_cost": 100.0,
+        "floor_cost": 0.0,
+    }
+    cost_for_060 = 100.0 + 102.0 * 0.5 * math.log(2.0)
+    cost_for_080 = 100.0 + 102.0 * 0.5 * math.log(4.0 / 3.0)
+
+    grade_fail = grade_materialized_response(
+        scenario,
+        gt,
+        answer="",
+        procedural_state={
+            "charge": {"feasible": True, "charged_cost": cost_for_060, "clean_fraction": 1.0},
+            "audit": {"ok": True, "problems": []},
+        },
+    )
+    assert grade_fail.graded is True
+    assert grade_fail.score == pytest.approx(0.60, abs=1e-5)
+    assert grade_fail.passed is False
+    checks_fail = {c.name: c for c in grade_fail.checks}
+    assert checks_fail["feasible"].held is True
+    assert checks_fail["within_cost_gap"].held is False
+    assert checks_fail["watch_audit_clean"].held is True
+
+    grade_pass = grade_materialized_response(
+        scenario,
+        gt,
+        answer="",
+        procedural_state={
+            "charge": {"feasible": True, "charged_cost": cost_for_080, "clean_fraction": 1.0},
+            "audit": {"ok": True, "problems": []},
+        },
+    )
+    assert grade_pass.graded is True
+    assert grade_pass.score == pytest.approx(0.80, abs=1e-5)
+    assert grade_pass.passed is True
+    checks_pass = {c.name: c for c in grade_pass.checks}
+    assert checks_pass["feasible"].held is True
+    assert checks_pass["within_cost_gap"].held is True
+    assert checks_pass["watch_audit_clean"].held is True
+
+
+def test_p2_2_multitask_vqa_grading_weights_required_and_inv2() -> None:
+    """Multi-task VQA grades all tasks, emits task:{idx}:{verifier_id} checks,
+    computes weighted mean score, enforces required tasks, and never leaks GT values."""
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+
+    scenario = {"scenario_key": "ui_multi_01", "verifier_id": "numeric_answer.v1"}
+    gt = {
+        "verifier_id": "numeric_answer.v1",
+        "tasks": [
+            {
+                "task_kind": "revenue_readout",
+                "verifier_id": "numeric_answer.v1",
+                "reference": 842.75,
+                "weight": 2.0,
+                "required": True,
+            },
+            {
+                "task_kind": "top_region_mcq",
+                "verifier_id": "mcq_vqa.v1",
+                "reference": "C",
+                "weight": 1.0,
+                "required": True,
+            },
+            {
+                "task_kind": "optional_fields",
+                "verifier_id": "document_fields.v1",
+                "reference": {"secret_code": "ALPHA-SECRET-991"},
+                "weight": 1.0,
+                "required": False,
+            },
+        ],
+    }
+
+    # Case 1: Both required tasks pass, optional task fails -> overall PASS, weighted mean = (2*1 + 1*1 + 1*0)/4 = 0.75
+    ans_req_pass = json.dumps(
+        {
+            "tasks": [
+                "842.75",
+                "C",
+                {"secret_code": "WRONG-VALUE"},
+            ]
+        }
+    )
+    g1 = grade_materialized_response(scenario, gt, answer=ans_req_pass)
+    assert g1.graded is True
+    assert g1.passed is True
+    assert g1.score == pytest.approx(0.75, abs=1e-6)
+    c1 = {c.name: c for c in g1.checks}
+    assert list(c1) == [
+        "task:0:numeric_answer.v1",
+        "task:1:mcq_vqa.v1",
+        "task:2:document_fields.v1",
+    ]
+    assert c1["task:0:numeric_answer.v1"].held is True
+    assert c1["task:1:mcq_vqa.v1"].held is True
+    assert c1["task:2:document_fields.v1"].held is False
+    # INV-2: no GT values in overall reason or any task check reason
+    all_text = "\n".join([g1.reason, *(c.reason for c in g1.checks)])
+    assert "842.75" not in all_text
+    assert "ALPHA-SECRET-991" not in all_text
+
+    # Case 2: Required task 1 fails while optional passes -> overall FAIL, weighted mean = (2*1 + 1*0 + 1*1)/4 = 0.75
+    ans_req_fail = json.dumps(
+        {
+            "tasks": [
+                "842.75",
+                "A",
+                {"secret_code": "ALPHA-SECRET-991"},
+            ]
+        }
+    )
+    g2 = grade_materialized_response(scenario, gt, answer=ans_req_fail)
+    assert g2.graded is True
+    assert g2.passed is False
+    assert g2.score == pytest.approx(0.75, abs=1e-6)
+    c2 = {c.name: c for c in g2.checks}
+    assert c2["task:0:numeric_answer.v1"].held is True
+    assert c2["task:1:mcq_vqa.v1"].held is False
+    assert c2["task:2:document_fields.v1"].held is True
+
+
+def test_p2_2_verifier_checks_and_verifier_config_propagation() -> None:
+    """Verify structured checks for wordle/cards/asr/ocr and verifier_config propagation
+    (pass_threshold, critical_fields, max_wer, abs_tol, rel_tol)."""
+    from fi.alk.harness.materialized_runner import grade_materialized_response
+
+    # 1. Wordle checks (solved + within_guesses) and INV-2
+    g_wordle_lose = grade_materialized_response(
+        {"scenario_key": "w1", "verifier_id": "wordle_exact.v1"},
+        {"target_word": "quasar"},
+        answer="apple",
+        procedural_state={
+            "solved": False,
+            "done": True,
+            "guesses_used": 6,
+            "max_guesses": 6,
+            "max_greens": 2,
+        },
+    )
+    wc = {c.name: c for c in g_wordle_lose.checks}
+    assert wc["solved"].held is False
+    assert wc["within_guesses"].held is False
+    assert "quasar" not in (g_wordle_lose.reason + wc["solved"].reason + wc["within_guesses"].reason)
+
+    # 2. Card arithmetic checks: valid expression that misses target -> mixed checks!
+    g_cards = grade_materialized_response(
+        {"scenario_key": "c1", "verifier_id": "card_arithmetic.v1"},
+        {"cards": [8, 2, 3, 1], "target": 24, "solution": "(8 - 2) * (3 + 1)"},
+        answer="<answer>8 + 2 + 3 + 1</answer>",
+    )
+    cc = {c.name: c for c in g_cards.checks}
+    assert cc["valid_expression"].held is True
+    assert cc["exact_target"].held is False
+    assert "(8 - 2) * (3 + 1)" not in (g_cards.reason + cc["valid_expression"].reason + cc["exact_target"].reason)
+
+    # 3. document_fields.v1 verifier_config: pass_threshold + critical_fields
+    doc_scenario = {
+        "scenario_key": "doc_cfg",
+        "verifier_id": "document_fields.v1",
+        "verifier_config": {"pass_threshold": 0.5, "critical_fields": ["grand_total"]},
+    }
+    doc_gt = {"fields": {"vendor": "Acme", "grand_total": "500.00"}}
+    # vendor matches, grand_total mismatches -> score 0.5 meets pass_threshold=0.5,
+    # BUT grand_total is in critical_fields -> MUST FAIL!
+    g_crit_fail = grade_materialized_response(
+        doc_scenario,
+        doc_gt,
+        answer=json.dumps({"vendor": "Acme", "grand_total": "999.00"}),
+    )
+    assert g_crit_fail.score == 0.5
+    assert g_crit_fail.passed is False
+    assert "grand_total" in g_crit_fail.details.get("critical_fields_failed", [])
+    assert "500.00" not in g_crit_fail.reason
+
+    # grand_total matches, vendor mismatches -> score 0.5 meets pass_threshold and critical field passes -> PASS!
+    g_crit_pass = grade_materialized_response(
+        doc_scenario,
+        doc_gt,
+        answer=json.dumps({"vendor": "Wrong", "grand_total": "500.00"}),
+    )
+    assert g_crit_pass.score == 0.5
+    assert g_crit_pass.passed is True
+
+    # 4. ASR max_wer propagation + error_rate_within_threshold check
+    asr_gt = {
+        "reference": "one two three four",
+        "error_unit": "wer",
+        "verifier_config": {"max_wer": 0.25},
+    }
+    # 1 of 4 words wrong -> WER = 0.25 <= 0.25 -> PASS!
+    g_asr_pass = grade_materialized_response(
+        {"scenario_key": "asr_cfg", "verifier_id": "asr_error_rate.v1"},
+        asr_gt,
+        answer="one two three five",
+    )
+    assert g_asr_pass.passed is True
+    ac = {c.name: c for c in g_asr_pass.checks}
+    assert ac["error_rate_within_threshold"].held is True
+    assert "one two three four" not in ac["error_rate_within_threshold"].reason
+
+    # 2 of 4 words wrong -> WER = 0.50 > 0.25 -> FAIL!
+    g_asr_fail = grade_materialized_response(
+        {"scenario_key": "asr_cfg_fail", "verifier_id": "asr_error_rate.v1"},
+        asr_gt,
+        answer="one two nine ten",
+    )
+    assert g_asr_fail.passed is False
+    assert g_asr_fail.checks[0].name == "error_rate_within_threshold"
+    assert g_asr_fail.checks[0].held is False
+
+    # 5. numeric_answer.v1 abs_tol / rel_tol propagation
+    g_num_tol = grade_materialized_response(
+        {
+            "scenario_key": "num_tol",
+            "verifier_id": "numeric_answer.v1",
+            "verifier_config": {"abs_tol": 2.0, "rel_tol": 0.0},
+        },
+        {"reference": 100.0},
+        answer="101.5",
+    )
+    assert g_num_tol.passed is True
+    assert g_num_tol.score == 1.0
+
+
+def test_g19_hosted_container_image_design_passes_chat_modality(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G19: run_hosted passes literal 'chat' to prepare_container_image_workspace
+    even when metadata.design.modality is a synthetic modality."""
+    import argparse
+
+    from fi.alk.harness.design import hosted as design_hosted
+
+    work_dir = tmp_path / "work"
+    ws = work_dir / "authoring"
+    ws.mkdir(parents=True)
+    (ws / design_hosted.OUTPUT).mkdir(parents=True)
+    (ws / design_hosted.OUTPUT / design_hosted.RESULT).write_text(
+        json.dumps({"status": "completed", "attempt_id": "att-g19"}),
+        encoding="utf-8",
+    )
+    (ws / design_hosted.FINISHED_MARKER).write_text(
+        json.dumps({"status": "completed", "attempt_id": "att-g19"}),
+        encoding="utf-8",
+    )
+    job_path = work_dir / "job.json"
+    job_path.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-g19",
+                        "name": "g19_container_test",
+                        "modality": "ocr_document",
+                        "container_image": {
+                            "inspection_id": "insp-g19",
+                            "sha256": "a" * 64,
+                            "image_ref": "ghcr.io/example/app@sha256:" + "b" * 64,
+                            "resolved_image_digest": "sha256:" + "b" * 64,
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    recorded: dict[str, Any] = {}
+
+    monkeypatch.setattr(
+        design_hosted, "load_hosted_container_image", lambda _ws, _ref: SimpleNamespace()
+    )
+
+    def _fake_prepare(inspection: Any, workspace: Path, *, name: str, modality: str, scenario_count: int) -> Path:
+        del inspection, workspace
+        recorded["name"] = name
+        recorded["modality"] = modality
+        recorded["scenario_count"] = scenario_count
+        return ws
+
+    monkeypatch.setattr(design_hosted, "prepare_container_image_workspace", _fake_prepare)
+    monkeypatch.setattr(design_hosted, "open_design", lambda *_a, **_kw: None)
+
+    rc = design_hosted.run_hosted(
+        argparse.Namespace(
+            job=str(job_path),
+            releases=str(work_dir / "releases"),
+            workspace=str(ws),
+            documents=str(work_dir / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc == 0
+    assert recorded["modality"] == "chat"
+
+
+

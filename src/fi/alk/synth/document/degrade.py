@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -14,12 +15,13 @@ from ...image_perturb import (
     DOCUMENT_SCAN_PROFILES,
     apply_document_scan_perturbations,
     resolve_document_scan_profile,
+    transform_boxes_homography,
 )
 from ..quality import QualityGateResult
 from .render import DomGtElement, RenderedDocument
 
 VALID_SCAN_PROFILES: tuple[str, ...] = tuple(DOCUMENT_SCAN_PROFILES.keys())
-DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD: float = 0.45
+DEFAULT_DESTRUCTIVE_OCCLUSION_THRESHOLD: float = 0.15
 DEFAULT_MAX_DESTROYED_GT_FRACTION: float = 0.80
 
 
@@ -100,12 +102,18 @@ def degrade_document(
     w_f = float(out_w)
     h_f = float(out_h)
 
+    unclamped_boxes = (
+        transform_boxes_homography(gt_boxes, result.homography, image_size=None)
+        if gt_boxes
+        else []
+    )
     unreadable = set(result.unreadable_rect_indices)
     surviving: list[DomGtElement] = []
     dropped: list[str] = []
     occluded_fields: list[str] = []
     field_metadata: dict[str, dict[str, Any]] = {}
     occlusion_fractions: dict[str, float] = {}
+    overwrites_applied: list[tuple[tuple[float, float, float, float], str, str]] = []
 
     for idx, el in enumerate(rendered.gt_elements):
         if idx in result.occlusion_fractions:
@@ -120,7 +128,21 @@ def degrade_document(
         y0 = round(max(0.0, min(h_f, float(raw_box[1]))), 2)
         x1 = round(max(0.0, min(w_f, float(raw_box[2]))), 2)
         y1 = round(max(0.0, min(h_f, float(raw_box[3]))), 2)
-        if not (0.0 <= x0 < x1 <= w_f and 0.0 <= y0 < y1 <= h_f):
+
+        # Compute off-canvas clipping fraction from the unclamped homography projection.
+        ubox = unclamped_boxes[idx]
+        u_area = max(0.0, float(ubox[2]) - float(ubox[0])) * max(0.0, float(ubox[3]) - float(ubox[1]))
+        c_area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        clipped_frac = (1.0 - (c_area / u_area)) if u_area > 0.0 else 1.0
+        if clipped_frac > 0.0:
+            occlusion_fractions[el.key] = round(
+                max(occlusion_fractions.get(el.key, 0.0), clipped_frac), 4
+            )
+
+        if (
+            not (0.0 <= x0 < x1 <= w_f and 0.0 <= y0 < y1 <= h_f)
+            or clipped_frac > float(destructive_occlusion_threshold)
+        ):
             dropped.append(el.key)
             if el.role == "field" and el.key not in occluded_fields:
                 occluded_fields.append(el.key)
@@ -132,6 +154,7 @@ def degrade_document(
             orig_val = ov.get("original_text")
             if orig_val is None:
                 orig_val = el.inner_text
+            orig_str = str(orig_val)
             corrected_val = str(ov.get("corrected_text", el.inner_text))
             updated_el = replace(
                 updated_el,
@@ -140,10 +163,50 @@ def degrade_document(
             )
             field_metadata[el.key] = {
                 "was_overwritten": True,
-                "original_value": str(orig_val),
+                "original_value": orig_str,
                 "corrected_value": corrected_val,
             }
+            if orig_str and orig_str != corrected_val:
+                overwrites_applied.append(((x0, y0, x1, y1), orig_str, corrected_val))
         surviving.append(updated_el)
+
+    # Propagate handwritten overwrites into enclosing non-field layout blocks so
+    # extract_page_text_from_gt(degraded.surviving_elements) replaces struck-through text cleanly.
+    if overwrites_applied:
+        def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+            return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+        def _replace_text_once(text: str, old: str, new: str) -> tuple[str, bool]:
+            if old in text:
+                return text.replace(old, new, 1), True
+            parts = old.split()
+            if len(parts) > 1:
+                pat = re.compile(r"\s+".join(re.escape(p) for p in parts))
+                replaced, count = pat.subn(lambda _m: new, text, count=1)
+                if count > 0:
+                    return replaced, True
+            return text, False
+
+        for ov_box, orig_str, corrected_val in overwrites_applied:
+            updated_any = False
+            # Prefer enclosing layout blocks overlapping the overwritten field's bbox.
+            for pass_idx in (0, 1):
+                for s_idx, s_el in enumerate(surviving):
+                    if s_el.role == "field":
+                        continue
+                    if pass_idx == 0 and not _boxes_overlap(s_el.bbox, ov_box):
+                        continue
+                    new_inner, hit_in = _replace_text_once(s_el.inner_text, orig_str, corrected_val)
+                    new_content, hit_ct = _replace_text_once(s_el.text_content, orig_str, corrected_val)
+                    if hit_in or hit_ct:
+                        surviving[s_idx] = replace(
+                            s_el,
+                            inner_text=new_inner,
+                            text_content=new_content,
+                        )
+                        updated_any = True
+                if updated_any:
+                    break
 
     total_gt = len(rendered.gt_elements)
     destroyed_fraction = round(len(dropped) / float(total_gt), 4) if total_gt > 0 else 0.0

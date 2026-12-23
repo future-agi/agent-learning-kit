@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -79,6 +80,23 @@ SUPPORTED_MULTIMODAL_DOMAINS: tuple[str, ...] = (
 )
 
 MULTIMODAL_GENERATOR_VERSION = "1.0.0"
+
+
+def _ensure_prompt_has_field_keys(custom_prompt: str, expected_keys: Sequence[str]) -> str:
+    """Append required JSON schema keys to a custom designer prompt unless all keys are already mentioned."""
+    prompt = str(custom_prompt).strip()
+    keys = [str(k).strip() for k in expected_keys if str(k).strip()]
+    if not keys:
+        return prompt
+    missing = [
+        k
+        for k in keys
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(k)}(?![A-Za-z0-9_])", prompt) is None
+    ]
+    if missing:
+        key_list = ", ".join(keys)
+        return f"{prompt}\n\nReturn a single JSON object with exact keys: {key_list}."
+    return prompt
 
 
 def _check_png_non_blank(png: bytes) -> tuple[bool, str | None, int, int]:
@@ -689,9 +707,14 @@ def materialize_visual(
             "subtitle": meta["subtitle"],
             "element_count": meta["element_count"],
         }
-        prompt = parsed.prompt or (
+        default_dw_prompt = (
             f"Inspect this DesignWorld target mockup ({meta['skin_label']}) and return a JSON "
             'object with exact keys "headline", "subtitle", and "element_count".'
+        )
+        prompt = (
+            _ensure_prompt_has_field_keys(parsed.prompt, sorted(ref_fields.keys()))
+            if parsed.prompt and parsed.prompt.strip()
+            else default_dw_prompt
         )
         gt = {
             "fields": ref_fields,
@@ -748,9 +771,14 @@ def materialize_visual(
         png = _render_watercolour_brief_card_png(task, mood=meta["palette_mood"])
         ok_png, png_err, png_w, png_h = _check_png_non_blank(png)
         ref_fields = {"subject": task.subject, "palette_mood": meta["palette_mood"]}
-        prompt = parsed.prompt or (
+        default_wc_prompt = (
             "Extract the visible brief fields from this Watercolour brief card as a JSON "
             'object with exact keys "subject" and "palette_mood".'
+        )
+        prompt = (
+            _ensure_prompt_has_field_keys(parsed.prompt, sorted(ref_fields.keys()))
+            if parsed.prompt and parsed.prompt.strip()
+            else default_wc_prompt
         )
         gt = {
             "fields": ref_fields,
@@ -820,11 +848,19 @@ def materialize_visual(
         )
         page_text = extract_page_text_from_gt(rendered.gt_elements)
         verifier_id = "document_fields.v1" if fields else "layout_detection.v1"
-        prompt = parsed.prompt or (
+        default_custom_prompt = (
             f"Extract the visible fields from this visual screen as JSON with keys: {', '.join(sorted(fields))}."
             if fields
             else "Analyze and transcribe the visible visual elements."
         )
+        if parsed.prompt and parsed.prompt.strip():
+            prompt = (
+                _ensure_prompt_has_field_keys(parsed.prompt, sorted(fields.keys()))
+                if fields
+                else parsed.prompt
+            )
+        else:
+            prompt = default_custom_prompt
         gt = {
             "fields": fields,
             "field_types": field_types,
@@ -920,22 +956,39 @@ def materialize_visual(
         )
         primary_task = tasks[0] if tasks else None
         verifier_id = primary_task.verifier_id if primary_task is not None else "document_fields.v1"
-        prompt = parsed.prompt or (primary_task.prompt if primary_task is not None else "Extract fields from UI.")
+        default_ui_prompt = (
+            primary_task.prompt if primary_task is not None else "Extract fields from UI."
+        )
+        if parsed.prompt and parsed.prompt.strip():
+            if verifier_id == "document_fields.v1" and screen.fields:
+                prompt = _ensure_prompt_has_field_keys(parsed.prompt, sorted(screen.fields.keys()))
+            else:
+                prompt = parsed.prompt
+        else:
+            prompt = default_ui_prompt
+        ui_tasks_payload = [
+            {
+                "task_id": f"task_{idx}_{t.task_kind}",
+                "task_kind": t.task_kind,
+                "family": t.family,
+                "prompt": t.prompt,
+                "expected": t.reference,
+                "reference": t.reference,
+                "kind": t.kind,
+                "verifier_id": t.verifier_id,
+                "abs_tol": t.metadata.get("abs_tol"),
+                "rel_tol": t.metadata.get("rel_tol"),
+                "required": True,
+                "metadata": dict(t.metadata),
+            }
+            for idx, t in enumerate(tasks)
+        ]
         gt = {
             "fields": dict(screen.fields),
             "field_types": dict(screen.field_types),
             "layout_regions": regions or [],
             "primary_reference": primary_task.reference if primary_task is not None else dict(screen.fields),
-            "tasks": [
-                {
-                    "task_kind": t.task_kind,
-                    "family": t.family,
-                    "prompt": t.prompt,
-                    "reference": t.reference,
-                    "verifier_id": t.verifier_id,
-                }
-                for t in tasks
-            ],
+            "tasks": ui_tasks_payload,
             "mutations_applied": applied_muts,
             "verifier_id": verifier_id,
         }
@@ -1029,24 +1082,75 @@ def materialize_visual(
     primary_qa = qas[0] if qas else None
     verifier_id = primary_qa.verifier_id if primary_qa is not None else "numeric_answer.v1"
     prompt = parsed.prompt or (primary_qa.prompt if primary_qa is not None else f"Analyze the chart: {chart.title}")
-    gt = {
+    primary_verifier_config: dict[str, Any] = {}
+    if primary_qa is not None:
+        for tol_key in ("abs_tol", "rel_tol", "unit"):
+            if primary_qa.metadata.get(tol_key) is not None:
+                primary_verifier_config[tol_key] = primary_qa.metadata[tol_key]
+
+    qa_pairs_payload: list[dict[str, Any]] = []
+    chart_tasks_payload: list[dict[str, Any]] = []
+    for idx, q in enumerate(qas):
+        q_abs_tol = q.metadata.get("abs_tol")
+        q_rel_tol = q.metadata.get("rel_tol")
+        q_unit = q.metadata.get("unit")
+        qa_entry: dict[str, Any] = {
+            "qa_type": q.qa_type,
+            "prompt": q.prompt,
+            "reference": q.reference,
+            "verifier_id": q.verifier_id,
+        }
+        if q_abs_tol is not None:
+            qa_entry["abs_tol"] = q_abs_tol
+        if q_rel_tol is not None:
+            qa_entry["rel_tol"] = q_rel_tol
+        if q_unit is not None:
+            qa_entry["unit"] = q_unit
+        qa_pairs_payload.append(qa_entry)
+        chart_tasks_payload.append(
+            {
+                "task_id": f"q{idx}_{q.qa_type}",
+                "qa_type": q.qa_type,
+                "prompt": q.prompt,
+                "expected": q.reference,
+                "reference": q.reference,
+                "kind": q.kind,
+                "verifier_id": q.verifier_id,
+                "abs_tol": q_abs_tol,
+                "rel_tol": q_rel_tol,
+                "unit": q_unit,
+                "required": True,
+                "metadata": dict(q.metadata),
+            }
+        )
+
+    gt: dict[str, Any] = {
         "title": chart.title,
         "categories": list(chart.categories),
         "series": [{"name": s.name, "values": list(s.values)} for s in chart.series],
         "reference": primary_qa.reference if primary_qa is not None else None,
-        "qa_pairs": [
-            {
-                "qa_type": q.qa_type,
-                "prompt": q.prompt,
-                "reference": q.reference,
-                "verifier_id": q.verifier_id,
-            }
-            for q in qas
-        ],
+        "qa_pairs": qa_pairs_payload,
+        "tasks": chart_tasks_payload,
         "mutations_applied": applied_muts,
         "verifier_id": verifier_id,
     }
+    if primary_verifier_config:
+        gt["verifier_config"] = dict(primary_verifier_config)
+        for tol_key, tol_val in primary_verifier_config.items():
+            gt[tol_key] = tol_val
     passed = bool(ok_png and not rendered_page.errors and primary_qa is not None)
+    chart_meta: dict[str, Any] = {
+        "domain": "charts",
+        "split": eff_split,
+        "image_width": png_w,
+        "image_height": png_h,
+        "seed": int(seed),
+        **chart_summary_metadata(chart),
+    }
+    if primary_verifier_config:
+        chart_meta["verifier_config"] = dict(primary_verifier_config)
+        for tol_key, tol_val in primary_verifier_config.items():
+            chart_meta[tol_key] = tol_val
     return MaterializationResult(
         media_kind="image",
         media_mime="image/png",
@@ -1071,14 +1175,7 @@ def materialize_visual(
             prompt=prompt,
             verifier_id=verifier_id,
         ),
-        metadata={
-            "domain": "charts",
-            "split": eff_split,
-            "image_width": png_w,
-            "image_height": png_h,
-            "seed": int(seed),
-            **chart_summary_metadata(chart),
-        },
+        metadata=chart_meta,
     )
 
 

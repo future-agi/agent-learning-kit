@@ -115,9 +115,10 @@ trainer-tinker = ["tinker-cookbook==0.8.0; python_version >= '3.11'"]
 # Optional domain/corpus environment extras (separable so rdkit/ortools stay opt-in).
 bench-chem = ["rdkit==2026.3.6"]
 # Seal-time OR solver extra (never installed in Dockerfile.hosted or port-envs).
-# AirOps MIP reference sealing additionally installs `highspy` on the seal VM (`pip install highspy`).
-bench-or = ["ortools==9.15.6755"]
+bench-or = ["ortools==9.15.6755", "highspy>=1.8"]
 corpora = ["pyarrow>=21,<27", "numpy>=1.26.4", "pillow>=12"]
+synth = ["pyarrow>=21,<27", "numpy>=1.26.4", "pillow>=12", "segno>=1.6"]
+synth-audio = ["scipy>=1.11"]
 cua-render = ["pillow>=12", "defusedxml>=0.7.1"]
 # Aggregate installed in the hosted runtime image (deliberately excludes seal-only bench-or).
 port-envs = [

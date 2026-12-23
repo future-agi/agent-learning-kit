@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from ._pools import (
     script_for_language,
 )
 from .degrade import (
+    DEFAULT_MAX_DESTROYED_GT_FRACTION,
     VALID_SCAN_PROFILES,
     DegradedDocument,
     check_destructive_occlusion_budget,
@@ -64,6 +66,47 @@ _MULTILINGUAL_OCR_SUPPORTED_FAMILIES: frozenset[str] = frozenset(
 _FIELD_ORIENTED_FAMILIES: frozenset[str] = frozenset(
     {"invoice", "receipt", "table", "kyc_form", "bank_statement"}
 )
+_CRITICAL_DOCUMENT_FIELDS: tuple[str, ...] = (
+    "grand_total",
+    "invoice_total",
+    "total",
+    "total_amount",
+    "amount_due",
+    "invoice_number",
+    "receipt_no",
+    "gstin",
+    "vendor_gstin",
+    "vendor_tax_id",
+    "account_number",
+    "closing_balance",
+    "id_number",
+    "application_id",
+)
+DEFAULT_DOCUMENT_PASS_THRESHOLD: float = 0.9
+
+
+def _ensure_prompt_has_field_keys(
+    custom_prompt: str,
+    expected_keys: Sequence[str],
+    *,
+    has_occluded: bool = False,
+) -> str:
+    """Ensure a custom designer prompt always lists the exact required JSON schema keys."""
+    prompt = str(custom_prompt).strip()
+    keys = [str(k).strip() for k in expected_keys if str(k).strip()]
+    if not keys:
+        return prompt
+    missing = [
+        k
+        for k in keys
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(k)}(?![A-Za-z0-9_])", prompt) is None
+    ]
+    if missing:
+        key_list = ", ".join(keys)
+        prompt = f"{prompt}\n\nReturn a single JSON object with exact keys: {key_list}."
+    if has_occluded and "null" not in prompt.lower():
+        prompt = f"{prompt} Report null for any field that is torn off, redacted, or unreadable."
+    return prompt
 
 SealResult = SealedSyntheticCorpus
 
@@ -397,6 +440,9 @@ def generate_document_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualityStat
     katex_dir = spec.extra.get("katex_dir")
     max_retries = int(spec.extra.get("max_retries", 3))
     deadline_seconds = float(spec.extra.get("render_deadline_seconds", 60.0))
+    max_destroyed_fraction = float(
+        spec.extra.get("max_destroyed_fraction", DEFAULT_MAX_DESTROYED_GT_FRACTION)
+    )
 
     doc_ids = [f"doc_{spec.spec_digest[:8]}_{i:05d}" for i in range(spec.count)]
     split_map = plan_doc_splits(doc_ids, spec.splits, seed=spec.seed)
@@ -474,6 +520,11 @@ def generate_document_rows(spec: SynthSpec) -> tuple[list[SynthRow], QualityStat
             res = render_gate(rendered)
             if not res.passed:
                 return res
+            budget_res = check_destructive_occlusion_budget(
+                degraded, max_destroyed_fraction=max_destroyed_fraction
+            )
+            if not budget_res.passed:
+                return budget_res
             return _check_post_degrade_payloads(tmpl, degraded, task_families=task_families)
 
         accepted, _gate_res, stats = run_with_rejection_sampling(
@@ -877,7 +928,26 @@ def materialize_document(
                 "document page in reading order."
             )
 
-        prompt = parsed.prompt if parsed.prompt else default_prompt
+        if parsed.prompt and parsed.prompt.strip():
+            if task_family == "fields":
+                prompt = _ensure_prompt_has_field_keys(
+                    parsed.prompt,
+                    sorted(fields_gt.keys()),
+                    has_occluded=bool(degraded.occluded_fields),
+                )
+            else:
+                prompt = parsed.prompt
+        else:
+            prompt = default_prompt
+
+        verifier_config: dict[str, Any] | None = None
+        if task_family == "fields":
+            critical_fields = [k for k in _CRITICAL_DOCUMENT_FIELDS if k in fields_gt]
+            verifier_config = {
+                "pass_threshold": DEFAULT_DOCUMENT_PASS_THRESHOLD,
+                "critical_fields": critical_fields,
+            }
+
         ground_truth: dict[str, Any] = {
             "fields": fields_gt,
             "field_types": field_types,
@@ -889,6 +959,8 @@ def materialize_document(
             "mutations_applied": list(degraded.operators_applied),
             "verifier_id": verifier_id,
         }
+        if verifier_config is not None:
+            ground_truth["verifier_config"] = verifier_config
         if tmpl_spec is not None and tmpl_spec.latex_expressions:
             ground_truth["latex"] = tmpl_spec.latex_expressions[0]
 
@@ -902,6 +974,25 @@ def materialize_document(
             verifier_id=verifier_id,
         )
 
+        result_metadata: dict[str, Any] = {
+            "family": doc_family,
+            "task_family": task_family,
+            "template_variant": eff_variant,
+            "difficulty": eff_diff,
+            "split": eff_split,
+            "language": lang,
+            "script": eff_script,
+            "perturb_profile": profile,
+            "image_width": degraded.image_width,
+            "image_height": degraded.image_height,
+            "destroyed_fraction": degraded.destroyed_fraction,
+            "occlusion_fractions": dict(degraded.occlusion_fractions),
+            "seed": attempt_seed,
+            "attempt": attempt,
+        }
+        if verifier_config is not None:
+            result_metadata["verifier_config"] = dict(verifier_config)
+
         result = MaterializationResult(
             media_kind="image",
             media_mime="image/png",
@@ -912,22 +1003,7 @@ def materialize_document(
             verifier_id=verifier_id,
             quality={"passed": passed, "gate_results": gate_results},
             digest=digest,
-            metadata={
-                "family": doc_family,
-                "task_family": task_family,
-                "template_variant": eff_variant,
-                "difficulty": eff_diff,
-                "split": eff_split,
-                "language": lang,
-                "script": eff_script,
-                "perturb_profile": profile,
-                "image_width": degraded.image_width,
-                "image_height": degraded.image_height,
-                "destroyed_fraction": degraded.destroyed_fraction,
-                "occlusion_fractions": dict(degraded.occlusion_fractions),
-                "seed": attempt_seed,
-                "attempt": attempt,
-            },
+            metadata=result_metadata,
         )
         last_result = result
         if passed:

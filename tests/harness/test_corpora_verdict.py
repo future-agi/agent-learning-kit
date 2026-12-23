@@ -359,3 +359,285 @@ def test_corpus_releases_threads_reward_unit_cer_into_kannada_grading(tmp_path: 
     ep_obs = decision.provenance["world_state"]["episode"]
     assert ep_obs["reward_unit"] == "cer"
     assert ep_obs["error_unit"] == "cer"
+
+
+# ---------------------------------------------------------------------------
+# Wave 0: Honest Grader Fixes (critical fields, ASR normalization/multi-ref, multi-task)
+# ---------------------------------------------------------------------------
+
+
+def test_wave0_document_fields_critical_fields_and_verifier_config() -> None:
+    import json
+
+    from fi.alk.harness.corpora.verdict import (
+        document_fields_verifier,
+        document_fields_with_damage_verifier,
+    )
+    from fi.alk.harness.terminal_verdict import Status
+
+    ref = {f"f{i}": f"val_{i}" for i in range(8)}
+    ref["grand_total"] = "$1,250.00"
+    ref["invoice_number"] = "INV-2026-0099"
+    field_types = {"grand_total": "currency"}
+
+    # 9/10 match (one non-critical field wrong), both critical fields match -> PASS at 0.9
+    pred_non_critical_miss = dict(ref)
+    pred_non_critical_miss["f0"] = "WRONG"
+    rec_pass = PredictionRecord(
+        task="w0.doc.1",
+        family="fields",
+        language="en",
+        script="Latn",
+        answer=json.dumps(pred_non_critical_miss),
+        kind="fields",
+        reference=ref,
+        metadata={
+            "field_types": field_types,
+            "verifier_config": {
+                "pass_threshold": 0.9,
+                "critical_fields": ["grand_total", "invoice_number"],
+            },
+        },
+    )
+    dec_pass = document_fields_verifier(rec_pass)
+    assert dec_pass.status is Status.PASSED
+    assert dec_pass.score == pytest.approx(0.9)
+    assert dec_pass.provenance["details"]["failed_critical_fields"] == []
+
+    # 9/10 match, but critical field grand_total wrong -> MUST FAIL despite score == 0.9!
+    pred_critical_miss = dict(ref)
+    pred_critical_miss["grand_total"] = "$999.00"
+    rec_fail = PredictionRecord(
+        task="w0.doc.2",
+        family="fields",
+        language="en",
+        script="Latn",
+        answer=json.dumps(pred_critical_miss),
+        kind="fields",
+        reference=ref,
+        metadata={
+            "field_types": field_types,
+            "verifier_config": {
+                "pass_threshold": 0.9,
+                "critical_fields": ["grand_total", "invoice_number"],
+            },
+        },
+    )
+    dec_fail = document_fields_verifier(rec_fail)
+    assert dec_fail.status is Status.FAILED
+    assert dec_fail.score == pytest.approx(0.9)
+    assert dec_fail.provenance["details"]["failed_critical_fields"] == ["grand_total"]
+
+    # Backwards compatibility: without pass_threshold, 9/10 fails (default 1.0).
+    dec_default = document_fields_verifier(
+        PredictionRecord(
+            task="w0.doc.3",
+            family="fields",
+            language="en",
+            script="Latn",
+            answer=json.dumps(pred_non_critical_miss),
+            kind="fields",
+            reference=ref,
+            metadata={"field_types": field_types},
+        )
+    )
+    assert dec_default.status is Status.FAILED
+    assert dec_default.score_threshold == pytest.approx(1.0)
+
+    # Damage-aware verifier also enforces critical_fields on occluded fields!
+    dmg_ref = dict(ref)
+    dmg_ref["grand_total"] = None
+    hallucinated_critical = dict(ref)
+    hallucinated_critical["grand_total"] = "$1,250.00"
+    dec_dmg_fail = document_fields_with_damage_verifier(
+        PredictionRecord(
+            task="w0.doc.4",
+            family="fields",
+            language="en",
+            script="Latn",
+            answer=json.dumps(hallucinated_critical),
+            kind="fields",
+            reference=dmg_ref,
+            metadata={
+                "occluded_fields": ["grand_total"],
+                "verifier_config": {
+                    "pass_threshold": 0.9,
+                    "critical_fields": ["grand_total"],
+                },
+            },
+        )
+    )
+    assert dec_dmg_fail.status is Status.FAILED
+    assert dec_dmg_fail.provenance["details"]["failed_critical_fields"] == ["grand_total"]
+
+    # Malformed critical_fields config errors loudly.
+    dec_err = document_fields_verifier(
+        PredictionRecord(
+            task="w0.doc.5",
+            family="fields",
+            language="en",
+            script="Latn",
+            answer=json.dumps(ref),
+            kind="fields",
+            reference=ref,
+            metadata={"critical_fields": "grand_total"},
+        )
+    )
+    assert dec_err.status is Status.ERRORED
+
+
+def test_wave0_asr_normalizer_transliteration_multi_ref_and_max_wer() -> None:
+    from fi.alk.harness.corpora.verdict import (
+        _transliterate_devanagari,
+        asr_verifier,
+        normalize_asr_text,
+    )
+    from fi.alk.harness.terminal_verdict import Status
+
+    # 1. Time, currency, number-word equivalence
+    assert normalize_asr_text("9:30 AM") == normalize_asr_text("nine thirty a m")
+    assert normalize_asr_text("9:30 a.m.") == normalize_asr_text("nine thirty A M")
+    assert normalize_asr_text("10:00 AM") == normalize_asr_text("ten A M")
+    assert normalize_asr_text("2:05 PM") == normalize_asr_text("two oh five P M")
+    assert normalize_asr_text("₹1,500") == normalize_asr_text("1500")
+    assert normalize_asr_text("₹1,500") == normalize_asr_text("one thousand five hundred")
+
+    # 2. Devanagari <-> Romanized Hinglish equivalence
+    deva_hinglish = "मेरा order अभी तक deliver नहीं हुआ"
+    roman_hinglish = "Mera order abhi tak deliver nahi hua"
+    assert _transliterate_devanagari(deva_hinglish).lower() == roman_hinglish.lower()
+    dec_hinglish = asr_verifier(
+        PredictionRecord(
+            task="w0.asr.hinglish",
+            family="transcription",
+            language="hi_in",
+            script="Deva",
+            answer=roman_hinglish,
+            kind="text",
+            reference=deva_hinglish,
+        )
+    )
+    assert dec_hinglish.status is Status.PASSED
+    assert dec_hinglish.score == pytest.approx(1.0)
+    assert dec_hinglish.provenance["details"]["error_rate"] == pytest.approx(0.0)
+
+    # 3. Multi-reference scoring picks best (lowest WER) match across canonical forms
+    dec_multi = asr_verifier(
+        PredictionRecord(
+            task="w0.asr.multi",
+            family="transcription",
+            language="en_us",
+            script="Latn",
+            answer="Pay ₹1,500 at 9:30 AM please.",
+            kind="text",
+            reference={
+                "reference": "Pay one thousand five hundred rupees at nine thirty A M please.",
+                "written_form": "Pay ₹1,500 at 9:30 AM please.",
+                "spoken_form": "Pay one thousand five hundred rupees at nine thirty A M please.",
+            },
+        )
+    )
+    assert dec_multi.status is Status.PASSED
+    assert dec_multi.score == pytest.approx(1.0)
+    assert dec_multi.provenance["details"]["references_evaluated"] == 2
+
+    # 4. Default WER <= 0.10 pass rule + explicit verifier_config["max_wer"] override
+    ref_12 = "please confirm my appointment for cardiology on tuesday morning at nine thirty"
+    pred_11 = "please confirm my appointment for cardiology on tuesday morning at nine forty"
+    # 1 word error in 12 words -> WER = 1/12 = 0.0833 <= 0.10 -> PASSED by default
+    dec_wer_pass = asr_verifier(
+        PredictionRecord(
+            task="w0.asr.wer_pass",
+            family="transcription",
+            language="en_us",
+            script="Latn",
+            answer=pred_11,
+            kind="text",
+            reference=ref_12,
+        )
+    )
+    assert dec_wer_pass.status is Status.PASSED
+    assert dec_wer_pass.provenance["details"]["error_rate"] == pytest.approx(1.0 / 12.0)
+
+    # Same prediction fails when caller enforces strict max_wer=0.0
+    dec_wer_strict = asr_verifier(
+        PredictionRecord(
+            task="w0.asr.wer_strict",
+            family="transcription",
+            language="en_us",
+            script="Latn",
+            answer=pred_11,
+            kind="text",
+            reference=ref_12,
+            metadata={"verifier_config": {"max_wer": 0.0}},
+        )
+    )
+    assert dec_wer_strict.status is Status.FAILED
+
+
+def test_wave0_grade_multi_task_and_multimodal_composite_verifier() -> None:
+    import json
+
+    from fi.alk.harness.corpora.verdict import (
+        grade_multi_task,
+        multimodal_composite_verifier,
+        resolve_verifier,
+    )
+    from fi.alk.harness.terminal_verdict import Status
+
+    assert resolve_verifier("multimodal_composite.v1") is multimodal_composite_verifier
+
+    tasks = [
+        {
+            "task_id": "t_fields",
+            "verifier_id": "document_fields.v1",
+            "expected": {"plan": "Enterprise", "active_users": 42},
+            "field_types": {"plan": "string", "active_users": "int"},
+            "required": True,
+        },
+        {
+            "task_id": "t_num",
+            "verifier_id": "numeric_answer.v1",
+            "expected": 100.0,
+            "abs_tol": 1.0,
+            "rel_tol": 0.06,
+            "required": True,
+        },
+        {
+            "task_id": "t_mcq",
+            "verifier_id": "mcq_vqa.v1",
+            "expected": "B",
+            "required": True,
+        },
+    ]
+
+    # All 3 tasks answered accurately (numeric 105 is within 6% rel_tol!) -> PASS
+    full_answers = {
+        "t_fields": {"plan": "Enterprise", "active_users": 42},
+        "t_num": "105",
+        "t_mcq": "B",
+    }
+    dec_all = grade_multi_task(tasks, full_answers)
+    assert dec_all.status is Status.PASSED
+    assert dec_all.score == pytest.approx(1.0)
+    assert dec_all.provenance["details"]["passed_tasks"] == 3
+    assert dec_all.provenance["details"]["task_count"] == 3
+
+    # Answering ONLY task 0 MUST FAIL (proves tasks 1 and 2 are graded, not ignored!)
+    only_task0 = {"t_fields": {"plan": "Enterprise", "active_users": 42}}
+    dec_partial = multimodal_composite_verifier(
+        PredictionRecord(
+            task="w0.mm.1",
+            family="multimodal",
+            language="en",
+            script="Latn",
+            answer=json.dumps(only_task0),
+            kind="text",
+            reference={"tasks": tasks},
+        )
+    )
+    assert dec_partial.status is Status.FAILED
+    assert dec_partial.provenance["details"]["passed_tasks"] == 1
+    assert dec_partial.score == pytest.approx(1.0 / 3.0)
+    # Zero reference leakage in provenance
+    assert "Enterprise" not in json.dumps(dec_partial.provenance)

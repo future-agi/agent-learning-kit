@@ -590,7 +590,7 @@ def test_pyproject_trainer_sft_and_uv_export_frozen_zero_or_solvers() -> None:
         'trainer-sft = ["trl==1.19.0; python_version >= \'3.11\'", "datasets>=3"]'
         in pyproject_text
     )
-    assert 'bench-or = ["ortools==9.15.6755"]' in pyproject_text
+    assert 'bench-or = ["ortools==9.15.6755", "highspy>=1.8"]' in pyproject_text
 
     uv_bin = shutil.which("uv")
     if uv_bin is None:

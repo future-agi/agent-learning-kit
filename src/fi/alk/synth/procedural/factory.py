@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import secrets
 import shutil
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,6 +76,15 @@ PROCEDURAL_DOMAIN_PARAMETERS: dict[str, frozenset[str]] = {
 PROCEDURAL_SPLIT_RULE = "synthetic-procedural-split-v1"
 PROCEDURAL_UPSTREAM_REVISION = "alk-synth-procedural-v1"
 _MIN_SEAL_SECRET_BYTES = 16
+_PORTSIM_URGENT_LOCK = threading.Lock()
+_VALID_PROCEDURAL_VERIFIER_IDS: frozenset[str] = frozenset(
+    {
+        "portsim_berth.v1",
+        "airops_recovery.v1",
+        "wordle_exact.v1",
+        "card_arithmetic.v1",
+    }
+)
 
 
 def resolve_seal_secret(seal_secret: bytes | str | None = None) -> bytes:
@@ -306,19 +317,67 @@ def build_procedural_env(
     eff_secret = resolve_seal_secret(seal_secret)
     extra = dict(spec.extra)
     if domain_key == "portsim":
-        from .portsim import generate_portsim_tasks  # noqa: PLC0415
+        from . import portsim as portsim_mod  # noqa: PLC0415
 
-        batch = generate_portsim_tasks(
-            spec.count,
-            seed=spec.seed,
-            difficulty=spec.difficulty,
-            splits=spec.splits,
-            seal_secret=eff_secret,
-            **_extract_extra_kwargs(
-                extra,
-                ("quays", "vessels", "congestion", "storm_windows", "time_limit", "workers"),
+        gen_fn = portsim_mod.generate_portsim_tasks
+        portsim_kwargs = _extract_extra_kwargs(
+            extra,
+            (
+                "quays",
+                "vessels",
+                "congestion",
+                "storm_windows",
+                "urgent_cargo",
+                "time_limit",
+                "workers",
             ),
         )
+        sig_params = inspect.signature(gen_fn).parameters
+        accepts_urgent = "urgent_cargo" in sig_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
+        if "urgent_cargo" in portsim_kwargs and not accepts_urgent:
+            urgent_flag = bool(portsim_kwargs.pop("urgent_cargo"))
+            if urgent_flag:
+                with _PORTSIM_URGENT_LOCK:
+                    orig_builder = portsim_mod.build_procedural_portsim_task
+
+                    def _urgent_builder(*args: Any, **kwargs: Any) -> Any:
+                        built = orig_builder(*args, **kwargs)
+                        if built.ships:
+                            built.ships[0].weight = max(int(built.ships[0].weight), 4)
+                        return built
+
+                    portsim_mod.build_procedural_portsim_task = _urgent_builder  # type: ignore[assignment]
+                    try:
+                        batch = gen_fn(
+                            spec.count,
+                            seed=spec.seed,
+                            difficulty=spec.difficulty,
+                            splits=spec.splits,
+                            seal_secret=eff_secret,
+                            **portsim_kwargs,
+                        )
+                    finally:
+                        portsim_mod.build_procedural_portsim_task = orig_builder  # type: ignore[assignment]
+            else:
+                batch = gen_fn(
+                    spec.count,
+                    seed=spec.seed,
+                    difficulty=spec.difficulty,
+                    splits=spec.splits,
+                    seal_secret=eff_secret,
+                    **portsim_kwargs,
+                )
+        else:
+            batch = gen_fn(
+                spec.count,
+                seed=spec.seed,
+                difficulty=spec.difficulty,
+                splits=spec.splits,
+                seal_secret=eff_secret,
+                **portsim_kwargs,
+            )
     elif domain_key == "airops":
         from .airops import generate_airops_tasks  # noqa: PLC0415
 
@@ -434,6 +493,97 @@ def build_procedural_env(
         batch=batch,
         timing_path=timing_path,
     )
+
+
+def _validate_procedural_materialization_gate(
+    *,
+    domain: str,
+    prompt: Any,
+    verifier_id: Any,
+    ground_truth: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Run real structural validation checks on a materialized procedural task."""
+    reasons: list[str] = []
+
+    if not isinstance(prompt, str) or not prompt.strip():
+        reasons.append("empty_prompt")
+
+    if not isinstance(verifier_id, str) or verifier_id not in _VALID_PROCEDURAL_VERIFIER_IDS:
+        reasons.append("invalid_verifier_id")
+
+    if not isinstance(ground_truth, Mapping) or ground_truth.get("verifier_id") != verifier_id:
+        reasons.append("ground_truth_verifier_mismatch")
+
+    norm_domain = str(domain or "").strip().lower()
+    if norm_domain in ("cards", "card_arithmetic"):
+        cards = ground_truth.get("cards")
+        target = ground_truth.get("target")
+        solution = ground_truth.get("solution")
+        if (
+            not isinstance(cards, Sequence)
+            or isinstance(cards, (str, bytes))
+            or len(cards) < 2
+            or not all(
+                isinstance(c, Mapping)
+                and isinstance(c.get("rank"), int)
+                and not isinstance(c.get("rank"), bool)
+                for c in cards
+            )
+        ):
+            reasons.append("invalid_cards")
+        if not isinstance(target, int) or isinstance(target, bool):
+            reasons.append("invalid_target")
+        if not isinstance(solution, str) or not solution.strip():
+            reasons.append("missing_solution")
+    elif norm_domain == "wordle":
+        target_word = ground_truth.get("target_word")
+        ans_hash = ground_truth.get("answer_sha256")
+        if not isinstance(target_word, str) or len(target_word) != 5 or not target_word.isalpha():
+            reasons.append("invalid_target_word")
+        elif hashlib.sha256(target_word.lower().encode("utf-8")).hexdigest() != ans_hash:
+            reasons.append("answer_sha256_mismatch")
+    elif norm_domain == "portsim":
+        opt_cost = ground_truth.get("optimal_cost")
+        if (
+            isinstance(opt_cost, bool)
+            or not isinstance(opt_cost, (int, float))
+            or not math.isfinite(float(opt_cost))
+            or float(opt_cost) < 0.0
+        ):
+            reasons.append("invalid_optimal_cost")
+        if not isinstance(ground_truth.get("world_init"), Mapping) or not ground_truth.get("world_init"):
+            reasons.append("missing_world_init")
+        if not isinstance(ground_truth.get("verifier_payload"), Mapping) or not ground_truth.get("verifier_payload"):
+            reasons.append("missing_verifier_payload")
+        if not isinstance(ground_truth.get("optimal_plan"), Sequence) or not ground_truth.get("optimal_plan"):
+            reasons.append("missing_optimal_plan")
+    elif norm_domain == "airops":
+        anchor = ground_truth.get("anchor_cost")
+        floor = ground_truth.get("floor_cost")
+        for key_name, val in (("anchor_cost", anchor), ("floor_cost", floor)):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                reasons.append(f"invalid_{key_name}")
+        if not isinstance(ground_truth.get("world_init"), Mapping) or not ground_truth.get("world_init"):
+            reasons.append("missing_world_init")
+        if not isinstance(ground_truth.get("verifier_payload"), Mapping) or not ground_truth.get("verifier_payload"):
+            reasons.append("missing_verifier_payload")
+
+    passed = len(reasons) == 0
+    return {
+        "gate": "procedural_structure_validation",
+        "passed": passed,
+        "reason": None if passed else ",".join(reasons),
+        "metrics": {
+            "domain": norm_domain,
+            "verifier_id": str(verifier_id or ""),
+            "check_failures": len(reasons),
+        },
+    }
 
 
 def materialize_task(
@@ -779,6 +929,14 @@ def materialize_task(
             f"using +, -, *, / and parentheses to reach target {target_val}."
         )
         prompt = parsed.prompt or parsed.operational_brief or default_brief
+        final_chk = check(sol_text, card_ranks, target_val) if sol_text and card_ranks else None
+        card_solution_valid = bool(
+            final_chk is not None
+            and final_chk.exact
+            and len(cards_public) >= 2
+            and not isinstance(target_val, bool)
+            and bool(sol_text.strip())
+        )
         ground_truth = {
             "task_id": task_id,
             "domain": "card_arithmetic",
@@ -788,16 +946,20 @@ def materialize_task(
             "target": target_val,
             "solution": sol_text,
             "solution_steps": sol_steps,
-            "proven_optimal": True,
+            "proven_optimal": card_solution_valid,
             "solver": "card-rational-exact",
             "verifier_id": "card_arithmetic.v1",
         }
         gate_results = [
             {
                 "gate": "card_exact_solution",
-                "passed": True,
-                "reason": None,
-                "metrics": {"target": target_val, "n_cards": len(cards_public), "solution_steps": len(sol_steps)},
+                "passed": card_solution_valid,
+                "reason": None if card_solution_valid else "invalid_card_solution",
+                "metrics": {
+                    "target": target_val,
+                    "n_cards": len(cards_public),
+                    "solution_steps": len(sol_steps),
+                },
             }
         ]
         verifier_id = "card_arithmetic.v1"
@@ -810,6 +972,14 @@ def materialize_task(
             "seed": int(seed),
         }
 
+    gate_results.append(
+        _validate_procedural_materialization_gate(
+            domain=domain,
+            prompt=prompt,
+            verifier_id=verifier_id,
+            ground_truth=ground_truth,
+        )
+    )
     all_passed = all(bool(g["passed"]) for g in gate_results)
     digest = compute_materialization_digest(
         media_kind="none",

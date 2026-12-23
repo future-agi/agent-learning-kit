@@ -1119,3 +1119,45 @@ def test_e2e_build_verify_grade_all_four_verifiers_and_byte_determinism(
         latex_rel.close()
 
     assert art_sealed.suite.digest
+
+
+def test_wave0_generate_document_rows_enforces_destruction_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 0: generate_document_rows must enforce check_destructive_occlusion_budget."""
+    from fi.alk.synth.document import factory as doc_factory_mod
+    from fi.alk.synth.document.degrade import DegradedDocument
+
+    orig_degrade = doc_factory_mod.degrade_document
+
+    def _over_destroyed_degrade(*args: Any, **kwargs: Any) -> DegradedDocument:
+        deg = orig_degrade(*args, **kwargs)
+        return DegradedDocument(
+            png_bytes=deg.png_bytes,
+            image_width=deg.image_width,
+            image_height=deg.image_height,
+            profile=deg.profile,
+            homography=deg.homography,
+            operators_applied=deg.operators_applied,
+            surviving_elements=deg.surviving_elements,
+            dropped_keys=deg.dropped_keys or ("vendor_name", "invoice_number", "grand_total"),
+            unreadable_rect_indices=deg.unreadable_rect_indices,
+            seed=deg.seed,
+            occluded_fields=deg.occluded_fields or ("vendor_name", "invoice_number", "grand_total"),
+            field_metadata=deg.field_metadata,
+            destroyed_fraction=0.95,
+            occlusion_fractions=deg.occlusion_fractions,
+        )
+
+    monkeypatch.setattr(doc_factory_mod, "degrade_document", _over_destroyed_degrade)
+    spec = SynthSpec(
+        modality="ocr_document",
+        domain="invoice",
+        count=1,
+        seed=42,
+        perturb_profile="clean",
+        extra={"task_families": ["fields"], "max_retries": 1},
+    )
+    rows, stats = generate_document_rows(spec)
+    assert rows == []
+    assert stats.rejection_reasons.get("excessive_gt_destruction", 0) >= 1

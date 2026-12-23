@@ -43,10 +43,155 @@ REWARD_UNITS: tuple[RewardUnit, ...] = ("script", "cer")
 _WHITESPACE_RE = re.compile(r"\s+")
 _LATLON_PAIR_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)")
 DEFAULT_LATLON_PASS_KM = 25.0
+DEFAULT_ASR_MAX_WER = 0.10
+DEFAULT_ASR_MAX_CER = 0.05
 ERROR_WEIGHT = 0.8
 EXACT_WEIGHT = 0.2
 OVERLONG_MIN_CHARS = 1024
 OVERLONG_REF_MULTIPLIER = 4
+
+# Lightweight Devanagari -> Latin transliteration tables (zero external deps).
+_DEVA_INDEPENDENT_VOWELS: dict[str, str] = {
+    "\u0905": "a",    # अ
+    "\u0906": "aa",   # आ
+    "\u0907": "i",    # इ
+    "\u0908": "ee",   # ई
+    "\u0909": "u",    # उ
+    "\u090a": "oo",   # ऊ
+    "\u090b": "ri",   # ऋ
+    "\u090f": "e",    # ए
+    "\u0910": "ai",   # ऐ
+    "\u0913": "o",    # ओ
+    "\u0914": "au",   # औ
+}
+_DEVA_MATRAS: dict[str, str] = {
+    "\u093e": "a",    # ा
+    "\u093f": "i",    # ि
+    "\u0940": "i",    # ी
+    "\u0941": "u",    # ु
+    "\u0942": "u",    # ू
+    "\u0943": "ri",   # ृ
+    "\u0945": "e",    # ॅ
+    "\u0947": "e",    # े
+    "\u0948": "ai",   # ै
+    "\u0949": "o",    # ॉ
+    "\u094b": "o",    # ो
+    "\u094c": "au",   # ौ
+}
+_DEVA_CONSONANTS: dict[str, str] = {
+    "\u0915": "k",    # क
+    "\u0916": "kh",   # ख
+    "\u0917": "g",    # ग
+    "\u0918": "gh",   # घ
+    "\u0919": "ng",   # ङ
+    "\u091a": "ch",   # च
+    "\u091b": "chh",  # छ
+    "\u091c": "j",    # ज
+    "\u091d": "jh",   # झ
+    "\u091e": "ny",   # ञ
+    "\u091f": "t",    # ट
+    "\u0920": "th",   # ठ
+    "\u0921": "d",    # ड
+    "\u0922": "dh",   # ढ
+    "\u0923": "n",    # ण
+    "\u0924": "t",    # त
+    "\u0925": "th",   # थ
+    "\u0926": "d",    # द
+    "\u0927": "dh",   # ध
+    "\u0928": "n",    # न
+    "\u0929": "n",    # ऩ
+    "\u092a": "p",    # प
+    "\u092b": "ph",   # फ
+    "\u092c": "b",    # ब
+    "\u092d": "bh",   # भ
+    "\u092e": "m",    # म
+    "\u092f": "y",    # य
+    "\u0930": "r",    # र
+    "\u0931": "r",    # ऱ
+    "\u0932": "l",    # ल
+    "\u0933": "l",    # ळ
+    "\u0935": "v",    # व
+    "\u0936": "sh",   # श
+    "\u0937": "sh",   # ष
+    "\u0938": "s",    # स
+    "\u0939": "h",    # ह
+    "\u0958": "q",    # क़
+    "\u0959": "kh",   # ख़
+    "\u095a": "g",    # ग़
+    "\u095b": "z",    # ज़
+    "\u095c": "r",    # ड़
+    "\u095d": "rh",   # ढ़
+    "\u095e": "f",    # फ़
+    "\u095f": "y",    # य़
+}
+_DEVA_NUKTA_MAP: dict[str, str] = {
+    "\u0915": "q",
+    "\u0916": "kh",
+    "\u0917": "g",
+    "\u091c": "z",
+    "\u0921": "r",
+    "\u0922": "rh",
+    "\u092b": "f",
+}
+_DEVA_DIGITS: dict[str, str] = {chr(0x0966 + d): str(d) for d in range(10)}
+_DEVA_VIRAMA = "\u094d"
+_DEVA_NUKTA = "\u093c"
+_DEVA_ANUSVARA = "\u0902"
+_DEVA_CHANDRABINDU = "\u0901"
+_DEVA_VISARGA = "\u0903"
+_DEVA_WORD_RE = re.compile(r"[\u0900-\u097f]+")
+
+# Spoken English number word tables for zero-dependency ASR canonicalization.
+_ASR_UNIT_WORDS: dict[str, int] = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_ASR_TENS_WORDS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_ASR_SCALE_WORDS: dict[str, int] = {
+    "hundred": 100,
+    "thousand": 1000,
+    "million": 1_000_000,
+    "billion": 1_000_000_000,
+}
+_ASR_NUMBER_WORDS: frozenset[str] = frozenset(
+    (*_ASR_UNIT_WORDS.keys(), *_ASR_TENS_WORDS.keys(), *_ASR_SCALE_WORDS.keys())
+)
+_ASR_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{2,3}(?:\D|$))")
+_ASR_TIME_OCLOCK_RE = re.compile(r"\b(\d{1,2}):00\b(?=\s*(?:a\.?\s*m\.?|p\.?\s*m\.?)\b)", re.IGNORECASE)
+_ASR_TIME_ZERO_MIN_RE = re.compile(r"\b(\d{1,2}):0(\d)\b")
+_ASR_TIME_COLON_RE = re.compile(r"\b(\d{1,2}):([1-5]\d)\b")
+_ASR_AM_DOT_RE = re.compile(r"\ba\.m\.(?=\W|$)", re.IGNORECASE)
+_ASR_PM_DOT_RE = re.compile(r"\bp\.m\.(?=\W|$)", re.IGNORECASE)
+_ASR_SPLIT_AM_RE = re.compile(r"(?<=\d)\s+a\s+m\b")
+_ASR_SPLIT_PM_RE = re.compile(r"(?<=\d)\s+p\s+m\b")
+_ASR_OH_BETWEEN_DIGITS_RE = re.compile(r"(?<=\d)\s+oh\s+(?=\d\b)")
 
 
 def error_unit_for(
@@ -129,18 +274,295 @@ def normalize_text(text: str, *, case_fold: bool = False) -> str:
     return out.casefold() if case_fold else out
 
 
+def _transliterate_devanagari_word(word: str) -> str:
+    """Transliterate one Devanagari token into natural Romanized Hindi/Hinglish."""
+    out: list[str] = []
+    n = len(word)
+    i = 0
+    prev_was_virama = False
+    prev_was_vowel = False
+    while i < n:
+        ch = word[i]
+        if ch in _DEVA_DIGITS:
+            out.append(_DEVA_DIGITS[ch])
+            prev_was_virama = False
+            prev_was_vowel = False
+            i += 1
+            continue
+        if ch in ("\u0964", "\u0965"):  # danda / double danda
+            out.append(" ")
+            prev_was_virama = False
+            prev_was_vowel = False
+            i += 1
+            continue
+        if ch in _DEVA_INDEPENDENT_VOWELS:
+            vowel = _DEVA_INDEPENDENT_VOWELS[ch]
+            if ch == "\u0906" and prev_was_vowel:
+                vowel = "a"
+            elif ch == "\u090f" and prev_was_vowel and out and out[-1].endswith("i"):
+                vowel = "ye"
+            out.append(vowel)
+            prev_was_virama = False
+            prev_was_vowel = True
+            i += 1
+            continue
+        if ch in _DEVA_CONSONANTS:
+            base = _DEVA_CONSONANTS[ch]
+            j = i + 1
+            if j < n and word[j] == _DEVA_NUKTA:
+                base = _DEVA_NUKTA_MAP.get(ch, base)
+                j += 1
+            # Inspect following sign.
+            if j < n and word[j] == _DEVA_VIRAMA:
+                out.append(base)
+                prev_was_virama = True
+                prev_was_vowel = False
+                i = j + 1
+                continue
+            if j < n and word[j] in _DEVA_MATRAS:
+                matra = word[j]
+                matra_str = _DEVA_MATRAS[matra]
+                # Common Hinglish endings: में -> mein, नहीं -> nahi, हैं -> hain
+                if j + 1 < n and word[j + 1] in (_DEVA_ANUSVARA, _DEVA_CHANDRABINDU):
+                    if matra == "\u0947" and j + 2 == n:
+                        out.append(base + "ein")
+                        prev_was_virama = False
+                        prev_was_vowel = False
+                        i = j + 2
+                        continue
+                    if matra == "\u0940" and j + 2 == n:
+                        out.append(base + "i")
+                        prev_was_virama = False
+                        prev_was_vowel = True
+                        i = j + 2
+                        continue
+                out.append(base + matra_str)
+                prev_was_virama = False
+                prev_was_vowel = True
+                i = j + 1
+                continue
+            # Inherent schwa decision:
+            # Drop word-final schwa unless preceded by virama cluster.
+            at_word_end = j == n or (
+                j + 1 == n and word[j] in ("\u0964", "\u0965")
+            )
+            # Medial schwa deletion: non-initial consonant without cluster followed by
+            # consonant+matra (e.g. सकते -> sakte, करना -> karna).
+            medial_drop = False
+            if not at_word_end and i > 0 and not prev_was_virama and j < n and word[j] in _DEVA_CONSONANTS:
+                nxt = j + 1
+                if nxt < n and word[nxt] == _DEVA_NUKTA:
+                    nxt += 1
+                if nxt < n and word[nxt] in _DEVA_MATRAS:
+                    medial_drop = True
+            if (at_word_end and not prev_was_virama and i > 0) or medial_drop:
+                out.append(base)
+                prev_was_vowel = False
+            else:
+                out.append(base + "a")
+                prev_was_vowel = True
+            prev_was_virama = False
+            i = j
+            continue
+        if ch in _DEVA_MATRAS:
+            out.append(_DEVA_MATRAS[ch])
+            prev_was_virama = False
+            prev_was_vowel = True
+            i += 1
+            continue
+        if ch in (_DEVA_ANUSVARA, _DEVA_CHANDRABINDU):
+            out.append("n")
+            prev_was_virama = False
+            prev_was_vowel = False
+            i += 1
+            continue
+        if ch == _DEVA_VISARGA:
+            out.append("h")
+            prev_was_virama = False
+            prev_was_vowel = False
+            i += 1
+            continue
+        if ch in (_DEVA_VIRAMA, _DEVA_NUKTA):
+            i += 1
+            continue
+        out.append(ch)
+        prev_was_virama = False
+        prev_was_vowel = False
+        i += 1
+    return "".join(out)
+
+
+def _transliterate_devanagari(text: str) -> str:
+    """Transliterate any Devanagari spans in ``text`` to Romanized Latin (zero external deps)."""
+    if not any("\u0900" <= ch <= "\u097f" for ch in text):
+        return text
+    return _DEVA_WORD_RE.sub(lambda m: _transliterate_devanagari_word(m.group(0)), text)
+
+
+def _replace_spoken_number_words(tokens: Sequence[str]) -> list[str]:
+    """Convert canonical English number-word sequences into digit tokens without merging disjoint numbers.
+
+    Examples:
+    * ``["nine", "thirty", "a", "m"]`` -> ``["9", "30", "a", "m"]``
+    * ``["one", "thousand", "five", "hundred"]`` -> ``["1500"]``
+    * ``["forty", "two"]`` -> ``["42"]``
+    * ``["five", "five", "five"]`` -> ``["5", "5", "5"]``
+    """
+    out: list[str] = []
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if tok not in _ASR_NUMBER_WORDS:
+            out.append(tok)
+            i += 1
+            continue
+
+        # Parse one grammatically valid compound number starting at index i.
+        total = 0
+        current = 0
+        used_any = False
+        has_tens = False
+        has_ones = False
+        last_scale: int | None = None
+        j = i
+
+        while j < n:
+            w = tokens[j]
+            if w == "and":
+                # Allow "one hundred and fifty" only when a scale preceded and a number follows.
+                if (
+                    used_any
+                    and last_scale is not None
+                    and not has_tens
+                    and not has_ones
+                    and j + 1 < n
+                    and (tokens[j + 1] in _ASR_UNIT_WORDS or tokens[j + 1] in _ASR_TENS_WORDS)
+                ):
+                    j += 1
+                    continue
+                break
+            if w in _ASR_UNIT_WORDS:
+                val = _ASR_UNIT_WORDS[w]
+                if not used_any:
+                    current = val
+                    used_any = True
+                    has_ones = True
+                    j += 1
+                    # "zero" never starts a compound number (e.g. "zero five" -> "0 5").
+                    if val == 0:
+                        break
+                    continue
+                if has_tens and not has_ones and 1 <= val <= 9:
+                    current += val
+                    has_ones = True
+                    j += 1
+                    continue
+                if last_scale is not None and not has_tens and not has_ones and val > 0:
+                    current += val
+                    has_ones = True
+                    j += 1
+                    continue
+                break
+            if w in _ASR_TENS_WORDS:
+                val = _ASR_TENS_WORDS[w]
+                if not used_any:
+                    current = val
+                    used_any = True
+                    has_tens = True
+                    j += 1
+                    continue
+                if last_scale is not None and not has_tens and not has_ones:
+                    current += val
+                    has_tens = True
+                    j += 1
+                    continue
+                break
+            if w in _ASR_SCALE_WORDS:
+                scale = _ASR_SCALE_WORDS[w]
+                if scale == 100:
+                    if not used_any:
+                        current = 100
+                        used_any = True
+                    elif current > 0 and current < 100 and last_scale != 100:
+                        current *= 100
+                    else:
+                        break
+                    has_tens = False
+                    has_ones = False
+                    last_scale = 100
+                    j += 1
+                    continue
+                # thousand / million / billion
+                if last_scale is not None and scale >= last_scale and last_scale >= 1000:
+                    break
+                if not used_any:
+                    total += scale
+                    used_any = True
+                else:
+                    if current == 0:
+                        break
+                    total += current * scale
+                    current = 0
+                has_tens = False
+                has_ones = False
+                last_scale = scale
+                j += 1
+                continue
+            break
+
+        if used_any:
+            out.append(str(total + current))
+            i = j
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def normalize_asr_text(text: str, family: str = "transcription") -> str:
     """Normalize an ASR transcript before scoring (ported from FineEnvs ``06-multilingual/asr``).
 
-    * ``transcription``: Unicode NFKC, replace every Unicode punctuation char (category ``P*``)
-      with a space, casefold, and collapse whitespace.
+    * ``transcription``: Unicode NFKC, Devanagari->Latin transliteration for mixed-script
+      Hinglish equivalence, currency/thousands-comma/time/number-word canonicalization
+      (e.g. ``"9:30 AM"`` == ``"nine thirty a m"``, ``"₹1,500"`` == ``"1500"``), punctuation
+      removal, casefold, and whitespace collapse.
     * ``verbatim_transcription``: Unicode NFKC and collapse whitespace ONLY (preserving
       capitalization, punctuation, and numerals).
     """
     out = unicodedata.normalize("NFKC", text)
     if family == "transcription":
-        out = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in out)
-        out = out.casefold()
+        out = _transliterate_devanagari(out)
+        # Strip thousands-separator commas inside numbers (including Indian 1,25,000 grouping).
+        while True:
+            updated = _ASR_THOUSANDS_COMMA_RE.sub("", out)
+            if updated == out:
+                break
+            out = updated
+        # Canonicalize clock times and meridiem abbreviations before stripping punctuation.
+        out = _ASR_AM_DOT_RE.sub("am", out)
+        out = _ASR_PM_DOT_RE.sub("pm", out)
+        out = _ASR_TIME_OCLOCK_RE.sub(r"\1", out)
+        out = _ASR_TIME_ZERO_MIN_RE.sub(r"\1 0 \2", out)
+        out = _ASR_TIME_COLON_RE.sub(r"\1 \2", out)
+        # Replace currency symbols (Sc) and Unicode punctuation (P*) with spaces,
+        # preserving decimal dots flanked by digits (e.g. "3.14").
+        chars: list[str] = []
+        n_out = len(out)
+        for idx, ch in enumerate(out):
+            cat = unicodedata.category(ch)
+            if ch == "." and 0 < idx < n_out - 1 and out[idx - 1].isdigit() and out[idx + 1].isdigit():
+                chars.append(ch)
+            elif cat.startswith("P") or cat == "Sc":
+                chars.append(" ")
+            else:
+                chars.append(ch)
+        out = "".join(chars).casefold()
+        tokens = _replace_spoken_number_words(out.split())
+        out = " ".join(tokens)
+        out = _ASR_OH_BETWEEN_DIGITS_RE.sub(" 0 ", out)
+        out = _ASR_SPLIT_AM_RE.sub(" am", out)
+        out = _ASR_SPLIT_PM_RE.sub(" pm", out)
     return " ".join(out.split())
 
 
@@ -406,32 +828,68 @@ def ocr_cer_verifier(record: PredictionRecord) -> Decision:
 ocr_cer_verifier.verifier_id = "ocr_cer.v1"  # type: ignore[attr-defined]
 
 
-def asr_verifier(record: PredictionRecord) -> Decision:
+def _collect_asr_references(record: PredictionRecord) -> list[str]:
+    """Collect unique non-empty canonical reference forms from ``record.reference`` and ``record.metadata``."""
+    refs: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and cleaned not in refs:
+                refs.append(cleaned)
+
+    raw_ref = record.reference
+    if isinstance(raw_ref, str):
+        _add(raw_ref)
+    elif isinstance(raw_ref, Mapping):
+        for key in ("reference", "spoken_form", "written_form", "romanized_form"):
+            _add(raw_ref.get(key))
+        extra_refs = raw_ref.get("references")
+        if isinstance(extra_refs, Sequence) and not isinstance(extra_refs, (str, bytes)):
+            for item in extra_refs:
+                _add(item)
+    elif isinstance(raw_ref, Sequence) and not isinstance(raw_ref, (bytes, bytearray)):
+        for item in raw_ref:
+            _add(item)
+
+    meta = record.metadata if isinstance(record.metadata, Mapping) else {}
+    for key in ("spoken_form", "written_form", "romanized_form"):
+        _add(meta.get(key))
+    for seq_key in ("references", "reference_forms"):
+        extra_refs = meta.get(seq_key)
+        if isinstance(extra_refs, Sequence) and not isinstance(extra_refs, (str, bytes)):
+            for item in extra_refs:
+                _add(item)
+
+    return refs
+
+
+def asr_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     """Graded ASR verifier for ``transcription``, ``verbatim_transcription``, and ``language_id``.
 
     Uses ``0.8 * max(0, 1 - err) + 0.2 * exact`` with the raw overlong guard
     (``len(raw) > max(1024, 4 * len(reference))``), family-specific normalization
-    (:func:`normalize_asr_text`), and script/manifest-aware error unit
-    (:meth:`PredictionRecord.effective_error_unit`).
+    (:func:`normalize_asr_text`), multi-reference best-match evaluation
+    (``reference``, ``spoken_form``, ``written_form``, ``romanized_form``), and
+    configurable WER/CER pass threshold (default ``max_wer=0.10`` for WER
+    ``transcription``, ``max_cer=0.05`` for CER ``transcription``, and ``0.0``
+    for ``verbatim_transcription``).
     """
-    if record.reference is None or not isinstance(record.reference, str):
+    raw_refs = _collect_asr_references(record)
+    if not raw_refs:
         return Decision(
             status=Status.ERRORED,
             failure_code="verifier_failed",
             failure_detail="the corpus verifier failed",
         )
-    raw_ref = record.reference
     raw_pred = str(record.answer or "")
-    overlong = is_overlong(raw_pred, raw_ref)
+    longest_ref = max(raw_refs, key=len)
+    overlong = is_overlong(raw_pred, longest_ref)
 
     if record.family == "language_id":
-        if not raw_ref.strip():
-            return Decision(
-                status=Status.ERRORED,
-                failure_code="verifier_failed",
-                failure_detail="the corpus verifier failed",
-            )
-        correct = (raw_pred.strip().casefold() == raw_ref.strip().casefold()) and not overlong
+        correct = any(
+            raw_pred.strip().casefold() == ref.strip().casefold() for ref in raw_refs
+        ) and not overlong
         return scored_decision(
             passed=correct,
             score=1.0 if correct else 0.0,
@@ -439,25 +897,75 @@ def asr_verifier(record: PredictionRecord) -> Decision:
             gate=overlong,
         )
 
-    family = record.family if record.family in ("transcription", "verbatim_transcription") else "transcription"
-    ref_norm = normalize_asr_text(raw_ref, family)
-    if not ref_norm:
-        return Decision(
-            status=Status.ERRORED,
-            failure_code="verifier_failed",
-            failure_detail="the corpus verifier failed",
-        )
+    meta = record.metadata if isinstance(record.metadata, Mapping) else {}
+    vc = meta.get("verifier_config") if isinstance(meta.get("verifier_config"), Mapping) else {}
+    family = (
+        record.family
+        if record.family in ("transcription", "verbatim_transcription")
+        else "transcription"
+    )
     unit = record.effective_error_unit()
     is_unspaced = bool(record.language and record.language.strip().lower() in CER_LANGUAGES)
-    if unit == "cer":
-        if is_unspaced:
-            ref_tokens = [c for c in ref_norm if not c.isspace()]
-        else:
-            ref_tokens = list(ref_norm)
-    else:
-        ref_tokens = ref_norm.split()
 
-    if not ref_tokens:
+    # Resolve error-rate pass threshold (kwargs > metadata > verifier_config > family/unit default).
+    raw_max_err = kwargs.get("max_wer")
+    if raw_max_err is None and unit == "cer":
+        raw_max_err = kwargs.get("max_cer")
+    if raw_max_err is None:
+        raw_max_err = meta.get("max_wer")
+    if raw_max_err is None and unit == "cer":
+        raw_max_err = meta.get("max_cer")
+    if raw_max_err is None:
+        raw_max_err = vc.get("max_wer")
+    if raw_max_err is None and unit == "cer":
+        raw_max_err = vc.get("max_cer")
+
+    if raw_max_err is None:
+        if family == "verbatim_transcription":
+            max_err = 0.0
+        elif unit == "cer":
+            max_err = DEFAULT_ASR_MAX_CER
+        else:
+            max_err = DEFAULT_ASR_MAX_WER
+    else:
+        if isinstance(raw_max_err, bool):
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
+        try:
+            max_err = float(raw_max_err)
+        except (TypeError, ValueError):
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
+        if not math.isfinite(max_err) or not (0.0 <= max_err <= 1.0):
+            return Decision(
+                status=Status.ERRORED,
+                failure_code="verifier_failed",
+                failure_detail="the corpus verifier failed",
+            )
+
+    def _tokenize(norm_text: str) -> list[str]:
+        if unit == "cer":
+            if is_unspaced:
+                return [c for c in norm_text if not c.isspace()]
+            return list(norm_text)
+        return norm_text.split()
+
+    normalized_refs: list[tuple[str, list[str]]] = []
+    for cand_ref in raw_refs:
+        ref_norm = normalize_asr_text(cand_ref, family)
+        if not ref_norm:
+            continue
+        ref_tokens = _tokenize(ref_norm)
+        if ref_tokens:
+            normalized_refs.append((ref_norm, ref_tokens))
+
+    if not normalized_refs:
         return Decision(
             status=Status.ERRORED,
             failure_code="verifier_failed",
@@ -472,22 +980,37 @@ def asr_verifier(record: PredictionRecord) -> Decision:
         )
 
     pred_norm = normalize_asr_text(raw_pred, family)
-    if unit == "cer":
-        if is_unspaced:
-            pred_tokens = [c for c in pred_norm if not c.isspace()]
-        else:
-            pred_tokens = list(pred_norm)
-    else:
-        pred_tokens = pred_norm.split()
+    pred_tokens = _tokenize(pred_norm)
 
-    err = _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens)
-    exact = pred_norm == ref_norm
-    reward = ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
+    best_err = float("inf")
+    best_exact = False
+    best_reward = -1.0
+    for ref_norm, ref_tokens in normalized_refs:
+        err = _levenshtein(pred_tokens, ref_tokens) / len(ref_tokens)
+        exact = pred_norm == ref_norm
+        reward = ERROR_WEIGHT * max(0.0, 1.0 - err) + EXACT_WEIGHT * float(exact)
+        if (
+            err < best_err
+            or (err == best_err and exact and not best_exact)
+            or (err == best_err and exact == best_exact and reward > best_reward)
+        ):
+            best_err = err
+            best_exact = exact
+            best_reward = reward
+
+    passed = best_exact if max_err <= 0.0 else (best_err <= max_err + 1e-12)
     return scored_decision(
-        passed=exact,
-        score=reward,
+        passed=passed,
+        score=best_reward,
         verifier=verifier_id_of(asr_verifier),
-        provenance={"details": {"error_rate": float(err), "error_unit": unit}},
+        provenance={
+            "details": {
+                "error_rate": float(best_err),
+                "error_unit": unit,
+                "max_error_rate": float(max_err),
+                "references_evaluated": len(normalized_refs),
+            }
+        },
     )
 
 
@@ -1116,13 +1639,48 @@ def _verifier_error() -> Decision:
     )
 
 
+def _cfg_get(
+    kwargs: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    key: str,
+    default: Any = None,
+) -> Any:
+    """Resolve verifier option with precedence: kwargs > metadata > metadata['verifier_config'] > default."""
+    if key in kwargs and kwargs[key] is not None:
+        return kwargs[key]
+    if key in meta and meta[key] is not None:
+        return meta[key]
+    vc = meta.get("verifier_config")
+    if isinstance(vc, Mapping) and key in vc and vc[key] is not None:
+        return vc[key]
+    return default
+
+
+def _parse_critical_fields(raw: Any) -> tuple[list[str] | None, bool]:
+    """Validate optional ``critical_fields`` list. Returns ``(fields_or_None, is_valid)``."""
+    if raw is None:
+        return [], True
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        return None, False
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None, False
+        cleaned = item.strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out, True
+
+
 def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
     """Type-aware structured document field extraction verifier (``document_fields.v1``).
 
     Parses a JSON object from ``record.answer`` (raw or fenced markdown block) and compares
     each reference field using optional ``field_types`` metadata (``decimal``, ``currency``,
-    ``date``, ``int``, ``bool``, ``string``). ``record.reference`` values are NEVER exposed
-    in public decision provenance or details.
+    ``date``, ``int``, ``bool``, ``string``). Supports explicit ``pass_threshold`` (default
+    ``1.0`` for backwards compatibility) and optional ``critical_fields`` (every critical field
+    present in the reference must match in addition to ``score >= pass_threshold``).
+    ``record.reference`` values are NEVER exposed in public decision provenance or details.
     """
     meta = record.metadata or {}
 
@@ -1137,7 +1695,7 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
     if not isinstance(raw_ref, Mapping) or len(raw_ref) == 0:
         return _verifier_error()
 
-    raw_field_types = kwargs.get("field_types", meta.get("field_types"))
+    raw_field_types = _cfg_get(kwargs, meta, "field_types")
     field_types: dict[str, str] = {}
     if raw_field_types is not None:
         if not isinstance(raw_field_types, Mapping):
@@ -1150,9 +1708,9 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
                 return _verifier_error()
             field_types[str(key)] = norm_type
 
-    case_sensitive = bool(kwargs.get("case_sensitive", meta.get("case_sensitive", False)))
+    case_sensitive = bool(_cfg_get(kwargs, meta, "case_sensitive", False))
 
-    raw_date_order = kwargs.get("date_order", meta.get("date_order"))
+    raw_date_order = _cfg_get(kwargs, meta, "date_order")
     date_order: str | None = None
     if raw_date_order is not None:
         if not isinstance(raw_date_order, str):
@@ -1162,8 +1720,8 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
             return _verifier_error()
         date_order = norm_order
 
-    raw_abs_tol = kwargs.get("abs_tol", meta.get("abs_tol"))
-    raw_rel_tol = kwargs.get("rel_tol", meta.get("rel_tol"))
+    raw_abs_tol = _cfg_get(kwargs, meta, "abs_tol")
+    raw_rel_tol = _cfg_get(kwargs, meta, "rel_tol")
     abs_tol_dec: Decimal | None = None
     rel_tol_dec: Decimal | None = None
     if raw_abs_tol is not None:
@@ -1177,7 +1735,7 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
             return _verifier_error()
         rel_tol_dec = Decimal(str(rel_tol_f))
 
-    raw_threshold = kwargs.get("pass_threshold", meta.get("pass_threshold"))
+    raw_threshold = _cfg_get(kwargs, meta, "pass_threshold")
     if raw_threshold is None:
         pass_threshold = 1.0
     else:
@@ -1189,6 +1747,10 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
             return _verifier_error()
         if not math.isfinite(pass_threshold) or not (0.0 < pass_threshold <= 1.0):
             return _verifier_error()
+
+    critical_fields, crit_ok = _parse_critical_fields(_cfg_get(kwargs, meta, "critical_fields"))
+    if not crit_ok or critical_fields is None:
+        return _verifier_error()
 
     # Validate reference values upfront so malformed references always return ERRORED.
     ref_items = [(str(k), v) for k, v in raw_ref.items()]
@@ -1211,20 +1773,23 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
     total_fields = len(ref_items)
     pred_obj, parse_err = _parse_json_object(str(record.answer or ""))
     if pred_obj is None:
+        details_err: dict[str, Any] = {
+            "parsed_ok": False,
+            "reason": parse_err or "invalid_json",
+            "matched_fields": 0,
+            "total_fields": total_fields,
+            "field_matches": {key: False for key, _ in ref_items},
+        }
+        if critical_fields:
+            ref_key_set = {k for k, _ in ref_items}
+            details_err["critical_fields"] = list(critical_fields)
+            details_err["failed_critical_fields"] = [k for k in critical_fields if k in ref_key_set]
         return scored_decision(
             passed=False,
             score=0.0,
             verifier=verifier_id_of(document_fields_verifier),
             threshold=pass_threshold,
-            provenance={
-                "details": {
-                    "parsed_ok": False,
-                    "reason": parse_err or "invalid_json",
-                    "matched_fields": 0,
-                    "total_fields": total_fields,
-                    "field_matches": {key: False for key, _ in ref_items},
-                }
-            },
+            provenance={"details": details_err},
         )
 
     field_matches: dict[str, bool] = {}
@@ -1247,20 +1812,24 @@ def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decisio
             matched_fields += 1
 
     score = max(0.0, min(1.0, matched_fields / total_fields))
-    passed = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
+    score_ok = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
+    failed_critical = [k for k in critical_fields if k in field_matches and not field_matches[k]]
+    passed = bool(score_ok and not failed_critical)
+    details_ok: dict[str, Any] = {
+        "parsed_ok": True,
+        "matched_fields": matched_fields,
+        "total_fields": total_fields,
+        "field_matches": field_matches,
+    }
+    if critical_fields:
+        details_ok["critical_fields"] = list(critical_fields)
+        details_ok["failed_critical_fields"] = failed_critical
     return scored_decision(
         passed=passed,
         score=score,
         verifier=verifier_id_of(document_fields_verifier),
         threshold=pass_threshold,
-        provenance={
-            "details": {
-                "parsed_ok": True,
-                "matched_fields": matched_fields,
-                "total_fields": total_fields,
-                "field_matches": field_matches,
-            }
-        },
+        provenance={"details": details_ok},
     )
 
 
@@ -1315,7 +1884,7 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
     if not isinstance(raw_ref, Mapping) or len(raw_ref) == 0:
         return _verifier_error()
 
-    raw_field_types = kwargs.get("field_types", meta.get("field_types"))
+    raw_field_types = _cfg_get(kwargs, meta, "field_types")
     field_types: dict[str, str] = {}
     if raw_field_types is not None:
         if not isinstance(raw_field_types, Mapping):
@@ -1328,8 +1897,8 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
                 return _verifier_error()
             field_types[str(key)] = norm_type
 
-    case_sensitive = bool(kwargs.get("case_sensitive", meta.get("case_sensitive", False)))
-    raw_date_order = kwargs.get("date_order", meta.get("date_order"))
+    case_sensitive = bool(_cfg_get(kwargs, meta, "case_sensitive", False))
+    raw_date_order = _cfg_get(kwargs, meta, "date_order")
     date_order: str | None = None
     if raw_date_order is not None:
         if not isinstance(raw_date_order, str):
@@ -1339,8 +1908,8 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
             return _verifier_error()
         date_order = norm_order
 
-    raw_abs_tol = kwargs.get("abs_tol", meta.get("abs_tol"))
-    raw_rel_tol = kwargs.get("rel_tol", meta.get("rel_tol"))
+    raw_abs_tol = _cfg_get(kwargs, meta, "abs_tol")
+    raw_rel_tol = _cfg_get(kwargs, meta, "rel_tol")
     abs_tol_dec: Decimal | None = None
     rel_tol_dec: Decimal | None = None
     if raw_abs_tol is not None:
@@ -1354,7 +1923,7 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
             return _verifier_error()
         rel_tol_dec = Decimal(str(rel_tol_f))
 
-    raw_threshold = kwargs.get("pass_threshold", meta.get("pass_threshold"))
+    raw_threshold = _cfg_get(kwargs, meta, "pass_threshold")
     if raw_threshold is None:
         pass_threshold = 1.0
     else:
@@ -1367,7 +1936,11 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
         if not math.isfinite(pass_threshold) or not (0.0 < pass_threshold <= 1.0):
             return _verifier_error()
 
-    occluded_meta = set(str(k) for k in (kwargs.get("occluded_fields") or meta.get("occluded_fields") or ()))
+    critical_fields, crit_ok = _parse_critical_fields(_cfg_get(kwargs, meta, "critical_fields"))
+    if not crit_ok or critical_fields is None:
+        return _verifier_error()
+
+    occluded_meta = set(str(k) for k in (_cfg_get(kwargs, meta, "occluded_fields") or ()))
     ref_items = [(str(k), v) for k, v in raw_ref.items()]
     resolved_types: dict[str, str] = {}
     occluded_keys: set[str] = set()
@@ -1438,22 +2011,26 @@ def document_fields_with_damage_verifier(record: PredictionRecord, **kwargs: Any
             matched_fields += 1
 
     score = max(0.0, min(1.0, matched_fields / total_fields))
-    passed = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
+    score_ok = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
+    failed_critical = [k for k in critical_fields if k in field_matches and not field_matches[k]]
+    passed = bool(score_ok and not failed_critical)
+    details_dmg: dict[str, Any] = {
+        "parsed_ok": True,
+        "matched_fields": matched_fields,
+        "total_fields": total_fields,
+        "field_matches": field_matches,
+        "occluded_fields": sorted(occluded_keys),
+        "hallucinated_occluded_fields": sorted(hallucinated_occluded),
+    }
+    if critical_fields:
+        details_dmg["critical_fields"] = list(critical_fields)
+        details_dmg["failed_critical_fields"] = failed_critical
     return scored_decision(
         passed=passed,
         score=score,
         verifier=verifier_id_of(document_fields_with_damage_verifier),
         threshold=pass_threshold,
-        provenance={
-            "details": {
-                "parsed_ok": True,
-                "matched_fields": matched_fields,
-                "total_fields": total_fields,
-                "field_matches": field_matches,
-                "occluded_fields": sorted(occluded_keys),
-                "hallucinated_occluded_fields": sorted(hallucinated_occluded),
-            }
-        },
+        provenance={"details": details_dmg},
     )
 
 
@@ -1640,27 +2217,27 @@ def numeric_answer_verifier(record: PredictionRecord, **kwargs: Any) -> Decision
     meta = record.metadata or {}
 
     abs_tol = _parse_non_negative_float(
-        kwargs.get("abs_tol", meta.get("abs_tol", DEFAULT_NUMERIC_ABS_TOL))
+        _cfg_get(kwargs, meta, "abs_tol", DEFAULT_NUMERIC_ABS_TOL)
     )
     rel_tol = _parse_non_negative_float(
-        kwargs.get("rel_tol", meta.get("rel_tol", DEFAULT_NUMERIC_REL_TOL))
+        _cfg_get(kwargs, meta, "rel_tol", DEFAULT_NUMERIC_REL_TOL)
     )
     if abs_tol is None or rel_tol is None:
         return _verifier_error()
 
-    raw_unit = kwargs.get("unit", meta.get("unit"))
+    raw_unit = _cfg_get(kwargs, meta, "unit")
     if raw_unit is not None and not isinstance(raw_unit, str):
         return _verifier_error()
     expected_unit = raw_unit.strip() if isinstance(raw_unit, str) and raw_unit.strip() else None
 
-    raw_pct_mode = kwargs.get("percent_mode", meta.get("percent_mode", "auto"))
+    raw_pct_mode = _cfg_get(kwargs, meta, "percent_mode", "auto")
     if not isinstance(raw_pct_mode, str):
         return _verifier_error()
     percent_mode = raw_pct_mode.strip().lower()
     if percent_mode not in _PERCENT_MODES:
         return _verifier_error()
 
-    graded = bool(kwargs.get("graded", meta.get("graded", False)))
+    graded = bool(_cfg_get(kwargs, meta, "graded", False))
 
     # Parse and validate reference (fail with ERRORED if missing/non-finite/unparseable).
     raw_ref = record.reference
@@ -1799,6 +2376,259 @@ def synthetic_dispatch_verifier(record: PredictionRecord, **kwargs: Any) -> Deci
 synthetic_dispatch_verifier.verifier_id = "synthetic_dispatch.v1"  # type: ignore[attr-defined]
 
 
+def _infer_task_kind(verifier_id: str) -> Literal["text", "choice", "label", "boxes", "latlon", "fields", "number"]:
+    if verifier_id in ("document_fields.v1", "document_fields_with_damage.v1"):
+        return "fields"
+    if verifier_id in ("layout_detection.v1", "layout_detection_f1.v1"):
+        return "boxes"
+    if verifier_id == "numeric_answer.v1":
+        return "number"
+    if verifier_id == "mcq_vqa.v1":
+        return "choice"
+    if verifier_id == "street_geolocation_haversine.v1":
+        return "latlon"
+    return "text"
+
+
+def _parse_multi_task_answers(raw_answers: Mapping[str, Any] | Sequence[Any] | str) -> Any:
+    if isinstance(raw_answers, Mapping):
+        if "answers" in raw_answers and isinstance(raw_answers["answers"], (Mapping, list, tuple)):
+            return raw_answers["answers"]
+        if "tasks" in raw_answers and isinstance(raw_answers["tasks"], (Mapping, list, tuple)):
+            return raw_answers["tasks"]
+        return raw_answers
+    if isinstance(raw_answers, Sequence) and not isinstance(raw_answers, (str, bytes)):
+        return list(raw_answers)
+    text = str(raw_answers or "").strip()
+    if not text:
+        return {}
+    obj, _ = _parse_json_object(text)
+    if obj is not None:
+        if "answers" in obj and isinstance(obj["answers"], (Mapping, list)):
+            return obj["answers"]
+        if "tasks" in obj and isinstance(obj["tasks"], (Mapping, list)):
+            return obj["tasks"]
+        return obj
+    # Also accept a JSON array (raw or fenced) for positional multi-task answers.
+    candidates: list[str] = []
+    if "```" in text:
+        for _lang, body in _FENCED_BLOCK_RE.findall(text):
+            stripped = body.strip()
+            if stripped.startswith("["):
+                candidates.append(stripped)
+    if text.startswith("["):
+        candidates.append(text)
+    for cand in candidates:
+        try:
+            parsed = _strict_json_loads(cand)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, list):
+            return parsed
+    return text
+
+
+def _extract_answer_for_task(
+    parsed_answers: Any,
+    task: Mapping[str, Any],
+    idx: int,
+    total_tasks: int,
+) -> str:
+    val: Any = None
+    if isinstance(parsed_answers, Mapping):
+        candidate_keys = [
+            task.get("task_id"),
+            task.get("task_kind"),
+            task.get("qa_type"),
+            task.get("family"),
+            f"q{idx}",
+            f"task_{idx}",
+            str(idx),
+        ]
+        found = False
+        for k in candidate_keys:
+            if isinstance(k, str) and k and k in parsed_answers:
+                val = parsed_answers[k]
+                found = True
+                break
+        if not found and total_tasks == 1:
+            val = parsed_answers
+    elif isinstance(parsed_answers, Sequence) and not isinstance(parsed_answers, (str, bytes)):
+        if idx < len(parsed_answers):
+            val = parsed_answers[idx]
+    elif total_tasks == 1:
+        val = parsed_answers
+
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False, sort_keys=True)
+    return str(val)
+
+
+def grade_multi_task(
+    tasks: Sequence[Mapping[str, Any]],
+    answers: Mapping[str, Any] | Sequence[Any] | str,
+    *,
+    language: str | None = None,
+    script: str | None = None,
+    image_size: tuple[int, int] | None = None,
+    base_metadata: Mapping[str, Any] | None = None,
+    pass_threshold: float | None = None,
+) -> Decision:
+    """Grade ALL sub-tasks of a multi-task UI/VQA scenario (never silently dropping tasks 1..N).
+
+    Each task dict specifies ``verifier_id``, ``expected`` (or ``reference``), optional
+    ``abs_tol`` / ``rel_tol`` / ``unit`` / ``field_types`` / ``metadata``, and ``required``
+    (default ``True``). Returns a graded :class:`Decision` whose ``score`` is the mean score
+    across all tasks and ``passed`` requires every ``required`` task to pass (plus
+    ``score >= pass_threshold`` when specified). Reference values are NEVER leaked.
+    """
+    if not isinstance(tasks, Sequence) or isinstance(tasks, (str, bytes)) or len(tasks) == 0:
+        return _verifier_error()
+
+    if pass_threshold is not None:
+        if isinstance(pass_threshold, bool) or not math.isfinite(float(pass_threshold)) or not (0.0 < float(pass_threshold) <= 1.0):
+            return _verifier_error()
+        eff_threshold: float | None = float(pass_threshold)
+    else:
+        eff_threshold = None
+
+    parsed_answers = _parse_multi_task_answers(answers)
+    shared_meta = dict(base_metadata) if isinstance(base_metadata, Mapping) else {}
+    shared_meta.pop("tasks", None)
+
+    task_summaries: list[dict[str, Any]] = []
+    scores: list[float] = []
+    all_required_passed = True
+
+    for idx, task in enumerate(tasks):
+        if not isinstance(task, Mapping):
+            return _verifier_error()
+        t_verifier_id = str(task.get("verifier_id") or "").strip()
+        if not t_verifier_id or t_verifier_id in ("multimodal_composite.v1", "synthetic_dispatch.v1"):
+            return _verifier_error()
+        try:
+            t_verifier = resolve_verifier(t_verifier_id)
+        except KeyError:
+            return _verifier_error()
+
+        t_ref = task["expected"] if "expected" in task else task.get("reference")
+        t_required = bool(task.get("required", True))
+        t_id = str(task.get("task_id") or task.get("task_kind") or task.get("qa_type") or f"task_{idx}")
+
+        t_meta: dict[str, Any] = dict(shared_meta)
+        raw_t_meta = task.get("metadata")
+        if isinstance(raw_t_meta, Mapping):
+            t_meta.update(raw_t_meta)
+        for cfg_key in (
+            "abs_tol",
+            "rel_tol",
+            "unit",
+            "field_types",
+            "pass_threshold",
+            "critical_fields",
+            "occluded_fields",
+            "verifier_config",
+            "max_wer",
+            "max_cer",
+            "graded",
+        ):
+            if cfg_key in task and task[cfg_key] is not None:
+                t_meta[cfg_key] = task[cfg_key]
+
+        raw_kind = task.get("kind")
+        t_kind = (
+            raw_kind
+            if raw_kind in ("text", "choice", "label", "boxes", "latlon", "fields", "number")
+            else _infer_task_kind(t_verifier_id)
+        )
+        t_answer = _extract_answer_for_task(parsed_answers, task, idx, len(tasks))
+
+        t_rec = PredictionRecord(
+            task=t_id,
+            family=str(task.get("family") or task.get("qa_type") or task.get("task_kind") or "multimodal"),
+            language=language,
+            script=script,
+            answer=t_answer,
+            kind=t_kind,  # type: ignore[arg-type]
+            reference=t_ref,
+            image_size=image_size,
+            metadata=t_meta,
+        )
+        t_dec = t_verifier(t_rec)
+        if not t_dec.graded or t_dec.status is Status.ERRORED:
+            return _verifier_error()
+
+        t_passed = t_dec.status is Status.PASSED
+        t_score = (
+            max(0.0, min(1.0, float(t_dec.score)))
+            if t_dec.score is not None
+            else (1.0 if t_passed else 0.0)
+        )
+        scores.append(t_score)
+        if t_required and not t_passed:
+            all_required_passed = False
+        task_summaries.append(
+            {
+                "task_id": t_id,
+                "verifier_id": t_verifier_id,
+                "required": t_required,
+                "passed": t_passed,
+                "score": round(t_score, 6),
+            }
+        )
+
+    mean_score = sum(scores) / len(scores)
+    passed = (
+        bool(all_required_passed and mean_score >= eff_threshold)
+        if eff_threshold is not None
+        else all_required_passed
+    )
+    return scored_decision(
+        passed=passed,
+        score=mean_score,
+        verifier="multimodal_composite.v1",
+        threshold=eff_threshold,
+        provenance={
+            "details": {
+                "task_count": len(task_summaries),
+                "passed_tasks": sum(1 for item in task_summaries if item["passed"]),
+                "tasks": task_summaries,
+            }
+        },
+    )
+
+
+def multimodal_composite_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
+    """Composite multi-task verifier (``multimodal_composite.v1``) grading ALL scenario tasks."""
+    meta = record.metadata if isinstance(record.metadata, Mapping) else {}
+    tasks: Any = None
+    if isinstance(record.reference, Mapping) and isinstance(record.reference.get("tasks"), Sequence):
+        tasks = record.reference.get("tasks")
+    elif isinstance(record.reference, Sequence) and not isinstance(record.reference, (str, bytes)):
+        tasks = record.reference
+    elif isinstance(meta.get("tasks"), Sequence) and not isinstance(meta.get("tasks"), (str, bytes)):
+        tasks = meta.get("tasks")
+
+    if tasks is None:
+        return _verifier_error()
+
+    raw_threshold = _cfg_get(kwargs, meta, "pass_threshold")
+    return grade_multi_task(
+        tasks,
+        str(record.answer or ""),
+        language=record.language,
+        script=record.script,
+        image_size=record.image_size,
+        base_metadata=meta,
+        pass_threshold=raw_threshold,
+    )
+
+
+multimodal_composite_verifier.verifier_id = "multimodal_composite.v1"  # type: ignore[attr-defined]
+
+
 VERIFIER_REGISTRY: dict[str, Verifier] = {
     "exact_match": exact_match,
     "exact_match.v1": exact_match,
@@ -1816,6 +2646,7 @@ VERIFIER_REGISTRY: dict[str, Verifier] = {
     "document_fields.v1": document_fields_verifier,
     "document_fields_with_damage.v1": document_fields_with_damage_verifier,
     "numeric_answer.v1": numeric_answer_verifier,
+    "multimodal_composite.v1": multimodal_composite_verifier,
     "synthetic_dispatch.v1": synthetic_dispatch_verifier,
 }
 
@@ -1841,6 +2672,8 @@ def resolve_verifier(verifier_id: str | None) -> Verifier:
 
 __all__ = [
     "CER_LANGUAGES",
+    "DEFAULT_ASR_MAX_CER",
+    "DEFAULT_ASR_MAX_WER",
     "DEFAULT_LATLON_PASS_KM",
     "DEFAULT_NUMERIC_ABS_TOL",
     "DEFAULT_NUMERIC_REL_TOL",
@@ -1853,12 +2686,14 @@ __all__ = [
     "PredictionRecord",
     "RewardUnit",
     "Verifier",
+    "_transliterate_devanagari",
     "asr_verifier",
     "descriptive_vqa_verifier",
     "document_fields_verifier",
     "document_fields_with_damage_verifier",
     "error_unit_for",
     "exact_match",
+    "grade_multi_task",
     "haversine_km",
     "is_overlong",
     "latex_ocr_verifier",
@@ -1866,6 +2701,7 @@ __all__ = [
     "make_descriptive_vqa_verifier",
     "mcq_vqa_verifier",
     "multilingual_ocr_verifier",
+    "multimodal_composite_verifier",
     "normalize_asr_text",
     "normalize_text",
     "numeric_answer_verifier",

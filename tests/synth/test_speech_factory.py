@@ -294,12 +294,18 @@ def test_hinglish_romanized_devanagari_and_code_switch_plus_custom_slots() -> No
     assert "Latn" in detected_scripts
     assert "Deva" in detected_scripts
     assert any(s.code_switched for s in scripts)
-    # Confirm live/_perturb.apply_code_switch produced code-switched forms
-    code_switch_tokens = ("verefai", "konfirm", "akaunt", "balans", "kansel", "transfèr", "sekurité")
+    # Confirm live/_perturb.apply_code_switch produces phonetic forms ONLY in tts_text,
+    # NEVER baking misspelled English words like "akaunt"/"verefai" into ground-truth
+    # written_form or spoken_form!
+    code_switch_tokens = ("verefai", "konfirm", "akaunt", "balans", "kansel", "transfar", "sekurité")
     assert any(
-        any(tok in s.spoken_form.lower() for tok in code_switch_tokens)
+        any(tok in s.tts_text.lower() for tok in code_switch_tokens)
         for s in scripts
     )
+    for s in scripts:
+        for tok in code_switch_tokens:
+            assert tok not in s.written_form.lower(), f"misspelled token {tok!r} leaked into written_form"
+            assert tok not in s.spoken_form.lower(), f"misspelled token {tok!r} leaked into spoken_form"
 
     # Custom domain vocabulary & slot overrides via field_schema / extra
     custom_spec = SynthSpec(

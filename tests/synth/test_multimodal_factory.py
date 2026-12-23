@@ -1057,3 +1057,105 @@ def test_unsupported_domain_raises_value_error() -> None:
     bad_spec = SynthSpec(modality="multimodal_vqa", domain="nonexistent_domain", count=2)
     with pytest.raises(ValueError, match="Unsupported multimodal domain"):
         generate_multimodal_rows(bad_spec)
+
+
+def test_wave0_materialize_visual_prompt_keys_tolerances_and_multi_task(
+    live_chromium: str,
+) -> None:
+    """Wave 0: prompt key preservation, chart tolerance propagation, and full UI/VQA tasks."""
+    from fi.alk.harness.corpora.verdict import grade_multi_task
+    from fi.alk.synth.multimodal import materialize_visual
+
+    # 1. Prompt override on design_brief & watercolour appends exact JSON keys
+    dw = materialize_visual(
+        {"domain": "design_brief", "prompt": "Describe this design mockup."},
+        seed=11,
+        split="train",
+    )
+    for k in ("element_count", "headline", "subtitle"):
+        assert k in dw.prompt
+
+    wc = materialize_visual(
+        {"domain": "watercolour", "prompt": "Summarize this painting brief."},
+        seed=12,
+        split="train",
+    )
+    for k in ("palette_mood", "subject"):
+        assert k in wc.prompt
+
+    # 2. Unlabeled chart carries its 5%+ rel_tol and abs_tol into verifier_config, tasks, & metadata
+    chart_res = materialize_visual(
+        {
+            "domain": "charts",
+            "chart_type": "bar",
+            "qa_types": ["value_readoff"],
+            "extra": {"data_labels_shown": False},
+        },
+        seed=42,
+        split="train",
+    )
+    assert chart_res.quality["passed"] is True
+    assert chart_res.verifier_id == "numeric_answer.v1"
+    vc = chart_res.ground_truth["verifier_config"]
+    assert vc["rel_tol"] >= 0.05
+    assert vc["abs_tol"] >= 1.0
+    assert chart_res.metadata["rel_tol"] == vc["rel_tol"]
+    assert chart_res.metadata["abs_tol"] == vc["abs_tol"]
+    assert len(chart_res.ground_truth["tasks"]) >= 1
+    assert chart_res.ground_truth["tasks"][0]["rel_tol"] == vc["rel_tol"]
+    assert chart_res.ground_truth["tasks"][0]["expected"] == chart_res.ground_truth["reference"]
+
+    # Verify a 4% off answer PASSES with propagated tolerance (would fail 1% default!)
+    ref_val = float(chart_res.ground_truth["reference"])
+    approx_ans = str(round(ref_val * 1.04, 4))
+    dec_tol = numeric_answer_verifier(
+        PredictionRecord(
+            task="w0.chart.tol",
+            family="numeric",
+            language="en",
+            script="Latn",
+            answer=approx_ans,
+            kind="number",
+            reference=ref_val,
+            metadata=dict(chart_res.metadata),
+        )
+    )
+    assert dec_tol.status is Status.PASSED
+
+    # 3. UI materialization preserves custom prompt keys AND stores ALL tasks for multi-task grading
+    ui_res = materialize_visual(
+        {
+            "domain": "ui",
+            "screen_type": "dashboard",
+            "prompt": "Inspect this SaaS dashboard screen.",
+        },
+        seed=73,
+        split="train",
+    )
+    assert ui_res.quality["passed"] is True
+    for k in ui_res.ground_truth["fields"]:
+        assert k in ui_res.prompt
+    ui_tasks = ui_res.ground_truth["tasks"]
+    assert len(ui_tasks) >= 2
+    assert all("verifier_id" in t and "expected" in t and "required" in t for t in ui_tasks)
+
+    # Grading all UI tasks via grade_multi_task passes only when ALL tasks are answered!
+    all_ui_answers = {t["task_id"]: t["expected"] for t in ui_tasks}
+    dec_all = grade_multi_task(
+        ui_tasks,
+        all_ui_answers,
+        image_size=(ui_res.metadata["image_width"], ui_res.metadata["image_height"]),
+        base_metadata=dict(ui_res.metadata),
+    )
+    assert dec_all.status is Status.PASSED
+    assert dec_all.provenance["details"]["passed_tasks"] == len(ui_tasks)
+
+    only_first = {ui_tasks[0]["task_id"]: ui_tasks[0]["expected"]}
+    dec_only_first = grade_multi_task(
+        ui_tasks,
+        only_first,
+        image_size=(ui_res.metadata["image_width"], ui_res.metadata["image_height"]),
+        base_metadata=dict(ui_res.metadata),
+    )
+    assert dec_only_first.status is Status.FAILED
+    assert dec_only_first.provenance["details"]["passed_tasks"] == 1
