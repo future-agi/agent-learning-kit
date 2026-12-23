@@ -1078,23 +1078,51 @@ def _blend_rgba_overlay(
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
 
-def _load_pil_font(size: int) -> Any:
-    """Dynamically load a clean Pillow TrueType font if available, else default bitmap font."""
+def _font_covers_text(font_path: str, text: str) -> bool:
+    """Return True if ``font_path`` has cmap coverage for every non-space char in ``text``."""
+    needed = {ord(ch) for ch in text if not ch.isspace()}
+    if not needed:
+        return True
+    try:
+        ttlib = importlib.import_module("fontTools.ttLib")
+        tt = ttlib.TTFont(font_path, fontNumber=0)
+        try:
+            cmap = tt.getBestCmap() or {}
+            return needed.issubset(cmap.keys())
+        finally:
+            tt.close()
+    except Exception:
+        return True
+
+
+def _load_pil_font(size: int, *, text: str | None = None) -> Any:
+    """Dynamically load a clean Pillow TrueType font covering ``text`` if available."""
     pil_font = importlib.import_module("PIL.ImageFont")
     candidates = (
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/System/Library/Fonts/Kohinoor.ttc",
+        "/System/Library/Fonts/SFNS.ttf",
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/Geneva.ttf",
     )
+    fallback = None
     for path in candidates:
         try:
-            return pil_font.truetype(path, max(10, int(size)))
+            loaded = pil_font.truetype(path, max(10, int(size)))
         except OSError:
             continue
-    return pil_font.load_default()
+        if fallback is None:
+            fallback = loaded
+        if not text or _font_covers_text(path, text):
+            return loaded
+    return fallback if fallback is not None else pil_font.load_default()
 
 
 def _mask_to_strip_bboxes(mask: np.ndarray, *, n_strips: int = 16) -> list[list[float]]:
@@ -1535,7 +1563,7 @@ def handwritten_overwrite(
         pil_image = importlib.import_module("PIL.Image")
         pil_draw = importlib.import_module("PIL.ImageDraw")
         font_sz = max(12, min(28, int(round(strike_h * 0.95))))
-        font = _load_pil_font(font_sz)
+        font = _load_pil_font(font_sz, text=replacement)
         probe = pil_image.new("L", (1, 1), 0)
         tb = pil_draw.Draw(probe).textbbox((0, 0), replacement, font=font)
         tw = max(1, tb[2] - tb[0] + 6)
@@ -1552,16 +1580,32 @@ def handwritten_overwrite(
         txt_alpha = _rotate_mask_bilinear(bm, angle_deg) * 0.92
 
     mh, mw = txt_alpha.shape
-    # Place above target_bbox if room, else below, else to the right.
-    if by0 - mh - 2 >= 0:
-        top = by0 - mh - 2
-        left = int(np.clip(bx0 + int(rng.integers(-4, 5)), 0, max(0, w - mw)))
-    elif by1 + 2 + mh <= h:
-        top = by1 + 2
-        left = int(np.clip(bx0 + int(rng.integers(-4, 5)), 0, max(0, w - mw)))
+    # Pick the cleanest whitespace slot adjacent to target_bbox (below, above, left, right)
+    # so the handwritten correction doesn't collide with neighboring printed table rows.
+    jitter_x = int(rng.integers(-4, 5))
+    slot_candidates: list[tuple[int, int]] = []
+    if by1 + 3 + mh <= h:
+        slot_candidates.append((by1 + 3, int(np.clip(bx0 + jitter_x, 0, max(0, w - mw)))))
+    if by0 - mh - 3 >= 0:
+        slot_candidates.append((by0 - mh - 3, int(np.clip(bx0 + jitter_x, 0, max(0, w - mw)))))
+    if bx0 - mw - 6 >= 0:
+        slot_candidates.append((int(np.clip(by0, 0, max(0, h - mh))), bx0 - mw - 6))
+    if bx1 + 6 + mw <= w:
+        slot_candidates.append((int(np.clip(by0, 0, max(0, h - mh))), bx1 + 6))
+
+    if slot_candidates:
+        best_top, best_left = slot_candidates[0]
+        best_lum = -1.0
+        for cand_top, cand_left in slot_candidates:
+            patch = arr[cand_top : cand_top + mh, cand_left : cand_left + mw, :3]
+            lum = float(patch.mean()) if patch.size else 0.0
+            if lum > best_lum:
+                best_lum = lum
+                best_top, best_left = cand_top, cand_left
+        top, left = best_top, best_left
     else:
         top = int(np.clip(by0, 0, max(0, h - mh)))
-        left = int(np.clip(bx1 + 4, 0, max(0, w - mw)))
+        left = int(np.clip(bx0, 0, max(0, w - mw)))
 
     arr = _blend_rgba_overlay(arr, txt_alpha, rgb, top=top, left=left)
     info = {
@@ -2093,6 +2137,12 @@ def apply_document_scan_perturbations(
             )
         elif op_name == "handwritten_overwrite":
             call_kw = dict(merged_kwargs)
+            if "corrected" in call_kw and "corrected_text" not in call_kw:
+                call_kw["corrected_text"] = call_kw.pop("corrected")
+            elif "text" in call_kw and "corrected_text" not in call_kw:
+                call_kw["corrected_text"] = call_kw.pop("text")
+            if "original" in call_kw and "original_text" not in call_kw:
+                call_kw["original_text"] = call_kw.pop("original")
             resolved_bbox, resolved_idx = _resolve_target_bbox(call_kw)
             out, ov_info = handwritten_overwrite(
                 out, target_bbox=resolved_bbox, seed=op_seed, **call_kw
