@@ -126,6 +126,15 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
 
 
+def _corpora_subprocess_env() -> dict[str, str]:
+    # Pin PyArrow CPU/IO pools to 1 thread: multi-threaded Parquet reads over Python
+    # file objects can destroy PyBuffer on an Arrow worker during CPython shutdown (SIGABRT).
+    subprocess_env = dict(os.environ)
+    subprocess_env["OMP_NUM_THREADS"] = "1"
+    subprocess_env["ARROW_IO_THREADS"] = "1"
+    return subprocess_env
+
+
 def _write_text(root: Path, relative_path: str, text: str) -> Path:
     target = root / relative_path
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -556,6 +565,7 @@ def test_corpora_verify_cli_on_shipped_template_reports_ok_true() -> None:
     ]
     assert len(rows) == 20
 
+    subprocess_env = _corpora_subprocess_env()
     for extra_args in ([], ["--hosted"]):
         completed = subprocess.run(
             [
@@ -567,6 +577,7 @@ def test_corpora_verify_cli_on_shipped_template_reports_ok_true() -> None:
                 str(release_dir),
                 *extra_args,
             ],
+            env=subprocess_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1055,7 +1066,7 @@ def test_corpus_template_cli_roundtrip_and_withheld_exclusion(
 def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("pyarrow")
+    pyarrow_module = pytest.importorskip("pyarrow")
     pytest.importorskip("PIL")
 
     from fi.alk.harness.corpora import CorpusAccess, CorpusReleases
@@ -1067,6 +1078,7 @@ def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
     index_dir = tmp_path / "rebuilt_index"
     release_dir = pkg_dir / "release"
     shutil.rmtree(release_dir)
+    subprocess_env = _corpora_subprocess_env()
 
     # 1. Run the template's 20-row generator script.
     gen = subprocess.run(
@@ -1078,6 +1090,7 @@ def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
             "--out",
             str(parquet_dir),
         ],
+        env=subprocess_env,
         capture_output=True,
         text=True,
         check=False,
@@ -1099,6 +1112,7 @@ def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
             "--out",
             str(index_dir),
         ],
+        env=subprocess_env,
         capture_output=True,
         text=True,
         check=False,
@@ -1125,6 +1139,7 @@ def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
             "--verifier-id",
             "latex_ocr_cer.v1",
         ],
+        env=subprocess_env,
         capture_output=True,
         text=True,
         check=False,
@@ -1143,6 +1158,7 @@ def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
             str(release_dir),
             "--hosted",
         ],
+        env=subprocess_env,
         capture_output=True,
         text=True,
         check=False,
@@ -1181,21 +1197,29 @@ def test_corpus_template_generate_index_seal_verify_certify_and_serve_roundtrip(
     ]
     first_test_row = next(row for row in rows if row["split"] == "test")
 
-    releases = CorpusReleases(
-        [(cert_out / "environment", cert_out / "suite")],
-        access=CorpusAccess(root=served_root),
-        verify_hosted_license=True,
-    )
+    previous_cpu_count = pyarrow_module.cpu_count()
+    previous_io_thread_count = pyarrow_module.io_thread_count()
+    pyarrow_module.set_cpu_count(1)
+    pyarrow_module.set_io_thread_count(1)
     try:
-        episode = releases.open_episode(
-            "math_ocr_corpus", split="test", index=0, task=None
+        releases = CorpusReleases(
+            [(cert_out / "environment", cert_out / "suite")],
+            access=CorpusAccess(root=served_root),
+            verify_hosted_license=True,
         )
         try:
-            assert len(episode.observe().blocks) == 2
-            episode.set_answer(first_test_row["text"])
-            decision = releases.grade(episode)
-            assert decision.status is Status.PASSED
+            episode = releases.open_episode(
+                "math_ocr_corpus", split="test", index=0, task=None
+            )
+            try:
+                assert len(episode.observe().blocks) == 2
+                episode.set_answer(first_test_row["text"])
+                decision = releases.grade(episode)
+                assert decision.status is Status.PASSED
+            finally:
+                episode.close()
         finally:
-            episode.close()
+            releases.close()
     finally:
-        releases.close()
+        pyarrow_module.set_cpu_count(previous_cpu_count)
+        pyarrow_module.set_io_thread_count(previous_io_thread_count)
