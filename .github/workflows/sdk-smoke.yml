@@ -1213,6 +1213,11 @@ jobs:
             echo "Unexpected skipped test(s) in tests/test_tau_upstream_runtime.py" >&2
             exit 1
           fi
+          if grep -Eq '[1-9][0-9]* (xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/bench_tau.out"; then
+            echo "Unexpected xfail/xpass test(s) in tests/test_tau_upstream_runtime.py" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_tau.out"
       - name: Run live-lane CLI front-door tests
         # Extras-free CLI front-door gate covering exit policy, void failure layers,
         # and fixture capture. Fails if any test skips so regressions never hide.
@@ -1228,11 +1233,6 @@ jobs:
             exit 1
           fi
           grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/live_front_door.out"
-          if grep -Eq '[1-9][0-9]* (xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/bench_tau.out"; then
-            echo "Unexpected xfail/xpass test(s) in tests/test_tau_upstream_runtime.py" >&2
-            exit 1
-          fi
-          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_tau.out"
       - name: Run engine + dispatch + acceptance tests
         run: >-
           python -m pytest -q --durations=10
