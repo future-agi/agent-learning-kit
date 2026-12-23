@@ -317,6 +317,132 @@ def _grade_from_decision(verifier_id: str, decision: Decision) -> MaterializedGr
     )
 
 
+def _normalize_latex_arithmetic(expr: str) -> str:
+    """Convert common LaTeX/Unicode arithmetic notation into plain +,-,*,/,(,) syntax."""
+    s = str(expr or "").strip()
+    if not s:
+        return ""
+    s = s.replace("\\left", "").replace("\\right", "")
+    for _ in range(4):
+        updated = re.sub(
+            r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}",
+            r"((\1)/(\2))",
+            s,
+        )
+        if updated == s:
+            break
+        s = updated
+    s = re.sub(r"\\times\b|\\cdot\b|\\ast\b", "*", s)
+    s = re.sub(r"\\div\b", "/", s)
+    s = s.replace("×", "*").replace("÷", "/").replace("−", "-").replace("–", "-")
+    if "=" in s:
+        parts = [p.strip() for p in s.split("=") if p.strip()]
+        if len(parts) >= 2:
+            op_parts = [p for p in parts if re.search(r"[+\-*/()]", p)]
+            s = op_parts[0] if op_parts else parts[0]
+    return s.strip().strip(".,;:")
+
+
+def _looks_like_card_expr(candidate: str) -> bool:
+    if not candidate or "**" in candidate:
+        return False
+    return bool(
+        re.search(r"\d", candidate)
+        and re.search(r"[+\-*/]", candidate)
+        and re.fullmatch(r"[\d\s+\-*/().]+", candidate)
+    )
+
+
+def _extract_card_expression(answer: str) -> str:
+    """Extract a clean arithmetic expression from prose/Markdown/LaTeX LLM responses."""
+    raw = str(answer or "").strip()
+    if not raw:
+        return ""
+
+    candidates: list[str] = []
+    for m in re.finditer(r"<answer>\s*(.*?)\s*</answer>", raw, flags=re.IGNORECASE | re.DOTALL):
+        candidates.append(m.group(1))
+    for m in re.finditer(r"\\boxed\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}", raw):
+        candidates.append(m.group(1))
+    for pat in (r"\$\$(.*?)\$\$", r"\\\[(.*?)\\\]", r"\$([^$\n]+)\$"):
+        for m in re.finditer(pat, raw, flags=re.DOTALL):
+            candidates.append(m.group(1))
+    for pat in (
+        r"```(?:[a-zA-Z0-9_-]*)\n(.*?)```",
+        r"`([^`\n]+)`",
+        r"\*\*((?:(?!\*\*)[^\n])+?)\*\*",
+    ):
+        for m in re.finditer(pat, raw, flags=re.DOTALL):
+            candidates.append(m.group(1))
+    for line in reversed(raw.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            candidates.append(stripped)
+
+    for cand in candidates:
+        norm = _normalize_latex_arithmetic(cand)
+        if _looks_like_card_expr(norm):
+            return norm
+
+    norm_full = _normalize_latex_arithmetic(raw)
+    if _looks_like_card_expr(norm_full):
+        return norm_full
+    return raw
+
+
+def _grade_materialized_card_arithmetic(
+    verifier_id: str,
+    answer: Any,
+    ground_truth: Mapping[str, Any],
+) -> MaterializedGrade:
+    from ..bench.runners.card_arithmetic import evaluate_card_decision  # noqa: PLC0415
+
+    raw_cards = ground_truth.get("cards")
+    target_val = ground_truth.get("target")
+    if not isinstance(raw_cards, Sequence) or target_val is None:
+        return MaterializedGrade(
+            verifier_id=verifier_id,
+            graded=False,
+            passed=False,
+            score=0.0,
+            reason=f"{verifier_id}: sealed cards/target missing",
+            failure_code="verifier_failed",
+            failure_detail="card_arithmetic ground truth missing cards or target",
+        )
+    card_values = [
+        int(c["rank"]) if isinstance(c, Mapping) else int(c) for c in raw_cards
+    ]
+    extracted_expr = _extract_card_expression(str(answer or ""))
+    _decision, graded = evaluate_card_decision(
+        extracted_expr,
+        card_values,
+        int(target_val),
+        reward_shape="shaped",
+    )
+    passed = bool(graded.get("exact"))
+    score = float(graded.get("reward") or 0.0)
+    err = graded.get("error")
+    reason = (
+        f"{verifier_id}: exact solution verified (score={score:.3f})"
+        if passed
+        else f"{verifier_id}: expression did not match target ({err or 'value mismatch'}; score={score:.3f})"
+    )
+    return MaterializedGrade(
+        verifier_id=verifier_id,
+        graded=True,
+        passed=passed,
+        score=max(0.0, min(1.0, round(score, 6))),
+        reason=reason,
+        details={
+            "exact": passed,
+            "valid": bool(graded.get("valid")),
+            "closeness": float(graded.get("closeness") or 0.0),
+            "error": err,
+            "extracted_expression": extracted_expr[:120],
+        },
+    )
+
+
 def grade_materialized_response(
     scenario_doc: Mapping[str, Any],
     ground_truth: Mapping[str, Any],
@@ -420,50 +546,7 @@ def grade_materialized_response(
         )
 
     if verifier_id in ("card_arithmetic.v1", "card_expression_verifier.v1"):
-        from ..bench.runners.card_arithmetic import evaluate_card_decision  # noqa: PLC0415
-
-        raw_cards = ground_truth.get("cards")
-        target_val = ground_truth.get("target")
-        if not isinstance(raw_cards, Sequence) or target_val is None:
-            return MaterializedGrade(
-                verifier_id=verifier_id,
-                graded=False,
-                passed=False,
-                score=0.0,
-                reason=f"{verifier_id}: sealed cards/target missing",
-                failure_code="verifier_failed",
-                failure_detail="card_arithmetic ground truth missing cards or target",
-            )
-        card_values = [
-            int(c["rank"]) if isinstance(c, Mapping) else int(c) for c in raw_cards
-        ]
-        decision, graded = evaluate_card_decision(
-            str(answer or ""),
-            card_values,
-            int(target_val),
-            reward_shape="shaped",
-        )
-        passed = bool(graded.get("exact"))
-        score = float(graded.get("reward") or 0.0)
-        err = graded.get("error")
-        reason = (
-            f"{verifier_id}: exact solution verified (score={score:.3f})"
-            if passed
-            else f"{verifier_id}: expression did not match target ({err or 'value mismatch'}; score={score:.3f})"
-        )
-        return MaterializedGrade(
-            verifier_id=verifier_id,
-            graded=True,
-            passed=passed,
-            score=max(0.0, min(1.0, round(score, 6))),
-            reason=reason,
-            details={
-                "exact": passed,
-                "valid": bool(graded.get("valid")),
-                "closeness": float(graded.get("closeness") or 0.0),
-                "error": err,
-            },
-        )
+        return _grade_materialized_card_arithmetic(verifier_id, answer, ground_truth)
 
     if verifier_id in ("portsim_berth.v1", "airops_recovery.v1"):
         from ..bench.runners._sim import (  # noqa: PLC0415
@@ -1340,6 +1423,12 @@ class MaterializedSuiteRunner:
                             f"Cards: {card_ranks}\n"
                             f"Target: {target_val}\n"
                             "Return your final arithmetic expression inside <answer>...</answer>."
+                        )
+                    elif "<answer>" not in effective_prompt.lower():
+                        effective_prompt = (
+                            f"{effective_prompt}\n\n"
+                            "Return ONLY your final plain arithmetic expression using +, -, *, /, (, ) "
+                            "inside <answer>...</answer>."
                         )
 
                 user_content, transcript_user_text = await asyncio.to_thread(

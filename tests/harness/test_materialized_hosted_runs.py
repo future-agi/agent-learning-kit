@@ -1447,3 +1447,40 @@ def test_ocr_cer_and_layout_detection_verifiers(tmp_path: Path) -> None:
     assert by_key["03_layout_pass"].evaluations[0].score == 1.0
     assert by_key["04_layout_fail"].status == "failed"
     assert by_key["04_layout_fail"].evaluations[0].score == 0.0
+
+
+def test_card_arithmetic_extracts_latex_markdown_and_prose_responses() -> None:
+    from fi.alk.harness.materialized_runner import (
+        _extract_card_expression,
+        grade_materialized_response,
+    )
+
+    scenario = {"scenario_key": "cards_01", "verifier_id": "card_arithmetic.v1"}
+
+    assert (
+        _extract_card_expression(
+            "To reach 24 using each card (8, 10, 4, 6) exactly once:\n\n$$((10 - 6) \\times 8) - 8$$"
+        )
+        == "((10 - 6) * 8) - 8"
+    )
+    assert (
+        _extract_card_expression("An exact expression is:\n\n**(10 - 6) * 8 - 8 = 24**")
+        == "(10 - 6) * 8 - 8"
+    )
+
+    gt_24 = {"cards": [2, 9, 5, 3], "target": 24}
+    for resp in (
+        "To reach the target of 24 using (2, 9, 5, 3) exactly once:\n\n$$(9 - 5) \\times (2 \\times 3) = 24$$",
+        "Here is an exact answer:\n\n**(9 - 5) * (2 * 3) = 24**",
+        "Final expression: <answer>(9 - 5) * 2 * 3</answer>",
+    ):
+        g = grade_materialized_response(scenario, gt_24, answer=resp)
+        assert g.passed is True, f"Expected PASS for {resp!r}, got {g}"
+        assert g.score == 1.0
+
+    gt_frac = {"cards": [3, 3, 8, 8], "target": 24}
+    frac_resp = "Using fractions:\n\n$$\\frac{8}{3 - \\frac{8}{3}} = 24$$"
+    g_frac = grade_materialized_response(scenario, gt_frac, answer=frac_resp)
+    assert g_frac.passed is True, f"Expected PASS for LaTeX fraction, got {g_frac}"
+    assert g_frac.score == 1.0
+
