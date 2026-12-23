@@ -2697,6 +2697,7 @@ class HostedScheduler:
         benchmark_expected_suite_digest: str | None = None,
         benchmark_agent_driver: Callable[..., Any] | None = None,
         benchmark_user_simulator_driver: Callable[..., Any] | None = None,
+        materialized_runner: Any | None = None,
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
         rl_attempt: int | None = None,
         judge_max_concurrency: int | None = None,
@@ -2738,6 +2739,7 @@ class HostedScheduler:
         )
         self._benchmark_agent_driver = benchmark_agent_driver
         self._benchmark_user_simulator_driver = benchmark_user_simulator_driver
+        self._materialized_runner = materialized_runner
         self._world_factory = world_factory
         self._call_runner = call_runner
         self._outbound = outbound
@@ -3517,6 +3519,47 @@ class HostedScheduler:
             if leased_world is not None:
                 await self._pool.release(world_index)
 
+    async def _run_materialized_scenario(
+        self,
+        scenario: Scenario,
+        *,
+        attempt: int,
+        context: "_ScenarioContext",
+    ) -> ResultReceipt | None:
+        assert self._materialized_runner is not None
+        current_attempt = attempt
+        context.world_index = 0
+        while True:
+            context.attempt = current_attempt
+            context.call = None
+            await self._emit(
+                self._outbound.scenario_started(
+                    scenario_key=scenario.scenario_key,
+                    world_index=0,
+                    scenario_attempt=current_attempt,
+                ),
+                what="scenario_started",
+            )
+            receipt = await self._materialized_runner.run_scenario(
+                scenario, attempt=current_attempt
+            )
+            context.call = receipt.call
+            is_retryable_infra = (
+                receipt.status == "errored"
+                and receipt.failure is not None
+                and receipt.failure.domain == FailureDomain.INFRASTRUCTURE.value
+                and _is_retryable(receipt.failure.code)
+            )
+            if (
+                is_retryable_infra
+                and current_attempt < 2
+                and not self._cancel_requested()
+            ):
+                current_attempt += 1
+                continue
+            await self._emit(self._outbound.receipt(receipt), what="receipt")
+            return receipt
+
     async def _run_scenario(
         self,
         scenario: Scenario,
@@ -3530,6 +3573,15 @@ class HostedScheduler:
         context: "_ScenarioContext",
         judge_semaphore: asyncio.Semaphore | None = None,
     ) -> ResultReceipt | None:
+        if self._materialized_runner is not None:
+            if abort_holder[0] is not None or self._cancel_requested():
+                return None
+            return await self._run_materialized_scenario(
+                scenario,
+                attempt=attempt,
+                context=context,
+            )
+
         if self._is_benchmark_world_run():
             if abort_holder[0] is not None or self._cancel_requested():
                 return None

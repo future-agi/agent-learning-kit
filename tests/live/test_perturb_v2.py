@@ -480,3 +480,47 @@ def test_synth_acoustic_chain_overrides_and_validation():
             src_sr=16000,
             profile="clean",
         )
+
+
+def test_acoustic_mutation_catalog_kwarg_aliases_and_profile_aliases():
+    sr = 16000
+    x = _harmonic(250.0, duration_s=1.0, sr=sr, amp=0.35)
+
+    # street_horn_burst accepts onset_ratio (documented in MUTATION_CATALOGS)
+    horn_early = _perturb.street_horn_burst(x, sr=sr, snr_db=8.0, onset_ratio=0.1, seed=11)
+    horn_late = _perturb.street_horn_burst(x, sr=sr, snr_db=8.0, onset_ratio=0.75, seed=11)
+    assert horn_early.shape == x.shape and horn_early.dtype == np.float32
+    assert not np.array_equal(horn_early, horn_late)
+    assert np.array_equal(
+        horn_early,
+        _perturb.street_horn_burst(x, sr=sr, snr_db=8.0, onset_ratio=0.1, seed=11),
+    )
+
+    # clipping_distortion accepts drive_db (documented in MUTATION_CATALOGS)
+    clipped = _perturb.clipping_distortion(x, drive_db=14.0, seed=5)
+    assert clipped.shape == x.shape and clipped.dtype == np.float32
+    assert float(np.max(np.abs(clipped))) <= 1.0
+    assert not np.array_equal(clipped, x)
+
+    # fast_speech_rate accepts rate alias for factor
+    fast_rate = _perturb.fast_speech_rate(x, sr=sr, rate=1.25, seed=3)
+    fast_factor = _perturb.fast_speech_rate(x, sr=sr, factor=1.25, seed=3)
+    assert np.array_equal(fast_rate, fast_factor)
+    assert fast_rate.size < x.size
+
+    # packet_loss_jitter accepts rate alias for loss_rate
+    pl_a = _perturb.packet_loss_jitter(x, sr=sr, loss_rate=0.08, seed=9)
+    pl_b = _perturb.packet_loss_jitter(x, sr=sr, rate=0.08, seed=9)
+    assert np.array_equal(pl_a, pl_b)
+
+    # Profile aliases resolve cleanly to canonical SYNTH_ACOUSTIC_PROFILES
+    for alias, canonical in _perturb.SYNTH_ACOUSTIC_PROFILE_ALIASES.items():
+        out_alias, sr_alias, st_alias = _perturb.apply_synth_acoustic_chain(
+            x, src_sr=sr, target_sr=sr, profile=alias, seed=42
+        )
+        out_canon, sr_canon, st_canon = _perturb.apply_synth_acoustic_chain(
+            x, src_sr=sr, target_sr=sr, profile=canonical, seed=42
+        )
+        assert sr_alias == sr_canon
+        assert np.array_equal(out_alias, out_canon)
+        assert st_alias == st_canon

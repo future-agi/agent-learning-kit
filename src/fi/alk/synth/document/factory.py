@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ...image_perturb import resolve_document_scan_profile
 from ...harness.corpora.latex import canonical_latex, normalize_latex
 from ...harness.corpora.layout import score_layout
 from ...harness.corpora.manifest import MAX_BLIND_TASKS, RenderPolicy
@@ -117,7 +118,7 @@ def _resolve_task_families(spec: SynthSpec) -> tuple[str, ...]:
 
 
 def _resolve_profile_for_doc(spec_profile: str, doc_index: int) -> str:
-    cleaned = spec_profile.strip().lower()
+    cleaned = resolve_document_scan_profile(spec_profile)
     if cleaned == "mixed":
         return VALID_SCAN_PROFILES[doc_index % len(VALID_SCAN_PROFILES)]
     if cleaned not in VALID_SCAN_PROFILES:
@@ -681,7 +682,7 @@ def materialize_document(
 
     # Resolve profile: default "clean" unless specified on spec. Any scan profile included in
     # ``mutations`` (e.g. ``{"op": "office_scan"}``) is expanded directly by image_perturb.
-    profile = parsed.perturb_profile.strip().lower() or "clean"
+    profile = resolve_document_scan_profile(parsed.perturb_profile or "clean") or "clean"
     if profile not in VALID_SCAN_PROFILES:
         raise ValueError(
             f"unknown perturb_profile {parsed.perturb_profile!r}; expected one of {VALID_SCAN_PROFILES}"

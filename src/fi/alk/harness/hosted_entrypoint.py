@@ -557,16 +557,30 @@ class DefaultBundleSource:
 def close_actor_files(
     bundle_dir: Path, *, chown: user_files.Chown = user_files.chown_no_follow
 ) -> None:
-    """Under per-user isolation, the bundle's actor files become the harness's own, mode 0600: actors act in the
-    harness's process, which still reads them, and no customer process can. Without it nothing changes."""
+    """Under per-user isolation, the bundle's actor files and private ground truth become the
+    harness's own, mode 0600/0700: actors and deterministic verifiers run in the harness's process,
+    which still reads them, and no customer process can. Without it nothing changes."""
     if isolation_mode() is not IsolationMode.PER_USER:
         return
+    uid, gid = os.geteuid(), os.getegid()
     for name in (ACTORS_FILE, ACTOR_RULES_FILE):
         path = bundle_dir / name
         if path.is_symlink() or not path.is_file():
             continue
-        chown(path, os.geteuid(), os.getegid())
+        chown(path, uid, gid)
         path.chmod(0o600)
+    private_dir = bundle_dir / "private"
+    if not private_dir.is_symlink() and private_dir.is_dir():
+        chown(private_dir, uid, gid)
+        private_dir.chmod(0o700)
+        for entry in private_dir.rglob("*"):
+            if entry.is_symlink():
+                continue
+            chown(entry, uid, gid)
+            if entry.is_dir():
+                entry.chmod(0o700)
+            elif entry.is_file():
+                entry.chmod(0o600)
 
 
 # =================================================================================================
@@ -3526,7 +3540,7 @@ async def run_job(
         await adapter.aflush_events()
         world_factory = (
             ObservationWorldFactory(bundle_dir)
-            if manifest.runtime.kind is RuntimeKindV2.COMPOSE
+            if manifest.runtime.kind in {RuntimeKindV2.COMPOSE, RuntimeKindV2.EXTERNAL}
             else deps.build_world_factory(
                 work_directory,
                 bundle_dir,
@@ -3672,6 +3686,10 @@ async def run_job(
 
         from .cli_harness import CliHarnessDriver
         from .job import CliHarnessPlan, HarnessJobMetadata
+        from .materialized_runner import (
+            MaterializedSuiteRunner,
+            is_materialized_bundle,
+        )
 
         cli_harness_plan: CliHarnessPlan | None = None
         policy_served_model: str | None = None
@@ -3691,12 +3709,22 @@ async def run_job(
             if parsed_meta.policy_endpoint is not None:
                 policy_served_model = parsed_meta.policy_endpoint.model
 
+        materialized_runner: MaterializedSuiteRunner | None = None
+        is_materialized = is_materialized_bundle(bundle_dir)
         try:
-            call_runner = (
-                NotWiredCallRunner()
-                if cli_harness_plan is not None
-                else deps.build_call_runner(adapter, call_runner_context)
-            )
+            if is_materialized and cli_harness_plan is None:
+                materialized_runner = MaterializedSuiteRunner(
+                    bundle_dir=bundle_dir,
+                    adapter=adapter,
+                    context=call_runner_context,
+                )
+                call_runner = NotWiredCallRunner()
+            else:
+                call_runner = (
+                    NotWiredCallRunner()
+                    if cli_harness_plan is not None
+                    else deps.build_call_runner(adapter, call_runner_context)
+                )
         except CallAborted as exc:
             return await _fail(
                 domain=_domain_for(exc.code),
@@ -3801,6 +3829,7 @@ async def run_job(
             benchmark_expected_suite_digest=benchmark_expected_suite_digest,
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
+            materialized_runner=materialized_runner,
             rl_attempt=rl_attempt,
             pinned_clock=_composed_from_release(bundle_dir),
         )

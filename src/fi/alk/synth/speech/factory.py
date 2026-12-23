@@ -20,7 +20,7 @@ import numpy as np
 
 from ...harness.corpora.manifest import RenderPolicy
 from ...harness.corpora.verdict import error_unit_for
-from ...live._perturb import SYNTH_ACOUSTIC_PROFILES
+from ...live._perturb import SYNTH_ACOUSTIC_PROFILES, resolve_synth_acoustic_profile
 from ..materialize import (
     MaterializationResult,
     UtteranceMaterializationSpec,
@@ -238,10 +238,10 @@ def generate_speech_rows(
         raise ValueError(
             f"generate_speech_rows requires modality='speech_asr', got {spec.modality!r}"
         )
-    profile = spec.perturb_profile
+    profile = resolve_synth_acoustic_profile(spec.perturb_profile)
     if profile not in SYNTH_ACOUSTIC_PROFILES:
         raise ValueError(
-            f"Unknown speech perturb_profile {profile!r}; "
+            f"Unknown speech perturb_profile {spec.perturb_profile!r}; "
             f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
         )
 
@@ -503,7 +503,7 @@ def materialize_utterance(
     if eff_split in ("val", "dev"):
         eff_split = "validation"
 
-    profile = parsed.acoustic_profile.strip().lower() or "clean"
+    profile = resolve_synth_acoustic_profile(parsed.acoustic_profile or "clean") or "clean"
     if profile not in SYNTH_ACOUSTIC_PROFILES:
         raise ValueError(
             f"Unknown speech acoustic_profile {parsed.acoustic_profile!r}; "

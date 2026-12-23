@@ -99,6 +99,50 @@ def design_job(job: dict) -> DesignJob:
     return DesignJob.model_validate((job.get("metadata") or {}).get("design"))
 
 
+def design_attempt_id(job: dict | None) -> str | None:
+    """Return the non-empty `metadata.design.attempt_id` if present, without raising."""
+    if not isinstance(job, dict):
+        return None
+    meta = job.get("metadata")
+    if not isinstance(meta, dict):
+        return None
+    design = meta.get("design")
+    if not isinstance(design, dict):
+        return None
+    raw = design.get("attempt_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def ready_attempt_id(workspace: Path) -> str | None:
+    """Return the non-empty `attempt_id` recorded in the design ready marker, if any."""
+    try:
+        payload = json.loads(ready_marker(workspace).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("attempt_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def design_completed_on_disk(workspace: Path) -> bool:
+    """Whether `design-output/result.json` or `.futureagi-build-finished.json` records a sealed completion."""
+    for path in (workspace / OUTPUT / RESULT, workspace / FINISHED_MARKER):
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("status") == "completed":
+            return True
+    return False
+
+
 def failed(
     output: Path,
     workspace: Path,

@@ -13,6 +13,7 @@ from PIL import Image
 from ...image_perturb import (
     DOCUMENT_SCAN_PROFILES,
     apply_document_scan_perturbations,
+    resolve_document_scan_profile,
 )
 from ..quality import QualityGateResult
 from .render import DomGtElement, RenderedDocument
@@ -73,6 +74,7 @@ def degrade_document(
       clamped, strictly valid bounding box.
     * Re-encodes clean, metadata-stripped PNG bytes.
     """
+    profile = resolve_document_scan_profile(profile)
     with Image.open(io.BytesIO(rendered.png_bytes)) as img:
         raster = np.asarray(img.convert("RGB"), dtype=np.uint8).copy()
 

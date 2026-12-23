@@ -1578,18 +1578,60 @@ class HostedChatRuntime:
 
     def _designing(self) -> bool:
         """A design job: the harness designs an environment from requirements (and a template)."""
-        return isinstance((self.job.get("metadata") or {}).get("design"), dict)
+        meta = self.job.get("metadata") or {}
+        return isinstance(meta.get("design"), dict) and not meta.get("release_composition")
+
+    def _design_is_over(self) -> bool:
+        """A design conversation has nothing left to run once sealed or when no live design
+        attempt owns this sandbox (e.g. a stale post-seal restart without `attempt_id`)."""
+        if not self._designing():
+            return False
+        from .design.hosted import (
+            design_attempt_id,
+            design_completed_on_disk,
+            ready_attempt_id,
+        )
+
+        tools = getattr(self, "design_tools", None)
+        if tools is not None and getattr(tools, "done", False):
+            return True
+        client = getattr(self, "client", None)
+        turn_context = getattr(client, "turn_context", None) if client is not None else None
+        status = (turn_context.get("status") or {}) if isinstance(turn_context, dict) else {}
+        if status.get("state") in {"completed", "failed", "canceled"}:
+            return True
+        if design_completed_on_disk(self.workspace):
+            return True
+        return design_attempt_id(self.job) is None and ready_attempt_id(self.workspace) is None
 
     async def _open_for_designing(self) -> Stage:
         from . import spend
         from .container_image.hosted import load_hosted_container_image
-        from .design.hosted import OUTPUT, design_job, wait_for_design
+        from .design.hosted import (
+            OUTPUT,
+            design_attempt_id,
+            design_job,
+            ready_attempt_id,
+            wait_for_design,
+        )
         from .design.session import open_for_designing
 
         # The platform reads this ledger before the sandbox is deleted and bills it as authoring.
         spend.journal_to(self.workspace / "cost.json")
         # A resumed design file predates validation for this launch.
-        job_spec = design_job(self.job)
+        effective_job = self.job
+        if design_attempt_id(effective_job) is None:
+            fallback_attempt = ready_attempt_id(self.workspace)
+            if fallback_attempt is None:
+                raise RuntimeError(
+                    "This design has already finished and has no active design attempt."
+                )
+            meta = dict(effective_job.get("metadata") or {})
+            design_meta = dict(meta.get("design") or {})
+            design_meta["attempt_id"] = fallback_attempt
+            meta["design"] = design_meta
+            effective_job = {**effective_job, "metadata": meta}
+        job_spec = design_job(effective_job)
         attempt_id = job_spec.attempt_id
         await wait_for_design(self.workspace, attempt_id)
         container_image = (
@@ -3224,7 +3266,7 @@ class HostedChatRuntime:
         them and resumes; otherwise it is told the build is not finished. Waits on the person
         while a question is open, backs off on failed turns, and stops with a build failure
         if turns keep failing or three turns make no progress."""
-        if self._build_is_over():
+        if self._build_is_over() or self._design_is_over():
             return False
         if self._adapting():
             if self.workbench is not None and (
@@ -4103,14 +4145,18 @@ class HostedChatRuntime:
             )
             return
         # A restart can redeliver the build command to a fresh sandbox after its job has ended.
-        if self._from_platform and self._build_is_over():
+        if (self._from_platform and self._build_is_over()) or self._design_is_over():
             cleared_spend = self._clear_turn_spend(message_id)
             await self.client.emit(
                 "turn_completed",
                 stage=self.conversation.stage_name,
                 payload={
                     "command_message_id": message_id,
-                    "ignored": "the build is over",
+                    "ignored": (
+                        "the design is already finished"
+                        if self._designing()
+                        else "the build is over"
+                    ),
                 },
                 acknowledge_through=sequence,
             )
@@ -5164,12 +5210,12 @@ class HostedChatRuntime:
     async def _park_design(self, asked: list[dict[str, Any]]) -> Any:
         """Checkpoint the design with its open question, then finish the job as waiting: the
         platform keeps the checkpoint, and continuing the design starts from it."""
-        from .design.hosted import OUTPUT, design_job
+        from .design.hosted import OUTPUT, design_attempt_id, ready_attempt_id
         from .design.tools import FINISHED_MARKER, PARKED, RESULT
 
         _mark_pending_question_parked(self.workspace)
         await self._checkpoint()
-        attempt_id = design_job(self.job).attempt_id
+        attempt_id = design_attempt_id(self.job) or ready_attempt_id(self.workspace)
         output = self.workspace / OUTPUT
         output.mkdir(parents=True, exist_ok=True)
         (output / RESULT).write_text(

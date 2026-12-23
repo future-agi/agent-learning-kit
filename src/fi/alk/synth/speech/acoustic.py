@@ -23,6 +23,7 @@ from ...live._perturb import (
     normalize_loudness,
     packet_loss_jitter,
     pitch_shift,
+    resolve_synth_acoustic_profile,
     speed_perturb,
     street_horn_burst,
     whisper_low_snr,
@@ -445,17 +446,18 @@ def apply_acoustic_mutations(
                     seed=op_seed,
                 )
             applied.append({"operator": op, "snr_db": snr_db, "seed": op_seed})
-        elif op in SYNTH_ACOUSTIC_PROFILES:
-            target_sr = 8000 if op == "telephony_8k" else cur_sr
+        elif resolve_synth_acoustic_profile(op) in SYNTH_ACOUSTIC_PROFILES:
+            resolved_prof = resolve_synth_acoustic_profile(op)
+            target_sr = 8000 if resolved_prof == "telephony_8k" else cur_sr
             cur, cur_sr, prof_stanza = apply_synth_acoustic_chain(
                 cur,
                 src_sr=cur_sr,
                 target_sr=target_sr,
-                profile=op,
+                profile=resolved_prof,
                 seed=op_seed,
                 background_clips=background_clips,
             )
-            applied.append({"operator": op, "seed": op_seed, "profile_stanza": prof_stanza})
+            applied.append({"operator": resolved_prof, "seed": op_seed, "profile_stanza": prof_stanza})
         elif op == "reverb_blend":
             cur = apply_reverb_blend(cur, sample_rate=cur_sr, seed=op_seed, **kwargs)
             applied.append({"operator": op, "seed": op_seed, **kwargs})
@@ -485,10 +487,12 @@ def process_speech_audio(
     policy: RenderPolicy | None = None,
 ) -> tuple[ProcessedAudio, QualityGateResult]:
     """Run :func:`apply_synth_acoustic_chain`, enforce speech quality gates, and encode RIFF PCM16 WAV."""
-    if profile not in SYNTH_ACOUSTIC_PROFILES:
+    resolved_profile = resolve_synth_acoustic_profile(profile)
+    if resolved_profile not in SYNTH_ACOUSTIC_PROFILES:
         raise ValueError(
             f"Unknown acoustic profile {profile!r}; expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
         )
+    profile = resolved_profile
     eff_policy = render_policy_for_profile(profile, base=policy)
     dst_sr = int(target_sr) if target_sr is not None else int(eff_policy.audio_sample_rate)
 

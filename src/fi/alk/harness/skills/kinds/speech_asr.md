@@ -22,7 +22,7 @@ A `speech_asr` environment flows through the **unified design → scenario → m
    - Call `configure_materialization` with:
      - `domain`: built-in domain (`"clinic_intake"`, `"pharmacy_refill"`, `"banking_ivr"`, `"logistics"`, `"hinglish_support"`) or custom domain + `field_schema` / vocabulary hints.
      - `languages`: e.g. `["en"]`, `["hi"]`, `["hinglish"]`, or multi-language lists.
-     - `default_acoustic_profile`: from `SYNTH_ACOUSTIC_PROFILES` (`"clean"`, `"office_noise"`, `"street_noise"`, `"pstn_8khz"`, `"call_center"`, `"babble"`).
+     - `default_acoustic_profile`: from `SYNTH_ACOUSTIC_PROFILES` (`"clean"`, `"studio"`, `"office"`, `"noisy_street"`, `"telephony_8k"`, `"call_center"`, `"whisper_low_snr"`).
      - `tts_backend`:
        - **ElevenLabs and hosted OpenAI TTS are strictly forbidden and will be rejected.** Never specify `"elevenlabs"` or `"openai"`.
        - **In hosted environments, ALWAYS use `"auto"`** (automatically resolves Future AGI's configured Vertex / Gemini / Cartesia cloud TTS with zero baked-in local weights; `"kokoro_onnx"` is SDK-only and not installed in hosted sandboxes).
@@ -33,7 +33,7 @@ A `speech_asr` environment flows through the **unified design → scenario → m
    - Every scenario MUST populate a human-readable Title Case `name` (e.g. `"Hinglish OTP Self-Correction Over 8kHz PSTN"`), a concise `brief` explaining the acoustic & linguistic challenge (without leaking test-split transcripts), `use_case`, `tags`, **2–4 specific `sub_goals`** (never empty!), `must_pass`, `split` (`"train"` or `"test"`), and `materialization` (`{"type": "utterance", "spec": {...}}`).
    - Author natural, realistic domain utterances paired with exact normalized `written_form` ground truth and composable acoustic mutations:
      - **Utterance realism**: mid-utterance self-corrections (*"four seven— wait, sorry, four eight two nine"*), Hinglish/Indic code-switching, hesitations and fillers, medical dosages, OTPs, account/order alphanumerics, and rapid list readbacks.
-     - **Acoustic mutations**: `telephony_8k`, `street_horn_burst`, `call_center_crosstalk`, `fast_speech_rate`, `clipping_distortion`, `packet_loss_jitter`, `whisper_low_snr`, plus background acoustic profiles (`office_noise`, `street_noise`, `pstn_8khz`, `call_center`, `babble`).
+     - **Acoustic mutations**: `telephony_8k`, `street_horn_burst`, `call_center_crosstalk`, `fast_speech_rate`, `clipping_distortion`, `packet_loss_jitter`, `whisper_low_snr`, plus background acoustic profiles (`studio`, `office`, `noisy_street`, `telephony_8k`, `call_center`, `whisper_low_snr`).
    - Define clear sub-goals covering WER/CER thresholds and critical entity/OTP/dosage preservation.
 
 5. **Materialize and verify quality gates.**

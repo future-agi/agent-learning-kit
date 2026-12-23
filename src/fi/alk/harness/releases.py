@@ -2876,7 +2876,133 @@ def world_seed_sql(environment_root: str | Path, profile: PolicyProfile) -> str:
     )
 
 
+_MATERIALIZED_CONFIG = "materialization_config.json"
+_MATERIALIZED_PRIVATE_GT_DIR = "private/ground_truth"
+_MATERIALIZED_PROOF_GATES: tuple[str, ...] = (
+    "materialized",
+    "ground_truth_digest",
+    "inv2_isolated",
+    "media_digest",
+    "quality_passed",
+)
+_MATERIALIZED_RUNTIME_ENGINES: frozenset[str] = frozenset(
+    {"materialization", "materialized"}
+)
+
+
+def _is_materialized_suite_dir(suite_root: Path) -> bool:
+    return (suite_root / _MATERIALIZED_CONFIG).is_file()
+
+
+def _require_materialized_proof(
+    suite_root: Path, suite: SuiteReleaseV1
+) -> dict[str, Any]:
+    """Fail-closed proof check for sealed materialized synthetic-modality suites.
+
+    Mirrors Platform ``harness_releases._checked_suite`` and ALK
+    ``design.materialization.verify_materialized_scenario_sealed``:
+    1. ``materialization_config.json`` exists and names a supported synthetic modality.
+    2. ``suite.scenarios`` is non-empty.
+    3. ``proofs.json`` has ``runtime`` either omitted/null or with
+       ``runtime.engine in {"materialization", "materialized"}``.
+    4. Every scenario in ``suite.scenarios`` has ``holds is True`` and all five
+       fail-closed gates strictly ``True`` in ``proofs.json["scenarios"][key]["gates"]``.
+    5. INV-2 filesystem check: ``private/ground_truth/<key>.json`` exists as a regular
+       non-symlink file and no ``ground_truth.json`` sits under ``scenarios/<key>/``.
+    """
+    from .contract import SYNTHETIC_MODALITIES
+
+    config_path = suite_root / _MATERIALIZED_CONFIG
+    if config_path.is_symlink() or not config_path.is_file():
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            f"{suite.name} is missing {_MATERIALIZED_CONFIG}",
+        )
+    config = _read_json(config_path, "suite_runtime_unproved")
+    if not isinstance(config, dict):
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            f"{suite.name}: {_MATERIALIZED_CONFIG} must be a JSON object",
+        )
+    modality = str(config.get("modality") or "").strip().lower()
+    if modality not in SYNTHETIC_MODALITIES:
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            f"{suite.name}: unsupported materialization modality {modality!r}",
+        )
+    if not suite.scenarios:
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            f"{suite.name}: materialized suite has zero scenarios",
+        )
+
+    proofs_raw = _read_json(suite_root / PROOFS, "suite_runtime_unproved")
+    if not isinstance(proofs_raw, dict):
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            f"{suite.name}: {PROOFS} must be a JSON object",
+        )
+    runtime = proofs_raw.get("runtime")
+    if runtime is not None:
+        if (
+            not isinstance(runtime, Mapping)
+            or str(runtime.get("engine") or "").strip().lower()
+            not in _MATERIALIZED_RUNTIME_ENGINES
+        ):
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: materialized suite has unexpected runtime proof engine "
+                f"{(runtime.get('engine') if isinstance(runtime, Mapping) else runtime)!r}",
+            )
+
+    scenarios_proof = proofs_raw.get("scenarios")
+    if not isinstance(scenarios_proof, Mapping):
+        raise ReleaseError(
+            "suite_runtime_unproved",
+            f"{suite.name}: {PROOFS} is missing scenarios proof map",
+        )
+
+    for entry in suite.scenarios:
+        rec = scenarios_proof.get(entry.key)
+        if not isinstance(rec, Mapping) or rec.get("holds") is not True:
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: materialized scenario {entry.key!r} proof does not hold",
+            )
+        gates = rec.get("gates")
+        if not isinstance(gates, Mapping):
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: materialized scenario {entry.key!r} is missing proof gates",
+            )
+        missing_gates = [
+            gate for gate in _MATERIALIZED_PROOF_GATES if gates.get(gate) is not True
+        ]
+        if missing_gates:
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: materialized scenario {entry.key!r} failed proof gates: "
+                + ", ".join(missing_gates),
+            )
+        private_gt = suite_root / _MATERIALIZED_PRIVATE_GT_DIR / f"{entry.key}.json"
+        if private_gt.is_symlink() or not private_gt.is_file():
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: private sealed ground truth missing for {entry.key!r}",
+            )
+        stray_gt = suite_root / entry.path / "ground_truth.json"
+        if stray_gt.exists() or stray_gt.is_symlink():
+            raise ReleaseError(
+                "suite_runtime_unproved",
+                f"{suite.name}: INV-2 violation: unisolated ground_truth.json in {entry.path}",
+            )
+    return config
+
+
 def _require_runtime_proof(suite_root: Path, suite: SuiteReleaseV1) -> None:
+    if _is_materialized_suite_dir(suite_root):
+        _require_materialized_proof(suite_root, suite)
+        return
     runtime = (
         _read_json(suite_root / PROOFS, "suite_release_invalid").get("runtime") or {}
     )
@@ -4002,6 +4128,139 @@ def _compose_benchmark_bundle(
     return bundle
 
 
+def _compose_materialized_bundle(
+    suite_root: Path,
+    suite: SuiteReleaseV1,
+    *,
+    manifest: RunManifestV1,
+    binding: AgentBindingV1,
+    connector: str,
+    excluded: Mapping[str, str],
+    left_out: set[str],
+    output: Path,
+) -> Any:
+    """Compose a zero-Postgres sealed v2 bundle for a materialized synthetic-modality suite.
+
+    Preserves scenario media files, prompts, verifier IDs, and ``materialization_config.json``
+    while keeping sealed ``private/ground_truth/<key>.json`` isolated under owner-only
+    permissions (INV-2: zero raw ground truth inside ``scenarios/``).
+    """
+    from .bundle_v2 import (
+        BUNDLE_V2_MANIFEST,
+        BUNDLE_V2_SCHEMA_VERSION,
+        BundleProvenanceV2,
+        BundleRuntimeV2,
+        EnvironmentBundleV2,
+        RuntimeKindV2,
+        seal_bundle_v2,
+    )
+
+    mat_config = _require_materialized_proof(suite_root, suite)
+    included_entries = [
+        entry for entry in suite.scenarios if entry.key not in excluded
+    ]
+    modality = "chat" if connector in CHAT_CONNECTORS else "voice"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
+    try:
+        shutil.copytree(
+            suite_root / SCENARIOS,
+            staging / SCENARIOS,
+            ignore=lambda directory, names: [
+                name
+                for name in names
+                if (name in left_out and Path(directory) == suite_root / SCENARIOS)
+                or name == "ground_truth.json"
+            ],
+        )
+        # INV-2 belt-and-suspenders: guarantee zero raw ground_truth.json under scenarios/.
+        for stray in (staging / SCENARIOS).rglob("ground_truth.json"):
+            stray.unlink(missing_ok=True)
+
+        # Copy controller-only private sealed ground truth for included scenarios ONLY,
+        # locked to owner-only permissions (0700 dir / 0600 files).
+        private_gt_dest = staging / _MATERIALIZED_PRIVATE_GT_DIR
+        private_gt_dest.mkdir(parents=True, exist_ok=True)
+        for entry in included_entries:
+            src_gt = suite_root / _MATERIALIZED_PRIVATE_GT_DIR / f"{entry.key}.json"
+            if src_gt.is_symlink() or not src_gt.is_file():
+                raise ReleaseError(
+                    "suite_runtime_unproved",
+                    f"{suite.name}: private ground truth missing for {entry.key!r}",
+                )
+            shutil.copyfile(src_gt, private_gt_dest / f"{entry.key}.json")
+        _restrict_tree_permissions(staging / "private")
+
+        for name in (
+            _MATERIALIZED_CONFIG,
+            SUB_GOALS,
+            SPLITS,
+            PROVISION,
+            PROOFS,
+            "simulator_prompt.md",
+        ):
+            src_doc = suite_root / name
+            if src_doc.is_file() and not src_doc.is_symlink():
+                shutil.copyfile(src_doc, staging / name)
+
+        (staging / "contract.json").write_text(
+            json.dumps(
+                _contract(suite.name, modality, [], None),
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        adopted = ["scenarios/", _MATERIALIZED_CONFIG]
+        if (staging / SUB_GOALS).is_file():
+            adopted.append(SUB_GOALS)
+
+        bundle = EnvironmentBundleV2(
+            schema_version=BUNDLE_V2_SCHEMA_VERSION,
+            digest=_UNSEALED,
+            name=suite.name,
+            runtime=BundleRuntimeV2(kind=RuntimeKindV2.EXTERNAL),
+            processes=[],
+            seed=None,
+            capabilities={},
+            readiness=[],
+            files=list_files(staging, BUNDLE_V2_MANIFEST),
+            provenance=BundleProvenanceV2(
+                source_kind="release",
+                source_digest=manifest.digest.removeprefix("sha256:"),
+                generator="fi.alk.harness.releases",
+                generator_version="1",
+                adopted_files=adopted,
+                generated_files=[BUNDLE_V2_MANIFEST, "contract.json"],
+            ),
+            metadata={
+                "materialized_suite": True,
+                "materialization_modality": str(mat_config.get("modality") or ""),
+                "materialization_domain": str(mat_config.get("domain") or ""),
+                "release": {
+                    "run_manifest": manifest.digest,
+                    "environment": [ref.digest for ref in manifest.environment],
+                    "suite": suite.digest,
+                    "binding": binding.digest,
+                    "binding_mode": binding.mode.value,
+                    "scenarios": sorted(entry.key for entry in included_entries),
+                },
+            },
+        )
+        bundle = bundle.model_copy(update={"digest": seal_bundle_v2(bundle)})
+        (staging / BUNDLE_V2_MANIFEST).write_text(
+            json.dumps(bundle.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        staging.rename(output)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return bundle
+
+
 def compose_bundle(
     releases_root: str | Path,
     *,
@@ -4195,6 +4454,18 @@ def compose_bundle(
             )
     if output.exists():
         raise ReleaseError("compose_output_exists", str(output))
+
+    if _is_materialized_suite_dir(suite_root):
+        return _compose_materialized_bundle(
+            suite_root,
+            suite,
+            manifest=manifest,
+            binding=binding,
+            connector=connector,
+            excluded=excluded,
+            left_out=left_out,
+            output=output,
+        )
 
     world_root = directories[-1]
     site = load_site_manifest(world_root)

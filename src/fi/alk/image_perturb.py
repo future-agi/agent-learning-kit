@@ -58,22 +58,29 @@ def _require_raster(raster: Any, *, where: str) -> np.ndarray:
     return raster
 
 
-def blur(raster: np.ndarray, *, kernel_radius: int = 1, seed: int = 0) -> np.ndarray:
+def blur(
+    raster: np.ndarray,
+    *,
+    kernel_radius: int | None = None,
+    radius: int | None = None,
+    seed: int = 0,
+) -> np.ndarray:
     """Separable box-kernel blur as a numpy stride convolution (no scipy). A box
     average over a ``(2*kernel_radius+1)`` window, applied separably across rows
     then columns with edge replication. Deterministic (no rng draw); the ``seed``
     is accepted for a uniform operator signature."""
 
     arr = _require_raster(raster, where="blur").astype(np.float64)
-    radius = max(int(kernel_radius), 0)
-    if radius == 0:
+    raw_radius = kernel_radius if kernel_radius is not None else (radius if radius is not None else 1)
+    rad = max(int(raw_radius), 0)
+    if rad == 0:
         return arr.astype(np.uint8)
-    width = 2 * radius + 1
+    width = 2 * rad + 1
 
     def _box_axis(data: np.ndarray, axis: int) -> np.ndarray:
         padded = np.pad(
             data,
-            [(radius, radius) if a == axis else (0, 0) for a in range(data.ndim)],
+            [(rad, rad) if a == axis else (0, 0) for a in range(data.ndim)],
             mode="edge",
         )
         acc = np.zeros_like(data)
@@ -327,6 +334,16 @@ DOCUMENT_SCAN_PROFILES: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
     ),
 }
 
+DOCUMENT_SCAN_PROFILE_ALIASES: dict[str, str] = {
+    "fax_degraded": "fax",
+}
+
+
+def resolve_document_scan_profile(profile: str) -> str:
+    """Normalize a scan profile name, resolving documented aliases to canonical keys."""
+    cleaned = str(profile or "").strip().lower()
+    return DOCUMENT_SCAN_PROFILE_ALIASES.get(cleaned, cleaned)
+
 
 @dataclass(frozen=True)
 class DocumentPerturbResult:
@@ -554,6 +571,8 @@ def rotate_skew(
     raster: np.ndarray,
     *,
     angle_deg: float | None = None,
+    degrees: float | None = None,
+    angle: float | None = None,
     max_deg: float = 4.0,
     seed: int = 0,
     fill: int | float | Sequence[int | float] = 248,
@@ -565,23 +584,28 @@ def rotate_skew(
     """
 
     arr = _require_raster(raster, where="rotate_skew")
-    if angle_deg is None:
+    explicit_angle = (
+        angle_deg
+        if angle_deg is not None
+        else (degrees if degrees is not None else angle)
+    )
+    if explicit_angle is None:
         bound = abs(float(max_deg))
         if bound == 0.0:
-            angle = 0.0
+            rot_angle = 0.0
         else:
             rng = np.random.default_rng(seed)
-            angle = float(rng.uniform(-bound, bound))
+            rot_angle = float(rng.uniform(-bound, bound))
     else:
-        angle = float(angle_deg)
+        rot_angle = float(explicit_angle)
 
-    if angle == 0.0:
+    if rot_angle == 0.0:
         return arr.copy(), np.eye(3, dtype=np.float64)
 
     h, w, _ = arr.shape
     cx = w / 2.0
     cy = h / 2.0
-    rad = np.deg2rad(angle)
+    rad = np.deg2rad(rot_angle)
     cos_a = float(np.cos(rad))
     sin_a = float(np.sin(rad))
 
@@ -640,7 +664,8 @@ def perspective_warp(
 def fold_crease(
     raster: np.ndarray,
     *,
-    axis: str = "horizontal",
+    axis: str | None = None,
+    orientation: str | None = None,
     intensity: float = 0.25,
     seed: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -651,9 +676,10 @@ def fold_crease(
     """
 
     arr = _require_raster(raster, where="fold_crease").astype(np.float64)
-    if axis not in ("horizontal", "vertical"):
+    eff_axis = str(axis if axis is not None else (orientation if orientation is not None else "horizontal")).strip().lower()
+    if eff_axis not in ("horizontal", "vertical"):
         raise ImagePerturbationError(
-            f"fold_crease axis must be 'horizontal' or 'vertical'; got {axis!r}"
+            f"fold_crease axis must be 'horizontal' or 'vertical'; got {eff_axis!r}"
         )
     inten = float(np.clip(intensity, 0.0, 1.0))
     eye = np.eye(3, dtype=np.float64)
@@ -668,7 +694,7 @@ def fold_crease(
         indexing="ij",
     )
 
-    if axis == "horizontal":
+    if eff_axis == "horizontal":
         dim = float(h)
         center = rng.uniform(0.25, 0.75) * float(h)
         slope = rng.uniform(-0.015, 0.015)
@@ -1157,12 +1183,16 @@ def torn_corner(
     raster: np.ndarray,
     *,
     corner: str = "bottom_right",
-    severity: float = 0.3,
+    severity: float | None = None,
+    fraction: float | None = None,
+    size: float | None = None,
+    ratio: float | None = None,
     seed: int = 0,
     background: Sequence[int] = (212, 208, 202),
 ) -> tuple[np.ndarray, list[list[float]]]:
     """Tear a jagged triangular corner off a document with paper-fiber edge and void background.
 
+    Accepts ``severity`` (and natural aliases ``fraction``, ``size``, ``ratio``) in ``[0.0, 0.95]``.
     Returns ``(mutated_raster, destroyed_bboxes)`` where ``destroyed_bboxes`` is a list of
     non-overlapping ``[x0, y0, x1, y1]`` strips covering the exact destroyed tear region.
     """
@@ -1172,7 +1202,11 @@ def torn_corner(
         raise ImagePerturbationError(
             f"torn_corner corner must be one of {_TORN_CORNERS}; got {corner!r}"
         )
-    sev = float(np.clip(severity, 0.0, 0.95))
+    raw_sev = next(
+        (v for v in (severity, fraction, size, ratio) if v is not None),
+        0.3,
+    )
+    sev = float(np.clip(raw_sev, 0.0, 0.95))
     if sev <= 0.0:
         return arr, []
 
@@ -1250,7 +1284,10 @@ def diagonal_stamp(
     text: str = "CANCELLED",
     color: str | Sequence[int | float] = "#cc0000",
     opacity: float = 0.7,
-    rotation_deg: float = -25.0,
+    rotation_deg: float | None = None,
+    angle: float | None = None,
+    angle_deg: float | None = None,
+    degrees: float | None = None,
     seed: int = 0,
 ) -> np.ndarray:
     """Render a crisp bordered ink stamp overlay rotated across a document."""
@@ -1259,6 +1296,12 @@ def diagonal_stamp(
     if op <= 0.0:
         return arr.copy()
 
+    eff_rot = float(
+        next(
+            (v for v in (rotation_deg, angle, angle_deg, degrees) if v is not None),
+            -25.0,
+        )
+    )
     label = str(text or "CANCELLED").strip().upper() or "CANCELLED"
     rgb = _parse_hex_rgb(color)
     h, w, _ = arr.shape
@@ -1288,7 +1331,7 @@ def diagonal_stamp(
             draw.rectangle([inset, inset, sw - 1 - inset, sh - 1 - inset], outline=220, width=max(1, bw // 2))
         draw.text((pad_x + bw - tb[0], pad_y + bw - tb[1]), label, fill=255, font=font)
         rotated = canvas.rotate(
-            -float(rotation_deg),
+            -eff_rot,
             resample=pil_image.Resampling.BILINEAR,
             expand=True,
         )
@@ -1305,7 +1348,7 @@ def diagonal_stamp(
         box[:, :bw] = 1.0
         box[:, -bw:] = 1.0
         box[pad : pad + th, pad : pad + tw] = np.where(txt_mask, 1.0, box[pad : pad + th, pad : pad + tw])
-        stamp_alpha = _rotate_mask_bilinear(box, float(rotation_deg))
+        stamp_alpha = _rotate_mask_bilinear(box, eff_rot)
 
     # Subtle seeded rubber-stamp ink texture / micro-speckle distress.
     mh, mw = stamp_alpha.shape
@@ -1320,10 +1363,43 @@ def diagonal_stamp(
     return _blend_rgba_overlay(arr, mask, rgb, top=top, left=left)
 
 
+_NAMED_POSITIONS: dict[str, tuple[float, float]] = {
+    "center": (0.5, 0.5),
+    "middle": (0.5, 0.5),
+    "top_left": (0.22, 0.22),
+    "top_right": (0.78, 0.22),
+    "bottom_left": (0.22, 0.78),
+    "bottom_right": (0.78, 0.78),
+    "top": (0.5, 0.22),
+    "bottom": (0.5, 0.78),
+    "left": (0.22, 0.5),
+    "right": (0.78, 0.5),
+}
+
+
+def _resolve_normalized_position(
+    position: Sequence[float] | Mapping[str, Any] | str,
+) -> tuple[float, float]:
+    if isinstance(position, str):
+        key = position.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in _NAMED_POSITIONS:
+            return _NAMED_POSITIONS[key]
+        raise ImagePerturbationError(
+            f"coffee_stain position string must be one of {tuple(_NAMED_POSITIONS)}; got {position!r}"
+        )
+    if isinstance(position, Mapping):
+        px = float(np.clip(float(position.get("x", 0.65)), 0.0, 1.0))
+        py = float(np.clip(float(position.get("y", 0.35)), 0.0, 1.0))
+        return px, py
+    px = float(np.clip(position[0], 0.0, 1.0)) if len(position) >= 1 else 0.65
+    py = float(np.clip(position[1], 0.0, 1.0)) if len(position) >= 2 else 0.35
+    return px, py
+
+
 def coffee_stain(
     raster: np.ndarray,
     *,
-    position: Sequence[float] = (0.65, 0.35),
+    position: Sequence[float] | Mapping[str, Any] | str = (0.65, 0.35),
     radius: float = 0.1,
     opacity: float = 0.35,
     seed: int = 0,
@@ -1337,8 +1413,7 @@ def coffee_stain(
 
     h, w, c = arr.shape
     rng = np.random.default_rng(seed)
-    px = float(np.clip(position[0], 0.0, 1.0)) if len(position) >= 1 else 0.65
-    py = float(np.clip(position[1], 0.0, 1.0)) if len(position) >= 2 else 0.35
+    px, py = _resolve_normalized_position(position)
     cx = px * float(w)
     cy = py * float(h)
     base_r = max(4.0, rad_frac * float(min(w, h)))
@@ -1406,13 +1481,14 @@ def black_redaction(
     target_bbox: Sequence[float] | None = None,
     *,
     seed: int = 0,
-    padding: int = 2,
+    padding: int | None = None,
+    pad: int | None = None,
 ) -> tuple[np.ndarray, list[list[float]]]:
     """Draw a solid black redaction bar over ``target_bbox`` and return destroyed region."""
     arr = _require_raster(raster, where="black_redaction").copy()
     h, w, _ = arr.shape
     rng = np.random.default_rng(seed)
-    pad = max(0, int(padding))
+    eff_pad = max(0, int(padding if padding is not None else (pad if pad is not None else 2)))
 
     if target_bbox is None:
         bar_w = max(8, int(round(w * float(rng.uniform(0.18, 0.35)))))
@@ -1425,10 +1501,10 @@ def black_redaction(
             raise ImagePerturbationError(
                 f"black_redaction target_bbox must have 4 coordinates; got {target_bbox!r}"
             )
-        x0 = max(0, int(np.floor(min(float(target_bbox[0]), float(target_bbox[2])))) - pad)
-        y0 = max(0, int(np.floor(min(float(target_bbox[1]), float(target_bbox[3])))) - pad)
-        x1 = min(w, int(np.ceil(max(float(target_bbox[0]), float(target_bbox[2])))) + pad)
-        y1 = min(h, int(np.ceil(max(float(target_bbox[1]), float(target_bbox[3])))) + pad)
+        x0 = max(0, int(np.floor(min(float(target_bbox[0]), float(target_bbox[2])))) - eff_pad)
+        y0 = max(0, int(np.floor(min(float(target_bbox[1]), float(target_bbox[3])))) - eff_pad)
+        x1 = min(w, int(np.ceil(max(float(target_bbox[0]), float(target_bbox[2])))) + eff_pad)
+        y1 = min(h, int(np.ceil(max(float(target_bbox[1]), float(target_bbox[3])))) + eff_pad)
 
     if x1 <= x0 or y1 <= y0:
         return arr, []
@@ -1439,24 +1515,14 @@ def black_redaction(
     return arr, [[float(x0), float(y0), float(x1), float(y1)]]
 
 
-def creased_fold(
-    raster: np.ndarray,
+def _apply_single_creased_fold(
+    arr: np.ndarray,
     *,
-    axis: str = "horizontal",
-    position: float = 0.5,
-    intensity: float = 0.22,
-    seed: int = 0,
+    axis: str,
+    position: float,
+    intensity: float,
+    seed: int,
 ) -> np.ndarray:
-    """Apply a paper fold line at ``position`` (normalized ``[0, 1]``) with highlight/shadow."""
-    arr = _require_raster(raster, where="creased_fold").astype(np.float64)
-    if axis not in ("horizontal", "vertical"):
-        raise ImagePerturbationError(
-            f"creased_fold axis must be 'horizontal' or 'vertical'; got {axis!r}"
-        )
-    inten = float(np.clip(intensity, 0.0, 1.0))
-    if inten <= 0.0:
-        return arr.astype(np.uint8)
-
     pos = float(np.clip(position, 0.05, 0.95))
     h, w, _ = arr.shape
     rng = np.random.default_rng(seed)
@@ -1484,19 +1550,75 @@ def creased_fold(
     highlight = np.exp(-0.5 * ((dist + sign * sigma_core * 0.7) / sigma_core) ** 2)
     ambient = np.exp(-0.5 * (dist / sigma_wide) ** 2)
 
-    gain = 1.0 - inten * (0.65 * shadow + 0.20 * ambient)
-    lift = inten * 42.0 * highlight
+    gain = 1.0 - intensity * (0.65 * shadow + 0.20 * ambient)
+    lift = intensity * 42.0 * highlight
     out = arr * gain[..., None] + lift[..., None]
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def creased_fold(
+    raster: np.ndarray,
+    *,
+    axis: str | None = None,
+    orientation: str | None = None,
+    position: float | None = None,
+    count: int = 1,
+    intensity: float = 0.22,
+    seed: int = 0,
+) -> np.ndarray:
+    """Apply one or more paper fold lines with highlight/shadow shading.
+
+    Accepts ``axis`` (alias ``orientation``: ``'horizontal'``, ``'vertical'``, or ``'both'``),
+    optional normalized ``position`` in ``[0, 1]``, and ``count`` (>= 1) for multi-fold creases.
+    """
+    arr = _require_raster(raster, where="creased_fold")
+    eff_axis = str(
+        axis if axis is not None else (orientation if orientation is not None else "horizontal")
+    ).strip().lower()
+    if eff_axis not in ("horizontal", "vertical", "both"):
+        raise ImagePerturbationError(
+            f"creased_fold axis must be 'horizontal', 'vertical', or 'both'; got {eff_axis!r}"
+        )
+    inten = float(np.clip(intensity, 0.0, 1.0))
+    n_folds = int(count)
+    if n_folds <= 0 or inten <= 0.0:
+        return arr.copy()
+
+    if eff_axis == "both":
+        axes_to_apply: list[str] = (
+            ["horizontal", "vertical"]
+            if n_folds == 1
+            else [("horizontal" if i % 2 == 0 else "vertical") for i in range(n_folds)]
+        )
+    else:
+        axes_to_apply = [eff_axis] * n_folds
+
+    out = arr.copy()
+    total = len(axes_to_apply)
+    for idx, fold_axis in enumerate(axes_to_apply):
+        if total == 1:
+            fold_pos = 0.5 if position is None else float(position)
+        else:
+            fold_pos = float(idx + 1) / float(total + 1)
+        out = _apply_single_creased_fold(
+            out.astype(np.float64),
+            axis=fold_axis,
+            position=fold_pos,
+            intensity=inten,
+            seed=int(seed) + idx * 31,
+        )
+    return out
 
 
 def handwritten_overwrite(
     raster: np.ndarray,
     target_bbox: Sequence[float] | None = None,
-    corrected_text: str = "0.00",
+    corrected_text: str | None = None,
     *,
+    new_value: str | None = None,
     original_text: str | None = None,
-    ink_color: str | Sequence[int | float] = "#1e3a8a",
+    ink_color: str | Sequence[int | float] | None = None,
+    color: str | Sequence[int | float] | None = None,
     seed: int = 0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Draw a hand-drawn pen strikethrough over ``target_bbox`` and angled ink replacement text.
@@ -1506,8 +1628,13 @@ def handwritten_overwrite(
     arr = _require_raster(raster, where="handwritten_overwrite").copy()
     h, w, _ = arr.shape
     rng = np.random.default_rng(seed)
-    rgb = _parse_hex_rgb(ink_color)
-    replacement = str(corrected_text)
+    eff_color = ink_color if ink_color is not None else (color if color is not None else "#1e3a8a")
+    rgb = _parse_hex_rgb(eff_color)
+    replacement = str(
+        corrected_text
+        if corrected_text is not None
+        else (new_value if new_value is not None else "0.00")
+    )
 
     if target_bbox is None:
         bx0 = int(round(w * 0.35))
@@ -1620,34 +1747,50 @@ def handwritten_overwrite(
 def low_dpi(
     raster: np.ndarray,
     *,
-    scale: float = 0.58,
+    scale: float | None = None,
+    dpi: float | None = None,
     seed: int = 0,
 ) -> np.ndarray:
-    """Simulate a low-DPI scan by downsampling and upsampling back to original dimensions."""
-    return resolution_drop(raster, scale=scale, seed=seed)
+    """Simulate a low-DPI scan by downsampling and upsampling back to original dimensions.
+
+    Accepts ``scale`` in ``(0, 1)`` or ``dpi`` (e.g. ``72..150``).
+    """
+    if scale is not None:
+        eff_scale = float(scale)
+    elif dpi is not None:
+        eff_scale = float(np.clip(float(dpi) / 180.0, 0.48, 0.85))
+    else:
+        eff_scale = 0.58
+    return resolution_drop(raster, scale=eff_scale, seed=seed)
 
 
 def heavy_blur(
     raster: np.ndarray,
     *,
-    kernel_radius: float = 1.45,
+    kernel_radius: float | None = None,
+    radius: float | None = None,
+    sigma: float | None = None,
     seed: int = 0,
 ) -> np.ndarray:
-    """Separable Gaussian blur supporting fractional ``kernel_radius`` in pure numpy."""
+    """Separable Gaussian blur supporting fractional ``kernel_radius`` (aliases ``radius``, ``sigma``)."""
     _ = seed
     arr = _require_raster(raster, where="heavy_blur").astype(np.float64)
-    sigma = float(kernel_radius)
-    if sigma <= 0.0:
+    raw_sigma = next(
+        (v for v in (kernel_radius, radius, sigma) if v is not None),
+        1.45,
+    )
+    eff_sigma = float(raw_sigma)
+    if eff_sigma <= 0.0:
         return arr.astype(np.uint8)
-    radius = max(1, int(np.ceil(sigma * 2.5)))
-    offsets = np.arange(-radius, radius + 1, dtype=np.float64)
-    kernel = np.exp(-0.5 * (offsets / sigma) ** 2)
+    rad = max(1, int(np.ceil(eff_sigma * 2.5)))
+    offsets = np.arange(-rad, rad + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (offsets / eff_sigma) ** 2)
     kernel /= float(kernel.sum())
 
     def _conv_axis(data: np.ndarray, axis: int) -> np.ndarray:
         padded = np.pad(
             data,
-            [(radius, radius) if a == axis else (0, 0) for a in range(data.ndim)],
+            [(rad, rad) if a == axis else (0, 0) for a in range(data.ndim)],
             mode="edge",
         )
         acc = np.zeros_like(data)
@@ -1664,25 +1807,36 @@ def heavy_blur(
 def skew_rotation(
     raster: np.ndarray,
     *,
-    degrees: float = 5.5,
+    degrees: float | None = None,
+    angle_deg: float | None = None,
+    angle: float | None = None,
     fill: int | float | Sequence[int | float] = 248,
     seed: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Rotate a document by an explicit ``degrees`` skew angle, returning ``(raster, H)``."""
-    return rotate_skew(raster, angle_deg=float(degrees), fill=fill, seed=seed)
+    """Rotate a document by an explicit ``degrees`` (aliases ``angle_deg``, ``angle``) skew angle."""
+    eff_deg = float(
+        next(
+            (v for v in (degrees, angle_deg, angle) if v is not None),
+            5.5,
+        )
+    )
+    return rotate_skew(raster, angle_deg=eff_deg, fill=fill, seed=seed)
 
 
 def partial_occlusion(
     raster: np.ndarray,
     target_bbox: Sequence[float] | None = None,
     *,
-    coverage: float = 0.15,
+    coverage: float | None = None,
+    fraction: float | None = None,
+    ratio: float | None = None,
     color: Sequence[int] = (176, 172, 166),
     seed: int = 0,
 ) -> tuple[np.ndarray, list[list[float]]]:
     """Partially occlude ``coverage`` fraction of ``target_bbox`` (e.g., smudge/thumb/tape)."""
     arr = _require_raster(raster, where="partial_occlusion").copy()
-    cov = float(np.clip(coverage, 0.0, 1.0))
+    raw_cov = next((v for v in (coverage, fraction, ratio) if v is not None), 0.15)
+    cov = float(np.clip(raw_cov, 0.0, 1.0))
     if cov <= 0.0:
         return arr, []
     h, w, _ = arr.shape
@@ -1733,7 +1887,10 @@ def _stamp_alias(default_text: str, default_color: str) -> Any:
         text: str = default_text,
         color: str | Sequence[int | float] = default_color,
         opacity: float = 0.7,
-        rotation_deg: float = -25.0,
+        rotation_deg: float | None = None,
+        angle: float | None = None,
+        angle_deg: float | None = None,
+        degrees: float | None = None,
         seed: int = 0,
     ) -> np.ndarray:
         return diagonal_stamp(
@@ -1742,6 +1899,9 @@ def _stamp_alias(default_text: str, default_color: str) -> Any:
             color=color,
             opacity=opacity,
             rotation_deg=rotation_deg,
+            angle=angle,
+            angle_deg=angle_deg,
+            degrees=degrees,
             seed=seed,
         )
 
@@ -1998,20 +2158,25 @@ def apply_document_scan_perturbations(
     steps: list[tuple[str, dict[str, Any]]] = []
 
     if profile is not None:
-        if profile not in DOCUMENT_SCAN_PROFILES:
+        resolved_profile = resolve_document_scan_profile(profile)
+        if resolved_profile not in DOCUMENT_SCAN_PROFILES:
             raise ImagePerturbationError(
                 f"unknown document scan profile {profile!r}; "
                 f"expected one of {tuple(DOCUMENT_SCAN_PROFILES.keys())}"
             )
-        for op_name, op_kwargs in DOCUMENT_SCAN_PROFILES[profile]:
+        for op_name, op_kwargs in DOCUMENT_SCAN_PROFILES[resolved_profile]:
             steps.append((op_name, dict(op_kwargs)))
 
     if operators is not None:
         for item in operators:
             op_name, op_kwargs = _parse_operator_spec(item)
-            # Allow scan profile names (e.g. "office_scan") inside composable operator lists.
-            if op_name in DOCUMENT_SCAN_PROFILES and op_name not in DOCUMENT_SCAN_OPERATORS:
-                for p_op, p_kwargs in DOCUMENT_SCAN_PROFILES[op_name]:
+            resolved_op_profile = resolve_document_scan_profile(op_name)
+            # Allow scan profile names (e.g. "office_scan", "fax_degraded") inside composable operator lists.
+            if (
+                resolved_op_profile in DOCUMENT_SCAN_PROFILES
+                and op_name not in DOCUMENT_SCAN_OPERATORS
+            ):
+                for p_op, p_kwargs in DOCUMENT_SCAN_PROFILES[resolved_op_profile]:
                     steps.append((p_op, dict(p_kwargs)))
             else:
                 steps.append((op_name, op_kwargs))
@@ -2177,10 +2342,14 @@ def apply_document_scan_perturbations(
                 call_kw["corrected_text"] = call_kw.pop("new_value")
             elif "corrected" in call_kw and "corrected_text" not in call_kw:
                 call_kw["corrected_text"] = call_kw.pop("corrected")
+            elif "replacement" in call_kw and "corrected_text" not in call_kw:
+                call_kw["corrected_text"] = call_kw.pop("replacement")
             elif "text" in call_kw and "corrected_text" not in call_kw:
                 call_kw["corrected_text"] = call_kw.pop("text")
             if "original" in call_kw and "original_text" not in call_kw:
                 call_kw["original_text"] = call_kw.pop("original")
+            if "color" in call_kw and "ink_color" not in call_kw:
+                call_kw["ink_color"] = call_kw.pop("color")
             resolved_bbox, resolved_idx = _resolve_target_bbox(call_kw)
             if (
                 "original_text" not in call_kw
@@ -2208,13 +2377,24 @@ def apply_document_scan_perturbations(
             )
         else:
             call_kw = dict(merged_kwargs)
-            if op_name == "heavy_blur":
+            if op_name == "coffee_stain":
+                resolved_bbox, _resolved_idx = _resolve_target_bbox(call_kw)
+                if resolved_bbox is not None and "position" not in call_kw:
+                    cx_norm = 0.5 * (resolved_bbox[0] + resolved_bbox[2]) / float(max(w, 1))
+                    cy_norm = 0.5 * (resolved_bbox[1] + resolved_bbox[3]) / float(max(h, 1))
+                    call_kw["position"] = (
+                        float(np.clip(cx_norm, 0.0, 1.0)),
+                        float(np.clip(cy_norm, 0.0, 1.0)),
+                    )
+            elif op_name == "heavy_blur":
                 # Keep stacked low_dpi + heavy_blur human-legible rather than an unreadable smudge.
                 prior_low_res = any(
                     a.get("operator") in ("low_dpi", "resolution_drop") for a in applied
                 )
                 if "radius" in call_kw and "kernel_radius" not in call_kw:
                     call_kw["kernel_radius"] = call_kw.pop("radius")
+                elif "sigma" in call_kw and "kernel_radius" not in call_kw:
+                    call_kw["kernel_radius"] = call_kw.pop("sigma")
                 if prior_low_res:
                     cur_r = float(call_kw.get("kernel_radius", 1.45))
                     call_kw["kernel_radius"] = min(cur_r, 1.05)

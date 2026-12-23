@@ -972,6 +972,19 @@ SYNTH_ACOUSTIC_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
+SYNTH_ACOUSTIC_PROFILE_ALIASES: dict[str, str] = {
+    "office_noise": "office",
+    "street_noise": "noisy_street",
+    "pstn_8khz": "telephony_8k",
+    "babble": "call_center",
+}
+
+
+def resolve_synth_acoustic_profile(profile: str) -> str:
+    """Normalize an acoustic profile name, resolving documented aliases to canonical keys."""
+    cleaned = str(profile or "").strip().lower()
+    return SYNTH_ACOUSTIC_PROFILE_ALIASES.get(cleaned, cleaned)
+
 
 # --- Wave 1: Composable acoustic edge-case mutation operators (pure numpy) --
 
@@ -982,12 +995,15 @@ def street_horn_burst(
     *,
     snr_db: float = 8.0,
     duration_ms: float = 320.0,
+    onset_ratio: float | None = None,
     seed: int = 0,
 ) -> np.ndarray:
     """Inject a deterministic dual-tone automotive horn burst at realistic timing and ``snr_db``."""
     sample_rate = _require_positive_sr(sr, where="street_horn_burst")
     if not np.isfinite(snr_db):
         raise ValueError("street_horn_burst requires finite snr_db")
+    if onset_ratio is not None and not np.isfinite(onset_ratio):
+        raise ValueError("street_horn_burst requires finite onset_ratio")
     samples = _require_finite_pcm(pcm, where="street_horn_burst")
     if samples.size == 0:
         return np.zeros(0, dtype=np.float32)
@@ -1001,11 +1017,15 @@ def street_horn_burst(
         16,
         min(samples.size, int(round(sample_rate * max(40.0, float(duration_ms)) / 1000.0))),
     )
-    # Place burst in [15%, 75%] of clip so it realistically overlaps spoken words.
+    # Place burst at explicit onset_ratio when provided, otherwise in [15%, 75%] of clip.
     max_start = max(0, samples.size - burst_len)
-    lo_start = min(max_start, int(round(0.15 * samples.size)))
-    hi_start = min(max_start, max(lo_start, int(round(0.75 * samples.size - burst_len))))
-    start = lo_start if hi_start <= lo_start else int(rng.integers(lo_start, hi_start + 1))
+    if onset_ratio is not None:
+        clamped_onset = float(np.clip(float(onset_ratio), 0.0, 1.0))
+        start = int(round(clamped_onset * max_start))
+    else:
+        lo_start = min(max_start, int(round(0.15 * samples.size)))
+        hi_start = min(max_start, max(lo_start, int(round(0.75 * samples.size - burst_len))))
+        start = lo_start if hi_start <= lo_start else int(rng.integers(lo_start, hi_start + 1))
 
     t = np.arange(burst_len, dtype=np.float64) / float(sample_rate)
     # Classic dual-tone car horn (major third / fourth interval ~400 Hz + ~500 Hz + harmonics).
@@ -1046,13 +1066,19 @@ def clipping_distortion(
     pcm: np.ndarray,
     *,
     threshold: float = 0.85,
+    drive_db: float | None = None,
     mode: str = "hard",
     seed: int = 0,
 ) -> np.ndarray:
-    """Simulate microphone saturation clipping (``hard`` or ``soft``) deterministically."""
+    """Simulate microphone saturation clipping (``hard`` or ``soft``) deterministically.
+
+    Accepts ``threshold`` in ``(0.0, 1.0]`` and optional ``drive_db`` overdrive gain in dB.
+    """
     _ = seed
     if not np.isfinite(threshold) or float(threshold) <= 0.0 or float(threshold) > 1.0:
         raise ValueError(f"clipping_distortion requires threshold in (0.0, 1.0]; got {threshold!r}")
+    if drive_db is not None and not np.isfinite(drive_db):
+        raise ValueError(f"clipping_distortion requires finite drive_db; got {drive_db!r}")
     if mode not in ("hard", "soft"):
         raise ValueError(f"clipping_distortion mode must be 'hard' or 'soft'; got {mode!r}")
 
@@ -1068,6 +1094,9 @@ def clipping_distortion(
     # Drive waveform into saturation above ``thr`` even for quiet normalized clips so
     # clipping distortion is always audibly and measurably applied.
     drive = max(1.0, (thr * 1.45) / peak)
+    if drive_db is not None:
+        drive_gain = 10.0 ** (float(np.clip(float(drive_db), 0.0, 40.0)) / 20.0)
+        drive = max(drive, (thr * drive_gain) / peak)
     driven = samples * drive
     if mode == "soft":
         saturated = thr * np.tanh(driven / thr)
@@ -1085,22 +1114,23 @@ def packet_loss_jitter(
     pcm: np.ndarray,
     sr: int = 16000,
     *,
-    loss_rate: float = 0.05,
+    loss_rate: float | None = None,
+    rate: float | None = None,
     burst_ms: float = 120.0,
     seed: int = 0,
 ) -> np.ndarray:
     """Inject deterministic VoIP burst packet-loss dropout frames (Gilbert-Elliott model)."""
     sample_rate = _require_positive_sr(sr, where="packet_loss_jitter")
-    rate = float(loss_rate)
-    if not np.isfinite(rate) or rate < 0.0 or rate > 0.5:
-        raise ValueError(f"packet_loss_jitter requires loss_rate in [0.0, 0.5]; got {loss_rate!r}")
+    eff_rate = float(loss_rate if loss_rate is not None else (rate if rate is not None else 0.05))
+    if not np.isfinite(eff_rate) or eff_rate < 0.0 or eff_rate > 0.5:
+        raise ValueError(f"packet_loss_jitter requires loss_rate in [0.0, 0.5]; got {eff_rate!r}")
     samples = _require_finite_pcm(pcm, where="packet_loss_jitter")
-    if samples.size == 0 or rate == 0.0:
+    if samples.size == 0 or eff_rate == 0.0:
         return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
 
     out, rec = _codec.gilbert_elliott_loss(
         samples.astype(np.float32, copy=True),
-        loss_avg=rate,
+        loss_avg=eff_rate,
         burst_ms=float(burst_ms),
         sample_rate=sample_rate,
         seed=int(seed),
@@ -1125,11 +1155,13 @@ def fast_speech_rate(
     pcm: np.ndarray,
     sr: int = 16000,
     *,
-    factor: float = 1.22,
+    factor: float | None = None,
+    rate: float | None = None,
     seed: int = 0,
 ) -> np.ndarray:
     """Alias wiring :func:`speed_perturb` for fast-speaking ASR stress scenarios."""
-    return speed_perturb(pcm, sample_rate=sr, factor=float(factor), seed=seed)
+    eff_factor = float(factor if factor is not None else (rate if rate is not None else 1.22))
+    return speed_perturb(pcm, sample_rate=sr, factor=eff_factor, seed=seed)
 
 
 def whisper_low_snr(
@@ -1182,11 +1214,13 @@ def apply_synth_acoustic_chain(
 
     cur_sr = _require_positive_sr(src_sr, where="apply_synth_acoustic_chain")
     dst_sr = _require_positive_sr(target_sr, where="apply_synth_acoustic_chain")
-    if profile not in SYNTH_ACOUSTIC_PROFILES:
+    resolved_profile = resolve_synth_acoustic_profile(profile)
+    if resolved_profile not in SYNTH_ACOUSTIC_PROFILES:
         raise ValueError(
             f"unknown synthetic acoustic profile {profile!r}; "
             f"expected one of {tuple(SYNTH_ACOUSTIC_PROFILES)}"
         )
+    profile = resolved_profile
     if isinstance(background_clips, (str, bytes)):
         raise ValueError(
             "apply_synth_acoustic_chain expects background_clips as a sequence "
