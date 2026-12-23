@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fi.alk import cli as cli_module
 from fi.alk import trinity
 from fi.alk.cli import main
 from fi.alk.harness import process_runtime as process_runtime_module
@@ -519,13 +520,15 @@ def test_plain_doctor_keeps_output_and_exit_code(
             "missing_engine_modules": [],
         },
     }
+    local_runtime = {"status": "passed"}
+    monkeypatch.setattr(cli_module, "_local_runtime_checks", lambda **_: local_runtime)
     monkeypatch.setattr(trinity, "trinity_status", lambda: dict(passing_payload))
 
     exit_code = main(["doctor"])
     captured = capsys.readouterr()
 
     assert exit_code == 0
-    assert json.loads(captured.out) == passing_payload
+    assert json.loads(captured.out) == {**passing_payload, "local_runtime": local_runtime}
     assert (
         captured.err.strip()
         == "doctor: passed — missing public modules: 0, missing engine modules: 0"
@@ -545,7 +548,7 @@ def test_plain_doctor_keeps_output_and_exit_code(
     fail_captured = capsys.readouterr()
 
     assert fail_exit == 3
-    assert json.loads(fail_captured.out) == failing_payload
+    assert json.loads(fail_captured.out) == {**failing_payload, "local_runtime": local_runtime}
     assert (
         fail_captured.err.strip()
         == "doctor: failed — missing public modules: 1, missing engine modules: 2"
