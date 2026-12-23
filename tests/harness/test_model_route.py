@@ -246,8 +246,10 @@ def _self_signed_tls_contexts(
         )
     )
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     client_ctx.load_verify_locations(cafile=str(cert_path))
     return server_ctx, client_ctx
 
