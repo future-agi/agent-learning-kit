@@ -643,11 +643,12 @@ def _write_chat_contract(
     *,
     command: list[str],
     workdir: str = ".",
+    language: str = "python",
     interface: dict[str, object] | None = None,
     data_store: str = "none",
 ) -> None:
     runtime: dict[str, object] = {
-        "language": "python",
+        "language": language,
         "command": command,
         "workdir": workdir,
     }
@@ -6152,6 +6153,234 @@ def test_http_agent_that_reads_port_passes_preflight_at_several_worlds(
     assert plan.effective_instances == 4
     assert plan.degraded_reason is None
     assert plan.port_for("agent", 0) != plan.port_for("agent", 1)
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "filename", "source_body", "cmd"),
+    [
+        (
+            "",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("PORT") or os.environ.get("AGENT_PORT") or "8080")\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", "8080"))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=0.0.0.0\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=::1\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=[::]\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_HOST=127.0.1.1\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=http://localhost:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=http://[::1]:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=localhost:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=0.0.0.0:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=127.0.0.1:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "ENV AGENT_URL=[::1]:8080\n",
+            "agent/server.py",
+            'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n',
+            ["python", "-m", "agent.server"],
+        ),
+        (
+            "",
+            "server.js",
+            "const port = Number(process.env.AGENT_PORT || process.env.PORT || 8080);\n",
+            ["node", "server.js"],
+        ),
+        (
+            "",
+            "server.js",
+            'const port = Number(process.env["AGENT_PORT"] || process.env["PORT"] || 8080);\n',
+            ["node", "server.js"],
+        ),
+        (
+            "",
+            "server.ts",
+            "const port = Number(Deno.env.get('AGENT_PORT') || Deno.env.get('PORT') || 8080);\n",
+            ["deno", "run", "server.ts"],
+        ),
+    ],
+)
+def test_http_agent_wires_read_port_alias_to_world_placeholder_and_keeps_parallelism(
+    tmp_path: Path, extra_env: str, filename: str, source_body: str, cmd: list[str]
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    entry_path = source / filename
+    entry_path.parent.mkdir(parents=True, exist_ok=True)
+    if filename.endswith(".py"):
+        (source / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+        (source / "agent/__init__.py").write_text("", encoding="utf-8")
+    else:
+        (source / "package.json").write_text('{"name":"agent"}\n', encoding="utf-8")
+        (source / "package-lock.json").write_text('{"lockfileVersion": 3}', encoding="utf-8")
+    entry_path.write_text(source_body, encoding="utf-8")
+    (source / "Dockerfile").write_text(
+        f"FROM python:3.12\n{extra_env}ENV AGENT_PORT=8080\nCMD {json.dumps(cmd)}\n",
+        encoding="utf-8",
+    )
+    authoring = _authoring(tmp_path)
+    _write_chat_contract(
+        authoring,
+        command=cmd,
+        language="python" if filename.endswith(".py") else "node",
+        interface=_PLAIN_HTTP_RUNTIME["interface"],
+    )
+    output = tmp_path / "bundle"
+    bundle = author_bundle_v2(
+        source=source, job=_job(connector="auto"), authoring=authoring, output=output
+    )
+    agent = next(p for p in bundle.processes if p.name == "agent")
+    assert agent.fixed_port is None
+    assert agent.environment["PORT"] == "{{PORT_agent}}"
+    assert agent.environment["AGENT_PORT"] == "{{PORT_agent}}"
+    plan = plan_ports(load_bundle_v2(output), instances=2)
+    assert plan.effective_instances == 2
+    assert plan.degraded_reason is None
+    assert plan.port_for("agent", 0) != plan.port_for("agent", 1)
+
+
+def test_http_agent_ignores_non_port_unused_and_mismatched_env_vars_for_port_wiring(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "Dockerfile").write_text(
+        (
+            "FROM python:3.12\n"
+            "ENV MAX_RETRIES=8080\n"
+            "ENV UNUSED_PORT=8080\n"
+            "ENV OTHER_PORT=9090\n"
+            "ENV TOOLS_PORT=8080\n"
+            "ENV TOOLS_HOST=tools\n"
+            "ENV API_PORT=8080\n"
+            "ENV API_URL=http://api:8080\n"
+            "ENV SVC_PORT=8080\n"
+            "ENV SVC_URL=svc:8080\n"
+            "ENV PEER_PORT=8080\n"
+            "ENV PEER_URL=peer\n"
+            "ENV BAD1_PORT=8080\n"
+            "ENV BAD1_URL=http://[::1\n"
+            "ENV BAD2_PORT=8080\n"
+            "ENV BAD2_URL=http://[zz]:8080\n"
+            "ENV COMMENTED_PORT=8080\n"
+            'CMD ["python", "agent.py"]\n'
+        ),
+        encoding="utf-8",
+    )
+    agent = _plain_http_agent(
+        source,
+        {
+            "agent.py": (
+                "import os\n"
+                'retries = int(os.environ.get("MAX_RETRIES", "8080"))\n'
+                'other = int(os.environ.get("OTHER_PORT", "9090"))\n'
+                'tools = int(os.environ.get("TOOLS_PORT", "8080"))\n'
+                'api = int(os.environ.get("API_PORT", "8080"))\n'
+                'svc = int(os.environ.get("SVC_PORT", "8080"))\n'
+                'peer = int(os.environ.get("PEER_PORT", "8080"))\n'
+                'bad1 = int(os.environ.get("BAD1_PORT", "8080"))\n'
+                'bad2 = int(os.environ.get("BAD2_PORT", "8080"))\n'
+                '# ignored = int(os.environ.get("COMMENTED_PORT", "8080"))\n'
+                'port = int(os.environ.get("PORT", "8080"))\n'
+            )
+        },
+    )
+    assert agent.fixed_port is None
+    assert agent.environment["PORT"] == "{{PORT_agent}}"
+    assert agent.environment["MAX_RETRIES"] == "8080"
+    assert agent.environment["UNUSED_PORT"] == "8080"
+    assert agent.environment["OTHER_PORT"] == "9090"
+    assert agent.environment["TOOLS_PORT"] == "8080"
+    assert agent.environment["API_PORT"] == "8080"
+    assert agent.environment["SVC_PORT"] == "8080"
+    assert agent.environment["PEER_PORT"] == "8080"
+    assert agent.environment["BAD1_PORT"] == "8080"
+    assert agent.environment["BAD2_PORT"] == "8080"
+    assert agent.environment["COMMENTED_PORT"] == "8080"
+
+    # Unset AGENT_PORT with AGENT_PORT -> PORT fallback clears fixed_port and wires PORT.
+    unset_agent = _plain_http_agent(
+        tmp_path / "unset_alt",
+        {
+            "agent.py": 'import os\nPORT = int(os.environ.get("AGENT_PORT", os.environ.get("PORT", "8080")))\n'
+        },
+    )
+    assert unset_agent.fixed_port is None
+    assert unset_agent.environment["PORT"] == "{{PORT_agent}}"
+
+    # Hard-coded port reader keeps fixed_port even if AGENT_PORT=8080 is declared in Dockerfile.
+    hardcoded = tmp_path / "hardcoded"
+    hardcoded.mkdir()
+    (hardcoded / "Dockerfile").write_text(
+        'FROM python:3.12\nENV AGENT_PORT=8080\nCMD ["python", "agent.py"]\n',
+        encoding="utf-8",
+    )
+    fixed_agent = _plain_http_agent(hardcoded, {"agent.py": "PORT = 8080\n"})
+    assert fixed_agent.fixed_port == 8080
+    assert fixed_agent.environment["AGENT_PORT"] == "8080"
+
+    # Literal PORT-only detection preserves dev _reads_port_from_environment behavior.
+    dev_port_parity = _plain_http_agent(
+        tmp_path / "dev_port_parity",
+        {"server.js": 'const p = Number(process.env["PORT"] || 8080);\n'},
+    )
+    assert dev_port_parity.fixed_port == 8080
 
 
 @pytest.mark.parametrize("declare_mount_root", [False, True])
