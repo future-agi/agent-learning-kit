@@ -65,6 +65,7 @@ def _isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "ALK_HARNESS_MODEL",
         "ALK_HARNESS_THINKING",
         "ALK_SCAN_ENV_MODEL",
+        "CLAUDE_CODE_EFFORT_LEVEL",
         spend.JOURNAL_ALIAS,
     ):
         monkeypatch.delenv(name, raising=False)
@@ -76,6 +77,7 @@ def _isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     yield
     spend._stages.clear()
     spend.journal_to(None)
+    claude_backend._kept.clear()
 
 
 # -- fake backend for unit / gating tests ------------------------------------------------------
@@ -465,12 +467,18 @@ harness_chat:
     [
         ("gemini-3.8-flash", "low", "", "low"),
         ("vertex_ai/gemini-3.7-flash", "low", "", "low"),
+        ("gemini-3.8-flash", "low", "inherit", "low"),
+        ("gemini-3.8-flash", "low", " INHERIT ", "low"),
         ("gemini-3.8-flash", "low", "vertex_ai/gemini-3.7-flash", "low"),
         ("gemini-3.8-flash", "low", "claude-sonnet-4-6", None),
         ("gemini-3.8-flash", "low", "gemini-4-flash", None),
         ("gemini-3.8-flash", "low", "gemini-3.1-flash-lite", None),
         ("gemini-3.8-flash", "low", "gemini-3-live", None),
+        ("claude-sonnet-4-6", "low", "inherit", None),
+        ("gemini-4-flash", "low", " INHERIT ", None),
         ("gemini-3.8-flash", None, "", None),
+        ("gemini-3.8-flash", None, "inherit", None),
+        ("gemini-3.8-flash", None, " INHERIT ", None),
         ("claude-sonnet-4-6", None, "gemini-3.8-flash", None),
     ],
 )
@@ -886,15 +894,45 @@ def test_real_sdk_wire_scan_env_ai_sends_low_effort_for_gemini_3_8_flash(
         )
 
 
-def test_real_sdk_wire_non_gemini_3_reading_does_not_send_low_effort(
+def test_real_sdk_wire_non_gemini_3_reading_keeps_unchanged_default_effort(
     wire_stub: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _EffortStub.mode = "reading"
     monkeypatch.setenv("ALK_HARNESS_MODEL", "gemini-2.5-flash")
     monkeypatch.setenv("ALK_READING_MAX_DURATION_SECONDS", "90")
     source = _write_repo(tmp_path)
-    job = _write_job(tmp_path)
 
+    # Baseline unmodified stage (effort=None) on the same non-Gemini-3 model.
+    baseline_stage, _ = open_stage(
+        resolve_source("repo", name="support", root=source),
+        out=tmp_path / "baseline",
+    )
+    assert baseline_stage.spec.effort is None
+
+    async def run_baseline() -> None:
+        async with baseline_stage:
+            await baseline_stage.say("Read the agent.")
+
+    asyncio.run(asyncio.wait_for(run_baseline(), 90))
+    baseline_main = [req for who, req in _EffortStub.recorded if who == "main"]
+    baseline_reader = [req for who, req in _EffortStub.recorded if who == "reader"]
+    assert baseline_main
+    assert baseline_reader
+    baseline_configs = {
+        json.dumps(req.get("output_config"), sort_keys=True)
+        for req in baseline_main + baseline_reader
+    }
+    assert len(baseline_configs) == 1
+    expected_output_config = baseline_main[0].get("output_config")
+    assert (expected_output_config or {}).get("effort") == "high", (
+        expected_output_config
+    )
+
+    _EffortStub.recorded = []
+    _EffortStub.other = []
+    _EffortStub.served = 0
+
+    job = _write_job(tmp_path)
     reading_entry.run_reading_mode(
         agent_reading._read_agent(interrupt_wait=10.0),
         job_path=job,
@@ -908,6 +946,7 @@ def test_real_sdk_wire_non_gemini_3_reading_does_not_send_low_effort(
     assert reader_requests
     for req in main_requests + reader_requests:
         assert req.get("model") == "gemini-2.5-flash"
-        assert (req.get("output_config") or {}).get("effort") != "low", req.get(
+        assert req.get("output_config") == expected_output_config
+        assert (req.get("output_config") or {}).get("effort") == "high", req.get(
             "output_config"
         )
