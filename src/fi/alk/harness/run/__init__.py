@@ -36,6 +36,7 @@ from .grade import (
 )
 from .simulation import ungraded_tool_result
 from .targets import (
+    UnsupportedInterfaceError,
     LocalAgent,
     RepositoryChatTarget,
     Target,
@@ -272,6 +273,13 @@ async def run_suite(
                 model=model,
                 through_alk=through_alk,
                 on_exchange=on_exchange,
+            )
+        except UnsupportedInterfaceError as unsupported:
+            result = Result(
+                scenario=scenario.name,
+                tests=scenario.tests,
+                problems=[f"not supported: {unsupported}"],
+                ended="unsupported",
             )
         except Exception as failed:
             # A scenario that could not be run is recorded as unrunnable rather than as a

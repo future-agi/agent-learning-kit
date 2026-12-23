@@ -525,7 +525,11 @@ def test_plain_doctor_keeps_output_and_exit_code(
     captured = capsys.readouterr()
 
     assert exit_code == 0
-    assert json.loads(captured.out) == passing_payload
+    actual_pass = json.loads(captured.out)
+    assert "local_runtime" in actual_pass
+    assert {
+        key: value for key, value in actual_pass.items() if key != "local_runtime"
+    } == passing_payload
     assert (
         captured.err.strip()
         == "doctor: passed — missing public modules: 0, missing engine modules: 0"
@@ -545,7 +549,11 @@ def test_plain_doctor_keeps_output_and_exit_code(
     fail_captured = capsys.readouterr()
 
     assert fail_exit == 3
-    assert json.loads(fail_captured.out) == failing_payload
+    actual_fail = json.loads(fail_captured.out)
+    assert "local_runtime" in actual_fail
+    assert {
+        key: value for key, value in actual_fail.items() if key != "local_runtime"
+    } == failing_payload
     assert (
         fail_captured.err.strip()
         == "doctor: failed — missing public modules: 1, missing engine modules: 2"

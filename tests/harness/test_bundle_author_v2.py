@@ -3605,6 +3605,115 @@ def test_uv_sync_does_not_reinterpret_other_install_failures(tmp_path: Path) -> 
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_uv_sync_falls_back_when_lockfile_is_missing_in_build_copy(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    calls = tmp_path / "calls"
+    uv = binary / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$UV_CALLS"\n'
+        'case " $* " in\n'
+        '  *" --locked "*) echo "error: Unable to find lockfile at `uv.lock`, but `--locked` was provided." >&2; exit 2;;\n'
+        "  *) exit 0;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    completed = subprocess.run(
+        _uv_sync_build_command(tmp_path, "python3.12", extra_arguments=["--extra", "cloud"]),
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{binary}:{os.environ['PATH']}",
+            "UV_CALLS": str(calls),
+        },
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    attempts = calls.read_text(encoding="utf-8").splitlines()
+    assert len(attempts) == 2
+    assert "--locked" in attempts[0]
+    assert "--locked" not in attempts[1]
+    assert all("--extra cloud" in attempt for attempt in attempts)
+
+
+def test_discovered_python_component_supports_livekit_main_py_entrypoints(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.bundle_author_v2 import _discovered_python_component
+    from fi.alk.harness.input_requests import (
+        InputPolicy,
+        InputType,
+        question_id,
+        use_input_policy,
+    )
+
+    livekit_worker = (
+        "from livekit import agents\n"
+        "from livekit.agents import AgentServer, AgentSession\n"
+        "server = AgentServer()\n"
+        "if __name__ == '__main__':\n"
+        "    agents.cli.run_app(server)\n"
+    )
+
+    # Single LiveKit entrypoint named main.py (no agent.py).
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "pyproject.toml").write_text('[project]\nname = "lk"\n', encoding="utf-8")
+    (single / "main.py").write_text(livekit_worker, encoding="utf-8")
+    (single / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    assert _discovered_python_component(single, livekit=True) == (single, "main.py")
+    # Non-LiveKit discovery still requires agent.py.
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        _discovered_python_component(single, livekit=False)
+
+    # Multiple LiveKit entrypoints where one is canonical main.py (e.g. main.py + pipeline_agent.py).
+    pair = tmp_path / "pair"
+    sub = pair / "voice_agents" / "livekit_gemini_agents"
+    sub.mkdir(parents=True)
+    (sub / "pyproject.toml").write_text('[project]\nname = "lk-gemini"\n', encoding="utf-8")
+    (sub / "main.py").write_text(livekit_worker, encoding="utf-8")
+    (sub / "pipeline_agent.py").write_text(livekit_worker, encoding="utf-8")
+    assert _discovered_python_component(pair, search=sub, livekit=True) == (sub, "main.py")
+
+    # Explicit user entrypoint choice still overrides canonical main.py.
+    qid = question_id(InputType.CHOOSE_ENTRYPOINT, "entrypoint")
+    policy = InputPolicy(enabled=True, answered={qid: {"value": "pipeline_agent.py"}})
+    with use_input_policy(policy):
+        assert _discovered_python_component(pair, search=sub, livekit=True) == (
+            sub,
+            "pipeline_agent.py",
+        )
+
+    # Two non-main.py LiveKit workers remain ambiguous.
+    ambig = tmp_path / "ambig"
+    ambig.mkdir()
+    (ambig / "worker_a.py").write_text(livekit_worker, encoding="utf-8")
+    (ambig / "worker_b.py").write_text(livekit_worker, encoding="utf-8")
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        _discovered_python_component(ambig, livekit=True)
+
+    # A real CLI runner (worker.py calling cli.run_app(...)) strictly outranks a main.py helper
+    # that only constructs AgentServer or merely references cli.run_app without calling it.
+    tiered = tmp_path / "tiered"
+    tiered.mkdir()
+    (tiered / "main.py").write_text(
+        "from livekit import agents\n"
+        "from livekit.agents import AgentServer\n"
+        "server = AgentServer()\n"
+        "runner_ref = agents.cli.run_app\n",
+        encoding="utf-8",
+    )
+    (tiered / "worker.py").write_text(livekit_worker, encoding="utf-8")
+    assert _discovered_python_component(tiered, livekit=True) == (tiered, "worker.py")
+
+
 @pytest.mark.parametrize(
     ("pyproject_body", "stderr_lines", "expected_suffix"),
     [
@@ -17427,3 +17536,78 @@ def test_declared_python_with_requirements_files_and_root_go_mod_is_not_refused(
         output=tmp_path / "bundle",
     )
     assert any(process.name == "agent" for process in manifest.processes)
+def test_dockerfile_readers_follow_in_root_symlinks_and_refuse_escape_loop_or_oversized(
+    tmp_path: Path,
+):
+    from fi.alk.harness import bundle_author_v2 as author
+
+    # 1. In-repo sibling-folder symlink is followed when source_root is the repo root.
+    repo = tmp_path / "repo"
+    shared_docker = repo / "docker"
+    shared_docker.mkdir(parents=True)
+    (shared_docker / "Dockerfile.prod").write_text(
+        'FROM python:3.11\nCMD ["python", "agent.py"]\n', encoding="utf-8"
+    )
+    service_dir = repo / "agents" / "a"
+    service_dir.mkdir(parents=True)
+    (service_dir / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+    (service_dir / "Dockerfile").symlink_to("../../docker/Dockerfile.prod")
+
+    assert (
+        author._read_regular_dockerfile(service_dir / "Dockerfile", root=repo)
+        is not None
+    )
+    assert author._docker_python(service_dir, source_root=repo) == "python3.11"
+    spec = author._parse_dockerfile_spec(service_dir, source_root=repo)
+    assert spec.command is not None and spec.command[-1] == "agent.py"
+    assert (
+        author._unsupported_non_python_language(
+            service_dir, None, excluded_names=set(), source_root=repo
+        )
+        is None
+    )
+
+    # Full resolve_environment_plan with source_subfolder and sibling Dockerfile symlink.
+    (repo / "requirements.txt").write_text("fastapi==0.115.0\n", encoding="utf-8")
+    (service_dir / "requirements.txt").write_text(
+        "-r ../../requirements.txt\n", encoding="utf-8"
+    )
+    plan = resolve_environment_plan(
+        repo,
+        _job(connector="auto"),
+        contract_interface_kind="http",
+        contract_modality="chat",
+        contract_runtime={"source_subfolder": "agents/a"},
+    )
+    control = next(p for p in plan.processes if p.name == plan.control_service)
+    assert any("agent.py" in token for token in control.run_command)
+
+    # 2. Escaping symlink fails closed with dockerfile_escape.
+    outside = tmp_path / "outside.dockerfile"
+    outside.write_text('FROM python:3.11\nCMD ["python", "secret.py"]\n')
+    escape_dir = tmp_path / "escape_svc"
+    escape_dir.mkdir()
+    (escape_dir / "Dockerfile").symlink_to(outside)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        author._read_regular_dockerfile(escape_dir / "Dockerfile", root=escape_dir)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        author._parse_dockerfile_spec(escape_dir)
+    with pytest.raises(BundleAuthorError, match="dockerfile_escape"):
+        _docker_python(escape_dir)
+
+    # 3. Symlink loop fails closed cleanly with dockerfile_unread (no uncaught RuntimeError).
+    loop_dir = tmp_path / "loop_svc"
+    loop_dir.mkdir()
+    (loop_dir / "Dockerfile").symlink_to("Dockerfile.b")
+    (loop_dir / "Dockerfile.b").symlink_to("Dockerfile")
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        author._read_regular_dockerfile(loop_dir / "Dockerfile", root=loop_dir)
+
+    # 4. Oversized (> 1 MiB) Dockerfile fails closed with dockerfile_unread.
+    big_dir = tmp_path / "big_svc"
+    big_dir.mkdir()
+    (big_dir / "Dockerfile").write_text(
+        "FROM python:3.12\n" + ("# pad\n" * 200_000), encoding="utf-8"
+    )
+    with pytest.raises(BundleAuthorError, match="dockerfile_unread"):
+        author._read_regular_dockerfile(big_dir / "Dockerfile", root=big_dir)

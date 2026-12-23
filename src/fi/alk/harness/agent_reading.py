@@ -67,6 +67,7 @@ _DEFAULT_SOFT_LIMIT_SECONDS = 1800.0
 # Model calls one reading may make, its readers' included, set by the platform. The default is a
 # first number: readings so far took 13 to 24 calls, and a real repository will need more.
 CALL_LIMIT_ENV = "ALK_READING_MAX_MODEL_CALLS"
+HOSTED_CALL_LIMIT_ENV = "ALK_HOSTED_READING_MAX_MODEL_CALLS"
 DEFAULT_CALL_LIMIT = 60
 # A reader's own turns in a reading. Readers measured so far used 4 to 8 calls; one that wanders
 # is stopped and reports what it has, and the reading keeps calls to save. A build's keeps its own.
@@ -93,18 +94,20 @@ def _soft_limit() -> float:
 
 
 def _explicit_call_limit() -> int | None:
-    raw = os.environ.get(CALL_LIMIT_ENV, "").strip()
-    if not raw:
+    for env_name in (CALL_LIMIT_ENV, HOSTED_CALL_LIMIT_ENV):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            calls = int(raw)
+        except ValueError:
+            calls = 0
+        if calls > 0:
+            return calls
+        logger.warning(
+            "%s is not a positive whole number; using %d", env_name, DEFAULT_CALL_LIMIT
+        )
         return None
-    try:
-        calls = int(raw)
-    except ValueError:
-        calls = 0
-    if calls > 0:
-        return calls
-    logger.warning(
-        "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
-    )
     return None
 
 

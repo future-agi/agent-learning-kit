@@ -46,6 +46,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 if __package__:
@@ -357,7 +358,6 @@ def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = 
     Arguments the function, or its framework's schema, will not take are the caller's mistake, refused as
     `invalid_input` before the tool runs; whatever the tool's own body raises is its own outcome."""
     import inspect
-    from types import SimpleNamespace
 
     arguments = dict(args)
     # A handler naming the tool's own `invoke` (a factory-built toolkit tool) means the tool.
@@ -742,7 +742,6 @@ def _userdata_type(kind: type) -> type | None:
 def _new_userdata(kind: type | None) -> Any:
     """A fresh userdata: of no declared type a bag the tools fill; else the type built with no arguments, or by a
     zero-argument function of its module that returns one."""
-    from types import SimpleNamespace
 
     if kind is None:
         return SimpleNamespace()
@@ -1141,6 +1140,22 @@ class _MissingField:
     reads: set[str]
 
 
+class _Call:
+    """Plain Python call record inside the isolated child, compatible with guarded_calls."""
+
+    def __init__(self, **fields: Any) -> None:
+        vars(self).update(fields)
+
+    def __repr__(self) -> str:
+        items = ", ".join(f"{key}={value!r}" for key, value in vars(self).items())
+        return f"_Call({items})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _Call):
+            return vars(self) == vars(other)
+        return NotImplemented
+
+
 class _CheckFields:
     def __getattribute__(self, name: str) -> Any:
         value = super().__getattribute__(name)
@@ -1170,7 +1185,7 @@ def guarded_calls(calls: Sequence[Any], reads: set[str]) -> list[Any]:
             kind = type(call)
             if kind not in types:
                 types[kind] = type("_CheckCall", (_CheckFields, kind), {})
-            guarded: Any = object.__new__(types[kind])
+            guarded: Any = types[kind].__new__(types[kind])
             vars(guarded).update(fields)
             call = guarded
         checked.append(call)
@@ -1376,45 +1391,18 @@ class _Db:
         return self._ask("add", collection, dict(record))
 
 
-@dataclass(frozen=True)
-class _Call:
-    name: str
-    arguments: dict[str, Any]
-    result: Any = None
-    ok: bool | None = True
-    error: str = ""
-    refused: bool = False
-    at: float = 0.0
-    refusal_code: str = ""
-    worker_id: str = ""
-    worker_label: str = ""
-    task_id: str = ""
-    task_label: str = ""
-    delegated_to: str = ""
-    truncated: bool = False
-
-
-def _call(value: dict[str, Any]) -> _Call:
-    return _Call(
-        name=str(value.get("name") or ""),
-        arguments=dict(value.get("arguments") or {}),
-        result=value.get("result"),
-        ok=None if (ok := value.get("ok", True)) is None else bool(ok),
-        error=str(value.get("error") or ""),
-        refused=bool(value.get("refused", False)),
-        at=float(value.get("at") or 0.0),
-        refusal_code=str(value.get("refusal_code") or ""),
-        worker_id=str(value.get("worker_id") or ""),
-        worker_label=str(value.get("worker_label") or ""),
-        task_id=str(value.get("task_id") or ""),
-        task_label=str(value.get("task_label") or ""),
-        delegated_to=str(value.get("delegated_to") or ""),
-        truncated=bool(value.get("truncated")),
-    )
+HOSTED_METHODS = {
+    "read_file", "write_file", "request", "observe", "set_headers",
+    "browser_state", "desktop_state", "browser_screenshot", "desktop_screenshot",
+    "surface_actions", "browser_navigate", "browser_click", "browser_click_selector",
+    "browser_fill", "browser_evaluate", "browser_inject_perturbation", "desktop_action",
+}
 
 
 class _World:
     def __init__(self, authored: dict[str, Any]) -> None:
+        if "capabilities" in authored:
+            self.capabilities = tuple(authored["capabilities"])
         if authored.get("has_world_index"):
             self.world_index = int(authored["world_index"])
         if "rng" in authored:
@@ -1438,7 +1426,12 @@ class _World:
             raised = type(str(reply["error"]["type"]), (Exception,), {})
             raise raised(str(reply["error"]["message"]))
         value = decode(reply["reply"])
-        return _call(value) if method == "call" else value
+        return _Call(**value) if method == "call" else value
+
+    def __getattr__(self, method: str) -> Any:
+        if "capabilities" in vars(self) and method in HOSTED_METHODS:
+            return functools.partial(self._ask, method)
+        raise AttributeError(method)
 
     def state(self, table: str | None = None) -> Any:
         return self._ask("state") if table is None else self._ask("state", table)
@@ -1446,8 +1439,8 @@ class _World:
     def query(self, sql: str, params: Any = ()) -> Any:
         return self._ask("query", sql, params)
 
-    def events(self, actor_id: str | None = None, outcome: str | None = None) -> Any:
-        return self._ask("events", actor_id, outcome)
+    def events(self, actor_id: str | None = None, outcome: str | None = None, **kwargs: Any) -> Any:
+        return self._ask("events", actor_id, outcome, **kwargs)
 
     def put(self, collection: str, record: dict[str, Any], *, key: str = "") -> Any:
         return self._ask("put", collection, dict(record), key=key)
@@ -1520,7 +1513,7 @@ def main() -> None:
         while (request := _receive()) is not None:
             if "authored" in request:
                 authored = request["authored"]
-                calls = [_call(decode(one)) for one in authored.get("calls") or []]
+                calls = [_Call(**decode(one)) for one in authored.get("calls") or []]
                 world = _World(authored)
                 # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
                 with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
@@ -1543,6 +1536,9 @@ def main() -> None:
                 _send({"outcome": result})
                 continue
             call = request["call"]
+            if "import_paths" in call:
+                sys.path[:0] = [os.path.abspath(path) for path in call["import_paths"]]
+                sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
             db = _Db(
                 decode(call["session"]) if "session" in call else None,
                 state=decode(call["state"]) if "state" in call else None,
@@ -1626,7 +1622,8 @@ def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
         _send({"raised": _raised(exc)})
 
 
-# An agent's child is given only its socket's descriptor (`fi.alk.harness.handler_child`); a world's, world_door's source.
+# An agent's child is given its socket's descriptor (`fi.alk.harness.handler_child`); a world's receives world_door's
+# source as the first JSON line on stdin (or via argv[1] for backward compatibility).
 _AGENT_SOCKET = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].isdigit() else None
 
 
@@ -1637,9 +1634,17 @@ if __name__ == "__main__":
         # import on the oldest Pythons an agent may use.
         from types import ModuleType
 
+        if len(sys.argv) > 1:
+            _door_source = sys.argv[1]
+        else:
+            _bootstrap_line = sys.stdin.readline()
+            if not _bootstrap_line:
+                sys.exit(0)
+            _door_source = json.loads(_bootstrap_line)["world_door"]
+
         _door = ModuleType("world_door")
         sys.modules["world_door"] = _door
-        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        exec(compile(_door_source, "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
         from world_door import (  # noqa: E402
             AGENT,
             is_committed,

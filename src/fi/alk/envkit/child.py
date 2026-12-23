@@ -28,6 +28,10 @@ HARD_MAX_UNPACKED_BYTES: Final[int] = 64 * 1024 * 1024
 _CLONE_NEWPID: Final[int] = 0x20000000
 _PR_SET_PDEATHSIG: Final[int] = 1
 _PR_SET_CHILD_SUBREAPER: Final[int] = 36
+_PR_CAPBSET_DROP: Final[int] = 24
+_CAP_SETPCAP: Final[int] = 8
+_CAP_SYS_ADMIN: Final[int] = 21
+_LINUX_CAPABILITY_VERSION_3: Final[int] = 0x20080522
 _MS_NOSUID: Final[int] = 2
 _MS_NODEV: Final[int] = 4
 _MS_NOEXEC: Final[int] = 8
@@ -689,6 +693,18 @@ def _configure_process_isolation() -> dict[str, Any]:
     }
 
 
+class _CapUserHeader(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+
+class _CapUserData(ctypes.Structure):
+    _fields_ = [
+        ("effective", ctypes.c_uint32),
+        ("permitted", ctypes.c_uint32),
+        ("inheritable", ctypes.c_uint32),
+    ]
+
+
 def _load_libc() -> ctypes.CDLL:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.unshare.argtypes = [ctypes.c_int]
@@ -709,7 +725,29 @@ def _load_libc() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     libc.mount.restype = ctypes.c_int
+    libc.capset.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc.capset.restype = ctypes.c_int
     return libc
+
+
+def _drop_all_capabilities(libc: ctypes.CDLL) -> None:
+    for cap in (_CAP_SYS_ADMIN, _CAP_SETPCAP):
+        ctypes.set_errno(0)
+        if libc.prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0) != 0:
+            err_num = ctypes.get_errno()
+            raise OSError(
+                err_num,
+                f"prctl(PR_CAPBSET_DROP, {cap}) failed: {os.strerror(err_num)} (errno={err_num})",
+            )
+    header = _CapUserHeader(_LINUX_CAPABILITY_VERSION_3, 0)
+    data = (_CapUserData * 2)()
+    ctypes.set_errno(0)
+    if libc.capset(ctypes.byref(header), ctypes.byref(data)) != 0:
+        err_num = ctypes.get_errno()
+        raise OSError(
+            err_num,
+            f"capset(0) failed: {os.strerror(err_num)} (errno={err_num})",
+        )
 
 
 def _read_exact_fd(fd: int, size: int) -> bytes:
@@ -951,6 +989,10 @@ class _ChildSession:
         os.close(sync_read_fd)
         os.close(status_write_fd)
         os.close(go_read_fd)
+        try:
+            _drop_all_capabilities(libc)
+        except OSError:
+            pass
         return self._supervise_pid_namespace_init(
             child_pid=child_pid,
             sync_write_fd=sync_write_fd,
@@ -996,6 +1038,7 @@ class _ChildSession:
                     err_num,
                     f"mount('proc', '/proc', 'proc') failed: {os.strerror(err_num)} (errno={err_num})",
                 )
+            _drop_all_capabilities(libc)
 
             _write_all_fd(
                 status_write_fd,

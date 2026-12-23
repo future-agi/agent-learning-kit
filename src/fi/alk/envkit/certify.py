@@ -14,6 +14,7 @@ import os
 import random
 import re
 import shutil
+import sys
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -26,12 +27,40 @@ from typing import Any, Final
 from pydantic import ValidationError
 
 from fi.alk import __version__ as ALK_VERSION
-from fi.alk.bench.tau_world_sealing import _write_reproducible_tar_gz, safe_task_slug
+from fi.alk.bench._errors import BenchError
+from fi.alk.bench.runner_protocol import WORLD_RUNTIME_HARBOR_BUNDLE
+from fi.alk.bench.runners import _shell_exec as harbor_shell_exec
+from fi.alk.bench.runners._harbor_task import (
+    WITHHELD_DIRS as HARBOR_WITHHELD_DIRS,
+    HarborTaskError,
+    HarborTaskSpec,
+    load_harbor_suite,
+    load_harbor_suite_with_errors,
+)
+from fi.alk.bench.runners.container_shell import _SAFE_GIT_ARGS, _force_rmtree
+from fi.alk.bench.runners.harbor_bundle import (
+    GRADER_KIND_CTF_FLAG,
+    GRADER_KIND_HARBOR_REWARD_FILE,
+    IMAGE_MAP_REL_PATH,
+    HarborBundleTaskRunner,
+    HarborSuiteConfig,
+    looks_like_a_command,
+)
+from fi.alk.bench.tau_world_sealing import (
+    _attach_world_checksums,
+    _write_reproducible_tar_gz,
+    safe_task_slug,
+)
 from fi.alk.environments import designed
 from fi.alk.environments.gates import GateReport, gate_world
 from fi.alk.extensions.contracts import FinishedRun, Task, ToolCall, ToolSpec
 from fi.alk.harness.catalogue import load_catalogue
 from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.corpora import (
+    CorpusDocument,
+    CorpusRoster,
+    load_corpus_suite,
+)
 from fi.alk.harness.folder import read_folder
 from fi.alk.harness.leaks import (
     SHINGLE,
@@ -40,6 +69,7 @@ from fi.alk.harness.leaks import (
     _tokens,
     leaks as scan_scenario_leaks,
 )
+from fi.alk.harness.public_material import inspect_public_file
 from fi.alk.harness.releases import (
     ENVIRONMENT_MANIFEST,
     ENVIRONMENT_RELEASE_SCHEMA,
@@ -70,6 +100,8 @@ from fi.alk.harness.world.snapshot import restore
 from fi.alk.splits import TEST, TRAIN
 
 from .files import (
+    FileDecision,
+    FileReason,
     FileSelection,
     FileSelectionError,
     SecretFileError,
@@ -121,18 +153,22 @@ from .package import (
     verify_lock,
 )
 from .views import (
+    MAX_PREVIEW_TASKS,
     MIN_LEAK_ANSWER_LENGTH,
     EnvPreview,
     PreviewLeakError,
     PreviewValidationError,
     PublicSuiteError,
     PublicSuiteLeakError,
+    WithheldKind,
     _commit_staged_directory,
     _copy_dir_no_symlinks,
     _extract_suite_held_out_answers,
     _read_split_assignments,
+    build_preview,
     build_python_wheel_preview,
     build_release_pair_preview,
+    build_withheld_summary,
     public_suite,
     scan_directory_for_leaks,
     scan_texts_for_leaks,
@@ -152,6 +188,8 @@ __all__ = [
     "EXIT_CERTIFIED",
     "EXIT_REJECTED",
     "EXIT_UNMEASURED",
+    "HARBOR_GRADER_USER_ENV",
+    "HARBOR_WITHHELD_DIRS",
     "MAX_PACKAGE_TASKS",
     "MAX_SAMPLE_TASKS",
     "PREVIEW_FILENAME",
@@ -229,7 +267,35 @@ _ANSWER_DATA_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _SLUG_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_]+")
+_SHA256_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^sha256:[0-9a-f]{64}$", re.ASCII)
 _VALID_SPLITS: Final[tuple[str, ...]] = ("train", "validation", "test")
+
+HARBOR_GRADER_USER_ENV: Final[str] = "ALK_HARBOR_GRADER_USER"
+_DEFAULT_HOSTED_HARBOR_GRADER_USERS: Final[tuple[str, ...]] = (
+    "svc-tools-0",
+    "svc-tools",
+)
+_HARBOR_SOLUTION_SCRIPTS: Final[tuple[str, ...]] = ("solve.sh", "solution.sh")
+_HARBOR_SOLUTION_PATCHES: Final[tuple[str, ...]] = (
+    "patch.diff",
+    "solution.diff",
+    "fix.patch",
+)
+_HARBOR_SOLUTION_PY_SCRIPTS: Final[tuple[str, ...]] = ("solve.py",)
+_HARBOR_MUTATING_TOOLS: Final[frozenset[str]] = frozenset(
+    {"bash", "write_file", "submit_flag"}
+)
+_HARBOR_QUOTED_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(['"])((?:\\.|(?!\1).)+)\1"""
+)
+_HARBOR_HEREDOC_START_RE: Final[re.Pattern[str]] = re.compile(
+    r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?"
+)
+_HARBOR_SHELL_BOILERPLATE: Final[frozenset[str]] = frozenset(
+    {"set -e", "set -eu", "set -euo pipefail", "then", "else", "fi", "do", "done", "exit 0", "exit 1"}
+)
+_MAX_HARBOR_OBS_FILE_BYTES: Final[int] = 256 * 1024
+_MAX_HARBOR_OBS_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
 
 
 class CertificationStatus(str, Enum):
@@ -263,7 +329,7 @@ class RuntimeKind(str, Enum):
     SEALED_RELEASE = "sealed_release"
     CORPUS = "corpus"
     PROCESS_BUNDLE = "process_bundle"
-    HARBOR = "harbor"
+    HARBOR = WORLD_RUNTIME_HARBOR_BUNDLE
 
 
 @dataclass(frozen=True)
@@ -378,10 +444,16 @@ class _SealedReleaseDirs:
 @contextmanager
 def scoped_handler_isolation(mode: IsolationMode) -> Iterator[None]:
     """Set ``ALK_HANDLER_ISOLATION`` to ``mode.value`` for the scope and restore it on exit."""
+    from fi.alk.harness.world import handler_host
+
     previous = os.environ.get("ALK_HANDLER_ISOLATION")
     os.environ["ALK_HANDLER_ISOLATION"] = mode.value
     try:
-        yield
+        if mode is IsolationMode.PROCESS:
+            with handler_host.trusted_local_run():
+                yield
+        else:
+            yield
     finally:
         if previous is None:
             os.environ.pop("ALK_HANDLER_ISOLATION", None)
@@ -1000,6 +1072,8 @@ def _collect_base_held_out_keys(
     extra_held_out_ids: Sequence[str] = (),
     hosted: bool,
     environ: Mapping[str, str] | None,
+    base_source_path: Path | None = None,
+    scratch: Path | None = None,
 ) -> tuple[frozenset[str], str, str, int]:
     """Collect base held-out task IDs, failing closed with EXIT_UNMEASURED on load error."""
     held_out: set[str] = {
@@ -1064,6 +1138,95 @@ def _collect_base_held_out_keys(
                 f"to verify held-out tasks: {exc}",
                 EXIT_UNMEASURED,
             )
+    elif (
+        kind is PackageKind.HARBOR
+        and base_manifest is not None
+        and base_manifest.harbor is not None
+    ):
+        resolved_base_dir = base_dir.resolve()
+        candidate_harbor_root = (
+            resolved_base_dir / base_manifest.harbor.root
+        ).resolve()
+        try:
+            candidate_harbor_root.relative_to(resolved_base_dir)
+            base_harbor_root: Path | None = candidate_harbor_root
+        except ValueError:
+            base_harbor_root = None
+        if base_harbor_root is not None and base_harbor_root.is_dir():
+            splits_path = base_harbor_root / SPLITS
+            if splits_path.exists() or splits_path.is_symlink():
+                try:
+                    _split_map, historical_held_out = _read_split_assignments(
+                        base_harbor_root
+                    )
+                except (
+                    PublicSuiteError,
+                    ReleaseError,
+                    OSError,
+                    json.JSONDecodeError,
+                ) as exc:
+                    return (
+                        frozenset(),
+                        "base_splits_unmeasurable",
+                        f"Failed to read base held-out splits from {splits_path}: {exc}",
+                        EXIT_UNMEASURED,
+                    )
+                held_out.update(historical_held_out)
+            try:
+                base_specs = load_harbor_suite(
+                    base_harbor_root,
+                    benchmark_id=_slug_name(base_manifest.package_name),
+                    domain=base_manifest.domain.value,
+                    skip_invalid=True,
+                )
+            except (HarborTaskError, BenchError, OSError):
+                base_specs = []
+            for base_spec in base_specs:
+                raw_split = base_spec.metadata.get("split")
+                if isinstance(raw_split, str) and raw_split.strip() in {
+                    "validation",
+                    "test",
+                }:
+                    held_out.add(base_spec.task_id)
+    elif (
+        kind is PackageKind.CORPUS
+        and base_manifest is not None
+        and base_manifest.corpus is not None
+    ):
+        corpus_suite_dir, _base_env_dir, _err_code, _err_detail = (
+            _resolve_corpus_paths(base_dir, base_manifest.corpus.release)
+        )
+        if corpus_suite_dir is not None:
+            if scratch is not None:
+                verify_scratch = scratch / "corpus_base_verify"
+                temp_verify_dir: tempfile.TemporaryDirectory[str] | None = None
+            else:
+                temp_verify_dir = tempfile.TemporaryDirectory(
+                    prefix="alk-corpus-base-verify-"
+                )
+                verify_scratch = Path(temp_verify_dir.name)
+            try:
+                verify_base_suite, prep_code, prep_detail = (
+                    _prepare_corpus_verify_suite_dir(
+                        corpus_suite_dir,
+                        staged_work_dir=base_dir,
+                        source_package_path=base_source_path,
+                        scratch=verify_scratch,
+                    )
+                )
+                if prep_code:
+                    return frozenset(), prep_code, prep_detail, EXIT_BAD_INPUT
+                if verify_base_suite is not None:
+                    try:
+                        _base_suite, _base_doc, base_blind = load_corpus_suite(
+                            verify_base_suite, verify_hosted_license=False
+                        )
+                    except (ReleaseError, OSError):
+                        base_blind = []
+                    held_out.update(base_blind)
+            finally:
+                if temp_verify_dir is not None:
+                    temp_verify_dir.cleanup()
 
     return frozenset(held_out), "", "", EXIT_CERTIFIED
 
@@ -1167,6 +1330,8 @@ def _load_staged_base_package(
             extra_held_out_ids=extra_held_out_ids,
             hosted=hosted,
             environ=environ,
+            base_source_path=base_path,
+            scratch=scratch,
         )
         if held_code:
             return None, held_code, held_detail, held_exit
@@ -1393,24 +1558,28 @@ class _RunContext:
         judge_only_tasks: int,
         preview: EnvPreview | None,
         sealed: _SealedReleaseDirs | None,
+        releases: ReleaseDigests | None = None,
     ) -> CertificationResult:
         status, exit_code, err_code, err_detail = _summarize_checks(checks)
-        releases = (
-            ReleaseDigests(
+        if status is not CertificationStatus.CERTIFIED:
+            effective_releases = ReleaseDigests()
+        elif releases is not None:
+            effective_releases = releases
+        elif sealed is not None:
+            effective_releases = ReleaseDigests(
                 environment=sealed.environment_digest,
                 suite=sealed.suite_digest,
                 public_suite=sealed.public_suite_digest,
             )
-            if status is CertificationStatus.CERTIFIED and sealed is not None
-            else ReleaseDigests()
-        )
+        else:
+            effective_releases = ReleaseDigests()
         certificate = _build_certificate(
             manifest=self.staged.manifest,
             package_digest=self.staged.package_digest,
             status=status,
             checks=checks,
             sample=sample,
-            releases=releases,
+            releases=effective_releases,
             runtime_kind=runtime_kind,
             hosting=self.hosting,
             answer_exposure=self.staged.manifest.answer_exposure.value,
@@ -1443,7 +1612,7 @@ class _RunContext:
             certificate=certificate,
             checks=tuple(checks),
             sample=sample,
-            releases=releases,
+            releases=effective_releases,
             runtime_kind=runtime_kind,
             hosting=self.hosting,
             answer_exposure=self.staged.manifest.answer_exposure.value,
@@ -4224,6 +4393,24 @@ def _certify_bundle_v2(
             write_output=not test_mode,
         )
 
+    isolation_mode: IsolationMode | None = None
+    if bundle_certifier is None:
+        try:
+            isolation_mode = resolve_isolation_mode(hosted=hosted, environ=environ)
+        except IsolationError as exc:
+            return _error_result(
+                status=CertificationStatus.UNMEASURED,
+                exit_code=EXIT_UNMEASURED,
+                error_code="isolation_unavailable",
+                error_detail=str(exc),
+                manifest=manifest,
+                package_digest=staged.package_digest,
+                hosting=hosting,
+                output_dir=output_dir,
+                environ=environ,
+                write_output=not test_mode,
+            )
+
     hosted_secrets_path = Path("/run/futureagi/secrets.json")
     hosted_capabilities_path = Path(outbound.CAPABILITIES_PATH)
     use_local_runtime = (
@@ -4334,7 +4521,11 @@ def _certify_bundle_v2(
             authoring_runtime_validation.validate_once = _local_validate_once
 
         try:
-            delegated_exit = runner(argv)
+            if isolation_mode is not None:
+                with scoped_handler_isolation(isolation_mode):
+                    delegated_exit = runner(argv)
+            else:
+                delegated_exit = runner(argv)
         except AwaitingInput as exc:
             c1 = CheckResult(
                 CheckId.C1, CheckStatus.UNMEASURED, "awaiting_input", str(exc)
@@ -4550,25 +4741,2319 @@ def _certify_bundle_v2(
         )
 
 
+@dataclass(frozen=True)
+class _HarborTaskOutcome:
+    spec: HarborTaskSpec
+    split: str
+    verdict: str
+    nop_passed: bool | None
+    reference_runs: tuple[bool | None, ...]
+    first_observation_texts: Mapping[str, str]
+    detail: str = ""
+    unserved_reason: str = ""
+
+
+def _resolve_harbor_grader_user(
+    *,
+    hosted: bool,
+    grader_user: str | None,
+    environ: Mapping[str, str] | None,
+) -> tuple[str | None, str, str]:
+    """Resolve OS user for Harbor grading (required in hosted mode; optional locally)."""
+    source = os.environ if environ is None else environ
+    explicit = (grader_user or "").strip()
+    env_user = str(source.get(HARBOR_GRADER_USER_ENV, "") or "").strip()
+    requested = explicit or env_user
+
+    if requested:
+        try:
+            harbor_shell_exec._resolve_grader_uid_gid(requested)
+        except (KeyError, OSError, ImportError):
+            return (
+                None,
+                "grader_user_unavailable",
+                f"Harbor grader_user {requested!r} could not be resolved",
+            )
+        return requested, "", ""
+
+    if not hosted:
+        return None, "", ""
+
+    for candidate in _DEFAULT_HOSTED_HARBOR_GRADER_USERS:
+        try:
+            harbor_shell_exec._resolve_grader_uid_gid(candidate)
+            return candidate, "", ""
+        except (KeyError, OSError, ImportError):
+            continue
+
+    tried = ", ".join(_DEFAULT_HOSTED_HARBOR_GRADER_USERS)
+    return (
+        None,
+        "grader_user_unavailable",
+        f"Hosted Harbor certification requires a resolvable grader_user (tried: {tried})",
+    )
+
+
+def _find_harbor_task_dir(harbor_root: Path, task_id: str) -> Path | None:
+    for base in (harbor_root / "tasks", harbor_root):
+        candidate = base / task_id
+        if candidate.is_dir() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _harbor_notice_text(work_dir: Path, manifest: EnvPackageManifest) -> str:
+    work_resolved = work_dir.resolve()
+    notice_spec = (manifest.license.notice or "").strip()
+    if notice_spec:
+        candidate = (work_resolved / notice_spec).resolve()
+        try:
+            candidate.relative_to(work_resolved)
+        except ValueError:
+            candidate = None
+        if candidate is not None and candidate.is_file() and not candidate.is_symlink():
+            return candidate.read_text(encoding="utf-8", errors="replace").strip()
+        if not any(sep in notice_spec for sep in ("/", "\\")):
+            return notice_spec
+    default_notice = work_resolved / "NOTICE"
+    if default_notice.is_file() and not default_notice.is_symlink():
+        return default_notice.read_text(encoding="utf-8", errors="replace").strip()
+    return ""
+
+
+def _harbor_grader_kind(specs: Sequence[HarborTaskSpec]) -> str:
+    if specs and all(
+        spec.test_script is None
+        and spec.test_outputs_py is None
+        and spec.expected_flag_sha256 is not None
+        for spec in specs
+    ):
+        return GRADER_KIND_CTF_FLAG
+    return GRADER_KIND_HARBOR_REWARD_FILE
+
+
+def _build_harbor_runner(
+    harbor_root: Path,
+    specs: Sequence[HarborTaskSpec],
+    manifest: EnvPackageManifest,
+    work_dir: Path,
+    *,
+    benchmark_id: str,
+) -> HarborBundleTaskRunner:
+    image_map_path = harbor_root / IMAGE_MAP_REL_PATH
+    image_map: Path | None = (
+        image_map_path
+        if image_map_path.is_file() and not image_map_path.is_symlink()
+        else None
+    )
+    suite_config = HarborSuiteConfig(
+        benchmark_id=benchmark_id,
+        source_repo=manifest.license.source_url or "local",
+        license=manifest.license.package,
+        grader_kind=_harbor_grader_kind(specs),
+        known_failure_task_id=f"{benchmark_id}__no_known_failure",
+        env_var="",
+        domain=manifest.domain.value,
+        default_max_turns=manifest.limits.max_turns,
+        default_timeout_seconds=float(manifest.limits.call_timeout_seconds),
+        notice_text=_harbor_notice_text(work_dir, manifest),
+    )
+    return HarborBundleTaskRunner(
+        benchmark_id=benchmark_id,
+        suite_config=suite_config,
+        max_turns=manifest.limits.max_turns,
+        command_timeout_seconds=float(manifest.limits.call_timeout_seconds),
+        grader_timeout_seconds=float(manifest.limits.call_timeout_seconds),
+        image_map=image_map,
+        _harbor_specs=specs,
+    )
+
+
+def _harbor_tool_definitions(
+    openai_tools: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    definitions: list[dict[str, Any]] = []
+    names: list[str] = []
+    for raw in openai_tools:
+        fn = raw.get("function") if isinstance(raw.get("function"), Mapping) else raw
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        description = str(fn.get("description") or "").strip() or name
+        raw_params = fn.get("parameters")
+        params = (
+            dict(raw_params)
+            if isinstance(raw_params, Mapping)
+            else {"type": "object", "properties": {}}
+        )
+        definitions.append(
+            {
+                "name": name,
+                "description": description,
+                "parameters": params,
+                "mutates_state": name in _HARBOR_MUTATING_TOOLS,
+            }
+        )
+        names.append(name)
+    return definitions, tuple(names)
+
+
+def _resolve_harbor_splits(
+    harbor_root: Path,
+    specs: Sequence[HarborTaskSpec],
+    manifest: EnvPackageManifest,
+    base_held_out_keys: frozenset[str],
+) -> tuple[dict[str, str], CheckResult]:
+    expected_splits = {
+        "train": manifest.splits.train,
+        "test": manifest.splits.test,
+        "validation": manifest.splits.validation or 0,
+    }
+    nonzero_splits = [name for name, count in expected_splits.items() if count > 0]
+    single_declared_split = nonzero_splits[0] if len(nonzero_splits) == 1 else None
+
+    c7_code = ""
+    c7_detail = ""
+    splits_from_file: dict[str, str] = {}
+    splits_path = harbor_root / SPLITS
+    if splits_path.exists() or splits_path.is_symlink():
+        if splits_path.is_symlink():
+            c7_code = "splits_invalid"
+            c7_detail = f"{SPLITS} must not be a symlink"
+        else:
+            try:
+                parsed_splits = read_splits(harbor_root)
+            except ReleaseError as exc:
+                c7_code = "splits_invalid"
+                c7_detail = exc.detail
+                parsed_splits = None
+            if parsed_splits is not None:
+                splits_from_file = dict(parsed_splits[1])
+
+    if not c7_code and (len(specs) < 1 or len(specs) > MAX_PACKAGE_TASKS):
+        c7_code = "split_count_invalid"
+        c7_detail = (
+            f"Harbor suite loaded {len(specs)} task(s); expected 1..{MAX_PACKAGE_TASKS}"
+        )
+
+    split_map: dict[str, str] = {}
+    for spec in specs:
+        if spec.task_id in split_map and not c7_code:
+            c7_code = "splits_not_disjoint"
+            c7_detail = f"Duplicate Harbor task id {spec.task_id!r}"
+
+        file_split = splits_from_file.get(spec.task_id)
+        raw_meta_split = spec.metadata.get("split")
+        meta_split: str | None = None
+        if raw_meta_split is not None:
+            if not isinstance(raw_meta_split, str) or raw_meta_split.strip() not in _VALID_SPLITS:
+                if not c7_code:
+                    c7_code = "task_split_invalid"
+                    c7_detail = (
+                        f"Task {spec.task_id!r} declared invalid metadata.split {raw_meta_split!r}"
+                    )
+            else:
+                meta_split = raw_meta_split.strip()
+
+        if file_split is not None and file_split not in _VALID_SPLITS and not c7_code:
+            c7_code = "task_split_invalid"
+            c7_detail = f"Task {spec.task_id!r} has invalid split {file_split!r} in {SPLITS}"
+
+        if (
+            file_split is not None
+            and meta_split is not None
+            and file_split != meta_split
+            and not c7_code
+        ):
+            c7_code = "task_split_mismatch"
+            c7_detail = (
+                f"Task {spec.task_id!r} split mismatch: {SPLITS} says {file_split!r}, "
+                f"task.toml metadata.split says {meta_split!r}"
+            )
+
+        resolved_split = file_split or meta_split or single_declared_split
+        if resolved_split is None:
+            if not c7_code:
+                c7_code = "splits_incomplete"
+                c7_detail = (
+                    f"Task {spec.task_id!r} has no split assignment in {SPLITS} or task.toml [metadata].split"
+                )
+            resolved_split = TEST
+
+        if resolved_split == TRAIN and spec.task_id in base_held_out_keys and not c7_code:
+            c7_code = "fork_split_leak"
+            c7_detail = (
+                f"Base held-out task {spec.task_id!r} cannot move into fork train split"
+            )
+        split_map[spec.task_id] = resolved_split
+
+    if not c7_code:
+        actual_counts = {name: 0 for name in _VALID_SPLITS}
+        for assigned in split_map.values():
+            actual_counts[assigned] = actual_counts.get(assigned, 0) + 1
+        for split_name in _VALID_SPLITS:
+            if actual_counts[split_name] != expected_splits[split_name]:
+                c7_code = "splits_count_mismatch"
+                c7_detail = (
+                    f"Split {split_name!r} count mismatch: manifest declares "
+                    f"{expected_splits[split_name]}, Harbor suite has {actual_counts[split_name]}"
+                )
+                break
+
+    c7 = (
+        CheckResult(CheckId.C7, CheckStatus.FAILED, c7_code, c7_detail)
+        if c7_code
+        else CheckResult(
+            CheckId.C7,
+            CheckStatus.PASSED,
+            "",
+            f"{len(specs)} disjoint tasks matching declared splits",
+        )
+    )
+    return split_map, c7
+
+
+def _collect_harbor_workspace_observations(
+    task_id: str,
+    spec: HarborTaskSpec,
+    workspace_dir: Path | None,
+) -> dict[str, str]:
+    observations: dict[str, str] = {}
+    for rel, content in sorted(spec.starter_files.items()):
+        observations[f"task[{task_id}].starter[{rel}]"] = content
+
+    if workspace_dir is None or not workspace_dir.is_dir():
+        return observations
+
+    ws_resolved = workspace_dir.resolve()
+    total_read = 0
+    for entry in sorted(ws_resolved.rglob("*")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        rel = entry.relative_to(ws_resolved).as_posix()
+        key = f"task[{task_id}].starter[{rel}]"
+        if key in observations:
+            continue
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            continue
+        if size > _MAX_HARBOR_OBS_FILE_BYTES or total_read + size > _MAX_HARBOR_OBS_TOTAL_BYTES:
+            continue
+        try:
+            raw = entry.read_bytes()
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        total_read += len(raw)
+        observations[key] = text
+    return observations
+
+
+def _copy_solution_tree(solution_dir: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    for item in sorted(solution_dir.iterdir(), key=lambda entry: entry.name):
+        if item.is_symlink():
+            raise HarborTaskError(
+                "harbor_symlink",
+                f"symlink not allowed under solution/: {item.name}",
+            )
+        target = destination / item.name
+        if item.is_dir():
+            _copy_solution_tree(item, target)
+        elif item.is_file():
+            shutil.copyfile(item, target)
+
+
+def _run_harbor_solution(
+    task_dir: Path,
+    workspace_dir: Path,
+    *,
+    timeout_seconds: float,
+    grader_user: str | None,
+) -> tuple[bool, bool, str]:
+    """Apply a Harbor task's ``solution/`` artifact inside ``workspace_dir``.
+
+    Returns ``(ok, missing_solution, detail)``.
+    """
+    solution_dir = task_dir / "solution"
+    if solution_dir.is_symlink():
+        return False, False, f"solution/ in {task_dir.name!r} must not be a symlink"
+    if not solution_dir.is_dir():
+        return (
+            False,
+            True,
+            f"Harbor task {task_dir.name!r} has no solution/ directory",
+        )
+
+    script_name = next(
+        (
+            name
+            for name in _HARBOR_SOLUTION_SCRIPTS
+            if (solution_dir / name).is_file() and not (solution_dir / name).is_symlink()
+        ),
+        None,
+    )
+    patch_name = next(
+        (
+            name
+            for name in _HARBOR_SOLUTION_PATCHES
+            if (solution_dir / name).is_file() and not (solution_dir / name).is_symlink()
+        ),
+        None,
+    )
+    py_name = next(
+        (
+            name
+            for name in _HARBOR_SOLUTION_PY_SCRIPTS
+            if (solution_dir / name).is_file() and not (solution_dir / name).is_symlink()
+        ),
+        None,
+    )
+    if script_name is None and patch_name is None and py_name is None:
+        return (
+            False,
+            True,
+            f"Harbor task {task_dir.name!r} has no solve.sh, patch.diff, or solve.py in solution/",
+        )
+
+    sol_root = Path(tempfile.mkdtemp(prefix="alk_harbor_solution_"))
+    try:
+        os.chmod(sol_root, 0o700)
+        try:
+            _copy_solution_tree(solution_dir, sol_root)
+        except HarborTaskError as exc:
+            return False, False, exc.message
+
+        if script_name is not None:
+            os.chmod(sol_root / script_name, 0o700)
+
+        if grader_user is not None:
+            uid, gid = harbor_shell_exec._resolve_grader_uid_gid(grader_user)
+            harbor_shell_exec._chown_tree_for_grader(workspace_dir, uid, gid)
+            harbor_shell_exec._chown_tree_for_grader(sol_root, uid, gid)
+
+        sol_env = harbor_shell_exec._scrubbed_env(
+            workspace_dir,
+            {
+                "WORKSPACE_DIR": str(workspace_dir.resolve()),
+                "SOLUTION_DIR": str(sol_root.resolve()),
+            },
+        )
+
+        if script_name is not None:
+            shell_bin = shutil.which("bash") or "/bin/sh"
+            rc, _out, err, timed_out = harbor_shell_exec._run_subprocess_bounded(
+                [shell_bin, str(sol_root / script_name)],
+                cwd=workspace_dir,
+                env=sol_env,
+                timeout_seconds=timeout_seconds,
+                run_as_user=grader_user,
+            )
+            if timed_out:
+                return False, False, f"solution/{script_name} timed out after {timeout_seconds:g}s"
+            if rc != 0:
+                detail = err.strip().splitlines()[-1] if err.strip() else f"exit {rc}"
+                return False, False, f"solution/{script_name} failed ({detail})"
+            return True, False, ""
+
+        if patch_name is not None:
+            patch_bytes = (sol_root / patch_name).read_bytes()
+            if not patch_bytes.strip():
+                return True, False, ""
+            git_bin = shutil.which("git") or "git"
+            apply_cwd = workspace_dir
+            repo_subdir = workspace_dir / "repo"
+            if repo_subdir.is_dir():
+                check_rc, _, _, check_to = harbor_shell_exec._run_subprocess_bounded(
+                    [git_bin, *_SAFE_GIT_ARGS, "apply", "--check", "--whitespace=nowarn", "-"],
+                    cwd=repo_subdir,
+                    env=sol_env,
+                    timeout_seconds=min(30.0, timeout_seconds),
+                    stdin_bytes=patch_bytes,
+                    run_as_user=grader_user,
+                )
+                if not check_to and check_rc == 0:
+                    apply_cwd = repo_subdir
+            rc, _out, err, timed_out = harbor_shell_exec._run_subprocess_bounded(
+                [git_bin, *_SAFE_GIT_ARGS, "apply", "--whitespace=nowarn", "-"],
+                cwd=apply_cwd,
+                env=sol_env,
+                timeout_seconds=timeout_seconds,
+                stdin_bytes=patch_bytes,
+                run_as_user=grader_user,
+            )
+            if timed_out:
+                return False, False, f"solution/{patch_name} apply timed out"
+            if rc != 0:
+                detail = err.strip().splitlines()[-1] if err.strip() else f"exit {rc}"
+                return False, False, f"solution/{patch_name} failed to apply ({detail})"
+            return True, False, ""
+
+        assert py_name is not None
+        rc, _out, err, timed_out = harbor_shell_exec._run_subprocess_bounded(
+            [sys.executable, "-I", str(sol_root / py_name)],
+            cwd=workspace_dir,
+            env=sol_env,
+            timeout_seconds=timeout_seconds,
+            run_as_user=grader_user,
+        )
+        if timed_out:
+            return False, False, f"solution/{py_name} timed out after {timeout_seconds:g}s"
+        if rc != 0:
+            detail = err.strip().splitlines()[-1] if err.strip() else f"exit {rc}"
+            return False, False, f"solution/{py_name} failed ({detail})"
+        return True, False, ""
+    finally:
+        _force_rmtree(sol_root)
+
+
+def _run_harbor_checks_c2_c3(
+    runner: HarborBundleTaskRunner,
+    harbor_root: Path,
+    sampled_specs: Sequence[HarborTaskSpec],
+    split_map: Mapping[str, str],
+    *,
+    reference_runs: int,
+    grader_user: str | None,
+) -> tuple[list[_HarborTaskOutcome], CheckResult, CheckResult, str | None, str | None]:
+    """Run Harbor C3 (untouched/nop fails) and C2 (solution/ x N passes) via HarborBundleTaskRunner."""
+    outcomes: list[_HarborTaskOutcome] = []
+    unserved_map = runner.unserved_tasks
+
+    def _infra_error(
+        code: str, detail: str
+    ) -> tuple[list[_HarborTaskOutcome], CheckResult, CheckResult, str, str]:
+        return (
+            [],
+            CheckResult(CheckId.C2, CheckStatus.UNMEASURED, code, detail),
+            CheckResult(CheckId.C3, CheckStatus.UNMEASURED, code, detail),
+            code,
+            detail,
+        )
+
+    for spec in sampled_specs:
+        tid = spec.task_id
+        assigned_split = split_map.get(tid, TEST)
+
+        if tid in unserved_map:
+            unserved_reason = unserved_map[tid]
+            outcomes.append(
+                _HarborTaskOutcome(
+                    spec=spec,
+                    split=assigned_split,
+                    verdict="unavailable",
+                    nop_passed=None,
+                    reference_runs=tuple(None for _ in range(reference_runs)),
+                    first_observation_texts=_collect_harbor_workspace_observations(
+                        tid, spec, None
+                    ),
+                    detail=f"Task {tid!r} is unserved ({unserved_reason})",
+                    unserved_reason=unserved_reason,
+                )
+            )
+            continue
+
+        task_dir = _find_harbor_task_dir(harbor_root, tid)
+        nop_passed: bool | None = None
+        ref_results: list[bool | None] = []
+        first_obs: dict[str, str] = {}
+        task_detail = ""
+        missing_solution = False
+
+        try:
+            # C3: Run tests/ on the untouched starting workspace via HarborBundleTaskRunner.
+            runner.reset(tid)
+            first_obs = _collect_harbor_workspace_observations(
+                tid, spec, runner.workspace_dir
+            )
+            nop_verdict = runner.grade_trial(task_id=tid, grader_user=grader_user)
+            if nop_verdict.get("grading_status") == "graded":
+                nop_passed = bool(nop_verdict.get("passed"))
+            else:
+                nop_passed = None
+                task_detail = str(nop_verdict.get("reason") or "nop ungraded")
+            runner._cleanup_workspace()
+
+            # C2: Run solution/ then tests/ across reference_runs fresh workspaces.
+            for _ in range(reference_runs):
+                if task_dir is None:
+                    missing_solution = True
+                    task_detail = f"Harbor task directory missing for {tid!r}"
+                    break
+                runner.reset(tid)
+                ws = runner.workspace_dir
+                assert ws is not None
+                sol_ok, sol_missing, sol_detail = _run_harbor_solution(
+                    task_dir,
+                    ws,
+                    timeout_seconds=spec.agent_timeout_seconds,
+                    grader_user=grader_user,
+                )
+                if sol_missing:
+                    missing_solution = True
+                    task_detail = sol_detail
+                    runner._cleanup_workspace()
+                    break
+                if not sol_ok:
+                    ref_results.append(False)
+                    task_detail = sol_detail
+                    runner._cleanup_workspace()
+                    continue
+                ref_verdict = runner.grade_trial(task_id=tid, grader_user=grader_user)
+                if ref_verdict.get("grading_status") == "graded":
+                    passed_flag = bool(ref_verdict.get("passed"))
+                    ref_results.append(passed_flag)
+                    if not passed_flag and ref_verdict.get("reason"):
+                        task_detail = str(ref_verdict["reason"])
+                else:
+                    ref_results.append(None)
+                    if ref_verdict.get("reason"):
+                        task_detail = str(ref_verdict["reason"])
+                runner._cleanup_workspace()
+        except (KeyError, PermissionError) as exc:
+            runner._cleanup_workspace()
+            return _infra_error(
+                "grader_user_unavailable",
+                f"Failed to execute Harbor trial as grader_user={grader_user!r}: {exc}",
+            )
+        except (BenchError, OSError) as exc:
+            runner._cleanup_workspace()
+            return _infra_error("harbor_runner_error", str(exc))
+
+        if nop_passed is True:
+            verdict = "vacuous_nop"
+        elif missing_solution:
+            verdict = "no_reference"
+        elif nop_passed is None:
+            verdict = "unavailable"
+            task_detail = task_detail or "nop unmeasured"
+        elif not ref_results or all(value is None for value in ref_results):
+            verdict = "unavailable"
+        else:
+            decided = [value for value in ref_results if value is not None]
+            if not any(decided):
+                verdict = "reference_fails"
+            elif not all(decided):
+                verdict = "flaky"
+            elif len(decided) < reference_runs:
+                verdict = "unavailable"
+            else:
+                verdict = "ok"
+
+        outcomes.append(
+            _HarborTaskOutcome(
+                spec=spec,
+                split=assigned_split,
+                verdict=verdict,
+                nop_passed=nop_passed,
+                reference_runs=tuple(ref_results),
+                first_observation_texts=first_obs,
+                detail=task_detail,
+            )
+        )
+
+    total_checked = len(outcomes)
+    ok_count = sum(1 for item in outcomes if item.verdict == "ok")
+    vacuous = [item for item in outcomes if item.verdict == "vacuous_nop"]
+    no_ref = [item for item in outcomes if item.verdict == "no_reference"]
+    ref_failed = [item for item in outcomes if item.verdict == "reference_fails"]
+    flaky = [item for item in outcomes if item.verdict == "flaky"]
+    unavailable = [item for item in outcomes if item.verdict == "unavailable"]
+    unserved_items = [item for item in unavailable if item.unserved_reason]
+
+    if vacuous:
+        sample_ids = ", ".join(item.spec.task_id for item in vacuous[:5])
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.FAILED,
+            "vacuous_nop",
+            f"Untouched/nop run passed on {len(vacuous)} task(s): {sample_ids}",
+        )
+    elif unserved_items:
+        first_unserved = unserved_items[0]
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.UNMEASURED,
+            first_unserved.unserved_reason,
+            first_unserved.detail,
+        )
+    elif any(item.nop_passed is None for item in outcomes):
+        unmeasured_ids = ", ".join(
+            item.spec.task_id for item in outcomes if item.nop_passed is None
+        )
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.UNMEASURED,
+            "nop_unmeasured",
+            f"Untouched/nop could not be measured on: {unmeasured_ids}",
+        )
+    else:
+        c3 = CheckResult(
+            CheckId.C3,
+            CheckStatus.PASSED,
+            "",
+            f"{total_checked} of {total_checked} tasks failed nop as expected",
+        )
+
+    if no_ref:
+        first_missing = no_ref[0]
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.FAILED,
+            "no_reference",
+            first_missing.detail
+            or f"Missing solution/ reference on {first_missing.spec.task_id!r}",
+        )
+    elif ref_failed:
+        first_fail = ref_failed[0]
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.FAILED,
+            "reference_fails",
+            f"Reference failed on {len(ref_failed)} task(s) "
+            f"(e.g. {first_fail.spec.task_id}: {first_fail.detail})",
+        )
+    elif flaky:
+        sample_ids = ", ".join(item.spec.task_id for item in flaky[:5])
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.FAILED,
+            "flaky",
+            f"Reference verdict was flaky across {reference_runs} runs on: {sample_ids}",
+        )
+    elif unserved_items:
+        first_unserved = unserved_items[0]
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.UNMEASURED,
+            first_unserved.unserved_reason,
+            first_unserved.detail,
+        )
+    elif unavailable or ok_count < 1:
+        reason = (
+            f"{len(unavailable)} of {total_checked} tasks were unmeasured"
+            if unavailable
+            else "No settled tasks reached ok"
+        )
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.UNMEASURED,
+            "unavailable" if unavailable else "no_settled_tasks",
+            reason,
+        )
+    else:
+        c2 = CheckResult(
+            CheckId.C2,
+            CheckStatus.PASSED,
+            "",
+            f"{ok_count} of {total_checked} tasks, {reference_runs} run(s) each",
+        )
+
+    return outcomes, c2, c3, None, None
+
+
+def _harbor_path_task_and_withheld(
+    rel_path: str,
+    *,
+    harbor_root_rel: str,
+) -> tuple[str | None, bool]:
+    """Return ``(owning_task_id, is_in_harbor_withheld_dir)`` using ``HARBOR_WITHHELD_DIRS``."""
+    parts = PurePosixPath(rel_path).parts
+    if not parts:
+        return None, False
+
+    if len(parts) > 1 and parts[0].lower() in HARBOR_WITHHELD_DIRS:
+        return None, True
+
+    root_parts = (
+        ()
+        if harbor_root_rel in ("", ".")
+        else PurePosixPath(harbor_root_rel.strip("/")).parts
+    )
+    if root_parts and parts[: len(root_parts)] != root_parts:
+        return None, False
+
+    sub_parts = parts[len(root_parts) :]
+    if not sub_parts:
+        return None, False
+    if sub_parts[0] == "tasks" and len(sub_parts) >= 2:
+        sub_parts = sub_parts[1:]
+
+    if len(sub_parts) < 2:
+        return None, False
+
+    task_id = sub_parts[0]
+    if len(sub_parts) >= 3 and sub_parts[1].lower() in HARBOR_WITHHELD_DIRS:
+        return task_id, True
+    if (
+        len(sub_parts) >= 4
+        and sub_parts[1].lower() == "environment"
+        and sub_parts[2].lower() in HARBOR_WITHHELD_DIRS
+    ):
+        return task_id, True
+    return task_id, False
+
+
+def _is_leakable_harbor_literal(candidate: str) -> bool:
+    cleaned = candidate.strip()
+    if not cleaned:
+        return False
+    if "/logs/verifier" in cleaned:
+        return False
+    if cleaned.lower() in _HARBOR_SHELL_BOILERPLATE:
+        return False
+    if looks_like_a_command(cleaned):
+        return False
+    return any(ch.isdigit() for ch in cleaned) or len(_tokens(cleaned)) >= 3
+
+
+def _extract_python_withheld_literals(source: str) -> list[str]:
+    extracted = [
+        literal for literal in _check_literals(source) if _is_leakable_harbor_literal(literal)
+    ]
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                if isinstance(node.value.value, str) and _is_leakable_harbor_literal(
+                    node.value.value
+                ):
+                    extracted.append(node.value.value)
+    return extracted
+
+
+def _extract_literals_from_harbor_file(rel_path: str, raw_text: str) -> list[str]:
+    lowered = rel_path.lower()
+    extracted: list[str] = []
+
+    if lowered.endswith(".py"):
+        return _extract_python_withheld_literals(raw_text)
+
+    if lowered.endswith(".json"):
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            return [
+                value for value in _iter_strings(parsed) if _is_leakable_harbor_literal(value)
+            ]
+
+    if lowered.endswith((".diff", ".patch")):
+        for line in raw_text.splitlines():
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            added = line[1:].strip()
+            for match in _HARBOR_QUOTED_LITERAL_RE.finditer(added):
+                quoted = match.group(2).strip()
+                if _is_leakable_harbor_literal(quoted):
+                    extracted.append(quoted)
+        return extracted
+
+    if lowered.endswith(".sh"):
+        lines = raw_text.splitlines()
+        index = 0
+        while index < len(lines):
+            stripped = lines[index].strip()
+            index += 1
+            if not stripped or stripped.startswith("#!"):
+                continue
+            if stripped.startswith("#"):
+                comment_body = stripped.lstrip("#").strip()
+                if _is_leakable_harbor_literal(comment_body):
+                    extracted.append(comment_body)
+                continue
+
+            heredoc_match = _HARBOR_HEREDOC_START_RE.search(stripped)
+            if heredoc_match is not None:
+                delimiter = heredoc_match.group(1)
+                is_python_heredoc = "python" in stripped.lower()
+                body_lines: list[str] = []
+                while index < len(lines):
+                    body_line = lines[index]
+                    index += 1
+                    if body_line.strip() == delimiter:
+                        break
+                    body_lines.append(body_line)
+                body_text = "\n".join(body_lines)
+                if is_python_heredoc:
+                    extracted.extend(_extract_python_withheld_literals(body_text))
+                else:
+                    for item in body_lines:
+                        cleaned = item.strip()
+                        if _is_leakable_harbor_literal(cleaned):
+                            extracted.append(cleaned)
+                continue
+
+            for match in _HARBOR_QUOTED_LITERAL_RE.finditer(stripped):
+                quoted = match.group(2).strip()
+                if not quoted:
+                    continue
+                if "python" in stripped.lower() and "-c" in stripped:
+                    try:
+                        ast.parse(quoted)
+                    except SyntaxError:
+                        pass
+                    else:
+                        extracted.extend(_extract_python_withheld_literals(quoted))
+                        continue
+                if _is_leakable_harbor_literal(quoted):
+                    extracted.append(quoted)
+        return extracted
+
+    for line in raw_text.splitlines():
+        cleaned = line.strip()
+        if cleaned and _is_leakable_harbor_literal(cleaned):
+            extracted.append(cleaned)
+    return extracted
+
+
+def _shingle_text_for_harbor_file(rel_path: str, raw_text: str) -> str:
+    if rel_path.lower().endswith((".diff", ".patch")):
+        return "\n".join(
+            line[1:]
+            for line in raw_text.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+    return raw_text
+
+
+def _harbor_withheld_decisions(
+    staged: _StagedPackage,
+    *,
+    harbor_root_rel: str,
+) -> tuple[list[tuple[FileDecision, str | None]], set[str]]:
+    """Collect all Harbor withheld files using imported ``HARBOR_WITHHELD_DIRS`` and manifest rules."""
+    withheld_entries: list[tuple[FileDecision, str | None]] = []
+    manifest_withheld_paths: set[str] = set()
+    for decision in staged.selection.suite_files:
+        owning_task_id, in_harbor_withheld = _harbor_path_task_and_withheld(
+            decision.path, harbor_root_rel=harbor_root_rel
+        )
+        is_manifest_or_always = decision.reason in (
+            FileReason.ALWAYS_WITHHELD,
+            FileReason.MANIFEST_WITHHELD,
+        )
+        if decision.reason is FileReason.MANIFEST_WITHHELD:
+            manifest_withheld_paths.add(decision.path)
+        if in_harbor_withheld or is_manifest_or_always:
+            withheld_entries.append((decision, owning_task_id))
+    return withheld_entries, manifest_withheld_paths
+
+
+def _run_harbor_c5(
+    staged: _StagedPackage,
+    *,
+    harbor_root_rel: str,
+    specs: Sequence[HarborTaskSpec],
+    split_map: Mapping[str, str],
+    outcomes: Sequence[_HarborTaskOutcome],
+    tool_definitions: Sequence[Mapping[str, Any]],
+) -> tuple[CheckResult, int, list[str]]:
+    """Check C5 for Harbor: no withheld text in prompts, tool schemas, or initial observations."""
+    short_answers_seen: set[str] = set()
+    outcome_by_id = {item.spec.task_id: item for item in outcomes}
+
+    def _collect_long(values: Iterable[str]) -> list[str]:
+        long_values: list[str] = []
+        for raw in values:
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            if len(cleaned) < MIN_LEAK_ANSWER_LENGTH:
+                short_answers_seen.add(cleaned)
+            else:
+                long_values.append(cleaned)
+        return list(dict.fromkeys(long_values))
+
+    withheld_entries, _ = _harbor_withheld_decisions(
+        staged, harbor_root_rel=harbor_root_rel
+    )
+    shingle_sources: list[tuple[str, list[str]]] = []
+    per_task_literals: dict[str, list[str]] = {}
+    global_literals: list[str] = []
+    held_out_raw_literals: list[str] = []
+
+    for decision, owning_task_id in withheld_entries:
+        raw_text = decision.source_path.read_text(encoding="utf-8", errors="ignore")
+        if not raw_text.strip():
+            continue
+        tokens = _tokens(_shingle_text_for_harbor_file(decision.path, raw_text))
+        if len(tokens) >= SHINGLE:
+            shingle_sources.append((f"withheld:{decision.path}", tokens))
+        literals = _extract_literals_from_harbor_file(decision.path, raw_text)
+        if owning_task_id is None:
+            global_literals.extend(literals)
+            held_out_raw_literals.extend(literals)
+        else:
+            per_task_literals.setdefault(owning_task_id, []).extend(literals)
+            if split_map.get(owning_task_id) != TRAIN:
+                held_out_raw_literals.extend(literals)
+
+    held_out_keys = [
+        spec.task_id for spec in specs if split_map.get(spec.task_id) != TRAIN
+    ]
+    held_out_long = _collect_long(held_out_raw_literals)
+    all_withheld_long = _collect_long(
+        [
+            *global_literals,
+            *(val for values in per_task_literals.values() for val in values),
+        ]
+    )
+
+    # 1. Tool specifications against held-out keys and all withheld literals.
+    tool_texts: dict[str, str] = {}
+    for tool_def in tool_definitions:
+        tool_name = str(tool_def["name"])
+        tool_texts[f"tool:{tool_name}.description"] = str(tool_def["description"])
+        tool_texts[f"tool:{tool_name}.parameters"] = json.dumps(
+            tool_def["parameters"], sort_keys=True, ensure_ascii=False
+        )
+    tool_scan = scan_texts_for_leaks(
+        tool_texts,
+        held_out_keys=held_out_keys,
+        held_out_answers=all_withheld_long,
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+    if tool_scan.hits:
+        locs = ", ".join(sorted({hit.location for hit in tool_scan.hits}))
+        return (
+            CheckResult(
+                CheckId.C5,
+                CheckStatus.FAILED,
+                "withheld_leak",
+                f"Withheld answer leaked in tool specification: {locs}",
+                not_checked=len(short_answers_seen),
+            ),
+            len(short_answers_seen),
+            held_out_long,
+        )
+
+    # 2. Cross-split check: held-out task keys and withheld answers must not appear in train surfaces.
+    train_texts: dict[str, str] = {}
+    for spec in specs:
+        if split_map.get(spec.task_id) != TRAIN:
+            continue
+        train_texts[f"train[{spec.task_id}].instruction"] = spec.instruction
+        outcome = outcome_by_id.get(spec.task_id)
+        obs = (
+            outcome.first_observation_texts
+            if outcome is not None
+            else _collect_harbor_workspace_observations(spec.task_id, spec, None)
+        )
+        train_texts.update(obs)
+    if train_texts and (held_out_keys or held_out_long):
+        cross_scan = scan_texts_for_leaks(
+            train_texts,
+            held_out_keys=held_out_keys,
+            held_out_answers=held_out_long,
+            min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+        )
+        if cross_scan.hits:
+            locs = ", ".join(sorted({hit.location for hit in cross_scan.hits}))
+            return (
+                CheckResult(
+                    CheckId.C5,
+                    CheckStatus.FAILED,
+                    "withheld_leak",
+                    f"Held-out task key or answer leaked into train surface: {locs}",
+                    not_checked=len(short_answers_seen),
+                ),
+                len(short_answers_seen),
+                held_out_long,
+            )
+
+    # 3. Per-task prompt & initial workspace observations against own withheld literals & 8-word shingles.
+    all_visible_texts: dict[str, str] = dict(tool_texts)
+    for spec in specs:
+        starter_paths = set(spec.starter_files.keys())
+        task_visible: dict[str, str] = {
+            f"task[{spec.task_id}].instruction": spec.instruction
+        }
+        outcome = outcome_by_id.get(spec.task_id)
+        obs = (
+            outcome.first_observation_texts
+            if outcome is not None
+            else _collect_harbor_workspace_observations(spec.task_id, spec, None)
+        )
+        task_visible.update(obs)
+        all_visible_texts.update(task_visible)
+
+        task_needles = [
+            candidate
+            for candidate in _collect_long(
+                [*global_literals, *per_task_literals.get(spec.task_id, ())]
+            )
+            if candidate not in starter_paths
+        ]
+        if task_needles:
+            task_scan = scan_texts_for_leaks(
+                task_visible,
+                held_out_answers=task_needles,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            if task_scan.hits:
+                locs = ", ".join(sorted({hit.location for hit in task_scan.hits}))
+                return (
+                    CheckResult(
+                        CheckId.C5,
+                        CheckStatus.FAILED,
+                        "withheld_leak",
+                        f"Withheld solution/verifier text leaked into visible surface: {locs}",
+                        not_checked=len(short_answers_seen),
+                    ),
+                    len(short_answers_seen),
+                    held_out_long,
+                )
+
+    shingle_hit = _find_shingle_overlap(all_visible_texts, shingle_sources)
+    if shingle_hit is not None:
+        return (
+            CheckResult(
+                CheckId.C5,
+                CheckStatus.FAILED,
+                "withheld_leak",
+                shingle_hit,
+                not_checked=len(short_answers_seen),
+            ),
+            len(short_answers_seen),
+            held_out_long,
+        )
+
+    return (
+        CheckResult(
+            CheckId.C5,
+            CheckStatus.PASSED,
+            "",
+            (
+                f"No withheld text leaks found "
+                f"({len(short_answers_seen)} short answer(s) under {MIN_LEAK_ANSWER_LENGTH} chars not checked)"
+                if short_answers_seen
+                else "No withheld text leaks found"
+            ),
+            not_checked=len(short_answers_seen),
+        ),
+        len(short_answers_seen),
+        held_out_long,
+    )
+
+
+def _seal_harbor_releases(
+    staged: _StagedPackage,
+    *,
+    runner: HarborBundleTaskRunner,
+    specs: Sequence[HarborTaskSpec],
+    split_map: Mapping[str, str],
+    outcomes: Sequence[_HarborTaskOutcome],
+    tool_definitions: Sequence[Mapping[str, Any]],
+    license_decision: LicenseDecision,
+    sample: SampleSummary,
+    reference_runs: int,
+    target_root: Path,
+) -> _SealedReleaseDirs:
+    """Seal deterministic Harbor environment, full suite, and train-only public suite releases."""
+    manifest = staged.manifest
+    env_slug = _slug_name(manifest.package_name)
+    ordered_specs = sorted(specs, key=lambda spec: (split_map.get(spec.task_id, TEST), spec.task_id))
+    ordered_ids = [spec.task_id for spec in ordered_specs]
+    held_out_id_set = {tid for tid in ordered_ids if split_map.get(tid) != TRAIN}
+    train_specs = [spec for spec in ordered_specs if split_map.get(spec.task_id) == TRAIN]
+
+    raw_env_files, raw_suite_files = runner.build_sealed_world_files(
+        selected_task_ids=ordered_ids,
+    )
+
+    env_dir = target_root / "environment"
+    suite_dir = target_root / "suite"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    suite_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Environment release: world/*, tools.json, optional NOTICE & image_map (zero held-out keys/scenarios).
+    env_world_files: dict[str, bytes] = {}
+    scenario_files: dict[str, bytes] = {}
+    for rel_path, content in sorted(raw_env_files.items()):
+        if rel_path.startswith(f"{SCENARIOS}/"):
+            scenario_files[rel_path] = content
+        else:
+            env_world_files[rel_path] = content
+
+    if "world/world_config.json" in env_world_files:
+        world_cfg = json.loads(env_world_files["world/world_config.json"].decode("utf-8"))
+        if isinstance(world_cfg.get("harbor_tasks"), Mapping):
+            world_cfg["harbor_tasks"] = {
+                tid: meta
+                for tid, meta in world_cfg["harbor_tasks"].items()
+                if tid not in held_out_id_set
+            }
+        if isinstance(world_cfg.get("unserved_tasks"), Mapping):
+            world_cfg["unserved_tasks"] = {
+                tid: reason
+                for tid, reason in world_cfg["unserved_tasks"].items()
+                if tid not in held_out_id_set
+            }
+        env_world_files["world/world_config.json"] = (
+            json.dumps(world_cfg, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        env_world_files.pop("world/manifest_checksums.json", None)
+        _attach_world_checksums(env_world_files)
+
+    for rel_path, content in sorted(env_world_files.items()):
+        dest = env_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+
+    (env_dir / TOOLS).write_text(
+        json.dumps(list(tool_definitions), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    env_manifest_raw: dict[str, Any] = {
+        "schema_version": ENVIRONMENT_RELEASE_SCHEMA,
+        "name": env_slug,
+        "source": ENV_PACKAGE_SOURCE,
+        "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
+        "files": [
+            record.model_dump() for record in list_files(env_dir, ENVIRONMENT_MANIFEST)
+        ],
+        "provenance": {
+            "generator": "fi.alk.envkit.certify",
+            "generator_version": "1",
+            "derived_from": manifest.base.digest if manifest.base is not None else None,
+        },
+        "metadata": {
+            "source": ENV_PACKAGE_SOURCE,
+            "runtime_kind": RuntimeKind.HARBOR.value,
+            "package_name": manifest.name,
+            "package_version": manifest.version,
+            "package_digest": staged.package_digest,
+            "domain": manifest.domain.value,
+            "modalities": [item.value for item in manifest.modalities],
+            "hosting": license_decision.hosting.value,
+            "answer_exposure": manifest.answer_exposure.value,
+        },
+    }
+    env_digest = _benchmark_release_digest(env_manifest_raw)
+    env_manifest_raw["digest"] = env_digest
+    (env_dir / ENVIRONMENT_MANIFEST).write_text(
+        json.dumps(env_manifest_raw, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    env_archive = target_root / ENVIRONMENT_RELEASE_ARCHIVE
+    env_archive_sha = _archive_directory(env_dir, env_archive)
+
+    # 2. Full suite release: all task scenarios, world_inits, held-out verifier files, splits, proofs.
+    for rel_path, content in sorted(raw_suite_files.items()):
+        dest = suite_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+
+    suite_scenarios: list[dict[str, str]] = []
+    suite_splits_map: dict[str, str] = {}
+    split_counts: dict[str, int] = {}
+    updated_scenario_payloads: dict[str, tuple[bytes, bytes | None]] = {}
+
+    for spec in ordered_specs:
+        tid = spec.task_id
+        slug = safe_task_slug(tid)
+        assigned_split = split_map.get(tid, TEST)
+        sc_rel = f"{SCENARIOS}/{slug}/scenario.json"
+        init_rel = f"{SCENARIOS}/{slug}/world_init.json"
+
+        raw_sc = json.loads(scenario_files[sc_rel].decode("utf-8"))
+        raw_sc["split"] = assigned_split
+        sc_bytes = (
+            json.dumps(raw_sc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        init_bytes = scenario_files.get(init_rel)
+        updated_scenario_payloads[tid] = (sc_bytes, init_bytes)
+
+        sc_dest = suite_dir / sc_rel
+        sc_dest.parent.mkdir(parents=True, exist_ok=True)
+        sc_dest.write_bytes(sc_bytes)
+        if init_bytes is not None:
+            (suite_dir / init_rel).write_bytes(init_bytes)
+
+        suite_scenarios.append(
+            {"key": tid, "path": f"{SCENARIOS}/{slug}", "origin": "base"}
+        )
+        suite_splits_map[tid] = TRAIN if assigned_split == TRAIN else TEST
+        split_counts[assigned_split] = split_counts.get(assigned_split, 0) + 1
+
+    suite_sc_index = {
+        spec.task_id: f"{SCENARIOS}/{safe_task_slug(spec.task_id)}/scenario.json"
+        for spec in ordered_specs
+    }
+    (suite_dir / SCENARIOS / "index.json").write_text(
+        json.dumps(suite_sc_index, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (suite_dir / SPLITS).write_bytes(dump_splits(suite_splits_map))
+
+    outcome_by_id = {item.spec.task_id: item for item in outcomes}
+    full_proof_scenarios = {
+        item.spec.task_id: {
+            "nop_passed": item.nop_passed,
+            "reference_runs": list(item.reference_runs),
+            "verdict": item.verdict,
+        }
+        for item in sorted(outcomes, key=lambda entry: entry.spec.task_id)
+    }
+    full_proofs = {
+        "environment": env_digest,
+        "source": ENV_PACKAGE_SOURCE,
+        "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
+        "parity_proof": {
+            "engine": ENV_PACKAGE_PROOF_ENGINE,
+            "parity_matched": True,
+            "known_failure_matched": True,
+            "checked_tasks": sample.checked,
+            "total_tasks": sample.total,
+            "reference_runs": reference_runs,
+        },
+        "scenarios": full_proof_scenarios,
+    }
+    (suite_dir / PROOFS).write_text(
+        json.dumps(full_proofs, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    suite_manifest_raw: dict[str, Any] = {
+        "schema_version": SUITE_RELEASE_SCHEMA,
+        "name": _slug_name(manifest.package_name, suffix="_suite"),
+        "source": ENV_PACKAGE_SOURCE,
+        "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
+        "environment": {"digest": env_digest},
+        "parent": None,
+        "scenarios": suite_scenarios,
+        "files": [
+            record.model_dump() for record in list_files(suite_dir, SUITE_MANIFEST)
+        ],
+        "provenance": {
+            "generator": "fi.alk.envkit.certify",
+            "generator_version": "1",
+            "derived_from": manifest.base.digest if manifest.base is not None else None,
+        },
+        "metadata": {
+            "source": ENV_PACKAGE_SOURCE,
+            "runtime_kind": RuntimeKind.HARBOR.value,
+            "package_name": manifest.name,
+            "package_version": manifest.version,
+            "package_digest": staged.package_digest,
+            "data_source": "full",
+            "task_count": len(ordered_specs),
+            "split_counts": split_counts,
+            "sample": sample.to_dict(),
+        },
+    }
+    suite_digest = _benchmark_release_digest(suite_manifest_raw)
+    suite_manifest_raw["digest"] = suite_digest
+    (suite_dir / SUITE_MANIFEST).write_text(
+        json.dumps(suite_manifest_raw, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    suite_archive = target_root / SUITE_RELEASE_ARCHIVE
+    suite_archive_sha = _archive_directory(suite_dir, suite_archive)
+
+    # 3. Public suite release (train tasks only, derived_from=full_suite_digest, zero verifier/withheld dirs).
+    public_suite_dir: Path | None = None
+    public_suite_digest: str | None = None
+    public_suite_archive: Path | None = None
+    public_suite_archive_sha: str | None = None
+
+    if train_specs:
+        public_suite_dir = target_root / "public_suite"
+        public_suite_dir.mkdir(parents=True, exist_ok=True)
+        pub_scenarios: list[dict[str, str]] = []
+        pub_splits_map: dict[str, str] = {}
+        pub_sc_index: dict[str, str] = {}
+
+        for spec in train_specs:
+            tid = spec.task_id
+            slug = safe_task_slug(tid)
+            sc_rel = f"{SCENARIOS}/{slug}/scenario.json"
+            init_rel = f"{SCENARIOS}/{slug}/world_init.json"
+            sc_bytes, init_bytes = updated_scenario_payloads[tid]
+
+            sc_dest = public_suite_dir / sc_rel
+            sc_dest.parent.mkdir(parents=True, exist_ok=True)
+            sc_dest.write_bytes(sc_bytes)
+            if init_bytes is not None:
+                (public_suite_dir / init_rel).write_bytes(init_bytes)
+
+            pub_sc_index[tid] = sc_rel
+            pub_scenarios.append(
+                {"key": tid, "path": f"{SCENARIOS}/{slug}", "origin": "base"}
+            )
+            pub_splits_map[tid] = TRAIN
+
+        (public_suite_dir / SCENARIOS / "index.json").write_text(
+            json.dumps(pub_sc_index, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        (public_suite_dir / SPLITS).write_bytes(dump_splits(pub_splits_map))
+        if "NOTICE" in env_world_files:
+            (public_suite_dir / "NOTICE").write_bytes(env_world_files["NOTICE"])
+
+        pub_proof_scenarios = {
+            spec.task_id: {
+                "nop_passed": outcome_by_id[spec.task_id].nop_passed,
+                "reference_runs": list(outcome_by_id[spec.task_id].reference_runs),
+                "verdict": outcome_by_id[spec.task_id].verdict,
+            }
+            for spec in train_specs
+            if spec.task_id in outcome_by_id
+        }
+        pub_proofs = {
+            "environment": env_digest,
+            "source": ENV_PACKAGE_SOURCE,
+            "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
+            "parity_proof": {
+                "engine": ENV_PACKAGE_PROOF_ENGINE,
+                "parity_matched": True,
+                "known_failure_matched": True,
+                "checked_tasks": len(pub_proof_scenarios),
+                "total_tasks": len(train_specs),
+                "reference_runs": reference_runs,
+            },
+            "scenarios": pub_proof_scenarios,
+        }
+        (public_suite_dir / PROOFS).write_text(
+            json.dumps(pub_proofs, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        pub_manifest_raw: dict[str, Any] = {
+            "schema_version": SUITE_RELEASE_SCHEMA,
+            "name": _slug_name(manifest.package_name, suffix="_suite_public"),
+            "source": ENV_PACKAGE_SOURCE,
+            "world_runtime": WORLD_RUNTIME_HARBOR_BUNDLE,
+            "environment": {"digest": env_digest},
+            "parent": None,
+            "scenarios": pub_scenarios,
+            "files": [
+                record.model_dump()
+                for record in list_files(public_suite_dir, SUITE_MANIFEST)
+            ],
+            "provenance": {
+                "generator": "fi.alk.envkit.certify",
+                "generator_version": "1",
+                "derived_from": suite_digest,
+            },
+            "metadata": {
+                "source": ENV_PACKAGE_SOURCE,
+                "runtime_kind": RuntimeKind.HARBOR.value,
+                "package_name": manifest.name,
+                "package_version": manifest.version,
+                "package_digest": staged.package_digest,
+                "data_source": "full",
+                "task_count": len(train_specs),
+                "split_counts": {TRAIN: len(train_specs)},
+            },
+        }
+        public_suite_digest = _benchmark_release_digest(pub_manifest_raw)
+        pub_manifest_raw["digest"] = public_suite_digest
+        (public_suite_dir / SUITE_MANIFEST).write_text(
+            json.dumps(pub_manifest_raw, indent=2, sort_keys=True, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        public_suite_archive = target_root / PUBLIC_SUITE_RELEASE_ARCHIVE
+        public_suite_archive_sha = _archive_directory(
+            public_suite_dir, public_suite_archive
+        )
+
+    return _SealedReleaseDirs(
+        environment_dir=env_dir,
+        environment_digest=env_digest,
+        environment_archive=env_archive,
+        environment_archive_sha256=env_archive_sha,
+        suite_dir=suite_dir,
+        suite_digest=suite_digest,
+        suite_archive=suite_archive,
+        suite_archive_sha256=suite_archive_sha,
+        public_suite_dir=public_suite_dir,
+        public_suite_digest=public_suite_digest,
+        public_suite_archive=public_suite_archive,
+        public_suite_archive_sha256=public_suite_archive_sha,
+    )
+
+
+def _check_harbor_withheld_absent(
+    staged: _StagedPackage,
+    *,
+    harbor_root: Path,
+    harbor_root_rel: str,
+    specs: Sequence[HarborTaskSpec],
+    environment_dir: Path | None,
+    public_suite_dir: Path | None,
+    held_out_keys: Sequence[str],
+    held_out_answers: Sequence[str],
+) -> CheckResult:
+    """Check C4 for Harbor using imported ``_harbor_task.WITHHELD_DIRS``."""
+    withheld_entries, manifest_withheld_paths = _harbor_withheld_decisions(
+        staged, harbor_root_rel=harbor_root_rel
+    )
+    withheld_paths = {decision.path for decision, _ in withheld_entries}
+    work_resolved = staged.work_dir.resolve()
+
+    # Verify no starter file inside any task's environment/ belongs to a withheld dir or manifest withheld pattern.
+    for spec in specs:
+        task_dir = _find_harbor_task_dir(harbor_root, spec.task_id)
+        starter_keys = (*spec.starter_files.keys(), *spec.starter_binary_files_b64.keys())
+        for starter_rel in starter_keys:
+            starter_parts = PurePosixPath(starter_rel).parts
+            if starter_parts and starter_parts[0].lower() in HARBOR_WITHHELD_DIRS:
+                return CheckResult(
+                    CheckId.C4,
+                    CheckStatus.FAILED,
+                    "withheld_file_present",
+                    f"Withheld directory file {starter_rel!r} present in task {spec.task_id!r} environment/",
+                )
+            if task_dir is not None:
+                pkg_rel = (task_dir / "environment" / starter_rel).resolve().relative_to(
+                    work_resolved
+                ).as_posix()
+                if pkg_rel in manifest_withheld_paths:
+                    return CheckResult(
+                        CheckId.C4,
+                        CheckStatus.FAILED,
+                        "withheld_file_present",
+                        f"Declared withheld file {pkg_rel!r} present in task environment/",
+                    )
+
+    for label, target_dir in (
+        ("environment archive", environment_dir),
+        ("public suite", public_suite_dir),
+    ):
+        if target_dir is None or not target_dir.is_dir():
+            continue
+        for file_path in sorted(target_dir.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(target_dir).as_posix()
+            dir_parts = PurePosixPath(rel).parts[:-1]
+            if any(part.lower() in HARBOR_WITHHELD_DIRS for part in dir_parts):
+                return CheckResult(
+                    CheckId.C4,
+                    CheckStatus.FAILED,
+                    "withheld_file_present",
+                    f"Withheld directory path {rel!r} present in {label}",
+                )
+            if rel in withheld_paths:
+                return CheckResult(
+                    CheckId.C4,
+                    CheckStatus.FAILED,
+                    "withheld_file_present",
+                    f"Withheld file {rel!r} present in {label}",
+                )
+        dir_scan = scan_directory_for_leaks(
+            target_dir,
+            held_out_keys=held_out_keys,
+            held_out_answers=held_out_answers,
+            min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+        )
+        if dir_scan.hits:
+            locs = ", ".join(sorted({hit.location for hit in dir_scan.hits}))
+            return CheckResult(
+                CheckId.C4,
+                CheckStatus.FAILED,
+                "withheld_leak",
+                f"Held-out material leaked into {label}: {locs}",
+            )
+
+    return CheckResult(
+        CheckId.C4,
+        CheckStatus.PASSED,
+        "",
+        f"{len(withheld_paths)} withheld file(s) absent from environment archive, public suite, and preview",
+    )
+
+
 def _certify_harbor(
     staged: _StagedPackage,
     *,
     license_decision: LicenseDecision,
+    base_held_out_keys: frozenset[str],
     output_dir: Path | None,
+    scratch: Path,
+    hosted: bool,
+    max_sample: int,
+    reference_runs: int,
     environ: Mapping[str, str] | None,
     test_mode: bool,
+    task_id: str | None,
+    grader_user: str | None,
 ) -> CertificationResult:
-    return _error_result(
-        status=CertificationStatus.BAD_INPUT,
-        exit_code=EXIT_BAD_INPUT,
-        error_code="kind_requires_harbor_runtime",
-        error_detail="Package kind 'harbor' requires the Harbor runner runtime",
-        manifest=staged.manifest,
-        package_digest=staged.package_digest,
+    manifest = staged.manifest
+    assert manifest.harbor is not None
+    ctx = _RunContext(
+        staged=staged,
         hosting=license_decision.hosting.value,
         output_dir=output_dir,
         environ=environ,
-        write_output=not test_mode,
+        test_mode=test_mode,
+    )
+    runtime_kind = RuntimeKind.HARBOR.value
+
+    resolved_grader_user, grader_err_code, grader_err_detail = (
+        _resolve_harbor_grader_user(
+            hosted=hosted,
+            grader_user=grader_user,
+            environ=environ,
+        )
+    )
+    if grader_err_code:
+        return ctx.fail(
+            CertificationStatus.UNMEASURED,
+            EXIT_UNMEASURED,
+            grader_err_code,
+            grader_err_detail,
+        )
+
+    work_resolved = staged.work_dir.resolve()
+    harbor_root = (work_resolved / manifest.harbor.root).resolve()
+    try:
+        harbor_root.relative_to(work_resolved)
+    except ValueError:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            "harbor_root_invalid",
+            f"[harbor].root {manifest.harbor.root!r} escapes the package directory",
+        )
+    if not harbor_root.is_dir():
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            "harbor_root_missing",
+            f"Harbor root directory not found: {manifest.harbor.root!r}",
+        )
+
+    benchmark_id = _slug_name(manifest.package_name)
+    domain = manifest.domain.value
+    harbor_root_rel = manifest.harbor.root.strip("/")
+
+    # C1: Load Harbor tasks strictly through _harbor_task.load_harbor_suite.
+    try:
+        specs = load_harbor_suite(
+            harbor_root,
+            benchmark_id=benchmark_id,
+            domain=domain,
+        )
+    except HarborTaskError as exc:
+        c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, exc.code, exc.message)
+        return ctx.fail(
+            CertificationStatus.REJECTED, EXIT_REJECTED, exc.code, exc.message, checks=[c1]
+        )
+    except BenchError as exc:
+        c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "harbor_load_failed", str(exc))
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            "harbor_load_failed",
+            str(exc),
+            checks=[c1],
+        )
+
+    if not specs:
+        _, load_errors = load_harbor_suite_with_errors(
+            harbor_root,
+            benchmark_id=benchmark_id,
+            domain=domain,
+        )
+        if load_errors:
+            first_tid, first_err = next(iter(sorted(load_errors.items())))
+            err_code = first_err.split(":", 1)[0].strip() if ":" in first_err else "harbor_load_failed"
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                err_code,
+                f"Task {first_tid!r}: {first_err}",
+            )
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                err_code,
+                c1.detail,
+                checks=[c1],
+            )
+        c1 = CheckResult(
+            CheckId.C1,
+            CheckStatus.FAILED,
+            "harbor_no_tasks",
+            f"No valid Harbor tasks found under {manifest.harbor.root!r}",
+        )
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            c1.code,
+            c1.detail,
+            checks=[c1],
+        )
+
+    try:
+        runner = _build_harbor_runner(
+            harbor_root,
+            specs,
+            manifest,
+            staged.work_dir,
+            benchmark_id=benchmark_id,
+        )
+    except BenchError as exc:
+        c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, "harbor_runner_invalid", str(exc))
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            c1.code,
+            c1.detail,
+            checks=[c1],
+        )
+
+    try:
+        tool_definitions, tool_names = _harbor_tool_definitions(runner.list_tools())
+        if not tool_definitions:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                "tools_missing",
+                "HarborBundleTaskRunner exposed zero tools",
+            )
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                c1.code,
+                c1.detail,
+                checks=[c1],
+            )
+        c1 = CheckResult(
+            CheckId.C1,
+            CheckStatus.PASSED,
+            "",
+            f"Loaded {len(specs)} Harbor task(s); {len(tool_names)} valid tool(s)",
+        )
+
+        # C7: Resolve & validate disjoint splits matching declared manifest counts.
+        split_map, c7 = _resolve_harbor_splits(
+            harbor_root, specs, manifest, base_held_out_keys
+        )
+
+        # Select tasks to execute.
+        spec_by_id = {spec.task_id: spec for spec in specs}
+        ordered_ids = [spec.task_id for spec in specs]
+        if task_id is not None:
+            if task_id not in spec_by_id:
+                return ctx.fail(
+                    CertificationStatus.BAD_INPUT,
+                    EXIT_BAD_INPUT,
+                    "task_not_found",
+                    f"Task {task_id!r} not found in Harbor package",
+                    checks=[c1],
+                )
+            sampled_specs = [spec_by_id[task_id]]
+        else:
+            if test_mode:
+                chosen_ids = ordered_ids[:max_sample]
+            else:
+                chosen_ids = list(
+                    sample_task_ids(
+                        ordered_ids,
+                        digest=staged.package_digest,
+                        max_sample=max_sample,
+                    )
+                )
+            sampled_specs = [spec_by_id[tid] for tid in chosen_ids]
+
+        sample_summary = SampleSummary(
+            checked=len(sampled_specs),
+            total=len(specs),
+            seed=staged.package_digest,
+        )
+
+        # C2 and C3: Reference passes (N runs) and untouched/nop fails via HarborBundleTaskRunner.
+        outcomes, c2, c3, infra_code, infra_detail = _run_harbor_checks_c2_c3(
+            runner,
+            harbor_root,
+            sampled_specs,
+            split_map,
+            reference_runs=reference_runs,
+            grader_user=resolved_grader_user,
+        )
+        if infra_code is not None:
+            return ctx.fail(
+                CertificationStatus.UNMEASURED,
+                EXIT_UNMEASURED,
+                infra_code,
+                infra_detail or "",
+                checks=[c1, c2, c3],
+                sample=sample_summary,
+            )
+
+        # C5: Leak check across prompts, tools, and initial workspace observations.
+        c5, short_answers, held_out_answers = _run_harbor_c5(
+            staged,
+            harbor_root_rel=harbor_root_rel,
+            specs=specs,
+            split_map=split_map,
+            outcomes=outcomes,
+            tool_definitions=tool_definitions,
+        )
+        held_out_keys = [
+            spec.task_id for spec in specs if split_map.get(spec.task_id) != TRAIN
+        ]
+
+        if test_mode:
+            c4 = _check_harbor_withheld_absent(
+                staged,
+                harbor_root=harbor_root,
+                harbor_root_rel=harbor_root_rel,
+                specs=specs,
+                environment_dir=None,
+                public_suite_dir=None,
+                held_out_keys=held_out_keys,
+                held_out_answers=held_out_answers,
+            )
+            return ctx.finalize(
+                checks=(c1, c2, c3, c4, c5),
+                sample=sample_summary,
+                runtime_kind=runtime_kind,
+                short_answers=short_answers,
+                judge_only_tasks=0,
+                preview=None,
+                sealed=None,
+            )
+
+        # C8: Build and validate allowlisted train-only preview.
+        preview: EnvPreview | None = None
+        train_preview_inputs: list[dict[str, Any]] = []
+        for spec in sorted(specs, key=lambda item: item.task_id):
+            if split_map.get(spec.task_id) != TRAIN:
+                continue
+            raw_desc = spec.metadata.get("description")
+            title = (
+                str(raw_desc).strip()
+                if isinstance(raw_desc, str) and raw_desc.strip()
+                else spec.task_id.replace("-", " ").replace("_", " ").strip().capitalize()
+            )
+            raw_cat = spec.metadata.get("category")
+            category = (
+                str(raw_cat).strip()
+                if isinstance(raw_cat, str) and raw_cat.strip()
+                else manifest.domain.value
+            )
+            train_preview_inputs.append(
+                {
+                    "id": spec.task_id,
+                    "title": title,
+                    "split": TRAIN,
+                    "instruction": spec.instruction,
+                    "category": category,
+                    "modalities": [item.value for item in manifest.modalities],
+                    "tools": list(tool_names),
+                }
+            )
+        withheld_kinds: list[WithheldKind] = []
+        if held_out_keys:
+            withheld_kinds.append(WithheldKind.HELD_OUT_TASKS)
+        withheld_kinds.extend(
+            (WithheldKind.VERIFIER_CODE, WithheldKind.REFERENCE_SOLUTIONS)
+        )
+        try:
+            withheld_summary = build_withheld_summary(
+                test_tasks=len(held_out_keys),
+                kinds=withheld_kinds,
+                answer_exposure=manifest.answer_exposure,
+            )
+            preview = build_preview(
+                train_preview_inputs,
+                withheld=withheld_summary,
+                default_modalities=manifest.modalities,
+                default_tools=tool_names,
+                default_category=manifest.domain.value,
+                held_out_keys=held_out_keys,
+                held_out_answers=held_out_answers,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            preview = validate_preview(
+                preview,
+                held_out_keys=held_out_keys,
+                held_out_answers=held_out_answers,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            c8 = CheckResult(
+                CheckId.C8,
+                CheckStatus.PASSED,
+                "",
+                f"Allowlisted preview validated ({len(preview['tasks'])} train task card(s))",
+            )
+        except PreviewLeakError as exc:
+            c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "withheld_leak", str(exc))
+            if c5.status is CheckStatus.PASSED:
+                c5 = CheckResult(
+                    CheckId.C5,
+                    CheckStatus.FAILED,
+                    "withheld_leak",
+                    str(exc),
+                    not_checked=short_answers,
+                )
+        except PreviewValidationError as exc:
+            c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "preview_invalid", str(exc))
+
+        # Seal #1 + C4 (withheld dirs absent from env archive and public suite).
+        try:
+            sealed_first = _seal_harbor_releases(
+                staged,
+                runner=runner,
+                specs=specs,
+                split_map=split_map,
+                outcomes=outcomes,
+                tool_definitions=tool_definitions,
+                license_decision=license_decision,
+                sample=sample_summary,
+                reference_runs=reference_runs,
+                target_root=scratch / "harbor_seal_1",
+            )
+        except BenchError as exc:
+            c6 = CheckResult(CheckId.C6, CheckStatus.FAILED, "harbor_seal_failed", str(exc))
+            c4 = _check_harbor_withheld_absent(
+                staged,
+                harbor_root=harbor_root,
+                harbor_root_rel=harbor_root_rel,
+                specs=specs,
+                environment_dir=None,
+                public_suite_dir=None,
+                held_out_keys=held_out_keys,
+                held_out_answers=held_out_answers,
+            )
+            return ctx.finalize(
+                checks=(c1, c2, c3, c4, c5, c6, c7, c8),
+                sample=sample_summary,
+                runtime_kind=runtime_kind,
+                short_answers=short_answers,
+                judge_only_tasks=0,
+                preview=preview,
+                sealed=None,
+            )
+
+        c4 = _check_harbor_withheld_absent(
+            staged,
+            harbor_root=harbor_root,
+            harbor_root_rel=harbor_root_rel,
+            specs=specs,
+            environment_dir=sealed_first.environment_dir,
+            public_suite_dir=sealed_first.public_suite_dir,
+            held_out_keys=held_out_keys,
+            held_out_answers=held_out_answers,
+        )
+
+        # C6: Reload and seal independently a second time; verify identical digests & archives.
+        second_runner: HarborBundleTaskRunner | None = None
+        try:
+            second_specs = load_harbor_suite(
+                harbor_root,
+                benchmark_id=benchmark_id,
+                domain=domain,
+            )
+            second_runner = _build_harbor_runner(
+                harbor_root,
+                second_specs,
+                manifest,
+                staged.work_dir,
+                benchmark_id=benchmark_id,
+            )
+            sealed_second = _seal_harbor_releases(
+                staged,
+                runner=second_runner,
+                specs=second_specs,
+                split_map=split_map,
+                outcomes=outcomes,
+                tool_definitions=tool_definitions,
+                license_decision=license_decision,
+                sample=sample_summary,
+                reference_runs=reference_runs,
+                target_root=scratch / "harbor_seal_2",
+            )
+            digests_equal = (
+                sealed_first.environment_digest == sealed_second.environment_digest
+                and sealed_first.environment_archive_sha256
+                == sealed_second.environment_archive_sha256
+                and sealed_first.suite_digest == sealed_second.suite_digest
+                and sealed_first.suite_archive_sha256 == sealed_second.suite_archive_sha256
+                and sealed_first.public_suite_digest == sealed_second.public_suite_digest
+                and sealed_first.public_suite_archive_sha256
+                == sealed_second.public_suite_archive_sha256
+            )
+            if digests_equal:
+                c6 = CheckResult(
+                    CheckId.C6,
+                    CheckStatus.PASSED,
+                    "",
+                    "Sealing twice produced identical environment, suite, and public suite digests",
+                )
+            else:
+                c6 = CheckResult(
+                    CheckId.C6,
+                    CheckStatus.FAILED,
+                    "digest_changed",
+                    "Sealing twice produced different release digests",
+                )
+        except (HarborTaskError, BenchError, OSError) as exc:
+            c6 = CheckResult(CheckId.C6, CheckStatus.UNMEASURED, "reseal_unmeasured", str(exc))
+        finally:
+            if second_runner is not None:
+                second_runner.close()
+    finally:
+        runner.close()
+
+    return ctx.finalize(
+        checks=(c1, c2, c3, c4, c5, c6, c7, c8),
+        sample=sample_summary,
+        runtime_kind=runtime_kind,
+        short_answers=short_answers,
+        judge_only_tasks=0,
+        preview=preview,
+        sealed=sealed_first,
+    )
+
+
+def _resolve_corpus_paths(
+    staged_work_dir: Path,
+    release_rel: str,
+) -> tuple[Path | None, Path | None, str, str]:
+    """Resolve sealed corpus ``(suite_dir, environment_dir)`` beneath ``staged_work_dir``."""
+    resolved_work = staged_work_dir.resolve()
+    release_root = (resolved_work / release_rel).resolve()
+    if (
+        release_root != resolved_work
+        and resolved_work not in release_root.parents
+    ) or not release_root.is_dir():
+        return (
+            None,
+            None,
+            "corpus_release_missing",
+            f"Corpus release directory not found: {release_rel!r}",
+        )
+
+    nested_suite = release_root / "suite"
+    if (nested_suite / SUITE_MANIFEST).is_file():
+        nested_env = release_root / "environment"
+        return (
+            nested_suite,
+            nested_env if nested_env.is_dir() else None,
+            "",
+            "",
+        )
+    if (release_root / SUITE_MANIFEST).is_file():
+        return release_root, None, "", ""
+
+    return (
+        None,
+        None,
+        "corpus_suite_missing",
+        f"No sealed corpus suite ({SUITE_MANIFEST}) found under {release_rel!r}",
+    )
+
+
+def _suite_manifest_lists_file(suite_dir: Path, filename: str) -> bool:
+    manifest_path = suite_dir / SUITE_MANIFEST
+    if not manifest_path.is_file():
+        return False
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("files"), list):
+        return False
+    return any(
+        isinstance(entry, Mapping) and entry.get("path") == filename
+        for entry in raw["files"]
+    )
+
+
+def _prepare_corpus_verify_suite_dir(
+    suite_dir: Path,
+    *,
+    staged_work_dir: Path,
+    source_package_path: Path | None,
+    scratch: Path,
+) -> tuple[Path | None, str, str]:
+    """Stage corpus suite directory for ``load_corpus_suite``.
+
+    When certifying a directory produced directly by ``corpora seal``, ``files.select`` strips
+    ``proofs.json`` from ``staged_work_dir`` even though ``suite.json`` hashes it in ``files``.
+    Restore that regular, secret-checked ``proofs.json`` into an isolated verification directory
+    so ``load_corpus_suite`` verifies its cryptographic hash without altering ``package_digest``.
+    """
+    if (
+        source_package_path is None
+        or not source_package_path.is_dir()
+        or (suite_dir / PROOFS).exists()
+        or not _suite_manifest_lists_file(suite_dir, PROOFS)
+    ):
+        return suite_dir, "", ""
+
+    rel_suite = suite_dir.resolve().relative_to(staged_work_dir.resolve())
+    orig_proofs = source_package_path.resolve() / rel_suite / PROOFS
+    if orig_proofs.is_symlink():
+        return (
+            None,
+            "package_unsafe_path",
+            f"Symlink is not allowed in corpus suite: {(rel_suite / PROOFS).as_posix()!r}",
+        )
+    if not orig_proofs.is_file():
+        return suite_dir, "", ""
+
+    try:
+        inspect_public_file(orig_proofs)
+    except ValueError:
+        return (
+            None,
+            "package_contains_secret",
+            f"Secret material detected in file {(rel_suite / PROOFS).as_posix()!r}",
+        )
+
+    verify_dir = scratch
+    if verify_dir.exists():
+        shutil.rmtree(verify_dir)
+    shutil.copytree(suite_dir, verify_dir)
+    shutil.copyfile(orig_proofs, verify_dir / PROOFS)
+    return verify_dir, "", ""
+
+
+def _load_corpus_env_header_and_tools(
+    env_dir: Path,
+    *,
+    expected_env_digest: str,
+) -> tuple[str, tuple[str, ...], str, str]:
+    """Validate corpus environment header against ``expected_env_digest`` and read tool names."""
+    env_digest = ""
+    try:
+        loaded_env = load_environment_release(env_dir)
+        env_digest = loaded_env.digest
+    except ReleaseError:
+        manifest_path = env_dir / ENVIRONMENT_MANIFEST
+        if not manifest_path.is_file():
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"Corpus environment is missing {ENVIRONMENT_MANIFEST}",
+            )
+        try:
+            raw_env = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"Invalid {ENVIRONMENT_MANIFEST}: {exc}",
+            )
+        if not isinstance(raw_env, Mapping):
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"{ENVIRONMENT_MANIFEST} must be a JSON object",
+            )
+        schema_version = raw_env.get("schema_version")
+        raw_name = raw_env.get("name")
+        raw_digest = raw_env.get("digest")
+        if (
+            schema_version != ENVIRONMENT_RELEASE_SCHEMA
+            or not isinstance(raw_name, str)
+            or not raw_name.strip()
+            or not isinstance(raw_digest, str)
+            or _SHA256_DIGEST_RE.fullmatch(raw_digest) is None
+        ):
+            return (
+                "",
+                (),
+                "environment_release_invalid",
+                f"Corpus {ENVIRONMENT_MANIFEST} is missing required schema_version, name, or sha256 digest",
+            )
+        env_digest = raw_digest
+
+    if env_digest != expected_env_digest:
+        return (
+            "",
+            (),
+            "suite_environment_mismatch",
+            f"Corpus suite targets environment {expected_env_digest}, not {env_digest}",
+        )
+
+    tool_names: list[str] = []
+    tools_path = env_dir / TOOLS
+    if tools_path.is_file():
+        try:
+            raw_tools = json.loads(tools_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return (
+                "",
+                (),
+                "environment_tools_invalid",
+                f"Invalid corpus {TOOLS}: {exc}",
+            )
+        if not isinstance(raw_tools, list):
+            return (
+                "",
+                (),
+                "environment_tools_invalid",
+                f"Corpus {TOOLS} must be a JSON list",
+            )
+        for index, entry in enumerate(raw_tools):
+            if not isinstance(entry, Mapping) or not isinstance(entry.get("name"), str):
+                return (
+                    "",
+                    (),
+                    "environment_tools_invalid",
+                    f"Corpus {TOOLS}[{index}] must be an object with a string 'name'",
+                )
+            tool_names.append(entry["name"])
+
+    return env_digest, tuple(tool_names), "", ""
+
+
+def _check_corpus_withheld_absent(
+    staged: _StagedPackage,
+    *,
+    environment_dir: Path | None,
+) -> CheckResult:
+    """Check C4 for ``corpus``: withheld files, blind handles, and shards stay absent from env."""
+    withheld_paths: set[str] = set()
+    for decision in staged.selection.withheld_files:
+        if decision.environment_archive or decision.public_suite or decision.preview:
+            return CheckResult(
+                CheckId.C4,
+                CheckStatus.FAILED,
+                "withheld_file_present",
+                f"Withheld file {decision.path!r} selected for public output",
+            )
+        withheld_paths.add(decision.path)
+
+    if environment_dir is not None and environment_dir.is_dir():
+        resolved_work = staged.work_dir.resolve()
+        resolved_env = environment_dir.resolve()
+        for file_path in sorted(resolved_env.rglob("*")):
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            rel_work = file_path.relative_to(resolved_work).as_posix()
+            rel_env = file_path.relative_to(resolved_env).as_posix()
+            name_lower = file_path.name.lower()
+            if (
+                rel_work in withheld_paths
+                or name_lower == "blind.json"
+                or name_lower.endswith((".sqlite", ".sqlite.gz"))
+            ):
+                return CheckResult(
+                    CheckId.C4,
+                    CheckStatus.FAILED,
+                    "withheld_file_present",
+                    f"Withheld corpus file {rel_env!r} present in environment release",
+                )
+
+    return CheckResult(
+        CheckId.C4,
+        CheckStatus.PASSED,
+        "",
+        f"{len(withheld_paths)} withheld file(s) absent from corpus environment release",
+    )
+
+
+def _build_corpus_preview(
+    manifest: EnvPackageManifest,
+    doc: CorpusDocument,
+    roster: CorpusRoster,
+    *,
+    blind_handles: Sequence[str],
+    tool_names: Sequence[str],
+) -> EnvPreview:
+    """Build a bounded, allowlisted train-only preview without enumerating large rosters."""
+    counts = roster.counts()
+    held_out_count = counts.get("test", 0) + counts.get("validation", 0)
+
+    train_cards: list[dict[str, Any]] = []
+    remaining = MAX_PREVIEW_TASKS
+    for group in doc.groups:
+        if group.split != TRAIN or remaining <= 0:
+            continue
+        take = min(group.count, remaining)
+        category = str(group.labels.get("family") or manifest.domain.value)
+        for ordinal in range(take):
+            handle = roster.format_handle(TRAIN, group.key, ordinal)
+            train_cards.append(
+                {
+                    "id": handle,
+                    "title": f"{group.key.replace('_', ' ').replace('-', ' ').strip().capitalize()} #{ordinal}",
+                    "split": TRAIN,
+                    "instruction": f"Corpus task {handle} ({doc.adapter}, group {group.key}).",
+                    "category": category,
+                    "modalities": [item.value for item in manifest.modalities],
+                    "tools": list(tool_names),
+                }
+            )
+        remaining -= take
+
+    withheld_kinds: list[WithheldKind] = []
+    if held_out_count > 0:
+        withheld_kinds.append(WithheldKind.HELD_OUT_TASKS)
+    withheld_kinds.append(WithheldKind.REFERENCE_SOLUTIONS)
+
+    withheld_summary = build_withheld_summary(
+        test_tasks=held_out_count,
+        kinds=withheld_kinds,
+        answer_exposure=manifest.answer_exposure,
+    )
+    preview = build_preview(
+        train_cards,
+        withheld=withheld_summary,
+        default_modalities=manifest.modalities,
+        default_tools=tool_names,
+        default_category=manifest.domain.value,
+        held_out_keys=blind_handles,
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+    return validate_preview(
+        preview,
+        held_out_keys=blind_handles,
+        min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+    )
+
+
+def _archive_corpus_release_once(
+    *,
+    env_dir: Path,
+    env_digest: str,
+    suite_dir: Path,
+    suite_digest: str,
+    target_root: Path,
+) -> _SealedReleaseDirs:
+    target_root.mkdir(parents=True, exist_ok=True)
+    staged_env = target_root / "environment"
+    staged_suite = target_root / "suite"
+    shutil.copytree(env_dir, staged_env)
+    shutil.copytree(suite_dir, staged_suite)
+
+    env_archive = target_root / ENVIRONMENT_RELEASE_ARCHIVE
+    env_archive_sha = _archive_directory(staged_env, env_archive)
+    suite_archive = target_root / SUITE_RELEASE_ARCHIVE
+    suite_archive_sha = _archive_directory(staged_suite, suite_archive)
+
+    return _SealedReleaseDirs(
+        environment_dir=staged_env,
+        environment_digest=env_digest,
+        environment_archive=env_archive,
+        environment_archive_sha256=env_archive_sha,
+        suite_dir=staged_suite,
+        suite_digest=suite_digest,
+        suite_archive=suite_archive,
+        suite_archive_sha256=suite_archive_sha,
+        public_suite_dir=None,
+        public_suite_digest=None,
+        public_suite_archive=None,
+        public_suite_archive_sha256=None,
     )
 
 
@@ -4576,21 +7061,353 @@ def _certify_corpus(
     staged: _StagedPackage,
     *,
     license_decision: LicenseDecision,
+    base_held_out_keys: frozenset[str],
+    source_package_path: Path | None,
     output_dir: Path | None,
+    scratch: Path,
+    hosted: bool,
     environ: Mapping[str, str] | None,
     test_mode: bool,
+    task_id: str | None,
 ) -> CertificationResult:
-    return _error_result(
-        status=CertificationStatus.BAD_INPUT,
-        exit_code=EXIT_BAD_INPUT,
-        error_code="kind_requires_corpus_runtime",
-        error_detail="Package kind 'corpus' requires the corpora verification runtime",
-        manifest=staged.manifest,
-        package_digest=staged.package_digest,
+    """Certify a ``corpus`` package through ``fi.alk.harness.corpora.load_corpus_suite``."""
+    manifest = staged.manifest
+    assert manifest.corpus is not None
+    runtime_kind = RuntimeKind.CORPUS.value
+    ctx = _RunContext(
+        staged=staged,
         hosting=license_decision.hosting.value,
         output_dir=output_dir,
         environ=environ,
-        write_output=not test_mode,
+        test_mode=test_mode,
+    )
+
+    suite_dir, env_dir, path_code, path_detail = _resolve_corpus_paths(
+        staged.work_dir, manifest.corpus.release
+    )
+    if suite_dir is None:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            path_code,
+            path_detail,
+        )
+
+    verify_suite_dir, prep_code, prep_detail = _prepare_corpus_verify_suite_dir(
+        suite_dir,
+        staged_work_dir=staged.work_dir,
+        source_package_path=source_package_path,
+        scratch=scratch / "corpus_verify_suite",
+    )
+    if verify_suite_dir is None:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            prep_code,
+            prep_detail,
+        )
+
+    # C1: Delegate corpus cryptographic & licence verification to load_corpus_suite.
+    try:
+        suite, doc, blind_handles = load_corpus_suite(
+            verify_suite_dir,
+            verify_hosted_license=hosted,
+        )
+    except ReleaseError as exc:
+        c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, exc.code, exc.detail)
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            exc.code,
+            exc.detail,
+            checks=[c1],
+        )
+
+    effective_license = evaluate_licenses(
+        manifest.license.package,
+        [*(entry.spdx for entry in manifest.license.data), suite.corpus.license.spdx],
+    )
+    ctx = _RunContext(
+        staged=staged,
+        hosting=effective_license.hosting.value,
+        output_dir=output_dir,
+        environ=environ,
+        test_mode=test_mode,
+    )
+    if not test_mode:
+        if not effective_license.allow_certify:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                "license_unverified",
+                f"Corpus licence {suite.corpus.license.spdx!r} is not certifiable",
+            )
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                c1.code,
+                c1.detail,
+                checks=[c1],
+            )
+        if hosted and effective_license.hosting is HostingPolicy.BYO_ONLY:
+            c1 = CheckResult(
+                CheckId.C1,
+                CheckStatus.FAILED,
+                "license_byo_only",
+                f"Corpus licence {suite.corpus.license.spdx!r} is BYO-only and cannot be certified hosted",
+            )
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                c1.code,
+                c1.detail,
+                checks=[c1],
+            )
+
+    tool_names: tuple[str, ...] = ()
+    env_digest = suite.environment.digest
+    if env_dir is not None:
+        env_digest, tool_names, env_code, env_detail = _load_corpus_env_header_and_tools(
+            env_dir,
+            expected_env_digest=suite.environment.digest,
+        )
+        if env_code:
+            c1 = CheckResult(CheckId.C1, CheckStatus.FAILED, env_code, env_detail)
+            return ctx.fail(
+                CertificationStatus.REJECTED,
+                EXIT_REJECTED,
+                env_code,
+                env_detail,
+                checks=[c1],
+            )
+
+    roster = CorpusRoster(doc.snapshot, doc.groups, blind_handles=blind_handles)
+    total_tasks = len(roster)
+    if total_tasks < 1:
+        c1 = CheckResult(
+            CheckId.C1,
+            CheckStatus.FAILED,
+            "corpus_empty",
+            "Corpus roster contains zero tasks",
+        )
+        return ctx.fail(
+            CertificationStatus.REJECTED,
+            EXIT_REJECTED,
+            c1.code,
+            c1.detail,
+            checks=[c1],
+        )
+
+    c1 = CheckResult(
+        CheckId.C1,
+        CheckStatus.PASSED,
+        "",
+        (
+            f"Verified corpus suite {suite.name!r} "
+            f"(adapter={doc.adapter}, license={suite.corpus.license.spdx}, "
+            f"tasks={total_tasks}, blind={len(blind_handles)})"
+        ),
+    )
+
+    if task_id is not None and task_id not in roster:
+        return ctx.fail(
+            CertificationStatus.BAD_INPUT,
+            EXIT_BAD_INPUT,
+            "task_not_found",
+            f"Task {task_id!r} not found in corpus roster",
+            checks=[c1],
+        )
+
+    sample_summary = SampleSummary(
+        checked=1 if task_id is not None else total_tasks,
+        total=total_tasks,
+        seed=staged.package_digest,
+    )
+
+    # C7: Declared [splits] match the verified CorpusRoster counts and preserve fork splits.
+    counts = roster.counts()
+    actual_train = counts.get("train", 0)
+    actual_val = counts.get("validation", 0)
+    actual_test = counts.get("test", 0)
+    expected_train = manifest.splits.train
+    expected_val = manifest.splits.validation or 0
+    expected_test = manifest.splits.test
+
+    if (
+        actual_train != expected_train
+        or actual_val != expected_val
+        or actual_test != expected_test
+    ):
+        c7 = CheckResult(
+            CheckId.C7,
+            CheckStatus.FAILED,
+            "splits_count_mismatch",
+            (
+                f"Declared splits (train={expected_train}, validation={expected_val}, test={expected_test}) "
+                f"do not match corpus roster (train={actual_train}, validation={actual_val}, test={actual_test})"
+            ),
+        )
+    elif any(roster.get(key) == TRAIN for key in base_held_out_keys):
+        c7 = CheckResult(
+            CheckId.C7,
+            CheckStatus.FAILED,
+            "fork_split_leak",
+            "Base held-out corpus handle cannot move into fork train split",
+        )
+    else:
+        c7 = CheckResult(
+            CheckId.C7,
+            CheckStatus.PASSED,
+            "",
+            (
+                f"{total_tasks} tasks across corpus splits matching declared counts "
+                f"(train={actual_train}, validation={actual_val}, test={actual_test})"
+            ),
+        )
+
+    # C4: Withheld files, blind.json, and shard files stay absent from environment release.
+    c4 = _check_corpus_withheld_absent(staged, environment_dir=env_dir)
+
+    # C5: Held-out blind handles must not leak into environment files or public group labels.
+    leak_locations: list[str] = []
+    if blind_handles:
+        if env_dir is not None and env_dir.is_dir():
+            env_scan = scan_directory_for_leaks(
+                env_dir,
+                held_out_keys=blind_handles,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            leak_locations.extend(sorted({hit.location for hit in env_scan.hits}))
+        label_texts = {
+            f"group[{group.split}:{group.key}].labels": json.dumps(
+                group.labels, sort_keys=True, ensure_ascii=False
+            )
+            for group in doc.groups
+            if group.labels
+        }
+        if label_texts:
+            label_scan = scan_texts_for_leaks(
+                label_texts,
+                held_out_keys=blind_handles,
+                min_answer_length=MIN_LEAK_ANSWER_LENGTH,
+            )
+            leak_locations.extend(sorted({hit.location for hit in label_scan.hits}))
+
+    if leak_locations:
+        c5 = CheckResult(
+            CheckId.C5,
+            CheckStatus.FAILED,
+            "withheld_leak",
+            f"Held-out blind handle leaked into: {', '.join(leak_locations[:5])}",
+        )
+    else:
+        c5 = CheckResult(
+            CheckId.C5,
+            CheckStatus.PASSED,
+            "",
+            "No blind handles leaked into corpus environment or public group labels",
+        )
+
+    if test_mode:
+        return ctx.finalize(
+            checks=(c1, c4, c5, c7),
+            sample=sample_summary,
+            runtime_kind=runtime_kind,
+            short_answers=0,
+            judge_only_tasks=0,
+            preview=None,
+            sealed=None,
+        )
+
+    # C8: Build and validate bounded, allowlisted train-only preview.
+    preview: EnvPreview | None = None
+    try:
+        preview = _build_corpus_preview(
+            manifest,
+            doc,
+            roster,
+            blind_handles=blind_handles,
+            tool_names=tool_names,
+        )
+        c8 = CheckResult(
+            CheckId.C8,
+            CheckStatus.PASSED,
+            "",
+            f"Allowlisted preview validated ({len(preview['tasks'])} train task card(s))",
+        )
+    except PreviewLeakError as exc:
+        c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "withheld_leak", str(exc))
+        if c5.status is CheckStatus.PASSED:
+            c5 = CheckResult(CheckId.C5, CheckStatus.FAILED, "withheld_leak", str(exc))
+    except PreviewValidationError as exc:
+        c8 = CheckResult(CheckId.C8, CheckStatus.FAILED, "preview_invalid", str(exc))
+
+    # C6: Independently re-verify via load_corpus_suite and archive twice for determinism.
+    sealed_first: _SealedReleaseDirs | None = None
+    if env_dir is not None:
+        sealed_first = _archive_corpus_release_once(
+            env_dir=env_dir,
+            env_digest=env_digest,
+            suite_dir=verify_suite_dir,
+            suite_digest=suite.digest,
+            target_root=scratch / "corpus_seal_1",
+        )
+
+    try:
+        suite_second, doc_second, blind_second = load_corpus_suite(
+            verify_suite_dir,
+            verify_hosted_license=hosted,
+        )
+        deterministic = (
+            suite_second.digest == suite.digest
+            and doc_second.snapshot == doc.snapshot
+            and blind_second == blind_handles
+        )
+        if deterministic and sealed_first is not None and env_dir is not None:
+            sealed_second = _archive_corpus_release_once(
+                env_dir=env_dir,
+                env_digest=env_digest,
+                suite_dir=verify_suite_dir,
+                suite_digest=suite_second.digest,
+                target_root=scratch / "corpus_seal_2",
+            )
+            deterministic = (
+                sealed_first.environment_archive_sha256
+                == sealed_second.environment_archive_sha256
+                and sealed_first.suite_archive_sha256
+                == sealed_second.suite_archive_sha256
+            )
+        if deterministic:
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.PASSED,
+                "",
+                "Verifying and archiving twice produced identical corpus release digests",
+            )
+        else:
+            c6 = CheckResult(
+                CheckId.C6,
+                CheckStatus.FAILED,
+                "digest_changed",
+                "Verifying corpus release twice produced different digests or archives",
+            )
+    except ReleaseError as exc:
+        c6 = CheckResult(CheckId.C6, CheckStatus.FAILED, exc.code, exc.detail)
+
+    releases_override = (
+        ReleaseDigests(environment=env_digest, suite=suite.digest)
+        if sealed_first is None
+        else None
+    )
+    return ctx.finalize(
+        checks=(c1, c4, c5, c6, c7, c8),
+        sample=sample_summary,
+        runtime_kind=runtime_kind,
+        short_answers=0,
+        judge_only_tasks=0,
+        preview=preview,
+        sealed=sealed_first,
+        releases=releases_override,
     )
 
 
@@ -4643,6 +7460,7 @@ def _run_certification(
     preserved_pw_world_files: Mapping[str, bytes] | None = None,
     preserve_rp_env: bool = False,
     base_preverified: bool = False,
+    grader_user: str | None = None,
 ) -> CertificationResult:
     effective_hosted = bool(hosted) or is_hosted_or_sandbox_process(environ)
     package_path = Path(package)
@@ -4991,17 +7809,29 @@ def _run_certification(
             cert_res = _certify_harbor(
                 staged,
                 license_decision=license_decision,
+                base_held_out_keys=base_held_out,
                 output_dir=out_path,
+                scratch=scratch,
+                hosted=effective_hosted,
+                max_sample=max_sample,
+                reference_runs=reference_runs,
                 environ=environ,
                 test_mode=test_mode,
+                task_id=task_id,
+                grader_user=grader_user,
             )
         else:
             cert_res = _certify_corpus(
                 staged,
                 license_decision=license_decision,
+                base_held_out_keys=base_held_out,
+                source_package_path=package_path,
                 output_dir=out_path,
+                scratch=scratch,
+                hosted=effective_hosted,
                 environ=environ,
                 test_mode=test_mode,
+                task_id=task_id,
             )
 
         if (
@@ -5027,6 +7857,7 @@ def certify_package(
     environ: Mapping[str, str] | None = None,
     expected_digest: str | None = None,
     bundle_certifier: Callable[[list[str]], int] | None = None,
+    grader_user: str | None = None,
 ) -> CertificationResult:
     """Certify an ALK environment package (checks C1 to C8) locally or hosted."""
     return _run_certification(
@@ -5042,6 +7873,7 @@ def certify_package(
         bundle_certifier=bundle_certifier,
         test_mode=False,
         task_id=None,
+        grader_user=grader_user,
     )
 
 
@@ -5055,6 +7887,7 @@ def test_package(
     environ: Mapping[str, str] | None = None,
     expected_digest: str | None = None,
     bundle_certifier: Callable[[list[str]], int] | None = None,
+    grader_user: str | None = None,
 ) -> CertificationResult:
     """Run fast local checks C1 to C5 on up to ``max_tasks`` tasks without writing to disk."""
     return _run_certification(
@@ -5070,6 +7903,7 @@ def test_package(
         bundle_certifier=bundle_certifier,
         test_mode=True,
         task_id=task_id,
+        grader_user=grader_user,
     )
 
 

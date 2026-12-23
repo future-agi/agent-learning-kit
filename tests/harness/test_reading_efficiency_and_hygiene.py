@@ -121,12 +121,17 @@ def test_claude_options_uses_gateway_schema_and_suppresses_title_generation(
 
     options = ClaudeBackend()._options(spec)
     assert options.extra_args == {"name": "alk-stage"}
-    listed = asyncio.run(
-        options.mcp_servers["demo"]["instance"].request_handlers[ListToolsRequest](
-            ListToolsRequest()
-        )
+    inst = options.mcp_servers["demo"]["instance"]
+    get_handler = getattr(inst, "get_request_handler", None)
+    if get_handler is not None:
+        listed = asyncio.run(get_handler("tools/list").handler(None, None))
+    else:
+        listed = asyncio.run(inst.request_handlers[ListToolsRequest](ListToolsRequest()))
+    first_tool = getattr(listed, "root", listed).tools[0]
+    first_schema = getattr(first_tool, "inputSchema", None) or getattr(
+        first_tool, "input_schema"
     )
-    assert listed.root.tools[0].inputSchema == {
+    assert first_schema == {
         "type": "object",
         "properties": {"note": {"type": "string"}},
     }

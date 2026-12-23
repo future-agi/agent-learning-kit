@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 from ._registry import (
     EXTENSION_POINTS,
     _REGISTRY,
     ExtensionError,
     _reset_extensions,
     extension_admission,
+    register_agent,
     register_environment,
     register_events,
     register_extension,
@@ -60,6 +64,7 @@ __all__ = [
     "EvidenceVerifier",
     "ExtensionError",
     "FinishedRun",
+    "HarnessSpec",
     "Persona",
     "Reference",
     "Task",
@@ -71,6 +76,7 @@ __all__ = [
     "discover_extensions",
     "extension_admission",
     "read_manifest_metadata",
+    "register_agent",
     "register_environment",
     "register_events",
     "register_extension",
@@ -87,3 +93,13 @@ __all__ = [
     "resolve",
     "tool",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HarnessSpec":
+        return importlib.import_module("fi.alk.harness.cli_harness").HarnessSpec
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

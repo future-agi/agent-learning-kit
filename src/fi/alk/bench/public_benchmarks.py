@@ -41,7 +41,7 @@ from typing import Any, Literal
 from ._errors import BenchError
 from ._grader import run_command_graded
 
-AccessStatus = Literal["available", "needs_access"]
+AccessStatus = Literal["available", "needs_access", "coming_soon"]
 DeterminismKind = Literal["deterministic", "pinned_nondeterministic"]
 GradingStatus = Literal["graded", "partial", "ungraded"]
 MetricName = Literal["pass^k", "pass@1"]
@@ -58,6 +58,8 @@ _SELF_CONTAINED_RUNNER_KINDS = frozenset(
         "verifiable_reasoning",
         "container_shell",
         "repo_patch_swe",
+        "card_arithmetic",
+        "stateful_game",
     }
 )
 _BENCHMARK_ID_ALIASES: dict[str, str] = {
@@ -443,6 +445,31 @@ class BenchmarkSpec:
 
     def task_ids(self) -> tuple[str, ...]:
         """Return canonical ordered held-out test task IDs (strictly disjoint from train)."""
+        if self.runner_kind == "card_arithmetic":
+            from .runners._cards.tasks import load_bundled_scott_wu_tasks
+
+            bundled = load_bundled_scott_wu_tasks()
+            return tuple(str(row["id"]) for row in bundled.get("test", ()))
+        if self.runner_kind == "stateful_game":
+            from .runners.game import WORDLE_TEST_COUNT, WORDLE_TRAIN_COUNT
+
+            return tuple(
+                f"wordle-{idx:03d}"
+                for idx in range(
+                    WORDLE_TRAIN_COUNT + 1,
+                    WORDLE_TRAIN_COUNT + WORDLE_TEST_COUNT + 1,
+                )
+            )
+        # Preserve Phase 1 held-out task_ids() counts for pre-FineEnvs legacy benchmarks so
+        # existing sealed selections and pass-rate denominators never silently shrink (P2-5).
+        if self.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
+            target_count = self.upstream_total_tasks
+        else:
+            target_count = (
+                self.default_splits.test
+                if self.default_splits.test > 0
+                else self.upstream_total_tasks
+            )
         seen: set[str] = set()
         ordered: list[str] = []
         for tid in self.reference_tasks:
@@ -451,16 +478,25 @@ class BenchmarkSpec:
                 ordered.append(tid)
         prefix = self.domain
         idx = 1
-        while len(ordered) < self.upstream_total_tasks:
+        while len(ordered) < target_count:
             candidate = f"{prefix}-{idx}"
             if candidate not in seen:
                 seen.add(candidate)
                 ordered.append(candidate)
             idx += 1
-        return tuple(ordered[: self.upstream_total_tasks])
+        return tuple(ordered[:target_count])
 
     def train_task_ids(self) -> tuple[str, ...]:
         """Return training split task IDs, strictly disjoint from official test task IDs."""
+        if self.runner_kind == "card_arithmetic":
+            from .runners._cards.tasks import load_bundled_scott_wu_tasks
+
+            bundled = load_bundled_scott_wu_tasks()
+            return tuple(str(row["id"]) for row in bundled.get("train", ()))
+        if self.runner_kind == "stateful_game":
+            from .runners.game import WORDLE_TRAIN_COUNT
+
+            return tuple(f"wordle-{idx:03d}" for idx in range(1, WORDLE_TRAIN_COUNT + 1))
         if self.default_splits.train <= 0:
             return ()
         return tuple(
@@ -2947,6 +2983,480 @@ def _default_catalog() -> dict[str, BenchmarkSpec]:
             runner_kind="repo_patch_swe",
             world_runtime="swe_repo_patch_world",
         ),
+        # --- Runner 6: Generic Harbor Task Bundles ---
+        BenchmarkSpec(
+            id="smoldataenvs",
+            name="SmolDataEnvs",
+            family="harbor-bundle",
+            domain="data_analysis",
+            modality="coding",
+            agent_type="coding_agent",
+            description=(
+                "Data-analysis Harbor task bundles graded via verifier-owned "
+                "logs/verifier/reward.txt and reward-details.json."
+            ),
+            upstream="huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train",
+            upstream_url="https://huggingface.co/datasets/FineEnvs/SmolDataEnvs-harbor-train",
+            license="Apache-2.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (pinned default)",
+                    release_prefix="smoldataenvs-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="harbor_reward_file",
+            grader_label="Harbor Reward File",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=5394,
+            default_splits=BenchmarkSplits(train=5000, test=394),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=(
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed release backs 5,250 tasks "
+                "(5,000 train / 250 test) of the 5,394-task upstream SmolDataEnvs pack."
+            ),
+            default_runtime_config={"max_turns": 1, "timeout_seconds": 120},
+            upstream_runtime_config={"max_turns": 1, "timeout_seconds": 120},
+            known_failure_task="smoldata-kf",
+            reference_tasks=("smoldata-kf",),
+            subset_presets=(
+                SubsetPreset(
+                    id="smoldata-50",
+                    label="50-task quick subset",
+                    size=50,
+                    splits=BenchmarkSplits(train=25, test=25),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("verifier_owned_reward_file",),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="terminal_cli",
+            runner_kind="harbor_bundle",
+            world_runtime="harbor_bundle_world",
+        ),
+        # --- Runner 7: Biochemistry / Retrosynthesis Oracle ---
+        BenchmarkSpec(
+            id="retro-env",
+            name="RetroEnv",
+            family="retro-synthesis",
+            domain="retrosynthesis",
+            modality="tool",
+            agent_type="tool_agent",
+            description=(
+                "Multi-step retrosynthesis route planning against a frozen dual "
+                "reaction library with strict per-task train-reaction masking."
+            ),
+            upstream="huggingface.co/datasets/LiteFold/RetroEnv",
+            upstream_url="https://huggingface.co/datasets/LiteFold/RetroEnv",
+            license="CC-BY-4.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (pinned default)",
+                    release_prefix="retro-env-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="retro_route_verifier",
+            grader_label="RetroEnv Route Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=78505,
+            default_splits=BenchmarkSplits(train=75224, validation=1079, test=2202),
+            access_status="available",
+            access_label="Public · CC-BY-4.0",
+            access_note=(
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed LiteFold/RetroEnv release backs all "
+                "78,505 tasks (75,224 train / 1,079 validation / 2,202 test; CC-BY-4.0, "
+                "RDKit required)."
+            ),
+            default_runtime_config={"max_turns": 32, "timeout_seconds": 120},
+            upstream_runtime_config={"max_turns": 32, "timeout_seconds": 120},
+            known_failure_task="retro-kf",
+            reference_tasks=("retro-aspirin-1", "retro-acetaminophen-2", "retro-kf"),
+            subset_presets=(
+                SubsetPreset(
+                    id="retro-50",
+                    label="50-task quick subset",
+                    size=50,
+                    splits=BenchmarkSplits(train=25, test=25),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("reaction_library_validity", "stock_precision", "constraints"),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="reasoning_math",
+            runner_kind="retro_synthesis",
+            world_runtime="retro_synthesis_world",
+        ),
+        # --- Runner 8: Discrete-Event Operations Simulation ---
+        BenchmarkSpec(
+            id="portsim",
+            name="PortSim",
+            family="discrete-event-ops",
+            domain="portsim",
+            modality="tool",
+            agent_type="tool_agent",
+            description=(
+                "Discrete-event maritime berth planning with exogenous disruption "
+                "bulletins, watch audits, excused/charged cost splitting, and "
+                "schedule-state export."
+            ),
+            upstream="huggingface.co/datasets/FineEnvs/PortSimEnv",
+            upstream_url="https://huggingface.co/datasets/FineEnvs/PortSimEnv",
+            license="CC-BY-SA-4.0",
+            default_revision="v3.0.0",
+            latest_revision="v3.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v3.0.0",
+                    label="v3.0.0 (pinned default)",
+                    release_prefix="portsim-v3",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="discrete_event_schedule_verifier",
+            grader_label="Discrete-Event Schedule Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=1100,
+            default_splits=BenchmarkSplits(train=1050, test=50),
+            access_status="available",
+            access_label="Public · CC-BY-SA-4.0",
+            access_note=(
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed Port de Barcelona weekly berth pack backs "
+                "105 solver-verified tasks (85 train / 20 test) with verifier-side CP-SAT "
+                "reference optima (CC-BY-SA-4.0); full upstream PortSimEnv dock-v1 pack is "
+                "1,100 tasks."
+            ),
+            default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
+            upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
+            known_failure_task="portsim-kf",
+            reference_tasks=("portsim-standard-1", "portsim-closure-2", "portsim-kf"),
+            subset_presets=(
+                SubsetPreset(
+                    id="portsim-20",
+                    label="20-task quick subset",
+                    size=20,
+                    splits=BenchmarkSplits(train=10, test=10),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("watch_audit", "schedule_feasibility", "cost_gap"),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="operations",
+            runner_kind="discrete_event_ops",
+            world_runtime="discrete_event_ops_world",
+        ),
+        BenchmarkSpec(
+            id="airops",
+            name="AirOps",
+            family="discrete-event-ops",
+            domain="airops",
+            modality="tool",
+            agent_type="tool_agent",
+            description=(
+                "Discrete-event airline disruption recovery with tail reassignments, "
+                "ferries, cancellations, watch audits, and schedule-state export."
+            ),
+            upstream="huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
+            upstream_url="https://huggingface.co/datasets/earakely-scale/AirOpsEnv-AgentEnv",
+            license="CC0-1.0",
+            default_revision="v2.0.0",
+            latest_revision="v2.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v2.0.0",
+                    label="v2.0.0 (pinned default)",
+                    release_prefix="airops-v2",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="discrete_event_schedule_verifier",
+            grader_label="Discrete-Event Schedule Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=70,
+            default_splits=BenchmarkSplits(train=44, test=26),
+            access_status="available",
+            access_label="Public · CC0-1.0",
+            access_note=(
+                f"{RL_TRAIN_SPLIT_MESSAGE} Sealed b6-v2 storm-day pack backs all 70 tasks "
+                "(44 train / 26 eval+control) ingested from public-domain BTS/FAA/IEM data "
+                "(CC0-1.0) with verifier-side HiGHS MIP reference optima."
+            ),
+            default_runtime_config={"max_turns": 47, "timeout_seconds": 120},
+            upstream_runtime_config={"max_turns": 47, "timeout_seconds": 120},
+            known_failure_task="airops-kf",
+            reference_tasks=("airops-recovery-1", "airops-kf"),
+            subset_presets=(
+                SubsetPreset(
+                    id="airops-20",
+                    label="20-task quick subset",
+                    size=20,
+                    splits=BenchmarkSplits(train=10, test=10),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("watch_audit", "schedule_feasibility", "cost_gap"),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="reasoning_math",
+            runner_kind="discrete_event_ops",
+            world_runtime="discrete_event_ops_world",
+        ),
+        # --- Runner 9: Lightweight Stateful Python Games (Wordle) ---
+        BenchmarkSpec(
+            id="wordle",
+            name="Wordle",
+            family="stateful-game",
+            domain="wordle",
+            modality="tool",
+            agent_type="tool_agent",
+            description=(
+                "Stateful 5-letter Wordle benchmark with verifier-side feedback "
+                "and strict held-out target isolation."
+            ),
+            upstream="github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle",
+            upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/00-environments-101/envs/wordle",
+            license="Apache-2.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (pinned default)",
+                    release_prefix="wordle-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="game_state_verifier",
+            grader_label="Wordle State Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=50,
+            default_splits=BenchmarkSplits(train=40, test=10),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            default_runtime_config={"max_turns": 12, "timeout_seconds": 60},
+            upstream_runtime_config={"max_turns": 12, "timeout_seconds": 60},
+            known_failure_task="wordle-050",
+            reference_tasks=("wordle-041", "wordle-042", "wordle-043", "wordle-050"),
+            subset_presets=(
+                SubsetPreset(
+                    id="wordle-10",
+                    label="10-task quick subset",
+                    size=10,
+                    splits=BenchmarkSplits(train=5, test=5),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("constant_time_answer_digest", "max_guesses"),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="reasoning_math",
+            runner_kind="stateful_game",
+            world_runtime="stateful_game_world",
+        ),
+        # --- Runner 10: Scott Wu Card-Arithmetic Math ---
+        BenchmarkSpec(
+            id="scott-wu-math",
+            name="Scott Wu Math",
+            family="card-arithmetic",
+            domain="card_arithmetic",
+            modality="text",
+            agent_type="reasoning_agent",
+            description=(
+                "Mental card-arithmetic benchmark across four levels (24, three-digit, "
+                "year, four-digit): use every dealt card exactly once with + - * / and "
+                "parentheses under exact rational arithmetic. All 3,839 deals (3,639 "
+                "train / 200 test) are deterministically backed and solver-verified; "
+                "two upstream duplicate-value test pairs (test-24-0008/0023 and "
+                "test-24-0011/0013) are preserved for leaderboard comparability."
+            ),
+            upstream="github.com/FineEnvs/FineEnvs/tree/main/08-math-environments/scott-wu-math",
+            upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/08-math-environments/scott-wu-math",
+            license="Apache-2.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (pinned default)",
+                    release_prefix="scott-wu-math-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="card_expression_verifier",
+            grader_label="Exact Rational Card Expression Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=3839,
+            default_splits=BenchmarkSplits(train=3639, test=200),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=RL_TRAIN_SPLIT_MESSAGE,
+            default_runtime_config={"max_turns": 4, "timeout_seconds": 60},
+            upstream_runtime_config={"max_turns": 4, "timeout_seconds": 60},
+            known_failure_task="test-24-0000",
+            reference_tasks=(
+                "test-24-0000",
+                "test-three-digit-0000",
+                "test-year-0000",
+                "test-four-digit-0000",
+            ),
+            subset_presets=(
+                SubsetPreset(
+                    id="scott-wu-40",
+                    label="40-task quick subset",
+                    size=40,
+                    splits=BenchmarkSplits(train=20, test=20),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=(
+                "ast_whitelist_expression_parse",
+                "exact_fraction_evaluation",
+                "card_multiset_once_check",
+            ),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="reasoning_math",
+            runner_kind="card_arithmetic",
+            world_runtime="card_arithmetic_world",
+        ),
+        # --- Corpus Release: Sarvam Indic OCR (sealed evaluation-only benchmark) ---
+        BenchmarkSpec(
+            id="sarvam_indic_ocr",
+            name="Sarvam Indic OCR",
+            family="multilingual-ocr",
+            domain="multilingual_ocr",
+            modality="vision",
+            agent_type="multimodal_agent",
+            description=(
+                "Evaluation-only Indic document OCR benchmark across Indian scripts "
+                "graded via CER and exact-match verifiers (Apache-2.0; 6,908 sealed "
+                "test pages of 8,081 upstream rows)."
+            ),
+            upstream="huggingface.co/datasets/sarvamai/indic-ocr-bench",
+            upstream_url="https://huggingface.co/datasets/sarvamai/indic-ocr-bench",
+            license="Apache-2.0",
+            default_revision="84ce7ce",
+            latest_revision="84ce7ce",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="84ce7ce",
+                    label="84ce7ce (pinned default)",
+                    release_prefix="sarvam-indic-ocr-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="ocr_cer",
+            grader_label="OCR CER Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=8081,
+            default_splits=BenchmarkSplits(train=0, validation=1173, test=6908),
+            access_status="available",
+            access_label="Public · Apache-2.0",
+            access_note=(
+                f"{TEST_ONLY_RL_MESSAGE} Sealed evaluation-only corpus release backs "
+                "all 6,908 test pages (8,081 upstream rows including 1,173 validation rows)."
+            ),
+            default_runtime_config={"max_turns": 12, "timeout_seconds": 120},
+            upstream_runtime_config={"max_turns": 12, "timeout_seconds": 120},
+            known_failure_task="sarvam-ocr-kf",
+            reference_tasks=("sarvam-ocr-kf",),
+            subset_presets=(
+                SubsetPreset(
+                    id="sarvam-ocr-100",
+                    label="100-page quick subset",
+                    size=100,
+                    splits=BenchmarkSplits(train=0, test=100),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=("cer_exact_match", "unicode_nfc_normalization"),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="multimodal",
+            runner_kind="corpus_bundle",
+            world_runtime="corpus_releases",
+        ),
+        # --- Corpus Release: Street Geolocation (unsealed, coming soon) ---
+        BenchmarkSpec(
+            id="street_geolocation",
+            name="Street Geolocation",
+            family="street-geolocation",
+            domain="street_geolocation",
+            modality="vision",
+            agent_type="multimodal_agent",
+            description=(
+                "Interactive street-level panoramic geolocation across 11 camera, map, "
+                "and pin tools with exponential-decay haversine distance scoring and "
+                "1 km train/eval spatial isolation."
+            ),
+            upstream="github.com/FineEnvs/FineEnvs/tree/main/03-geoguesser",
+            upstream_url="https://github.com/FineEnvs/FineEnvs/tree/main/03-geoguesser",
+            license="CC-BY-SA-4.0",
+            default_revision="v1.0.0",
+            latest_revision="v1.0.0",
+            available_revisions=(
+                BenchmarkRevision(
+                    revision="v1.0.0",
+                    label="v1.0.0 (unsealed)",
+                    release_prefix="street-geolocation-v1",
+                    released_at="2026-12-17",
+                ),
+            ),
+            grader_kind="street_geolocation_haversine",
+            grader_label="Haversine Distance Verifier",
+            metric_name="pass@1",
+            default_repeats=1,
+            upstream_total_tasks=2000,
+            default_splits=BenchmarkSplits(train=1800, test=200),
+            access_status="coming_soon",
+            access_label="Coming soon · CC-BY-SA-4.0",
+            access_note=(
+                "0 hosted tasks sealed yet (0 / 2,000 target). Interactive 11-tool "
+                "GeoSession runner, 1 km train/eval isolation guard, and Mapillary "
+                "CC-BY-SA-4.0 sealer are wired, awaiting Mapillary API ingestion and sealing."
+            ),
+            default_runtime_config={"max_turns": 64, "timeout_seconds": 180},
+            upstream_runtime_config={"max_turns": 64, "timeout_seconds": 180},
+            known_failure_task="street-geo-kf",
+            reference_tasks=("street-geo-kf",),
+            subset_presets=(
+                SubsetPreset(
+                    id="street-geo-50",
+                    label="50-task quick subset",
+                    size=50,
+                    splits=BenchmarkSplits(train=25, test=25),
+                ),
+            ),
+            determinism="deterministic",
+            deterministic_checks=(
+                "haversine_distance",
+                "budget_ledger",
+                "one_km_split_isolation",
+            ),
+            llm_judged_checks=(),
+            determinism_note=_DETERMINISTIC_NOTE,
+            category="multimodal",
+            runner_kind="corpus_bundle",
+            world_runtime="corpus_releases",
+        ),
     )
     return {spec.id: spec for spec in specs}
 
@@ -3075,7 +3585,7 @@ def register_public_benchmark(
 
 
 def _require_access(spec: BenchmarkSpec, operation: str) -> None:
-    if spec.access_status == "needs_access":
+    if spec.access_status in ("needs_access", "coming_soon"):
         raise BenchError(
             f"benchmark {spec.id!r} requires repository access ({spec.access_label}) "
             f"and cannot {operation}"
@@ -3187,7 +3697,7 @@ def select_benchmark_tasks(
 
     selected_train_count = sum(1 for tid in chosen if tid in train_set)
     selected_test_count = sum(1 for tid in chosen if tid in test_set)
-    is_full_test = selected_test_count == spec.upstream_total_tasks
+    is_full_test = selected_test_count == len(test_ids)
     is_full_train = selected_train_count in (0, len(train_ids))
 
     if not is_full_test or not is_full_train:
@@ -4729,9 +5239,202 @@ def compute_official_benchmark_score(
     )
 
 
-def export_public_benchmark_catalog() -> dict[str, Any]:
+# Pre-Phase-1 built-in benchmarks whose full task sets come from upstream checkouts
+# or pinned trajectory fixtures (tracked separately from FineEnvs sealing).
+_PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS: frozenset[str] = frozenset(
+    {
+        "tau-bench-retail",
+        "tau-bench-airline",
+        "tau2-bench-retail",
+        "tau2-bench-airline",
+        "tau2-bench-banking-knowledge",
+        "bfcl-v3-simple",
+        "bfcl-v3-multiple",
+        "bfcl-v3-parallel",
+        "bfcl-v3-multi-turn",
+        "toolbench-g1-g3",
+        "reasoning-core-symbolic",
+        "gsm8k",
+        "math-500",
+        "humaneval-plus",
+        "mbpp-plus",
+        "terminal-bench-2",
+        "endless-terminals",
+        "ctf-security-bench",
+        "swe-bench-verified",
+        "swe-rebench-v2",
+    }
+)
+# Legacy entries where upstream_total_tasks records the held-out test set size while
+# default_splits.train records a separate upstream train split (pinned by existing tests).
+_LEGACY_TEST_ONLY_TOTAL_IDS: frozenset[str] = frozenset(
+    {"tau-bench-retail", "gsm8k"}
+)
+# Pinned sealed release counts and suite digests from the verified 2026-12-17 catalog seal
+# (mirrors catalog_manifest.json / rl_catalog_manifest.json). Entries listed here are backed
+# by sealed release bundles rather than in-tree fixtures.
+_SEALED_CATALOG_BACKED_COUNTS: dict[str, tuple[int, str]] = {
+    "smoldataenvs": (
+        5250,
+        "sha256:fde96f87a0e25efe2a6d4bc78f3524703921e966b82dacdb72df8e75f74875af",
+    ),
+    "retro-env": (
+        78505,
+        "sha256:fdf298cd8af64322f5a340e50d9c3f23fc5880ead3161e8f58518f53536a555c",
+    ),
+    "portsim": (
+        105,
+        "sha256:f58fb429ad6d238b9ae9feea86fc04cecfddaaed77848a4352bf1973c1141b4e",
+    ),
+    "airops": (
+        70,
+        "sha256:0f30cb6e23d7bdfd9404991df89213f0440921fb8622f68c85cce79ea683f8a9",
+    ),
+    "sarvam_indic_ocr": (
+        6908,
+        "sha256:05e2524751933396403b9f3e2c89de2813ea38b12bb964e9eef8c0a92bb9055e",
+    ),
+}
+
+
+def _resolve_locally_backed_task_count(
+    spec: BenchmarkSpec,
+    *,
+    sealed_manifest_counts: Mapping[str, int] | None = None,
+) -> int:
+    """Return the number of tasks actually backed on disk for ``spec``."""
+    if sealed_manifest_counts and spec.id in sealed_manifest_counts:
+        return max(0, int(sealed_manifest_counts[spec.id]))
+
+    if spec.id in _SEALED_CATALOG_BACKED_COUNTS:
+        return _SEALED_CATALOG_BACKED_COUNTS[spec.id][0]
+
+    if spec.runner_kind == "stateful_game":
+        from .runners.game import StatefulGameRunner
+
+        try:
+            runner = StatefulGameRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks(split=None))
+        finally:
+            runner.close()
+
+    if spec.runner_kind == "discrete_event_ops":
+        from .runners.discrete_event import DiscreteEventOpsRunner
+
+        try:
+            runner = DiscreteEventOpsRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks())
+        finally:
+            runner.close()
+
+    if spec.runner_kind == "retro_synthesis":
+        from .runners.retro import RetroSynthesisRunner
+
+        try:
+            runner = RetroSynthesisRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks())
+        finally:
+            runner.close()
+
+    if spec.runner_kind == "card_arithmetic":
+        from .runners.card_arithmetic import CardArithmeticRunner
+
+        try:
+            runner = CardArithmeticRunner(benchmark_id=spec.id)
+        except Exception:  # noqa: BLE001
+            return 0
+        try:
+            return len(runner.list_tasks(split=None))
+        finally:
+            runner.close()
+
+    return 0
+
+
+def validate_catalog_entry_backed(
+    spec: BenchmarkSpec,
+    *,
+    sealed_manifest_counts: Mapping[str, int] | None = None,
+) -> None:
+    """Fail closed if a catalog spec claims more tasks than it can actually back (P2-0.1)."""
+    if spec.access_status in ("coming_soon", "needs_access"):
+        if not spec.access_note or not spec.access_note.strip():
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} has access_status="
+                f"{spec.access_status!r} without a non-empty access_note"
+            )
+        return
+
+    if spec.upstream_total_tasks < 1:
+        raise BenchError(
+            f"catalog_unbacked_entry: {spec.id!r} has invalid upstream_total_tasks="
+            f"{spec.upstream_total_tasks}"
+        )
+
+    if spec.id in _LEGACY_TEST_ONLY_TOTAL_IDS:
+        if spec.default_splits.test != spec.upstream_total_tasks:
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} test split "
+                f"({spec.default_splits.test}) != upstream_total_tasks "
+                f"({spec.upstream_total_tasks})"
+            )
+    else:
+        if spec.default_splits.total != spec.upstream_total_tasks:
+            raise BenchError(
+                f"catalog_unbacked_entry: {spec.id!r} splits total "
+                f"({spec.default_splits.train}+{spec.default_splits.test}"
+                f"+{spec.default_splits.validation}={spec.default_splits.total}) "
+                f"!= upstream_total_tasks ({spec.upstream_total_tasks})"
+            )
+        if spec.id not in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
+            id_total = len(spec.task_ids()) + len(spec.train_task_ids())
+            if id_total > spec.upstream_total_tasks:
+                raise BenchError(
+                    f"catalog_unbacked_entry: {spec.id!r} task_ids()+train_task_ids() "
+                    f"({id_total}) exceeds upstream_total_tasks ({spec.upstream_total_tasks})"
+                )
+
+    if spec.id in _PRE_FINEENVS_AVAILABLE_BENCHMARK_IDS:
+        return
+
+    backed = _resolve_locally_backed_task_count(
+        spec, sealed_manifest_counts=sealed_manifest_counts
+    )
+    required_backed = (
+        _SEALED_CATALOG_BACKED_COUNTS[spec.id][0]
+        if spec.id in _SEALED_CATALOG_BACKED_COUNTS
+        and not (sealed_manifest_counts and spec.id in sealed_manifest_counts)
+        else spec.upstream_total_tasks
+    )
+    if backed < required_backed:
+        raise BenchError(
+            f"catalog_unbacked_entry: {spec.id!r} is marked 'available' claiming "
+            f"upstream_total_tasks={spec.upstream_total_tasks}, but only {backed} "
+            "tasks are backed on disk (mark 'coming_soon' or 'needs_access' until sealed)"
+        )
+
+
+def export_public_benchmark_catalog(
+    *,
+    extra_benchmarks: Sequence[BenchmarkSpec] = (),
+    sealed_manifest_counts: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
     """Export ALK's canonical public benchmark catalog as pure JSON data."""
+    specs = list_public_benchmarks(extra_benchmarks=extra_benchmarks)
+    for spec in specs:
+        validate_catalog_entry_backed(
+            spec, sealed_manifest_counts=sealed_manifest_counts
+        )
     return {
         "schema_version": "futureagi.public-benchmark-catalog.v1",
-        "benchmarks": [spec.to_dict() for spec in list_public_benchmarks()],
+        "benchmarks": [spec.to_dict() for spec in specs],
     }

@@ -8588,3 +8588,221 @@ def test_voice_call_runner_propagates_billing_and_auth_refusals_without_usage(
     assert message in str(exc)
     assert "call teardown failed" not in str(exc)
     assert not any(ev.get("kind") == "usage_report" for ev in getattr(adapter, "events", ()))
+
+
+def test_voice_dispatch_unacknowledged_sets_closed_failure_cause(tmp_path: Path) -> None:
+    from fi.alk.harness.hosted_scheduler import ReceiptFailure, ResultReceipt
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="voice_dispatch_unacknowledged",
+                message="voice agent never acknowledged room dispatch",
+                retryable=True,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.marker == "voice_dispatch_unacknowledged"
+    assert exc.cause is FailureCause.VOICE_AGENT_NEVER_ANSWERED
+
+    receipt = ResultReceipt(
+        scenario_key="k1",
+        scenario_id="k1",
+        scenario_attempt=1,
+        world_index=0,
+        status="errored",
+        sub_goals=(),
+        evaluations=(),
+        call=None,
+        failure=ReceiptFailure(
+            domain="infrastructure",
+            stage="running",
+            code="voice_dispatch_unacknowledged",
+            message=str(exc),
+            cause=exc.cause,
+        ),
+    )
+    assert receipt.to_payload()["failure"]["cause"] == "voice_agent_never_answered"
+
+
+def test_voice_text_rehearsal_no_reply_sets_voice_agent_never_spoke_cause(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_no_reply",
+                message="The agent sent no text reply after the caller's lines",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "text_rehearsal_no_reply"
+    assert exc.cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+
+
+def test_voice_failure_cause_distinguishes_zero_turn_silence_from_mid_call_failure() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.job import FailureCause
+
+    silent_case = SimpleNamespace(
+        failure=SimpleNamespace(code="no_conversation")
+    )
+    assert (
+        cr._voice_failure_cause(silent_case, turns=0, marker=None)
+        is FailureCause.VOICE_AGENT_NEVER_SPOKE
+    )
+    assert cr._voice_failure_cause(silent_case, turns=2, marker=None) is None
+
+
+def test_voice_text_rehearsal_no_reply_after_agent_turn_leaves_cause_none(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello, how can I help?"},
+                {"role": "user", "content": "please cancel my order"},
+            ],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_no_reply",
+                message="The agent stopped replying on a later turn",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "text_rehearsal_no_reply"
+    assert exc.cause is None
+
+
+def test_silent_spoken_call_no_conversation_sets_voice_agent_never_spoke_on_outcome(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="no_conversation",
+                message="no conversation took place",
+                retryable=False,
+            ),
+        )
+
+    outcome = asyncio.run(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call).run(
+            _FakeScenario("k1"),
+            _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+        )
+    )
+    assert outcome.calls == ()
+    assert outcome.evidence_collected is False
+    assert outcome.failure_cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+
+
+def test_target_agent_stalled_with_zero_agent_turns_sets_voice_agent_never_spoke_cause(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.job import FailureCause
+
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[{"role": "user", "content": "hello, is anyone there?"}],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_silence_timeout",
+                message="silence timeout after caller greeted",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "target_agent_stalled"
+    assert exc.cause is FailureCause.VOICE_AGENT_NEVER_SPOKE
+
+
+def test_target_agent_stalled_after_agent_spoke_leaves_cause_none(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    adapter = FakeAdapter()
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            messages=[
+                {"role": "assistant", "content": "Hello, how can I help?"},
+                {"role": "user", "content": "Cancel my booking."},
+            ],
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_silence_timeout",
+                message="silence timeout after second turn",
+                retryable=False,
+            ),
+        )
+
+    exc = _run_expect_abort(
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    assert exc.code == "target_agent_stalled"
+    assert exc.cause is None

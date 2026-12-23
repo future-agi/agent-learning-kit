@@ -1318,6 +1318,220 @@ def test_inherited_scenario_count_carries_seal_failure_to_builder(tmp_path, monk
     assert "six missing approved source cases" in handled[0]
 
 
+def test_idle_design_that_fails_to_seal_stops_instead_of_looping_finish_design(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.design.hosted import OUTPUT
+    from fi.alk.harness.design.tools import FINISHED_MARKER, RESULT
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeClient:
+        command_watermark = 1
+        turn_context: dict[str, Any] = {}
+
+        async def emit(self, kind: str, **kwargs: Any):
+            emitted.append((kind, kwargs))
+
+        async def checkpoint(self, _workspace: Path):
+            return {"digest": "sha256:" + "0" * 64, "size": 0}
+
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"metadata": {"design": {"name": "returns", "attempt_id": "att-1"}}}
+    runtime.client = FakeClient()
+    runtime.conversation = SimpleNamespace(stage_name="builder")
+    runtime._asking = False
+    runtime._last_progress = ("suite", 0)
+    runtime._idle_turns = 3
+    runtime._checkpoint_lock = asyncio.Lock()
+    runtime._last_tool_checkpoint_at = None
+    runtime._tool_checkpoint_debounce_seconds = 0.0
+    runtime._endings = {}
+    runtime._pending_endings = {}
+    runtime._loose_ending_paths = set()
+    runtime._control_only = lambda: False
+    runtime._record_provider_session = lambda: False
+    runtime._record_turn_spend = lambda: None
+    runtime._consolidate_ending_shards = lambda: None
+
+    calls = 0
+
+    class FailingTools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            nonlocal calls
+            calls += 1
+            return {
+                "content": [
+                    {
+                        "text": "Not finished; nothing was sealed. design_check_files_invalid: drifted"
+                    }
+                ],
+                "is_error": True,
+            }
+
+    runtime.design_tools = FailingTools()
+    monkeypatch.setattr(
+        "fi.alk.harness.design.workspace.load_design",
+        lambda _workspace: SimpleNamespace(stage="suite"),
+    )
+
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert calls == 1
+    assert runtime.design_tools.done is True
+    result = json.loads((tmp_path / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["attempt_id"] == "att-1"
+    assert result["failure"]["code"] == "design_stalled"
+    assert (tmp_path / FINISHED_MARKER).is_file()
+    assert any(
+        kind == "assistant_message" and kw["payload"].get("error") == "design_stalled"
+        for kind, kw in emitted
+    )
+
+    # Subsequent ticks must NOT re-invoke finish_design in an infinite loop.
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert calls == 1
+
+
+def test_design_http_402_spend_limit_stops_immediately_without_retrying(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness.design.hosted import OUTPUT
+    from fi.alk.harness.design.tools import FINISHED_MARKER, RESULT
+    from fi.alk.harness.hosted_chat_entrypoint import _is_spend_limit_error
+
+    assert _is_spend_limit_error(402, "anything") is True
+    assert (
+        _is_spend_limit_error(
+            None,
+            "the model call failed: API Error: 402 this run has used its model spend",
+        )
+        is True
+    )
+    assert _is_spend_limit_error(None, "the model call failed (402): limit") is True
+    assert _is_spend_limit_error(402, "third-party billing 402", from_model_call=False) is False
+    assert (
+        _is_spend_limit_error(
+            402, "this run has used its model spend", from_model_call=False
+        )
+        is True
+    )
+    assert _is_spend_limit_error(None, "order APP-BL-402 failed") is False
+    assert _is_spend_limit_error(500, "internal server error") is False
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeClient:
+        command_watermark = 1
+        turn_context: dict[str, Any] = {}
+
+        async def emit(self, kind: str, **kwargs: Any):
+            emitted.append((kind, kwargs))
+
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"metadata": {"design": {"name": "returns", "attempt_id": "att-402"}}}
+    runtime.client = FakeClient()
+    runtime.conversation = SimpleNamespace(stage_name="builder")
+    runtime._asking = False
+    runtime._failed_turns = 0
+    runtime._partial_turns = 0
+    runtime._retry_at = 0.0
+    runtime._last_failure_error = ""
+    runtime._last_progress = ("suite", 1)
+    runtime._idle_turns = 0
+    runtime._turn_acknowledged_through = 1
+    runtime._end_turn = lambda message_id, outcome, **detail: {
+        "command_message_id": message_id,
+        "outcome": outcome,
+        **detail,
+    }
+    runtime._journal_unsuccessful = lambda _j, _m: None
+
+    async def noop_checkpoint():
+        return {}
+
+    runtime._checkpoint = noop_checkpoint
+
+    class StubTools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            raise AssertionError("finish_design must not run after HTTP 402 spend cap")
+
+    runtime.design_tools = StubTools()
+    asyncio.run(
+        runtime._fail_turn(
+            {},
+            "m-1",
+            "a-1",
+            "inv-1",
+            "I couldn't complete that turn: API Error: 402 this run has used its model spend",
+            "spend_limit_exceeded",
+        )
+    )
+    assert runtime.design_tools.done is True
+    result = json.loads((tmp_path / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["attempt_id"] == "att-402"
+    assert result["failure"]["code"] == "spend_limit_exceeded"
+    assert (tmp_path / FINISHED_MARKER).is_file()
+    assert asyncio.run(runtime._carry_on_designing()) is False
+
+
+def test_design_repeated_failed_turns_respects_backoff_and_stops_at_limit(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from fi.alk.harness.design.hosted import OUTPUT
+    from fi.alk.harness.design.tools import RESULT
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.job = {"metadata": {"design": {"name": "returns", "attempt_id": "att-fail"}}}
+    runtime.client = SimpleNamespace(command_watermark=1)
+    runtime._asking = False
+    runtime._failed_turns = 1
+    runtime._partial_turns = 0
+    runtime._retry_at = time.monotonic() + 60.0
+    runtime._last_failure_error = "stage_failed"
+    runtime._last_progress = ("suite", 0)
+    runtime._idle_turns = 0
+
+    class StubTools:
+        reopen = False
+        done = False
+
+        async def finish_design(self, _args):
+            raise AssertionError("must not call finish_design during backoff or after limit")
+
+    runtime.design_tools = StubTools()
+    monkeypatch.setattr(
+        "fi.alk.harness.design.workspace.load_design",
+        lambda _workspace: SimpleNamespace(stage="suite"),
+    )
+
+    # During backoff window, do nothing and do not fail yet.
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert not (tmp_path / OUTPUT / RESULT).exists()
+
+    # Once failed turns exceed backoff budget, stop design cleanly.
+    runtime._failed_turns = len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    runtime._retry_at = 0.0
+    assert asyncio.run(runtime._carry_on_designing()) is False
+    assert runtime.design_tools.done is True
+    result = json.loads((tmp_path / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "failed"
+    assert result["failure"]["code"] == "model_unavailable"
+
+
 def test_open_for_building_passes_subfolder(tmp_path, monkeypatch):
     policy_path = tmp_path / "policy.yaml"
     policy_path.write_text(
@@ -3048,43 +3262,128 @@ def test_workspace_pack_enforces_archive_size_cap(tmp_path, monkeypatch):
         _pack_to_file(tmp_path)
 
 
-def test_checkpoint_streams_from_spooled_file_on_requests_transport(tmp_path):
-    """RequestsTransport receives a chunk iterator and explicit Content-Length rather than
-    materializing an extra full-archive bytes copy."""
-    from collections.abc import Iterator
+@pytest.mark.parametrize(
+    ("spool_limit", "expect_rolled"),
+    [(8 * 1024 * 1024, False), (32, True)],
+    ids=["in-memory", "rolled-to-disk"],
+)
+def test_checkpoint_streams_from_spooled_file_on_requests_transport(
+    tmp_path, monkeypatch, spool_limit, expect_rolled
+):
+    """RequestsTransport streams the seeked SpooledTemporaryFile through real requests preparation,
+    emitting a fixed Content-Length and NEVER Transfer-Encoding: chunked (RFC 9112 §6.1), avoiding
+    spurious disk rollover for in-memory spools, and rewinding cleanly across retry attempts."""
+    import hashlib
+    import io
 
+    import requests
+    from requests.adapters import BaseAdapter
+
+    from fi.alk.harness import hosted_conversation
     from fi.alk.harness.outbound import RequestsTransport
 
-    (tmp_path / "contract.json").write_text('{"ok": true}', encoding="utf-8")
+    monkeypatch.setattr(hosted_conversation, "_CHECKPOINT_SPOOL_BYTES", spool_limit)
+    (tmp_path / "contract.json").write_text('{"ok": true, "pad": "' + ("x" * 256) + '"}', encoding="utf-8")
     seen: list[dict[str, object]] = []
 
-    class FakeSession:
-        def request(self, method, url, *, headers=None, json=None, data=None, timeout=None):
-            assert isinstance(data, Iterator) and not isinstance(data, (bytes, bytearray))
-            chunks = list(data)
-            body = b"".join(chunks)
-            seen.append({"method": method, "headers": dict(headers or {}), "body": body})
+    class CaptureAdapter(BaseAdapter):
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            assert hasattr(request.body, "read") and hasattr(request.body, "seek")
+            assert not isinstance(request.body, (bytes, bytearray))
+            assert request.body._stream._rolled is expect_rolled
+            body = request.body.read()
+            seen.append(
+                {
+                    "method": request.method,
+                    "headers": {k.lower(): v for k, v in request.headers.items()},
+                    "body": body,
+                }
+            )
+            resp = requests.Response()
+            resp.url = request.url or ""
+            resp.request = request
+            if len(seen) == 1:
+                resp.status_code = 503
+                resp.raw = io.BytesIO(b'{"error": "retry"}')
+            else:
+                resp.status_code = 200
+                resp.raw = io.BytesIO(b'{"stored": true}')
+            return resp
 
-            class Resp:
-                status_code = 200
-                content = b'{"stored": true}'
-                headers = {}
+        def close(self):
+            pass
 
-                def json(self):
-                    return {"stored": True}
-
-            return Resp()
-
-    transport = RequestsTransport(session=FakeSession())  # type: ignore[arg-type]
+    session = requests.Session()
+    session.mount("https://", CaptureAdapter())
+    transport = RequestsTransport(session=session)
     client = ConversationClient(_capabilities(), transport=transport)
+    # Avoid real backoff sleep on the simulated 503 retry.
+    monkeypatch.setattr(hosted_conversation, "_INITIAL_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setattr(hosted_conversation, "_MAX_BACKOFF_SECONDS", 0.0)
+
     result = asyncio.run(client.checkpoint(tmp_path))
 
     assert result == {"stored": True}
-    assert len(seen) == 1
-    assert seen[0]["method"] == "PUT"
-    headers = seen[0]["headers"]
-    assert headers["Content-Length"] == headers["X-Workspace-Size"]
-    assert int(headers["Content-Length"]) == len(seen[0]["body"])
+    assert len(seen) == 2
+    for attempt in seen:
+        assert attempt["method"] == "PUT"
+        headers = attempt["headers"]
+        body = attempt["body"]
+        assert "transfer-encoding" not in headers
+        assert headers["content-length"] == headers["x-workspace-size"]
+        assert int(headers["content-length"]) == len(body)
+        assert headers["x-workspace-digest"] == "sha256:" + hashlib.sha256(body).hexdigest()
+    assert seen[0]["body"] == seen[1]["body"]
+
+
+def test_requests_transport_strips_content_length_for_streaming_iterable_body():
+    """Defense-in-depth: RequestsTransport never emits both Content-Length and Transfer-Encoding
+    when given a generator or custom non-file-like iterable body."""
+    import io
+
+    import requests
+    from requests.adapters import BaseAdapter
+
+    from fi.alk.harness.outbound import RequestsTransport
+
+    captured: list[dict[str, str]] = []
+
+    class CaptureAdapter(BaseAdapter):
+        def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+            captured.append({k.lower(): v for k, v in request.headers.items()})
+            if request.body is not None:
+                list(request.body)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp.raw = io.BytesIO(b'{"ok": true}')
+            return resp
+
+        def close(self):
+            pass
+
+    def chunks():
+        yield b"abc"
+        yield b"def"
+
+    class IterableChunks:
+        def __iter__(self):
+            return iter((b"abc", b"def"))
+
+    session = requests.Session()
+    session.mount("https://", CaptureAdapter())
+    transport = RequestsTransport(session=session)
+    for body in (chunks(), IterableChunks()):
+        res = transport.request(
+            "PUT",
+            "https://example.test/upload/",
+            headers={"Content-Length": "6", "Content-Type": "application/octet-stream"},
+            data=body,
+        )
+        assert res.status_code == 200
+    assert len(captured) == 2
+    for hdrs in captured:
+        assert hdrs.get("transfer-encoding") == "chunked"
+        assert "content-length" not in hdrs
 
 
 def test_checkpoint_skips_unchanged_digest_when_requested(tmp_path, monkeypatch):

@@ -335,6 +335,7 @@ def restore(
 
     use_isolation = source_isolation_active() if isolate_source is None else bool(isolate_source)
     manifest = read_manifest(root)
+    environment = None
     provisioned_http = False
     if (root / "environment.json").exists():
         from ..provision import ProvisionedEnvironment
@@ -378,7 +379,25 @@ def restore(
 
     named = str(manifest.get("store") or "sqlite")
     if into is None:
-        world = GeneratedWorld(":memory:", kind=named)
+        attached_postgres = bool(
+            named == "postgres"
+            and not (root / "schema.sql").exists()
+            and environment is not None
+            and environment.running
+            and (
+                any("postgres" in service.lower() for service in environment.services)
+                or any(
+                    str(endpoint.get("kind") or "").lower() == "postgres"
+                    for endpoint in environment.service_endpoints
+                )
+            )
+        )
+        if attached_postgres:
+            from ..provision import attached_postgres_store
+
+            world = GeneratedWorld(store=attached_postgres_store(root), kind=named)
+        else:
+            world = GeneratedWorld(":memory:", kind=named)
         # Only where there is one. A world whose records the agent's own code keeps has no
         # database file, and demanding one would make it unrestorable.
         if source.exists() and getattr(world.store, "connection", None) is not None:

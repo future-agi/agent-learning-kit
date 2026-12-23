@@ -139,6 +139,49 @@ _FAILED_TURN_BACKOFF_SECONDS = (5, 10, 20, 40, 60, 60)
 # A turn that changed the workspace before failing doesn't count against the zero-progress
 # failure streak, but only this many are allowed between successes.
 _PARTIAL_TURN_LIMIT = 10
+_SPEND_LIMIT_402_RE = re.compile(
+    r"(?:\b(?:api error|http|status(?:_code)?)\s*[:=]?\s*402\b|model call failed\s*\(402\))",
+    re.IGNORECASE,
+)
+
+
+def _is_spend_limit_error(
+    api_error_status: Any, detail: str, *, from_model_call: bool = True
+) -> bool:
+    """Whether a turn failure is a non-retryable HTTP 402 / run model spend exhaustion.
+
+    Only provider/model failures (``from_model_call=True``) treat generic HTTP 402
+    status codes as model spend exhaustion; broader exception boundaries require the
+    explicit run spend-cap message so an unrelated service's HTTP 402 cannot terminate
+    a design or build."""
+    lowered = (detail or "").lower()
+    if "used its model spend" in lowered or "model spend limit" in lowered:
+        return True
+    if not from_model_call:
+        return False
+    if api_error_status == 402 or str(api_error_status or "").strip() == "402":
+        return True
+    return "402 payment required" in lowered or bool(_SPEND_LIMIT_402_RE.search(detail or ""))
+
+
+def _mark_pending_question_parked(workspace: Path) -> None:
+    """Record that the pending question was parked so a continued attempt mints a fresh message_id."""
+    pending_path = workspace / _PENDING_QUESTION
+    if not pending_path.is_file():
+        return
+    try:
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(pending, dict) or pending.get("parked") is True:
+        return
+    pending = {**pending, "parked": True}
+    temporary = pending_path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(pending, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    temporary.replace(pending_path)
 
 
 def _proof_summary(proofs: dict[str, dict[str, Any]], keys: list[str], counts: dict[str, int]) -> str:
@@ -276,6 +319,7 @@ _JOURNAL = ".futureagi-conversation.json"
 # checkpoint, so a restart after a failed delivery replays the same ending.
 _TURN_ENDINGS = ".futureagi-turn-endings.json"
 _TURN_SPEND = ".futureagi-turn-spend.json"
+_PENDING_CONTINUATION = ".futureagi-pending-continuation.json"
 _ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
@@ -1701,6 +1745,7 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
+            check_opening_health=not getattr(self, "_land_on_turn_complete", False),
             postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
             progress_factory=self._make_progress_bridge,
         )
@@ -1780,6 +1825,7 @@ class HostedChatRuntime:
         # Separate loads leave aim_for/submit_scenario reporting newly added goals missing.
         catalogue = load_catalogue(self.workspace)
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
+        deferred_landing = getattr(self, "_land_on_turn_complete", False)
         stage = open_builder(
             contract,
             brief=environment_brief(contract, self.workspace, overview),
@@ -1788,7 +1834,8 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
-            sealed=not self._control_only(),
+            sealed=not self._control_only() and not deferred_landing,
+            check_opening_health=not deferred_landing,
             # While building, the world itself (tools, data, caller prompt) can still change; once built, only the cast.
             more_servers=self._world_servers(contract, catalogue)
             if world
@@ -2661,6 +2708,8 @@ class HostedChatRuntime:
         return _status_line(self.workspace, kept, state, unapplied, counts)
 
     def _turn_status_note(self) -> str:
+        if getattr(self, "_land_on_turn_complete", False):
+            return ""
         try:
             kept = self._suite_here()
             if not kept:
@@ -3093,6 +3142,7 @@ class HostedChatRuntime:
         activity_task = asyncio.create_task(self._pump_authoring_activity())
         poll_backoff = _CommandPollBackoff()
         try:
+            await self._replay_pending_continuation()
             while not self.stopping.is_set():
                 commands = await self.client.commands()
                 pending = [
@@ -3169,12 +3219,82 @@ class HostedChatRuntime:
             "The build's conversation lease expired, so it could no longer report to the platform",
         )
 
+    def _read_pending_continuation(self) -> str | None:
+        workspace = getattr(self, "workspace", None)
+        if workspace is None:
+            return None
+        path = workspace / _PENDING_CONTINUATION
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        message_id = data.get("message_id")
+        return message_id if isinstance(message_id, str) and message_id else None
+
+    def _clear_pending_continuation(self) -> bool:
+        workspace = getattr(self, "workspace", None)
+        if workspace is None:
+            return False
+        path = workspace / _PENDING_CONTINUATION
+        if not path.is_file():
+            return False
+        path.unlink(missing_ok=True)
+        return True
+
+    async def _replay_pending_continuation(self) -> bool:
+        """Replay a stored ending from an automatic continuation whose completion event was lost."""
+        message_id = self._read_pending_continuation()
+        if not message_id:
+            return False
+        journal = self._read_journal()
+        state = str(journal.get(message_id) or "")
+        ending = self._read_turn_endings().get(message_id)
+        if state in {"completed", "ended"} or ending is not None:
+            await self._handle(
+                {
+                    "sequence": self.client.command_watermark,
+                    "message_id": message_id,
+                    "kind": "continue",
+                    "payload": {"content": ""},
+                }
+            )
+            self._clear_pending_continuation()
+            await self._checkpoint()
+            return True
+        if self._clear_pending_continuation() and getattr(
+            self, "_pending_continuation_checkpointed", False
+        ):
+            await self._checkpoint()
+        return False
+
+    async def _run_continuation(self, said: str) -> None:
+        message_id = str(uuid.uuid4())
+        self._write_dotfile(_PENDING_CONTINUATION, {"message_id": message_id})
+        await self._handle(
+            {
+                "sequence": self.client.command_watermark,
+                "message_id": message_id,
+                "kind": "continue",
+                "payload": {"content": said},
+            }
+        )
+        if self._clear_pending_continuation() and getattr(
+            self, "_pending_continuation_checkpointed", False
+        ):
+            await self._checkpoint()
+
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
         finish_build: when it has saved something that opens more tools, it is reopened with
         them and resumes; otherwise it is told the build is not finished. Waits on the person
         while a question is open, backs off on failed turns, and stops with a build failure
         if turns keep failing or three turns make no progress."""
+        if await self._replay_pending_continuation():
+            return True
         if self._build_is_over():
             return False
         if self._adapting():
@@ -3301,14 +3421,7 @@ class HostedChatRuntime:
                     if asked
                     else "[The build is not finished. Carry on, and call finish_build when it is.]"
                 )
-        await self._handle(
-            {
-                "sequence": self.client.command_watermark,
-                "message_id": str(uuid.uuid4()),
-                "kind": "continue",
-                "payload": {"content": said},
-            }
-        )
+        await self._run_continuation(said)
         return True
 
     async def _fail_on_seal_timeout(
@@ -3340,6 +3453,50 @@ class HostedChatRuntime:
             payload={"text": message, "error": code},
         )
 
+    async def _stop_design_failed(self, code: str, message: str) -> None:
+        """Write the terminal failed result for a hosted design and notify chat so the
+        control process exits cleanly instead of looping or timing out."""
+        tools = getattr(self, "design_tools", None)
+        if tools is not None:
+            fail_fn = getattr(tools, "fail_design", None)
+            if callable(fail_fn):
+                fail_fn(code, message)
+            else:
+                tools.done = True
+                self._write_design_failure_files(code, message)
+        else:
+            self._write_design_failure_files(code, message)
+        client = getattr(self, "client", None)
+        if client is not None and hasattr(client, "checkpoint"):
+            with suppress(Exception):
+                await self._checkpoint()
+        if client is not None and hasattr(client, "emit"):
+            with suppress(Exception):
+                await client.emit(
+                    "assistant_message",
+                    message_id=str(uuid.uuid4()),
+                    stage=getattr(getattr(self, "conversation", None), "stage_name", "builder"),
+                    payload={"text": message, "error": code},
+                )
+
+    def _write_design_failure_files(self, code: str, message: str) -> None:
+        from pydantic import ValidationError
+
+        from .design.hosted import OUTPUT, design_job
+        from .design.hosted import failed as write_design_failed
+
+        try:
+            attempt_id = design_job(self.job).attempt_id
+        except (ValidationError, AttributeError, TypeError):
+            attempt_id = None
+        write_design_failed(
+            self.workspace / OUTPUT,
+            self.workspace,
+            code,
+            message,
+            attempt_id=attempt_id,
+        )
+
     async def _carry_on_designing(self) -> bool:
         """Keep a design at it until finish_design or stop_design: open it again when it saved
         what opens the scenario tools or changed the contract its writers read, and ask again a
@@ -3358,6 +3515,29 @@ class HostedChatRuntime:
             if tools is None:
                 # Not opened yet: the first message opens it.
                 return False
+            if tools.done:
+                return False
+            failed_turns = getattr(self, "_failed_turns", 0)
+            partial_turns = getattr(self, "_partial_turns", 0)
+            if (
+                failed_turns > len(_FAILED_TURN_BACKOFF_SECONDS)
+                or partial_turns > _PARTIAL_TURN_LIMIT
+            ):
+                last_error = getattr(self, "_last_failure_error", "")
+                detail = f" (last error: {last_error})" if last_error else ""
+                message = (
+                    f"Design turns kept failing{detail}, so the design could not go on"
+                )
+                code = (
+                    last_error
+                    if last_error
+                    in {"spend_limit_exceeded", "build_stalled", "build_turn_limit"}
+                    else "model_unavailable"
+                )
+                await self._stop_design_failed(code, message)
+                return False
+            if time.monotonic() < getattr(self, "_retry_at", 0.0):
+                return False
             stage = load_design(self.workspace).stage
             scenario_count = len(
                 list((self.workspace / "scenarios").glob("*/scenario.json"))
@@ -3373,30 +3553,39 @@ class HostedChatRuntime:
                 if tools.done:
                     return True
                 if self._idle_turns >= 3:
+                    reason = (
+                        str((result or {}).get("content", [{}])[0].get("text") or "").strip()
+                        if isinstance(result, dict)
+                        else ""
+                    )
+                    message = (
+                        f"The design made no progress in three turns and could not seal: {reason}"
+                        if reason
+                        else "The design made no progress in three turns and could not seal."
+                    )[:600]
+                    await self._stop_design_failed("design_stalled", message)
                     return False
                 # A customized template can already contain the requested count
                 # while its new source cases still need to be written.
                 said = result["content"][0]["text"]
             elif self._idle_turns >= 3:
+                await self._stop_design_failed(
+                    "design_stalled",
+                    "The design made no progress in three turns, so it stopped.",
+                )
                 return False
             else:
                 said = unfinished(stage)
-            self._idle_turns += 1
+            if not (failed_turns or partial_turns):
+                self._idle_turns += 1
             if tools.reopen:
                 await self.conversation.close()
                 said += " You were reopened with the tools for the current stage. Carry on."
-        await self._handle(
-            {
-                "sequence": self.client.command_watermark,
-                "message_id": str(uuid.uuid4()),
-                "kind": "continue",
-                "payload": {"content": said},
-            }
-        )
+        await self._run_continuation(said)
         return True
 
     async def _resume_question(self) -> str:
-        """The question a design parked on, asked again under its own message id; what to tell
+        """The question a design parked on, asked again under a fresh message id; what to tell
         the session about the answer, or nothing when it parks again."""
         from .design.edits import DesignEditError
         from .design.tools import (
@@ -3891,6 +4080,13 @@ class HostedChatRuntime:
             # once the turn ends so a follow-up turn starts from a fresh workspace instead of
             # seeing unpublished files on disk.
             self._restart_after_turn = True
+            # If a warm sandbox already holds an interactive builder stage, close it so this
+            # deferred-landing turn opens cleanly with sealed=False and check_opening_health=False.
+            if (
+                isinstance(self.conversation, BuilderConversation)
+                and self.conversation.stage is not None
+            ):
+                await self.conversation.close()
         try:
             await self._run_command(
                 sequence=sequence, message_id=message_id, payload=payload
@@ -3953,7 +4149,10 @@ class HostedChatRuntime:
                     for k, v in self._turn_ending(message_id, outcome="failed").items()
                     if k not in {"final_text", "assistant_message_id"}
                 }
-            if state == "completed" and self._nudge is not None:
+            if state == "completed" and (
+                self._nudge is not None
+                or getattr(self, "_land_on_turn_complete", False)
+            ):
                 # The turn's final workspace, holding its result, is what lands.
                 await self.client.emit(
                     "checkpoint_committed",
@@ -4127,7 +4326,17 @@ class HostedChatRuntime:
                     if isinstance(exc, StageStalled)
                     else f"I couldn't complete that turn: {_turn_exception_reason(exc)}"
                 ),
-                "build_stalled" if isinstance(exc, StageStalled) else type(exc).__name__,
+                (
+                    "spend_limit_exceeded"
+                    if _is_spend_limit_error(
+                        getattr(exc, "status_code", None),
+                        str(exc),
+                        from_model_call=False,
+                    )
+                    else "build_stalled"
+                    if isinstance(exc, StageStalled)
+                    else type(exc).__name__
+                ),
                 progressed=(
                     progress_before is not None
                     and progress_after is not None
@@ -4139,6 +4348,8 @@ class HostedChatRuntime:
         await queue.put(None)
         await pump
         if interrupted_by is not None:
+            ending = self._end_turn(message_id, "interrupted")
+            self._journal_unsuccessful(journal, message_id)
             if emitted_text:
                 await self.client.emit(
                     "assistant_message",
@@ -4163,8 +4374,6 @@ class HostedChatRuntime:
                     ),
                 },
             )
-            ending = self._end_turn(message_id, "interrupted")
-            self._journal_unsuccessful(journal, message_id)
             checkpoint = await self._checkpoint()
             await self.client.emit(
                 "checkpoint_committed",
@@ -4208,7 +4417,12 @@ class HostedChatRuntime:
         saved, _unsealed = await self._publish_if_changed()
         if saved:
             final_text = f"{final_text}\n\n{_redact(saved)}".strip()
-        if self._last_health and not self._last_health.startswith("Healthy") and not self._control_only():
+        if (
+            self._last_health
+            and not self._last_health.startswith("Healthy")
+            and not self._control_only()
+            and not getattr(self, "_land_on_turn_complete", False)
+        ):
             problems = [line for line in self._last_health.splitlines() if line.strip()]
             final_text = (
                 f"{final_text}\n\nStill open from the last health check ({len(problems)}): "
@@ -4216,7 +4430,10 @@ class HostedChatRuntime:
                 + ("; and more" if len(problems) > 3 else "")
             ).strip()
         self._last_health = ""
-        if open_review := self._review_line():
+        if (
+            not getattr(self, "_land_on_turn_complete", False)
+            and (open_review := self._review_line())
+        ):
             final_text = f"{final_text}\n\n{open_review}".strip()
         await self._report_again_if_written()
         overview = await self._overview()
@@ -4322,21 +4539,48 @@ class HostedChatRuntime:
         before composing it."""
         waits = _FAILED_TURN_BACKOFF_SECONDS
         self._last_failure_error = error
-        if error in {"build_stalled", "build_turn_limit"} and self._control_only() and not self._side_chat():
+        if (
+            error in {"build_stalled", "build_turn_limit", "spend_limit_exceeded"}
+            and self._control_only()
+            and not self._side_chat()
+        ):
             text = f"{text.rstrip()} The build stopped and will not retry automatically."
-            self._write_build_failure(FailureDomain.ARTIFACT, error, text, retryable=False)
+            domain = (
+                FailureDomain.INFRASTRUCTURE
+                if error == "spend_limit_exceeded"
+                else FailureDomain.ARTIFACT
+            )
+            self._write_build_failure(domain, error, text, retryable=False)
         if progressed:
             self._partial_turns += 1
             self._retry_at = time.monotonic() + waits[0]
         else:
             self._failed_turns += 1
             self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
+        # A failed design on a terminal limit (spend cap, loop stall, turn limit) must write
+        # its terminal result before checkpointing so it exits cleanly instead of looping.
+        if (
+            self._designing()
+            and error in {"spend_limit_exceeded", "build_stalled", "build_turn_limit"}
+        ):
+            tools = getattr(self, "design_tools", None)
+            if tools is not None:
+                fail_fn = getattr(tools, "fail_design", None)
+                if callable(fail_fn):
+                    fail_fn(error, text)
+                else:
+                    tools.done = True
+                    self._write_design_failure_files(error, text)
+            else:
+                self._write_design_failure_files(error, text)
         # A failed adaptation must not buy another model turn or proof silently.
         # Keep the terminal result before checkpointing so reopening cannot retry it.
         if self._adapting() and self.workbench is not None and not self.workbench.done:
             from .adaptation.errors import turn_failure_code
 
             self.workbench.fail(turn_failure_code(error, text), text)
+        ending = self._end_turn(message_id, "failed", error=error, message=text)
+        self._journal_unsuccessful(journal, message_id)
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
@@ -4344,8 +4588,6 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload={"text": text, "error": error},
         )
-        ending = self._end_turn(message_id, "failed", error=error, message=text)
-        self._journal_unsuccessful(journal, message_id)
         await self._checkpoint()
         await self.client.emit(
             "turn_completed",
@@ -4521,13 +4763,16 @@ class HostedChatRuntime:
                     await _flush_pending_deltas()
                     if event.detail.get("outcome") == "failed":
                         reason = event.detail.get("stop_reason")
-                        if reason in {"read_loop", "validation_loop"}:
+                        err_text = str(event.detail.get("error") or "stage failed")
+                        if _is_spend_limit_error(
+                            event.detail.get("api_error_status"), err_text
+                        ):
+                            self._terminal_turn_failure = "spend_limit_exceeded"
+                        elif reason in {"read_loop", "validation_loop"}:
                             self._terminal_turn_failure = "build_stalled"
                         elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
                             self._terminal_turn_failure = "build_turn_limit"
-                        turn_failures.append(
-                            str(event.detail.get("error") or "stage failed")
-                        )
+                        turn_failures.append(err_text)
                 stage = str(event.detail.get("stage") or self.conversation.stage_name)
                 invocation_id = str(
                     event.detail.get("invocation_id") or fallback_invocation_id
@@ -4763,9 +5008,14 @@ class HostedChatRuntime:
         except (OSError, ValueError):
             pending = {}
         # A restored question was cleaned on its way to the platform, so both sides are cleaned
-        # before they are compared; otherwise a resumed turn would ask the same question twice.
+        # before they are compared; otherwise a same-attempt recovery would ask the same question
+        # twice. When resuming a parked question after continue_customization (tool_name == "resume"
+        # or marked parked), always mint a fresh message_id because the platform closed the prior
+        # question message when the parked turn ended.
         if (
-            redact_strings(pending.get("question")) == redact_strings(question)
+            tool_name != "resume"
+            and not pending.get("parked")
+            and redact_strings(pending.get("question")) == redact_strings(question)
             and redact_strings(pending.get("options")) == redact_strings(options)
             and pending.get("message_id")
         ):
@@ -4949,6 +5199,7 @@ class HostedChatRuntime:
                 is_error=True,
                 from_the_cli=bool(asked),
             )
+        _mark_pending_question_parked(self.workspace)
         await self._checkpoint()
         resume_stage, failed_stage = checkpoint_resume_point(self.workspace)
         field_options = [
@@ -4991,6 +5242,7 @@ class HostedChatRuntime:
         from .design.hosted import OUTPUT, design_job
         from .design.tools import FINISHED_MARKER, PARKED, RESULT
 
+        _mark_pending_question_parked(self.workspace)
         await self._checkpoint()
         attempt_id = design_job(self.job).attempt_id
         output = self.workspace / OUTPUT
@@ -5098,6 +5350,9 @@ class HostedChatRuntime:
                 turn_spend = self._read_turn_spend()
                 if turn_spend:
                     files[_TURN_SPEND] = turn_spend
+                pending_continuation = self._read_pending_continuation()
+                if pending_continuation:
+                    files[_PENDING_CONTINUATION] = {"message_id": pending_continuation}
                 await self.client.append_session(
                     self._coordinator_state_key(),
                     [
@@ -5109,6 +5364,7 @@ class HostedChatRuntime:
                     ],
                 )
                 self._checkpointed_journal = dict(current_journal)
+                self._pending_continuation_checkpointed = bool(pending_continuation)
                 for key, ending in new_endings.items():
                     if self._pending_endings.get(key) is ending:
                         del self._pending_endings[key]
@@ -5125,12 +5381,14 @@ class HostedChatRuntime:
             self._record_turn_spend()
             self._consolidate_ending_shards()
             previous_digest = getattr(self.client, "_last_checkpoint_digest", None)
+            pending_continuation = self._read_pending_continuation()
             if not force and isinstance(self.client, ConversationClient):
                 result = await self.client.checkpoint(
                     self.workspace, skip_if_unchanged=True
                 )
             else:
                 result = await self.client.checkpoint(self.workspace)
+            self._pending_continuation_checkpointed = bool(pending_continuation)
             # Only per-tool checkpoints advance the tool debounce timer; turn-boundary
             # checkpoints (force=True) reset it so the next turn's first write persists.
             self._last_tool_checkpoint_at = None if force else time.monotonic()
@@ -5204,7 +5462,7 @@ class HostedChatRuntime:
             }
             if terminal:
                 files[_JOURNAL] = {**files.get(_JOURNAL, {}), **terminal}
-        for name in (_JOURNAL, _PENDING_QUESTION, _TURN_SPEND):
+        for name in (_JOURNAL, _PENDING_QUESTION, _TURN_SPEND, _PENDING_CONTINUATION):
             path = self.workspace / name
             if name in files:
                 temporary = path.with_suffix(".tmp")
@@ -5215,6 +5473,7 @@ class HostedChatRuntime:
         path = self.workspace / _TURN_ENDINGS
         # Install the reconciled snapshot before discarding superseded local shards.
         self._checkpointed_journal = dict(journal_state)
+        self._pending_continuation_checkpointed = _PENDING_CONTINUATION in files
         self._endings = reconciled
         self._pending_endings = local_only
         if self._endings:
