@@ -2022,6 +2022,16 @@ class OutboundAdapter:
 
     # -- artifacts (uploaded+acked BEFORE the referencing receipt) --------------------------
 
+    def corpus_media_uploader(self) -> Any:
+        """Return a ``CorpusMediaUploader`` wired to this adapter's ``upload_artifact``."""
+        from .corpora.releases import hosted_media_uploader_for
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        return hosted_media_uploader_for(self, loop=loop)
+
     async def upload_artifact_file(
         self,
         path: Path,

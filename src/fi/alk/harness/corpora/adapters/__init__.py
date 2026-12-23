@@ -75,11 +75,11 @@ class CorpusAdapter(ABC):
         return {}
 
 
-from .fleurs import FleursAdapter
-from .latex_ocr import LatexOcrAdapter, LatexOcrFixtureAdapter
-from .nayana_ocr import NayanaOcrAdapter
-from .sarvam_ocr import SarvamOcrAdapter
-from .street_geolocation import StreetGeolocationAdapter
+from .fleurs import FleursAdapter  # noqa: E402
+from .latex_ocr import LatexOcrAdapter, LatexOcrFixtureAdapter  # noqa: E402
+from .nayana_ocr import NayanaOcrAdapter  # noqa: E402
+from .sarvam_ocr import SarvamOcrAdapter  # noqa: E402
+from .street_geolocation import StreetGeolocationAdapter  # noqa: E402
 
 ADAPTERS: dict[str, type[CorpusAdapter]] = {
     FleursAdapter.name: FleursAdapter,
@@ -98,6 +98,11 @@ def get_adapter(name: str) -> CorpusAdapter:
     return cls()
 
 
+from ....synth.adapter import SyntheticCorpusAdapter  # noqa: E402
+
+ADAPTERS[SyntheticCorpusAdapter.name] = SyntheticCorpusAdapter
+
+
 __all__ = [
     "ADAPTERS",
     "CorpusAdapter",
@@ -107,5 +112,6 @@ __all__ = [
     "NayanaOcrAdapter",
     "SarvamOcrAdapter",
     "StreetGeolocationAdapter",
+    "SyntheticCorpusAdapter",
     "get_adapter",
 ]

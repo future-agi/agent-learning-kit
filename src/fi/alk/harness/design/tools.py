@@ -108,7 +108,31 @@ APPROVAL_OPTIONS = [
 MODALITY_OPTIONS = [
     {"id": "chat", "label": "Chat", "description": "People type to the agent"},
     {"id": "voice", "label": "Voice call", "description": "People speak to the agent on a call"},
+    {
+        "id": "ocr_document",
+        "label": "OCR / Document",
+        "description": "Synthetic document images for OCR and field extraction",
+    },
+    {
+        "id": "speech_asr",
+        "label": "Speech / ASR",
+        "description": "Synthetic spoken audio for speech recognition and transcription",
+    },
+    {
+        "id": "multimodal_vqa",
+        "label": "Multimodal VQA",
+        "description": "Synthetic charts, UI screens, and visual reasoning tasks",
+    },
+    {
+        "id": "procedural_sim",
+        "label": "Procedural simulation",
+        "description": "Solver-verified procedural planning and reasoning environments",
+    },
 ]
+
+_MODALITY_LABELS: dict[str, str] = {
+    option["id"]: option["label"] for option in MODALITY_OPTIONS
+}
 
 Approve = Callable[[str, list[dict[str, str]]], Awaitable[str | Answer]]
 
@@ -140,11 +164,13 @@ def approval_question(name: str, proposal: Proposal) -> str:
         "\n\nUse cases:\n- " + "\n- ".join(proposal.use_cases)
     )
     if proposal.modality:
-        question += f"\n\nAgent type: {'Voice call' if proposal.modality == 'voice' else 'Chat'}"
+        label = _MODALITY_LABELS.get(proposal.modality, proposal.modality)
+        question += f"\n\nAgent type: {label}"
         if proposal.modality_reason:
             question += f" - {proposal.modality_reason}"
     else:
-        question += "\n\nHow do people reach this agent? Chat or Voice call"
+        options_text = ", ".join(option["label"] for option in MODALITY_OPTIONS)
+        question += f"\n\nWhat kind of environment is this? {options_text}"
     for section in ("records", "tools", "rules", "people", "dependencies"):
         items = getattr(proposal, section)
         if items:
@@ -520,9 +546,10 @@ class DesignTools:
                 f"\nThe person's answer is the agent type: {chosen}. Propose again with "
                 f"modality {chosen}."
             )
+        modality_names = ", ".join(get_args(Modality))
         return (
-            "\nThe agent type (chat or voice) is not set: ask how people reach this agent, "
-            "then propose again with modality."
+            f"\nThe agent type ({modality_names}) is not set: ask which modality this "
+            "environment targets, then propose again with modality."
         )
 
     def answer_proposal(self, answer: str, edits: dict[str, Any] | None = None) -> bool:
@@ -1354,7 +1381,7 @@ class DesignTools:
                     "tool and what it changes, the rules, the data, what failure looks like) and "
                     "the use cases every scenario belongs to. List the proposed records (tables, not real personal data), "
                     "tools, rules and people (roles, not names), one readable line per item. Use empty lists "
-                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Set modality (chat or voice) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
+                    "where none are needed. When directly proposing an approved public document rule, keep its wording so its source page can be linked. Never copy private content. List unsupported external integrations in dependencies so the person can choose to simulate or omit each. Set modality (chat, voice, ocr_document, speech_asr, multimodal_vqa, or procedural_sim) with modality_reason when the cues settle it; leave it out when not. Waits for their answer.",
                     schema(
                         {
                             "one_liner": str,

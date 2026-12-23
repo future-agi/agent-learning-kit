@@ -46,23 +46,60 @@ SPDX_SHA256: Mapping[str, str] = MappingProxyType(
     {spdx: hashlib.sha256(raw).hexdigest() for spdx, raw in _TEXTS.items()}
 )
 
+SYNTHETIC_LICENSE_SPDX = "LicenseRef-FutureAGI-Synthetic"
+_SYNTHETIC_LICENSE_TEXT: bytes = (
+    "Future AGI Synthetic Corpus License (LicenseRef-FutureAGI-Synthetic)\n"
+    "\n"
+    "Copyright (c) Future AGI, Inc.\n"
+    "\n"
+    "1. Scope. This license applies to synthetic evaluation and training corpora\n"
+    "   generated programmatically by the Future AGI Agent Learning Kit (ALK)\n"
+    "   Synthetic Modality Engine.\n"
+    "2. Commercial Hosting & Use. Subject to Section 3, Future AGI and licensed\n"
+    "   customers may host, reproduce, evaluate, and train models on synthetic\n"
+    "   corpora generated solely from permissive assets and local generators.\n"
+    "3. Cloud TTS Restriction. Any synthetic audio corpus generated using a\n"
+    "   third-party cloud text-to-speech provider (including Vertex, Gemini,\n"
+    "   Cartesia, or OpenAI) is marked evaluation_only=true by default and may\n"
+    "   not be used for model training unless the customer has explicitly opted\n"
+    "   in under applicable enterprise provider terms.\n"
+    "4. Attribution & Provenance. Sealed corpus bundles MUST retain proofs.json\n"
+    "   recording the SynthSpec digest, generator versions, fonts, and TTS\n"
+    "   backend provenance.\n"
+).encode("utf-8")
+
+_CUSTOM_TEXTS: dict[str, bytes] = {
+    SYNTHETIC_LICENSE_SPDX: _SYNTHETIC_LICENSE_TEXT,
+}
+CUSTOM_LICENSE_TEXTS: Mapping[str, bytes] = MappingProxyType(_CUSTOM_TEXTS)
+CUSTOM_LICENSE_SHA256: Mapping[str, str] = MappingProxyType(
+    {spdx: hashlib.sha256(raw).hexdigest() for spdx, raw in _CUSTOM_TEXTS.items()}
+)
+
 
 def license_text_sha256(spdx: str) -> str:
-    """Return the lowercase 64-hex SHA-256 digest of the canonical SPDX license text.
+    """Return the lowercase 64-hex SHA-256 digest of the canonical SPDX or LicenseRef text.
 
     Raises :class:`KeyError` for unknown or unverified SPDX identifiers so adapters
     cannot ship fabricated hashes.
     """
-    if not isinstance(spdx, str) or spdx not in SPDX_TEXTS:
-        raise KeyError(
-            f"Unknown SPDX license identifier {spdx!r}; supported: {sorted(SPDX_TEXTS)}"
-        )
-    return hashlib.sha256(SPDX_TEXTS[spdx]).hexdigest()
+    if isinstance(spdx, str):
+        if spdx in SPDX_TEXTS:
+            return hashlib.sha256(SPDX_TEXTS[spdx]).hexdigest()
+        if spdx in CUSTOM_LICENSE_TEXTS:
+            return hashlib.sha256(CUSTOM_LICENSE_TEXTS[spdx]).hexdigest()
+    supported = sorted(set(SPDX_TEXTS) | set(CUSTOM_LICENSE_TEXTS))
+    raise KeyError(
+        f"Unknown SPDX license identifier {spdx!r}; supported: {supported}"
+    )
 
 
 __all__ = [
+    "CUSTOM_LICENSE_SHA256",
+    "CUSTOM_LICENSE_TEXTS",
     "SPDX_IDS",
     "SPDX_SHA256",
     "SPDX_TEXTS",
+    "SYNTHETIC_LICENSE_SPDX",
     "license_text_sha256",
 ]

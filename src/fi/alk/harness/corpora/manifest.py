@@ -39,9 +39,10 @@ from ..releases import (
 )
 from .verdict import RewardUnit
 
+SYNTHETIC_SPDX = "LicenseRef-FutureAGI-Synthetic"
 # Commercial licenses permitted for Future AGI-hosted system releases.
 COMMERCIAL_HOSTABLE_SPDX: frozenset[str] = frozenset(
-    {"CC0-1.0", "CC-BY-4.0", "CC-BY-SA-4.0", "Apache-2.0", "MIT"}
+    {"CC0-1.0", "CC-BY-4.0", "CC-BY-SA-4.0", "Apache-2.0", "MIT", SYNTHETIC_SPDX}
 )
 # Non-commercial licenses strictly restricted to customer BYO releases (never hosted by us).
 BYO_ONLY_SPDX: frozenset[str] = frozenset({"CC-BY-NC-4.0"})
@@ -641,6 +642,7 @@ __all__ = [
     "DEFAULT_REMOTE_MAX_ROW_GROUP_BYTES",
     "MAX_BLIND_TASKS",
     "MAX_CORPUS_SOURCES",
+    "SYNTHETIC_SPDX",
     "UNVERIFIED_SPDX",
     "CorpusDocument",
     "CorpusLicense",

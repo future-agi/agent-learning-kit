@@ -16,6 +16,7 @@ acoustic operators do (a codec round-trip on a transcript is a contract error).
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -100,6 +101,140 @@ def resample_8k(pcm: np.ndarray, *, source_rate: int) -> np.ndarray:
     idx = (np.arange(n_out, dtype=np.float64) * factor).astype(np.int64)
     idx = np.clip(idx, 0, samples.size - 1)
     return samples[idx].astype(np.float32, copy=False)
+
+
+def _validate_sample_rate(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a positive integer")
+    sr = int(value)
+    if sr <= 0:
+        raise ValueError(f"{name} must be positive")
+    return sr
+
+
+def _sinc_resample(
+    samples: np.ndarray,
+    *,
+    n_out: int,
+    step: float,
+    cutoff_scale: float,
+    num_zeros: int = 20,
+    kaiser_beta: float = 6.5,
+    rational_up: int | None = None,
+    rational_down: int | None = None,
+) -> np.ndarray:
+    """Pure-numpy Kaiser-windowed sinc resampler (no scipy/soxr).
+
+    Evaluates ``n_out`` output samples at continuous input coordinates
+    ``t_m = m * step`` using a band-limited Kaiser-windowed sinc kernel
+    (anti-aliasing cutoff ``0.90 * cutoff_scale * Nyquist``).
+    """
+
+    n_in = int(samples.size)
+    if n_in == 0 or n_out <= 0:
+        return np.zeros(0, dtype=np.float64)
+
+    rolloff = 0.90
+    cutoff = min(1.0, float(cutoff_scale)) * rolloff
+    radius = float(num_zeros) / cutoff
+    half = int(math.ceil(radius)) + 1
+    offsets = np.arange(-half, half + 1, dtype=np.int64)
+    kernel_len = int(offsets.size)
+    i0_beta = float(np.i0(kaiser_beta))
+    out = np.empty(n_out, dtype=np.float64)
+
+    def _compute_weights(fracs: np.ndarray) -> np.ndarray:
+        d = fracs[:, None] - offsets[None, :]
+        u = d / radius
+        in_window = np.abs(u) <= 1.0
+        win = np.zeros_like(d, dtype=np.float64)
+        win[in_window] = (
+            np.i0(kaiser_beta * np.sqrt(1.0 - u[in_window] ** 2)) / i0_beta
+        )
+        w = cutoff * np.sinc(cutoff * d) * win
+        row_sum = w.sum(axis=1, keepdims=True)
+        row_sum = np.where(np.abs(row_sum) > 1e-12, row_sum, 1.0)
+        return w / row_sum
+
+    if (
+        rational_up is not None
+        and rational_down is not None
+        and rational_up <= 512
+    ):
+        fracs = np.arange(rational_up, dtype=np.float64) / float(rational_up)
+        kernel_table = _compute_weights(fracs)
+        chunk = max(1, 1_500_000 // kernel_len)
+        for start in range(0, n_out, chunk):
+            end = min(start + chunk, n_out)
+            m = np.arange(start, end, dtype=np.int64)
+            prod = m * rational_down
+            centers = prod // rational_up
+            phases = prod % rational_up
+            idx = np.clip(centers[:, None] + offsets[None, :], 0, n_in - 1)
+            out[start:end] = np.einsum("ij,ij->i", samples[idx], kernel_table[phases])
+        return out
+
+    chunk = max(1, 500_000 // kernel_len)
+    for start in range(0, n_out, chunk):
+        end = min(start + chunk, n_out)
+        t = np.arange(start, end, dtype=np.float64) * float(step)
+        centers = np.floor(t).astype(np.int64)
+        fracs = t - centers
+        weights = _compute_weights(fracs)
+        idx = np.clip(centers[:, None] + offsets[None, :], 0, n_in - 1)
+        out[start:end] = np.einsum("ij,ij->i", samples[idx], weights)
+    return out
+
+
+def resample_pcm(pcm: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Deterministic pure-numpy windowed-sinc mono PCM resampler for arbitrary
+    positive sample rates (e.g., 24000 → 16000, 24000 → 8000, 44100 → 16000).
+
+    Applies a Kaiser-windowed sinc low-pass anti-aliasing filter before
+    downsampling so frequencies above the target Nyquist do not alias.
+    Preserves ``float64`` inputs as ``float64`` and returns ``float32`` for
+    ``float32`` or other numeric inputs.
+    """
+
+    if isinstance(pcm, (str, bytes)):
+        raise ValueError(
+            "resample_pcm needs a real audio channel (rung 2 loopback transport or "
+            "above); a text/transcript input is a contract error"
+        )
+    src = _validate_sample_rate(src_sr, name="src_sr")
+    dst = _validate_sample_rate(dst_sr, name="dst_sr")
+    arr = np.asarray(pcm)
+    if arr.ndim != 1:
+        raise ValueError(
+            f"resample_pcm expects a 1-D mono PCM array; got shape {arr.shape}"
+        )
+    out_dtype = np.float64 if arr.dtype == np.float64 else np.float32
+    samples = arr.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(samples)):
+        raise ValueError("resample_pcm input must contain only finite values")
+    if samples.size == 0:
+        return np.zeros(0, dtype=out_dtype)
+    if src == dst:
+        return samples.astype(out_dtype, copy=True)
+
+    n_out = int(round(samples.size * dst / src))
+    if n_out <= 0:
+        return np.zeros(0, dtype=out_dtype)
+
+    g = math.gcd(src, dst)
+    up = dst // g
+    down = src // g
+    step = float(src) / float(dst)
+    cutoff_scale = min(1.0, float(dst) / float(src))
+    resampled = _sinc_resample(
+        samples,
+        n_out=n_out,
+        step=step,
+        cutoff_scale=cutoff_scale,
+        rational_up=up,
+        rational_down=down,
+    )
+    return resampled.astype(out_dtype, copy=False)
 
 
 # --- G.711 μ-law companding (vectorized numpy, ITU-T G.711) -----------------

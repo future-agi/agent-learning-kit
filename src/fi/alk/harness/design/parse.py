@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import unicodedata
+import wave
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ class DocumentError(Exception):
 
 def kind_of(path: Path) -> str:
     """The document's kind from its signature, not its name alone."""
-    head = path.read_bytes()[:8]
+    head = path.read_bytes()[:16]
     suffix = path.suffix.lower()
     if head.startswith(b"%PDF-"):
         return "pdf"
@@ -45,6 +46,12 @@ def kind_of(path: Path) -> str:
         if suffix in (".docx", ".xlsx"):
             return suffix[1:]
         raise DocumentError(f"{path.name}: a zip that is not .docx or .xlsx")
+    if suffix == ".png" and head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "sample"
+    if suffix in (".jpg", ".jpeg") and head.startswith(b"\xff\xd8\xff"):
+        return "sample"
+    if suffix == ".wav" and len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "sample"
     if suffix in (".csv", ".tsv", ".json", ".jsonl", ".txt", ".md"):
         try:
             path.read_bytes().decode("utf-8")
@@ -196,6 +203,59 @@ def _json(path: Path, lines: bool) -> list[tuple[str, Any]]:
     return [("text", json.dumps(value, indent=2, ensure_ascii=False))]
 
 
+def _sample(path: Path) -> list[tuple[str, Any]]:
+    """Extract style-only metadata for .png/.jpg/.jpeg/.wav samples without raw media bytes."""
+    suffix = path.suffix.lower()
+    size_bytes = path.stat().st_size
+    if suffix == ".wav":
+        try:
+            with wave.open(str(path), "rb") as reader:
+                sample_rate = int(reader.getframerate())
+                channels = int(reader.getnchannels())
+                sample_width_bytes = int(reader.getsampwidth())
+                frame_count = int(reader.getnframes())
+        except (wave.Error, EOFError, OSError) as exc:
+            raise DocumentError(f"{path.name}: could not read WAV metadata") from exc
+        duration_seconds = round(frame_count / sample_rate, 3) if sample_rate > 0 else 0.0
+        metadata: dict[str, Any] = {
+            "channels": channels,
+            "duration_seconds": duration_seconds,
+            "format": "WAV",
+            "frame_count": frame_count,
+            "media_type": "audio",
+            "note": "Style-only sample metadata; raw customer audio bytes are excluded.",
+            "sample_rate": sample_rate,
+            "sample_width_bytes": sample_width_bytes,
+            "size_bytes": size_bytes,
+            "style_only": True,
+        }
+        return [("metadata", json.dumps(metadata, indent=2, sort_keys=True))]
+
+    from PIL import Image
+
+    try:
+        with Image.open(path) as image:
+            width, height = (int(image.size[0]), int(image.size[1]))
+            fmt = str(image.format or ("PNG" if suffix == ".png" else "JPEG")).upper()
+            mode = str(image.mode or "")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise DocumentError(f"{path.name}: could not read image metadata") from exc
+    if width <= 0 or height <= 0:
+        raise DocumentError(f"{path.name}: invalid image dimensions")
+    metadata = {
+        "aspect_ratio": round(width / height, 4),
+        "format": fmt,
+        "height": height,
+        "media_type": "image",
+        "mode": mode,
+        "note": "Style-only sample metadata; raw customer image bytes are excluded.",
+        "size_bytes": size_bytes,
+        "style_only": True,
+        "width": width,
+    }
+    return [("metadata", json.dumps(metadata, indent=2, sort_keys=True))]
+
+
 def parse(source: Path) -> tuple[str, list[tuple[str, Any]]]:
     kind = kind_of(source)
     parts = {
@@ -208,6 +268,7 @@ def parse(source: Path) -> tuple[str, list[tuple[str, Any]]]:
         "jsonl": lambda path: _json(path, lines=True),
         "txt": lambda path: [("text", path.read_text(encoding="utf-8"))],
         "md": lambda path: [("text", path.read_text(encoding="utf-8"))],
+        "sample": _sample,
     }[kind](source)
     return kind, parts
 

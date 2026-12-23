@@ -38,7 +38,14 @@ from .manifest import (
     seal_corpus_suite,
     validate_license,
 )
-from .releases import DEFAULT_CORPUS_TERMINAL, CorpusReleases, select_blind_handles
+from .releases import (
+    DEFAULT_CORPUS_TERMINAL,
+    CorpusMediaArtifact,
+    CorpusMediaUploader,
+    CorpusReleases,
+    hosted_media_uploader_for,
+    select_blind_handles,
+)
 from .render import (
     RenderCache,
     render_audio,
@@ -73,6 +80,8 @@ __all__ = [
     "CorpusAdapter",
     "CorpusDocument",
     "CorpusLicense",
+    "CorpusMediaArtifact",
+    "CorpusMediaUploader",
     "CorpusReleases",
     "CorpusRoster",
     "CorpusSuiteV1",
@@ -103,6 +112,7 @@ __all__ = [
     "exact_match",
     "fleurs_remote_row_transform",
     "get_adapter",
+    "hosted_media_uploader_for",
     "index_corpus",
     "index_remote_corpus",
     "is_corpus_bundle",

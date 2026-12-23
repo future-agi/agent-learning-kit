@@ -107,7 +107,14 @@ class Proposal(BaseModel):
     use_cases: list[str] = Field(min_length=1)
 
 
-Modality = Literal["chat", "voice"]
+Modality = Literal[
+    "chat",
+    "voice",
+    "ocr_document",
+    "speech_asr",
+    "multimodal_vqa",
+    "procedural_sim",
+]
 
 # Heard by the person, not read by the builder: audio proposes a voice agent and is never reviewed.
 AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")

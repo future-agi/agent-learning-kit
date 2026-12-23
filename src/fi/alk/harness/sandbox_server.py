@@ -2683,7 +2683,10 @@ def _authorize(authorization: str | None = Header(default=None)) -> None:
 
 
 def create_app(
-    root: Path | None = None, releases: Any | None = None, serve_rl: bool | None = None
+    root: Path | None = None,
+    releases: Any | None = None,
+    serve_rl: bool | None = None,
+    media_uploader: Any | None = None,
 ) -> FastAPI:
     """The sandbox app. With ``releases``, it also serves the external-trainer protocol.
 
@@ -2910,7 +2913,7 @@ def create_app(
     # would mean a second port to open and a second auth story. Absent otherwise, so a sandbox
     # running an ordinary simulation exposes no trainer surface at all.
     if releases is None and serve_rl:
-        releases = _ServedReleases()
+        releases = _ServedReleases(media_uploader=media_uploader)
 
         @app.post("/rl/serve", dependencies=[Depends(_authorize)])
         def serve_rl_environment(request: ServeRequest) -> dict[str, Any]:
@@ -3078,9 +3081,10 @@ class _ServedReleases:
     `/list_environments` is empty: an unloaded RL sandbox offers a trainer nothing to drive.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, media_uploader: Any | None = None) -> None:
         self._loaded: Any | None = None
         self._request: ServeRequest | None = None
+        self._media_uploader: Any | None = media_uploader
         self._lock = threading.Lock()
 
     def serve(self, root: Path, request: ServeRequest) -> dict[str, Any]:
@@ -3139,7 +3143,9 @@ class _ServedReleases:
                     if built
                     else self._bench_releases(bundle, request)
                     if bench
-                    else self._bundle_releases(bundle, request)
+                    else self._bundle_releases(
+                        bundle, request, media_uploader=self._media_uploader
+                    )
                 )
             except ReleaseError as exc:
                 raise HTTPException(
@@ -3351,7 +3357,28 @@ class _ServedReleases:
         return BenchReleases(bundle, roster=request.roster)
 
     @staticmethod
-    def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
+    def _default_hosted_media_uploader() -> Any | None:
+        from .corpora.releases import hosted_media_uploader_for
+        from .outbound import CAPABILITIES_PATH, ArtifactsClient, load_capabilities
+
+        cap_path = Path(os.getenv("ALK_HOSTED_CAPABILITIES_PATH") or CAPABILITIES_PATH)
+        if not cap_path.is_file():
+            return None
+        try:
+            capabilities = load_capabilities(cap_path)
+            client = ArtifactsClient(capabilities)
+        except Exception:  # noqa: BLE001 - optional hosted uploader must never break /rl/serve
+            logger.debug("hosted corpus media uploader unavailable at %s", cap_path)
+            return None
+        return hosted_media_uploader_for(client)
+
+    @staticmethod
+    def _bundle_releases(
+        bundle: Path,
+        request: ServeRequest,
+        *,
+        media_uploader: Any | None = None,
+    ) -> Any:
         from .bundle_releases import BundleReleases
         from .corpora import CorpusReleases, is_corpus_bundle
         from .corpora.storage import CorpusAccess
@@ -3383,7 +3410,16 @@ class _ServedReleases:
             else:
                 access = CorpusAccess(root=bundle)
             _lock_owner_only(bundle)
-            return CorpusReleases([(env_dir, suite_dir)], access=access)
+            effective_uploader = (
+                media_uploader
+                if media_uploader is not None
+                else _ServedReleases._default_hosted_media_uploader()
+            )
+            return CorpusReleases(
+                [(env_dir, suite_dir)],
+                access=access,
+                media_uploader=effective_uploader,
+            )
 
         return BundleReleases(
             [(env_dir, suite_dir)],

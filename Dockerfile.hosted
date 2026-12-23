@@ -23,6 +23,8 @@ RUN apt-get update \
       xvfb openbox x11vnc xauth xdotool scrot x11-utils wmctrl xclip \
       at-spi2-core python3-gi gir1.2-atspi-2.0 dbus-x11 python3-tk \
       xterm mousepad pcmanfm inkscape fontconfig fonts-dejavu-core \
+      fonts-noto-core fonts-liberation2 \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/* \
     && command -v Xvfb && command -v xdotool && command -v xauth && command -v x11vnc && command -v inkscape
 
@@ -360,6 +362,60 @@ RUN install -d -o root -g root -m 0755 \
     && chmod -R a+rX,a-w /opt/designworld-fonts
 ENV ALK_DESIGNWORLD_FONTS_DIR=/opt/designworld-fonts
 
+# Build-time fetched KaTeX v0.16.21 offline math typesetting assets (MIT; never committed to git).
+# Fetched with pinned SHA-256 digests alongside upstream LICENSE into /opt/katex/.
+RUN install -d -o root -g root -m 0755 /opt/katex \
+    && curl -fsSL -o /tmp/katex-v0.16.21.tar.gz \
+       "https://github.com/KaTeX/KaTeX/releases/download/v0.16.21/katex.tar.gz" \
+    && curl -fsSL -o /opt/katex/LICENSE \
+       "https://raw.githubusercontent.com/KaTeX/KaTeX/v0.16.21/LICENSE" \
+    && printf '%s\n' \
+       'f4847baffac99915b0ce2fff4bca25c28b7a17c174f5ebed36b71722115d1e40  /tmp/katex-v0.16.21.tar.gz' \
+       '766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3  /opt/katex/LICENSE' \
+       | sha256sum -c - \
+    && tar --no-same-owner -xzf /tmp/katex-v0.16.21.tar.gz --strip-components=1 -C /opt/katex --wildcards \
+       'katex/katex.min.js' 'katex/katex.min.css' 'katex/fonts/*.woff2' \
+    && printf '%s\n' \
+       '863811e2baa0849c77bc92d26d44f4d0a4843c2a8ab52c462017dea57316e4d8  /opt/katex/katex.min.js' \
+       'f787891b550d554c214aa8902f39ac46df2dbd48fdec500a2040a5dce1e8ab58  /opt/katex/katex.min.css' \
+       '766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3  /opt/katex/LICENSE' \
+       | sha256sum -c - \
+    && test "$(find /opt/katex/fonts -maxdepth 1 -type f -name '*.woff2' | wc -l)" -ge 20 \
+    && rm -f /tmp/katex-v0.16.21.tar.gz \
+    && /opt/alk-venv/bin/python -c 'import json, pathlib; \
+       manifest = { \
+         "schema_version": "futureagi.katex-vendor-licenses.v1", \
+         "spdx": "MIT", \
+         "version": "0.16.21", \
+         "tarball": { \
+           "url": "https://github.com/KaTeX/KaTeX/releases/download/v0.16.21/katex.tar.gz", \
+           "sha256": "f4847baffac99915b0ce2fff4bca25c28b7a17c174f5ebed36b71722115d1e40", \
+         }, \
+         "files": { \
+           "katex.min.js": { \
+             "sha256": "863811e2baa0849c77bc92d26d44f4d0a4843c2a8ab52c462017dea57316e4d8", \
+             "spdx": "MIT", \
+             "version": "0.16.21", \
+             "license_file": "LICENSE", \
+           }, \
+           "katex.min.css": { \
+             "sha256": "f787891b550d554c214aa8902f39ac46df2dbd48fdec500a2040a5dce1e8ab58", \
+             "spdx": "MIT", \
+             "version": "0.16.21", \
+             "license_file": "LICENSE", \
+           }, \
+           "LICENSE": { \
+             "url": "https://raw.githubusercontent.com/KaTeX/KaTeX/v0.16.21/LICENSE", \
+             "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3", \
+             "spdx": "MIT", \
+             "version": "0.16.21", \
+           }, \
+         }, \
+       }; \
+       pathlib.Path("/opt/katex/licenses.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")' \
+    && chmod -R a+rX,a-w /opt/katex
+ENV ALK_KATEX_DIR=/opt/katex
+
 # Daytona's direct-image builder can reuse an image when only build-context
 # files change.  Bump this source revision whenever guest code changes so a
 # hosted test cannot silently execute an older installed ALK.
@@ -390,7 +446,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && find /opt/alk-venv -cnewer /tmp/alk-install-start -exec chmod a-w {} + \
     && install -m 0444 /dev/null /opt/alk/process-isolation \
     && install -m 0444 /dev/null /opt/alk/desktop-runtime \
-    && printf '\n---\nRuntime Image Vendor Notice (LGPL-2.1 Source Offer)\n\np5.js v2.3.2 (LGPL-2.1-or-later, /opt/watercolour-vendor/p5.min.js; license at /opt/watercolour-vendor/p5.LICENSE.txt).\nCorresponding source code is available at https://github.com/processing/p5.js/archive/refs/tags/v2.3.2.tar.gz or upon written request to hello@futureagi.io for at least three years under LGPL-2.1 Section 6.\np5.brush v2.2.1 (MIT, /opt/watercolour-vendor/p5.brush.js; license at /opt/watercolour-vendor/p5.brush.LICENSE.md).\nDesignWorld OFL-1.1 fonts (Inter, Source Serif 4, JetBrains Mono, Noto Sans) are installed under /opt/designworld-fonts/ with their respective OFL.txt licenses.\n' >> /opt/alk/NOTICE \
+    && printf '\n---\nRuntime Image Vendor Notice (LGPL-2.1 Source Offer)\n\np5.js v2.3.2 (LGPL-2.1-or-later, /opt/watercolour-vendor/p5.min.js; license at /opt/watercolour-vendor/p5.LICENSE.txt).\nCorresponding source code is available at https://github.com/processing/p5.js/archive/refs/tags/v2.3.2.tar.gz or upon written request to hello@futureagi.io for at least three years under LGPL-2.1 Section 6.\np5.brush v2.2.1 (MIT, /opt/watercolour-vendor/p5.brush.js; license at /opt/watercolour-vendor/p5.brush.LICENSE.md).\nDesignWorld OFL-1.1 fonts (Inter, Source Serif 4, JetBrains Mono, Noto Sans) are installed under /opt/designworld-fonts/ with their respective OFL.txt licenses.\nKaTeX v0.16.21 (MIT, /opt/katex/katex.min.js, /opt/katex/katex.min.css, /opt/katex/fonts/*.woff2; license at /opt/katex/LICENSE).\nGoogle Noto (fonts-noto-core) and Liberation 2 (fonts-liberation2) font families are installed under /usr/share/fonts/ and licensed under the SIL Open Font License 1.1 (OFL-1.1).\nENABLE (Enhanced North American Benchmark Lexicon) 5-letter word list (src/fi/alk/synth/procedural/_data/enable5.txt) is in the Public Domain.\n' >> /opt/alk/NOTICE \
     && chmod 0444 /opt/alk/NOTICE \
     && printf '%s\n' "${ALK_TEMPLATE_NAME}" > /opt/alk/template-name \
     && chmod 0444 /opt/alk/template-name \

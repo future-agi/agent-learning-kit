@@ -14,6 +14,8 @@ import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal, DecimalException
 from typing import Any, Literal
 
 from ...bench.world_observation import WorldObservation
@@ -212,7 +214,7 @@ class PredictionRecord:
     language: str | None
     script: str | None
     answer: str
-    kind: Literal["text", "choice", "label", "boxes", "latlon"]
+    kind: Literal["text", "choice", "label", "boxes", "latlon", "fields", "number"]
     reference: Any = field(repr=False)
     error_unit: Literal["cer", "wer"] | None = None
     normalization: str = "nfc-whitespace.v1"
@@ -397,6 +399,7 @@ def ocr_cer_verifier(record: PredictionRecord) -> Decision:
         passed=exact,
         score=reward,
         verifier=verifier_id_of(ocr_cer_verifier),
+        provenance={"details": {"error_rate": float(cer), "error_unit": "cer"}},
     )
 
 
@@ -484,6 +487,7 @@ def asr_verifier(record: PredictionRecord) -> Decision:
         passed=exact,
         score=reward,
         verifier=verifier_id_of(asr_verifier),
+        provenance={"details": {"error_rate": float(err), "error_unit": unit}},
     )
 
 
@@ -671,6 +675,937 @@ def street_geolocation_verifier(record: PredictionRecord, **kwargs: Any) -> Deci
 street_geolocation_verifier.verifier_id = "street_geolocation_haversine.v1"  # type: ignore[attr-defined]
 
 
+# ---------------------------------------------------------------------------
+# Synthetic modality verifiers (document_fields.v1, numeric_answer.v1)
+# ---------------------------------------------------------------------------
+
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_-]*)\s*\n?(.*?)\n?```", re.DOTALL)
+_CURRENCY_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"US\$|CA\$|A\$|S\$|HK\$|[$€£₹¥₩₽]"
+    r"|(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|RMB|SGD|AED|HKD|NZD|Rs\.?)(?=\s|$|[+\-0-9.(])"
+    r")\s*",
+    re.IGNORECASE,
+)
+_CURRENCY_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"\s*(?:US\$|CA\$|A\$|S\$|HK\$|[$€£₹¥₩₽])"
+    r"|\s+(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|RMB|SGD|AED|HKD|NZD|Rs\.?)"
+    r"|(?<=[0-9)])(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|CNY|RMB|SGD|AED|HKD|NZD)"
+    r")$",
+    re.IGNORECASE,
+)
+_STRICT_DECIMAL_RE = re.compile(
+    r"^[+-]?(?:"
+    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+    r"|\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?"
+    r"|\d+(?:\.\d+)?"
+    r"|\.\d+"
+    r")(?:[eE][+-]?\d+)?$"
+)
+_STRICT_INT_RE = re.compile(
+    r"^[+-]?(?:"
+    r"\d{1,3}(?:,\d{3})+"
+    r"|\d{1,2}(?:,\d{2})+,\d{3}"
+    r"|\d+"
+    r")(?:\.0+)?$"
+)
+_NON_FINITE_WORD_RE = re.compile(r"^[+-]?(?:nan|inf|infinity)$", re.IGNORECASE)
+_PERCENT_SUFFIX_RE = re.compile(r"\s*(?:%|percent|pct)$", re.IGNORECASE)
+_ANSWER_PREFIX_RE = re.compile(
+    r"^(?:final\s+answer|answer|result|value)\s*[:=]\s*",
+    re.IGNORECASE,
+)
+_TRAILING_PROSE_DELIM_RE = re.compile(r"(?:—|–|;|\s\(|,\s[A-Za-z])")
+_DATE_YMD_RE = re.compile(r"^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})$")
+_DATE_DMY_MDY_RE = re.compile(r"^(\d{1,2})([-/.])(\d{1,2})\2(\d{4})$")
+_DATE_MDY_TEXT_RE = re.compile(
+    r"^([A-Za-z]+\.?)[\s-]+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,\s*|[\s-]+)(\d{4})$",
+    re.IGNORECASE,
+)
+_DATE_DMY_TEXT_RE = re.compile(
+    r"^(\d{1,2})(?:st|nd|rd|th)?[\s-]+([A-Za-z]+\.?)(?:\s*,\s*|[\s-]+)(\d{4})$",
+    re.IGNORECASE,
+)
+_DATE_YMD_TEXT_RE = re.compile(
+    r"^(\d{4})[\s-]+([A-Za-z]+\.?)[\s-]+(\d{1,2})(?:st|nd|rd|th)?$",
+    re.IGNORECASE,
+)
+_MONTH_NAMES: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+_SUPPORTED_FIELD_TYPES: frozenset[str] = frozenset(
+    {"decimal", "currency", "date", "int", "bool", "string"}
+)
+_BOOL_TRUE_TOKENS: frozenset[str] = frozenset({"true", "yes", "y", "1", "t"})
+_BOOL_FALSE_TOKENS: frozenset[str] = frozenset({"false", "no", "n", "0", "f"})
+_PERCENT_MODES: frozenset[str] = frozenset({"auto", "fraction", "ratio", "points", "percent"})
+_PERCENT_UNITS: frozenset[str] = frozenset({"%", "percent", "pct"})
+
+DEFAULT_NUMERIC_ABS_TOL = 1e-6
+DEFAULT_NUMERIC_REL_TOL = 0.01
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _strict_json_loads(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def _parse_json_object(raw: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse a JSON object from raw text or a fenced markdown block."""
+    text = unicodedata.normalize("NFC", raw).strip()
+    if not text:
+        return None, "empty_answer"
+
+    if text.startswith("{"):
+        try:
+            obj = _strict_json_loads(text)
+        except (ValueError, TypeError):
+            pass
+        else:
+            if isinstance(obj, dict):
+                return obj, None
+            return None, "expected_json_object"
+
+    fenced = _FENCED_BLOCK_RE.findall(text) if "```" in text else []
+    if fenced:
+        json_blocks = [body.strip() for lang, body in fenced if lang.strip().lower() == "json"]
+        plain_blocks = [body.strip() for lang, body in fenced if not lang.strip()]
+        other_blocks = [
+            body.strip()
+            for lang, body in fenced
+            if lang.strip() and lang.strip().lower() != "json"
+        ]
+        saw_non_dict = False
+        for block in (*json_blocks, *plain_blocks, *other_blocks):
+            if not block:
+                continue
+            try:
+                obj = _strict_json_loads(block)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(obj, dict):
+                return obj, None
+            saw_non_dict = True
+        if saw_non_dict:
+            return None, "expected_json_object"
+        return None, "invalid_json"
+
+    try:
+        obj = _strict_json_loads(text)
+    except (ValueError, TypeError):
+        return None, "invalid_json"
+    if isinstance(obj, dict):
+        return obj, None
+    return None, "expected_json_object"
+
+
+def _parse_decimal(value: Any, *, allow_currency: bool = True) -> Decimal | None:
+    """Parse a finite :class:`Decimal` from a numeric value or formatted string."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    if not isinstance(value, str):
+        return None
+
+    s = " ".join(unicodedata.normalize("NFC", value).replace("\u2212", "-").split())
+    if not s:
+        return None
+
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        inner = s[1:-1].strip()
+        if not inner or inner.startswith(("+", "-")):
+            return None
+        neg = True
+        s = inner
+
+    if not neg and s.startswith(("+", "-")):
+        sign_prefix = s[0]
+        rest = s[1:].strip()
+        if allow_currency and _CURRENCY_PREFIX_RE.match(rest):
+            if sign_prefix == "-":
+                neg = True
+            s = rest
+
+    if allow_currency:
+        s = _CURRENCY_PREFIX_RE.sub("", s, count=1).strip()
+        s = _CURRENCY_SUFFIX_RE.sub("", s, count=1).strip()
+
+    if not neg and s.startswith("(") and s.endswith(")"):
+        inner = s[1:-1].strip()
+        if not inner or inner.startswith(("+", "-")):
+            return None
+        neg = True
+        s = inner
+        if allow_currency:
+            s = _CURRENCY_PREFIX_RE.sub("", s, count=1).strip()
+            s = _CURRENCY_SUFFIX_RE.sub("", s, count=1).strip()
+
+    if neg and s.startswith(("+", "-")):
+        return None
+
+    if not _STRICT_DECIMAL_RE.fullmatch(s):
+        return None
+
+    try:
+        parsed = Decimal(s.replace(",", ""))
+    except (DecimalException, ValueError):
+        return None
+    if not parsed.is_finite():
+        return None
+    return -parsed if neg else parsed
+
+
+def _parse_date(value: Any, *, date_order: str | None = None) -> str | None:
+    """Normalize unambiguous date representations into canonical ISO ``YYYY-MM-DD``."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str):
+        return None
+
+    text = _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFC", value)).strip()
+    if not text:
+        return None
+
+    year: int | None = None
+    month: int | None = None
+    day: int | None = None
+
+    ymd_match = _DATE_YMD_RE.fullmatch(text)
+    if ymd_match:
+        year = int(ymd_match.group(1))
+        month = int(ymd_match.group(3))
+        day = int(ymd_match.group(4))
+    else:
+        dmy_mdy = _DATE_DMY_MDY_RE.fullmatch(text)
+        if dmy_mdy:
+            a = int(dmy_mdy.group(1))
+            b = int(dmy_mdy.group(3))
+            year = int(dmy_mdy.group(4))
+            if date_order == "dmy":
+                day, month = a, b
+            elif date_order == "mdy":
+                month, day = a, b
+            elif a > 12 and 1 <= b <= 12:
+                day, month = a, b
+            elif b > 12 and 1 <= a <= 12:
+                month, day = a, b
+            elif a == b and 1 <= a <= 12:
+                month, day = a, b
+            else:
+                return None
+        else:
+            mdy_text = _DATE_MDY_TEXT_RE.fullmatch(text)
+            if mdy_text:
+                month = _MONTH_NAMES.get(mdy_text.group(1).rstrip(".").lower())
+                day = int(mdy_text.group(2))
+                year = int(mdy_text.group(3))
+            else:
+                dmy_text = _DATE_DMY_TEXT_RE.fullmatch(text)
+                if dmy_text:
+                    day = int(dmy_text.group(1))
+                    month = _MONTH_NAMES.get(dmy_text.group(2).rstrip(".").lower())
+                    year = int(dmy_text.group(3))
+                else:
+                    ymd_text = _DATE_YMD_TEXT_RE.fullmatch(text)
+                    if ymd_text:
+                        year = int(ymd_text.group(1))
+                        month = _MONTH_NAMES.get(ymd_text.group(2).rstrip(".").lower())
+                        day = int(ymd_text.group(3))
+
+    if year is None or month is None or day is None:
+        return None
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_int(value: Any) -> int | None:
+    """Canonical integer parse (rejects bools and non-integral floats)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        return int(value)
+    if isinstance(value, Decimal):
+        try:
+            if not value.is_finite() or value != value.to_integral_value():
+                return None
+            return int(value)
+        except (DecimalException, OverflowError, ValueError):
+            return None
+    if not isinstance(value, str):
+        return None
+
+    s = " ".join(unicodedata.normalize("NFC", value).replace("\u2212", "-").split())
+    if not s or not _STRICT_INT_RE.fullmatch(s):
+        return None
+    cleaned = s.replace(",", "")
+    if "." in cleaned:
+        cleaned = cleaned.split(".", 1)[0]
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_bool(value: Any) -> bool | None:
+    """Canonical boolean parse."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        tok = normalize_text(value, case_fold=True)
+        if tok in _BOOL_TRUE_TOKENS:
+            return True
+        if tok in _BOOL_FALSE_TOKENS:
+            return False
+    return None
+
+
+def _parse_non_negative_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out) or out < 0.0:
+        return None
+    return out
+
+
+def _infer_field_type(ref_value: Any) -> str:
+    if isinstance(ref_value, bool):
+        return "bool"
+    if isinstance(ref_value, int):
+        return "int"
+    if isinstance(ref_value, (float, Decimal)):
+        return "decimal"
+    if isinstance(ref_value, (date, datetime)):
+        return "date"
+    return "string"
+
+
+def _compare_document_field(
+    pred_value: Any,
+    ref_value: Any,
+    *,
+    field_type: str,
+    case_sensitive: bool,
+    date_order: str | None,
+    abs_tol: Decimal | None,
+    rel_tol: Decimal | None,
+) -> tuple[bool, bool]:
+    """Compare one document field. Returns ``(matched, reference_valid)``."""
+    if ref_value is None:
+        return (pred_value is None), True
+
+    if field_type in ("decimal", "currency"):
+        ref_dec = _parse_decimal(ref_value, allow_currency=True)
+        if ref_dec is None:
+            return False, False
+        pred_dec = _parse_decimal(pred_value, allow_currency=True)
+        if pred_dec is None:
+            return False, True
+        if abs_tol is None and rel_tol is None:
+            try:
+                return (pred_dec == ref_dec), True
+            except (DecimalException, OverflowError):
+                return False, True
+        a_tol = abs_tol if abs_tol is not None else Decimal("0")
+        r_tol = rel_tol if rel_tol is not None else Decimal("0")
+        try:
+            tol = max(a_tol, r_tol * abs(ref_dec))
+        except (DecimalException, OverflowError):
+            return False, False
+        try:
+            return (abs(pred_dec - ref_dec) <= tol), True
+        except (DecimalException, OverflowError):
+            return False, True
+
+    if field_type == "date":
+        ref_date = _parse_date(ref_value, date_order=date_order)
+        if ref_date is None:
+            return False, False
+        pred_date = _parse_date(pred_value, date_order=date_order)
+        if pred_date is None:
+            return False, True
+        return (pred_date == ref_date), True
+
+    if field_type == "int":
+        ref_int = _parse_int(ref_value)
+        if ref_int is None:
+            return False, False
+        pred_int = _parse_int(pred_value)
+        if pred_int is None:
+            return False, True
+        return (pred_int == ref_int), True
+
+    if field_type == "bool":
+        ref_bool = _parse_bool(ref_value)
+        if ref_bool is None:
+            return False, False
+        pred_bool = _parse_bool(pred_value)
+        if pred_bool is None:
+            return False, True
+        return (pred_bool == ref_bool), True
+
+    # Default: "string"
+    if isinstance(ref_value, (list, dict)):
+        return (pred_value == ref_value), True
+    if pred_value is None or isinstance(pred_value, (bool, list, dict)):
+        return False, True
+    if isinstance(pred_value, float) and not math.isfinite(pred_value):
+        return False, True
+    ref_norm = normalize_text(str(ref_value), case_fold=not case_sensitive)
+    pred_norm = normalize_text(str(pred_value), case_fold=not case_sensitive)
+    return (pred_norm == ref_norm), True
+
+
+def _verifier_error() -> Decision:
+    return Decision(
+        status=Status.ERRORED,
+        failure_code="verifier_failed",
+        failure_detail="the corpus verifier failed",
+    )
+
+
+def document_fields_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
+    """Type-aware structured document field extraction verifier (``document_fields.v1``).
+
+    Parses a JSON object from ``record.answer`` (raw or fenced markdown block) and compares
+    each reference field using optional ``field_types`` metadata (``decimal``, ``currency``,
+    ``date``, ``int``, ``bool``, ``string``). ``record.reference`` values are NEVER exposed
+    in public decision provenance or details.
+    """
+    meta = record.metadata or {}
+
+    raw_ref = record.reference
+    if raw_ref is None:
+        return _verifier_error()
+    if isinstance(raw_ref, str):
+        try:
+            raw_ref = _strict_json_loads(raw_ref)
+        except (ValueError, TypeError):
+            return _verifier_error()
+    if not isinstance(raw_ref, Mapping) or len(raw_ref) == 0:
+        return _verifier_error()
+
+    raw_field_types = kwargs.get("field_types", meta.get("field_types"))
+    field_types: dict[str, str] = {}
+    if raw_field_types is not None:
+        if not isinstance(raw_field_types, Mapping):
+            return _verifier_error()
+        for key, ftype in raw_field_types.items():
+            if not isinstance(ftype, str):
+                return _verifier_error()
+            norm_type = ftype.strip().lower()
+            if norm_type not in _SUPPORTED_FIELD_TYPES:
+                return _verifier_error()
+            field_types[str(key)] = norm_type
+
+    case_sensitive = bool(kwargs.get("case_sensitive", meta.get("case_sensitive", False)))
+
+    raw_date_order = kwargs.get("date_order", meta.get("date_order"))
+    date_order: str | None = None
+    if raw_date_order is not None:
+        if not isinstance(raw_date_order, str):
+            return _verifier_error()
+        norm_order = raw_date_order.strip().lower()
+        if norm_order not in ("dmy", "mdy"):
+            return _verifier_error()
+        date_order = norm_order
+
+    raw_abs_tol = kwargs.get("abs_tol", meta.get("abs_tol"))
+    raw_rel_tol = kwargs.get("rel_tol", meta.get("rel_tol"))
+    abs_tol_dec: Decimal | None = None
+    rel_tol_dec: Decimal | None = None
+    if raw_abs_tol is not None:
+        abs_tol_f = _parse_non_negative_float(raw_abs_tol)
+        if abs_tol_f is None:
+            return _verifier_error()
+        abs_tol_dec = Decimal(str(abs_tol_f))
+    if raw_rel_tol is not None:
+        rel_tol_f = _parse_non_negative_float(raw_rel_tol)
+        if rel_tol_f is None:
+            return _verifier_error()
+        rel_tol_dec = Decimal(str(rel_tol_f))
+
+    raw_threshold = kwargs.get("pass_threshold", meta.get("pass_threshold"))
+    if raw_threshold is None:
+        pass_threshold = 1.0
+    else:
+        if isinstance(raw_threshold, bool):
+            return _verifier_error()
+        try:
+            pass_threshold = float(raw_threshold)
+        except (TypeError, ValueError):
+            return _verifier_error()
+        if not math.isfinite(pass_threshold) or not (0.0 < pass_threshold <= 1.0):
+            return _verifier_error()
+
+    # Validate reference values upfront so malformed references always return ERRORED.
+    ref_items = [(str(k), v) for k, v in raw_ref.items()]
+    resolved_types: dict[str, str] = {}
+    for key, ref_val in ref_items:
+        ftype = field_types.get(key) or _infer_field_type(ref_val)
+        resolved_types[key] = ftype
+        _, ref_ok = _compare_document_field(
+            None,
+            ref_val,
+            field_type=ftype,
+            case_sensitive=case_sensitive,
+            date_order=date_order,
+            abs_tol=abs_tol_dec,
+            rel_tol=rel_tol_dec,
+        )
+        if not ref_ok:
+            return _verifier_error()
+
+    total_fields = len(ref_items)
+    pred_obj, parse_err = _parse_json_object(str(record.answer or ""))
+    if pred_obj is None:
+        return scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=verifier_id_of(document_fields_verifier),
+            threshold=pass_threshold,
+            provenance={
+                "details": {
+                    "parsed_ok": False,
+                    "reason": parse_err or "invalid_json",
+                    "matched_fields": 0,
+                    "total_fields": total_fields,
+                    "field_matches": {key: False for key, _ in ref_items},
+                }
+            },
+        )
+
+    field_matches: dict[str, bool] = {}
+    matched_fields = 0
+    for key, ref_val in ref_items:
+        if key not in pred_obj:
+            field_matches[key] = False
+            continue
+        matched, _ = _compare_document_field(
+            pred_obj[key],
+            ref_val,
+            field_type=resolved_types[key],
+            case_sensitive=case_sensitive,
+            date_order=date_order,
+            abs_tol=abs_tol_dec,
+            rel_tol=rel_tol_dec,
+        )
+        field_matches[key] = matched
+        if matched:
+            matched_fields += 1
+
+    score = max(0.0, min(1.0, matched_fields / total_fields))
+    passed = (matched_fields == total_fields) if pass_threshold >= 1.0 else (score >= pass_threshold)
+    return scored_decision(
+        passed=passed,
+        score=score,
+        verifier=verifier_id_of(document_fields_verifier),
+        threshold=pass_threshold,
+        provenance={
+            "details": {
+                "parsed_ok": True,
+                "matched_fields": matched_fields,
+                "total_fields": total_fields,
+                "field_matches": field_matches,
+            }
+        },
+    )
+
+
+document_fields_verifier.verifier_id = "document_fields.v1"  # type: ignore[attr-defined]
+
+
+def _parse_numeric_token(
+    text: str,
+    *,
+    expected_unit: str | None = None,
+) -> tuple[float | None, bool, str | None]:
+    """Parse one standalone numeric token with optional currency, unit, or ``%``.
+
+    Returns ``(value, is_percent, fail_reason)``.
+    """
+    s = " ".join(unicodedata.normalize("NFC", text).replace("\u2212", "-").split())
+    if not s:
+        return None, False, "empty_answer"
+
+    if _NON_FINITE_WORD_RE.fullmatch(s):
+        return None, False, "non_finite"
+
+    # Strip a single trailing sentence period (e.g. "42.5." or "42.5%.").
+    if s.endswith(".") and not s.endswith(".."):
+        stem = s[:-1]
+        if stem and (
+            stem[-1] == "%"
+            or stem[-1].isalpha()
+            or "." in stem
+            or stem[-1].isdigit()
+        ):
+            s = stem.strip()
+
+    is_percent = False
+    pct_match = _PERCENT_SUFFIX_RE.search(s)
+    if pct_match:
+        is_percent = True
+        s = s[: pct_match.start()].strip()
+
+    if expected_unit:
+        unit_clean = expected_unit.strip()
+        if unit_clean and unit_clean.lower() not in _PERCENT_UNITS:
+            unit_re = re.compile(
+                rf"(?:\s+|(?<=[0-9)])){re.escape(unit_clean)}$",
+                re.IGNORECASE,
+            )
+            s = unit_re.sub("", s, count=1).strip()
+
+    if not s:
+        return None, False, "invalid_number"
+    if _NON_FINITE_WORD_RE.fullmatch(s):
+        return None, False, "non_finite"
+
+    dec = _parse_decimal(s, allow_currency=True)
+    if dec is None:
+        return None, False, "invalid_number"
+
+    try:
+        val_f = float(dec)
+    except OverflowError:
+        return None, False, "non_finite"
+    if not math.isfinite(val_f):
+        return None, False, "non_finite"
+    return val_f, is_percent, None
+
+
+def _parse_scalar_numeric_text(
+    text: str,
+    *,
+    expected_unit: str | None = None,
+) -> tuple[float | None, bool, str | None]:
+    """Parse a non-JSON text string containing a numeric answer, failing closed on ambiguity."""
+    s = unicodedata.normalize("NFC", text).strip()
+    if not s:
+        return None, False, "empty_answer"
+
+    if len(s) >= 2 and s[0] == "`" and s[-1] == "`" and "`" not in s[1:-1]:
+        s = s[1:-1].strip()
+
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        labeled = [ln for ln in lines if _ANSWER_PREFIX_RE.match(ln)]
+        if len(labeled) == 1:
+            s = labeled[0]
+        elif len(labeled) > 1:
+            return None, False, "ambiguous_answer"
+        else:
+            first_val, first_pct, _ = _parse_numeric_token(lines[0], expected_unit=expected_unit)
+            if first_val is not None:
+                return first_val, first_pct, None
+            return None, False, "ambiguous_answer"
+
+    s = " ".join(_ANSWER_PREFIX_RE.sub("", s, count=1).split())
+    if not s:
+        return None, False, "empty_answer"
+
+    val, is_pct, err = _parse_numeric_token(s, expected_unit=expected_unit)
+    if val is not None or err == "non_finite":
+        return val, is_pct, err
+
+    # Allow clearly delimited trailing prose (e.g. "42.5 (rounded)", "42.5 — total", "42.5; net").
+    # Single linear search on whitespace-collapsed text avoids backtracking ReDoS.
+    delim_match = _TRAILING_PROSE_DELIM_RE.search(s)
+    if delim_match and delim_match.start() > 0:
+        lead = s[: delim_match.start()].strip()
+        val, is_pct, err = _parse_numeric_token(lead, expected_unit=expected_unit)
+        if val is not None or err == "non_finite":
+            return val, is_pct, err
+
+    return None, False, "invalid_number"
+
+
+def _extract_numeric_answer(
+    raw_answer: Any,
+    *,
+    expected_unit: str | None = None,
+) -> tuple[float | None, bool, str | None]:
+    """Extract a finite float from ``record.answer`` (JSON object or formatted scalar text)."""
+    if isinstance(raw_answer, bool) or raw_answer is None:
+        return None, False, "invalid_number"
+    if isinstance(raw_answer, (int, float, Decimal)):
+        try:
+            val_f = float(raw_answer)
+        except OverflowError:
+            return None, False, "non_finite"
+        if not math.isfinite(val_f):
+            return None, False, "non_finite"
+        return val_f, False, None
+
+    text = unicodedata.normalize("NFC", str(raw_answer)).strip()
+    if not text:
+        return None, False, "empty_answer"
+
+    # Check raw JSON object or fenced JSON block first.
+    fenced = _FENCED_BLOCK_RE.findall(text) if "```" in text else []
+    is_json_candidate = text.startswith("{") or any(
+        body.strip().startswith("{") for _, body in fenced
+    )
+    if is_json_candidate:
+        obj, err = _parse_json_object(text)
+        if obj is None:
+            return None, False, err or "invalid_json"
+        if "answer" in obj:
+            inner = obj["answer"]
+        elif "value" in obj:
+            inner = obj["value"]
+        else:
+            return None, False, "missing_answer_key"
+        if isinstance(inner, bool) or inner is None or isinstance(inner, (list, dict)):
+            return None, False, "invalid_number"
+        if isinstance(inner, (int, float)):
+            val_f = float(inner)
+            if not math.isfinite(val_f):
+                return None, False, "non_finite"
+            return val_f, False, None
+        return _parse_scalar_numeric_text(str(inner), expected_unit=expected_unit)
+
+    return _parse_scalar_numeric_text(text, expected_unit=expected_unit)
+
+
+def _error_magnitude_bucket(abs_err: float, rel_err: float, *, passed: bool) -> str:
+    if abs_err == 0.0:
+        return "exact"
+    if passed:
+        return "within_tolerance"
+    if rel_err <= 0.05:
+        return "small"
+    if rel_err <= 0.25:
+        return "moderate"
+    if rel_err <= 1.0:
+        return "large"
+    return "very_large"
+
+
+def numeric_answer_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
+    """Tolerance-based numeric answer verifier (``numeric_answer.v1``).
+
+    Extracts a finite numeric value from ``record.answer`` (raw numbers, JSON ``{"answer": ...}``,
+    percentages, currencies, scientific notation, or clearly delimited trailing prose) and
+    compares against ``record.reference`` using ``abs_tol`` (default ``1e-6``) and ``rel_tol``
+    (default ``0.01``). Fails closed on ambiguous, non-numeric, or non-finite answers and
+    NEVER leaks ``record.reference`` in public decision details.
+    """
+    meta = record.metadata or {}
+
+    abs_tol = _parse_non_negative_float(
+        kwargs.get("abs_tol", meta.get("abs_tol", DEFAULT_NUMERIC_ABS_TOL))
+    )
+    rel_tol = _parse_non_negative_float(
+        kwargs.get("rel_tol", meta.get("rel_tol", DEFAULT_NUMERIC_REL_TOL))
+    )
+    if abs_tol is None or rel_tol is None:
+        return _verifier_error()
+
+    raw_unit = kwargs.get("unit", meta.get("unit"))
+    if raw_unit is not None and not isinstance(raw_unit, str):
+        return _verifier_error()
+    expected_unit = raw_unit.strip() if isinstance(raw_unit, str) and raw_unit.strip() else None
+
+    raw_pct_mode = kwargs.get("percent_mode", meta.get("percent_mode", "auto"))
+    if not isinstance(raw_pct_mode, str):
+        return _verifier_error()
+    percent_mode = raw_pct_mode.strip().lower()
+    if percent_mode not in _PERCENT_MODES:
+        return _verifier_error()
+
+    graded = bool(kwargs.get("graded", meta.get("graded", False)))
+
+    # Parse and validate reference (fail with ERRORED if missing/non-finite/unparseable).
+    raw_ref = record.reference
+    if isinstance(raw_ref, bool) or raw_ref is None:
+        return _verifier_error()
+    if isinstance(raw_ref, (int, float, Decimal)):
+        try:
+            ref_val = float(raw_ref)
+        except OverflowError:
+            return _verifier_error()
+        if not math.isfinite(ref_val):
+            return _verifier_error()
+        ref_is_pct = False
+    elif isinstance(raw_ref, str):
+        parsed_ref, ref_is_pct, _ = _parse_numeric_token(raw_ref, expected_unit=expected_unit)
+        if parsed_ref is None:
+            return _verifier_error()
+        ref_val = parsed_ref
+    else:
+        return _verifier_error()
+
+    pred_val, pred_is_pct, fail_reason = _extract_numeric_answer(
+        record.answer,
+        expected_unit=expected_unit,
+    )
+    if pred_val is None:
+        return scored_decision(
+            passed=False,
+            score=0.0,
+            verifier=verifier_id_of(numeric_answer_verifier),
+            provenance={
+                "details": {
+                    "parsed_ok": False,
+                    "within_tolerance": False,
+                    "error_magnitude": "unparseable",
+                    "reason": fail_reason or "invalid_number",
+                }
+            },
+        )
+
+    # Normalize percent scale consistently.
+    if percent_mode in ("fraction", "ratio"):
+        if pred_is_pct:
+            pred_val /= 100.0
+        if ref_is_pct:
+            ref_val /= 100.0
+    elif percent_mode in ("points", "percent"):
+        pass
+    else:
+        # "auto": if task unit is "%", compare in percentage points;
+        # otherwise if exactly one side carries "%", convert that side to fraction.
+        unit_is_pct = bool(expected_unit and expected_unit.lower() in _PERCENT_UNITS)
+        if not unit_is_pct and (pred_is_pct != ref_is_pct):
+            if pred_is_pct:
+                pred_val /= 100.0
+            else:
+                ref_val /= 100.0
+
+    abs_err = abs(pred_val - ref_val)
+    tol = max(abs_tol, rel_tol * abs(ref_val))
+    passed = abs_err <= tol
+
+    if abs_err == 0.0:
+        rel_err = 0.0
+    elif ref_val != 0.0:
+        rel_err = abs_err / abs(ref_val)
+    else:
+        rel_err = abs_err
+
+    if passed:
+        score = 1.0
+    elif graded:
+        score = min(0.999999, max(0.0, 1.0 - min(1.0, rel_err)))
+    else:
+        score = 0.0
+
+    bucket = _error_magnitude_bucket(abs_err, rel_err, passed=passed)
+    return scored_decision(
+        passed=passed,
+        score=score,
+        verifier=verifier_id_of(numeric_answer_verifier),
+        provenance={
+            "details": {
+                "parsed_ok": True,
+                "within_tolerance": passed,
+                "error_magnitude": bucket,
+            }
+        },
+    )
+
+
+numeric_answer_verifier.verifier_id = "numeric_answer.v1"  # type: ignore[attr-defined]
+
+
+def synthetic_dispatch_verifier(record: PredictionRecord, **kwargs: Any) -> Decision:
+    """Per-task dispatch verifier for mixed-verifier synthetic corpora (``synthetic_dispatch.v1``).
+
+    Reads ``record.metadata["verifier_id"]``, refuses recursive or unknown verifier IDs with a
+    static ``Status.ERRORED`` decision (never leaking ``record.reference``), and delegates to
+    the registered verifier callable.
+    """
+    meta = record.metadata if isinstance(record.metadata, Mapping) else {}
+    raw_target = meta.get("verifier_id")
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="missing per-task verifier_id for synthetic dispatch",
+        )
+    target_id = raw_target.strip()
+    if target_id == "synthetic_dispatch.v1":
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="recursive synthetic_dispatch.v1 verifier is not allowed",
+        )
+    try:
+        target_verifier = resolve_verifier(target_id)
+    except KeyError:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="unknown per-task verifier_id for synthetic dispatch",
+        )
+    if target_verifier is synthetic_dispatch_verifier:
+        return Decision(
+            status=Status.ERRORED,
+            failure_code="verifier_failed",
+            failure_detail="recursive synthetic_dispatch.v1 verifier is not allowed",
+        )
+    if kwargs:
+        return target_verifier(record, **kwargs)
+    return target_verifier(record)
+
+
+synthetic_dispatch_verifier.verifier_id = "synthetic_dispatch.v1"  # type: ignore[attr-defined]
+
+
 VERIFIER_REGISTRY: dict[str, Verifier] = {
     "exact_match": exact_match,
     "exact_match.v1": exact_match,
@@ -685,6 +1620,9 @@ VERIFIER_REGISTRY: dict[str, Verifier] = {
     "layout_detection_f1.v1": layout_detection_verifier,
     "descriptive_vqa.v1": descriptive_vqa_verifier,
     "multilingual_ocr.v1": multilingual_ocr_verifier,
+    "document_fields.v1": document_fields_verifier,
+    "numeric_answer.v1": numeric_answer_verifier,
+    "synthetic_dispatch.v1": synthetic_dispatch_verifier,
 }
 
 
@@ -710,6 +1648,8 @@ def resolve_verifier(verifier_id: str | None) -> Verifier:
 __all__ = [
     "CER_LANGUAGES",
     "DEFAULT_LATLON_PASS_KM",
+    "DEFAULT_NUMERIC_ABS_TOL",
+    "DEFAULT_NUMERIC_REL_TOL",
     "ERROR_WEIGHT",
     "EXACT_WEIGHT",
     "OVERLONG_MIN_CHARS",
@@ -721,6 +1661,7 @@ __all__ = [
     "Verifier",
     "asr_verifier",
     "descriptive_vqa_verifier",
+    "document_fields_verifier",
     "error_unit_for",
     "exact_match",
     "haversine_km",
@@ -732,9 +1673,11 @@ __all__ = [
     "multilingual_ocr_verifier",
     "normalize_asr_text",
     "normalize_text",
+    "numeric_answer_verifier",
     "ocr_cer_verifier",
     "resolve_verifier",
     "street_geolocation_verifier",
+    "synthetic_dispatch_verifier",
     "text_error_rate",
     "verifier_id_of",
 ]

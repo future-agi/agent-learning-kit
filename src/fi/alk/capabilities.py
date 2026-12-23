@@ -33,6 +33,7 @@ COMMANDS = [
     "run",
     "shrink",
     "suite",
+    "synth",
 ]
 
 RESULT_KINDS = [
