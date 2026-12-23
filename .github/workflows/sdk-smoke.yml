@@ -699,6 +699,7 @@ jobs:
               tests/harness/test_import_roots.py \
               tests/harness/test_source_data_invariants_folder.py \
               tests/harness/test_hosted_authoring_entrypoint.py \
+              tests/harness/test_model_route.py \
               tests/harness/test_certify_only.py \
               tests/harness/test_bundle_author_v2.py \
               tests/harness/test_in_process_door.py \
